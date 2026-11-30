@@ -24,6 +24,7 @@ import { useSubmitters } from '@/components/shared/useSubmitters'
 import { ClassificationBadge } from '@/components/shared/ClassificationBadge'
 import { Pagination } from '@/components/shared/Pagination'
 import { ExpandCollapseButtons } from '@/components/shared/ExpandCollapseButtons'
+import { TestResultsCell } from '@/components/shared/TestResultsCell'
 import { parseReviewStatus, type ReviewStatusFilter as ReviewStatusValue } from '@/lib/review-status'
 import { parseAnalysisState, type AnalysisStateFilter } from '@/lib/analysis-state'
 import { parseTestResult, type TestResultFilter } from '@/lib/test-result'
@@ -56,6 +57,7 @@ interface TotalsData {
     build_number: number
     build_id?: string
     failure_count: number
+    passed_count?: number
     reviewed_count: number
     created_at: string
   }>
@@ -414,7 +416,7 @@ function TotalsReport({ data, search, expanded, onToggleExpanded, onSetExpanded 
               <TableHeader>
                 <TableRow className="bg-surface-card hover:bg-surface-card">
                   <TableHead>Job</TableHead>
-                  <TableHead className="text-center">Failures</TableHead>
+                  <TableHead className="text-center">Test Results</TableHead>
                   <TableHead className="text-center">Reviewed</TableHead>
                   <TableHead className="text-right">Date</TableHead>
                 </TableRow>
@@ -428,7 +430,7 @@ function TotalsReport({ data, search, expanded, onToggleExpanded, onSetExpanded 
                       </Link>
                       <BuildBadge buildNumber={job.build_number} buildId={job.build_id} className="text-xs text-text-tertiary" />
                     </TableCell>
-                    <TableCell className="text-center font-mono text-xs">{job.failure_count}</TableCell>
+                    <TestResultsCell failureCount={job.failure_count} passedCount={job.passed_count ?? 0} />
                     <TableCell className="text-center font-mono text-xs">{job.reviewed_count}</TableCell>
                     <TableCell className="text-right font-mono text-xs text-text-tertiary">
                       {parseApiTimestamp(job.created_at).toLocaleDateString()}

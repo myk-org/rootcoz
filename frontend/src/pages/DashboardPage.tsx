@@ -38,7 +38,7 @@ import { Pagination } from '@/components/shared/Pagination'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { SortableHeader } from '@/components/shared/SortableHeader'
 import { useTableSort } from '@/lib/useTableSort'
-import { Trash2, MessageSquare, CheckCircle2, GitFork, AlertTriangle, Github, List, ListTree, ChevronRight, MinusCircle } from 'lucide-react'
+import { Trash2, MessageSquare, CheckCircle2, GitFork, Github, List, ListTree, ChevronRight } from 'lucide-react'
 import { JobAttribution } from '@/components/shared/JobAttribution'
 import { useAuth } from '@/lib/auth'
 import { FILTER_PRESET_KEYS, PRESET_APPLIED_EVENT, type FilterPresetPage } from '@/lib/filterPresets'
@@ -62,57 +62,10 @@ import { useSubmitters } from '@/components/shared/useSubmitters'
 import { MetadataBadges, JobTagBadges } from '@/components/shared/MetadataBadges'
 import { WhatsNewDialog } from '@/components/shared/WhatsNewDialog'
 import { ExpandCollapseButtons } from '@/components/shared/ExpandCollapseButtons'
+import { TestResultsCell } from '@/components/shared/TestResultsCell'
 
 const BULK_DELETE_LIMIT = 500
 const TEST_RESULTS_COLUMN_LABEL = 'Test Results'
-
-function TestResultsCell({ failureCount, passedCount, skippedCount }: {
-  failureCount: number
-  passedCount: number
-  skippedCount: number
-}) {
-  return (
-    <TableCell className="text-center">
-      <div className="inline-flex items-center gap-2">
-        {failureCount > 0 ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="inline-flex items-center gap-1 font-mono text-xs text-signal-red">
-                <AlertTriangle className="h-3 w-3" />
-                {failureCount}
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>{`${failureCount} test ${failureCount === 1 ? 'failure' : 'failures'}`}</TooltipContent>
-          </Tooltip>
-        ) : (
-          !passedCount && !skippedCount && <span className="text-xs text-text-tertiary">—</span>
-        )}
-        {passedCount > 0 && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="inline-flex items-center gap-1 font-mono text-xs text-signal-green">
-                <CheckCircle2 className="h-3 w-3" />
-                {passedCount}
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>{`${passedCount} test${passedCount === 1 ? '' : 's'} passed`}</TooltipContent>
-          </Tooltip>
-        )}
-        {skippedCount > 0 && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="inline-flex items-center gap-1 font-mono text-xs text-signal-orange">
-                <MinusCircle className="h-3 w-3" />
-                {skippedCount}
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>{`${skippedCount} test${skippedCount === 1 ? '' : 's'} skipped`}</TooltipContent>
-          </Tooltip>
-        )}
-      </div>
-    </TableCell>
-  )
-}
 
 function MetricCell({ value, displayValue, icon, tone, tooltipText }: {
   value: number | null | undefined

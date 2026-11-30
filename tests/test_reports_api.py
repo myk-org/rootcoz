@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -262,3 +263,86 @@ class TestClassificationOverrideFilters:
             test_name="other_test"
         )
         assert rows["details"] == []
+
+
+class TestReportsTotalsPassedCountApi:
+    def test_reports_totals_returns_passed_count_for_all_row_shapes(
+        self, _init_db, temp_db_path: Path, client: TestClient
+    ) -> None:
+        """GET /api/reports/totals exposes passed_count accurately across row shapes."""
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                blob_payload = storage._encode_result_text(
+                    json.dumps({"job_name": "j", "failures": [], "pad": "x" * 2048})
+                )
+                assert isinstance(blob_payload, bytes)
+                async with storage._connect_db() as db:
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-v3-blob', 'job-a', 'completed', ?, 0, 4, ?)",
+                        (blob_payload, storage._RESULTS_DENORM_VERSION),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-v2-blob-te', 'job-b', 'completed', ?, 0, 0, 2)",
+                        (blob_payload,),
+                    )
+                    for idx in range(3):
+                        await db.execute(
+                            "INSERT INTO test_entries (job_id, test_name, status)"
+                            " VALUES ('api-v2-blob-te', ?, 'passed')",
+                            (f"t_{idx}",),
+                        )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-v2-blob-col', 'job-c', 'completed', ?, 0, 5, 2)",
+                        (blob_payload,),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-v2-text', 'job-d', 'completed', ?, 0, 0, 2)",
+                        (json.dumps({"passed_count": 7}),),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-null', 'job-e', 'completed', NULL, 0, 0, 2)"
+                    )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('api-null', 'stale', 'passed')"
+                    )
+                    await db.commit()
+
+        asyncio.run(_seed())
+        resp = client.get("/api/reports/totals", params={"limit": 0})
+        assert resp.status_code == 200, resp.text
+        by_id = {job["job_id"]: job["passed_count"] for job in resp.json()["jobs"]}
+        assert by_id == {
+            "api-v3-blob": 4,
+            "api-v2-blob-te": 3,
+            "api-v2-blob-col": 5,
+            "api-v2-text": 7,
+            "api-null": 0,
+        }
+
+        passed_resp = client.get(
+            "/api/reports/totals", params={"test_result": "passed", "limit": 0}
+        )
+        assert passed_resp.status_code == 200, passed_resp.text
+        assert {j["job_id"]: j["passed_count"] for j in passed_resp.json()["jobs"]} == {
+            "api-v3-blob": 4,
+            "api-v2-blob-te": 3,
+            "api-v2-blob-col": 5,
+            "api-v2-text": 7,
+        }

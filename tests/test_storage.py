@@ -3041,7 +3041,9 @@ async def test_update_status_partial_dict_resets_counts_while_preserving_identit
             assert row["summary"] == "initial summary"
             assert row["failure_ids"] == "f-1 f-2"
 
-        # Matches _parse_dashboard_row output on the dashboard filtered query
+        # Matches _parse_dashboard_row output on the dashboard filtered query:
+        # failed runs are excluded from both has_failures (0 failures) and
+        # no_failures (completed-only), while unfiltered still shows 0/0.
         listed = await storage.list_results_for_dashboard_filtered(
             test_result="has_failures"
         )
@@ -3049,8 +3051,11 @@ async def test_update_status_partial_dict_resets_counts_while_preserving_identit
         nf = await storage.list_results_for_dashboard_filtered(
             test_result="no_failures"
         )
-        assert [j["job_id"] for j in nf["jobs"]] == ["partial-counts"]
-        assert nf["jobs"][0]["failure_count"] == 0
+        assert nf["total"] == 0
+        all_rows = await storage.list_results_for_dashboard_filtered()
+        assert [j["job_id"] for j in all_rows["jobs"]] == ["partial-counts"]
+        assert all_rows["jobs"][0]["failure_count"] == 0
+        assert all_rows["jobs"][0].get("passed_count", 0) == 0
 
 
 @pytest.mark.asyncio

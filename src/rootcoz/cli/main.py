@@ -1012,7 +1012,10 @@ def dashboard(
     test_result: str = typer.Option(
         "all",
         "--test-result",
-        help="Filter: all, has_failures, passed, no_failures.",
+        help=(
+            "Filter: all, has_failures, passed (completed only), "
+            "no_failures (completed only)."
+        ),
     ),
     test_name: str = typer.Option(
         "",
@@ -6719,7 +6722,9 @@ _REPORT_ANALYSIS_STATE_OPTION = typer.Option(
     "", "--analysis-state", help="Filter: submitted, analyzed."
 )
 _REPORT_TEST_RESULT_OPTION = typer.Option(
-    "", "--test-result", help="Filter: has_failures, passed, no_failures."
+    "",
+    "--test-result",
+    help="Filter: has_failures, passed (completed only), no_failures (completed only).",
 )
 _REPORT_TEST_NAME_OPTION = typer.Option(
     "",
@@ -6792,12 +6797,14 @@ def reports_totals(
                     "job_name",
                     "build_number",
                     "failure_count",
+                    "passed_count",
                     "reviewed_count",
                     "created_at",
                 ],
                 labels={
                     "build_number": "BUILD",
                     "failure_count": "FAILURES",
+                    "passed_count": "PASSED",
                     "reviewed_count": "REVIEWED",
                 },
                 as_json=False,

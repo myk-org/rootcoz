@@ -1,6 +1,9 @@
 """Tests for reports API endpoints and storage functions."""
 
+import json
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -692,3 +695,149 @@ class TestEffectiveClassification:
                 f for f in result["failures"] if f["test_name"] == "test_eff"
             ]
             assert len(test_eff_rows) == 0
+
+
+class TestReportTotalsPassedCount:
+    @pytest.mark.asyncio
+    async def test_passed_count_across_all_five_row_shapes(
+        self, setup_test_db: Path
+    ) -> None:
+        """get_report_totals projects passed_count accurately for every row shape."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            blob_payload = storage._encode_result_text(
+                json.dumps({"job_name": "blob-job", "failures": [], "pad": "x" * 2048})
+            )
+            assert isinstance(blob_payload, bytes)
+
+            async with storage._connect_db() as conn:
+                # 1. Current-version compressed BLOB (denorm_version=3, passed_count=4) -> 4
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-v3-blob', 'j1', 'completed', ?, 0, 4, ?)",
+                    (blob_payload, storage._RESULTS_DENORM_VERSION),
+                )
+
+                # 2. Pending legacy BLOB (denorm_version=2, passed_count=0, 3 passed test_entries) -> 3
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-v2-blob-entries', 'j2', 'completed', ?, 0, 0, 2)",
+                    (blob_payload,),
+                )
+                for idx in range(3):
+                    await conn.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('shape-v2-blob-entries', ?, 'passed')",
+                        (f"t_pass_{idx}",),
+                    )
+                await conn.execute(
+                    "INSERT INTO test_entries (job_id, test_name, status)"
+                    " VALUES ('shape-v2-blob-entries', 't_skip', 'skipped')"
+                )
+
+                # 3. Pending legacy BLOB (denorm_version=2, passed_count=5, 0 test_entries) -> 5
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-v2-blob-col', 'j3', 'completed', ?, 0, 5, 2)",
+                    (blob_payload,),
+                )
+
+                # 4. Valid inline-TEXT result_json (denorm_version=2, {"passed_count": 7}) -> 7
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-v2-text', 'j4', 'completed', ?, 0, 0, 2)",
+                    (json.dumps({"passed_count": 7}),),
+                )
+
+                # 5a. Invalid TEXT "{bad" -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-bad-text', 'j5a', 'completed', '{bad', 0, 0, 2)"
+                )
+                # 5b. Non-object TEXT "[1,2]" -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-array-text', 'j5b', 'completed', '[1,2]', 0, 0, 2)"
+                )
+                # 5c. Negative passed_count in TEXT -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-neg-text', 'j5c', 'completed', ?, 0, 0, 2)",
+                    (json.dumps({"passed_count": -3}),),
+                )
+                # 5d. NULL result_json (denorm_version=2, passed_count=0) with stale test_entries -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-null-stale', 'j5d', 'completed', NULL, 0, 0, 2)"
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries (job_id, test_name, status)"
+                    " VALUES ('shape-null-stale', 't_stale', 'passed')"
+                )
+                await conn.commit()
+
+            totals = await storage.get_report_totals(limit=0)
+            by_id = {job["job_id"]: job["passed_count"] for job in totals["jobs"]}
+            assert by_id == {
+                "shape-v3-blob": 4,
+                "shape-v2-blob-entries": 3,
+                "shape-v2-blob-col": 5,
+                "shape-v2-text": 7,
+                "shape-bad-text": 0,
+                "shape-array-text": 0,
+                "shape-neg-text": 0,
+                "shape-null-stale": 0,
+            }
+
+    @pytest.mark.asyncio
+    async def test_get_report_totals_query_plan_has_no_materialize_or_scan_test_entries(
+        self, setup_test_db: Path
+    ) -> None:
+        """get_report_totals uses a lazy correlated subquery — zero MATERIALIZE/SCAN test_entries."""
+        captured_queries: list[tuple[str, Any]] = []
+        orig_connect = storage._connect_db
+
+        @asynccontextmanager
+        async def _capturing_connect():
+            async with orig_connect() as db:
+                orig_execute = db.execute
+
+                async def _spy_execute(sql: str, parameters: Any = ()):
+                    if "FROM results r" in sql and "AS passed_count" in sql:
+                        captured_queries.append((sql, parameters))
+                    return await orig_execute(sql, parameters)
+
+                db.execute = _spy_execute  # type: ignore[method-assign]
+                yield db
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            with patch.object(storage, "_connect_db", _capturing_connect):
+                await storage.get_report_totals()
+
+            assert len(captured_queries) == 1
+            sql, params = captured_queries[0]
+            async with orig_connect() as db:
+                plan_rows = await (
+                    await db.execute(f"EXPLAIN QUERY PLAN {sql}", params)
+                ).fetchall()
+            plan = "\n".join(row["detail"] for row in plan_rows)
+            assert "SCAN test_entries" not in plan, plan
+            assert "MATERIALIZE" not in plan or "test_entries" not in "\n".join(
+                line for line in plan.splitlines() if "MATERIALIZE" in line
+            ), plan
+            assert "idx_test_entries_job_status" in plan, plan

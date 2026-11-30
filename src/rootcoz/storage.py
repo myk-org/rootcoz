@@ -60,6 +60,7 @@ from rootcoz.job_filters import (
     JobFilters,
     build_labels_filter,
     compile_job_filter_sql,
+    text_passed_count_sql,
 )
 from rootcoz.job_filters import (
     build_analysis_state_predicate as _analysis_state_filter_sql,
@@ -13600,6 +13601,7 @@ async def get_report_totals(
     )
     where = " WHERE " + " AND ".join(compiled.conditions) if compiled.conditions else ""
 
+    text_passed_sql = text_passed_count_sql("r.result_json")
     async with _connect_db() as db:
         sql = f"""
             SELECT
@@ -13609,6 +13611,13 @@ async def get_report_totals(
                 r.build_id,
                 r.created_at,
                 COALESCE(fc.failure_count, 0) AS failure_count,
+                CASE
+                    WHEN typeof(r.result_json) = 'text' AND json_valid(r.result_json) AND json_type(r.result_json) IS 'object'
+                        THEN {text_passed_sql}
+                    WHEN r.denorm_version < {TEST_COUNTS_DENORM_VERSION} AND typeof(r.result_json) = 'blob' AND COALESCE(r.passed_count, 0) = 0
+                        THEN (SELECT COUNT(*) FROM test_entries te_pc WHERE te_pc.job_id = r.job_id AND te_pc.status = 'passed')
+                    ELSE COALESCE(r.passed_count, 0)
+                END AS passed_count,
                 COALESCE(rv.reviewed_count, 0) AS reviewed_count
             FROM results r
             {compiled.meta_join}
@@ -13643,6 +13652,7 @@ async def get_report_totals(
                 "build_number": row["build_number"],
                 "build_id": row["build_id"] or "",
                 "failure_count": fc,
+                "passed_count": int(row["passed_count"] or 0),
                 "reviewed_count": rc,
                 "created_at": row["created_at"],
             }

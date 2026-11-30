@@ -4,6 +4,7 @@ import {
   SelectItem,
   SelectTrigger,
 } from '@/components/ui/select'
+import { cn } from '@/lib/utils'
 
 interface SingleSelectFilterProps<T extends string> {
   value: T
@@ -12,6 +13,8 @@ interface SingleSelectFilterProps<T extends string> {
   prefix: string
   options: readonly T[]
   labels: Record<T, string>
+  descriptions?: Partial<Record<T, string>>
+  triggerClassName?: string
 }
 
 export function SingleSelectFilter<T extends string>({
@@ -21,18 +24,22 @@ export function SingleSelectFilter<T extends string>({
   prefix,
   options,
   labels,
+  descriptions,
+  triggerClassName,
 }: SingleSelectFilterProps<T>) {
   return (
     <Select value={value} onValueChange={(v) => onChange(v as T)}>
       <SelectTrigger
         aria-label={ariaLabel}
-        className={`w-full sm:w-auto ${value !== 'all' ? 'border-signal-blue' : ''}`}
+        className={cn('w-full sm:w-auto', value !== 'all' && 'border-signal-blue', triggerClassName)}
       >
         <span className="text-sm">{prefix}: {labels[value]}</span>
       </SelectTrigger>
       <SelectContent>
         {options.map((opt) => (
-          <SelectItem key={opt} value={opt}>{labels[opt]}</SelectItem>
+          <SelectItem key={opt} value={opt} description={descriptions?.[opt]}>
+            {labels[opt]}
+          </SelectItem>
         ))}
       </SelectContent>
     </Select>

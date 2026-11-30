@@ -22862,7 +22862,10 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
         test_result: Annotated[
             str,
             Query(
-                description="Filter: all, has_failures, passed, no_failures (empty = all)"
+                description=(
+                    "Filter: all, has_failures, passed (completed only), "
+                    "no_failures (completed only) (empty = all)"
+                )
             ),
         ] = "",
         submitted_by: Annotated[
