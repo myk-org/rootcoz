@@ -388,3 +388,54 @@ class TestReportsTotalsPassedCountApi:
             "api-v2-blob-col": 5,
             "api-v2-text": 7,
         }
+
+    def test_reports_totals_handles_oversized_digit_strings_and_explicit_zero_skipped(
+        self, _init_db, temp_db_path: Path, client: TestClient
+    ) -> None:
+        """GET /api/reports/totals returns 200 for oversized count strings and explicit skipped_count=0."""
+        huge = "9" * 10000
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                explicit_zero_blob = storage._encode_result_text(
+                    json.dumps(
+                        {
+                            "job_name": "job-zero-skip",
+                            "failures": [],
+                            "skipped_count": 0,
+                            "pad": "x" * 2048,
+                        }
+                    )
+                )
+                assert isinstance(explicit_zero_blob, bytes)
+                async with storage._connect_db() as db:
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-huge-str', 'job-huge', 'completed', ?, 0, 0, 2)",
+                        (json.dumps({"passed_count": huge, "skipped_count": huge}),),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-zero-skip', 'job-zero-skip', 'completed', ?, 0, 3, ?)",
+                        (explicit_zero_blob, storage._RESULTS_DENORM_VERSION),
+                    )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('api-zero-skip', 'stale_skip', 'skipped')"
+                    )
+                    await db.commit()
+
+        asyncio.run(_seed())
+        resp = client.get("/api/reports/totals", params={"limit": 0})
+        assert resp.status_code == 200, resp.text
+        assert {
+            j["job_id"]: (j["passed_count"], j["skipped_count"])
+            for j in resp.json()["jobs"]
+        } == {
+            "api-huge-str": (0, 0),
+            "api-zero-skip": (3, 0),
+        }

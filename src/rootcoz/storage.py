@@ -13550,10 +13550,51 @@ def _extract_positive_count(data: Mapping[str, Any], key: str) -> int:
         return max(0, val)
     if isinstance(val, str):
         stripped = val.strip()
-        if stripped and stripped.isascii() and stripped.isdigit():
-            parsed = int(stripped)
+        if (
+            stripped
+            and len(stripped) <= 18
+            and stripped.isascii()
+            and stripped.isdigit()
+        ):
+            try:
+                parsed = int(stripped)
+            except ValueError:
+                return 0
             return max(0, parsed)
     return 0
+
+
+def _parse_report_page_counts(
+    payloads_by_id: Mapping[str, Any],
+    rj_types_by_id: Mapping[str, str],
+) -> dict[str, tuple[int | None, int | None]]:
+    """Decompress and extract (passed_count, skipped_count) off the event loop.
+
+    Returns ``(parsed_passed, parsed_skipped)`` per ``job_id``:
+    - ``parsed_passed`` is an int for valid inline-TEXT dicts, else ``None``.
+    - ``parsed_skipped`` is an int when explicitly resolved (including ``0`` for
+      corrupt payloads or explicit ``"skipped_count": 0``), or ``None`` only for
+      valid BLOB dicts that omit ``"skipped_count"`` (allowing ``test_entries``
+      fallback).
+    """
+    result: dict[str, tuple[int | None, int | None]] = {}
+    for job_id, raw_payload in payloads_by_id.items():
+        rj_type = rj_types_by_id.get(job_id, "")
+        parsed = parse_result_json_lenient(raw_payload, job_id=job_id)
+        if parsed is None:
+            result[job_id] = (None, 0)
+            continue
+        if rj_type == "text":
+            result[job_id] = (
+                _extract_positive_count(parsed, "passed_count"),
+                _extract_positive_count(parsed, "skipped_count"),
+            )
+            continue
+        if "skipped_count" in parsed and parsed["skipped_count"] is not None:
+            result[job_id] = (None, _extract_positive_count(parsed, "skipped_count"))
+        else:
+            result[job_id] = (None, None)
+    return result
 
 
 async def get_report_totals(
@@ -13640,96 +13681,118 @@ async def get_report_totals(
             ORDER BY r.created_at DESC, r.job_id DESC
         """
 
-        cursor = await db.execute(sql, compiled.params)
-        rows = list(await cursor.fetchall())
+        await db.execute("BEGIN DEFERRED")
+        try:
+            cursor = await db.execute(sql, compiled.params)
+            rows = list(await cursor.fetchall())
 
-        total_jobs = len(rows)
-        total_failures = sum(row["failure_count"] for row in rows)
-        total_reviewed = sum(row["reviewed_count"] for row in rows)
+            total_jobs = len(rows)
+            total_failures = sum(row["failure_count"] for row in rows)
+            total_reviewed = sum(row["reviewed_count"] for row in rows)
 
-        # Slice the page before reading result_json or querying test_entries
-        page_rows = rows[offset : offset + limit] if limit > 0 else rows
+            # Slice the page before querying test_entries or reading result_json
+            page_rows = rows[offset : offset + limit] if limit > 0 else rows
 
-        # Fetch result_json only for non-null rows on the returned page
-        payloads_by_id: dict[str, Any] = {}
-        payload_job_ids = [
-            row["job_id"] for row in page_rows if row["result_json_type"] != "null"
-        ]
-        for start in range(0, len(payload_job_ids), _JOB_ID_QUERY_CHUNK):
-            chunk = payload_job_ids[start : start + _JOB_ID_QUERY_CHUNK]
-            placeholders = ",".join("?" for _ in chunk)
-            p_cursor = await db.execute(
-                f"SELECT job_id, result_json FROM results WHERE job_id IN ({placeholders})",
-                chunk,
-            )
-            for p_row in await p_cursor.fetchall():
-                payloads_by_id[p_row["job_id"]] = p_row["result_json"]
+            # Batched covering-index query over test_entries for BLOB rows on the page
+            blob_ids: list[str] = []
+            pending_passed_ids: set[str] = set()
+            for row in page_rows:
+                if row["result_json_type"] == "blob":
+                    job_id = row["job_id"]
+                    blob_ids.append(job_id)
+                    if (
+                        row["denorm_version"] or 0
+                    ) < TEST_COUNTS_DENORM_VERSION and not (row["passed_count"] or 0):
+                        pending_passed_ids.add(job_id)
 
-        passed_by_id: dict[str, int] = {}
-        skipped_by_id: dict[str, int] = {}
-        need_passed_fallback: set[str] = set()
-        need_skipped_fallback: set[str] = set()
-
-        for row in page_rows:
-            job_id = row["job_id"]
-            rj_type = row["result_json_type"]
-            col_passed = int(row["passed_count"] or 0)
-            parsed: dict[str, Any] | None = None
-            if rj_type in ("text", "blob"):
-                parsed = parse_result_json_lenient(
-                    payloads_by_id.get(job_id), job_id=job_id
-                )
-
-            if rj_type == "text":
-                passed_by_id[job_id] = (
-                    _extract_positive_count(parsed, "passed_count")
-                    if parsed is not None
-                    else col_passed
-                )
-            elif (
-                (row["denorm_version"] or 0) < TEST_COUNTS_DENORM_VERSION
-                and rj_type == "blob"
-                and not col_passed
-            ):
-                need_passed_fallback.add(job_id)
-            else:
-                passed_by_id[job_id] = col_passed
-
-            if rj_type in ("text", "blob") and parsed is not None:
-                skipped = _extract_positive_count(parsed, "skipped_count")
-                if skipped:
-                    skipped_by_id[job_id] = skipped
-                elif rj_type == "blob":
-                    need_skipped_fallback.add(job_id)
-                else:
-                    skipped_by_id[job_id] = 0
-            else:
-                skipped_by_id[job_id] = 0
-
-        fallback_job_ids = [
-            row["job_id"]
-            for row in page_rows
-            if row["job_id"] in need_passed_fallback
-            or row["job_id"] in need_skipped_fallback
-        ]
-        if fallback_job_ids:
             te_counts: dict[tuple[str, str], int] = {}
-            for start in range(0, len(fallback_job_ids), _JOB_ID_QUERY_CHUNK):
-                chunk = fallback_job_ids[start : start + _JOB_ID_QUERY_CHUNK]
+            if blob_ids:
+                status_filter = (
+                    "status IN ('passed', 'skipped')"
+                    if pending_passed_ids
+                    else "status = 'skipped'"
+                )
+                for start in range(0, len(blob_ids), _JOB_ID_QUERY_CHUNK):
+                    chunk = blob_ids[start : start + _JOB_ID_QUERY_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    te_cursor = await db.execute(
+                        f"SELECT job_id, status, COUNT(*) AS cnt FROM test_entries"
+                        f" WHERE job_id IN ({placeholders})"
+                        f" AND {status_filter}"
+                        f" GROUP BY job_id, status",
+                        chunk,
+                    )
+                    for te_row in await te_cursor.fetchall():
+                        te_counts[(te_row["job_id"], te_row["status"])] = int(
+                            te_row["cnt"]
+                        )
+
+            # Determine the minimal set of page rows needing result_json fetched
+            passed_by_id: dict[str, int] = {}
+            payload_job_ids: list[str] = []
+            rj_types_by_id: dict[str, str] = {}
+            for row in page_rows:
+                job_id = row["job_id"]
+                rj_type = row["result_json_type"]
+                col_passed = int(row["passed_count"] or 0)
+                if rj_type == "text":
+                    passed_by_id[job_id] = col_passed
+                    payload_job_ids.append(job_id)
+                    rj_types_by_id[job_id] = rj_type
+                elif rj_type == "blob":
+                    resolved_passed = (
+                        te_counts.get((job_id, "passed"), 0)
+                        if job_id in pending_passed_ids
+                        else col_passed
+                    )
+                    passed_by_id[job_id] = resolved_passed
+                    if (job_id, "skipped") in te_counts or (
+                        row["failure_count"] == 0 and resolved_passed == 0
+                    ):
+                        payload_job_ids.append(job_id)
+                        rj_types_by_id[job_id] = rj_type
+                else:
+                    passed_by_id[job_id] = col_passed
+
+            # Fetch result_json only for the minimal payload_job_ids inside the same snapshot
+            payloads_by_id: dict[str, Any] = {}
+            for start in range(0, len(payload_job_ids), _JOB_ID_QUERY_CHUNK):
+                chunk = payload_job_ids[start : start + _JOB_ID_QUERY_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
-                te_cursor = await db.execute(
-                    f"SELECT job_id, status, COUNT(*) AS cnt FROM test_entries"
-                    f" WHERE job_id IN ({placeholders})"
-                    f" AND status IN ('passed', 'skipped')"
-                    f" GROUP BY job_id, status",
+                p_cursor = await db.execute(
+                    f"SELECT job_id, result_json FROM results WHERE job_id IN ({placeholders})",
                     chunk,
                 )
-                for te_row in await te_cursor.fetchall():
-                    te_counts[(te_row["job_id"], te_row["status"])] = int(te_row["cnt"])
-            for job_id in need_passed_fallback:
-                passed_by_id[job_id] = te_counts.get((job_id, "passed"), 0)
-            for job_id in need_skipped_fallback:
+                for p_row in await p_cursor.fetchall():
+                    payloads_by_id[p_row["job_id"]] = p_row["result_json"]
+        finally:
+            if db.in_transaction:
+                await db.rollback()
+
+    parsed_counts = (
+        await asyncio.to_thread(
+            _parse_report_page_counts, payloads_by_id, rj_types_by_id
+        )
+        if payloads_by_id
+        else {}
+    )
+
+    skipped_by_id: dict[str, int] = {}
+    for row in page_rows:
+        job_id = row["job_id"]
+        rj_type = row["result_json_type"]
+        if job_id in parsed_counts:
+            parsed_passed, parsed_skipped = parsed_counts[job_id]
+            if parsed_passed is not None:
+                passed_by_id[job_id] = parsed_passed
+            if parsed_skipped is not None:
+                skipped_by_id[job_id] = parsed_skipped
+            elif rj_type == "blob":
                 skipped_by_id[job_id] = te_counts.get((job_id, "skipped"), 0)
+            else:
+                skipped_by_id[job_id] = 0
+        else:
+            skipped_by_id[job_id] = 0
 
     paginated = [
         {
@@ -13748,7 +13811,7 @@ async def get_report_totals(
 
     logger.debug(
         f"get_report_totals: total_jobs={total_jobs} page={len(page_rows)} "
-        f"payloads={len(payload_job_ids)} te_fallback={len(fallback_job_ids)}"
+        f"blob_te_checks={len(blob_ids)} payloads={len(payload_job_ids)}"
     )
 
     return {
