@@ -390,6 +390,39 @@ class TestTables:
         _assert_valid_adf(adf)
         assert [len(r["content"]) for r in adf["content"][0]["content"]] == [2, 2, 2]
 
+    def test_table_escaped_brackets_in_wiki_link_labels_do_not_split(self) -> None:
+        md = (
+            "| Link | Status |\n"
+            "| --- | --- |\n"
+            r"| [a\[b|https://example.com] | ok |"
+            "\n"
+            r"| [a\]b|https://example.com] | ok |"
+        )
+        wiki = text_to_jira_wiki(md)
+        assert wiki == (
+            "|| Link || Status ||\n"
+            r"| [a\[b|https://example.com] | ok |"
+            "\n"
+            r"| [a\]b|https://example.com] | ok |"
+        )
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        tbl = adf["content"][0]
+        assert [len(r["content"]) for r in tbl["content"]] == [2, 2, 2]
+        row1_link = tbl["content"][1]["content"][0]["content"][0]["content"][0]
+        assert row1_link == {
+            "type": "text",
+            "text": "a[b",
+            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
+        }
+        row2_link = tbl["content"][2]["content"][0]["content"][0]["content"][0]
+        assert row2_link == {
+            "type": "text",
+            "text": "a]b",
+            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
+        }
+
     def test_ragged_table_rows_are_padded_uniformly(self) -> None:
         md = "| H1 | H2 |\n| --- | --- |\n| only1 |\n| a | b | c |"
         adf = text_to_adf(md)
@@ -456,6 +489,95 @@ class TestLists:
         assert max_stars == 8
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
+
+    def test_multiline_bullet_list_item_stays_single_list(self) -> None:
+        md = "- First item\n  continued explanation\n- Second item"
+        assert (
+            text_to_jira_wiki(md) == "* First item continued explanation\n* Second item"
+        )
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert len(adf["content"]) == 1
+        bl = adf["content"][0]
+        assert bl["type"] == "bulletList"
+        assert len(bl["content"]) == 2
+        assert bl["content"][0]["content"] == [
+            {
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "First item"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "continued explanation"},
+                ],
+            }
+        ]
+        assert bl["content"][1]["content"] == [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Second item"}]}
+        ]
+
+    def test_multiline_ordered_and_nested_list_items(self) -> None:
+        md = (
+            "1. First step\n"
+            "   extra detail\n"
+            "   - Nested bullet\n"
+            "     nested continuation\n"
+            "2. Second step"
+        )
+        assert text_to_jira_wiki(md) == (
+            "# First step extra detail\n"
+            "#* Nested bullet nested continuation\n"
+            "# Second step"
+        )
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert len(adf["content"]) == 1
+        ol = adf["content"][0]
+        assert ol["type"] == "orderedList"
+        assert len(ol["content"]) == 2
+        assert ol["content"][0]["content"][0]["content"] == [
+            {"type": "text", "text": "First step"},
+            {"type": "hardBreak"},
+            {"type": "text", "text": "extra detail"},
+        ]
+        nested_bl = ol["content"][0]["content"][1]
+        assert nested_bl["type"] == "bulletList"
+        assert nested_bl["content"][0]["content"][0]["content"] == [
+            {"type": "text", "text": "Nested bullet"},
+            {"type": "hardBreak"},
+            {"type": "text", "text": "nested continuation"},
+        ]
+
+    def test_non_indented_paragraph_and_indented_block_interrupts_end_list(
+        self,
+    ) -> None:
+        md_para = "- Item one\nTrailing paragraph"
+        assert text_to_jira_wiki(md_para) == "* Item one\n\nTrailing paragraph"
+        adf_para = text_to_adf(md_para)
+        _assert_valid_adf(adf_para)
+        assert [b["type"] for b in adf_para["content"]] == ["bulletList", "paragraph"]
+
+        md_code = "- Item one\n  ```python\n  x = 1\n  ```\n- Item two"
+        adf_code = text_to_adf(md_code)
+        _assert_valid_adf(adf_code)
+        assert [b["type"] for b in adf_code["content"]] == [
+            "bulletList",
+            "codeBlock",
+            "bulletList",
+        ]
+        assert adf_code["content"][0]["content"][0]["content"][0]["content"] == [
+            {"type": "text", "text": "Item one"}
+        ]
+
+        md_heading = "- Item one\n  ## Subheading"
+        adf_heading = text_to_adf(md_heading)
+        _assert_valid_adf(adf_heading)
+        assert len(adf_heading["content"]) == 2
+        assert adf_heading["content"][0]["type"] == "bulletList"
+        assert adf_heading["content"][0]["content"][0]["content"][0]["content"] == [
+            {"type": "text", "text": "Item one"}
+        ]
 
 
 class TestBlockquotes:
@@ -673,3 +795,25 @@ class TestAdversarialPerformance:
         assert elapsed < 0.5, f"Too slow ({elapsed:.3f}s) for adversarial payload"
         assert isinstance(wiki, str)
         _assert_valid_adf(adf)
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            "| " + "{{a" * 5000 + "}} | ok |",
+            "| " + " ".join("`" * k + "x" for k in range(1, 200)) + " | ok |",
+            "| " + "[a" * 5000 + " | ok |",
+            "| " + r"\[" * 5000 + "[ | ok |",
+            "| " + "[a](x[a]()" * 2000 + " | ok |",
+        ],
+    )
+    def test_adversarial_table_rows_stay_linear(self, row: str) -> None:
+        md = f"| Col1 | Col2 |\n| --- | --- |\n{row}"
+        t0 = time.monotonic()
+        wiki = text_to_jira_wiki(md)
+        adf = text_to_adf(md)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, f"Too slow ({elapsed:.3f}s) for adversarial table row"
+        assert isinstance(wiki, str)
+        _assert_valid_adf(adf)
+        assert adf["content"][0]["type"] == "table"
+        assert len(adf["content"][0]["content"][1]["content"]) == 2

@@ -89,7 +89,7 @@ class Table:
 
 @dataclass(frozen=True, slots=True)
 class ListItem:
-    inlines: tuple[Inline, ...]
+    lines: tuple[tuple[Inline, ...], ...]
     children: tuple[ListBlock, ...] = ()
 
 
@@ -311,6 +311,9 @@ def _has_unescaped_suffix(text: str, suffix: str) -> bool:
     return backslashes % 2 == 0
 
 
+_IPV6_CHARS = frozenset("0123456789abcdefABCDEF:.%")
+
+
 def _split_table_cells(line: str, *, wiki_header: bool = False) -> list[str]:
     """Split a Markdown or Jira wiki table row in linear time.
 
@@ -328,13 +331,42 @@ def _split_table_cells(line: str, *, wiki_header: bool = False) -> list[str]:
         if _has_unescaped_suffix(s, "|"):
             s = s[:-1]
 
+    n = len(s)
+
+    # Pre-index backtick runs once so matching any backtick-run length is O(1) amortized.
+    tick_runs: dict[int, list[tuple[int, int]]] = {}
+    if "`" in s:
+        p = 0
+        while p < n:
+            if s[p] == "`":
+                q = p + 1
+                while q < n and s[q] == "`":
+                    q += 1
+                tick_runs.setdefault(q - p, []).append((p, q))
+                p = q
+            else:
+                p += 1
+    tick_cursors: dict[int, int] = {}
+
+    # Pre-match non-whitespace balanced (...) destinations for Markdown links in O(n).
+    paren_match: dict[int, int] = {}
+    if "](" in s:
+        paren_stack: list[int] = []
+        for idx, c in enumerate(s):
+            if c == "(":
+                paren_stack.append(idx)
+            elif c == ")":
+                if paren_stack:
+                    paren_match[paren_stack.pop()] = idx
+            elif c.isspace():
+                paren_stack.clear()
+
     cells: list[str] = []
     buf: list[str] = []
     i = 0
-    n = len(s)
-    failed_tick_lens: set[int] = set()
     no_more_wiki_mono = False
-    next_close_bracket = s.find("]")
+    no_more_links = False
+    link_skip_until = 0
 
     while i < n:
         ch = s[i]
@@ -347,29 +379,21 @@ def _split_table_cells(line: str, *, wiki_header: bool = False) -> list[str]:
 
         # Backtick code span (exact matching tick count)
         if ch == "`":
-            j = i
+            j = i + 1
             while j < n and s[j] == "`":
                 j += 1
             tick_len = j - i
-            if tick_len not in failed_tick_lens:
-                k = j
-                close_pos = -1
-                while k < n:
-                    if s[k] == "`":
-                        m = k
-                        while m < n and s[m] == "`":
-                            m += 1
-                        if m - k == tick_len:
-                            close_pos = m
-                            break
-                        k = m
-                    else:
-                        k += 1
-                if close_pos != -1:
-                    buf.append(s[i:close_pos])
-                    i = close_pos
-                    continue
-                failed_tick_lens.add(tick_len)
+            runs = tick_runs[tick_len]
+            cur = tick_cursors.get(tick_len, 0)
+            while cur < len(runs) and runs[cur][0] <= i:
+                cur += 1
+            if cur < len(runs):
+                close_end = runs[cur][1]
+                tick_cursors[tick_len] = cur + 1
+                buf.append(s[i:close_end])
+                i = close_end
+                continue
+            tick_cursors[tick_len] = cur
             buf.append(s[i:j])
             i = j
             continue
@@ -392,46 +416,58 @@ def _split_table_cells(line: str, *, wiki_header: bool = False) -> list[str]:
                 buf.append(s[i:close_pos])
                 i = close_pos
                 continue
-            if s.find("}}", i + 2) == -1:
+            if k >= n:
                 no_more_wiki_mono = True
             buf.append("{{")
             i += 2
             continue
 
         # Link [text|url] or [text](url) (allowing one IPv6 [...] inside URL)
-        if ch == "[" and next_close_bracket != -1:
-            while next_close_bracket != -1 and next_close_bracket <= i:
-                next_close_bracket = s.find("]", next_close_bracket + 1)
-            if next_close_bracket != -1:
-                close_pos = next_close_bracket
-                inner = s[i + 1 : close_pos]
-                if "[" in inner:
-                    nested_open = inner.find("[")
-                    after_nested = s.find("]", close_pos + 1)
-                    if (
-                        after_nested != -1
-                        and "[" not in inner[nested_open + 1 :]
-                        and "[" not in s[close_pos + 1 : after_nested]
-                    ):
-                        close_pos = after_nested
-                        inner = ""  # valid single nested IPv6 bracket pair
-                if "[" not in inner:
-                    end = close_pos + 1
-                    # Also cover Markdown link destination (...) if immediately following
-                    if end < n and s[end] == "(":
-                        p = end + 1
-                        paren_depth = 1
-                        while p < n and paren_depth > 0 and not s[p].isspace():
-                            if s[p] == "(":
-                                paren_depth += 1
-                            elif s[p] == ")":
-                                paren_depth -= 1
-                            p += 1
-                        if paren_depth == 0:
-                            end = p
-                    buf.append(s[i:end])
-                    i = end
+        if ch == "[" and not no_more_links and i >= link_skip_until:
+            k = i + 1
+            in_url = False
+            used_ipv6 = False
+            close_pos = -1
+            aborted = False
+            while k < n:
+                ck = s[k]
+                if ck == "\\" and k + 1 < n:
+                    k += 2
                     continue
+                if ck == "]":
+                    close_pos = k
+                    break
+                if ck == "[":
+                    if in_url and not used_ipv6:
+                        m = k + 1
+                        while m < n and s[m] in _IPV6_CHARS:
+                            m += 1
+                        if m > k + 1 and m < n and s[m] == "]":
+                            used_ipv6 = True
+                            k = m + 1
+                            continue
+                    aborted = True
+                    break
+                if not in_url:
+                    if ck == "|":
+                        in_url = True
+                    elif ck == ":" and s[k : k + 3] == "://":
+                        in_url = True
+                        k += 3
+                        continue
+                k += 1
+
+            if close_pos != -1:
+                end = close_pos + 1
+                if end < n and s[end] == "(" and end in paren_match:
+                    end = paren_match[end] + 1
+                buf.append(s[i:end])
+                i = end
+                continue
+            if not aborted:
+                no_more_links = True
+            elif not used_ipv6:
+                link_skip_until = k
 
         # Cell delimiter
         if wiki_header:
@@ -492,7 +528,7 @@ def _build_table(header_cells: list[str], raw_rows: list[list[str]]) -> Table:
 
 @dataclass
 class _MutableListItem:
-    inlines: tuple[Inline, ...]
+    lines: list[tuple[Inline, ...]]
     children: list[_ListFrame]
 
 
@@ -522,7 +558,7 @@ def _freeze_list_frame(frame: _ListFrame) -> ListBlock:
         ordered=frame.ordered,
         items=tuple(
             ListItem(
-                inlines=item.inlines,
+                lines=tuple(item.lines),
                 children=tuple(_freeze_list_frame(c) for c in item.children),
             )
             for item in frame.items
@@ -530,12 +566,17 @@ def _freeze_list_frame(frame: _ListFrame) -> ListBlock:
     )
 
 
-def _parse_list_lines(items_spec: list[tuple[int, bool, str]]) -> list[ListBlock]:
+def _parse_list_lines(
+    items_spec: list[tuple[int, bool, list[str]]],
+) -> list[ListBlock]:
     top_blocks: list[_ListFrame] = []
     stack: list[_ListFrame] = []
 
-    for indent, ordered, content in items_spec:
-        item = _MutableListItem(inlines=_parse_inlines(content), children=[])
+    for indent, ordered, content_lines in items_spec:
+        item = _MutableListItem(
+            lines=[_parse_inlines(ln) for ln in content_lines],
+            children=[],
+        )
         if not stack:
             frame = _ListFrame(indent=indent, ordered=ordered, items=[item])
             top_blocks.append(frame)
@@ -607,6 +648,15 @@ def _match_heading(line: str) -> Heading | None:
         return Heading(level=int(m_wiki.group(1)), inlines=inlines) if inlines else None
 
     return None
+
+
+def _is_md_table_start(lines: list[str], idx: int) -> bool:
+    if "|" not in lines[idx] or idx + 1 >= len(lines):
+        return False
+    delim_cells = _is_md_table_delimiter(lines[idx + 1])
+    if delim_cells is None:
+        return False
+    return len(_split_table_cells(lines[idx], wiki_header=False)) == len(delim_cells)
 
 
 def _is_block_interrupt(line: str) -> bool:
@@ -792,11 +842,28 @@ def _parse_blocks(lines: list[str], *, quote_depth: int = 0) -> tuple[Block, ...
         first_list = _match_list_line(line)
         if first_list is not None:
             _flush_para()
-            list_specs: list[tuple[int, bool, str]] = [first_list]
+            list_specs: list[tuple[int, bool, list[str]]] = [
+                (first_list[0], first_list[1], [first_list[2]])
+            ]
             i += 1
-            while i < n and (nxt := _match_list_line(lines[i])) is not None:
-                list_specs.append(nxt)
-                i += 1
+            while i < n:
+                nxt = _match_list_line(lines[i])
+                if nxt is not None:
+                    list_specs.append((nxt[0], nxt[1], [nxt[2]]))
+                    i += 1
+                    continue
+                cur_line = lines[i]
+                if (
+                    cur_line
+                    and cur_line[0] in (" ", "\t")
+                    and cur_line.strip()
+                    and not _is_block_interrupt(cur_line.lstrip())
+                    and not _is_md_table_start(lines, i)
+                ):
+                    list_specs[-1][2].append(cur_line.strip())
+                    i += 1
+                    continue
+                break
             blocks.extend(_parse_list_lines(list_specs))
             continue
 
@@ -937,7 +1004,10 @@ def _render_wiki_list(block: ListBlock, prefix: str = "") -> list[str]:
     cur_prefix = prefix + marker
     lines: list[str] = []
     for item in block.items:
-        lines.append(f"{cur_prefix} {_render_wiki_inlines(item.inlines)}")
+        rendered = " ".join(
+            part for ln in item.lines if (part := _render_wiki_inlines(ln))
+        )
+        lines.append(f"{cur_prefix} {rendered}")
         for child in item.children:
             lines.extend(_render_wiki_list(child, cur_prefix))
     return lines
@@ -1122,13 +1192,17 @@ def _render_adf_inlines(inlines: tuple[Inline, ...]) -> list[dict[str, Any]]:
     return nodes
 
 
-def _render_adf_paragraph(block: Paragraph) -> dict[str, Any]:
+def _render_adf_lines(lines: tuple[tuple[Inline, ...], ...]) -> list[dict[str, Any]]:
     content: list[dict[str, Any]] = []
-    for idx, line_inlines in enumerate(block.lines):
+    for idx, line_inlines in enumerate(lines):
         if idx > 0:
             content.append({"type": "hardBreak"})
         content.extend(_render_adf_inlines(line_inlines))
-    return {"type": "paragraph", "content": content}
+    return content
+
+
+def _render_adf_paragraph(block: Paragraph) -> dict[str, Any]:
+    return {"type": "paragraph", "content": _render_adf_lines(block.lines)}
 
 
 def _render_adf_code_block(block: CodeBlock) -> dict[str, Any]:
@@ -1148,7 +1222,7 @@ def _render_adf_list(block: ListBlock) -> dict[str, Any]:
             {
                 "type": "listItem",
                 "content": [
-                    {"type": "paragraph", "content": _render_adf_inlines(item.inlines)},
+                    {"type": "paragraph", "content": _render_adf_lines(item.lines)},
                     *(_render_adf_list(child) for child in item.children),
                 ],
             }
