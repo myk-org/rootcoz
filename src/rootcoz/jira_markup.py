@@ -90,7 +90,7 @@ class Table:
 @dataclass(frozen=True, slots=True)
 class ListItem:
     lines: tuple[tuple[Inline, ...], ...]
-    children: tuple[ListBlock, ...] = ()
+    children: tuple[ListBlock | Paragraph, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,9 +527,15 @@ def _build_table(header_cells: list[str], raw_rows: list[list[str]]) -> Table:
 
 
 @dataclass
-class _MutableListItem:
+class _MutableParagraph:
     lines: list[tuple[Inline, ...]]
-    children: list[_ListFrame]
+
+
+@dataclass
+class _MutableListItem:
+    content_indent: int
+    lines: list[tuple[Inline, ...]]
+    children: list[_ListFrame | _MutableParagraph]
 
 
 @dataclass
@@ -539,17 +545,25 @@ class _ListFrame:
     items: list[_MutableListItem]
 
 
-def _match_list_line(line: str) -> tuple[int, bool, str] | None:
+def _indent_width(line: str) -> int:
+    ws_len = len(line) - len(line.lstrip(" \t"))
+    return len(line[:ws_len].replace("\t", "  "))
+
+
+def _match_list_line(line: str) -> tuple[int, int, bool, str] | None:
     if _HR_RE.match(line):
         return None
     if (m_wiki := _WIKI_BULLET_RE.match(line)) is not None:
-        return ((len(m_wiki.group(1)) - 1) * 2, False, m_wiki.group(2))
+        marker_indent = (len(m_wiki.group(1)) - 1) * 2
+        return (marker_indent, marker_indent + 2, False, m_wiki.group(2))
     if (m_md := _MD_BULLET_RE.match(line)) is not None:
-        indent = len(m_md.group(1).replace("\t", "  "))
-        return (indent, False, m_md.group(2))
+        marker_indent = len(m_md.group(1).replace("\t", "  "))
+        content_indent = len(line[: m_md.start(2)].replace("\t", "  "))
+        return (marker_indent, content_indent, False, m_md.group(2))
     if (m_ord := _MD_ORDERED_RE.match(line)) is not None:
-        indent = len(m_ord.group(1).replace("\t", "  "))
-        return (indent, True, m_ord.group(2))
+        marker_indent = len(m_ord.group(1).replace("\t", "  "))
+        content_indent = len(line[: m_ord.start(2)].replace("\t", "  "))
+        return (marker_indent, content_indent, True, m_ord.group(2))
     return None
 
 
@@ -559,29 +573,37 @@ def _freeze_list_frame(frame: _ListFrame) -> ListBlock:
         items=tuple(
             ListItem(
                 lines=tuple(item.lines),
-                children=tuple(_freeze_list_frame(c) for c in item.children),
+                children=tuple(
+                    Paragraph(lines=tuple(c.lines))
+                    if isinstance(c, _MutableParagraph)
+                    else _freeze_list_frame(c)
+                    for c in item.children
+                ),
             )
             for item in frame.items
         ),
     )
 
 
-def _parse_list_lines(
-    items_spec: list[tuple[int, bool, list[str]]],
-) -> list[ListBlock]:
+def _parse_list_block(
+    lines: list[str],
+    start: int,
+    first: tuple[int, int, bool, str],
+) -> tuple[list[ListBlock], int]:
     top_blocks: list[_ListFrame] = []
     stack: list[_ListFrame] = []
 
-    for indent, ordered, content_lines in items_spec:
+    def _add_item(indent: int, content_indent: int, ordered: bool, text: str) -> None:
         item = _MutableListItem(
-            lines=[_parse_inlines(ln) for ln in content_lines],
+            content_indent=content_indent,
+            lines=[_parse_inlines(text)],
             children=[],
         )
         if not stack:
             frame = _ListFrame(indent=indent, ordered=ordered, items=[item])
             top_blocks.append(frame)
             stack.append(frame)
-            continue
+            return
 
         if indent > stack[-1].indent:
             if len(stack) < _MAX_LIST_DEPTH:
@@ -598,7 +620,7 @@ def _parse_list_lines(
                 else:
                     top_blocks.append(sibling)
                 stack.append(sibling)
-            continue
+            return
 
         while len(stack) > 1 and indent < stack[-1].indent:
             stack.pop()
@@ -607,7 +629,7 @@ def _parse_list_lines(
             child = _ListFrame(indent=indent, ordered=ordered, items=[item])
             stack[-1].items[-1].children.append(child)
             stack.append(child)
-            continue
+            return
 
         if len(stack) == 1 and indent < stack[0].indent:
             stack[0].indent = indent
@@ -623,7 +645,61 @@ def _parse_list_lines(
                 top_blocks.append(sibling)
             stack.append(sibling)
 
-    return [_freeze_list_frame(frame) for frame in top_blocks]
+    def _add_continuation(cont_indent: int, text: str) -> bool:
+        target_idx = next(
+            (
+                idx
+                for idx in range(len(stack) - 1, -1, -1)
+                if stack[idx].items[-1].content_indent <= cont_indent
+            ),
+            None,
+        )
+        if target_idx is None:
+            target_idx = next(
+                (
+                    idx
+                    for idx in range(len(stack) - 1, -1, -1)
+                    if stack[idx].indent < cont_indent
+                ),
+                None,
+            )
+        if target_idx is None:
+            return False
+
+        del stack[target_idx + 1 :]
+        target = stack[target_idx].items[-1]
+        inlines = _parse_inlines(text)
+        if not target.children:
+            target.lines.append(inlines)
+        elif isinstance(target.children[-1], _MutableParagraph):
+            target.children[-1].lines.append(inlines)
+        else:
+            target.children.append(_MutableParagraph(lines=[inlines]))
+        return True
+
+    _add_item(*first)
+    i = start + 1
+    n = len(lines)
+    while i < n:
+        nxt = _match_list_line(lines[i])
+        if nxt is not None:
+            _add_item(*nxt)
+            i += 1
+            continue
+        cur_line = lines[i]
+        if (
+            cur_line
+            and cur_line[0] in (" ", "\t")
+            and cur_line.strip()
+            and not _is_block_interrupt(cur_line.lstrip())
+            and not _is_md_table_start(lines, i)
+            and _add_continuation(_indent_width(cur_line), cur_line.strip())
+        ):
+            i += 1
+            continue
+        break
+
+    return [_freeze_list_frame(frame) for frame in top_blocks], i
 
 
 # ---------------------------------------------------------------------------
@@ -842,29 +918,8 @@ def _parse_blocks(lines: list[str], *, quote_depth: int = 0) -> tuple[Block, ...
         first_list = _match_list_line(line)
         if first_list is not None:
             _flush_para()
-            list_specs: list[tuple[int, bool, list[str]]] = [
-                (first_list[0], first_list[1], [first_list[2]])
-            ]
-            i += 1
-            while i < n:
-                nxt = _match_list_line(lines[i])
-                if nxt is not None:
-                    list_specs.append((nxt[0], nxt[1], [nxt[2]]))
-                    i += 1
-                    continue
-                cur_line = lines[i]
-                if (
-                    cur_line
-                    and cur_line[0] in (" ", "\t")
-                    and cur_line.strip()
-                    and not _is_block_interrupt(cur_line.lstrip())
-                    and not _is_md_table_start(lines, i)
-                ):
-                    list_specs[-1][2].append(cur_line.strip())
-                    i += 1
-                    continue
-                break
-            blocks.extend(_parse_list_lines(list_specs))
+            list_blocks, i = _parse_list_block(lines, i, first_list)
+            blocks.extend(list_blocks)
             continue
 
         # 8. Plain paragraph line
@@ -1004,12 +1059,22 @@ def _render_wiki_list(block: ListBlock, prefix: str = "") -> list[str]:
     cur_prefix = prefix + marker
     lines: list[str] = []
     for item in block.items:
+        # Jira wiki v2 cannot emit an un-prefixed paragraph mid-list without
+        # splitting the list, so trailing Paragraph children fold onto the
+        # owning item's line while sublists render beneath it.
+        item_lines = list(item.lines)
+        sublists: list[ListBlock] = []
+        for child in item.children:
+            if isinstance(child, Paragraph):
+                item_lines.extend(child.lines)
+            else:
+                sublists.append(child)
         rendered = " ".join(
-            part for ln in item.lines if (part := _render_wiki_inlines(ln))
+            part for ln in item_lines if (part := _render_wiki_inlines(ln))
         )
         lines.append(f"{cur_prefix} {rendered}")
-        for child in item.children:
-            lines.extend(_render_wiki_list(child, cur_prefix))
+        for sublist in sublists:
+            lines.extend(_render_wiki_list(sublist, cur_prefix))
     return lines
 
 
@@ -1223,7 +1288,12 @@ def _render_adf_list(block: ListBlock) -> dict[str, Any]:
                 "type": "listItem",
                 "content": [
                     {"type": "paragraph", "content": _render_adf_lines(item.lines)},
-                    *(_render_adf_list(child) for child in item.children),
+                    *(
+                        _render_adf_paragraph(child)
+                        if isinstance(child, Paragraph)
+                        else _render_adf_list(child)
+                        for child in item.children
+                    ),
                 ],
             }
             for item in block.items

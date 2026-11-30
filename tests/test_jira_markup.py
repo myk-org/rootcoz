@@ -579,6 +579,113 @@ class TestLists:
             {"type": "text", "text": "Item one"}
         ]
 
+    def test_nested_list_parent_continuation_attaches_to_parent(self) -> None:
+        md = (
+            "- parent\n"
+            "  - child\n"
+            "    child continuation\n"
+            "  parent continuation\n"
+            "- second"
+        )
+        assert text_to_jira_wiki(md) == (
+            "* parent parent continuation\n** child child continuation\n* second"
+        )
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert len(adf["content"]) == 1
+        bl = adf["content"][0]
+        assert bl["type"] == "bulletList"
+        assert len(bl["content"]) == 2
+
+        parent_content = bl["content"][0]["content"]
+        assert [node["type"] for node in parent_content] == [
+            "paragraph",
+            "bulletList",
+            "paragraph",
+        ]
+        assert parent_content[0]["content"] == [{"type": "text", "text": "parent"}]
+        assert parent_content[1]["content"] == [
+            {
+                "type": "listItem",
+                "content": [
+                    {
+                        "type": "paragraph",
+                        "content": [
+                            {"type": "text", "text": "child"},
+                            {"type": "hardBreak"},
+                            {"type": "text", "text": "child continuation"},
+                        ],
+                    }
+                ],
+            }
+        ]
+        assert parent_content[2]["content"] == [
+            {"type": "text", "text": "parent continuation"}
+        ]
+        assert bl["content"][1]["content"] == [
+            {"type": "paragraph", "content": [{"type": "text", "text": "second"}]}
+        ]
+
+    def test_three_level_nesting_continuation_jumps_back_to_middle_level(self) -> None:
+        md = "- L1\n  - L2\n    - L3\n    L2 note"
+        assert text_to_jira_wiki(md) == "* L1\n** L2 L2 note\n*** L3"
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert len(adf["content"]) == 1
+        l1_content = adf["content"][0]["content"][0]["content"]
+        assert [node["type"] for node in l1_content] == ["paragraph", "bulletList"]
+        l2_content = l1_content[1]["content"][0]["content"]
+        assert [node["type"] for node in l2_content] == [
+            "paragraph",
+            "bulletList",
+            "paragraph",
+        ]
+        assert l2_content[0]["content"] == [{"type": "text", "text": "L2"}]
+        assert l2_content[1]["content"][0]["content"] == [
+            {"type": "paragraph", "content": [{"type": "text", "text": "L3"}]}
+        ]
+        assert l2_content[2]["content"] == [{"type": "text", "text": "L2 note"}]
+
+    def test_indented_first_item_less_indented_line_ends_list(self) -> None:
+        md = "    - deep item\n  less indented"
+        assert text_to_jira_wiki(md) == "* deep item\n\n  less indented"
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert [b["type"] for b in adf["content"]] == ["bulletList", "paragraph"]
+        assert adf["content"][0]["content"][0]["content"] == [
+            {"type": "paragraph", "content": [{"type": "text", "text": "deep item"}]}
+        ]
+        assert adf["content"][1]["content"] == [
+            {"type": "text", "text": "  less indented"}
+        ]
+
+    def test_lazy_single_space_continuation_attaches_to_top_item(self) -> None:
+        md = "- first\n continued\n- second"
+        assert text_to_jira_wiki(md) == "* first continued\n* second"
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert len(adf["content"]) == 1
+        bl = adf["content"][0]
+        assert bl["type"] == "bulletList"
+        assert len(bl["content"]) == 2
+        assert bl["content"][0]["content"] == [
+            {
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "first"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "continued"},
+                ],
+            }
+        ]
+        assert bl["content"][1]["content"] == [
+            {"type": "paragraph", "content": [{"type": "text", "text": "second"}]}
+        ]
+
 
 class TestBlockquotes:
     def test_markdown_and_wiki_blockquotes(self) -> None:
