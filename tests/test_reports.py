@@ -747,7 +747,7 @@ class TestReportTotalsPassedCount:
                     (blob_payload,),
                 )
 
-                # 4. Valid inline-TEXT result_json (denorm_version=2, {"passed_count": 7}) -> 7
+                # 4a. Valid inline-TEXT result_json (denorm_version=2, {"passed_count": 7}) -> 7
                 await conn.execute(
                     "INSERT INTO results"
                     " (job_id, job_name, status, result_json, failure_count,"
@@ -755,27 +755,49 @@ class TestReportTotalsPassedCount:
                     " VALUES ('shape-v2-text', 'j4', 'completed', ?, 0, 0, 2)",
                     (json.dumps({"passed_count": 7}),),
                 )
+                # 4b. Valid inline-TEXT with trimmed digit-only string -> 9
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-v2-text-str', 'j4b', 'completed', ?, 0, 0, 2)",
+                    (json.dumps({"passed_count": " 9 "}),),
+                )
+                # 4c. Valid inline-TEXT with bool passed_count -> 0 (not int in JSON)
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-bool-text', 'j4c', 'completed', ?, 0, 6, 2)",
+                    (json.dumps({"passed_count": True}),),
+                )
 
-                # 5a. Invalid TEXT "{bad" -> 0
+                # 5a. Invalid TEXT "{bad" -> falls back to r.passed_count (0 / 6)
                 await conn.execute(
                     "INSERT INTO results"
                     " (job_id, job_name, status, result_json, failure_count,"
                     " passed_count, denorm_version)"
                     " VALUES ('shape-bad-text', 'j5a', 'completed', '{bad', 0, 0, 2)"
                 )
-                # 5b. Non-object TEXT "[1,2]" -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('shape-bad-text-col', 'j5a2', 'completed', '{bad', 0, 6, 2)"
+                )
+                # 5b. Non-object TEXT "[1,2]" -> falls back to r.passed_count
                 await conn.execute(
                     "INSERT INTO results"
                     " (job_id, job_name, status, result_json, failure_count,"
                     " passed_count, denorm_version)"
                     " VALUES ('shape-array-text', 'j5b', 'completed', '[1,2]', 0, 0, 2)"
                 )
-                # 5c. Negative passed_count in TEXT -> 0
+                # 5c. Negative passed_count in TEXT -> 0 (valid object wins over column)
                 await conn.execute(
                     "INSERT INTO results"
                     " (job_id, job_name, status, result_json, failure_count,"
                     " passed_count, denorm_version)"
-                    " VALUES ('shape-neg-text', 'j5c', 'completed', ?, 0, 0, 2)",
+                    " VALUES ('shape-neg-text', 'j5c', 'completed', ?, 0, 8, 2)",
                     (json.dumps({"passed_count": -3}),),
                 )
                 # 5d. NULL result_json (denorm_version=2, passed_count=0) with stale test_entries -> 0
@@ -798,46 +820,295 @@ class TestReportTotalsPassedCount:
                 "shape-v2-blob-entries": 3,
                 "shape-v2-blob-col": 5,
                 "shape-v2-text": 7,
+                "shape-v2-text-str": 9,
+                "shape-bool-text": 0,
                 "shape-bad-text": 0,
+                "shape-bad-text-col": 6,
                 "shape-array-text": 0,
                 "shape-neg-text": 0,
                 "shape-null-stale": 0,
             }
+            # shape-v2-blob-entries also has 1 skipped test_entry
+            skipped_by_id = {
+                job["job_id"]: job["skipped_count"] for job in totals["jobs"]
+            }
+            assert skipped_by_id["shape-v2-blob-entries"] == 1
+            assert skipped_by_id["shape-null-stale"] == 0
 
     @pytest.mark.asyncio
-    async def test_get_report_totals_query_plan_has_no_materialize_or_scan_test_entries(
+    async def test_skipped_count_for_skipped_only_and_edge_rows(
         self, setup_test_db: Path
     ) -> None:
-        """get_report_totals uses a lazy correlated subquery — zero MATERIALIZE/SCAN test_entries."""
-        captured_queries: list[tuple[str, Any]] = []
+        """get_report_totals returns skipped_count from JSON or test_entries without leaking stale rows."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            blob_with_skipped = storage._encode_result_text(
+                json.dumps(
+                    {
+                        "job_name": "skip-blob-json",
+                        "failures": [],
+                        "skipped_count": 4,
+                        "pad": "x" * 2048,
+                    }
+                )
+            )
+            blob_without_skipped = storage._encode_result_text(
+                json.dumps(
+                    {
+                        "job_name": "skip-blob-te",
+                        "failures": [],
+                        "pad": "x" * 2048,
+                    }
+                )
+            )
+            assert isinstance(blob_with_skipped, bytes)
+            assert isinstance(blob_without_skipped, bytes)
+
+            async with storage._connect_db() as conn:
+                # 1. Skipped-only BLOB with skipped_count in result_json -> 4
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('skip-blob-json', 'j1', 'completed', ?, 0, 0, ?)",
+                    (blob_with_skipped, storage._RESULTS_DENORM_VERSION),
+                )
+                # 2. Skipped-only BLOB missing skipped_count -> falls back to test_entries (3)
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('skip-blob-te', 'j2', 'completed', ?, 0, 0, ?)",
+                    (blob_without_skipped, storage._RESULTS_DENORM_VERSION),
+                )
+                for idx in range(3):
+                    await conn.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('skip-blob-te', ?, 'skipped')",
+                        (f"t_skip_{idx}",),
+                    )
+                # 3. Skipped-only TEXT with int skipped_count -> 5
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('skip-text-int', 'j3', 'completed', ?, 0, 0, 2)",
+                    (json.dumps({"skipped_count": 5}),),
+                )
+                # 4. Skipped-only TEXT with trimmed digit string -> 2
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('skip-text-str', 'j4', 'completed', ?, 0, 0, 2)",
+                    (json.dumps({"skipped_count": " 2 "}),),
+                )
+                # 5. NULL result_json with stale skipped test_entries -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('skip-null-stale', 'j5', 'completed', NULL, 0, 0, 2)"
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries (job_id, test_name, status)"
+                    " VALUES ('skip-null-stale', 'stale_skip', 'skipped')"
+                )
+                # 6. Malformed BLOB with stale skipped test_entries -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('skip-bad-blob', 'j6', 'completed', ?, 0, 0, ?)",
+                    (b"{not-valid-json", storage._RESULTS_DENORM_VERSION),
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries (job_id, test_name, status)"
+                    " VALUES ('skip-bad-blob', 'stale_skip', 'skipped')"
+                )
+                # 7. Malformed TEXT with stale skipped test_entries -> 0
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('skip-bad-text', 'j7', 'completed', '{bad', 0, 0, 2)"
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries (job_id, test_name, status)"
+                    " VALUES ('skip-bad-text', 'stale_skip', 'skipped')"
+                )
+                await conn.commit()
+
+            totals = await storage.get_report_totals(limit=0)
+            by_id = {
+                job["job_id"]: (
+                    job["failure_count"],
+                    job["passed_count"],
+                    job["skipped_count"],
+                )
+                for job in totals["jobs"]
+            }
+            assert by_id == {
+                "skip-blob-json": (0, 0, 4),
+                "skip-blob-te": (0, 0, 3),
+                "skip-text-int": (0, 0, 5),
+                "skip-text-str": (0, 0, 2),
+                "skip-null-stale": (0, 0, 0),
+                "skip-bad-blob": (0, 0, 0),
+                "skip-bad-text": (0, 0, 0),
+            }
+
+    @pytest.mark.asyncio
+    async def test_get_report_totals_paginates_before_test_entries_and_payloads(
+        self, setup_test_db: Path
+    ) -> None:
+        """Main SELECT never touches test_entries; batched fallback runs ONLY for page rows."""
+        main_queries: list[tuple[str, Any]] = []
+        traced_sql: list[str] = []
         orig_connect = storage._connect_db
 
         @asynccontextmanager
         async def _capturing_connect():
             async with orig_connect() as db:
+                await db.set_trace_callback(traced_sql.append)
                 orig_execute = db.execute
 
                 async def _spy_execute(sql: str, parameters: Any = ()):
-                    if "FROM results r" in sql and "AS passed_count" in sql:
-                        captured_queries.append((sql, parameters))
+                    if "FROM results r" in sql and "result_json_type" in sql:
+                        main_queries.append((sql, parameters))
                     return await orig_execute(sql, parameters)
 
                 db.execute = _spy_execute  # type: ignore[method-assign]
                 yield db
 
         with patch.object(storage, "DB_PATH", setup_test_db):
-            with patch.object(storage, "_connect_db", _capturing_connect):
-                await storage.get_report_totals()
+            blob_payload = storage._encode_result_text(
+                json.dumps({"job_name": "legacy", "failures": [], "pad": "x" * 2048})
+            )
+            assert isinstance(blob_payload, bytes)
 
-            assert len(captured_queries) == 1
-            sql, params = captured_queries[0]
+            async with orig_connect() as conn:
+                for idx, (job_id, created_at) in enumerate(
+                    [
+                        ("legacy-newest", "2026-03-03T10:00:00"),
+                        ("legacy-middle", "2026-03-02T10:00:00"),
+                        ("legacy-oldest", "2026-03-01T10:00:00"),
+                    ]
+                ):
+                    await conn.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version, created_at)"
+                        " VALUES (?, ?, 'completed', ?, 0, 0, 2, ?)",
+                        (job_id, f"job-{idx}", blob_payload, created_at),
+                    )
+                    for t_idx in range(idx + 2):
+                        await conn.execute(
+                            "INSERT INTO test_entries (job_id, test_name, status)"
+                            " VALUES (?, ?, 'passed')",
+                            (job_id, f"t_pass_{t_idx}"),
+                        )
+                    await conn.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES (?, 't_skip_0', 'skipped')",
+                        (job_id,),
+                    )
+                await conn.commit()
+
+            with patch.object(storage, "_connect_db", _capturing_connect):
+                result = await storage.get_report_totals(limit=1, offset=0)
+
+            assert result["total_jobs"] == 3
+            assert result["total_details"] == 3
+            assert len(result["jobs"]) == 1
+            assert result["jobs"][0]["job_id"] == "legacy-newest"
+            assert result["jobs"][0]["passed_count"] == 2
+            assert result["jobs"][0]["skipped_count"] == 1
+
+            # Main SELECT EXPLAIN QUERY PLAN must never reference test_entries
+            assert len(main_queries) == 1
+            sql, params = main_queries[0]
+            assert "test_entries" not in sql
             async with orig_connect() as db:
                 plan_rows = await (
                     await db.execute(f"EXPLAIN QUERY PLAN {sql}", params)
                 ).fetchall()
             plan = "\n".join(row["detail"] for row in plan_rows)
-            assert "SCAN test_entries" not in plan, plan
-            assert "MATERIALIZE" not in plan or "test_entries" not in "\n".join(
-                line for line in plan.splitlines() if "MATERIALIZE" in line
-            ), plan
-            assert "idx_test_entries_job_status" in plan, plan
+            assert "test_entries" not in plan, plan
+
+            # Traced test_entries and result_json queries must ONLY reference the 1 page job
+            te_traces = [s for s in traced_sql if "FROM test_entries" in s]
+            assert len(te_traces) == 1, te_traces
+            assert "legacy-newest" in te_traces[0]
+            assert "legacy-middle" not in te_traces[0]
+            assert "legacy-oldest" not in te_traces[0]
+
+            payload_traces = [
+                s for s in traced_sql if "SELECT job_id, result_json FROM results" in s
+            ]
+            assert len(payload_traces) == 1, payload_traces
+            assert "legacy-newest" in payload_traces[0]
+            assert "legacy-middle" not in payload_traces[0]
+            assert "legacy-oldest" not in payload_traces[0]
+
+    @pytest.mark.asyncio
+    async def test_get_report_totals_zero_test_entries_queries_when_no_fallback_needed(
+        self, setup_test_db: Path
+    ) -> None:
+        """When page rows already have counts resolved, test_entries is not queried at all."""
+        traced_sql: list[str] = []
+        orig_connect = storage._connect_db
+
+        @asynccontextmanager
+        async def _capturing_connect():
+            async with orig_connect() as db:
+                await db.set_trace_callback(traced_sql.append)
+                yield db
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            blob_with_skipped = storage._encode_result_text(
+                json.dumps(
+                    {
+                        "job_name": "v3-full",
+                        "failures": [],
+                        "skipped_count": 2,
+                        "pad": "x" * 2048,
+                    }
+                )
+            )
+            assert isinstance(blob_with_skipped, bytes)
+            async with orig_connect() as conn:
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('v3-full', 'j1', 'completed', ?, 0, 5, ?)",
+                    (blob_with_skipped, storage._RESULTS_DENORM_VERSION),
+                )
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('text-row', 'j2', 'completed', ?, 0, 0, 2)",
+                    (json.dumps({"passed_count": 3, "skipped_count": 1}),),
+                )
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, status, result_json, failure_count,"
+                    " passed_count, denorm_version)"
+                    " VALUES ('null-row', 'j3', 'completed', NULL, 0, 0, 2)"
+                )
+                await conn.commit()
+
+            with patch.object(storage, "_connect_db", _capturing_connect):
+                totals = await storage.get_report_totals(limit=0)
+
+            assert {
+                j["job_id"]: (j["passed_count"], j["skipped_count"])
+                for j in totals["jobs"]
+            } == {
+                "v3-full": (5, 2),
+                "text-row": (3, 1),
+                "null-row": (0, 0),
+            }
+            te_traces = [s for s in traced_sql if "test_entries" in s]
+            assert te_traces == [], te_traces

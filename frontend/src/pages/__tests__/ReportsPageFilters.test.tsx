@@ -388,16 +388,16 @@ describe('ReportsPage filters', () => {
     expect(screen.getByTestId('location-probe').textContent).toContain('test_result=passed')
   })
 
-  it('renders Test Results with passed and failure counts in Job Details', async () => {
+  it('renders Test Results with passed, skipped, and failure counts in Job Details', async () => {
     const fallback = apiGet.getMockImplementation()!
     apiGet.mockImplementation((path: string) => {
       if (path.startsWith('/api/reports/totals')) {
         reportRequests.push(new URLSearchParams(path.split('?')[1] ?? ''))
         return Promise.resolve({
-          total_jobs: 3,
+          total_jobs: 4,
           total_failures: 2,
           total_reviewed: 1,
-          total_details: 3,
+          total_details: 4,
           jobs: [
             {
               job_id: 'j-passed',
@@ -418,11 +418,22 @@ describe('ReportsPage filters', () => {
               created_at: '2026-03-01 11:00:00',
             },
             {
-              job_id: 'j-empty',
-              job_name: 'suite-empty',
+              job_id: 'j-skipped',
+              job_name: 'suite-skipped',
               build_number: 103,
               failure_count: 0,
               passed_count: 0,
+              skipped_count: 4,
+              reviewed_count: 0,
+              created_at: '2026-03-01 11:30:00',
+            },
+            {
+              job_id: 'j-empty',
+              job_name: 'suite-empty',
+              build_number: 104,
+              failure_count: 0,
+              passed_count: 0,
+              skipped_count: 0,
               reviewed_count: 0,
               created_at: '2026-03-01 12:00:00',
             },
@@ -439,7 +450,7 @@ describe('ReportsPage filters', () => {
     expect(screen.queryByRole('columnheader', { name: 'Failures' })).toBeNull()
 
     const rows = screen.getAllByRole('row').slice(1)
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(4)
 
     // Passed-only row shows passed count (3) with signal-green token
     const passedRow = rows[0]
@@ -453,8 +464,14 @@ describe('ReportsPage filters', () => {
     expect(within(mixedRow).getByText('2')).toHaveClass('text-signal-red')
     expect(within(mixedRow).getByText('5')).toHaveClass('text-signal-green')
 
+    // Skipped-only row shows skipped count (4) with signal-orange token instead of placeholder
+    const skippedRow = rows[2]
+    expect(within(skippedRow).getByText('suite-skipped')).toBeInTheDocument()
+    expect(within(skippedRow).getByText('4')).toHaveClass('text-signal-orange')
+    expect(within(skippedRow).queryByText('—')).toBeNull()
+
     // Zero-test row renders em-dash placeholder
-    const emptyRow = rows[2]
+    const emptyRow = rows[3]
     expect(within(emptyRow).getByText('suite-empty')).toBeInTheDocument()
     expect(within(emptyRow).getByText('—')).toBeInTheDocument()
   })

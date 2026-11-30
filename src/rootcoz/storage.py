@@ -60,7 +60,6 @@ from rootcoz.job_filters import (
     JobFilters,
     build_labels_filter,
     compile_job_filter_sql,
-    text_passed_count_sql,
 )
 from rootcoz.job_filters import (
     build_analysis_state_predicate as _analysis_state_filter_sql,
@@ -13544,6 +13543,19 @@ def _resolve_report_filters(
     )
 
 
+def _extract_positive_count(data: Mapping[str, Any], key: str) -> int:
+    """Extract a positive integer count from a parsed result dict, matching SQL semantics."""
+    val = data.get(key)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(0, val)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped and stripped.isascii() and stripped.isdigit():
+            parsed = int(stripped)
+            return max(0, parsed)
+    return 0
+
+
 async def get_report_totals(
     *,
     filters: JobFilters | None = None,
@@ -13601,7 +13613,6 @@ async def get_report_totals(
     )
     where = " WHERE " + " AND ".join(compiled.conditions) if compiled.conditions else ""
 
-    text_passed_sql = text_passed_count_sql("r.result_json")
     async with _connect_db() as db:
         sql = f"""
             SELECT
@@ -13610,14 +13621,10 @@ async def get_report_totals(
                 r.build_number,
                 r.build_id,
                 r.created_at,
+                r.denorm_version,
+                r.passed_count,
+                typeof(r.result_json) AS result_json_type,
                 COALESCE(fc.failure_count, 0) AS failure_count,
-                CASE
-                    WHEN typeof(r.result_json) = 'text' AND json_valid(r.result_json) AND json_type(r.result_json) IS 'object'
-                        THEN {text_passed_sql}
-                    WHEN r.denorm_version < {TEST_COUNTS_DENORM_VERSION} AND typeof(r.result_json) = 'blob' AND COALESCE(r.passed_count, 0) = 0
-                        THEN (SELECT COUNT(*) FROM test_entries te_pc WHERE te_pc.job_id = r.job_id AND te_pc.status = 'passed')
-                    ELSE COALESCE(r.passed_count, 0)
-                END AS passed_count,
                 COALESCE(rv.reviewed_count, 0) AS reviewed_count
             FROM results r
             {compiled.meta_join}
@@ -13634,38 +13641,121 @@ async def get_report_totals(
         """
 
         cursor = await db.execute(sql, compiled.params)
-        rows = await cursor.fetchall()
+        rows = list(await cursor.fetchall())
 
-    total_jobs = len(rows)
-    total_failures = 0
-    total_reviewed = 0
-    details = []
-    for row in rows:
-        fc = row["failure_count"]
-        rc = row["reviewed_count"]
-        total_failures += fc
-        total_reviewed += rc
-        details.append(
-            {
-                "job_id": row["job_id"],
-                "job_name": row["job_name"] or row["job_id"],
-                "build_number": row["build_number"],
-                "build_id": row["build_id"] or "",
-                "failure_count": fc,
-                "passed_count": int(row["passed_count"] or 0),
-                "reviewed_count": rc,
-                "created_at": row["created_at"],
-            }
-        )
+        total_jobs = len(rows)
+        total_failures = sum(row["failure_count"] for row in rows)
+        total_reviewed = sum(row["reviewed_count"] for row in rows)
 
-    # Apply pagination to the detail list (totals are always full)
-    paginated = details[offset : offset + limit] if limit > 0 else details
+        # Slice the page before reading result_json or querying test_entries
+        page_rows = rows[offset : offset + limit] if limit > 0 else rows
+
+        # Fetch result_json only for non-null rows on the returned page
+        payloads_by_id: dict[str, Any] = {}
+        payload_job_ids = [
+            row["job_id"] for row in page_rows if row["result_json_type"] != "null"
+        ]
+        for start in range(0, len(payload_job_ids), _JOB_ID_QUERY_CHUNK):
+            chunk = payload_job_ids[start : start + _JOB_ID_QUERY_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            p_cursor = await db.execute(
+                f"SELECT job_id, result_json FROM results WHERE job_id IN ({placeholders})",
+                chunk,
+            )
+            for p_row in await p_cursor.fetchall():
+                payloads_by_id[p_row["job_id"]] = p_row["result_json"]
+
+        passed_by_id: dict[str, int] = {}
+        skipped_by_id: dict[str, int] = {}
+        need_passed_fallback: set[str] = set()
+        need_skipped_fallback: set[str] = set()
+
+        for row in page_rows:
+            job_id = row["job_id"]
+            rj_type = row["result_json_type"]
+            col_passed = int(row["passed_count"] or 0)
+            parsed: dict[str, Any] | None = None
+            if rj_type in ("text", "blob"):
+                parsed = parse_result_json_lenient(
+                    payloads_by_id.get(job_id), job_id=job_id
+                )
+
+            if rj_type == "text":
+                passed_by_id[job_id] = (
+                    _extract_positive_count(parsed, "passed_count")
+                    if parsed is not None
+                    else col_passed
+                )
+            elif (
+                (row["denorm_version"] or 0) < TEST_COUNTS_DENORM_VERSION
+                and rj_type == "blob"
+                and not col_passed
+            ):
+                need_passed_fallback.add(job_id)
+            else:
+                passed_by_id[job_id] = col_passed
+
+            if rj_type in ("text", "blob") and parsed is not None:
+                skipped = _extract_positive_count(parsed, "skipped_count")
+                if skipped:
+                    skipped_by_id[job_id] = skipped
+                elif rj_type == "blob":
+                    need_skipped_fallback.add(job_id)
+                else:
+                    skipped_by_id[job_id] = 0
+            else:
+                skipped_by_id[job_id] = 0
+
+        fallback_job_ids = [
+            row["job_id"]
+            for row in page_rows
+            if row["job_id"] in need_passed_fallback
+            or row["job_id"] in need_skipped_fallback
+        ]
+        if fallback_job_ids:
+            te_counts: dict[tuple[str, str], int] = {}
+            for start in range(0, len(fallback_job_ids), _JOB_ID_QUERY_CHUNK):
+                chunk = fallback_job_ids[start : start + _JOB_ID_QUERY_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                te_cursor = await db.execute(
+                    f"SELECT job_id, status, COUNT(*) AS cnt FROM test_entries"
+                    f" WHERE job_id IN ({placeholders})"
+                    f" AND status IN ('passed', 'skipped')"
+                    f" GROUP BY job_id, status",
+                    chunk,
+                )
+                for te_row in await te_cursor.fetchall():
+                    te_counts[(te_row["job_id"], te_row["status"])] = int(te_row["cnt"])
+            for job_id in need_passed_fallback:
+                passed_by_id[job_id] = te_counts.get((job_id, "passed"), 0)
+            for job_id in need_skipped_fallback:
+                skipped_by_id[job_id] = te_counts.get((job_id, "skipped"), 0)
+
+    paginated = [
+        {
+            "job_id": row["job_id"],
+            "job_name": row["job_name"] or row["job_id"],
+            "build_number": row["build_number"],
+            "build_id": row["build_id"] or "",
+            "failure_count": row["failure_count"],
+            "passed_count": passed_by_id[row["job_id"]],
+            "skipped_count": skipped_by_id[row["job_id"]],
+            "reviewed_count": row["reviewed_count"],
+            "created_at": row["created_at"],
+        }
+        for row in page_rows
+    ]
+
+    logger.debug(
+        f"get_report_totals: total_jobs={total_jobs} page={len(page_rows)} "
+        f"payloads={len(payload_job_ids)} te_fallback={len(fallback_job_ids)}"
+    )
 
     return {
         "total_jobs": total_jobs,
         "total_failures": total_failures,
         "total_reviewed": total_reviewed,
-        "total_details": len(details),
+        "total_details": total_jobs,
         "jobs": paginated,
     }
 

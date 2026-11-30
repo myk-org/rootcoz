@@ -58,6 +58,7 @@ interface TotalsData {
     build_id?: string
     failure_count: number
     passed_count?: number
+    skipped_count?: number
     reviewed_count: number
     created_at: string
   }>
@@ -430,7 +431,7 @@ function TotalsReport({ data, search, expanded, onToggleExpanded, onSetExpanded 
                       </Link>
                       <BuildBadge buildNumber={job.build_number} buildId={job.build_id} className="text-xs text-text-tertiary" />
                     </TableCell>
-                    <TestResultsCell failureCount={job.failure_count} passedCount={job.passed_count ?? 0} />
+                    <TestResultsCell failureCount={job.failure_count} passedCount={job.passed_count ?? 0} skippedCount={job.skipped_count ?? 0} />
                     <TableCell className="text-center font-mono text-xs">{job.reviewed_count}</TableCell>
                     <TableCell className="text-right font-mono text-xs text-text-tertiary">
                       {parseApiTimestamp(job.created_at).toLocaleDateString()}

@@ -322,18 +322,60 @@ class TestReportsTotalsPassedCountApi:
                         "INSERT INTO test_entries (job_id, test_name, status)"
                         " VALUES ('api-null', 'stale', 'passed')"
                     )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('api-null', 'stale_skip', 'skipped')"
+                    )
+                    # Skipped-only job with skipped_count in result_json
+                    skipped_blob = storage._encode_result_text(
+                        json.dumps(
+                            {
+                                "job_name": "job-f",
+                                "failures": [],
+                                "skipped_count": 6,
+                                "pad": "x" * 2048,
+                            }
+                        )
+                    )
+                    assert isinstance(skipped_blob, bytes)
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-skip-json', 'job-f', 'completed', ?, 0, 0, ?)",
+                        (skipped_blob, storage._RESULTS_DENORM_VERSION),
+                    )
+                    # Skipped-only job falling back to test_entries
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, job_name, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('api-skip-te', 'job-g', 'completed', ?, 0, 0, ?)",
+                        (blob_payload, storage._RESULTS_DENORM_VERSION),
+                    )
+                    for idx in range(2):
+                        await db.execute(
+                            "INSERT INTO test_entries (job_id, test_name, status)"
+                            " VALUES ('api-skip-te', ?, 'skipped')",
+                            (f"t_skip_{idx}",),
+                        )
                     await db.commit()
 
         asyncio.run(_seed())
         resp = client.get("/api/reports/totals", params={"limit": 0})
         assert resp.status_code == 200, resp.text
-        by_id = {job["job_id"]: job["passed_count"] for job in resp.json()["jobs"]}
+        by_id = {
+            job["job_id"]: (job["passed_count"], job["skipped_count"])
+            for job in resp.json()["jobs"]
+        }
         assert by_id == {
-            "api-v3-blob": 4,
-            "api-v2-blob-te": 3,
-            "api-v2-blob-col": 5,
-            "api-v2-text": 7,
-            "api-null": 0,
+            "api-v3-blob": (4, 0),
+            "api-v2-blob-te": (3, 0),
+            "api-v2-blob-col": (5, 0),
+            "api-v2-text": (7, 0),
+            "api-null": (0, 0),
+            "api-skip-json": (0, 6),
+            "api-skip-te": (0, 2),
         }
 
         passed_resp = client.get(
