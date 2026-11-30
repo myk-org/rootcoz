@@ -445,6 +445,25 @@ class TestRootCozClientDashboard:
         client = _make_client(handler)
         client.dashboard_filtered(submitted_by=[])
 
+    def test_dashboard_filtered_test_result_sent_when_active(self):
+        def handler(request):
+            assert request.url.path == "/api/dashboard/filtered"
+            assert request.url.params.get("test_result") == "has_failures"
+            return httpx.Response(200, json={"jobs": [], "total": 0})
+
+        client = _make_client(handler)
+        client.dashboard_filtered(test_result="has_failures")
+
+    def test_dashboard_filtered_test_result_omitted_for_all_or_empty(self):
+        def handler(request):
+            assert "test_result" not in request.url.params
+            return httpx.Response(200, json={"jobs": [], "total": 0})
+
+        client = _make_client(handler)
+        client.dashboard_filtered()
+        client.dashboard_filtered(test_result="all")
+        client.dashboard_filtered(test_result="")
+
 
 class TestRootCozClientAnalyze:
     def test_analyze(self):
@@ -3637,6 +3656,28 @@ class TestReports:
         client = _make_client(handler)
         result = client.report_totals(review_status="reviewed")
         assert result["total_jobs"] == 2
+
+    def test_report_endpoints_send_and_omit_test_result(self):
+        seen: list[tuple[str, str | None]] = []
+
+        def handler(request):
+            seen.append((request.url.path, request.url.params.get("test_result")))
+            return httpx.Response(200, json={})
+
+        client = _make_client(handler)
+        client.report_totals(test_result="passed")
+        client.report_classification_overrides(test_result="has_failures")
+        client.report_issues_created(test_result="no_failures")
+        client.report_totals(test_result="all")
+        client.report_totals(test_result="")
+
+        assert seen == [
+            ("/api/reports/totals", "passed"),
+            ("/api/reports/classification-overrides", "has_failures"),
+            ("/api/reports/issues-created", "no_failures"),
+            ("/api/reports/totals", None),
+            ("/api/reports/totals", None),
+        ]
 
 
 class TestDefaultServerSettings:

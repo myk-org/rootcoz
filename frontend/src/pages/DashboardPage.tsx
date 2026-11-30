@@ -16,6 +16,7 @@ import {
 import { JobFilterBar } from '@/components/shared/JobFilterBar'
 import { parseReviewStatus, type ReviewStatusFilter as ReviewStatusValue } from '@/lib/review-status'
 import { analysisStateLabel, parseAnalysisState, type AnalysisStateFilter } from '@/lib/analysis-state'
+import { parseTestResult, type TestResultFilter as TestResultFilterValue } from '@/lib/test-result'
 import {
   Table,
   TableBody,
@@ -44,11 +45,11 @@ import { FILTER_PRESET_KEYS, PRESET_APPLIED_EVENT, type FilterPresetPage } from 
 import {
   applyFiltersToParams,
   applyJobFiltersToParams,
-  DEFAULT_TEST_NAME_MODE,
   EMPTY_JOB_FILTERS,
   hasActiveJobFilters,
   JOB_FILTER_READ_ALIASES,
   jobFiltersFromParams,
+  jobFiltersToApiQuery,
   TEST_NAME_WRITE_KEYS,
   type JobFilterValues,
   type TestNameMode,
@@ -336,6 +337,19 @@ export function DashboardPage() {
     }, { replace: true })
   }, [setSearchParams])
 
+  const testResult = useMemo<TestResultFilterValue>(() => {
+    return parseTestResult(searchParams.get('test_result'))
+  }, [searchParams])
+
+  const setTestResult = useCallback((value: TestResultFilterValue) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (value === 'all') next.delete('test_result')
+      else next.set('test_result', value)
+      return next
+    }, { replace: true })
+  }, [setSearchParams])
+
   // Metadata filter state — persisted in URL query params (multi-select)
   const teamParam = searchParams.getAll('team').sort().join(',')
   const tierParam = searchParams.getAll('tier').sort().join(',')
@@ -473,9 +487,9 @@ export function DashboardPage() {
     )
   }, [cancelPendingSearchDebounce, setSearchParams])
 
-  const activeFilterValues = useMemo<JobFilterValues>(() => ({
+  const apiFilterValues = useMemo<JobFilterValues>(() => ({
     ...EMPTY_JOB_FILTERS,
-    search: search || debouncedSearch,
+    search: debouncedSearch,
     team: [...metaTeams],
     tier: [...metaTiers],
     version: [...metaVersions],
@@ -484,13 +498,22 @@ export function DashboardPage() {
     status: [...selectedStatuses],
     review_status: reviewStatus,
     analysis_state: analysisState,
+    test_result: testResult,
     submitted_by: submittedBy,
     date_from: dateFrom,
     date_to: dateTo,
     test_name: testName,
     test_name_mode: testNameMode,
-  }), [search, debouncedSearch, metaTeams, metaTiers, metaVersions, metaLabels, metaExcludeLabels, selectedStatuses, reviewStatus, analysisState, submittedBy, dateFrom, dateTo, testName, testNameMode])
+  }), [debouncedSearch, metaTeams, metaTiers, metaVersions, metaLabels, metaExcludeLabels, selectedStatuses, reviewStatus, analysisState, testResult, submittedBy, dateFrom, dateTo, testName, testNameMode])
+  const activeFilterValues = useMemo<JobFilterValues>(
+    () => ({ ...apiFilterValues, search: search || debouncedSearch }),
+    [apiFilterValues, search, debouncedSearch],
+  )
   const hasActiveFilters = useMemo(() => hasActiveJobFilters(activeFilterValues), [activeFilterValues])
+  const apiFilterQuery = useMemo(
+    () => jobFiltersToApiQuery('dashboard', apiFilterValues).toString(),
+    [apiFilterValues],
+  )
   const { options: metadataOptions } = useMetadataOptions()
   const { facets: filterFacets } = useFilterFacets()
   const setDateRange = useCallback((from: string, to: string) => {
@@ -538,24 +561,7 @@ export function DashboardPage() {
   const fetchJobs = useCallback(async () => {
     const thisSeq = ++fetchSeqRef.current
     try {
-      const params = new URLSearchParams()
-      for (const t of metaTeams) params.append('team', t)
-      for (const t of metaTiers) params.append('tier', t)
-      for (const v of metaVersions) params.append('version', v)
-      for (const l of metaLabels) params.append('label', l)
-      for (const l of metaExcludeLabels) params.append('exclude_label', l)
-      for (const s of submittedBy) params.append('submitted_by', s)
-      // Push search/status/date filters to backend (SQL-level filtering)
-      if (debouncedSearch) params.set('search', debouncedSearch)
-      for (const s of selectedStatuses) params.append('status', s)
-      if (dateFrom) params.set('date_from', dateFrom)
-      if (dateTo) params.set('date_to', dateTo)
-      if (reviewStatus !== 'all') params.set('review_status', reviewStatus)
-      if (analysisState !== 'all') params.set('analysis_state', analysisState)
-      if (testName) {
-        params.set('test_name', testName)
-        if (testNameMode !== DEFAULT_TEST_NAME_MODE) params.set('test_name_mode', testNameMode)
-      }
+      const params = new URLSearchParams(apiFilterQuery)
       // Server-side pagination
       params.set('limit', String(perPage))
       params.set('offset', String((page - 1) * perPage))
@@ -576,7 +582,7 @@ export function DashboardPage() {
         setLoading(false)
       }
     }
-  }, [metaTeams, metaTiers, metaVersions, metaLabels, metaExcludeLabels, submittedBy, debouncedSearch, selectedStatuses, dateFrom, dateTo, reviewStatus, analysisState, testName, testNameMode, perPage, page])
+  }, [apiFilterQuery, perPage, page])
 
   const fetchJobsRef = useLatestRef(fetchJobs)
 
@@ -594,12 +600,12 @@ export function DashboardPage() {
   // Reset page when filters change (but not when page itself changes)
   const prevFiltersRef = useRef('')
   useEffect(() => {
-    const filterKey = [debouncedSearch, statusParam, reviewStatus, analysisState, perPage, dateFrom, dateTo, teamParam, tierParam, versionParam, labelParam, excludeLabelParam, JSON.stringify(submittedBy), testName, testNameMode].join('|')
+    const filterKey = `${apiFilterQuery}|${perPage}`
     if (prevFiltersRef.current && prevFiltersRef.current !== filterKey) {
       setPage(1)
     }
     prevFiltersRef.current = filterKey
-  }, [debouncedSearch, statusParam, reviewStatus, analysisState, perPage, dateFrom, dateTo, teamParam, tierParam, versionParam, labelParam, excludeLabelParam, submittedBy, testName, testNameMode])
+  }, [apiFilterQuery, perPage])
 
   const sorted = useMemo(() => {
     const copy = [...jobs]
@@ -810,6 +816,7 @@ export function DashboardPage() {
           }}
           reviewStatus={{ value: reviewStatus, onChange: setReviewStatus }}
           analysisState={{ value: analysisState, onChange: setAnalysisState }}
+          testResult={{ value: testResult, onChange: setTestResult }}
           dateRange={{ from: dateFrom, to: dateTo, onChange: setDateRange }}
           facets={{ items: filterFacets, selectedLabels: metaLabels, onLabelsChange: setLabels }}
           clearAll={{ hasFilters: hasActiveFilters, onClear: clearAllFilters }}

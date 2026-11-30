@@ -317,7 +317,7 @@ class TestPopulateFailureHistory:
                 assert count == 1
 
     async def test_populate_empty_failures(self, setup_test_db):
-        """Passing a result with no failures should be a no-op."""
+        """Passing a result with no failures should leave no rows for the job."""
         with patch.object(storage, "DB_PATH", setup_test_db):
             result_data = {
                 "job_name": "ocp-4.16-e2e",
@@ -336,6 +336,49 @@ class TestPopulateFailureHistory:
                 )
                 count = (await cursor.fetchone())[0]
                 assert count == 0
+
+    async def test_populate_empty_failures_clears_stale_rows(self, setup_test_db):
+        """Re-analysis with empty failures deletes previously stored failure_history rows."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            failing = {
+                "job_name": "ocp-4.16-e2e",
+                "build_number": 248,
+                "failures": [
+                    {
+                        "test_name": "tests.TestA.test_stale",
+                        "error": "boom",
+                        "error_signature": "sig-stale",
+                        "analysis": {"classification": "CODE ISSUE", "details": "..."},
+                    },
+                ],
+                "child_job_analyses": [],
+            }
+            await storage.populate_failure_history("job-reanalyzed", failing)
+            await storage.populate_failure_history("job-other", failing)
+
+            # Re-analysis resolves all failures: stale rows for job-reanalyzed must be removed,
+            # while unrelated jobs remain intact.
+            resolved = {
+                "job_name": "ocp-4.16-e2e",
+                "build_number": 248,
+                "failures": [],
+                "child_job_analyses": [],
+            }
+            await storage.populate_failure_history("job-reanalyzed", resolved)
+
+            import aiosqlite
+
+            async with aiosqlite.connect(setup_test_db) as db:
+                cur = await db.execute(
+                    "SELECT COUNT(*) FROM failure_history WHERE job_id = ?",
+                    ("job-reanalyzed",),
+                )
+                assert (await cur.fetchone())[0] == 0
+                cur = await db.execute(
+                    "SELECT COUNT(*) FROM failure_history WHERE job_id = ?",
+                    ("job-other",),
+                )
+                assert (await cur.fetchone())[0] == 1
 
 
 class TestBackfillFailureHistory:

@@ -991,6 +991,7 @@ class RootCozClient:
         date_to: str = "",
         review_status: str = "all",
         analysis_state: str = "",
+        test_result: str = "all",
         submitted_by: list[str] | None = None,
         test_name: str = "",
         test_name_mode: str = "contains",
@@ -1019,6 +1020,8 @@ class RootCozClient:
             params["review_status"] = review_status
         if analysis_state:
             params["analysis_state"] = analysis_state
+        if test_result and test_result != "all":
+            params["test_result"] = test_result
         if submitted_by:
             params["submitted_by"] = submitted_by
         if test_name:
@@ -2510,6 +2513,7 @@ class RootCozClient:
         review_status: str = "",
         submitted_by: list[str] | None = None,
         analysis_state: str = "",
+        test_result: str = "",
         test_name: str = "",
         test_name_mode: str = "contains",
         limit: int = 0,
@@ -2531,6 +2535,8 @@ class RootCozClient:
             params["submitted_by"] = submitted_by
         if analysis_state:
             params["analysis_state"] = analysis_state
+        if test_result and test_result != "all":
+            params["test_result"] = test_result
         if status:
             params["status"] = status
         if tags:
@@ -2562,6 +2568,7 @@ class RootCozClient:
         review_status: str = "",
         submitted_by: list[str] | None = None,
         analysis_state: str = "",
+        test_result: str = "",
         test_name: str = "",
         test_name_mode: str = "contains",
         limit: int = 0,
@@ -2569,21 +2576,22 @@ class RootCozClient:
     ) -> dict[str, Any]:
         """GET /api/reports/totals"""
         params = self._build_report_params(
-            team,
-            tier,
-            version,
-            date_from,
-            date_to,
-            status,
-            tags,
-            exclude_tags,
-            review_status,
-            submitted_by,
-            analysis_state,
-            test_name,
-            test_name_mode,
-            limit,
-            offset,
+            team=team,
+            tier=tier,
+            version=version,
+            date_from=date_from,
+            date_to=date_to,
+            status=status,
+            tags=tags,
+            exclude_tags=exclude_tags,
+            review_status=review_status,
+            submitted_by=submitted_by,
+            analysis_state=analysis_state,
+            test_result=test_result,
+            test_name=test_name,
+            test_name_mode=test_name_mode,
+            limit=limit,
+            offset=offset,
         )
         return self._request("GET", "/api/reports/totals", params=params)
 
@@ -2600,6 +2608,7 @@ class RootCozClient:
         review_status: str = "",
         submitted_by: list[str] | None = None,
         analysis_state: str = "",
+        test_result: str = "",
         test_name: str = "",
         test_name_mode: str = "contains",
         limit: int = 0,
@@ -2607,21 +2616,22 @@ class RootCozClient:
     ) -> dict[str, Any]:
         """GET /api/reports/classification-overrides"""
         params = self._build_report_params(
-            team,
-            tier,
-            version,
-            date_from,
-            date_to,
-            status,
-            tags,
-            exclude_tags,
-            review_status,
-            submitted_by,
-            analysis_state,
-            test_name,
-            test_name_mode,
-            limit,
-            offset,
+            team=team,
+            tier=tier,
+            version=version,
+            date_from=date_from,
+            date_to=date_to,
+            status=status,
+            tags=tags,
+            exclude_tags=exclude_tags,
+            review_status=review_status,
+            submitted_by=submitted_by,
+            analysis_state=analysis_state,
+            test_result=test_result,
+            test_name=test_name,
+            test_name_mode=test_name_mode,
+            limit=limit,
+            offset=offset,
         )
         return self._request(
             "GET", "/api/reports/classification-overrides", params=params
@@ -2640,6 +2650,7 @@ class RootCozClient:
         review_status: str = "",
         submitted_by: list[str] | None = None,
         analysis_state: str = "",
+        test_result: str = "",
         test_name: str = "",
         test_name_mode: str = "contains",
         limit: int = 0,
@@ -2647,20 +2658,21 @@ class RootCozClient:
     ) -> dict[str, Any]:
         """GET /api/reports/issues-created"""
         params = self._build_report_params(
-            team,
-            tier,
-            version,
-            date_from,
-            date_to,
-            status,
-            tags,
-            exclude_tags,
-            review_status,
-            submitted_by,
-            analysis_state,
-            test_name,
-            test_name_mode,
-            limit,
-            offset,
+            team=team,
+            tier=tier,
+            version=version,
+            date_from=date_from,
+            date_to=date_to,
+            status=status,
+            tags=tags,
+            exclude_tags=exclude_tags,
+            review_status=review_status,
+            submitted_by=submitted_by,
+            analysis_state=analysis_state,
+            test_result=test_result,
+            test_name=test_name,
+            test_name_mode=test_name_mode,
+            limit=limit,
+            offset=offset,
         )
         return self._request("GET", "/api/reports/issues-created", params=params)

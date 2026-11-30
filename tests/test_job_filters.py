@@ -33,6 +33,7 @@ class TestFilterParsingAndAliases:
             "status",
             "review_status",
             "analysis_state",
+            "test_result",
             "submitted_by",
             "date_from",
             "date_to",
@@ -158,6 +159,25 @@ class TestFilterParsingAndAliases:
         with pytest.raises(ValueError, match="Invalid test_name_mode"):
             job_filters.parse_job_filters_query(test_name_mode="regex")
 
+        with pytest.raises(ValueError, match="Invalid test_result"):
+            job_filters.parse_job_filters_query(test_result="bogus")
+
+    def test_normalize_test_result(self) -> None:
+        assert job_filters.normalize_test_result(None) == ""
+        assert job_filters.normalize_test_result("") == ""
+        assert job_filters.normalize_test_result("  ") == ""
+        assert job_filters.normalize_test_result("all") == ""
+        assert job_filters.normalize_test_result(" has_failures ") == "has_failures"
+        assert job_filters.normalize_test_result("passed") == "passed"
+        assert job_filters.normalize_test_result("no_failures") == "no_failures"
+        assert (
+            job_filters.parse_job_filters_query(test_result="has_failures").test_result
+            == "has_failures"
+        )
+        assert job_filters.parse_job_filters_query(test_result="all").test_result == ""
+        with pytest.raises(ValueError, match="Invalid test_result"):
+            job_filters.normalize_test_result("bogus")
+
 
 class TestFilterPresetValidationAndParsing:
     def test_validate_preset_rejects_unknown_keys_and_bad_types(self) -> None:
@@ -187,6 +207,25 @@ class TestFilterPresetValidationAndParsing:
         with pytest.raises(ValueError, match="submitted_by value too long"):
             job_filters.validate_filter_preset_filters(
                 "dashboard", {"submitted_by": ["x" * 65]}
+            )
+
+        job_filters.validate_filter_preset_filters(
+            "dashboard", {"test_result": "has_failures"}
+        )
+        job_filters.validate_filter_preset_filters("reports", {"test_result": "passed"})
+        job_filters.validate_filter_preset_filters(
+            "dashboard", {"test_result": "no_failures"}
+        )
+        job_filters.validate_filter_preset_filters("dashboard", {"test_result": "all"})
+
+        with pytest.raises(ValueError, match="must be a string"):
+            job_filters.validate_filter_preset_filters(
+                "dashboard", {"test_result": ["has_failures"]}
+            )
+
+        with pytest.raises(ValueError, match="Invalid test_result"):
+            job_filters.validate_filter_preset_filters(
+                "reports", {"test_result": "bogus"}
             )
 
 
@@ -314,6 +353,80 @@ class TestSQLPredicateCompilation:
         )
         assert "r.submitted_by" in sub_clause
         assert sub_params == [r"%a\_b\%c%"]
+
+    def test_test_result_predicate_and_join_promotion(self) -> None:
+        v = job_filters.TEST_COUNTS_DENORM_VERSION
+        assert v == 3
+        assert storage._RESULTS_DENORM_VERSION == v
+        assert job_filters.build_test_result_predicate("") == ""
+        assert job_filters.build_test_result_predicate("all") == ""
+
+        hf_r = job_filters.build_test_result_predicate(
+            "has_failures", results_alias="r"
+        )
+        assert "r.failure_count > 0" in hf_r
+        assert "r.result_json IS NULL OR typeof(r.result_json) != 'text'" in hf_r
+        assert f"r.denorm_version < {v} AND typeof(r.result_json) = 'blob'" in hf_r
+        assert "r.denorm_version >= 0 AND typeof(r.result_json) = 'text'" in hf_r
+        assert (
+            "json_valid(r.result_json) AND json_type(r.result_json) IS 'object'" in hf_r
+        )
+        assert "json_tree(r.result_json, '$.child_job_analyses')" in hf_r
+
+        passed_rf = job_filters.build_test_result_predicate(
+            "passed", results_alias="r_f"
+        )
+        assert "r_f.failure_count = 0 AND r_f.passed_count > 0" in passed_rf
+        assert (
+            f"r_f.denorm_version < {v} AND typeof(r_f.result_json) = 'blob'"
+            in passed_rf
+        )
+        assert (
+            "r_f.denorm_version >= 0 AND typeof(r_f.result_json) = 'text'" in passed_rf
+        )
+        assert "json_extract(r_f.result_json, '$.passed_count')" in passed_rf
+        assert "te_tr.job_id = r_f.job_id AND te_tr.status = 'passed'" in passed_rf
+
+        nf_r = job_filters.build_test_result_predicate("no_failures", results_alias="r")
+        assert "r.failure_count = 0" in nf_r
+        assert f"r.denorm_version >= {v}" in nf_r
+        assert "r.denorm_version >= 0 AND typeof(r.result_json) = 'text'" in nf_r
+        assert (
+            "json_valid(r.result_json) AND json_type(r.result_json) IS 'object'" in nf_r
+        )
+
+        # Reports optional_inner (e.g. _count_reviewed_tests / overrides) joins results
+        opt = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(test_result="has_failures"),
+            job_name_col="tc.job_name",
+            job_id_col="tc.job_id",
+            results_alias="r_filter",
+            results_join_col="tc.job_id",
+            results_join_mode="optional_inner",
+        )
+        assert (
+            "JOIN results r_filter ON r_filter.job_id = tc.job_id" in opt.results_join
+        )
+        assert opt.conditions == [
+            job_filters.build_test_result_predicate(
+                "has_failures", results_alias="r_filter"
+            )
+        ]
+        assert opt.params == []
+
+        # Reports left_or_inner (issues-created) promotes LEFT JOIN to inner JOIN
+        issues = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(test_result="passed"),
+            job_name_col="r.job_name",
+            job_id_col="c.job_id",
+            results_alias="r",
+            results_join_col="c.job_id",
+            results_join_mode="left_or_inner",
+        )
+        assert issues.results_join.strip().startswith("JOIN results r")
+        assert issues.conditions == [
+            job_filters.build_test_result_predicate("passed", results_alias="r")
+        ]
 
 
 # ─── HTTP + DB Parity Tests across Dashboard, Reports, and Presets ──────────
@@ -687,3 +800,795 @@ class TestDashboardAndReportsParity:
         assert jobs[0]["metadata"]["team"] == "mtv"
         assert jobs[0]["metadata"]["tier"] == "tier1"
         assert set(jobs[0]["metadata"]["labels"]) == {"aws", "ocs-rbd", "scheduled"}
+
+
+class TestTestResultFilterHTTPParity:
+    """End-to-end HTTP + SQLite tests for ``test_result`` across dashboard and reports."""
+
+    def test_dashboard_and_reports_test_result_semantics_and_pre_limit_sql(
+        self, temp_db_path: Path
+    ) -> None:
+        from rootcoz.config import clear_db_settings_cache, clear_settings_cache
+
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "ADMIN_KEY": _ADMIN_KEY,
+            "ROOTCOZ_ENCRYPTION_KEY": "test-encryption-key-for-hmac",  # pragma: allowlist secret
+            "SECURE_COOKIES": "false",
+            "DB_PATH": str(temp_db_path),
+            "REQUIRE_APPROVAL": "false",
+        }
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                # Older failing jobs first, newer zero-failure jobs last so that
+                # ORDER BY created_at DESC puts 0-failure jobs ahead of failing
+                # jobs — proving LIMIT runs AFTER test_result SQL filtering.
+                specs = [
+                    (
+                        "job-top-fail",
+                        "svc-top-fail",
+                        "2026-04-01 10:00:00",
+                        {
+                            "job_name": "svc-top-fail",
+                            "build_number": 1,
+                            "passed_count": 4,
+                            "failures": [{"id": "f-top", "test_name": "test_top_fail"}],
+                        },
+                        True,
+                    ),
+                    (
+                        "job-console-fail",
+                        "svc-console-fail",
+                        "2026-04-02 10:00:00",
+                        {
+                            "job_name": "svc-console-fail",
+                            "build_number": 2,
+                            "passed_count": 0,
+                            "failures": [
+                                {"id": "f-console", "test_name": "console_error"}
+                            ],
+                        },
+                        False,
+                    ),
+                    (
+                        "job-child-fail",
+                        "svc-child-fail",
+                        "2026-04-03 10:00:00",
+                        {
+                            "job_name": "svc-child-fail",
+                            "build_number": 3,
+                            "passed_count": 0,
+                            "failures": [],
+                            "child_job_analyses": [
+                                {
+                                    "id": "c-1",
+                                    "failures": [
+                                        {"id": "f-child", "test_name": "test_child"}
+                                    ],
+                                }
+                            ],
+                        },
+                        False,
+                    ),
+                    (
+                        "job-passed-only",
+                        "svc-passed-only",
+                        "2026-04-04 10:00:00",
+                        {
+                            "job_name": "svc-passed-only",
+                            "build_number": 4,
+                            "passed_count": 5,
+                            "failures": [],
+                        },
+                        False,
+                    ),
+                    (
+                        "job-zero-tests",
+                        "svc-zero-tests",
+                        "2026-04-05 10:00:00",
+                        {
+                            "job_name": "svc-zero-tests",
+                            "build_number": 5,
+                            "passed_count": 0,
+                            "skipped_count": 3,
+                            "failures": [],
+                        },
+                        False,
+                    ),
+                ]
+                for job_id, job_name, created_at, payload, has_test_entry in specs:
+                    await storage.save_result(
+                        job_id,
+                        f"https://jenkins.example.com/job/{job_name}/1/",
+                        "completed",
+                        payload,
+                    )
+                    if has_test_entry:
+                        await storage.save_test_entries(
+                            job_id, [{"test_name": "test_top_fail", "status": "failed"}]
+                        )
+                    async with storage._connect_db() as db:
+                        await db.execute(
+                            "UPDATE results SET created_at = ? WHERE job_id = ?",
+                            (created_at, job_id),
+                        )
+                        await db.execute(
+                            "INSERT INTO failure_history "
+                            "(job_id, job_name, build_number, test_name, "
+                            "error_message, error_signature, classification, "
+                            "child_job_name, child_build_number) "
+                            "VALUES (?, ?, 1, ?, 'err', 'sig', 'FLAKY', ?, 1)",
+                            (job_id, job_name, f"t_{job_id}", job_name),
+                        )
+                        await db.execute(
+                            "INSERT INTO failure_reviews "
+                            "(job_id, test_name, reviewed, username, updated_at) "
+                            "VALUES (?, ?, 1, 'rev', ?)",
+                            (job_id, f"t_{job_id}", created_at),
+                        )
+                        await db.execute(
+                            "INSERT INTO test_classifications "
+                            "(job_id, job_name, test_name, child_build_number, "
+                            "classification, pattern, original_classification, "
+                            "original_pattern, created_by, created_at, visible) "
+                            "VALUES (?, ?, ?, 1, 'PRODUCT BUG', '', 'FLAKY', '', "
+                            "'rev', ?, 1)",
+                            (job_id, job_name, f"t_{job_id}", created_at),
+                        )
+                        await db.commit()
+                    await storage.add_comment(
+                        job_id,
+                        f"t_{job_id}",
+                        f"GitHub Issue: [bug {job_id}](https://github.com/org/repo/issues/1)",
+                        username="rev",
+                    )
+
+        asyncio.run(_seed())
+
+        with (
+            patch.object(storage, "DB_PATH", temp_db_path),
+            patch.dict(os.environ, env, clear=True),
+        ):
+            clear_settings_cache()
+            clear_db_settings_cache()
+            from rootcoz.main import app
+
+            with TestClient(app, headers=_ADMIN_HEADERS) as client:
+                # 1. has_failures with limit=2: must return the 2 newest failing
+                # jobs (skipping the 2 newer 0-failure jobs BEFORE LIMIT) and total=3.
+                hf_page = client.get(
+                    "/api/dashboard/filtered",
+                    params={"test_result": "has_failures", "limit": 2},
+                )
+                assert hf_page.status_code == 200, hf_page.text
+                assert hf_page.json()["total"] == 3
+                assert [j["job_id"] for j in hf_page.json()["jobs"]] == [
+                    "job-child-fail",
+                    "job-console-fail",
+                ]
+
+                hf_all = client.get(
+                    "/api/dashboard/filtered",
+                    params={"test_result": "has_failures"},
+                )
+                assert {j["job_id"] for j in hf_all.json()["jobs"]} == {
+                    "job-top-fail",
+                    "job-console-fail",
+                    "job-child-fail",
+                }
+
+                # 2. passed: failure_count == 0 AND passed_count > 0
+                passed = client.get(
+                    "/api/dashboard/filtered",
+                    params={"test_result": "passed"},
+                )
+                assert passed.status_code == 200, passed.text
+                assert [j["job_id"] for j in passed.json()["jobs"]] == [
+                    "job-passed-only"
+                ]
+
+                # 3. no_failures: failure_count == 0 (passed + skipped-only/zero-test)
+                nf = client.get(
+                    "/api/dashboard/filtered",
+                    params={"test_result": "no_failures"},
+                )
+                assert nf.status_code == 200, nf.text
+                assert {j["job_id"] for j in nf.json()["jobs"]} == {
+                    "job-passed-only",
+                    "job-zero-tests",
+                }
+
+                # 4. all: no filter
+                all_resp = client.get(
+                    "/api/dashboard/filtered",
+                    params={"test_result": "all"},
+                )
+                assert all_resp.status_code == 200, all_resp.text
+                assert all_resp.json()["total"] == 5
+
+                # 5. Invalid test_result -> 400 on dashboard and reports
+                assert (
+                    client.get(
+                        "/api/dashboard/filtered", params={"test_result": "bogus"}
+                    ).status_code
+                    == 400
+                )
+                for rpath in (
+                    "/api/reports/totals",
+                    "/api/reports/classification-overrides",
+                    "/api/reports/issues-created",
+                ):
+                    assert (
+                        client.get(rpath, params={"test_result": "bogus"}).status_code
+                        == 400
+                    ), rpath
+
+                # 6. Reports parity across all three endpoints
+                rep_totals_hf = client.get(
+                    "/api/reports/totals", params={"test_result": "has_failures"}
+                )
+                assert rep_totals_hf.status_code == 200, rep_totals_hf.text
+                assert {j["job_id"] for j in rep_totals_hf.json()["jobs"]} == {
+                    "job-top-fail",
+                    "job-console-fail",
+                    "job-child-fail",
+                }
+
+                rep_totals_passed = client.get(
+                    "/api/reports/totals", params={"test_result": "passed"}
+                )
+                assert rep_totals_passed.status_code == 200, rep_totals_passed.text
+                assert [j["job_id"] for j in rep_totals_passed.json()["jobs"]] == [
+                    "job-passed-only"
+                ]
+
+                rep_overrides_hf = client.get(
+                    "/api/reports/classification-overrides",
+                    params={"test_result": "has_failures"},
+                )
+                assert rep_overrides_hf.status_code == 200, rep_overrides_hf.text
+                assert {d["job_id"] for d in rep_overrides_hf.json()["details"]} == {
+                    "job-top-fail",
+                    "job-console-fail",
+                    "job-child-fail",
+                }
+
+                rep_overrides_passed = client.get(
+                    "/api/reports/classification-overrides",
+                    params={"test_result": "passed"},
+                )
+                assert rep_overrides_passed.status_code == 200, (
+                    rep_overrides_passed.text
+                )
+                assert [
+                    d["job_id"] for d in rep_overrides_passed.json()["details"]
+                ] == ["job-passed-only"]
+
+                rep_issues_hf = client.get(
+                    "/api/reports/issues-created",
+                    params={"test_result": "has_failures"},
+                )
+                assert rep_issues_hf.status_code == 200, rep_issues_hf.text
+                assert {i["job_id"] for i in rep_issues_hf.json()["issues"]} == {
+                    "job-top-fail",
+                    "job-console-fail",
+                    "job-child-fail",
+                }
+
+                rep_issues_passed = client.get(
+                    "/api/reports/issues-created",
+                    params={"test_result": "passed"},
+                )
+                assert rep_issues_passed.status_code == 200, rep_issues_passed.text
+                assert [i["job_id"] for i in rep_issues_passed.json()["issues"]] == [
+                    "job-passed-only"
+                ]
+
+                # 7. Zero writes during GET /api/dashboard/filtered
+                async def _data_version() -> int:
+                    with patch.object(storage, "DB_PATH", temp_db_path):
+                        async with storage._connect_db() as db:
+                            row = await (
+                                await db.execute("PRAGMA data_version")
+                            ).fetchone()
+                            return row[0]
+
+                before_ver = asyncio.run(_data_version())
+                assert (
+                    client.get(
+                        "/api/dashboard/filtered",
+                        params={"test_result": "has_failures"},
+                    ).status_code
+                    == 200
+                )
+                after_ver = asyncio.run(_data_version())
+                assert after_ver == before_ver
+        clear_settings_cache()
+        clear_db_settings_cache()
+
+    def test_legacy_unbackfilled_rows_filtered_accurately_before_backfill(
+        self, temp_db_path: Path
+    ) -> None:
+        """Before backfill runs, denorm_version=2 rows with 0/0 counts filter accurately."""
+        from rootcoz.config import clear_db_settings_cache, clear_settings_cache
+
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "ADMIN_KEY": _ADMIN_KEY,
+            "ROOTCOZ_ENCRYPTION_KEY": "test-encryption-key-for-hmac",  # pragma: allowlist secret
+            "SECURE_COOKIES": "false",
+            "DB_PATH": str(temp_db_path),
+            "REQUIRE_APPROVAL": "false",
+        }
+
+        async def _seed_legacy() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                legacy_rows = [
+                    (
+                        "legacy-test-fail",
+                        "svc-legacy-test-fail",
+                        "2026-04-01 10:00:00",
+                        {
+                            "job_name": "svc-legacy-test-fail",
+                            "build_number": 1,
+                            "passed_count": 2,
+                            "failures": [{"id": "f-1", "test_name": "test_boom"}],
+                        },
+                        [
+                            {"test_name": "test_boom", "status": "failed"},
+                            {"test_name": "test_ok", "status": "passed"},
+                        ],
+                        False,
+                    ),
+                    (
+                        "legacy-console-fail",
+                        "svc-legacy-console-fail",
+                        "2026-04-02 10:00:00",
+                        {
+                            "job_name": "svc-legacy-console-fail",
+                            "build_number": 2,
+                            "passed_count": 0,
+                            "failures": [{"id": "f-2", "test_name": "console_error"}],
+                        },
+                        [],
+                        True,
+                    ),
+                    (
+                        "legacy-passed-only",
+                        "svc-legacy-passed-only",
+                        "2026-04-03 10:00:00",
+                        {
+                            "job_name": "svc-legacy-passed-only",
+                            "build_number": 3,
+                            "passed_count": 3,
+                            "failures": [],
+                        },
+                        [{"test_name": "test_green", "status": "passed"}],
+                        False,
+                    ),
+                    (
+                        "legacy-zero-tests",
+                        "svc-legacy-zero-tests",
+                        "2026-04-04 10:00:00",
+                        {
+                            "job_name": "svc-legacy-zero-tests",
+                            "build_number": 4,
+                            "passed_count": 0,
+                            "skipped_count": 2,
+                            "failures": [],
+                        },
+                        [{"test_name": "test_skip", "status": "skipped"}],
+                        False,
+                    ),
+                ]
+                for (
+                    job_id,
+                    job_name,
+                    created_at,
+                    payload,
+                    entries,
+                    add_fh,
+                ) in legacy_rows:
+                    async with storage._connect_db() as db:
+                        await db.execute(
+                            "INSERT INTO results"
+                            " (job_id, build_url, status, result_json, created_at,"
+                            " job_name, build_number, failure_count, passed_count,"
+                            " denorm_version)"
+                            " VALUES (?, ?, 'completed', ?, ?, ?, ?, 0, 0, 2)",
+                            (
+                                job_id,
+                                f"https://jenkins.example.com/job/{job_name}/1/",
+                                json.dumps(payload),
+                                created_at,
+                                job_name,
+                                payload["build_number"],
+                            ),
+                        )
+                        if add_fh:
+                            await db.execute(
+                                "INSERT INTO failure_history"
+                                " (job_id, job_name, build_number, test_name,"
+                                " error_message, error_signature, classification,"
+                                " child_job_name, child_build_number)"
+                                " VALUES (?, ?, 1, ?, 'err', 'sig',"
+                                " 'INFRASTRUCTURE', ?, 1)",
+                                (job_id, job_name, f"t_{job_id}", job_name),
+                            )
+                            await db.execute(
+                                "INSERT INTO test_classifications"
+                                " (job_id, job_name, test_name, child_build_number,"
+                                " classification, pattern, original_classification,"
+                                " original_pattern, created_by, created_at, visible)"
+                                " VALUES (?, ?, ?, 1, 'PRODUCT BUG', '', 'FLAKY', '',"
+                                " 'rev', ?, 1)",
+                                (job_id, job_name, f"t_{job_id}", created_at),
+                            )
+                        await db.execute(
+                            "INSERT INTO failure_reviews"
+                            " (job_id, test_name, reviewed, username, updated_at)"
+                            " VALUES (?, ?, 1, 'rev', ?)",
+                            (job_id, f"t_{job_id}", created_at),
+                        )
+                        await db.commit()
+                    if entries:
+                        await storage.save_test_entries(job_id, entries)
+                    await storage.add_comment(
+                        job_id,
+                        f"t_{job_id}",
+                        f"GitHub Issue: [bug {job_id}](https://github.com/org/repo/issues/1)",
+                        username="rev",
+                    )
+
+        asyncio.run(_seed_legacy())
+
+        async def _noop_backfill(*_args, **_kwargs) -> int:
+            return 0
+
+        with (
+            patch.object(storage, "DB_PATH", temp_db_path),
+            patch.dict(os.environ, env, clear=True),
+        ):
+            clear_settings_cache()
+            clear_db_settings_cache()
+            import rootcoz.main as main_mod
+
+            # Keep legacy rows at denorm_version=2 (and keep legacy-test-fail
+            # without failure_history so both fallback paths are tested separately).
+            with (
+                patch.object(main_mod, "backfill_results_denorm", _noop_backfill),
+                patch.object(storage, "backfill_failure_history", _noop_backfill),
+                TestClient(main_mod.app, headers=_ADMIN_HEADERS) as client,
+            ):
+                expected = {
+                    "has_failures": {"legacy-test-fail", "legacy-console-fail"},
+                    "passed": {"legacy-passed-only"},
+                    "no_failures": {"legacy-passed-only", "legacy-zero-tests"},
+                }
+                expected_override_jobs = {
+                    "has_failures": {"legacy-console-fail"},
+                    "passed": set(),
+                    "no_failures": set(),
+                }
+                for mode, expected_ids in expected.items():
+                    dash = client.get(
+                        "/api/dashboard/filtered", params={"test_result": mode}
+                    )
+                    assert dash.status_code == 200, (mode, dash.text)
+                    assert {j["job_id"] for j in dash.json()["jobs"]} == expected_ids, (
+                        f"dashboard mismatch for {mode}"
+                    )
+
+                    totals = client.get(
+                        "/api/reports/totals", params={"test_result": mode}
+                    )
+                    assert totals.status_code == 200, (mode, totals.text)
+                    assert {
+                        j["job_id"] for j in totals.json()["jobs"]
+                    } == expected_ids, f"reports/totals mismatch for {mode}"
+
+                    overrides = client.get(
+                        "/api/reports/classification-overrides",
+                        params={"test_result": mode},
+                    )
+                    assert overrides.status_code == 200, (mode, overrides.text)
+                    assert {
+                        d["job_id"] for d in overrides.json()["details"]
+                    } == expected_override_jobs[mode], (
+                        f"reports/overrides mismatch for {mode}"
+                    )
+                    assert overrides.json()["total_reviewed"] == len(expected_ids), (
+                        f"reports/overrides total_reviewed mismatch for {mode}"
+                    )
+
+                    issues = client.get(
+                        "/api/reports/issues-created", params={"test_result": mode}
+                    )
+                    assert issues.status_code == 200, (mode, issues.text)
+                    assert {
+                        i["job_id"] for i in issues.json()["issues"]
+                    } == expected_ids, f"reports/issues mismatch for {mode}"
+
+        async def _verify_still_unbackfilled() -> tuple[
+            list[tuple[str, int, int, int]], list[str]
+        ]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                async with storage._connect_db() as db:
+                    rows = await (
+                        await db.execute(
+                            "SELECT job_id, denorm_version, failure_count, passed_count"
+                            " FROM results ORDER BY job_id"
+                        )
+                    ).fetchall()
+                    fh_rows = await (
+                        await db.execute("SELECT job_id FROM failure_history")
+                    ).fetchall()
+                    return [tuple(r) for r in rows], [r[0] for r in fh_rows]
+
+        states, fh_jobs = asyncio.run(_verify_still_unbackfilled())
+        assert len(states) == 4
+        assert all((ver, fc, pc) == (2, 0, 0) for _, ver, fc, pc in states)
+        assert fh_jobs == ["legacy-console-fail"]
+        clear_settings_cache()
+        clear_db_settings_cache()
+
+    def test_test_result_query_plans_use_test_count_and_pending_indexes(
+        self, temp_db_path: Path
+    ) -> None:
+        """EXPLAIN QUERY PLAN uses MULTI-INDEX OR across all 3 indexes with zero SCAN r."""
+
+        async def _check_plans() -> dict[str, list[str]]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                blob_payload = storage._encode_result_text(
+                    json.dumps({"job_name": "j", "failures": [], "pad": "x" * 2048})
+                )
+                assert isinstance(blob_payload, bytes)
+                async with storage._connect_db() as db:
+                    for idx in range(200):
+                        fc = 1 if idx < 100 else 0
+                        pc = 5 if idx >= 190 else 0
+                        await db.execute(
+                            "INSERT INTO results"
+                            " (job_id, status, result_json, failure_count,"
+                            " passed_count, denorm_version)"
+                            " VALUES (?, 'completed', ?, ?, ?, ?)",
+                            (
+                                f"plan-job-{idx}",
+                                blob_payload,
+                                fc,
+                                pc,
+                                storage._RESULTS_DENORM_VERSION,
+                            ),
+                        )
+                    # Add a couple of inline TEXT and pending BLOB rows so ANALYZE
+                    # sees realistic non-empty partial index distributions too.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('plan-text-0', 'completed', '{\"failures\": [], \"passed_count\": 2}', 0, 2, ?)",
+                        (storage._RESULTS_DENORM_VERSION,),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('plan-pending-blob-0', 'completed', ?, 0, 0, 2)",
+                        (blob_payload,),
+                    )
+                    await db.commit()
+                    await db.execute("ANALYZE")
+
+                    plans: dict[str, list[str]] = {}
+                    for mode in ("has_failures", "passed", "no_failures"):
+                        pred = job_filters.build_test_result_predicate(mode)
+                        rows = await (
+                            await db.execute(
+                                f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM results r WHERE {pred}"
+                            )
+                        ).fetchall()
+                        plans[mode] = [row["detail"] for row in rows]
+                    return plans
+
+        plans = asyncio.run(_check_plans())
+        for mode in ("has_failures", "passed"):
+            joined = "\n".join(plans[mode])
+            assert "SCAN r" not in joined, (mode, joined)
+            assert "MULTI-INDEX OR" in joined, (mode, joined)
+            assert "idx_results_test_counts" in joined, (mode, joined)
+            assert "idx_results_denorm_pending_v3" in joined, (mode, joined)
+            assert "idx_results_text_payload" in joined, (mode, joined)
+
+        nf_joined = "\n".join(plans["no_failures"])
+        assert "SCAN r" not in nf_joined, nf_joined
+        assert "MULTI-INDEX OR" in nf_joined, nf_joined
+        assert "idx_results_test_counts" in nf_joined, nf_joined
+        assert "idx_results_text_payload" in nf_joined, nf_joined
+
+    def test_text_row_stale_failure_history_mixed_version_and_legacy_passed_no_entries(
+        self, temp_db_path: Path
+    ) -> None:
+        """Findings #1, #3, #5: TEXT rows trust result_json before backfill runs."""
+
+        async def _query_modes() -> dict[str, set[str]]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                pending_blob = storage._encode_result_text(
+                    json.dumps(
+                        {
+                            "job_name": "blob-pending",
+                            "failures": [{"test_name": "t_blob_fail"}],
+                            "pad": "x" * 2048,
+                        }
+                    )
+                )
+                assert isinstance(pending_blob, bytes)
+                async with storage._connect_db() as db:
+                    # Finding #1: Pending TEXT row whose result_json has NO failures,
+                    # even with a leftover stale failure_history row from an older build.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('text-stale-fh', 'completed', ?, 0, 0, 2)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [],
+                                    "child_job_analyses": [],
+                                    "passed_count": 5,
+                                }
+                            ),
+                        ),
+                    )
+                    await db.execute(
+                        "INSERT INTO failure_history"
+                        " (job_id, job_name, build_number, test_name)"
+                        " VALUES ('text-stale-fh', 'j', 1, 'old_resolved_test')"
+                    )
+
+                    # Finding #3a: Mixed-version denorm_version=3 TEXT row rewritten
+                    # behind the version's back (columns say passed=5/fail=0, JSON has failure).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('mixed-now-failing', 'completed', ?, 0, 5, 3)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [{"test_name": "new_failure"}],
+                                    "passed_count": 5,
+                                }
+                            ),
+                        ),
+                    )
+
+                    # Finding #3b: Mixed-version denorm_version=3 TEXT row with nested
+                    # child_job_analyses failure while columns say passed=3/fail=0.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('mixed-child-failing', 'completed', ?, 0, 3, 3)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [],
+                                    "passed_count": 3,
+                                    "child_job_analyses": [
+                                        {
+                                            "job_name": "child-1",
+                                            "failures": [],
+                                            "failed_children": [
+                                                {
+                                                    "job_name": "grandchild",
+                                                    "failures": [
+                                                        {"test_name": "nested_fail"}
+                                                    ],
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ),
+                        ),
+                    )
+
+                    # Finding #3c: Mixed-version denorm_version=3 TEXT row rewritten
+                    # to passing (columns say fail=2/passed=0, JSON has failures=[], passed_count=4).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('mixed-now-passing', 'completed', ?, 2, 0, 3)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [],
+                                    "passed_count": 4,
+                                }
+                            ),
+                        ),
+                    )
+
+                    # Finding #5: Older historical passing job (denorm_version=0,
+                    # columns 0/0, JSON passed_count=7, ZERO rows in test_entries).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('legacy-v0-passed-no-entries', 'completed', ?, 0, 0, 0)",
+                        (json.dumps({"failures": [], "passed_count": 7}),),
+                    )
+
+                    # String passed_count="7" on TEXT row (also matches passed).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('legacy-v0-passed-str', 'completed', ?, 0, 0, 0)",
+                        (json.dumps({"failures": [], "passed_count": "7"}),),
+                    )
+
+                    # TEXT row omitting failures and child_job_analyses keys entirely
+                    # (must not trip SQL NULL three-valued logic on NOT text_has_fail).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('text-omitted-keys', 'completed', ?, 0, 0, 0)",
+                        (json.dumps({"passed_count": 6}),),
+                    )
+
+                    # Malformed JSON TEXT row: must not raise; falls back to columns.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('malformed-text-fail', 'completed', '{not-json', 1, 0, 3)"
+                    )
+
+                    # Pending v2 BLOB row (not TEXT): uses test_entries/failure_history fallback.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('pending-blob-fail', 'completed', ?, 0, 0, 2)",
+                        (pending_blob,),
+                    )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('pending-blob-fail', 't_blob_fail', 'failed')"
+                    )
+                    await db.commit()
+
+                    results: dict[str, set[str]] = {}
+                    for mode in ("has_failures", "passed", "no_failures"):
+                        pred = job_filters.build_test_result_predicate(mode)
+                        rows = await (
+                            await db.execute(
+                                f"SELECT r.job_id FROM results r WHERE {pred}"
+                            )
+                        ).fetchall()
+                        results[mode] = {row["job_id"] for row in rows}
+                    return results
+
+        matched = asyncio.run(_query_modes())
+        assert matched["has_failures"] == {
+            "mixed-now-failing",
+            "mixed-child-failing",
+            "malformed-text-fail",
+            "pending-blob-fail",
+        }
+        assert matched["passed"] == {
+            "text-stale-fh",
+            "mixed-now-passing",
+            "legacy-v0-passed-no-entries",
+            "legacy-v0-passed-str",
+            "text-omitted-keys",
+        }
+        assert matched["no_failures"] == {
+            "text-stale-fh",
+            "mixed-now-passing",
+            "legacy-v0-passed-no-entries",
+            "legacy-v0-passed-str",
+            "text-omitted-keys",
+        }

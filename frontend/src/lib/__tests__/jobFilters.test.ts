@@ -34,7 +34,7 @@ const values = (over: Partial<JobFilterValues> = {}): JobFilterValues => ({
 })
 
 describe('canonical keys', () => {
-  it('lists the twelve dimensions once, in bar order', () => {
+  it('lists the thirteen dimensions once, in bar order', () => {
     expect(JOB_FILTER_KEYS).toEqual([
       'search',
       'team',
@@ -45,6 +45,7 @@ describe('canonical keys', () => {
       'status',
       'review_status',
       'analysis_state',
+      'test_result',
       'submitted_by',
       'date_from',
       'date_to',
@@ -60,6 +61,7 @@ describe('URL round-trip', () => {
       team: ['a', 'b'],
       status: ['failed'],
       review_status: 'reviewed',
+      test_result: 'has_failures',
       date_from: '2025-01-01',
       date_to: '2025-12-31',
       test_name: 'tests.login.test_one',
@@ -71,6 +73,7 @@ describe('URL round-trip', () => {
     expect(url.get('search')).toBe('kubevirt')
     expect(url.getAll('team')).toEqual(['a', 'b'])
     expect(url.get('review_status')).toBe('reviewed')
+    expect(url.get('test_result')).toBe('has_failures')
     expect(jobFiltersFromParams(url, DASHBOARD_KEYS)).toEqual(start)
   })
 
@@ -150,6 +153,12 @@ describe('preset normalisation', () => {
     )
   })
 
+  it('falls back to all for an invalid test_result value', () => {
+    expect(jobFiltersFromFilters({ test_result: 'bogus' }).test_result).toBe('all')
+    expect(jobFiltersToFilters(jobFiltersFromFilters({ test_result: 'bogus' }))).toEqual({})
+    expect(jobFiltersToFilters(values({ test_result: 'all' }))).toEqual({})
+  })
+
   it('collapses the parked selectors, so a clean view is `{}`', () => {
     expect(jobFiltersToFilters(EMPTY_JOB_FILTERS)).toEqual({})
   })
@@ -164,6 +173,7 @@ describe('per-page API encoding', () => {
     status: ['failed'],
     submitted_by: ['alice'],
     review_status: 'not_reviewed',
+    test_result: 'has_failures',
     date_from: '2025-01-01',
     test_name: 'login',
     test_name_mode: 'exact',
@@ -176,6 +186,7 @@ describe('per-page API encoding', () => {
     expect(q.getAll('label')).toEqual(['nightly'])
     expect(q.getAll('exclude_label')).toEqual(['flaky'])
     expect(q.getAll('submitted_by')).toEqual(['alice'])
+    expect(q.get('test_result')).toBe('has_failures')
     expect(q.get('test_name')).toBe('login')
     expect(q.get('test_name_mode')).toBe('exact')
   })
@@ -187,6 +198,7 @@ describe('per-page API encoding', () => {
     expect(q.get('tags')).toBe('nightly')
     expect(q.get('exclude_tags')).toBe('flaky')
     expect(q.getAll('team')).toEqual(['a,b'])
+    expect(q.get('test_result')).toBe('has_failures')
     // The job-list dimension travels the same way on both pages: the reports
     // aggregate filters jobs by a failing test too.
     expect(q.get('test_name')).toBe('login')
@@ -194,11 +206,12 @@ describe('per-page API encoding', () => {
   })
 
   it('omits the parked selectors from both pages', () => {
-    const parked = values({ review_status: 'all', analysis_state: 'all' })
+    const parked = values({ review_status: 'all', analysis_state: 'all', test_result: 'all' })
     for (const page of ['dashboard', 'reports'] as const) {
       const q = jobFiltersToApiQuery(page, parked)
       expect(q.get('review_status')).toBeNull()
       expect(q.get('analysis_state')).toBeNull()
+      expect(q.get('test_result')).toBeNull()
     }
   })
 })
@@ -247,6 +260,7 @@ describe('hasActiveJobFilters', () => {
     ['status', { status: ['failed'] }],
     ['review_status', { review_status: 'reviewed' }],
     ['analysis_state', { analysis_state: 'submitted' }],
+    ['test_result', { test_result: 'has_failures' }],
     ['submitted_by', { submitted_by: ['alice'] }],
     ['date_from', { date_from: '2026-11-01' }],
     ['date_to', { date_to: '2026-11-10' }],

@@ -90,6 +90,7 @@ function JobFilterBarHarness() {
         statuses={{ selected: new Set(), onToggle: () => {}, onClear: () => {} }}
         reviewStatus={{ value: 'all', onChange: () => {} }}
         analysisState={{ value: 'all', onChange: () => {} }}
+        testResult={{ value: 'all', onChange: () => {} }}
         dateRange={{ from: '', to: '', onChange: () => {} }}
         facets={{
           items: SAMPLE_FACETS,

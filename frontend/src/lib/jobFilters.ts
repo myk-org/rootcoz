@@ -9,6 +9,8 @@
  * entry point.
  */
 
+import { parseTestResult, type TestResultFilter } from './test-result'
+
 export type FilterValues = Record<string, string | string[]>
 
 /** A page that lists or aggregates jobs. */
@@ -26,7 +28,7 @@ export type TestNameMode = (typeof TEST_NAME_MODES)[number]['value']
 
 export const DEFAULT_TEST_NAME_MODE: TestNameMode = 'contains'
 
-/** The twelve canonical dimensions, in bar order. Both pages use this list. */
+/** The thirteen canonical dimensions, in bar order. Both pages use this list. */
 export const JOB_FILTER_KEYS = [
   'search',
   'team',
@@ -37,6 +39,7 @@ export const JOB_FILTER_KEYS = [
   'status',
   'review_status',
   'analysis_state',
+  'test_result',
   'submitted_by',
   'date_from',
   'date_to',
@@ -65,6 +68,7 @@ export interface JobFilterValues {
   status: string[]
   review_status: string
   analysis_state: string
+  test_result: TestResultFilter
   submitted_by: string[]
   date_from: string
   date_to: string
@@ -82,6 +86,7 @@ export const EMPTY_JOB_FILTERS: JobFilterValues = {
   status: [],
   review_status: 'all',
   analysis_state: 'all',
+  test_result: 'all',
   submitted_by: [],
   date_from: '',
   date_to: '',
@@ -223,6 +228,7 @@ export function jobFiltersFromFilters(
     status: asList(filters.status),
     review_status: asText(filters.review_status) || 'all',
     analysis_state: asText(filters.analysis_state) || 'all',
+    test_result: parseTestResult(asText(filters.test_result)),
     submitted_by: normalizeSubmitters(asList(filters.submitted_by), options.submitters ?? []),
     date_from: asText(filters.date_from) || asText(filters.from),
     date_to: asText(filters.date_to) || asText(filters.to),
@@ -247,6 +253,7 @@ export function jobFiltersToFilters(values: JobFilterValues): FilterValues {
   }
   if (values.review_status !== 'all') out.review_status = values.review_status
   if (values.analysis_state !== 'all') out.analysis_state = values.analysis_state
+  if (values.test_result !== 'all') out.test_result = values.test_result
   if (values.date_from) out.date_from = values.date_from
   if (values.date_to) out.date_to = values.date_to
   if (values.test_name) {
@@ -314,6 +321,7 @@ export function jobFiltersToApiQuery(page: FilterPage, values: JobFilterValues):
   }
   if (values.review_status !== 'all') params.set('review_status', values.review_status)
   if (values.analysis_state !== 'all') params.set('analysis_state', values.analysis_state)
+  if (values.test_result !== 'all') params.set('test_result', values.test_result)
   if (values.date_from) params.set('date_from', values.date_from)
   if (values.date_to) params.set('date_to', values.date_to)
   if (values.test_name) {

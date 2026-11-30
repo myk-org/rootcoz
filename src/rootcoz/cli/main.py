@@ -1009,6 +1009,11 @@ def dashboard(
         "--analysis-state",
         help="Filter: submitted, analyzed.",
     ),
+    test_result: str = typer.Option(
+        "all",
+        "--test-result",
+        help="Filter: all, has_failures, passed, no_failures.",
+    ),
     test_name: str = typer.Option(
         "",
         "--test-name",
@@ -1030,6 +1035,7 @@ def dashboard(
         or search
         or review_status != "all"
         or analysis_state
+        or test_result != "all"
         or test_name
         or limit != 500
     )
@@ -1042,6 +1048,7 @@ def dashboard(
                 search=search,
                 review_status=review_status,
                 analysis_state=analysis_state,
+                test_result=test_result,
                 submitted_by=submitted_by or None,
                 test_name=test_name,
                 test_name_mode=test_name_mode,
@@ -6711,6 +6718,9 @@ _REPORT_SUBMITTED_BY_OPTION = typer.Option(
 _REPORT_ANALYSIS_STATE_OPTION = typer.Option(
     "", "--analysis-state", help="Filter: submitted, analyzed."
 )
+_REPORT_TEST_RESULT_OPTION = typer.Option(
+    "", "--test-result", help="Filter: has_failures, passed, no_failures."
+)
 _REPORT_TEST_NAME_OPTION = typer.Option(
     "",
     "--test-name",
@@ -6736,6 +6746,7 @@ def reports_totals(
     review_status: str = _REPORT_REVIEW_STATUS_OPTION,
     submitted_by: list[str] = _REPORT_SUBMITTED_BY_OPTION,
     analysis_state: str = _REPORT_ANALYSIS_STATE_OPTION,
+    test_result: str = _REPORT_TEST_RESULT_OPTION,
     test_name: str = _REPORT_TEST_NAME_OPTION,
     test_name_mode: str = _REPORT_TEST_NAME_MODE_OPTION,
     json_output: bool = _JSON_OPTION,
@@ -6758,6 +6769,7 @@ def reports_totals(
             review_status=review_status,
             submitted_by=submitted_by or None,
             analysis_state=analysis_state,
+            test_result=test_result,
             test_name=test_name,
             test_name_mode=test_name_mode,
         )
@@ -6805,6 +6817,7 @@ def reports_overrides(
     review_status: str = _REPORT_REVIEW_STATUS_OPTION,
     submitted_by: list[str] = _REPORT_SUBMITTED_BY_OPTION,
     analysis_state: str = _REPORT_ANALYSIS_STATE_OPTION,
+    test_result: str = _REPORT_TEST_RESULT_OPTION,
     test_name: str = _REPORT_TEST_NAME_OPTION,
     test_name_mode: str = _REPORT_TEST_NAME_MODE_OPTION,
     json_output: bool = _JSON_OPTION,
@@ -6827,6 +6840,7 @@ def reports_overrides(
             review_status=review_status,
             submitted_by=submitted_by or None,
             analysis_state=analysis_state,
+            test_result=test_result,
             test_name=test_name,
             test_name_mode=test_name_mode,
         )
@@ -6874,6 +6888,7 @@ def reports_issues(
     review_status: str = _REPORT_REVIEW_STATUS_OPTION,
     submitted_by: list[str] = _REPORT_SUBMITTED_BY_OPTION,
     analysis_state: str = _REPORT_ANALYSIS_STATE_OPTION,
+    test_result: str = _REPORT_TEST_RESULT_OPTION,
     test_name: str = _REPORT_TEST_NAME_OPTION,
     test_name_mode: str = _REPORT_TEST_NAME_MODE_OPTION,
     json_output: bool = _JSON_OPTION,
@@ -6896,6 +6911,7 @@ def reports_issues(
             review_status=review_status,
             submitted_by=submitted_by or None,
             analysis_state=analysis_state,
+            test_result=test_result,
             test_name=test_name,
             test_name_mode=test_name_mode,
         )

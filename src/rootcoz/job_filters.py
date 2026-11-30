@@ -24,7 +24,7 @@ from rootcoz.tag_facets import TagFacet, partition_labels_by_facets
 
 FILTER_PRESET_PAGES: tuple[str, ...] = ("dashboard", "reports")
 
-# Canonical 14 dimensions matching frontend/src/lib/jobFilters.ts
+# Canonical 15 dimensions matching frontend/src/lib/jobFilters.ts
 # (JOB_FILTER_KEYS + TEST_NAME_FILTER_KEYS).
 CANONICAL_JOB_FILTER_KEYS: frozenset[str] = frozenset(
     {
@@ -37,6 +37,7 @@ CANONICAL_JOB_FILTER_KEYS: frozenset[str] = frozenset(
         "status",
         "review_status",
         "analysis_state",
+        "test_result",
         "submitted_by",
         "date_from",
         "date_to",
@@ -79,6 +80,12 @@ VALID_ANALYSIS_STATES: frozenset[str] = frozenset(
 VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
     {"", "all", "reviewed", "not_reviewed"}
 )
+VALID_TEST_RESULTS: frozenset[str] = frozenset(
+    {"", "all", "has_failures", "passed", "no_failures"}
+)
+# Denorm version that introduced failure_count and passed_count on results.
+# Rows below this version fall back to test_entries/failure_history until backfilled.
+TEST_COUNTS_DENORM_VERSION: int = 3
 
 
 # ─── Canonical model & parsing / validation ─────────────────────────────────
@@ -170,6 +177,17 @@ def normalize_analysis_state(value: str | None) -> str:
     return cleaned
 
 
+def normalize_test_result(value: str | None) -> str:
+    """Validate and normalize ``test_result`` (``""`` or ``"all"`` -> ``""``)."""
+    cleaned = (value or "").strip()
+    if cleaned not in VALID_TEST_RESULTS:
+        raise ValueError(
+            f"Invalid test_result '{cleaned}'. "
+            "Must be one of: all, has_failures, passed, no_failures."
+        )
+    return "" if cleaned == "all" else cleaned
+
+
 def validate_test_name_mode(mode: str | None) -> str:
     """Validate ``test_name_mode`` against ``TEST_NAME_MODES``."""
     resolved = mode if mode is not None and mode != "" else DEFAULT_TEST_NAME_MODE
@@ -196,6 +214,7 @@ class JobFilters:
     date_to: str = ""
     review_status: str = ""
     analysis_state: str = ""
+    test_result: str = ""
     submitters: frozenset[str] = frozenset()
     test_name: str = ""
     test_name_mode: str = DEFAULT_TEST_NAME_MODE
@@ -215,6 +234,7 @@ class JobFilters:
         date_to: str = "",
         review_status: str = "",
         analysis_state: str = "",
+        test_result: str = "",
         submitters: str | Sequence[str] | set[str] | frozenset[str] | None = None,
         test_name: str = "",
         test_name_mode: str = DEFAULT_TEST_NAME_MODE,
@@ -238,6 +258,7 @@ class JobFilters:
             date_to=(date_to or "").strip(),
             review_status=normalize_review_status(review_status),
             analysis_state=normalize_analysis_state(analysis_state),
+            test_result=normalize_test_result(test_result),
             submitters=normalized_submitters,
             test_name=test_name or "",
             test_name_mode=validate_test_name_mode(test_name_mode),
@@ -261,6 +282,7 @@ def parse_job_filters_query(
     legacy_to: str = "",
     review_status: str = "",
     analysis_state: str = "",
+    test_result: str = "",
     submitted_by: str | Sequence[str] | None = None,
     test_name: str = "",
     test_name_mode: str = DEFAULT_TEST_NAME_MODE,
@@ -303,6 +325,7 @@ def parse_job_filters_query(
         date_to=resolved_date_to,
         review_status=review_status,
         analysis_state=analysis_state,
+        test_result=test_result,
         submitters=submitted_by,
         test_name=test_name,
         test_name_mode=test_name_mode,
@@ -334,6 +357,11 @@ def validate_filter_preset_filters(page: str, filters: Mapping[str, Any]) -> Non
             f"Invalid test_name_mode {test_name_mode!r}. "
             f"Must be one of: {', '.join(TEST_NAME_MODES)}"
         )
+    test_result = filters.get("test_result")
+    if test_result is not None:
+        if not isinstance(test_result, str):
+            raise ValueError("Filter 'test_result' must be a string")
+        normalize_test_result(test_result)
     submitters = filters.get("submitted_by")
     if submitters is not None:
         values = [submitters] if isinstance(submitters, str) else list(submitters)
@@ -540,6 +568,92 @@ def build_analysis_state_predicate(
     return f"COALESCE({column}, 'analyzed') = ?", [normalized]
 
 
+def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -> str:
+    """Compile ``test_result`` into an index-backed SQL predicate.
+
+    Partitions rows into three disjoint classes served by ``MULTI-INDEX OR``:
+    - Proven non-TEXT rows (compressed current-version BLOBs and NULL payloads)
+      use ``idx_results_test_counts`` directly.
+    - Pending legacy BLOB rows (``denorm_version < TEST_COUNTS_DENORM_VERSION``)
+      use ``idx_results_denorm_pending_v3`` with ``test_entries`` /
+      ``failure_history`` fallbacks.
+    - Inline TEXT rows at any ``denorm_version >= 0`` use
+      ``idx_results_text_payload`` and evaluate ``result_json`` directly so
+      unbackfilled legacy rows (including passing rows with no ``test_entries``)
+      and mixed-version older-build TEXT rewrites always match
+      ``_parse_dashboard_row``.
+    """
+    normalized = normalize_test_result(test_result)
+    if not normalized:
+        return ""
+    a = results_alias
+    v = TEST_COUNTS_DENORM_VERSION
+    jid = f"{a}.job_id"
+    rj = f"{a}.result_json"
+    non_text = f"({rj} IS NULL OR typeof({rj}) != 'text')"
+    pending_blob = f"{a}.denorm_version < {v} AND typeof({rj}) = 'blob'"
+    text_row = f"{a}.denorm_version >= 0 AND typeof({rj}) = 'text'"
+    legacy_fail = (
+        f"(EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
+        " AND te_tr.status = 'failed')"
+        f" OR EXISTS (SELECT 1 FROM failure_history fh_tr WHERE fh_tr.job_id = {jid}))"
+    )
+    no_legacy_fail = (
+        f"(NOT EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
+        " AND te_tr.status = 'failed')"
+        f" AND NOT EXISTS (SELECT 1 FROM failure_history fh_tr WHERE fh_tr.job_id = {jid}))"
+    )
+    legacy_pass = (
+        f"EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
+        " AND te_tr.status = 'passed')"
+    )
+    text_is_obj = f"(json_valid({rj}) AND json_type({rj}) IS 'object')"
+    # Use NULL-safe `IS` comparisons so missing keys yield 0 (not SQL NULL),
+    # keeping `NOT text_has_fail` strictly boolean under three-valued logic.
+    text_has_fail = (
+        f"((json_type({rj}, '$.failures') IS 'array'"
+        f" AND json_array_length({rj}, '$.failures') > 0)"
+        f" OR (json_type({rj}, '$.child_job_analyses') IS 'array'"
+        f" AND json_array_length({rj}, '$.child_job_analyses') > 0"
+        f" AND EXISTS (SELECT 1 FROM json_tree({rj}, '$.child_job_analyses') jt"
+        " WHERE jt.key = 'failures' AND jt.type = 'array'"
+        " AND json_array_length(jt.value) > 0)))"
+    )
+    text_has_pass = (
+        f"((json_type({rj}, '$.passed_count') IS 'integer'"
+        f" AND json_extract({rj}, '$.passed_count') > 0)"
+        f" OR (json_type({rj}, '$.passed_count') IS 'text'"
+        f" AND trim(json_extract({rj}, '$.passed_count')) != ''"
+        f" AND trim(json_extract({rj}, '$.passed_count')) NOT GLOB '*[^0-9]*'"
+        f" AND CAST(trim(json_extract({rj}, '$.passed_count')) AS INTEGER) > 0))"
+    )
+    if normalized == "has_failures":
+        return (
+            f"(({a}.failure_count > 0 AND {non_text})"
+            f" OR ({pending_blob} AND {legacy_fail})"
+            f" OR ({text_row} AND CASE WHEN {text_is_obj}"
+            f" THEN {text_has_fail} ELSE {a}.failure_count > 0 END))"
+        )
+    if normalized == "passed":
+        return (
+            f"(({a}.failure_count = 0 AND {a}.passed_count > 0 AND {non_text}"
+            f" AND ({a}.denorm_version >= {v} OR {no_legacy_fail}))"
+            f" OR ({pending_blob} AND {a}.failure_count = 0"
+            f" AND {no_legacy_fail} AND {legacy_pass})"
+            f" OR ({text_row} AND CASE WHEN {text_is_obj}"
+            f" THEN (NOT {text_has_fail} AND {text_has_pass})"
+            f" ELSE ({a}.failure_count = 0 AND {a}.passed_count > 0) END))"
+        )
+    if normalized == "no_failures":
+        return (
+            f"(({a}.failure_count = 0 AND {non_text}"
+            f" AND ({a}.denorm_version >= {v} OR {no_legacy_fail}))"
+            f" OR ({text_row} AND CASE WHEN {text_is_obj}"
+            f" THEN NOT {text_has_fail} ELSE {a}.failure_count = 0 END))"
+        )
+    return ""
+
+
 def build_submitted_by_predicate(
     values: set[str] | frozenset[str], *, column: str = "submitted_by"
 ) -> tuple[str, list[str]]:
@@ -630,6 +744,7 @@ def compile_job_filter_sql(
         effective_statuses
         or filters.submitters
         or filters.analysis_state
+        or filters.test_result
         or filters.search
     )
     needs_results_join = has_results_only_filters or (
@@ -718,6 +833,12 @@ def compile_job_filter_sql(
     if analysis_clause:
         conditions.append(analysis_clause)
         params.extend(analysis_params)
+
+    test_result_clause = build_test_result_predicate(
+        filters.test_result, results_alias=results_alias
+    )
+    if test_result_clause:
+        conditions.append(test_result_clause)
 
     if filters.submitters:
         sub_clause, sub_params = build_submitted_by_predicate(

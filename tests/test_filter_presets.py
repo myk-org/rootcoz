@@ -598,6 +598,54 @@ class TestFilterPresetHardening:
         assert resp.status_code == 201, resp.text
         assert resp.json()["filters"] == {"analysis_state": "analyzed"}
 
+    def test_test_result_filter_presets_accepted_and_validated(self, client):
+        cookies = _register(client, "alice")
+        dash = _create(
+            client,
+            cookies,
+            name="Failing jobs",
+            page="dashboard",
+            filters={"test_result": "has_failures"},
+        )
+        assert dash.status_code == 201, dash.text
+        assert dash.json()["filters"] == {"test_result": "has_failures"}
+
+        rep = _create(
+            client,
+            cookies,
+            name="Passed report",
+            page="reports",
+            filters={"test_result": "passed"},
+        )
+        assert rep.status_code == 201, rep.text
+        assert rep.json()["filters"] == {"test_result": "passed"}
+
+        bad_val = _create(
+            client,
+            cookies,
+            name="Bad value",
+            page="dashboard",
+            filters={"test_result": "invalid"},
+        )
+        assert bad_val.status_code == 422, bad_val.text
+
+        bad_type = _create(
+            client,
+            cookies,
+            name="Bad type",
+            page="dashboard",
+            filters={"test_result": ["has_failures"]},
+        )
+        assert bad_type.status_code == 422, bad_type.text
+
+        preset_id = dash.json()["id"]
+        bad_update = client.put(
+            f"/api/user/filter-presets/{preset_id}",
+            json={"filters": {"test_result": "bogus"}},
+            cookies=cookies,
+        )
+        assert bad_update.status_code == 422, bad_update.text
+
     def test_response_schema_and_headers(self, client):
         cookies = _register(client, "alice")
         resp = _create(client, cookies, name="Schema")

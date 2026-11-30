@@ -913,3 +913,122 @@ describe('DashboardPage Test Results column (#671)', () => {
     expect(within(groupedRow).getByText('4')).toBeInTheDocument()
   })
 })
+
+describe('DashboardPage test result filter (#684)', () => {
+  beforeEach(() => {
+    resetLastAppliedPresetForTests()
+  })
+
+  afterEach(() => {
+    apiGet.mockReset()
+    apiPost.mockReset()
+    apiPut.mockReset()
+  })
+
+  it('selects test result via combobox, syncs URL and API query, and omits all', async () => {
+    mockApi(5)
+    renderPage()
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+
+    const trigger = screen.getByRole('combobox', { name: 'Test result filter' })
+    expect(trigger).toHaveTextContent('Results: All')
+    expect(requests.at(-1)?.get('test_result')).toBeNull()
+
+    await userEvent.click(trigger)
+    await userEvent.click(await screen.findByRole('option', { name: 'Has failures' }))
+
+    await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBe('has_failures'))
+    expect(screen.getByTestId('location-probe').textContent).toContain('test_result=has_failures')
+    expect(trigger).toHaveTextContent('Results: Has failures')
+
+    await userEvent.click(trigger)
+    await userEvent.click(await screen.findByRole('option', { name: 'All' }))
+
+    await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBeNull())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/')
+    expect(trigger).toHaveTextContent('Results: All')
+  })
+
+  it('hydrates from URL and falls back to All on invalid values', async () => {
+    mockApi(5)
+    const { unmount } = renderPage('/?test_result=passed')
+    await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBe('passed'))
+    expect(screen.getByRole('combobox', { name: 'Test result filter' })).toHaveTextContent('Results: Passed')
+    unmount()
+
+    mockApi(5)
+    renderPage('/?test_result=bogus')
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+    expect(requests.at(-1)?.get('test_result')).toBeNull()
+    expect(screen.getByRole('combobox', { name: 'Test result filter' })).toHaveTextContent('Results: All')
+  })
+
+  it('resets pagination to page 1 (offset=0) when test result changes on page 2', async () => {
+    mockApi(25)
+    renderPage()
+    await waitFor(() => expect(requests[0]?.get('offset')).toBe('0'))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(requests.at(-1)?.get('offset')).toBe('20'))
+
+    await userEvent.click(screen.getByRole('combobox', { name: 'Test result filter' }))
+    await userEvent.click(await screen.findByRole('option', { name: 'No failures' }))
+
+    await waitFor(() => {
+      const last = requests.at(-1)
+      expect(last?.get('test_result')).toBe('no_failures')
+      expect(last?.get('offset')).toBe('0')
+    })
+  })
+
+  it('preserves 300ms search debounce without triggering immediate API fetches', async () => {
+    mockApi(5)
+    renderPage()
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+    const countBeforeTyping = requests.length
+
+    const input = screen.getByPlaceholderText('Filter jobs...')
+    fireEvent.change(input, { target: { value: 'kubevirt' } })
+    expect(input).toHaveValue('kubevirt')
+    // Clear filters appears immediately on keystroke, while API fetch waits for debounce
+    expect(screen.getByRole('button', { name: 'Clear filters' })).toBeInTheDocument()
+
+    await new Promise((r) => setTimeout(r, 150))
+    expect(requests.length).toBe(countBeforeTyping)
+
+    await waitFor(() => expect(requests.at(-1)?.get('search')).toBe('kubevirt'), { timeout: 500 })
+    expect(requests.length).toBe(countBeforeTyping + 1)
+  })
+
+  it('clears test_result on Clear filters and restores it when applying a preset', async () => {
+    const failingPreset = {
+      id: 10,
+      name: 'Failing jobs',
+      page: 'dashboard',
+      scope: 'user',
+      filters: { test_result: 'has_failures' },
+      created_at: '2026-01-01T00:00:00',
+      updated_at: '2026-01-01T00:00:00',
+    }
+    mockApi(5)
+    const fallback = apiGet.getMockImplementation()!
+    apiGet.mockImplementation((path: string) =>
+      path.startsWith('/api/user/filter-presets') ? Promise.resolve([failingPreset]) : fallback(path),
+    )
+
+    renderPage('/?test_result=has_failures')
+    await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBe('has_failures'))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    expect(screen.getByTestId('location-probe').textContent).toBe('/')
+    expect(screen.getByRole('combobox', { name: 'Test result filter' })).toHaveTextContent('Results: All')
+    await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBeNull())
+
+    await userEvent.click(screen.getByTestId('filter-presets-trigger'))
+    await userEvent.click(screen.getByTestId('filter-preset-10'))
+
+    await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBe('has_failures'))
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?test_result=has_failures')
+    expect(screen.getByRole('combobox', { name: 'Test result filter' })).toHaveTextContent('Results: Has failures')
+  })
+})
