@@ -1305,12 +1305,50 @@ _PENDING_TEST_COUNTS_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_results_denorm_pending_v3"
     f" ON results (denorm_version) WHERE denorm_version < {_RESULTS_DENORM_VERSION}"
 )
+_TEXT_PAYLOAD_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_results_text_payload"
+    " ON results (denorm_version) WHERE typeof(result_json) = 'text'"
+)
+_TEST_COUNT_INDEXES: tuple[tuple[str, str], ...] = (
+    ("idx_results_test_counts", _TEST_COUNTS_INDEX_SQL),
+    ("idx_results_denorm_pending_v3", _PENDING_TEST_COUNTS_INDEX_SQL),
+    ("idx_results_text_payload", _TEXT_PAYLOAD_INDEX_SQL),
+)
 
 
-async def _ensure_test_count_indexes(db: aiosqlite.Connection) -> None:
-    """Create the ``test_result`` filter indexes (idempotent)."""
-    await db.execute(_TEST_COUNTS_INDEX_SQL)
-    await db.execute(_PENDING_TEST_COUNTS_INDEX_SQL)
+async def _ensure_test_count_indexes(
+    db: aiosqlite.Connection, *, sweep: _SweepDb | None = None
+) -> None:
+    """Create the ``test_result`` filter indexes if any are missing.
+
+    Checks ``sqlite_master`` with a read-only query first so steady-state boots
+    take zero write locks and issue zero DDL. Each missing index builds in its
+    own autocommit DDL statement rather than holding one write transaction
+    across multiple index builds.
+    """
+    existing = {
+        row[0]
+        for row in await (
+            await db.execute(
+                "SELECT name FROM sqlite_master"
+                " WHERE type='index'"
+                " AND name IN ("
+                "'idx_results_test_counts',"
+                " 'idx_results_denorm_pending_v3',"
+                " 'idx_results_text_payload'"
+                ")"
+            )
+        ).fetchall()
+    }
+    if len(existing) == len(_TEST_COUNT_INDEXES):
+        return
+    for index_name, create_sql in _TEST_COUNT_INDEXES:
+        if index_name in existing:
+            continue
+        if sweep is not None and not _sweep_path_still_pinned(sweep):
+            sweep.moved = True
+            break
+        await db.execute(create_sql)
 
 
 # One-shot: the plain-column index replaced an expression index of the same
@@ -1449,32 +1487,48 @@ async def backfill_results_denorm(batch_size: int = 200) -> int:
         )
         pending = (await cursor.fetchone())[0]
         done = 0
-        if pending:
-            logger.info(
-                "Migration: deriving denormalized columns for %d results row(s)",
-                pending,
-            )
-            done = await _derive_denorm_pages(
-                sweep, _DENORM_PENDING_UNPROVEN, (_RESULTS_DENORM_VERSION,), batch_size
-            )
-            # Second: rows an older build inserted and never derived at all.
-            if not sweep.moved:
-                done += await _derive_denorm_pages(
-                    sweep, _DENORM_PENDING_BELOW, (_RESULTS_DENORM_VERSION,), batch_size
+        sweep_failed = False
+        try:
+            if pending:
+                logger.info(
+                    "Migration: deriving denormalized columns for %d results row(s)",
+                    pending,
                 )
-        # Ensure test_result indexes in the background (including when pending == 0)
-        # so upgraded non-empty DBs never stall init_db() / /health.
-        if not sweep.moved:
-            if not _sweep_path_still_pinned(sweep):
-                sweep.moved = True
-            else:
-                await db.execute("BEGIN IMMEDIATE")
-                await _ensure_test_count_indexes(db)
-                if not _sweep_path_still_pinned(sweep):
-                    await db.rollback()
-                    sweep.moved = True
+                done = await _derive_denorm_pages(
+                    sweep,
+                    _DENORM_PENDING_UNPROVEN,
+                    (_RESULTS_DENORM_VERSION,),
+                    batch_size,
+                )
+                # Second: rows an older build inserted and never derived at all.
+                if not sweep.moved:
+                    done += await _derive_denorm_pages(
+                        sweep,
+                        _DENORM_PENDING_BELOW,
+                        (_RESULTS_DENORM_VERSION,),
+                        batch_size,
+                    )
+        except BaseException:
+            sweep_failed = True
+            raise
+        finally:
+            # Ensure test_result indexes in the background (including when
+            # pending == 0 or a derivation page raised a transient error) so
+            # upgraded non-empty DBs never stall init_db() / /health.
+            if not sweep.moved:
+                if sweep_failed:
+                    try:
+                        if db.in_transaction:
+                            await db.rollback()
+                        await _ensure_test_count_indexes(db, sweep=sweep)
+                    except Exception:
+                        logger.warning(
+                            "Migration: failed to ensure test_result indexes"
+                            " after denorm backfill error",
+                            exc_info=True,
+                        )
                 else:
-                    await db.commit()
+                    await _ensure_test_count_indexes(db, sweep=sweep)
     if sweep.moved:
         _sweep_stopped("denorm backfill", db_path)
         logger.info(
@@ -6132,18 +6186,19 @@ async def populate_failure_history(
     """
     logger.debug(f"populate_failure_history: job_id={job_id}")
     rows = _history_rows_for_result(job_id, result_data, analyzed_at=analyzed_at)
-    if not rows:
-        logger.debug(
-            f"populate_failure_history: job_id={job_id}, no failures to insert"
-        )
-        return
-
     async with _connect_db() as db:
-        # Delete existing rows for this job_id (supports re-analysis)
+        # Delete existing rows for this job_id (supports re-analysis, including
+        # when re-analysis resolves all previously recorded failures).
         await db.execute(
             "DELETE FROM failure_history WHERE job_id = ?",
             (job_id,),
         )
+        if not rows:
+            await db.commit()
+            logger.debug(
+                f"populate_failure_history: job_id={job_id}, no failures to insert"
+            )
+            return
 
         # Use analyzed_at when provided (backfill), otherwise let the DB default
         # apply.  analyzed_at is last in the column list, so the sliced columns

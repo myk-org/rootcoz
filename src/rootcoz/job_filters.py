@@ -569,45 +569,87 @@ def build_analysis_state_predicate(
 
 
 def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -> str:
-    """Compile ``test_result`` into a version-guarded SQL predicate.
+    """Compile ``test_result`` into an index-backed SQL predicate.
 
-    Rows at ``denorm_version >= TEST_COUNTS_DENORM_VERSION`` use the indexed
-    ``failure_count``/``passed_count`` columns directly; unbackfilled legacy rows
-    fall back to ``test_entries`` and ``failure_history`` so upgrades never
-    misfilter jobs while the background backfill is still running.
+    Partitions rows into three disjoint classes served by ``MULTI-INDEX OR``:
+    - Proven non-TEXT rows (compressed current-version BLOBs and NULL payloads)
+      use ``idx_results_test_counts`` directly.
+    - Pending legacy BLOB rows (``denorm_version < TEST_COUNTS_DENORM_VERSION``)
+      use ``idx_results_denorm_pending_v3`` with ``test_entries`` /
+      ``failure_history`` fallbacks.
+    - Inline TEXT rows at any ``denorm_version >= 0`` use
+      ``idx_results_text_payload`` and evaluate ``result_json`` directly so
+      unbackfilled legacy rows (including passing rows with no ``test_entries``)
+      and mixed-version older-build TEXT rewrites always match
+      ``_parse_dashboard_row``.
     """
     normalized = normalize_test_result(test_result)
     if not normalized:
         return ""
-    jid = f"{results_alias}.job_id"
-    pending = f"{results_alias}.denorm_version < {TEST_COUNTS_DENORM_VERSION}"
-    has_legacy_failure = (
+    a = results_alias
+    v = TEST_COUNTS_DENORM_VERSION
+    jid = f"{a}.job_id"
+    rj = f"{a}.result_json"
+    non_text = f"({rj} IS NULL OR typeof({rj}) != 'text')"
+    pending_blob = f"{a}.denorm_version < {v} AND typeof({rj}) = 'blob'"
+    text_row = f"{a}.denorm_version >= 0 AND typeof({rj}) = 'text'"
+    legacy_fail = (
         f"(EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
         " AND te_tr.status = 'failed')"
         f" OR EXISTS (SELECT 1 FROM failure_history fh_tr WHERE fh_tr.job_id = {jid}))"
     )
-    no_legacy_failure = (
+    no_legacy_fail = (
         f"(NOT EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
         " AND te_tr.status = 'failed')"
         f" AND NOT EXISTS (SELECT 1 FROM failure_history fh_tr WHERE fh_tr.job_id = {jid}))"
     )
-    has_legacy_passed = (
+    legacy_pass = (
         f"EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
         " AND te_tr.status = 'passed')"
     )
+    text_is_obj = f"(json_valid({rj}) AND json_type({rj}) IS 'object')"
+    # Use NULL-safe `IS` comparisons so missing keys yield 0 (not SQL NULL),
+    # keeping `NOT text_has_fail` strictly boolean under three-valued logic.
+    text_has_fail = (
+        f"((json_type({rj}, '$.failures') IS 'array'"
+        f" AND json_array_length({rj}, '$.failures') > 0)"
+        f" OR (json_type({rj}, '$.child_job_analyses') IS 'array'"
+        f" AND json_array_length({rj}, '$.child_job_analyses') > 0"
+        f" AND EXISTS (SELECT 1 FROM json_tree({rj}, '$.child_job_analyses') jt"
+        " WHERE jt.key = 'failures' AND jt.type = 'array'"
+        " AND json_array_length(jt.value) > 0)))"
+    )
+    text_has_pass = (
+        f"((json_type({rj}, '$.passed_count') IS 'integer'"
+        f" AND json_extract({rj}, '$.passed_count') > 0)"
+        f" OR (json_type({rj}, '$.passed_count') IS 'text'"
+        f" AND trim(json_extract({rj}, '$.passed_count')) != ''"
+        f" AND trim(json_extract({rj}, '$.passed_count')) NOT GLOB '*[^0-9]*'"
+        f" AND CAST(trim(json_extract({rj}, '$.passed_count')) AS INTEGER) > 0))"
+    )
     if normalized == "has_failures":
-        return f"({results_alias}.failure_count > 0 OR ({pending} AND {has_legacy_failure}))"
+        return (
+            f"(({a}.failure_count > 0 AND {non_text})"
+            f" OR ({pending_blob} AND {legacy_fail})"
+            f" OR ({text_row} AND CASE WHEN {text_is_obj}"
+            f" THEN {text_has_fail} ELSE {a}.failure_count > 0 END))"
+        )
     if normalized == "passed":
         return (
-            f"(({results_alias}.failure_count = 0 AND {results_alias}.passed_count > 0)"
-            f" OR ({pending} AND {results_alias}.failure_count = 0"
-            f" AND {no_legacy_failure} AND {has_legacy_passed}))"
+            f"(({a}.failure_count = 0 AND {a}.passed_count > 0 AND {non_text}"
+            f" AND ({a}.denorm_version >= {v} OR {no_legacy_fail}))"
+            f" OR ({pending_blob} AND {a}.failure_count = 0"
+            f" AND {no_legacy_fail} AND {legacy_pass})"
+            f" OR ({text_row} AND CASE WHEN {text_is_obj}"
+            f" THEN (NOT {text_has_fail} AND {text_has_pass})"
+            f" ELSE ({a}.failure_count = 0 AND {a}.passed_count > 0) END))"
         )
     if normalized == "no_failures":
         return (
-            f"({results_alias}.failure_count = 0"
-            f" AND ({results_alias}.denorm_version >= {TEST_COUNTS_DENORM_VERSION}"
-            f" OR {no_legacy_failure}))"
+            f"(({a}.failure_count = 0 AND {non_text}"
+            f" AND ({a}.denorm_version >= {v} OR {no_legacy_fail}))"
+            f" OR ({text_row} AND CASE WHEN {text_is_obj}"
+            f" THEN NOT {text_has_fail} ELSE {a}.failure_count = 0 END))"
         )
     return ""
 

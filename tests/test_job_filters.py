@@ -361,41 +361,38 @@ class TestSQLPredicateCompilation:
         assert job_filters.build_test_result_predicate("") == ""
         assert job_filters.build_test_result_predicate("all") == ""
 
-        expected_hf_r = (
-            f"(r.failure_count > 0 OR (r.denorm_version < {v}"
-            " AND (EXISTS (SELECT 1 FROM test_entries te_tr"
-            " WHERE te_tr.job_id = r.job_id AND te_tr.status = 'failed')"
-            " OR EXISTS (SELECT 1 FROM failure_history fh_tr"
-            " WHERE fh_tr.job_id = r.job_id))))"
+        hf_r = job_filters.build_test_result_predicate(
+            "has_failures", results_alias="r"
         )
-        expected_passed_rf = (
-            "((r_f.failure_count = 0 AND r_f.passed_count > 0)"
-            f" OR (r_f.denorm_version < {v} AND r_f.failure_count = 0"
-            " AND (NOT EXISTS (SELECT 1 FROM test_entries te_tr"
-            " WHERE te_tr.job_id = r_f.job_id AND te_tr.status = 'failed')"
-            " AND NOT EXISTS (SELECT 1 FROM failure_history fh_tr"
-            " WHERE fh_tr.job_id = r_f.job_id))"
-            " AND EXISTS (SELECT 1 FROM test_entries te_tr"
-            " WHERE te_tr.job_id = r_f.job_id AND te_tr.status = 'passed')))"
+        assert "r.failure_count > 0" in hf_r
+        assert "r.result_json IS NULL OR typeof(r.result_json) != 'text'" in hf_r
+        assert f"r.denorm_version < {v} AND typeof(r.result_json) = 'blob'" in hf_r
+        assert "r.denorm_version >= 0 AND typeof(r.result_json) = 'text'" in hf_r
+        assert (
+            "json_valid(r.result_json) AND json_type(r.result_json) IS 'object'" in hf_r
         )
-        expected_nf_r = (
-            f"(r.failure_count = 0 AND (r.denorm_version >= {v}"
-            " OR (NOT EXISTS (SELECT 1 FROM test_entries te_tr"
-            " WHERE te_tr.job_id = r.job_id AND te_tr.status = 'failed')"
-            " AND NOT EXISTS (SELECT 1 FROM failure_history fh_tr"
-            " WHERE fh_tr.job_id = r.job_id))))"
+        assert "json_tree(r.result_json, '$.child_job_analyses')" in hf_r
+
+        passed_rf = job_filters.build_test_result_predicate(
+            "passed", results_alias="r_f"
+        )
+        assert "r_f.failure_count = 0 AND r_f.passed_count > 0" in passed_rf
+        assert (
+            f"r_f.denorm_version < {v} AND typeof(r_f.result_json) = 'blob'"
+            in passed_rf
         )
         assert (
-            job_filters.build_test_result_predicate("has_failures", results_alias="r")
-            == expected_hf_r
+            "r_f.denorm_version >= 0 AND typeof(r_f.result_json) = 'text'" in passed_rf
         )
+        assert "json_extract(r_f.result_json, '$.passed_count')" in passed_rf
+        assert "te_tr.job_id = r_f.job_id AND te_tr.status = 'passed'" in passed_rf
+
+        nf_r = job_filters.build_test_result_predicate("no_failures", results_alias="r")
+        assert "r.failure_count = 0" in nf_r
+        assert f"r.denorm_version >= {v}" in nf_r
+        assert "r.denorm_version >= 0 AND typeof(r.result_json) = 'text'" in nf_r
         assert (
-            job_filters.build_test_result_predicate("passed", results_alias="r_f")
-            == expected_passed_rf
-        )
-        assert (
-            job_filters.build_test_result_predicate("no_failures", results_alias="r")
-            == expected_nf_r
+            "json_valid(r.result_json) AND json_type(r.result_json) IS 'object'" in nf_r
         )
 
         # Reports optional_inner (e.g. _count_reviewed_tests / overrides) joins results
@@ -1343,26 +1340,48 @@ class TestTestResultFilterHTTPParity:
     def test_test_result_query_plans_use_test_count_and_pending_indexes(
         self, temp_db_path: Path
     ) -> None:
-        """EXPLAIN QUERY PLAN uses idx_results_test_counts and idx_results_denorm_pending_v3."""
+        """EXPLAIN QUERY PLAN uses MULTI-INDEX OR across all 3 indexes with zero SCAN r."""
 
         async def _check_plans() -> dict[str, list[str]]:
             with patch.object(storage, "DB_PATH", temp_db_path):
                 await storage.init_db()
+                blob_payload = storage._encode_result_text(
+                    json.dumps({"job_name": "j", "failures": [], "pad": "x" * 2048})
+                )
+                assert isinstance(blob_payload, bytes)
                 async with storage._connect_db() as db:
                     for idx in range(200):
                         fc = 1 if idx < 100 else 0
                         pc = 5 if idx >= 190 else 0
                         await db.execute(
                             "INSERT INTO results"
-                            " (job_id, status, failure_count, passed_count, denorm_version)"
-                            " VALUES (?, 'completed', ?, ?, ?)",
+                            " (job_id, status, result_json, failure_count,"
+                            " passed_count, denorm_version)"
+                            " VALUES (?, 'completed', ?, ?, ?, ?)",
                             (
                                 f"plan-job-{idx}",
+                                blob_payload,
                                 fc,
                                 pc,
                                 storage._RESULTS_DENORM_VERSION,
                             ),
                         )
+                    # Add a couple of inline TEXT and pending BLOB rows so ANALYZE
+                    # sees realistic non-empty partial index distributions too.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('plan-text-0', 'completed', '{\"failures\": [], \"passed_count\": 2}', 0, 2, ?)",
+                        (storage._RESULTS_DENORM_VERSION,),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('plan-pending-blob-0', 'completed', ?, 0, 0, 2)",
+                        (blob_payload,),
+                    )
                     await db.commit()
                     await db.execute("ANALYZE")
 
@@ -1380,9 +1399,196 @@ class TestTestResultFilterHTTPParity:
         plans = asyncio.run(_check_plans())
         for mode in ("has_failures", "passed"):
             joined = "\n".join(plans[mode])
+            assert "SCAN r" not in joined, (mode, joined)
             assert "MULTI-INDEX OR" in joined, (mode, joined)
             assert "idx_results_test_counts" in joined, (mode, joined)
             assert "idx_results_denorm_pending_v3" in joined, (mode, joined)
+            assert "idx_results_text_payload" in joined, (mode, joined)
 
         nf_joined = "\n".join(plans["no_failures"])
+        assert "SCAN r" not in nf_joined, nf_joined
+        assert "MULTI-INDEX OR" in nf_joined, nf_joined
         assert "idx_results_test_counts" in nf_joined, nf_joined
+        assert "idx_results_text_payload" in nf_joined, nf_joined
+
+    def test_text_row_stale_failure_history_mixed_version_and_legacy_passed_no_entries(
+        self, temp_db_path: Path
+    ) -> None:
+        """Findings #1, #3, #5: TEXT rows trust result_json before backfill runs."""
+
+        async def _query_modes() -> dict[str, set[str]]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                pending_blob = storage._encode_result_text(
+                    json.dumps(
+                        {
+                            "job_name": "blob-pending",
+                            "failures": [{"test_name": "t_blob_fail"}],
+                            "pad": "x" * 2048,
+                        }
+                    )
+                )
+                assert isinstance(pending_blob, bytes)
+                async with storage._connect_db() as db:
+                    # Finding #1: Pending TEXT row whose result_json has NO failures,
+                    # even with a leftover stale failure_history row from an older build.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('text-stale-fh', 'completed', ?, 0, 0, 2)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [],
+                                    "child_job_analyses": [],
+                                    "passed_count": 5,
+                                }
+                            ),
+                        ),
+                    )
+                    await db.execute(
+                        "INSERT INTO failure_history"
+                        " (job_id, job_name, build_number, test_name)"
+                        " VALUES ('text-stale-fh', 'j', 1, 'old_resolved_test')"
+                    )
+
+                    # Finding #3a: Mixed-version denorm_version=3 TEXT row rewritten
+                    # behind the version's back (columns say passed=5/fail=0, JSON has failure).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('mixed-now-failing', 'completed', ?, 0, 5, 3)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [{"test_name": "new_failure"}],
+                                    "passed_count": 5,
+                                }
+                            ),
+                        ),
+                    )
+
+                    # Finding #3b: Mixed-version denorm_version=3 TEXT row with nested
+                    # child_job_analyses failure while columns say passed=3/fail=0.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('mixed-child-failing', 'completed', ?, 0, 3, 3)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [],
+                                    "passed_count": 3,
+                                    "child_job_analyses": [
+                                        {
+                                            "job_name": "child-1",
+                                            "failures": [],
+                                            "failed_children": [
+                                                {
+                                                    "job_name": "grandchild",
+                                                    "failures": [
+                                                        {"test_name": "nested_fail"}
+                                                    ],
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ),
+                        ),
+                    )
+
+                    # Finding #3c: Mixed-version denorm_version=3 TEXT row rewritten
+                    # to passing (columns say fail=2/passed=0, JSON has failures=[], passed_count=4).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('mixed-now-passing', 'completed', ?, 2, 0, 3)",
+                        (
+                            json.dumps(
+                                {
+                                    "failures": [],
+                                    "passed_count": 4,
+                                }
+                            ),
+                        ),
+                    )
+
+                    # Finding #5: Older historical passing job (denorm_version=0,
+                    # columns 0/0, JSON passed_count=7, ZERO rows in test_entries).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('legacy-v0-passed-no-entries', 'completed', ?, 0, 0, 0)",
+                        (json.dumps({"failures": [], "passed_count": 7}),),
+                    )
+
+                    # String passed_count="7" on TEXT row (also matches passed).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('legacy-v0-passed-str', 'completed', ?, 0, 0, 0)",
+                        (json.dumps({"failures": [], "passed_count": "7"}),),
+                    )
+
+                    # TEXT row omitting failures and child_job_analyses keys entirely
+                    # (must not trip SQL NULL three-valued logic on NOT text_has_fail).
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('text-omitted-keys', 'completed', ?, 0, 0, 0)",
+                        (json.dumps({"passed_count": 6}),),
+                    )
+
+                    # Malformed JSON TEXT row: must not raise; falls back to columns.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('malformed-text-fail', 'completed', '{not-json', 1, 0, 3)"
+                    )
+
+                    # Pending v2 BLOB row (not TEXT): uses test_entries/failure_history fallback.
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count, passed_count, denorm_version)"
+                        " VALUES ('pending-blob-fail', 'completed', ?, 0, 0, 2)",
+                        (pending_blob,),
+                    )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('pending-blob-fail', 't_blob_fail', 'failed')"
+                    )
+                    await db.commit()
+
+                    results: dict[str, set[str]] = {}
+                    for mode in ("has_failures", "passed", "no_failures"):
+                        pred = job_filters.build_test_result_predicate(mode)
+                        rows = await (
+                            await db.execute(
+                                f"SELECT r.job_id FROM results r WHERE {pred}"
+                            )
+                        ).fetchall()
+                        results[mode] = {row["job_id"] for row in rows}
+                    return results
+
+        matched = asyncio.run(_query_modes())
+        assert matched["has_failures"] == {
+            "mixed-now-failing",
+            "mixed-child-failing",
+            "malformed-text-fail",
+            "pending-blob-fail",
+        }
+        assert matched["passed"] == {
+            "text-stale-fh",
+            "mixed-now-passing",
+            "legacy-v0-passed-no-entries",
+            "legacy-v0-passed-str",
+            "text-omitted-keys",
+        }
+        assert matched["no_failures"] == {
+            "text-stale-fh",
+            "mixed-now-passing",
+            "legacy-v0-passed-no-entries",
+            "legacy-v0-passed-str",
+            "text-omitted-keys",
+        }

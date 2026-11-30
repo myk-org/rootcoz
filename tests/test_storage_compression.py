@@ -1447,6 +1447,7 @@ async def test_test_count_indexes_created_eagerly_on_empty_db_and_deferred_on_up
     expected_indexes = {
         "idx_results_test_counts",
         "idx_results_denorm_pending_v3",
+        "idx_results_text_payload",
     }
 
     async def _present_indexes() -> set[str]:
@@ -1455,14 +1456,18 @@ async def test_test_count_indexes_created_eagerly_on_empty_db_and_deferred_on_up
                 await db.execute(
                     "SELECT name FROM sqlite_master"
                     " WHERE type = 'index'"
-                    " AND name IN ('idx_results_test_counts', 'idx_results_denorm_pending_v3')"
+                    " AND name IN ("
+                    "'idx_results_test_counts',"
+                    " 'idx_results_denorm_pending_v3',"
+                    " 'idx_results_text_payload'"
+                    ")"
                 )
             ).fetchall()
             return {row[0] for row in rows}
 
     db_path = tmp_path / "indexes.db"
     with patch.object(storage, "DB_PATH", db_path):
-        # 1. Fresh empty DB: init_db() creates both indexes immediately.
+        # 1. Fresh empty DB: init_db() creates all 3 indexes immediately.
         await storage.init_db()
         assert await _present_indexes() == expected_indexes
 
@@ -1470,8 +1475,8 @@ async def test_test_count_indexes_created_eagerly_on_empty_db_and_deferred_on_up
         #    init_db() must NOT synchronously create them; backfill_results_denorm() does.
         await _insert_legacy("job-upgrade-pending", _payload(failure_count=2))
         async with storage._connect_db() as db:
-            await db.execute("DROP INDEX idx_results_test_counts")
-            await db.execute("DROP INDEX idx_results_denorm_pending_v3")
+            for idx_name in expected_indexes:
+                await db.execute(f"DROP INDEX {idx_name}")
             await db.commit()
         assert await _present_indexes() == set()
 
@@ -1485,8 +1490,8 @@ async def test_test_count_indexes_created_eagerly_on_empty_db_and_deferred_on_up
         #    init_db() skips synchronous creation; backfill_results_denorm() still creates them.
         assert (await storage.backfill_result_json_compression())["rows"] == 1
         async with storage._connect_db() as db:
-            await db.execute("DROP INDEX idx_results_test_counts")
-            await db.execute("DROP INDEX idx_results_denorm_pending_v3")
+            for idx_name in expected_indexes:
+                await db.execute(f"DROP INDEX {idx_name}")
             await db.commit()
         assert await _present_indexes() == set()
 
@@ -1495,6 +1500,101 @@ async def test_test_count_indexes_created_eagerly_on_empty_db_and_deferred_on_up
 
         assert await storage.backfill_results_denorm() == 0
         assert await _present_indexes() == expected_indexes
+
+
+async def test_backfill_results_denorm_creates_indexes_despite_derivation_error(
+    tmp_path: Path,
+) -> None:
+    """Deferred indexes are still built if _derive_denorm_pages raises, without masking it."""
+    expected_indexes = {
+        "idx_results_test_counts",
+        "idx_results_denorm_pending_v3",
+        "idx_results_text_payload",
+    }
+
+    async def _present_indexes() -> set[str]:
+        async with storage._connect_db() as db:
+            rows = await (
+                await db.execute(
+                    "SELECT name FROM sqlite_master"
+                    " WHERE type = 'index'"
+                    " AND name IN ("
+                    "'idx_results_test_counts',"
+                    " 'idx_results_denorm_pending_v3',"
+                    " 'idx_results_text_payload'"
+                    ")"
+                )
+            ).fetchall()
+            return {row[0] for row in rows}
+
+    db_path = tmp_path / "indexes-err.db"
+    with patch.object(storage, "DB_PATH", db_path):
+        await storage.init_db()
+        await _insert_legacy("job-err-pending", _payload(failure_count=1))
+        async with storage._connect_db() as db:
+            for idx_name in expected_indexes:
+                await db.execute(f"DROP INDEX {idx_name}")
+            await db.commit()
+        assert await _present_indexes() == set()
+
+        async def _boom(*_args, **_kwargs) -> int:
+            raise RuntimeError("transient page failure")
+
+        # 1. Original exception propagates AND all 3 deferred indexes get created.
+        with (
+            patch.object(storage, "_derive_denorm_pages", side_effect=_boom),
+            pytest.raises(RuntimeError, match="transient page failure"),
+        ):
+            await storage.backfill_results_denorm()
+        assert await _present_indexes() == expected_indexes
+
+        # 2. A secondary failure inside _ensure_test_count_indexes must not mask
+        #    the original sweep exception.
+        async def _secondary_boom(*_args, **_kwargs) -> None:
+            raise OSError("secondary index failure")
+
+        with (
+            patch.object(storage, "_derive_denorm_pages", side_effect=_boom),
+            patch.object(
+                storage, "_ensure_test_count_indexes", side_effect=_secondary_boom
+            ),
+            pytest.raises(RuntimeError, match="transient page failure"),
+        ):
+            await storage.backfill_results_denorm()
+
+
+async def test_ensure_test_count_indexes_no_begin_immediate_and_noop_when_present(
+    tmp_path: Path,
+) -> None:
+    """_ensure_test_count_indexes avoids BEGIN IMMEDIATE and runs zero DDL when present."""
+    db_path = tmp_path / "indexes-trace.db"
+    with patch.object(storage, "DB_PATH", db_path):
+        await storage.init_db()
+        async with storage._connect_db() as db:
+            for idx_name in (
+                "idx_results_test_counts",
+                "idx_results_denorm_pending_v3",
+                "idx_results_text_payload",
+            ):
+                await db.execute(f"DROP INDEX {idx_name}")
+            await db.commit()
+
+            # 1. When indexes are missing: creates them directly without BEGIN IMMEDIATE.
+            statements: list[str] = []
+            await db.set_trace_callback(statements.append)
+            await storage._ensure_test_count_indexes(db)
+            assert not any("BEGIN" in s.upper() for s in statements), statements
+            create_stmts = [s for s in statements if "CREATE INDEX" in s.upper()]
+            assert len(create_stmts) == 3, statements
+
+            # 2. When all 3 indexes exist: read-only check only, zero DDL and zero writes.
+            statements.clear()
+            await storage._ensure_test_count_indexes(db)
+            assert not any("BEGIN" in s.upper() for s in statements), statements
+            assert not any("CREATE INDEX" in s.upper() for s in statements), statements
+            assert len(statements) == 1
+            assert "sqlite_master" in statements[0]
+            await db.set_trace_callback(None)
 
 
 async def test_denorm_sweep_never_blanks_identity_a_partial_payload_omits(
