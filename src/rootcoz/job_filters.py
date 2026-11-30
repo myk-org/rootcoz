@@ -83,6 +83,9 @@ VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
 VALID_TEST_RESULTS: frozenset[str] = frozenset(
     {"", "all", "has_failures", "passed", "no_failures"}
 )
+# Denorm version that introduced failure_count and passed_count on results.
+# Rows below this version fall back to test_entries/failure_history until backfilled.
+TEST_COUNTS_DENORM_VERSION: int = 3
 
 
 # ─── Canonical model & parsing / validation ─────────────────────────────────
@@ -566,16 +569,46 @@ def build_analysis_state_predicate(
 
 
 def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -> str:
-    """Compile ``test_result`` into a static SQL predicate on denormalized counts."""
+    """Compile ``test_result`` into a version-guarded SQL predicate.
+
+    Rows at ``denorm_version >= TEST_COUNTS_DENORM_VERSION`` use the indexed
+    ``failure_count``/``passed_count`` columns directly; unbackfilled legacy rows
+    fall back to ``test_entries`` and ``failure_history`` so upgrades never
+    misfilter jobs while the background backfill is still running.
+    """
     normalized = normalize_test_result(test_result)
+    if not normalized:
+        return ""
+    jid = f"{results_alias}.job_id"
+    pending = f"{results_alias}.denorm_version < {TEST_COUNTS_DENORM_VERSION}"
+    has_legacy_failure = (
+        f"(EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
+        " AND te_tr.status = 'failed')"
+        f" OR EXISTS (SELECT 1 FROM failure_history fh_tr WHERE fh_tr.job_id = {jid}))"
+    )
+    no_legacy_failure = (
+        f"(NOT EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
+        " AND te_tr.status = 'failed')"
+        f" AND NOT EXISTS (SELECT 1 FROM failure_history fh_tr WHERE fh_tr.job_id = {jid}))"
+    )
+    has_legacy_passed = (
+        f"EXISTS (SELECT 1 FROM test_entries te_tr WHERE te_tr.job_id = {jid}"
+        " AND te_tr.status = 'passed')"
+    )
     if normalized == "has_failures":
-        return f"{results_alias}.failure_count > 0"
+        return f"({results_alias}.failure_count > 0 OR ({pending} AND {has_legacy_failure}))"
     if normalized == "passed":
         return (
-            f"({results_alias}.failure_count = 0 AND {results_alias}.passed_count > 0)"
+            f"(({results_alias}.failure_count = 0 AND {results_alias}.passed_count > 0)"
+            f" OR ({pending} AND {results_alias}.failure_count = 0"
+            f" AND {no_legacy_failure} AND {has_legacy_passed}))"
         )
     if normalized == "no_failures":
-        return f"{results_alias}.failure_count = 0"
+        return (
+            f"({results_alias}.failure_count = 0"
+            f" AND ({results_alias}.denorm_version >= {TEST_COUNTS_DENORM_VERSION}"
+            f" OR {no_legacy_failure}))"
+        )
     return ""
 
 

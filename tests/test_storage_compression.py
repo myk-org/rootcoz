@@ -1440,6 +1440,63 @@ async def test_denorm_v3_blob_backfill_cas_race_preserves_concurrent_patch(
     assert "f-raced" in row["failure_ids"]
 
 
+async def test_test_count_indexes_created_eagerly_on_empty_db_and_deferred_on_upgrade(
+    tmp_path: Path,
+) -> None:
+    """init_db creates test_result indexes on empty DBs, defers them on non-empty upgrades."""
+    expected_indexes = {
+        "idx_results_test_counts",
+        "idx_results_denorm_pending_v3",
+    }
+
+    async def _present_indexes() -> set[str]:
+        async with storage._connect_db() as db:
+            rows = await (
+                await db.execute(
+                    "SELECT name FROM sqlite_master"
+                    " WHERE type = 'index'"
+                    " AND name IN ('idx_results_test_counts', 'idx_results_denorm_pending_v3')"
+                )
+            ).fetchall()
+            return {row[0] for row in rows}
+
+    db_path = tmp_path / "indexes.db"
+    with patch.object(storage, "DB_PATH", db_path):
+        # 1. Fresh empty DB: init_db() creates both indexes immediately.
+        await storage.init_db()
+        assert await _present_indexes() == expected_indexes
+
+        # 2. Non-empty upgraded DB with pending > 0 (legacy v2 row, indexes absent):
+        #    init_db() must NOT synchronously create them; backfill_results_denorm() does.
+        await _insert_legacy("job-upgrade-pending", _payload(failure_count=2))
+        async with storage._connect_db() as db:
+            await db.execute("DROP INDEX idx_results_test_counts")
+            await db.execute("DROP INDEX idx_results_denorm_pending_v3")
+            await db.commit()
+        assert await _present_indexes() == set()
+
+        await storage.init_db()
+        assert await _present_indexes() == set()
+
+        assert await storage.backfill_results_denorm() == 1
+        assert await _present_indexes() == expected_indexes
+
+        # 3. Non-empty upgraded DB with pending == 0 (already-v3 BLOB, indexes absent):
+        #    init_db() skips synchronous creation; backfill_results_denorm() still creates them.
+        assert (await storage.backfill_result_json_compression())["rows"] == 1
+        async with storage._connect_db() as db:
+            await db.execute("DROP INDEX idx_results_test_counts")
+            await db.execute("DROP INDEX idx_results_denorm_pending_v3")
+            await db.commit()
+        assert await _present_indexes() == set()
+
+        await storage.init_db()
+        assert await _present_indexes() == set()
+
+        assert await storage.backfill_results_denorm() == 0
+        assert await _present_indexes() == expected_indexes
+
+
 async def test_denorm_sweep_never_blanks_identity_a_partial_payload_omits(
     _storage,
 ) -> None:

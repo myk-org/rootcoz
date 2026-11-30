@@ -54,6 +54,7 @@ from rootcoz.job_filters import (
     FILTER_PRESET_PAGES,  # noqa: F401
     MAX_SUBMITTED_BY_LENGTH,
     MAX_TEST_NAME_LENGTH,  # noqa: F401
+    TEST_COUNTS_DENORM_VERSION,
     TEST_NAME_MODES,  # noqa: F401
     VALID_ANALYSIS_STATES,
     JobFilters,
@@ -1284,10 +1285,33 @@ _DENORM_PENDING_UNPROVEN = (
     "typeof(result_json) = 'text' AND COALESCE(denorm_version, 0) >= ?"
 )
 
+# Bumped whenever the denormalized columns change shape: a row written by a
+# build that does not know a column keeps its default, and backfill_results_denorm
+# re-derives every row still below this version. That makes the backfill
+# idempotent and re-runnable instead of a one-shot claim, so a mixed-version
+# window (an old build inserting rows after the sweep) converges on the next boot.
+_RESULTS_DENORM_VERSION = TEST_COUNTS_DENORM_VERSION
+
 # Claim key for "this build knows the denormalized columns". Marked in init_db,
 # which stays schema-only: the columns themselves are derived by
 # backfill_results_denorm in the background, after /health can answer.
 _RESULTS_DENORM_KEY = "backfill_results_denorm_v3"
+
+_TEST_COUNTS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_results_test_counts"
+    " ON results (failure_count, passed_count, created_at DESC)"
+)
+_PENDING_TEST_COUNTS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_results_denorm_pending_v3"
+    f" ON results (denorm_version) WHERE denorm_version < {_RESULTS_DENORM_VERSION}"
+)
+
+
+async def _ensure_test_count_indexes(db: aiosqlite.Connection) -> None:
+    """Create the ``test_result`` filter indexes (idempotent)."""
+    await db.execute(_TEST_COUNTS_INDEX_SQL)
+    await db.execute(_PENDING_TEST_COUNTS_INDEX_SQL)
+
 
 # One-shot: the plain-column index replaced an expression index of the same
 # name, and CREATE INDEX IF NOT EXISTS would keep the old one silently. Dropped
@@ -1424,19 +1448,33 @@ async def backfill_results_denorm(batch_size: int = 200) -> int:
             (_RESULTS_DENORM_VERSION, _RESULTS_DENORM_VERSION),
         )
         pending = (await cursor.fetchone())[0]
-        if not pending:
-            return 0
-        logger.info(
-            "Migration: deriving denormalized columns for %d results row(s)", pending
-        )
-        done = await _derive_denorm_pages(
-            sweep, _DENORM_PENDING_UNPROVEN, (_RESULTS_DENORM_VERSION,), batch_size
-        )
-        # Second: rows an older build inserted and never derived at all.
-        if not sweep.moved:
-            done += await _derive_denorm_pages(
-                sweep, _DENORM_PENDING_BELOW, (_RESULTS_DENORM_VERSION,), batch_size
+        done = 0
+        if pending:
+            logger.info(
+                "Migration: deriving denormalized columns for %d results row(s)",
+                pending,
             )
+            done = await _derive_denorm_pages(
+                sweep, _DENORM_PENDING_UNPROVEN, (_RESULTS_DENORM_VERSION,), batch_size
+            )
+            # Second: rows an older build inserted and never derived at all.
+            if not sweep.moved:
+                done += await _derive_denorm_pages(
+                    sweep, _DENORM_PENDING_BELOW, (_RESULTS_DENORM_VERSION,), batch_size
+                )
+        # Ensure test_result indexes in the background (including when pending == 0)
+        # so upgraded non-empty DBs never stall init_db() / /health.
+        if not sweep.moved:
+            if not _sweep_path_still_pinned(sweep):
+                sweep.moved = True
+            else:
+                await db.execute("BEGIN IMMEDIATE")
+                await _ensure_test_count_indexes(db)
+                if not _sweep_path_still_pinned(sweep):
+                    await db.rollback()
+                    sweep.moved = True
+                else:
+                    await db.commit()
     if sweep.moved:
         _sweep_stopped("denorm backfill", db_path)
         logger.info(
@@ -1445,7 +1483,10 @@ async def backfill_results_denorm(batch_size: int = 200) -> int:
             done,
         )
         return done
-    logger.info("Migration: derived denormalized columns for %d results row(s)", done)
+    if pending:
+        logger.info(
+            "Migration: derived denormalized columns for %d results row(s)", done
+        )
     return done
 
 
@@ -1973,7 +2014,8 @@ async def init_db() -> None:
                 analysis_state TEXT NOT NULL DEFAULT 'analyzed',
                 graft_estimated_tokens_saved INTEGER NOT NULL DEFAULT 0,
                 failure_count INTEGER NOT NULL DEFAULT 0,
-                passed_count INTEGER NOT NULL DEFAULT 0
+                passed_count INTEGER NOT NULL DEFAULT 0,
+                denorm_version INTEGER NOT NULL DEFAULT 0
             )
         """)
         await db.execute("""
@@ -2203,10 +2245,12 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_results_created_at "
             "ON results (created_at DESC)"
         )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_results_test_counts "
-            "ON results (failure_count, passed_count, created_at DESC)"
-        )
+        # Defer full-table index creation on non-empty upgraded DBs to
+        # backfill_results_denorm() so init_db() never stalls /health.
+        if (
+            await (await db.execute("SELECT 1 FROM results LIMIT 1")).fetchone()
+        ) is None:
+            await _ensure_test_count_indexes(db)
         # Submitter enumeration goes through the plain-column index, never per-row JSON.
         # The plain column replaced an expression index of the same name, and
         # CREATE INDEX IF NOT EXISTS would keep the old one silently: drop it once,
@@ -3795,14 +3839,6 @@ async def get_historical_comments(
         result = [dict(row) for row in rows]
         logger.debug(f"get_historical_comments: count={len(result)}")
         return result
-
-
-# Bumped whenever the denormalized columns change shape: a row written by a
-# build that does not know a column keeps its default, and backfill_results_denorm
-# re-derives every row still below this version. That makes the backfill
-# idempotent and re-runnable instead of a one-shot claim, so a mixed-version
-# window (an old build inserting rows after the sweep) converges on the next boot.
-_RESULTS_DENORM_VERSION = 3
 
 
 def _collect_failure_ids(result: dict[str, Any]) -> list[str]:
