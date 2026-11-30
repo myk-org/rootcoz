@@ -20,6 +20,15 @@ from rootcoz.jira import (
     complete_jira_connection,
     require_caller_connection,
 )
+from rootcoz.jira_markup import (
+    normalize_newlines as _normalize_newlines,
+)
+from rootcoz.jira_markup import (
+    text_to_adf as _text_to_adf,
+)
+from rootcoz.jira_markup import (
+    text_to_jira_wiki as _text_to_jira_wiki,
+)
 from rootcoz.models import (
     AnalysisDetail,
     CodeFix,
@@ -730,161 +739,6 @@ async def create_github_issue(
         }
 
 
-_ADF_HEADING_RE = re.compile(r"^h([1-6])\.\s+(.*)$")
-_ADF_CODE_FENCE = "{code}"
-_ADF_INLINE_RE = re.compile(
-    # Markdown links must be tried before wiki links — otherwise
-    # "[text](url)" matches the wiki alternative and loses the URL.
-    # The destination allows one level of balanced parentheses so URLs
-    # like https://en.wikipedia.org/wiki/Function_(mathematics) survive
-    # intact instead of being truncated at the first ")".
-    r"\[(?P<md_text>[^\]]+)\]\(\s*(?P<md_url>(?:[^()\s]|\([^()\s]*\))+)\s*\)"
-    r"|\[(?P<link_text>[^\]|]+)(?:\|(?P<link_url>[^\]]+))?\]"
-    r"|(?<!\w)\*(?P<bold>[^*]+)\*(?!\w)"
-    r"|(?<!\w)_(?P<italic>[^_]+)_(?!\w)"
-    r"|\{\{(?P<mono>[^{}]+)\}\}"
-)
-
-
-def _with_adf_mark(
-    nodes: list[dict[str, Any]], mark: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Return copies of inline nodes with the given mark appended."""
-    return [{**node, "marks": [*node.get("marks", []), mark]} for node in nodes]
-
-
-def _adf_inline_nodes(text: str) -> list[dict[str, Any]]:
-    """Convert one wiki-markup line into ADF inline nodes.
-
-    Supports the markup emitted by ``_build_fallback_jira_content`` and by
-    AI-generated bodies: ``*bold*``, ``_italic_``, ``{{monospace}}``, wiki
-    links ``[text|url]``, and Markdown links ``[text](url)``. Bold and
-    italic spans are parsed recursively so links nested inside them (like
-    the attribution footer) receive both marks.
-    """
-    nodes: list[dict[str, Any]] = []
-    pos = 0
-    for match in _ADF_INLINE_RE.finditer(text):
-        if match.start() > pos:
-            nodes.append({"type": "text", "text": text[pos : match.start()]})
-        if match.group("md_text") is not None:
-            nodes.append(
-                {
-                    "type": "text",
-                    "text": match.group("md_text"),
-                    "marks": [
-                        {"type": "link", "attrs": {"href": match.group("md_url")}}
-                    ],
-                }
-            )
-        elif match.group("link_text") is not None:
-            href = match.group("link_url") or match.group("link_text")
-            nodes.append(
-                {
-                    "type": "text",
-                    "text": match.group("link_text"),
-                    "marks": [{"type": "link", "attrs": {"href": href}}],
-                }
-            )
-        elif match.group("bold") is not None:
-            nodes.extend(
-                _with_adf_mark(
-                    _adf_inline_nodes(match.group("bold")), {"type": "strong"}
-                )
-            )
-        elif match.group("italic") is not None:
-            nodes.extend(
-                _with_adf_mark(_adf_inline_nodes(match.group("italic")), {"type": "em"})
-            )
-        elif match.group("mono") is not None:
-            nodes.append(
-                {
-                    "type": "text",
-                    "text": match.group("mono"),
-                    "marks": [{"type": "code"}],
-                }
-            )
-        pos = match.end()
-    if pos < len(text):
-        nodes.append({"type": "text", "text": text[pos:]})
-    return nodes
-
-
-def _text_to_adf(text: str) -> dict[str, Any]:
-    """Convert wiki-markup text to an Atlassian Document Format document.
-
-    REST v3 issue creation rejects plain-string ``fields.description``.
-    Translates the Jira wiki markup the fallback content builder emits —
-    ``hN.`` headings, ``{code}`` blocks, ``*``/``-`` bullet items, and
-    inline bold/italic/monospace/links — so service-account issues keep
-    the same rendered formatting as v2 wiki-text ones.
-    """
-    content: list[dict[str, Any]] = []
-    code_lines: list[str] = []
-    in_code = False
-    list_items: list[dict[str, Any]] | None = None
-
-    def flush_list() -> None:
-        nonlocal list_items
-        if list_items is not None:
-            content.append({"type": "bulletList", "content": list_items})
-            list_items = None
-
-    def flush_code() -> None:
-        nonlocal code_lines
-        content.append(
-            {
-                "type": "codeBlock",
-                "content": [{"type": "text", "text": "\n".join(code_lines)}],
-            }
-        )
-        code_lines = []
-
-    for line in text.split("\n"):
-        if line.strip() == _ADF_CODE_FENCE:
-            flush_list()
-            if in_code:
-                flush_code()
-            in_code = not in_code
-            continue
-        if in_code:
-            code_lines.append(line)
-            continue
-        heading = _ADF_HEADING_RE.match(line)
-        if heading:
-            flush_list()
-            content.append(
-                {
-                    "type": "heading",
-                    "attrs": {"level": int(heading.group(1))},
-                    "content": _adf_inline_nodes(heading.group(2)),
-                }
-            )
-            continue
-        if line.startswith(("* ", "- ")):
-            item = {
-                "type": "listItem",
-                "content": [
-                    {
-                        "type": "paragraph",
-                        "content": _adf_inline_nodes(line[2:]),
-                    }
-                ],
-            }
-            if list_items is None:
-                list_items = []
-            list_items.append(item)
-            continue
-        flush_list()
-        content.append({"type": "paragraph", "content": _adf_inline_nodes(line)})
-
-    flush_list()
-    if in_code and code_lines:
-        # Unterminated fence: keep the content rather than dropping it
-        flush_code()
-    return {"type": "doc", "version": 1, "content": content}
-
-
 async def create_jira_bug(
     title: str,
     body: str,
@@ -937,7 +791,9 @@ async def create_jira_bug(
     if not effective_issue_type:
         effective_issue_type = "Bug"
 
-    # Append AI attribution footer if not already present.
+    # Normalize CRLF/CR before footer dedup so Windows/browser bodies with a
+    # CRLF copy of the footer are never doubled.
+    body = _normalize_newlines(body)
     if JIRA_AI_FOOTER.strip() not in body:
         body += JIRA_AI_FOOTER
 
@@ -945,11 +801,13 @@ async def create_jira_bug(
         "fields": {
             "project": {"key": project_key},
             "summary": title,
-            # REST v3 requires an Atlassian Document Format document for the
-            # description; v2 (Cloud basic auth, Server/DC) keeps the plain
-            # string that has always worked there.
+            # Convert mixed Markdown/wiki at the transport boundary: REST v3
+            # gateway connections (SA, ATST) require ADF v1; REST v2
+            # connections (basic, PAT) require Jira wiki markup.
             "description": (
-                _text_to_adf(body) if connection.mode in ("sa", "atst") else body
+                _text_to_adf(body)
+                if connection.mode in ("sa", "atst")
+                else _text_to_jira_wiki(body)
             ),
             "issuetype": {"name": effective_issue_type},
         }

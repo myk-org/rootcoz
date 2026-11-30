@@ -1,5 +1,6 @@
 """Tests for bug creation module (AI content generation and external API calls)."""
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1172,13 +1173,12 @@ class TestAiFooterNotDoubled:
         """SA mode (REST v3) wraps the description in an ADF document."""
         from rootcoz.bug_creation import _text_to_adf, create_jira_bug
 
-        # Unit: plain text becomes a doc with one paragraph per line.
+        # Unit: blank lines separate clean paragraphs (no empty spacer paragraphs).
         adf = _text_to_adf("line one\n\nline three")
         assert adf["type"] == "doc"
         assert adf["version"] == 1
         assert [p.get("content") for p in adf["content"]] == [
             [{"type": "text", "text": "line one"}],
-            [],
             [{"type": "text", "text": "line three"}],
         ]
         connection = _oauth_connection(jira_site_url="https://myorg.atlassian.net")
@@ -1347,3 +1347,191 @@ plain _italic_ and [bare|https://x] tail"""
         joined = "".join(n["text"] for n in para["content"])
         assert "())" not in joined
         assert joined.endswith("end")
+
+
+class TestCreateJiraBugTransportFormatting:
+    """Transport-boundary Markdown/wiki conversion across all four Jira auth modes."""
+
+    _RICH_MARKDOWN = (
+        "## Summary\n"
+        '**Bold** and `inline` with {"group": "v1"}\n\n'
+        "```json\n"
+        '{"group": "v1"}\n'
+        "```\n\n"
+        "| A | B |\n"
+        "| --- | --- |\n"
+        "| 1 | 2 |\n\n"
+        "1. Step one\n"
+        "2. Step two\n\n"
+        "---\n\n"
+        "> Quoted detail\n\n"
+        "[Jenkins](https://jenkins.example/1)"
+    )
+
+    @staticmethod
+    async def _post_description(body: str, connection: Any) -> Any:
+        from rootcoz.bug_creation import create_jira_bug
+
+        mock_response = httpx.Response(
+            201, json={"key": "PROJ-685"}, request=_mock_request()
+        )
+        with patch("rootcoz.bug_creation.httpx.AsyncClient") as MockClient:
+            mock_client = AsyncMock()
+            mock_client.post.return_value = mock_response
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            MockClient.return_value = mock_client
+
+            await create_jira_bug(
+                title="Transport format test",
+                body=body,
+                connection=connection,
+                project_key="PROJ",
+            )
+            return mock_client.post.call_args.kwargs["json"]["fields"]["description"]
+
+    @pytest.mark.parametrize("auth_mode", ["basic", "pat"])
+    async def test_v2_modes_convert_markdown_to_jira_wiki(self, auth_mode: str):
+        if auth_mode == "basic":
+            connection = resolve_jira_connection_from_params(
+                jira_cloud_url="https://jira.example.com",
+                jira_email="test@example.com",
+                jira_token="token123",
+            )
+        else:
+            connection = resolve_jira_connection_from_params(
+                jira_server_url="https://jira-server.example.com",
+                jira_pat="pat123",
+            )
+
+        desc = await self._post_description(self._RICH_MARKDOWN, connection)
+        assert isinstance(desc, str)
+        assert desc.startswith("h2. Summary")
+        assert "## Summary" not in desc
+        assert "```" not in desc
+        assert '{code:json}\n{"group": "v1"}\n{code}' in desc
+        assert "*Bold*" in desc
+        assert "**Bold**" not in desc
+        assert "{{inline}}" in desc
+        assert r'\{"group": "v1"\}' in desc
+        assert "|| A || B ||\n| 1 | 2 |" in desc
+        assert "| --- |" not in desc
+        assert "# Step one\n# Step two" in desc
+        assert "bq. Quoted detail" in desc
+        assert "[Jenkins|https://jenkins.example/1]" in desc
+        assert desc.count(_JIRA_FOOTER_MARKER) == 1
+
+    @pytest.mark.parametrize("auth_mode", ["oauth", "atst"])
+    async def test_v3_modes_convert_markdown_to_structured_adf(self, auth_mode: str):
+        if auth_mode == "oauth":
+            _seed_minted_token()
+            connection = _oauth_connection(jira_site_url="https://myorg.atlassian.net")
+        else:
+            connection = resolve_jira_connection_from_params(
+                jira_atst_token="ATST-scoped-test-token",
+                atlassian_oauth_cloud_id="2b9e35e3-6bd3-4cec-b838-f4249ee02432",
+                jira_site_url="https://myorg.atlassian.net",
+            )
+
+        desc = await self._post_description(self._RICH_MARKDOWN, connection)
+        assert isinstance(desc, dict)
+        assert desc["type"] == "doc"
+        assert desc["version"] == 1
+        node_types = [n["type"] for n in desc["content"]]
+        assert "heading" in node_types
+        assert "codeBlock" in node_types
+        assert "table" in node_types
+        assert "orderedList" in node_types
+        assert "rule" in node_types
+        assert "blockquote" in node_types
+
+        heading = next(n for n in desc["content"] if n["type"] == "heading")
+        assert heading["attrs"]["level"] == 2
+        assert heading["content"][0]["text"] == "Summary"
+
+        code_block = next(n for n in desc["content"] if n["type"] == "codeBlock")
+        assert code_block["attrs"] == {"language": "json"}
+        assert code_block["content"] == [{"type": "text", "text": '{"group": "v1"}'}]
+
+        table = next(n for n in desc["content"] if n["type"] == "table")
+        assert len(table["content"]) == 2  # header + data row; no dashes row
+
+    async def test_fallback_wiki_attachments_and_footer_do_not_double_convert(
+        self, product_bug_failure
+    ):
+        from rootcoz.bug_creation import (
+            JIRA_AI_FOOTER,
+            _build_failure_context,
+            _build_fallback_jira_content,
+        )
+        from rootcoz.issue_attachments import attachments_section
+
+        ctx = _build_failure_context(product_bug_failure)
+        fallback = _build_fallback_jira_content(
+            ctx,
+            "https://jenkins.example/job/1",
+            "https://rootcoz.example/results/1",
+            include_links=True,
+        )["body"]
+        attachments = attachments_section(
+            [
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "display_name": "failure.log",
+                }
+            ],
+            "https://rootcoz.example",
+            tracker="jira",
+        )
+        full_body = (
+            fallback
+            + "\n\n----\nReported by: alice via rootcoz"
+            + attachments
+            + JIRA_AI_FOOTER
+        )
+
+        # REST v2 (basic/cloud)
+        v2_conn = resolve_jira_connection_from_params(
+            jira_cloud_url="https://jira.example.com",
+            jira_email="test@example.com",
+            jira_token="token123",
+        )
+        v2_desc = await self._post_description(full_body, v2_conn)
+        assert isinstance(v2_desc, str)
+        assert "h2. Test Failure" in v2_desc
+        assert "*Test:*" in v2_desc
+        assert "{{{{" not in v2_desc
+        assert "**" not in v2_desc
+        assert "{code}" in v2_desc
+        assert "* [Jenkins Build|https://jenkins.example/job/1]" in v2_desc
+        assert (
+            "* [failure.log|https://rootcoz.example/api/issue-attachments/"
+            "11111111-1111-1111-1111-111111111111]"
+        ) in v2_desc
+        assert "----\nReported by: alice via rootcoz" in v2_desc
+        assert v2_desc.count(_JIRA_FOOTER_MARKER) == 1
+
+        # REST v3 (oauth/sa)
+        _seed_minted_token()
+        v3_conn = _oauth_connection(jira_site_url="https://myorg.atlassian.net")
+        v3_desc = await self._post_description(full_body, v3_conn)
+        assert isinstance(v3_desc, dict)
+        node_types = [n["type"] for n in v3_desc["content"]]
+        assert "heading" in node_types
+        assert "codeBlock" in node_types
+        assert "bulletList" in node_types
+        assert "rule" in node_types
+
+    async def test_crlf_footer_is_not_duplicated(self):
+        body = (
+            "body\r\n\r\n----\r\n"
+            "_Generated using AI with [rootcoz|https://github.com/myk-org/rootcoz]_"
+        )
+        v2_conn = resolve_jira_connection_from_params(
+            jira_cloud_url="https://jira.example.com",
+            jira_email="test@example.com",
+            jira_token="token123",
+        )
+        v2_desc = await self._post_description(body, v2_conn)
+        assert v2_desc.count(_JIRA_FOOTER_MARKER) == 1
+        assert "\r" not in v2_desc
