@@ -8985,6 +8985,7 @@ class TestReportsCommands:
                     "job_name": "j1",
                     "build_number": 1,
                     "failure_count": 2,
+                    "passed_count": 7,
                     "reviewed_count": 1,
                     "created_at": "2025-01-01",
                 }
@@ -8993,6 +8994,11 @@ class TestReportsCommands:
         result = runner.invoke(app, ["reports", "totals"])
         assert result.exit_code == 0
         assert "Total jobs: 5" in result.output
+        assert "FAILURES" in result.output
+        assert "PASSED" in result.output
+        assert result.output.index("FAILURES") < result.output.index("PASSED")
+        assert result.output.index("PASSED") < result.output.index("REVIEWED")
+        assert "7" in result.output
         mock_client.report_totals.assert_called_once()
 
     def test_reports_pass_the_test_name_filter(self, mock_client):

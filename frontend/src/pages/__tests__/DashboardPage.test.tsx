@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-rou
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { notifyPresetApplied, resetLastAppliedPresetForTests } from '@/lib/filterPresets'
+import { TEST_RESULT_DESCRIPTIONS } from '@/lib/test-result'
 
 const apiGet = vi.fn()
 const apiPost = vi.fn()
@@ -1030,5 +1031,22 @@ describe('DashboardPage test result filter (#684)', () => {
     await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBe('has_failures'))
     expect(screen.getByTestId('location-probe').textContent).toBe('/?test_result=has_failures')
     expect(screen.getByRole('combobox', { name: 'Test result filter' })).toHaveTextContent('Results: Has failures')
+  })
+
+  it('shows option descriptions with exact accessible names and stable trigger width', async () => {
+    mockApi(5)
+    renderPage()
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+
+    const trigger = screen.getByRole('combobox', { name: 'Test result filter' })
+    expect(trigger).toHaveClass('sm:min-w-[11.5rem]')
+
+    await userEvent.click(trigger)
+
+    const passedOpt = await screen.findByRole('option', { name: 'Passed' })
+    expect(passedOpt).toHaveAccessibleDescription(TEST_RESULT_DESCRIPTIONS.passed)
+
+    const noFailuresOpt = screen.getByRole('option', { name: 'No failures' })
+    expect(noFailuresOpt).toHaveAccessibleDescription(TEST_RESULT_DESCRIPTIONS.no_failures)
   })
 })

@@ -568,6 +568,40 @@ def build_analysis_state_predicate(
     return f"COALESCE({column}, 'analyzed') = ?", [normalized]
 
 
+_SQL_IDENT_QUALIFIED_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$"
+)
+_SQL_IDENT_UNQUALIFIED_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_sql_identifier(ident: str, *, allow_qualified: bool = True) -> str:
+    """Validate an interpolated SQL identifier (alias or ``alias.column``)."""
+    pattern = _SQL_IDENT_QUALIFIED_RE if allow_qualified else _SQL_IDENT_UNQUALIFIED_RE
+    if not isinstance(ident, str) or pattern.fullmatch(ident) is None:
+        raise ValueError(f"Invalid SQL identifier: {ident!r}")
+    return ident
+
+
+def text_passed_count_sql(result_json_col: str) -> str:
+    """Return a self-guarded, NULL-safe SQL expression extracting positive ``$.passed_count``."""
+    col = _validate_sql_identifier(result_json_col, allow_qualified=True)
+    guard = (
+        f"typeof({col}) = 'text' AND json_valid({col}) AND json_type({col}) IS 'object'"
+    )
+    return (
+        f"(CASE WHEN {guard} THEN ("
+        f"CASE WHEN json_type({col}, '$.passed_count') IS 'integer'"
+        f" AND json_extract({col}, '$.passed_count') > 0"
+        f" THEN json_extract({col}, '$.passed_count')"
+        f" WHEN json_type({col}, '$.passed_count') IS 'text'"
+        f" AND trim(json_extract({col}, '$.passed_count')) != ''"
+        f" AND trim(json_extract({col}, '$.passed_count')) NOT GLOB '*[^0-9]*'"
+        f" AND CAST(trim(json_extract({col}, '$.passed_count')) AS INTEGER) > 0"
+        f" THEN CAST(trim(json_extract({col}, '$.passed_count')) AS INTEGER)"
+        f" ELSE 0 END) ELSE 0 END)"
+    )
+
+
 def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -> str:
     """Compile ``test_result`` into an index-backed SQL predicate.
 
@@ -582,11 +616,16 @@ def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -
       unbackfilled legacy rows (including passing rows with no ``test_entries``)
       and mixed-version older-build TEXT rewrites always match
       ``_parse_dashboard_row``.
+
+    ``passed`` and ``no_failures`` additionally constrain
+    ``+{alias}.status = 'completed'`` (using SQLite's unary ``+`` optimization
+    barrier so ``MULTI-INDEX OR`` is preserved instead of falling back to
+    ``idx_results_status_created``). ``has_failures`` matches any status.
     """
+    a = _validate_sql_identifier(results_alias, allow_qualified=False)
     normalized = normalize_test_result(test_result)
     if not normalized:
         return ""
-    a = results_alias
     v = TEST_COUNTS_DENORM_VERSION
     jid = f"{a}.job_id"
     rj = f"{a}.result_json"
@@ -619,14 +658,7 @@ def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -
         " WHERE jt.key = 'failures' AND jt.type = 'array'"
         " AND json_array_length(jt.value) > 0)))"
     )
-    text_has_pass = (
-        f"((json_type({rj}, '$.passed_count') IS 'integer'"
-        f" AND json_extract({rj}, '$.passed_count') > 0)"
-        f" OR (json_type({rj}, '$.passed_count') IS 'text'"
-        f" AND trim(json_extract({rj}, '$.passed_count')) != ''"
-        f" AND trim(json_extract({rj}, '$.passed_count')) NOT GLOB '*[^0-9]*'"
-        f" AND CAST(trim(json_extract({rj}, '$.passed_count')) AS INTEGER) > 0))"
-    )
+    text_has_pass = f"({text_passed_count_sql(rj)} > 0)"
     if normalized == "has_failures":
         return (
             f"(({a}.failure_count > 0 AND {non_text})"
@@ -636,20 +668,22 @@ def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -
         )
     if normalized == "passed":
         return (
-            f"(({a}.failure_count = 0 AND {a}.passed_count > 0 AND {non_text}"
+            f"(+{a}.status = 'completed' AND ("
+            f"({a}.failure_count = 0 AND {a}.passed_count > 0 AND {non_text}"
             f" AND ({a}.denorm_version >= {v} OR {no_legacy_fail}))"
-            f" OR ({pending_blob} AND {a}.failure_count = 0"
+            f" OR ({pending_blob} AND +{a}.failure_count = 0"
             f" AND {no_legacy_fail} AND {legacy_pass})"
             f" OR ({text_row} AND CASE WHEN {text_is_obj}"
             f" THEN (NOT {text_has_fail} AND {text_has_pass})"
-            f" ELSE ({a}.failure_count = 0 AND {a}.passed_count > 0) END))"
+            f" ELSE ({a}.failure_count = 0 AND {a}.passed_count > 0) END)))"
         )
     if normalized == "no_failures":
         return (
-            f"(({a}.failure_count = 0 AND {non_text}"
+            f"(+{a}.status = 'completed' AND ("
+            f"({a}.failure_count = 0 AND {non_text}"
             f" AND ({a}.denorm_version >= {v} OR {no_legacy_fail}))"
             f" OR ({text_row} AND CASE WHEN {text_is_obj}"
-            f" THEN NOT {text_has_fail} ELSE {a}.failure_count = 0 END))"
+            f" THEN NOT {text_has_fail} ELSE {a}.failure_count = 0 END)))"
         )
     return ""
 

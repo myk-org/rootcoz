@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -364,6 +365,7 @@ class TestSQLPredicateCompilation:
         hf_r = job_filters.build_test_result_predicate(
             "has_failures", results_alias="r"
         )
+        assert "+r.status = 'completed'" not in hf_r
         assert "r.failure_count > 0" in hf_r
         assert "r.result_json IS NULL OR typeof(r.result_json) != 'text'" in hf_r
         assert f"r.denorm_version < {v} AND typeof(r.result_json) = 'blob'" in hf_r
@@ -376,6 +378,7 @@ class TestSQLPredicateCompilation:
         passed_rf = job_filters.build_test_result_predicate(
             "passed", results_alias="r_f"
         )
+        assert passed_rf.startswith("(+r_f.status = 'completed' AND (")
         assert "r_f.failure_count = 0 AND r_f.passed_count > 0" in passed_rf
         assert (
             f"r_f.denorm_version < {v} AND typeof(r_f.result_json) = 'blob'"
@@ -388,6 +391,7 @@ class TestSQLPredicateCompilation:
         assert "te_tr.job_id = r_f.job_id AND te_tr.status = 'passed'" in passed_rf
 
         nf_r = job_filters.build_test_result_predicate("no_failures", results_alias="r")
+        assert nf_r.startswith("(+r.status = 'completed' AND (")
         assert "r.failure_count = 0" in nf_r
         assert f"r.denorm_version >= {v}" in nf_r
         assert "r.denorm_version >= 0 AND typeof(r.result_json) = 'text'" in nf_r
@@ -1340,34 +1344,47 @@ class TestTestResultFilterHTTPParity:
     def test_test_result_query_plans_use_test_count_and_pending_indexes(
         self, temp_db_path: Path
     ) -> None:
-        """EXPLAIN QUERY PLAN uses MULTI-INDEX OR across all 3 indexes with zero SCAN r."""
+        """EXPLAIN QUERY PLAN uses MULTI-INDEX OR both before and after ANALYZE on a mixed-status DB."""
 
-        async def _check_plans() -> dict[str, list[str]]:
+        async def _check_plans() -> dict[tuple[str, str, str], list[str]]:
             with patch.object(storage, "DB_PATH", temp_db_path):
                 await storage.init_db()
                 blob_payload = storage._encode_result_text(
                     json.dumps({"job_name": "j", "failures": [], "pad": "x" * 2048})
                 )
                 assert isinstance(blob_payload, bytes)
+                statuses = (
+                    "completed",
+                    "completed",
+                    "completed",
+                    "failed",
+                    "aborted",
+                    "running",
+                    "pending",
+                    "waiting",
+                    "timeout",
+                )
                 async with storage._connect_db() as db:
-                    for idx in range(200):
-                        fc = 1 if idx < 100 else 0
-                        pc = 5 if idx >= 190 else 0
+                    for idx in range(500):
+                        status = statuses[idx % len(statuses)]
+                        fc = 0 if idx % 20 == 0 else 1
+                        pc = 5 if idx % 40 == 0 else 0
                         await db.execute(
                             "INSERT INTO results"
                             " (job_id, status, result_json, failure_count,"
                             " passed_count, denorm_version)"
-                            " VALUES (?, 'completed', ?, ?, ?, ?)",
+                            " VALUES (?, ?, ?, ?, ?, ?)",
                             (
                                 f"plan-job-{idx}",
+                                status,
                                 blob_payload,
                                 fc,
                                 pc,
                                 storage._RESULTS_DENORM_VERSION,
                             ),
                         )
-                    # Add a couple of inline TEXT and pending BLOB rows so ANALYZE
-                    # sees realistic non-empty partial index distributions too.
+                    # Add inline TEXT and pending BLOB rows so ANALYZE sees
+                    # realistic non-empty partial index distributions.
                     await db.execute(
                         "INSERT INTO results"
                         " (job_id, status, result_json, failure_count,"
@@ -1383,33 +1400,58 @@ class TestTestResultFilterHTTPParity:
                         (blob_payload,),
                     )
                     await db.commit()
-                    await db.execute("ANALYZE")
 
-                    plans: dict[str, list[str]] = {}
-                    for mode in ("has_failures", "passed", "no_failures"):
-                        pred = job_filters.build_test_result_predicate(mode)
-                        rows = await (
-                            await db.execute(
-                                f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM results r WHERE {pred}"
-                            )
-                        ).fetchall()
-                        plans[mode] = [row["detail"] for row in rows]
+                    plans: dict[tuple[str, str, str], list[str]] = {}
+                    for stage in ("pre_analyze", "post_analyze"):
+                        if stage == "post_analyze":
+                            await db.execute("ANALYZE")
+                        for mode in ("has_failures", "passed", "no_failures"):
+                            pred = job_filters.build_test_result_predicate(mode)
+                            for qkind, sql in (
+                                (
+                                    "count",
+                                    f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM results r WHERE {pred}",
+                                ),
+                                (
+                                    "page",
+                                    f"EXPLAIN QUERY PLAN SELECT r.job_id FROM results r WHERE {pred} ORDER BY r.created_at DESC LIMIT 50",
+                                ),
+                            ):
+                                rows = await (await db.execute(sql)).fetchall()
+                                plans[(stage, qkind, mode)] = [
+                                    row["detail"] for row in rows
+                                ]
                     return plans
 
         plans = asyncio.run(_check_plans())
-        for mode in ("has_failures", "passed"):
-            joined = "\n".join(plans[mode])
-            assert "SCAN r" not in joined, (mode, joined)
-            assert "MULTI-INDEX OR" in joined, (mode, joined)
-            assert "idx_results_test_counts" in joined, (mode, joined)
-            assert "idx_results_denorm_pending_v3" in joined, (mode, joined)
-            assert "idx_results_text_payload" in joined, (mode, joined)
+        for stage in ("pre_analyze", "post_analyze"):
+            for mode in ("has_failures", "passed", "no_failures"):
+                count_joined = "\n".join(plans[(stage, "count", mode)])
+                ctx = (stage, "count", mode, count_joined)
+                assert "SCAN r" not in count_joined, ctx
+                assert "idx_results_status_created" not in count_joined, ctx
+                assert "MULTI-INDEX OR" in count_joined, ctx
+                assert "idx_results_test_counts" in count_joined, ctx
+                assert "idx_results_text_payload" in count_joined, ctx
+                if mode in ("has_failures", "passed"):
+                    assert "idx_results_denorm_pending_v3" in count_joined, ctx
 
-        nf_joined = "\n".join(plans["no_failures"])
-        assert "SCAN r" not in nf_joined, nf_joined
-        assert "MULTI-INDEX OR" in nf_joined, nf_joined
-        assert "idx_results_test_counts" in nf_joined, nf_joined
-        assert "idx_results_text_payload" in nf_joined, nf_joined
+            for mode in ("passed", "no_failures"):
+                page_lines = plans[(stage, "page", mode)]
+                page_joined = "\n".join(page_lines)
+                ctx = (stage, "page", mode, page_joined)
+                assert not any(line.strip() == "SCAN r" for line in page_lines), ctx
+                assert "idx_results_status_created" not in page_joined, ctx
+                assert (
+                    "MULTI-INDEX OR" in page_joined
+                    or "SCAN r USING INDEX idx_results_created_at" in page_joined
+                ), ctx
+
+        # Selective ordered-page queries keep MULTI-INDEX OR (never idx_results_status_created)
+        assert "MULTI-INDEX OR" in "\n".join(plans[("post_analyze", "page", "passed")])
+        assert "MULTI-INDEX OR" in "\n".join(
+            plans[("pre_analyze", "page", "no_failures")]
+        )
 
     def test_text_row_stale_failure_history_mixed_version_and_legacy_passed_no_entries(
         self, temp_db_path: Path
@@ -1592,3 +1634,335 @@ class TestTestResultFilterHTTPParity:
             "legacy-v0-passed-str",
             "text-omitted-keys",
         }
+
+    def test_sql_identifier_validation_and_standalone_text_passed_count_sql(
+        self, temp_db_path: Path
+    ) -> None:
+        """Invalid SQL identifiers raise ValueError; text_passed_count_sql handles edge JSON safely."""
+        for bad in (
+            "",
+            "1col",
+            "r; DROP TABLE results",
+            "r.a.b",
+            "r.result_json\n",
+            "r -- comment",
+        ):
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters.text_passed_count_sql(bad)
+
+        for bad_alias in (
+            "",
+            "1r",
+            "r.sub",
+            "r; DROP TABLE results",
+            "r\n",
+        ):
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters.build_test_result_predicate(
+                    "passed", results_alias=bad_alias
+                )
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters.build_test_result_predicate("all", results_alias=bad_alias)
+
+        assert job_filters.text_passed_count_sql("result_json")
+        assert job_filters.text_passed_count_sql("r.result_json")
+
+        async def _eval_cases() -> dict[str, int]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                blob_payload = storage._encode_result_text(
+                    json.dumps({"passed_count": 99, "pad": "x" * 2048})
+                )
+                assert isinstance(blob_payload, bytes)
+                cases: list[tuple[str, str | bytes | None]] = [
+                    ("pos-int", json.dumps({"passed_count": 4})),
+                    ("zero-int", json.dumps({"passed_count": 0})),
+                    ("neg-int", json.dumps({"passed_count": -3})),
+                    ("pos-str", json.dumps({"passed_count": "  9 "})),
+                    ("zero-str", json.dumps({"passed_count": "0"})),
+                    ("neg-str", json.dumps({"passed_count": "-3"})),
+                    ("alpha-str", json.dumps({"passed_count": "abc"})),
+                    ("blank-str", json.dumps({"passed_count": "   "})),
+                    ("missing-key", json.dumps({"failures": []})),
+                    ("malformed-json", "{bad"),
+                    ("json-array", "[1, 2]"),
+                    ("json-scalar", "123"),
+                    ("null-val", None),
+                    ("blob-val", blob_payload),
+                ]
+                expr = job_filters.text_passed_count_sql("r.result_json")
+                async with storage._connect_db() as db:
+                    for jid, payload in cases:
+                        await db.execute(
+                            "INSERT INTO results (job_id, status, result_json)"
+                            " VALUES (?, 'completed', ?)",
+                            (jid, payload),
+                        )
+                    await db.commit()
+                    rows = await (
+                        await db.execute(
+                            f"SELECT r.job_id, {expr} AS pc FROM results r"
+                        )
+                    ).fetchall()
+                    return {row["job_id"]: row["pc"] for row in rows}
+
+        got = asyncio.run(_eval_cases())
+        assert got == {
+            "pos-int": 4,
+            "zero-int": 0,
+            "neg-int": 0,
+            "pos-str": 9,
+            "zero-str": 0,
+            "neg-str": 0,
+            "alpha-str": 0,
+            "blank-str": 0,
+            "missing-key": 0,
+            "malformed-json": 0,
+            "json-array": 0,
+            "json-scalar": 0,
+            "null-val": 0,
+            "blob-val": 0,
+        }
+
+    def test_test_result_non_completed_exclusion_and_dashboard_reports_parity(
+        self, temp_db_path: Path
+    ) -> None:
+        """Issue #688: passed & no_failures exclude all 6 non-completed statuses across Dashboard and Reports."""
+        from rootcoz.config import clear_db_settings_cache, clear_settings_cache
+
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "ADMIN_KEY": _ADMIN_KEY,
+            "ROOTCOZ_ENCRYPTION_KEY": "test-encryption-key-for-hmac",  # pragma: allowlist secret
+            "SECURE_COOKIES": "false",
+            "DB_PATH": str(temp_db_path),
+            "REQUIRE_APPROVAL": "false",
+        }
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                jobs: list[tuple[str, str, dict[str, Any]]] = [
+                    (
+                        "completed-passed",
+                        "completed",
+                        {
+                            "job_name": "job-completed-passed",
+                            "build_number": 1,
+                            "failures": [],
+                            "passed_count": 3,
+                        },
+                    ),
+                    (
+                        "completed-zero",
+                        "completed",
+                        {
+                            "job_name": "job-completed-zero",
+                            "build_number": 2,
+                            "failures": [],
+                            "passed_count": 0,
+                        },
+                    ),
+                    (
+                        "completed-fail",
+                        "completed",
+                        {
+                            "job_name": "job-completed-fail",
+                            "build_number": 3,
+                            "failures": [{"test_name": "t_comp_fail"}],
+                            "passed_count": 1,
+                        },
+                    ),
+                    (
+                        "failed-zero-err",
+                        "failed",
+                        {
+                            "job_name": "job-failed-zero",
+                            "build_number": 4,
+                            "error": "Jenkins unreachable",
+                        },
+                    ),
+                    (
+                        "failed-with-fail",
+                        "failed",
+                        {
+                            "job_name": "job-failed-with-fail",
+                            "build_number": 5,
+                            "failures": [{"test_name": "t_failed_run"}],
+                        },
+                    ),
+                    (
+                        "aborted-zero",
+                        "aborted",
+                        {"job_name": "job-aborted", "build_number": 6},
+                    ),
+                    (
+                        "running-passed",
+                        "running",
+                        {
+                            "job_name": "job-running",
+                            "build_number": 7,
+                            "failures": [],
+                            "passed_count": 2,
+                        },
+                    ),
+                    (
+                        "pending-zero",
+                        "pending",
+                        {"job_name": "job-pending", "build_number": 8},
+                    ),
+                    (
+                        "waiting-zero",
+                        "waiting",
+                        {"job_name": "job-waiting", "build_number": 9},
+                    ),
+                    (
+                        "timeout-zero",
+                        "timeout",
+                        {"job_name": "job-timeout", "build_number": 10},
+                    ),
+                ]
+                for job_id, status, payload in jobs:
+                    await storage.save_result(job_id, status=status, result=payload)
+                    await storage.add_comment(
+                        job_id,
+                        "test_x",
+                        f"GitHub Issue: [bug](https://github.com/org/repo/issues/{payload['build_number']})",
+                        username="tester",
+                    )
+
+                async with storage._connect_db() as db:
+                    # Stale failing test_entries row on failed-zero-err
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('failed-zero-err', 'stale_test', 'failed')"
+                    )
+                    # Override + review + failure_history rows on every job so
+                    # classification-overrides sees all candidates unless filtered out
+                    for job_id, _status, payload in jobs:
+                        await db.execute(
+                            "INSERT INTO failure_history"
+                            " (job_id, job_name, build_number, test_name,"
+                            " child_job_name, child_build_number)"
+                            " VALUES (?, ?, ?, 'test_x', '', 0)",
+                            (job_id, payload["job_name"], payload["build_number"]),
+                        )
+                        await db.execute(
+                            "INSERT INTO failure_reviews"
+                            " (job_id, test_name, reviewed, username)"
+                            " VALUES (?, 'test_x', 1, 'reviewer')",
+                            (job_id,),
+                        )
+                        await db.execute(
+                            "INSERT INTO test_classifications"
+                            " (job_id, job_name, test_name, child_build_number,"
+                            " classification, pattern, original_classification,"
+                            " original_pattern, created_by, visible)"
+                            " VALUES (?, '', 'test_x', 0, 'PRODUCT BUG', '',"
+                            " 'FLAKY', '', 'reviewer', 1)",
+                            (job_id,),
+                        )
+                    await db.commit()
+
+        with (
+            patch.object(storage, "DB_PATH", temp_db_path),
+            patch.dict(os.environ, env, clear=True),
+        ):
+            clear_settings_cache()
+            clear_db_settings_cache()
+            from rootcoz.main import app
+
+            with TestClient(app, headers=_ADMIN_HEADERS) as client:
+                # Seed AFTER lifespan startup so running/pending/waiting jobs
+                # are not converted to 'failed' by startup orphan recovery.
+                asyncio.run(_seed())
+
+                async def _check_statuses() -> set[str]:
+                    async with storage._connect_db() as db:
+                        rows = await (
+                            await db.execute("SELECT DISTINCT status FROM results")
+                        ).fetchall()
+                        return {row["status"] for row in rows}
+
+                assert asyncio.run(_check_statuses()) == {
+                    "completed",
+                    "failed",
+                    "aborted",
+                    "running",
+                    "pending",
+                    "waiting",
+                    "timeout",
+                }
+                # 1. no_failures excludes all 6 non-completed statuses and matches Reports totals
+                dash_nf = client.get(
+                    "/api/dashboard/filtered", params={"test_result": "no_failures"}
+                )
+                assert dash_nf.status_code == 200, dash_nf.text
+                dash_nf_ids = {j["job_id"] for j in dash_nf.json()["jobs"]}
+                assert dash_nf_ids == {"completed-passed", "completed-zero"}
+
+                rep_nf = client.get(
+                    "/api/reports/totals", params={"test_result": "no_failures"}
+                )
+                assert rep_nf.status_code == 200, rep_nf.text
+                rep_nf_ids = {j["job_id"] for j in rep_nf.json()["jobs"]}
+                assert dash_nf_ids == rep_nf_ids
+
+                # 2. passed excludes the running job with passed_count=2
+                dash_passed = client.get(
+                    "/api/dashboard/filtered", params={"test_result": "passed"}
+                )
+                assert dash_passed.status_code == 200, dash_passed.text
+                assert {j["job_id"] for j in dash_passed.json()["jobs"]} == {
+                    "completed-passed"
+                }
+
+                rep_passed = client.get(
+                    "/api/reports/totals", params={"test_result": "passed"}
+                )
+                assert rep_passed.status_code == 200, rep_passed.text
+                assert {j["job_id"] for j in rep_passed.json()["jobs"]} == {
+                    "completed-passed"
+                }
+
+                # 3. has_failures retains non-completed failed job with failure_count=1
+                dash_hf = client.get(
+                    "/api/dashboard/filtered", params={"test_result": "has_failures"}
+                )
+                assert dash_hf.status_code == 200, dash_hf.text
+                assert {j["job_id"] for j in dash_hf.json()["jobs"]} == {
+                    "completed-fail",
+                    "failed-with-fail",
+                }
+
+                # 4. status=failed&test_result=no_failures -> empty
+                contradiction = client.get(
+                    "/api/dashboard/filtered",
+                    params={"status": "failed", "test_result": "no_failures"},
+                )
+                assert contradiction.status_code == 200, contradiction.text
+                assert contradiction.json()["total"] == 0
+                assert contradiction.json()["jobs"] == []
+
+                # 5. classification-overrides and issues-created exclude non-completed runs
+                # even when status is omitted
+                for rpath, list_key in (
+                    ("/api/reports/classification-overrides", "details"),
+                    ("/api/reports/issues-created", "issues"),
+                ):
+                    r_nf = client.get(rpath, params={"test_result": "no_failures"})
+                    assert r_nf.status_code == 200, (rpath, r_nf.text)
+                    assert {item["job_id"] for item in r_nf.json()[list_key]} == {
+                        "completed-passed",
+                        "completed-zero",
+                    }, rpath
+
+                    r_passed = client.get(rpath, params={"test_result": "passed"})
+                    assert r_passed.status_code == 200, (rpath, r_passed.text)
+                    assert {item["job_id"] for item in r_passed.json()[list_key]} == {
+                        "completed-passed"
+                    }, rpath
+
+        clear_settings_cache()
+        clear_db_settings_cache()
