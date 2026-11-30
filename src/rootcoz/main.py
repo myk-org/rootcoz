@@ -22859,6 +22859,12 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
         analysis_state: Annotated[
             str, Query(description="Filter: submitted, analyzed (empty = all)")
         ] = "",
+        test_result: Annotated[
+            str,
+            Query(
+                description="Filter: all, has_failures, passed, no_failures (empty = all)"
+            ),
+        ] = "",
         submitted_by: Annotated[
             list[str] | None,
             Query(description="Filter by submitter (repeatable, substring match)"),
@@ -22901,6 +22907,7 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
                 legacy_to=legacy_to,
                 review_status=review_status,
                 analysis_state=analysis_state,
+                test_result=test_result,
                 submitted_by=submitted_by,
                 test_name=test_name,
                 test_name_mode=test_name_mode,
@@ -22922,7 +22929,7 @@ def _log_job_filters(endpoint: str, filters: job_filters.JobFilters) -> None:
     logger.debug(
         "%s: team=%r, tier=%r, version=%r, labels=%r, exclude_labels=%r,"
         " search=%r, status=%r, date_from=%r, date_to=%r, review_status=%r,"
-        " analysis_state=%r, submitted_by=%r, test_name=%r, test_name_mode=%r",
+        " analysis_state=%r, test_result=%r, submitted_by=%r, test_name=%r, test_name_mode=%r",
         endpoint,
         filters.team,
         filters.tier,
@@ -22935,6 +22942,7 @@ def _log_job_filters(endpoint: str, filters: job_filters.JobFilters) -> None:
         filters.date_to,
         filters.review_status,
         filters.analysis_state,
+        filters.test_result,
         sorted(filters.submitters),
         filters.test_name,
         filters.test_name_mode,

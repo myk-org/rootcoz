@@ -24,7 +24,7 @@ from rootcoz.tag_facets import TagFacet, partition_labels_by_facets
 
 FILTER_PRESET_PAGES: tuple[str, ...] = ("dashboard", "reports")
 
-# Canonical 14 dimensions matching frontend/src/lib/jobFilters.ts
+# Canonical 15 dimensions matching frontend/src/lib/jobFilters.ts
 # (JOB_FILTER_KEYS + TEST_NAME_FILTER_KEYS).
 CANONICAL_JOB_FILTER_KEYS: frozenset[str] = frozenset(
     {
@@ -37,6 +37,7 @@ CANONICAL_JOB_FILTER_KEYS: frozenset[str] = frozenset(
         "status",
         "review_status",
         "analysis_state",
+        "test_result",
         "submitted_by",
         "date_from",
         "date_to",
@@ -78,6 +79,9 @@ VALID_ANALYSIS_STATES: frozenset[str] = frozenset(
 )
 VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
     {"", "all", "reviewed", "not_reviewed"}
+)
+VALID_TEST_RESULTS: frozenset[str] = frozenset(
+    {"", "all", "has_failures", "passed", "no_failures"}
 )
 
 
@@ -170,6 +174,17 @@ def normalize_analysis_state(value: str | None) -> str:
     return cleaned
 
 
+def normalize_test_result(value: str | None) -> str:
+    """Validate and normalize ``test_result`` (``""`` or ``"all"`` -> ``""``)."""
+    cleaned = (value or "").strip()
+    if cleaned not in VALID_TEST_RESULTS:
+        raise ValueError(
+            f"Invalid test_result '{cleaned}'. "
+            "Must be one of: all, has_failures, passed, no_failures."
+        )
+    return "" if cleaned == "all" else cleaned
+
+
 def validate_test_name_mode(mode: str | None) -> str:
     """Validate ``test_name_mode`` against ``TEST_NAME_MODES``."""
     resolved = mode if mode is not None and mode != "" else DEFAULT_TEST_NAME_MODE
@@ -196,6 +211,7 @@ class JobFilters:
     date_to: str = ""
     review_status: str = ""
     analysis_state: str = ""
+    test_result: str = ""
     submitters: frozenset[str] = frozenset()
     test_name: str = ""
     test_name_mode: str = DEFAULT_TEST_NAME_MODE
@@ -215,6 +231,7 @@ class JobFilters:
         date_to: str = "",
         review_status: str = "",
         analysis_state: str = "",
+        test_result: str = "",
         submitters: str | Sequence[str] | set[str] | frozenset[str] | None = None,
         test_name: str = "",
         test_name_mode: str = DEFAULT_TEST_NAME_MODE,
@@ -238,6 +255,7 @@ class JobFilters:
             date_to=(date_to or "").strip(),
             review_status=normalize_review_status(review_status),
             analysis_state=normalize_analysis_state(analysis_state),
+            test_result=normalize_test_result(test_result),
             submitters=normalized_submitters,
             test_name=test_name or "",
             test_name_mode=validate_test_name_mode(test_name_mode),
@@ -261,6 +279,7 @@ def parse_job_filters_query(
     legacy_to: str = "",
     review_status: str = "",
     analysis_state: str = "",
+    test_result: str = "",
     submitted_by: str | Sequence[str] | None = None,
     test_name: str = "",
     test_name_mode: str = DEFAULT_TEST_NAME_MODE,
@@ -303,6 +322,7 @@ def parse_job_filters_query(
         date_to=resolved_date_to,
         review_status=review_status,
         analysis_state=analysis_state,
+        test_result=test_result,
         submitters=submitted_by,
         test_name=test_name,
         test_name_mode=test_name_mode,
@@ -334,6 +354,11 @@ def validate_filter_preset_filters(page: str, filters: Mapping[str, Any]) -> Non
             f"Invalid test_name_mode {test_name_mode!r}. "
             f"Must be one of: {', '.join(TEST_NAME_MODES)}"
         )
+    test_result = filters.get("test_result")
+    if test_result is not None:
+        if not isinstance(test_result, str):
+            raise ValueError("Filter 'test_result' must be a string")
+        normalize_test_result(test_result)
     submitters = filters.get("submitted_by")
     if submitters is not None:
         values = [submitters] if isinstance(submitters, str) else list(submitters)
@@ -540,6 +565,20 @@ def build_analysis_state_predicate(
     return f"COALESCE({column}, 'analyzed') = ?", [normalized]
 
 
+def build_test_result_predicate(test_result: str, *, results_alias: str = "r") -> str:
+    """Compile ``test_result`` into a static SQL predicate on denormalized counts."""
+    normalized = normalize_test_result(test_result)
+    if normalized == "has_failures":
+        return f"{results_alias}.failure_count > 0"
+    if normalized == "passed":
+        return (
+            f"({results_alias}.failure_count = 0 AND {results_alias}.passed_count > 0)"
+        )
+    if normalized == "no_failures":
+        return f"{results_alias}.failure_count = 0"
+    return ""
+
+
 def build_submitted_by_predicate(
     values: set[str] | frozenset[str], *, column: str = "submitted_by"
 ) -> tuple[str, list[str]]:
@@ -630,6 +669,7 @@ def compile_job_filter_sql(
         effective_statuses
         or filters.submitters
         or filters.analysis_state
+        or filters.test_result
         or filters.search
     )
     needs_results_join = has_results_only_filters or (
@@ -718,6 +758,12 @@ def compile_job_filter_sql(
     if analysis_clause:
         conditions.append(analysis_clause)
         params.extend(analysis_params)
+
+    test_result_clause = build_test_result_predicate(
+        filters.test_result, results_alias=results_alias
+    )
+    if test_result_clause:
+        conditions.append(test_result_clause)
 
     if filters.submitters:
         sub_clause, sub_params = build_submitted_by_predicate(

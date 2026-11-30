@@ -2843,12 +2843,14 @@ class TestExtractDenormalizedFields:
             "",
             "",
             "",
+            0,
+            0,
         )
 
     def test_empty_dict(self):
         from rootcoz.storage import _extract_denormalized_fields
 
-        assert _extract_denormalized_fields({}) == ("", 0, "", "", "", "", "")
+        assert _extract_denormalized_fields({}) == ("", 0, "", "", "", "", "", 0, 0)
 
     def test_valid_fields(self):
         from rootcoz.storage import _extract_denormalized_fields
@@ -2860,6 +2862,7 @@ class TestExtractDenormalizedFields:
             "request_params": {"submitted_by": "  yuval  "},
             "summary": "two failures",
             "display_name": "Human Name",
+            "passed_count": 12,
             "failures": [{"id": "f-1"}, {"id": "f-2"}],
             "child_job_analyses": [
                 {"id": "c-1", "failures": [{"id": "f-3"}]},
@@ -2874,6 +2877,8 @@ class TestExtractDenormalizedFields:
             "two failures",
             "Human Name",
             "f-1 f-2 c-1 f-3 f-4",
+            4,
+            12,
         )
 
     def test_failure_ids_are_unique_and_ordered(self):
@@ -2881,6 +2886,7 @@ class TestExtractDenormalizedFields:
 
         result = {"failures": [{"id": "f-1"}, {"id": "f-1"}, {"no_id": 1}]}
         assert _extract_denormalized_fields(result)[6] == "f-1"
+        assert _extract_denormalized_fields(result)[7] == 3
 
     def test_invalid_build_number(self):
         from rootcoz.storage import _extract_denormalized_fields
@@ -2898,27 +2904,212 @@ class TestExtractDenormalizedFields:
         from rootcoz.storage import _extract_denormalized_fields
 
         result = {"other_key": "value"}
-        assert _extract_denormalized_fields(result) == ("", 0, "", "", "", "", "")
+        assert _extract_denormalized_fields(result) == ("", 0, "", "", "", "", "", 0, 0)
+
+    def test_counts_console_only_child_nested_passed_zero_and_malformed(self):
+        from rootcoz.storage import (
+            SQLITE_INT_MAX,
+            _coerce_sqlite_build_number,
+            _coerce_sqlite_nonneg_int,
+            _extract_denormalized_fields,
+        )
+
+        assert _coerce_sqlite_build_number is _coerce_sqlite_nonneg_int
+
+        # Console-only failure (no test_entries, single failure entry)
+        assert _extract_denormalized_fields({"failures": [{"test_name": "console"}]})[
+            7:
+        ] == (1, 0)
+
+        # Child-job + nested failed_children failures
+        assert _extract_denormalized_fields(
+            {
+                "failures": [],
+                "child_job_analyses": [
+                    {
+                        "failures": [{"test_name": "c1"}],
+                        "failed_children": [{"failures": [{"test_name": "c2"}]}],
+                    }
+                ],
+                "passed_count": "7",
+            }
+        )[7:] == (2, 7)
+
+        # Passed-only and zero-test
+        assert _extract_denormalized_fields({"failures": [], "passed_count": 9})[
+            7:
+        ] == (
+            0,
+            9,
+        )
+        assert _extract_denormalized_fields(
+            {"failures": [], "passed_count": 0, "skipped_count": 4}
+        )[7:] == (0, 0)
+
+        # Malformed passed_count values coerce cleanly to 0
+        for bad in ("not-a-number", -5, True, None, SQLITE_INT_MAX + 1, 3.14, []):
+            assert _extract_denormalized_fields({"passed_count": bad})[8] == 0
 
 
 @pytest.mark.asyncio
 async def test_save_result_populates_denorm_columns(setup_test_db):
-    """save_result writes denormalized job_name/build_number/build_id."""
+    """save_result writes denormalized job_name/build_number/build_id/counts."""
     with patch.object(storage, "DB_PATH", setup_test_db):
         await storage.save_result(
             job_id="denorm-test",
             status="completed",
-            result={"job_name": "test-job", "build_number": 7, "build_id": "abc"},
+            result={
+                "job_name": "test-job",
+                "build_number": 7,
+                "build_id": "abc",
+                "passed_count": 11,
+                "failures": [{"id": "f-1", "test_name": "t1"}],
+            },
         )
         async with storage._connect_db() as db:
             cursor = await db.execute(
-                "SELECT job_name, build_number, build_id FROM results WHERE job_id = ?",
+                "SELECT job_name, build_number, build_id, failure_count, passed_count"
+                " FROM results WHERE job_id = ?",
                 ("denorm-test",),
             )
             row = await cursor.fetchone()
             assert row["job_name"] == "test-job"
             assert row["build_number"] == 7
             assert row["build_id"] == "abc"
+            assert row["failure_count"] == 1
+            assert row["passed_count"] == 11
+
+            idx_rows = await (
+                await db.execute(
+                    "SELECT name FROM sqlite_master"
+                    " WHERE type = 'index' AND name = 'idx_results_test_counts'"
+                )
+            ).fetchall()
+            assert len(idx_rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_update_status_partial_dict_resets_counts_while_preserving_identity(
+    setup_test_db,
+):
+    """Partial error payload resets failure_count/passed_count to 0, keeps identity; result=None preserves counts."""
+    with patch.object(storage, "DB_PATH", setup_test_db):
+        await storage.save_result(
+            job_id="partial-counts",
+            status="completed",
+            result={
+                "job_name": "j",
+                "build_number": 9,
+                "build_id": "b-9",
+                "summary": "initial summary",
+                "request_params": {"submitted_by": "alice"},
+                "passed_count": 5,
+                "failures": [
+                    {"id": "f-1", "test_name": "t1"},
+                    {"id": "f-2", "test_name": "t2"},
+                ],
+            },
+        )
+
+        # update_status with result=None leaves counts untouched
+        await storage.update_status("partial-counts", "running", result=None)
+        async with storage._connect_db() as db:
+            row = await (
+                await db.execute(
+                    "SELECT failure_count, passed_count FROM results WHERE job_id = ?",
+                    ("partial-counts",),
+                )
+            ).fetchone()
+            assert (row["failure_count"], row["passed_count"]) == (2, 5)
+
+        # Partial dict payload replaces result_json -> Dashboard shows 0/0,
+        # so failure_count/passed_count reset to 0 while identity columns stay.
+        await storage.update_status(
+            "partial-counts", "failed", result={"job_name": "j", "error": "boom"}
+        )
+        async with storage._connect_db() as db:
+            row = await (
+                await db.execute(
+                    "SELECT build_id, submitted_by, summary, failure_ids,"
+                    " failure_count, passed_count FROM results WHERE job_id = ?",
+                    ("partial-counts",),
+                )
+            ).fetchone()
+            assert (row["failure_count"], row["passed_count"]) == (0, 0)
+            assert row["build_id"] == "b-9"
+            assert row["submitted_by"] == "alice"
+            assert row["summary"] == "initial summary"
+            assert row["failure_ids"] == "f-1 f-2"
+
+        # Matches _parse_dashboard_row output on the dashboard filtered query
+        listed = await storage.list_results_for_dashboard_filtered(
+            test_result="has_failures"
+        )
+        assert listed["total"] == 0
+        nf = await storage.list_results_for_dashboard_filtered(
+            test_result="no_failures"
+        )
+        assert [j["job_id"] for j in nf["jobs"]] == ["partial-counts"]
+        assert nf["jobs"][0]["failure_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_list_results_for_dashboard_filtered_test_result_pre_limit_pagination(
+    setup_test_db,
+):
+    """test_result SQL predicate runs before LIMIT/OFFSET."""
+    with patch.object(storage, "DB_PATH", setup_test_db):
+        rows = [
+            (
+                "fail-1",
+                "2026-04-01 00:00:00",
+                {"job_name": "a", "failures": [{"test_name": "t"}]},
+            ),
+            (
+                "fail-2",
+                "2026-04-02 00:00:00",
+                {"job_name": "b", "failures": [{"test_name": "t"}]},
+            ),
+            (
+                "pass-1",
+                "2026-04-03 00:00:00",
+                {"job_name": "c", "failures": [], "passed_count": 3},
+            ),
+            (
+                "zero-1",
+                "2026-04-04 00:00:00",
+                {"job_name": "d", "failures": [], "passed_count": 0},
+            ),
+        ]
+        for job_id, ts, payload in rows:
+            await storage.save_result(job_id, status="completed", result=payload)
+            async with storage._connect_db() as db:
+                await db.execute(
+                    "UPDATE results SET created_at = ? WHERE job_id = ?", (ts, job_id)
+                )
+                await db.commit()
+
+        page1 = await storage.list_results_for_dashboard_filtered(
+            test_result="has_failures", limit=1, offset=0
+        )
+        assert page1["total"] == 2
+        assert [j["job_id"] for j in page1["jobs"]] == ["fail-2"]
+
+        page2 = await storage.list_results_for_dashboard_filtered(
+            test_result="has_failures", limit=1, offset=1
+        )
+        assert page2["total"] == 2
+        assert [j["job_id"] for j in page2["jobs"]] == ["fail-1"]
+
+        passed = await storage.list_results_for_dashboard_filtered(
+            test_result="passed", limit=10
+        )
+        assert [j["job_id"] for j in passed["jobs"]] == ["pass-1"]
+
+        no_fail = await storage.list_results_for_dashboard_filtered(
+            test_result="no_failures", limit=10
+        )
+        assert [j["job_id"] for j in no_fail["jobs"]] == ["zero-1", "pass-1"]
 
 
 @pytest.mark.asyncio

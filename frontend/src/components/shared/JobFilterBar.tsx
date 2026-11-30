@@ -8,11 +8,13 @@ import { ReviewStatusFilter } from '@/components/shared/ReviewStatusFilter'
 import { SearchInput } from '@/components/shared/SearchInput'
 import { SearchableMultiSelect } from '@/components/ui/searchable-multi-select'
 import { TestNameFilter } from '@/components/shared/TestNameFilter'
+import { TestResultFilter } from '@/components/shared/TestResultFilter'
 import type { MetadataOptions } from '@/components/shared/useMetadataOptions'
 import type { AnalysisStateFilter } from '@/lib/analysis-state'
 import type { FilterPresetPage } from '@/lib/filterPresets'
 import type { FilterValues, TestNameMode } from '@/lib/jobFilters'
 import type { ReviewStatusFilter as ReviewStatusValue } from '@/lib/review-status'
+import type { TestResultFilter as TestResultFilterValue } from '@/lib/test-result'
 import type { FilterFacet } from '@/types'
 
 const STATUS_OPTIONS = ['completed', 'running', 'waiting', 'pending', 'failed', 'timeout', 'aborted'] as const
@@ -45,6 +47,7 @@ export interface JobFilterBarProps {
   statuses: { selected: Set<string>; onToggle: (value: string) => void; onClear: () => void }
   reviewStatus: { value: ReviewStatusValue; onChange: (value: ReviewStatusValue) => void }
   analysisState: { value: AnalysisStateFilter; onChange: (value: AnalysisStateFilter) => void }
+  testResult: { value: TestResultFilterValue; onChange: (value: TestResultFilterValue) => void }
   dateRange: { from: string; to: string; onChange: (from: string, to: string) => void }
   /** Clearing every filter the bar holds; the button says nothing when there are none. */
   clearAll: { hasFilters: boolean; onClear: () => void }
@@ -76,6 +79,7 @@ export function JobFilterBar({
   statuses,
   reviewStatus,
   analysisState,
+  testResult,
   dateRange,
   clearAll,
   facets,
@@ -121,6 +125,7 @@ export function JobFilterBar({
       />
       <ReviewStatusFilter value={reviewStatus.value} onChange={reviewStatus.onChange} />
       <AnalysisStateFilterControl value={analysisState.value} onChange={analysisState.onChange} />
+      <TestResultFilter value={testResult.value} onChange={testResult.onChange} />
       <DateRangePresetFilter from={dateRange.from} to={dateRange.to} onChange={dateRange.onChange} />
       <ClearFiltersButton hasFilters={clearAll.hasFilters} onClearAll={clearAll.onClear} />
     </div>

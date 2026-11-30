@@ -88,6 +88,7 @@ describe('ReportsPage filters', () => {
 
     expect(await screen.findByRole('combobox', { name: 'Add Submitted by' })).toBeInTheDocument()
     expect(screen.getByRole('combobox', { name: 'Mode filter' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Test result filter' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'All statuses' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Date range filter' })).toBeInTheDocument()
   })
@@ -310,5 +311,80 @@ describe('ReportsPage filters', () => {
       expect(last?.get('test_name')).toBeNull()
     })
     expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
+  })
+
+  it('writes test_result into URL and /api/reports/* requests across tabs, hydrates from URL, clears, and applies presets', async () => {
+    const presetWithTestResult = {
+      id: 7,
+      name: 'Passed runs',
+      page: 'reports',
+      scope: 'user',
+      filters: { test_result: 'passed' },
+      created_at: '2026-01-01T00:00:00',
+      updated_at: '2026-01-01T00:00:00',
+    }
+    const fallback = apiGet.getMockImplementation()!
+    const allReportPaths: string[] = []
+    apiGet.mockImplementation((path: string) => {
+      if (path.startsWith('/api/user/filter-presets')) {
+        return Promise.resolve([presetWithTestResult])
+      }
+      if (path.startsWith('/api/reports/classification-overrides')) {
+        allReportPaths.push(path)
+        reportRequests.push(new URLSearchParams(path.split('?')[1] ?? ''))
+        return Promise.resolve({
+          total: 0,
+          total_reviewed: 0,
+          ai_correct: 0,
+          ai_accuracy_pct: 100,
+          groups: [],
+          details: [],
+        })
+      }
+      if (path.startsWith('/api/reports/issues-created')) {
+        allReportPaths.push(path)
+        reportRequests.push(new URLSearchParams(path.split('?')[1] ?? ''))
+        return Promise.resolve({ total: 0, github_total: 0, jira_total: 0, issues: [] })
+      }
+      if (path.startsWith('/api/reports/totals')) {
+        allReportPaths.push(path)
+      }
+      return fallback(path)
+    })
+
+    // URL hydration
+    renderReports('/reports?test_result=has_failures')
+    await waitFor(() => expect(reportRequests.at(-1)?.get('test_result')).toBe('has_failures'))
+    const trigger = screen.getByRole('combobox', { name: 'Test result filter' })
+    expect(trigger).toHaveTextContent('Results: Has failures')
+
+    // Switching tabs forwards test_result to overrides and issues endpoints
+    await userEvent.click(screen.getByRole('button', { name: 'Classification Overrides' }))
+    await waitFor(() =>
+      expect(allReportPaths.at(-1)).toBe('/api/reports/classification-overrides?test_result=has_failures'),
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Issues Created' }))
+    await waitFor(() =>
+      expect(allReportPaths.at(-1)).toBe('/api/reports/issues-created?test_result=has_failures'),
+    )
+
+    // Combobox selection updates URL and request
+    await userEvent.click(trigger)
+    await userEvent.click(await screen.findByRole('option', { name: 'No failures' }))
+    await waitFor(() => expect(reportRequests.at(-1)?.get('test_result')).toBe('no_failures'))
+    expect(screen.getByTestId('location-probe').textContent).toContain('test_result=no_failures')
+
+    // Clear filters removes test_result from URL and request
+    await userEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    await waitFor(() => expect(reportRequests.at(-1)?.get('test_result')).toBeNull())
+    expect(trigger).toHaveTextContent('Results: All')
+    expect(screen.getByTestId('location-probe').textContent).not.toContain('test_result')
+
+    // Preset apply restores test_result in URL, trigger, and request
+    await userEvent.click(screen.getByTestId('filter-presets-trigger'))
+    await userEvent.click(screen.getByTestId('filter-preset-7'))
+    await waitFor(() => expect(reportRequests.at(-1)?.get('test_result')).toBe('passed'))
+    expect(trigger).toHaveTextContent('Results: Passed')
+    expect(screen.getByTestId('location-probe').textContent).toContain('test_result=passed')
   })
 })

@@ -1,9 +1,4 @@
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-} from '@/components/ui/select'
+import { SingleSelectFilter } from '@/components/shared/SingleSelectFilter'
 import {
   REVIEW_STATUS_OPTIONS,
   REVIEW_STATUS_LABELS,
@@ -17,18 +12,13 @@ interface ReviewStatusFilterProps {
 
 export function ReviewStatusFilter({ value, onChange }: ReviewStatusFilterProps) {
   return (
-    <Select value={value} onValueChange={(v) => onChange(v as ReviewStatusValue)}>
-      <SelectTrigger
-        aria-label="Review status filter"
-        className={`w-full sm:w-auto ${value !== 'all' ? 'border-signal-blue' : ''}`}
-      >
-        <span className="text-sm">Review: {REVIEW_STATUS_LABELS[value]}</span>
-      </SelectTrigger>
-      <SelectContent>
-        {REVIEW_STATUS_OPTIONS.map((opt) => (
-          <SelectItem key={opt} value={opt}>{REVIEW_STATUS_LABELS[opt]}</SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    <SingleSelectFilter
+      value={value}
+      onChange={onChange}
+      ariaLabel="Review status filter"
+      prefix="Review"
+      options={REVIEW_STATUS_OPTIONS}
+      labels={REVIEW_STATUS_LABELS}
+    />
   )
 }

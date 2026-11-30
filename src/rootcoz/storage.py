@@ -1234,23 +1234,28 @@ _RESULTS_DENORM_UPDATE_SQL = (
     " THEN :display_name ELSE display_name END,"
     " failure_ids = CASE WHEN :failure_ids_present"
     " THEN :failure_ids ELSE failure_ids END,"
+    " failure_count = CASE WHEN :failure_count_present"
+    " THEN :failure_count ELSE failure_count END,"
+    " passed_count = CASE WHEN :passed_count_present"
+    " THEN :passed_count ELSE passed_count END,"
     " denorm_version = :denorm_version"
-    " WHERE rowid = :rid AND typeof(result_json) = 'text'"
+    " WHERE rowid = :rid AND (:frame IS NULL OR typeof(result_json) = 'text')"
     " AND result_json = :payload"
     " AND (:frame IS NOT NULL"
     " OR denorm_version IS NOT :denorm_version"
     " OR (job_name, build_number, build_id, submitted_by, summary, display_name,"
-    " failure_ids) IS NOT (:job_name, :build_number, :build_id, :submitted_by,"
-    " :summary, :display_name, :failure_ids))"
+    " failure_ids, failure_count, passed_count) IS NOT (:job_name, :build_number,"
+    " :build_id, :submitted_by, :summary, :display_name, :failure_ids,"
+    " :failure_count, :passed_count))"
 )
 
-# The sweep's two pending sets, both limited to inline TEXT payloads. The
-# unproven set runs first, so a row it re-derives is not picked up again by the
-# version-gated set in the same pass.
+# The sweep's two pending sets. The unproven set runs first, so a row it
+# re-derives is not picked up again by the version-gated set in the same pass.
 #
-# ``_DENORM_PENDING_BELOW`` is the ordinary work: a row an older build inserted,
-# derived for the first time. It is resumable by rowid, so the expensive first
-# pass over a legacy database keeps its progress across a restart.
+# ``_DENORM_PENDING_BELOW`` is the ordinary work: a row an older build inserted
+# (inline TEXT or an already-compressed BLOB at an older denorm_version), derived
+# for the first time at the current version. It is resumable by rowid, so the
+# expensive first pass over a legacy database keeps its progress across a restart.
 #
 # ``_DENORM_PENDING_UNPROVEN`` is the mixed-version window. A pre-compression
 # build updating a row leaves ``denorm_version`` at its current value and only
@@ -1274,9 +1279,7 @@ _RESULTS_DENORM_UPDATE_SQL = (
 # the cheapest check that catches a payload rewritten behind the version's back
 # without a full column-vs-payload compare in SQL (impossible: ``json_extract``
 # cannot read a frame).
-_DENORM_PENDING_BELOW = (
-    "typeof(result_json) = 'text' AND COALESCE(denorm_version, 0) < ?"
-)
+_DENORM_PENDING_BELOW = "result_json IS NOT NULL AND COALESCE(denorm_version, 0) < ?"
 _DENORM_PENDING_UNPROVEN = (
     "typeof(result_json) = 'text' AND COALESCE(denorm_version, 0) >= ?"
 )
@@ -1284,7 +1287,7 @@ _DENORM_PENDING_UNPROVEN = (
 # Claim key for "this build knows the denormalized columns". Marked in init_db,
 # which stays schema-only: the columns themselves are derived by
 # backfill_results_denorm in the background, after /health can answer.
-_RESULTS_DENORM_KEY = "backfill_results_denorm_v2"
+_RESULTS_DENORM_KEY = "backfill_results_denorm_v3"
 
 # One-shot: the plain-column index replaced an expression index of the same
 # name, and CREATE INDEX IF NOT EXISTS would keep the old one silently. Dropped
@@ -1318,7 +1321,11 @@ def _denorm_row_params(
             continue
         values = dict(zip(_DENORM_COLUMNS, _extract_denormalized_fields(payload)))
         present = _denorm_presence(payload)
-        frame = _encode_result_text(row["result_json"]) if compress else None
+        frame = (
+            _encode_result_text(row["result_json"])
+            if compress and isinstance(row["result_json"], str)
+            else None
+        )
         params.append(
             {
                 **values,
@@ -1964,7 +1971,9 @@ async def init_db() -> None:
                 build_number INTEGER NOT NULL DEFAULT 0,
                 build_id TEXT NOT NULL DEFAULT '',
                 analysis_state TEXT NOT NULL DEFAULT 'analyzed',
-                graft_estimated_tokens_saved INTEGER NOT NULL DEFAULT 0
+                graft_estimated_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                failure_count INTEGER NOT NULL DEFAULT 0,
+                passed_count INTEGER NOT NULL DEFAULT 0
             )
         """)
         await db.execute("""
@@ -2164,6 +2173,12 @@ async def init_db() -> None:
             db, "results", "failure_ids", "TEXT NOT NULL DEFAULT ''"
         )
         await _migrate_add_column(
+            db, "results", "failure_count", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _migrate_add_column(
+            db, "results", "passed_count", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _migrate_add_column(
             db, "results", "denorm_version", "INTEGER NOT NULL DEFAULT 0"
         )
 
@@ -2187,6 +2202,10 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_results_created_at "
             "ON results (created_at DESC)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_results_test_counts "
+            "ON results (failure_count, passed_count, created_at DESC)"
         )
         # Submitter enumeration goes through the plain-column index, never per-row JSON.
         # The plain column replaced an expression index of the same name, and
@@ -3783,7 +3802,7 @@ async def get_historical_comments(
 # re-derives every row still below this version. That makes the backfill
 # idempotent and re-runnable instead of a one-shot claim, so a mixed-version
 # window (an old build inserting rows after the sweep) converges on the next boot.
-_RESULTS_DENORM_VERSION = 2
+_RESULTS_DENORM_VERSION = 3
 
 
 def _collect_failure_ids(result: dict[str, Any]) -> list[str]:
@@ -3822,6 +3841,8 @@ _DENORM_COLUMNS = (
     "summary",
     "display_name",
     "failure_ids",
+    "failure_count",
+    "passed_count",
 )
 
 
@@ -3843,12 +3864,17 @@ def _denorm_presence(result: dict[str, Any] | None) -> dict[str, bool]:
         "summary": "summary" in payload,
         "display_name": "display_name" in payload,
         "failure_ids": "failures" in payload or "child_job_analyses" in payload,
+        # Exact SQL filter predicates with no Python post-filter: every dict
+        # payload defines the job's current counts (partial error dicts drop
+        # the Dashboard Test Results column to 0), while result=None keeps them.
+        "failure_count": result is not None,
+        "passed_count": result is not None,
     }
 
 
 def _extract_denormalized_fields(
     result: dict[str, Any] | None,
-) -> tuple[str, int, str, str, str, str, str]:
+) -> tuple[str, int, str, str, str, str, str, int, int]:
     """Extract the denormalized columns from a result dict.
 
     ``submitted_by`` is the one ``request_params`` scalar lifted out: the
@@ -3856,12 +3882,12 @@ def _extract_denormalized_fields(
 
     Returns:
         Tuple of (job_name, build_number, build_id, submitted_by, summary,
-        display_name, failure_ids).
+        display_name, failure_ids, failure_count, passed_count).
     """
     if result is None:
-        return ("", 0, "", "", "", "", "")
+        return ("", 0, "", "", "", "", "", 0, 0)
     job_name = str(result.get("job_name") or "")
-    build_number = _coerce_sqlite_build_number(result.get("build_number"))
+    build_number = _coerce_sqlite_nonneg_int(result.get("build_number"))
     build_id = str(result.get("build_id") or "")
     request_params = result.get("request_params")
     submitted_by = ""
@@ -3875,6 +3901,8 @@ def _extract_denormalized_fields(
         str(result.get("summary") or ""),
         str(result.get("display_name") or ""),
         " ".join(dict.fromkeys(_collect_failure_ids(result))),
+        count_all_failures(result),
+        _coerce_sqlite_nonneg_int(result.get("passed_count")),
     )
 
 
@@ -4196,6 +4224,8 @@ async def _write_saved_result(
         summary,
         display_name,
         failure_ids,
+        failure_count,
+        passed_count,
     ) = _extract_denormalized_fields(result)
     insert_state = _coerce_analysis_state((result or {}).get("analysis_state"))
     await db.execute(
@@ -4203,8 +4233,9 @@ async def _write_saved_result(
         INSERT OR IGNORE INTO results (job_id, build_url, status, result_json,
                                        job_name, build_number, build_id,
                                        analysis_state, submitted_by, summary,
-                                       display_name, failure_ids, denorm_version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       display_name, failure_ids, failure_count,
+                                       passed_count, denorm_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             job_id,
@@ -4219,6 +4250,8 @@ async def _write_saved_result(
             summary,
             display_name,
             failure_ids,
+            failure_count,
+            passed_count,
             _RESULTS_DENORM_VERSION,
         ),
     )
@@ -5629,8 +5662,8 @@ def _resolve_history_build_fields(result_data: dict[str, Any]) -> tuple[str, int
     return build_id, build_number
 
 
-def _coerce_sqlite_build_number(value: object) -> int:
-    """Coerce a build number to SQLite INTEGER range, else return 0."""
+def _coerce_sqlite_nonneg_int(value: object) -> int:
+    """Coerce a non-negative integer to SQLite INTEGER range, else return 0."""
     if isinstance(value, str):
         if not value.isdigit():
             return 0
@@ -5648,6 +5681,9 @@ def _coerce_sqlite_build_number(value: object) -> int:
     if number < 0 or number > SQLITE_INT_MAX:
         return 0
     return number
+
+
+_coerce_sqlite_build_number = _coerce_sqlite_nonneg_int
 
 
 def _failure_to_history_row(
@@ -7426,6 +7462,7 @@ async def list_results_for_dashboard_filtered(
     date_to: str = "",
     review_status: str = "all",
     analysis_state: str = "",
+    test_result: str = "",
     submitters: set[str] | None = None,
     test_name: str = "",
     test_name_mode: str = "contains",
@@ -7451,6 +7488,7 @@ async def list_results_for_dashboard_filtered(
         date_to=date_to,
         review_status=review_status,
         analysis_state=analysis_state,
+        test_result=test_result,
         submitters=submitters,
         test_name=test_name,
         test_name_mode=test_name_mode,
@@ -13386,6 +13424,7 @@ def _resolve_report_filters(
     review_status: str = "",
     submitters: set[str] | frozenset[str] | None = None,
     analysis_state: str = "",
+    test_result: str = "",
     test_name: str = "",
     test_name_mode: str = "contains",
     search: str = "",
@@ -13405,6 +13444,7 @@ def _resolve_report_filters(
         date_to=date_to,
         review_status=review_status,
         analysis_state=analysis_state,
+        test_result=test_result,
         submitters=submitters,
         test_name=test_name,
         test_name_mode=test_name_mode,
@@ -13426,6 +13466,7 @@ async def get_report_totals(
     review_status: str = "",
     submitters: set[str] | None = None,
     analysis_state: str = "",
+    test_result: str = "",
     test_name: str = "",
     test_name_mode: str = "contains",
     search: str = "",
@@ -13450,6 +13491,7 @@ async def get_report_totals(
         review_status=review_status,
         submitters=submitters,
         analysis_state=analysis_state,
+        test_result=test_result,
         test_name=test_name,
         test_name_mode=test_name_mode,
         search=search,
@@ -13572,6 +13614,7 @@ async def get_report_classification_overrides(
     review_status: str = "",
     submitters: set[str] | None = None,
     analysis_state: str = "",
+    test_result: str = "",
     test_name: str = "",
     test_name_mode: str = "contains",
     search: str = "",
@@ -13596,6 +13639,7 @@ async def get_report_classification_overrides(
         review_status=review_status,
         submitters=submitters,
         analysis_state=analysis_state,
+        test_result=test_result,
         test_name=test_name,
         test_name_mode=test_name_mode,
         search=search,
@@ -13775,6 +13819,7 @@ async def get_report_issues_created(
     review_status: str = "",
     submitters: set[str] | None = None,
     analysis_state: str = "",
+    test_result: str = "",
     test_name: str = "",
     test_name_mode: str = "contains",
     search: str = "",
@@ -13801,6 +13846,7 @@ async def get_report_issues_created(
         review_status=review_status,
         submitters=submitters,
         analysis_state=analysis_state,
+        test_result=test_result,
         test_name=test_name,
         test_name_mode=test_name_mode,
         search=search,

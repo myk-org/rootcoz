@@ -106,7 +106,8 @@ async def _stored(db_path: Path, job_id: str):
             await db.execute(
                 "SELECT typeof(result_json) AS kind, length(result_json) AS size,"
                 " result_json, job_name, build_number, build_id, submitted_by,"
-                " summary, display_name, failure_ids, denorm_version"
+                " summary, display_name, failure_ids, failure_count, passed_count,"
+                " denorm_version"
                 " FROM results WHERE job_id = ?",
                 (job_id,),
             )
@@ -1278,15 +1279,42 @@ async def test_compression_rederives_a_row_an_old_build_rewrote(_storage) -> Non
 async def test_denorm_sweep_survives_an_undecodable_row(_storage, storage_logs) -> None:
     """One row this build cannot decode must not abort the derive pass.
 
-    The pending sets only admit inline TEXT, so a framed row is not selected today;
-    the guard is what keeps a damaged payload from taking the sweep (and startup)
-    down if a pending set ever admits one. The row itself is never rewritten, so
-    rolling forward still derives its columns.
+    ``_DENORM_PENDING_BELOW`` admits both TEXT and compressed BLOB rows below
+    the current version so v2 BLOBs backfill cleanly to v3. A damaged BLOB at
+    an older version must be skipped, logged/counted once, and never block
+    healthy v2 BLOB or legacy TEXT rows in the same pass.
     """
     await _insert_damaged("job-damaged-denorm")
-    # Not selected by the TEXT-only pending sets, and the pass still completes.
-    assert await storage.backfill_results_denorm() == 0
+    v2_payload = {
+        **_payload(failure_count=2),
+        "passed_count": 4,
+    }
+    v2_frame = zstd.compress(json.dumps(v2_payload).encode())
+    async with storage._connect_db() as db:
+        await db.execute(
+            "INSERT INTO results (job_id, status, result_json, denorm_version)"
+            " VALUES (?, 'completed', ?, 2)",
+            ("job-good-v2-blob", v2_frame),
+        )
+        await db.commit()
+    await _insert_legacy("job-good-legacy-text", _payload(failure_count=1))
 
+    assert await storage.backfill_results_denorm() == 2
+    assert "Startup skipped job_id=job-damaged-denorm" in storage_logs.text
+    assert storage.undecodable_result_count() == 1
+
+    # Damaged row stayed untouched and pending; healthy rows were derived to v3.
+    damaged = await _stored(_storage, "job-damaged-denorm")
+    assert damaged["denorm_version"] == 0
+    blob_row = await _stored(_storage, "job-good-v2-blob")
+    assert blob_row["denorm_version"] == storage._RESULTS_DENORM_VERSION
+    assert blob_row["kind"] == "blob"
+    assert (blob_row["failure_count"], blob_row["passed_count"]) == (3, 4)
+    text_row = await _stored(_storage, "job-good-legacy-text")
+    assert text_row["denorm_version"] == storage._RESULTS_DENORM_VERSION
+    assert text_row["failure_count"] == 2
+
+    # Direct unit check on _denorm_row_params as well.
     frame = zstd.compress(json.dumps(_payload(failure_count=2)).encode())
     params = storage._denorm_row_params(
         [
@@ -1300,7 +1328,116 @@ async def test_denorm_sweep_survives_an_undecodable_row(_storage, storage_logs) 
     )
     assert [p["rid"] for p in params] == [2], "an undecodable row was derived"
     assert "Startup skipped job_id=job-damaged" in storage_logs.text
-    assert storage.undecodable_result_count() == 1
+    assert storage.undecodable_result_count() == 2
+
+
+async def test_denorm_v3_backfills_compressed_v2_blob_preserving_frame(
+    _storage,
+) -> None:
+    """Compressed v2 BLOBs derive v3 failure_count/passed_count without modifying bytes."""
+    assert storage._RESULTS_DENORM_VERSION == 3
+    assert storage._RESULTS_DENORM_KEY == "backfill_results_denorm_v3"
+
+    payload = {
+        "job_name": "v2-blob-job",
+        "build_number": 77,
+        "build_id": "b-77",
+        "passed_count": 5,
+        "failures": [],
+        "child_job_analyses": [
+            {
+                "id": "child-1",
+                "failures": [
+                    {
+                        "id": "child-fail-1",
+                        "test_name": "test_child_only",
+                        "error": "x" * 2000,
+                    }
+                ],
+                "failed_children": [],
+            }
+        ],
+    }
+    raw_frame = zstd.compress(json.dumps(payload).encode())
+    async with storage._connect_db() as db:
+        await db.execute(
+            "INSERT INTO results (job_id, status, result_json, job_name, build_number,"
+            " build_id, failure_ids, failure_count, passed_count, denorm_version)"
+            " VALUES (?, 'completed', ?, 'v2-blob-job', 77, 'b-77', 'child-1 child-fail-1', 0, 0, 2)",
+            ("job-v2-blob", raw_frame),
+        )
+        await db.commit()
+
+    assert await storage.backfill_results_denorm() == 1
+    row = await _stored(_storage, "job-v2-blob")
+    assert row["kind"] == "blob"
+    assert row["result_json"] == raw_frame
+    assert storage.parse_result_json(row["result_json"]) == payload
+    assert row["failure_count"] == 1
+    assert row["passed_count"] == 5
+    assert row["denorm_version"] == 3
+
+    # Proven v3 BLOB is never re-read or rewritten on a second pass.
+    assert await storage.backfill_results_denorm() == 0
+
+
+async def test_denorm_v3_blob_backfill_cas_race_preserves_concurrent_patch(
+    _storage,
+) -> None:
+    """A concurrent patch during a v2 BLOB -> v3 backfill wins the CAS cleanly."""
+    initial = {
+        "job_name": "blob-race-job",
+        "passed_count": 2,
+        "failures": [{"id": "f-0", "test_name": "test_0", "error": "y" * 2000}],
+    }
+    raw_frame = zstd.compress(json.dumps(initial).encode())
+    async with storage._connect_db() as db:
+        await db.execute(
+            "INSERT INTO results (job_id, status, result_json, failure_count,"
+            " passed_count, denorm_version) VALUES (?, 'completed', ?, 0, 0, 2)",
+            ("job-v2-blob-race", raw_frame),
+        )
+        await db.commit()
+
+    derive = storage._denorm_row_params
+    deriving = threading.Event()
+    release = threading.Event()
+
+    def delayed(rows: list) -> list:
+        deriving.set()
+        assert release.wait(10), "the test never released the derive"
+        return derive(rows)
+
+    with patch.object(storage, "_denorm_row_params", delayed):
+        sweep = asyncio.create_task(storage.backfill_results_denorm())
+        assert await asyncio.to_thread(deriving.wait, 10), "derive never started"
+        await storage.patch_result_json(
+            "job-v2-blob-race",
+            lambda data: (
+                data["failures"].append(
+                    {"id": "f-raced", "test_name": "test_raced", "error": "boom"}
+                ),
+                data.__setitem__("passed_count", 9),
+            ),
+        )
+        release.set()
+        assert await sweep == 0, "stale v2 derivation must lose the CAS"
+
+    row = await _stored(_storage, "job-v2-blob-race")
+    assert row["kind"] == "blob"
+    assert row["denorm_version"] == 2, "the row must stay pending for the next pass"
+    assert row["failure_count"] == 2
+    assert row["passed_count"] == 9
+    assert "f-raced" in row["failure_ids"]
+
+    # The next pass stamps it v3 from the newer payload without losing patched values.
+    assert await storage.backfill_results_denorm() == 1
+    row = await _stored(_storage, "job-v2-blob-race")
+    assert row["kind"] == "blob"
+    assert row["denorm_version"] == 3
+    assert row["failure_count"] == 2
+    assert row["passed_count"] == 9
+    assert "f-raced" in row["failure_ids"]
 
 
 async def test_denorm_sweep_never_blanks_identity_a_partial_payload_omits(

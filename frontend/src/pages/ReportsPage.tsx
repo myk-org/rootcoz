@@ -26,6 +26,7 @@ import { Pagination } from '@/components/shared/Pagination'
 import { ExpandCollapseButtons } from '@/components/shared/ExpandCollapseButtons'
 import { parseReviewStatus, type ReviewStatusFilter as ReviewStatusValue } from '@/lib/review-status'
 import { parseAnalysisState, type AnalysisStateFilter } from '@/lib/analysis-state'
+import { parseTestResult, type TestResultFilter } from '@/lib/test-result'
 import { FILTER_PRESET_KEYS } from '@/lib/filterPresets'
 import {
   applyFiltersToParams,
@@ -133,6 +134,7 @@ interface ReportsState {
   statuses: Set<string>
   reviewStatus: ReviewStatusValue
   analysisState: AnalysisStateFilter
+  testResult: TestResultFilter
   testName: string
   testNameMode: TestNameMode
   submitters: string[]
@@ -164,6 +166,7 @@ type ReportsAction =
   | { type: 'SET_LABELS'; labels: string[] }
   | { type: 'SET_REVIEW_STATUS'; value: ReviewStatusValue }
   | { type: 'SET_ANALYSIS_STATE'; value: AnalysisStateFilter }
+  | { type: 'SET_TEST_RESULT'; value: TestResultFilter }
   | { type: 'SET_SUBMITTERS'; values: string[] }
   | { type: 'SET_TEST_NAME'; name: string; mode: TestNameMode }
   | { type: 'APPLY_FILTERS'; filters: Record<string, string | string[]> }
@@ -186,6 +189,7 @@ const INITIAL_STATE: ReportsState = {
   statuses: new Set(),
   reviewStatus: 'all' as ReviewStatusValue,
   analysisState: 'all' as AnalysisStateFilter,
+  testResult: 'all' as TestResultFilter,
   testName: '',
   testNameMode: 'contains' as TestNameMode,
   submitters: [],
@@ -214,6 +218,7 @@ function initStateFromParams(sp: URLSearchParams): ReportsState {
     statuses: new Set(sp.getAll('status')),
     reviewStatus: parseReviewStatus(sp.get('review_status')),
     analysisState: parseAnalysisState(sp.get('analysis_state')),
+    testResult: parseTestResult(sp.get('test_result')),
     testName: jobFilters.test_name,
     testNameMode: jobFilters.test_name_mode,
     submitters: jobFilters.submitted_by,
@@ -277,6 +282,7 @@ function reportsReducer(state: ReportsState, action: ReportsAction): ReportsStat
         statuses: new Set<string>(),
         reviewStatus: 'all' as ReviewStatusValue,
         analysisState: 'all' as AnalysisStateFilter,
+        testResult: 'all' as TestResultFilter,
         testName: '',
         testNameMode: DEFAULT_TEST_NAME_MODE,
         submitters: [],
@@ -310,6 +316,8 @@ function reportsReducer(state: ReportsState, action: ReportsAction): ReportsStat
       return { ...state, reviewStatus: action.value }
     case 'SET_ANALYSIS_STATE':
       return { ...state, analysisState: action.value }
+    case 'SET_TEST_RESULT':
+      return { ...state, testResult: action.value }
     case 'SET_SUBMITTERS':
       return { ...state, submitters: action.values }
     case 'SET_TEST_NAME':
@@ -329,6 +337,7 @@ function reportsReducer(state: ReportsState, action: ReportsAction): ReportsStat
         statuses: new Set(f.status),
         reviewStatus: parseReviewStatus(f.review_status),
         analysisState: parseAnalysisState(f.analysis_state),
+        testResult: f.test_result,
         testName: f.test_name,
         testNameMode: f.test_name_mode,
         submitters: f.submitted_by,
@@ -674,7 +683,7 @@ function StatCard({ label, value, suffix, tone }: { label: string; value: number
 export function ReportsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [state, dispatch] = useReducer(reportsReducer, searchParams, initStateFromParams)
-  const { activeTab, loading, error, search, teams, tiers, versions, dateFrom, dateTo, statuses, reviewStatus, analysisState, testName, testNameMode, submitters, labels, excludeLabels, totalsData, overridesData, issuesData, totalsExpanded, overridesExpandedGroups } = state
+  const { activeTab, loading, error, search, teams, tiers, versions, dateFrom, dateTo, statuses, reviewStatus, analysisState, testResult, testName, testNameMode, submitters, labels, excludeLabels, totalsData, overridesData, issuesData, totalsExpanded, overridesExpandedGroups } = state
 
   const { options: metadataOptions } = useMetadataOptions()
   const { facets: filterFacets } = useFilterFacets()
@@ -702,12 +711,13 @@ export function ReportsPage() {
     status: [...statuses],
     review_status: reviewStatus,
     analysis_state: analysisState,
+    test_result: testResult,
     submitted_by: normalizedSubmitters,
     date_from: dateFrom,
     date_to: dateTo,
     test_name: testName,
     test_name_mode: testNameMode,
-  }), [search, teams, tiers, versions, labels, excludeLabels, statuses, reviewStatus, analysisState, normalizedSubmitters, dateFrom, dateTo, testName, testNameMode])
+  }), [search, teams, tiers, versions, labels, excludeLabels, statuses, reviewStatus, analysisState, testResult, normalizedSubmitters, dateFrom, dateTo, testName, testNameMode])
 
   // ─── URL → state sync (external navigation / shared links) ─────
   // Only dispatch when URL actually differs from current state — no flags, no races.
@@ -720,6 +730,7 @@ export function ReportsPage() {
       || !setsEqual(nextState.versions, versions) || !setsEqual(nextState.statuses, statuses)
       || nextState.reviewStatus !== reviewStatus
       || nextState.analysisState !== analysisState
+      || nextState.testResult !== testResult
       || nextState.testName !== testName || nextState.testNameMode !== testNameMode
       || JSON.stringify(nextState.submitters) !== JSON.stringify(submitters)
       || JSON.stringify(nextState.labels) !== JSON.stringify(labels)
@@ -862,6 +873,10 @@ export function ReportsPage() {
           analysisState={{
             value: analysisState,
             onChange: (v) => dispatch({ type: 'SET_ANALYSIS_STATE', value: v }),
+          }}
+          testResult={{
+            value: testResult,
+            onChange: (v) => dispatch({ type: 'SET_TEST_RESULT', value: v }),
           }}
           dateRange={{
             from: dateFrom,

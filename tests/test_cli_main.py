@@ -1286,6 +1286,7 @@ class TestDashboardSubmittersCommand:
             search="",
             review_status="all",
             analysis_state="",
+            test_result="all",
             submitted_by=["Yuli"],
             test_name="",
             test_name_mode="contains",
@@ -1389,6 +1390,7 @@ class TestDashboardCommand:
             search="",
             review_status="all",
             analysis_state="",
+            test_result="all",
             submitted_by=None,
             test_name="",
             test_name_mode="contains",
@@ -1429,12 +1431,40 @@ class TestDashboardCommand:
             search="",
             review_status="all",
             analysis_state="",
+            test_result="all",
             submitted_by=None,
             test_name="",
             test_name_mode="contains",
             limit=500,
         )
         assert "unit-test-job" in result.output
+
+    def test_dashboard_test_result_uses_filtered(self, mock_client):
+        mock_client.dashboard_filtered.return_value = {"jobs": [], "total": 0}
+        result = runner.invoke(
+            app, ["results", "dashboard", "--test-result", "has_failures"]
+        )
+        assert result.exit_code == 0, result.output
+        mock_client.dashboard.assert_not_called()
+        mock_client.dashboard_filtered.assert_called_once_with(
+            labels=None,
+            exclude_labels=None,
+            search="",
+            review_status="all",
+            analysis_state="",
+            test_result="has_failures",
+            submitted_by=None,
+            test_name="",
+            test_name_mode="contains",
+            limit=500,
+        )
+
+    def test_dashboard_test_result_all_keeps_unfiltered(self, mock_client):
+        mock_client.dashboard.return_value = []
+        result = runner.invoke(app, ["results", "dashboard", "--test-result", "all"])
+        assert result.exit_code == 0, result.output
+        mock_client.dashboard_filtered.assert_not_called()
+        mock_client.dashboard.assert_called_once_with(limit=500)
 
 
 class TestAnalyzeCommand:
@@ -9027,6 +9057,7 @@ class TestReportsCommands:
             review_status="",
             submitted_by=None,
             analysis_state="",
+            test_result="",
             test_name="",
             test_name_mode="contains",
         )
@@ -9056,6 +9087,7 @@ class TestReportsCommands:
             review_status="",
             submitted_by=None,
             analysis_state="",
+            test_result="",
             test_name="",
             test_name_mode="contains",
         )
@@ -9085,6 +9117,7 @@ class TestReportsCommands:
             review_status="",
             submitted_by=None,
             analysis_state="",
+            test_result="",
             test_name="",
             test_name_mode="contains",
         )
@@ -9114,8 +9147,53 @@ class TestReportsCommands:
             review_status="reviewed",
             submitted_by=None,
             analysis_state="",
+            test_result="",
             test_name="",
             test_name_mode="contains",
+        )
+
+    def test_reports_test_result_forwarded_across_all_subcommands(self, mock_client):
+        mock_client.report_totals.return_value = {
+            "total_jobs": 0,
+            "total_failures": 0,
+            "total_reviewed": 0,
+            "total_details": 0,
+            "jobs": [],
+        }
+        mock_client.report_classification_overrides.return_value = {
+            "total": 0,
+            "groups": [],
+            "details": [],
+        }
+        mock_client.report_issues_created.return_value = {
+            "total": 0,
+            "github_total": 0,
+            "jira_total": 0,
+            "issues": [],
+        }
+
+        res_totals = runner.invoke(
+            app, ["reports", "totals", "--test-result", "passed"]
+        )
+        assert res_totals.exit_code == 0, res_totals.output
+        assert mock_client.report_totals.call_args.kwargs["test_result"] == "passed"
+
+        res_overrides = runner.invoke(
+            app, ["reports", "overrides", "--test-result", "has_failures"]
+        )
+        assert res_overrides.exit_code == 0, res_overrides.output
+        assert (
+            mock_client.report_classification_overrides.call_args.kwargs["test_result"]
+            == "has_failures"
+        )
+
+        res_issues = runner.invoke(
+            app, ["reports", "issues", "--test-result", "no_failures"]
+        )
+        assert res_issues.exit_code == 0, res_issues.output
+        assert (
+            mock_client.report_issues_created.call_args.kwargs["test_result"]
+            == "no_failures"
         )
 
     def test_reports_overrides(self, mock_client):
