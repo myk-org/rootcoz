@@ -1180,29 +1180,45 @@ async def test_error_bearing_turn_validator_exception_fails_closed_on_normal_sto
 async def test_run_session_prompt_deletes_created_session_on_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancelling mid-prompt deletes a newly created sidecar session before re-raising."""
+    """Cancelling mid-prompt (even repeatedly) completes session deletion before re-raising."""
+    cleanup_started = asyncio.Event()
+    allow_cleanup_finish = asyncio.Event()
+    cleanup_completed = False
     deleted_sessions: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sessions":
             return httpx.Response(200, json={"session_id": "s-cancel-mid-prompt"})
-        if request.method == "DELETE":
-            deleted_sessions.append(request.url.path)
-            return httpx.Response(204)
         return httpx.Response(204)
 
     async def cancelling_prompt(*_args, **_kwargs):
         raise asyncio.CancelledError()
 
+    async def slow_delete(_client, session_id: str) -> None:
+        nonlocal cleanup_completed
+        deleted_sessions.append(session_id)
+        cleanup_started.set()
+        await allow_cleanup_finish.wait()
+        cleanup_completed = True
+
     client, _requests = _make_sidecar(handle)
     monkeypatch.setattr(ai_client, "_prompt_safely", cancelling_prompt)
+    monkeypatch.setattr(ai_client, "delete_ai_session", slow_delete)
     try:
+        task = asyncio.create_task(_internal_call(client, monkeypatch))
+        await cleanup_started.wait()
+        # Deliver a second cancellation while cleanup is still in flight.
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        allow_cleanup_finish.set()
         with pytest.raises(asyncio.CancelledError):
-            await _internal_call(client, monkeypatch)
+            await task
     finally:
         await client.close()
 
-    assert deleted_sessions == ["/sessions/s-cancel-mid-prompt"]
+    assert deleted_sessions == ["s-cancel-mid-prompt"]
+    assert cleanup_completed is True
 
 
 @pytest.mark.asyncio

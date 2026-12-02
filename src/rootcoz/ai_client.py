@@ -2636,9 +2636,14 @@ async def _run_session_prompt(
         result.transcript_session_id = session_id
     except asyncio.CancelledError:
         if created and session_id:
+            cleanup_task = asyncio.create_task(delete_ai_session(client, session_id))
             try:
-                await asyncio.shield(delete_ai_session(client, session_id))
-            except BaseException:  # noqa: BLE001 - best-effort cleanup on cancel
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        continue
+            except Exception:  # noqa: BLE001 - best-effort cleanup on cancel
                 logger.warning("Unable to clean up cancelled AI session")
         raise
     except (
