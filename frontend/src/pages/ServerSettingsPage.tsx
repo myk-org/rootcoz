@@ -144,9 +144,14 @@ const TEST_INTEGRATIONS: Record<string, string> = {
   Jenkins: 'jenkins',
   Jira: 'jira',
   'GitHub issues': 'github',
-  'Report Portal': 'reportportal',
-  Datadog: 'datadog',
   Prow: 'prow',
+}
+
+// Collapsible sections that own a test-connection endpoint (section -> id).
+const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
+  datadog: 'datadog',
+  greenwave: 'greenwave',
+  reportportal: 'reportportal',
 }
 
 // Sets of choices the server only knows at runtime, fetched from the endpoint
@@ -163,6 +168,21 @@ const JIRA_METHODS: { id: JiraMethod; label: string }[] = [
   { id: 'basic', label: 'Email + API token' },
   { id: 'pat', label: 'PAT (Bearer)' },
   { id: 'atst', label: 'Atlassian service account token (ATST, Bearer)' },
+]
+
+// Greenwave auth modes (exactly one is persisted as greenwave_auth_mode;
+// unset = exporter disabled, 'none' = enabled without credentials). Like Jira,
+// only the choices and labels live here: which field belongs to which mode
+// arrives as `visible_when` metadata from the API.
+type GreenwaveMethod = 'bearer' | 'oidc' | 'kerberos' | 'mtls' | 'basic' | 'none' | 'sso'
+const GREENWAVE_METHODS: { id: GreenwaveMethod; label: string }[] = [
+  { id: 'bearer', label: 'Bearer token' },
+  { id: 'oidc', label: 'OIDC (client credentials)' },
+  { id: 'kerberos', label: 'Kerberos (keytab)' },
+  { id: 'mtls', label: 'mTLS (client certificate)' },
+  { id: 'basic', label: 'Basic (user + password)' },
+  { id: 'none', label: 'None (unauthenticated)' },
+  { id: 'sso', label: 'Red Hat SSO (user OIDC token)' },
 ]
 
 const jiraMethodLabel = (id: JiraMethod) => JIRA_METHODS.find(m => m.id === id)!.label
@@ -205,10 +225,22 @@ function valueTrap(setting: ServerSetting, value: string): string | undefined {
 
 // How long a ?highlight= row stays marked after the audit link lands on it.
 const HIGHLIGHT_MS = 2500
+const HIGHLIGHT_BG_CLASS = 'bg-signal-blue/10'
 
-// Valid Jira auth method ids ('' / anything else = unset: Jira disabled).
+// A valid method id or null ('' / anything else = unset: integration disabled).
+function parseMethodId<T extends string>(ids: readonly T[], value?: string): T | null {
+  return ids.includes(value as T) ? (value as T) : null
+}
+
 function parseJiraMethod(value?: string): JiraMethod | null {
-  return value === 'oauth' || value === 'basic' || value === 'pat' || value === 'atst' ? value : null
+  return parseMethodId(['oauth', 'basic', 'pat', 'atst'] as const, value)
+}
+
+function parseGreenwaveMethod(value?: string): GreenwaveMethod | null {
+  return parseMethodId(
+    ['bearer', 'oidc', 'kerberos', 'mtls', 'basic', 'none', 'sso'] as const,
+    value,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -797,6 +829,7 @@ export function ServerSettingsPage() {
   // Jira auth method switch confirmation (target method, or 'none' = disable) + section-local save error
   const [pendingJiraSwitch, setPendingJiraSwitch] = useState<JiraMethod | 'none' | null>(null)
   const [jiraModeError, setJiraModeError] = useState<string | null>(null)
+  const [greenwaveModeError, setGreenwaveModeError] = useState<string | null>(null)
 
   // Test connection state
   const [testingCategory, setTestingCategory] = useState<string | null>(null)
@@ -1273,43 +1306,96 @@ export function ServerSettingsPage() {
     }
   }
 
-  async function applyJiraMode(method: JiraMethod | null) {
+  // Shared by the Jira and Greenwave auth pickers: both persist a mode key and
+  // must leave the admin on a working mode.
+  async function switchAuthMode({
+    modeKey,
+    method,
+    category,
+    onError,
+    shouldTest,
+  }: {
+    modeKey: 'jira_auth_mode' | 'greenwave_auth_mode'
+    method: string | null
+    category: string
+    onError: (err: string | null) => void
+    shouldTest: boolean
+  }) {
     // Cancel any open edit on a field the new method hides — otherwise the
-    // Jira test button stays disabled with no visible editor to save or cancel.
+    // test button stays disabled with no visible editor to save or cancel.
     // Re-checked after the save: keepEditor preserves the draft of a
     // still-visible field across the switch, but an editor opened mid-save on
     // a field the new method hides must still be cancelled (#346).
-    const cancelHiddenJiraEdit = () => {
+    const cancelHiddenEdit = () => {
       const key = editingKeyRef.current
       if (!key) return
       const setting = state.settings.find(s => s.key === key)
-      if (setting && !visibleWhenMet(setting, () => method ?? '')) {
+      const valueOf = (k: string) => (k === modeKey ? method ?? '' : settingValue(k))
+      if (setting && !visibleWhenMet(setting, valueOf)) {
         dispatch({ type: 'CANCEL_EDIT' })
       }
     }
-    cancelHiddenJiraEdit()
+    cancelHiddenEdit()
     // keepEditor: a switch must not discard the draft of a field that stays
     // visible under the new method (e.g. jira_project_key) — only fields the new
     // method hides are cancelled above (#346).
-    const error = await saveSettings({ jira_auth_mode: method ?? '' }, { keepEditor: true })
-    setJiraModeError(error)
-    if (!error) cancelHiddenJiraEdit()
+    const error = await saveSettings({ [modeKey]: method ?? '' }, { keepEditor: true })
+    onError(error)
+    if (!error) cancelHiddenEdit()
     // The admin must land on a WORKING method: after a successful switch to a
-    // real method, auto-run the existing Jira test for it. Disabling Jira never
-    // tests; the result is surfaced, the switch itself never reverts (#346).
-    if (method && !error) void handleTestConnection('Jira')
+    // real method, auto-run the existing test for it. Disabling an integration
+    // never tests; the result is surfaced, the switch itself never reverts (#346).
+    if (shouldTest && !error) void handleTestConnection(category)
+  }
+
+  async function applyJiraMode(method: JiraMethod | null) {
+    await switchAuthMode({
+      modeKey: 'jira_auth_mode',
+      method,
+      category: 'Jira',
+      onError: setJiraModeError,
+      shouldTest: Boolean(method),
+    })
+  }
+
+  // ---- Greenwave auth mode (explicit selection, persisted as greenwave_auth_mode) ----
+  // The picker state comes ONLY from the persisted greenwave_auth_mode setting;
+  // unset or 'none' disables the exporter, so no credential field renders then.
+  const greenwaveAuthSetting = state.settings.find(s => s.key === 'greenwave_auth_mode')
+  const persistedGreenwaveMethod = parseGreenwaveMethod(greenwaveAuthSetting?.value)
+
+  async function handleGreenwaveMethodChange(method: GreenwaveMethod) {
+    // 'none' never tests (no credentials to test), and neither does an
+    // explicitly DISABLED exporter: testing it would report a healthy
+    // connection for something the server excludes from every push, which reads
+    // as "greenwave works" when it does not. The manual button still tests on
+    // demand.
+    const greenwaveDisabled = settingValue('enable_greenwave').trim() === 'false'
+    await switchAuthMode({
+      modeKey: 'greenwave_auth_mode',
+      method,
+      category: 'greenwave',
+      onError: setGreenwaveModeError,
+      shouldTest: method !== 'none' && !greenwaveDisabled,
+    })
   }
 
   // ---- Test connection helpers ----
-  const editedCategory = state.editingKey
-    ? state.settings.find(s => s.key === state.editingKey)?.category ?? null
-    : null
+  const editedSetting = state.editingKey
+    ? state.settings.find(s => s.key === state.editingKey)
+    : undefined
+  const editedCategory = editedSetting?.category ?? null
+  const editedSection = editedSetting?.section ?? null
   // Generation guard: a test resolving after a tab change must not re-show
   // its stale banner when the admin returns to that tab.
   const testGenerationRef = useRef(0)
 
+  // A tab owns the endpoint when it is integrable, otherwise its section does.
+  const testIntegrationFor = (key: string): string | undefined =>
+    TEST_INTEGRATIONS[key] ?? SECTION_TEST_INTEGRATIONS[key]
+
   async function handleTestConnection(category: string) {
-    const integration = TEST_INTEGRATIONS[category]
+    const integration = testIntegrationFor(category)
     if (!integration) return
     const generation = ++testGenerationRef.current
     setTestResult(null)
@@ -1328,14 +1414,47 @@ export function ServerSettingsPage() {
         })
       }
     } finally {
-      setTestingCategory(null)
+      // A superseded test must not clear the newer button's loading state.
+      if (generation === testGenerationRef.current) setTestingCategory(null)
     }
+  }
+
+  // One Test connection button, shared by category headers and collapsible
+  // exporter section headers: the map that owns the key decides the endpoint.
+  // The button is disabled only while the edited row belongs to that target.
+  function renderTestButton(targetKey: string) {
+    const integration = testIntegrationFor(targetKey)
+    if (!integration) return null
+    const editedTarget = SECTION_TEST_INTEGRATIONS[targetKey] ? editedSection : editedCategory
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="inline-flex shrink-0">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              onClick={() => handleTestConnection(targetKey)}
+              disabled={testingCategory === targetKey || editedTarget === targetKey}
+            >
+              {testingCategory === targetKey ? (
+                <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Testing…</>
+              ) : (
+                <><Zap className="mr-1 h-3 w-3" />Test connection</>
+              )}
+            </Button>
+          </span>
+        </TooltipTrigger>
+        {editedTarget === targetKey && <TooltipContent>Save changes before testing</TooltipContent>}
+      </Tooltip>
+    )
   }
 
   function handleTabChange(tab: string) {
     testGenerationRef.current++ // invalidate in-flight test results
     setActiveTab(tab)
     setTestResult(null) // dismiss test banners on tab change
+    setTestingCategory(null) // the superseded test can no longer clear it
     try {
       localStorage.setItem('rootcoz_settings_tab', tab)
     } catch {
@@ -1444,13 +1563,50 @@ export function ServerSettingsPage() {
       s.source === 'env' && !s.server_only && s.persistable !== false ? (
         <SaveToDbButton saving={persistingKey === s.key} onClick={() => handlePersistEnv(s.key)} />
       ) : null
-    // Search must be able to find every Jira field, so `visible_when` hiding
-    // only applies in the tab view. jira_auth_mode is edited by the card's
-    // selector, so it never gets a row of its own (E2E-F33). Hiding is
-    // rendering only: no hidden setting is ever reset or written back (#585).
-    const rowSettings = settings.filter(s => s.key !== 'jira_auth_mode' && (
-      Boolean(state.search) || visibleWhenMet(s, settingValue)
-    ))
+    // An auth-mode setting has no row of its own (E2E-F33): its label,
+    // source, env line, reset and history live in its method selector card.
+    const methodCardHeader = (setting: ServerSetting | undefined) => setting ? (
+      <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)}>
+        {setting.source === 'db' && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => handleReset(setting.key)}
+            disabled={state.resettingKey === setting.key}
+            className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
+            aria-label={`Reset ${setting.label}`}
+          >
+            {state.resettingKey === setting.key ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3 w-3" />
+            )}
+          </Button>
+        )}
+      </SettingRowHeader>
+    ) : undefined
+    const methodCardHistory = (setting: ServerSetting | undefined) =>
+      setting?.source === 'db' ? (
+        <HistoryToggle
+          settingKey={setting.key}
+          sensitive={setting.sensitive}
+          historyKey={state.historyKey}
+          history={state.history}
+          historyLoading={state.historyLoading}
+          onShowHistory={() => handleShowHistory(setting.key)}
+        />
+      ) : null
+    // Search must be able to find every field, so hiding only applies in the tab
+    // view. The auth-mode settings are edited by their cards' selectors, so they
+    // never get rows of their own (E2E-F33). Which field belongs to which mode
+    // comes from the server's `visible_when` metadata, for Jira and Greenwave
+    // alike. Hiding is rendering only: no hidden setting is ever reset or
+    // written back (#585).
+    const rowSettings = settings.filter(s =>
+      s.key !== 'jira_auth_mode' && s.key !== 'greenwave_auth_mode' && (
+        Boolean(state.search) || visibleWhenMet(s, settingValue)
+      )
+    )
     // One setting row; the map below supplies the shared key, data attribute and
     // match mark, so no branch can render an unaddressable row.
     const renderSettingRow = (setting: ServerSetting) => {
@@ -1845,16 +2001,13 @@ export function ServerSettingsPage() {
       )
     }
 
-    // One row: the shared key, the addressable data attribute and the highlight
-    // mark live here, so neither the flat list nor the SSO sub-sections can
-    // render a row nothing can address.
     function renderSettingRowInRow(setting: ServerSetting) {
       return (
         <div
           key={setting.key}
           data-setting-key={setting.key}
           // A mark that costs no layout: no border, no size change.
-          className={highlighted === setting.key ? 'rounded-md bg-signal-blue/10' : undefined}
+          className={highlighted === setting.key ? `rounded-md ${HIGHLIGHT_BG_CLASS}` : undefined}
         >
           {renderSettingRow(setting)}
         </div>
@@ -1866,11 +2019,20 @@ export function ServerSettingsPage() {
     // The server declares which section owns each setting and whether it is
     // collapsible, so a provider this UI has never heard of still gets its own
     // block — the frontend never enumerates providers.
-    function renderSections(settings: ServerSetting[]) {
-      const ungrouped = settings.filter((s) => !s.section)
+    function renderSections(rows: ServerSetting[]) {
+      const ungrouped = rows.filter((s) => !s.section)
       const nonCollapsible = new Map<string, { label: string; rows: ServerSetting[] }>()
       const collapsible = new Map<string, { label: string; rows: ServerSetting[] }>()
+      // Seed every collapsible section from the unfiltered-by-visibility
+      // settings in server declaration order first, so a search that matches
+      // only one exporter cannot reorder the sections alphabetically.
+      // A section whose only setting owns a card instead of a row (an auth
+      // mode) also gets its block, so its card and state badge stay reachable.
       for (const s of settings) {
+        if (!s.section || !s.section_collapsible || collapsible.has(s.section)) continue
+        collapsible.set(s.section, { label: s.section_label || s.section, rows: [] })
+      }
+      for (const s of rows) {
         if (!s.section) continue
         const target = s.section_collapsible ? collapsible : nonCollapsible
         const entry = target.get(s.section) ?? {
@@ -1881,11 +2043,17 @@ export function ServerSettingsPage() {
         target.set(s.section, entry)
       }
 
+      const greenwaveAuthInView = settings.find((s) => s.key === 'greenwave_auth_mode')
+
       // Auto-expand collapsible sections that contain the highlighted or
-      // searched setting so the row is visible.
-      const autoExpand = (rows: ServerSetting[]) =>
+      // searched setting so the row is visible. The Greenwave auth mode has no
+      // row of its own (its card owns it), so its key opens that section.
+      const autoExpand = (id: string, rows: ServerSetting[]) =>
         Boolean(state.search) ||
-        (!!highlighted && rows.some((r) => r.key === highlighted))
+        (!!highlighted && (
+          rows.some((r) => r.key === highlighted)
+          || (id === 'greenwave' && highlighted === 'greenwave_auth_mode')
+        ))
 
       return (
         <>
@@ -1905,54 +2073,94 @@ export function ServerSettingsPage() {
             </div>
           ))}
           {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }]) => {
-            const isOpen = expandedSections.has(id) || autoExpand(rows)
-            const setCount = rows.filter((r) => r.is_set ?? Boolean(r.value)).length
+            const isOpen = expandedSections.has(id) || autoExpand(id, rows)
+            const testable = Boolean(testIntegrationFor(id))
+            // The auth mode owns no row of its own, so it must only render and
+            // count toward the section's at-a-glance state when in view.
+            const showGreenwaveAuthCard = id === 'greenwave' && Boolean(greenwaveAuthInView)
+            const stateRows =
+              showGreenwaveAuthCard && greenwaveAuthInView ? [...rows, greenwaveAuthInView] : rows
+            const setCount = stateRows.filter((r) => r.is_set ?? Boolean(r.value)).length
             const badgeClass =
-              setCount === rows.length && rows.length > 0
+              setCount === stateRows.length && stateRows.length > 0
                 ? 'border-signal-green/30 bg-signal-green/10 text-signal-green'
                 : setCount > 0
                   ? 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber'
                   : 'border-border-muted bg-surface-elevated text-text-tertiary'
             const badgeText =
-              setCount === rows.length && rows.length > 0
+              setCount === stateRows.length && stateRows.length > 0
                 ? 'Configured'
                 : setCount > 0
-                  ? `Partial (${setCount}/${rows.length})`
+                  ? `Partial (${setCount}/${stateRows.length})`
                   : 'Not configured'
 
             return (
-              <div key={id} className="mt-4" data-sso-provider={id}>
-                <button
-                  type="button"
-                  aria-expanded={isOpen}
-                  className="flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-surface-hover"
-                  onClick={() =>
-                    setExpandedSections((prev) => {
-                      const next = new Set(prev)
-                      if (next.has(id)) next.delete(id)
-                      else next.add(id)
-                      return next
-                    })
-                  }
-                >
-                  {isOpen ? (
-                    <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
-                  ) : (
-                    <ChevronRight className="h-4 w-4 shrink-0 text-text-tertiary" />
-                  )}
-                  <span className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
-                    {sectionLabel}
-                  </span>
-                  <span
-                    className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+              <div
+                key={id}
+                className="mt-4"
+                data-sso-provider={category === 'Auth & Security' ? id : undefined}
+                data-setting-section={id}
+              >
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 text-left transition-colors hover:bg-surface-hover"
+                    onClick={() =>
+                      setExpandedSections((prev) => {
+                        const next = new Set(prev)
+                        if (next.has(id)) next.delete(id)
+                        else next.add(id)
+                        return next
+                      })
+                    }
                   >
-                    {badgeText}
-                  </span>
-                </button>
+                    {isOpen ? (
+                      <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 shrink-0 text-text-tertiary" />
+                    )}
+                    <span className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
+                      {sectionLabel}
+                    </span>
+                    {testable && (
+                      <span className="text-xs text-text-tertiary">
+                        {` (${stateRows.length} ${stateRows.length === 1 ? 'setting' : 'settings'})`}
+                      </span>
+                    )}
+                    <span
+                      className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+                    >
+                      {badgeText}
+                    </span>
+                  </button>
+                  {renderTestButton(id)}
+                </div>
+                {testResult?.category === id && <TestResultBanner result={testResult.result} />}
                 {isOpen && (
-                  <div className="divide-y divide-border-default">
-                    {rows.map(renderSettingRowInRow)}
-                  </div>
+                  <>
+                    {showGreenwaveAuthCard && (
+                      <AuthMethodSelectCard
+                        settingKey="greenwave_auth_mode"
+                        highlighted={highlighted === 'greenwave_auth_mode'}
+                        label="Greenwave auth method"
+                        methods={GREENWAVE_METHODS}
+                        selected={persistedGreenwaveMethod}
+                        saving={state.saving}
+                        error={greenwaveModeError}
+                        header={methodCardHeader(greenwaveAuthSetting)}
+                        history={methodCardHistory(greenwaveAuthSetting)}
+                        footer="Unset disables the exporter. None is an active mode: it sends no credentials (and is the only mode that may use a loopback http:// URL)."
+                        placeholder="Not set — exporter disabled"
+                        onSelect={(value) => void handleGreenwaveMethodChange(value as GreenwaveMethod)}
+                      />
+                    )}
+                    {rows.length > 0 && (
+                      <div className="divide-y divide-border-default">
+                        {rows.map(renderSettingRowInRow)}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )
@@ -1982,28 +2190,7 @@ export function ServerSettingsPage() {
               ({settings.length} {settings.length === 1 ? 'setting' : 'settings'})
             </span>
           </button>
-          {TEST_INTEGRATIONS[category] && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex shrink-0">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-xs"
-                    onClick={() => handleTestConnection(category)}
-                    disabled={testingCategory === category || editedCategory === category}
-                  >
-                    {testingCategory === category ? (
-                      <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Testing…</>
-                    ) : (
-                      <><Zap className="mr-1 h-3 w-3" />Test connection</>
-                    )}
-                  </Button>
-                </span>
-              </TooltipTrigger>
-              {editedCategory === category && <TooltipContent>Save changes before testing</TooltipContent>}
-            </Tooltip>
-          )}
+          {renderTestButton(category)}
         </div>
         {testResult?.category === category && <TestResultBanner result={testResult.result} />}
         {!isCollapsed && (
@@ -2021,38 +2208,8 @@ export function ServerSettingsPage() {
                   setPendingJiraSwitch(null)
                   if (target) void applyJiraMode(target === 'none' ? null : target)
                 }}
-                // jira_auth_mode has no row of its own (E2E-F33): its label,
-                // source, env line, reset and history live in this header.
-                header={jiraAuthSetting ? (
-                  <SettingRowHeader setting={jiraAuthSetting} saveToDbNode={saveToDbNode(jiraAuthSetting)}>
-                    {jiraAuthSetting.source === 'db' && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => handleReset(jiraAuthSetting.key)}
-                        disabled={state.resettingKey === jiraAuthSetting.key}
-                        className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
-                        aria-label={`Reset ${jiraAuthSetting.label}`}
-                      >
-                        {state.resettingKey === jiraAuthSetting.key ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <RotateCcw className="h-3 w-3" />
-                        )}
-                      </Button>
-                    )}
-                  </SettingRowHeader>
-                ) : undefined}
-                history={jiraAuthSetting?.source === 'db' ? (
-                  <HistoryToggle
-                    settingKey={jiraAuthSetting.key}
-                    sensitive={jiraAuthSetting.sensitive}
-                    historyKey={state.historyKey}
-                    history={state.history}
-                    historyLoading={state.historyLoading}
-                    onShowHistory={() => handleShowHistory(jiraAuthSetting.key)}
-                  />
-                ) : null}
+                header={methodCardHeader(jiraAuthSetting)}
+                history={methodCardHistory(jiraAuthSetting)}
               />
             )}
             {category === 'Jira' && (persistedJiraMethod === 'oauth' || persistedJiraMethod === 'atst') && (
@@ -2060,7 +2217,7 @@ export function ServerSettingsPage() {
                 cloudId={state.settings.find(s => s.key === 'atlassian_oauth_cloud_id')?.value ?? ''}
               />
             )}
-            {rowSettings.some((s) => s.section)
+            {settings.some((s) => s.section)
               ? renderSections(rowSettings)
               : (
                 <div className="divide-y divide-border-default">
@@ -3013,6 +3170,81 @@ function JiraOauthUrlRow({ cloudId }: { cloudId: string }) {
 // has no method, and the five real values are the ones it validates.
 const NO_JIRA_METHOD = 'none'
 
+// ---------------------------------------------------------------------------
+// Auth method selector card (shared by Jira and Greenwave): the searchable
+// picker, its save error and the one-line mode explanation — the first thing
+// an admin sees in the category.
+// ---------------------------------------------------------------------------
+
+interface AuthMethodSelectCardProps<M extends string> {
+  settingKey?: string
+  highlighted?: boolean
+  /** Picker label — also its accessible name ("Select <label>"). */
+  label: string
+  methods: { id: M; label: string }[]
+  /** Extra choice beyond the methods (Jira's None sentinel). */
+  noneChoice?: { value: string; label: string }
+  selected: M | null
+  saving: boolean
+  error: string | null
+  header?: React.ReactNode
+  history?: React.ReactNode
+  footer: string
+  placeholder?: string
+  /** Raw picker choice: a method id or the noneChoice sentinel. */
+  onSelect: (value: string) => void
+}
+
+function AuthMethodSelectCard<M extends string>({
+  settingKey,
+  highlighted,
+  label,
+  methods,
+  noneChoice,
+  selected,
+  saving,
+  error,
+  header,
+  history,
+  footer,
+  placeholder,
+  onSelect,
+}: AuthMethodSelectCardProps<M>) {
+  // Same searchable picker as every other enumerated setting (E2E-F32).
+  const choices = [
+    ...methods.map(m => ({ value: m.id, label: m.label })),
+    ...(noneChoice ? [noneChoice] : []),
+  ]
+  return (
+    <div
+      data-setting-key={settingKey}
+      className={`mb-3 space-y-2 rounded-md border border-border-default ${highlighted ? HIGHLIGHT_BG_CLASS : 'bg-surface-elevated'} px-3 py-2.5`}
+    >
+      {header ?? <span className="text-xs font-semibold text-text-secondary">Auth method</span>}
+      <SearchableMultiSelect
+        label={label}
+        className="max-w-md"
+        multiple={false}
+        // With a None sentinel, unset displays as that choice (Jira); without
+        // one, unset is an empty picker plus the placeholder (Greenwave).
+        values={selected ? [selected] : noneChoice ? [noneChoice.value] : []}
+        options={choices}
+        disabled={saving}
+        placeholder={placeholder}
+        onChange={(next) => onSelect(next[0])}
+      />
+      {error && (
+        <p role="alert" className="flex items-center gap-1.5 text-xs text-signal-red">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {error}
+        </p>
+      )}
+      <p className="text-xs text-text-quaternary">{footer}</p>
+      {history}
+    </div>
+  )
+}
+
 function JiraAuthMethodControl({
   selected,
   saving,
@@ -3024,33 +3256,20 @@ function JiraAuthMethodControl({
   onCancelSwitch,
   onConfirmSwitch,
 }: JiraAuthMethodControlProps) {
-  // Same searchable picker as every other enumerated setting (E2E-F32).
-  const choices = [
-    ...JIRA_METHODS.map(m => ({ value: m.id, label: m.label })),
-    { value: NO_JIRA_METHOD, label: 'None — Jira disabled' },
-  ]
   return (
-    <div className="mb-3 space-y-2 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5">
-      {header ?? <span className="text-xs font-semibold text-text-secondary">Auth method</span>}
-      <SearchableMultiSelect
+    <>
+      <AuthMethodSelectCard
         label="Jira auth method"
-        className="max-w-md"
-        multiple={false}
-        values={[selected ?? NO_JIRA_METHOD]}
-        options={choices}
-        disabled={saving}
-        onChange={(next) => onChange(next[0] === NO_JIRA_METHOD ? null : (next[0] as JiraMethod))}
+        methods={JIRA_METHODS}
+        noneChoice={{ value: NO_JIRA_METHOD, label: 'None — Jira disabled' }}
+        selected={selected}
+        saving={saving}
+        error={error}
+        header={header}
+        history={history}
+        footer="Exactly one method is active. Choose None to disable Jira."
+        onSelect={(value) => onChange(value === NO_JIRA_METHOD ? null : (value as JiraMethod))}
       />
-      {error && (
-        <p role="alert" className="flex items-center gap-1.5 text-xs text-signal-red">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          {error}
-        </p>
-      )}
-      <p className="text-xs text-text-quaternary">
-        Exactly one method is active. Choose None to disable Jira.
-      </p>
-      {history}
       <AlertDialog open={pendingSwitch !== null} onOpenChange={(open) => { if (!open) onCancelSwitch() }}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -3068,6 +3287,6 @@ function JiraAuthMethodControl({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
+    </>
   )
 }

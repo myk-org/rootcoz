@@ -97,6 +97,9 @@ def client_with_userinfo_urls(temp_db_path, _init_db):
         {
             "TESTS_REPO_URL": "https://user:pass@github.com/org/tests",  # pragma: allowlist secret
             "ADDITIONAL_REPOS": "helpers:https://token@github.com/org/helpers",
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT": (
+                "See https://user:secret@tracker.example/1 for details"  # pragma: allowlist secret
+            ),
         },
     )
 
@@ -350,3 +353,55 @@ class TestDefaultServerSettingsUserinfoStripping:
         assert len(repos) == 1
         assert repos[0]["url"] == "https://github.com/org/helpers"
         assert "token" not in repos[0]["url"]
+
+    def test_greenwave_default_waiver_comment_strips_embedded_url_userinfo(
+        self, client_with_userinfo_urls
+    ):
+        """Embedded URL userinfo in free-text settings is stripped."""
+        cookies = admin_login(client_with_userinfo_urls)
+        resp = client_with_userinfo_urls.get(
+            "/api/default-server-settings", cookies=cookies
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert (
+            data["greenwave_default_waiver_comment"]
+            == "See https://tracker.example/1 for details"
+        )
+        assert "user" not in data["greenwave_default_waiver_comment"]
+        assert "secret" not in data["greenwave_default_waiver_comment"]
+
+    def test_greenwave_defaults_strip_obfuscated_url_userinfo(self, client):
+        """Control/invisible chars inside URL schemes or separators do not bypass userinfo stripping."""
+        from rootcoz.config import update_db_settings_cache
+
+        update_db_settings_cache(
+            {
+                "greenwave_default_subject_identifier": (
+                    "ht\u200btps://u1:p1@subj.example/1"  # pragma: allowlist secret
+                ),
+                "greenwave_default_testcase": (
+                    "https:\u200b//u2:p2@tc.example/1"  # pragma: allowlist secret
+                ),
+                "greenwave_default_product_version": (
+                    "ht\x00tps://u3:p3@pv.example/1"  # pragma: allowlist secret
+                ),
+                "greenwave_default_waiver_comment": (
+                    "See ht\x00tps://u4:p4@tracker.example/1"  # pragma: allowlist secret
+                ),
+            }
+        )
+
+        cookies = admin_login(client)
+        resp = client.get("/api/default-server-settings", cookies=cookies)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["greenwave_default_subject_identifier"] == "https://subj.example/1"
+        assert data["greenwave_default_testcase"] == "https://tc.example/1"
+        assert data["greenwave_default_product_version"] == "https://pv.example/1"
+        assert (
+            data["greenwave_default_waiver_comment"] == "See https://tracker.example/1"
+        )
+        raw_body = resp.text
+        for secret in ("u1", "p1", "u2", "p2", "u3", "p3", "u4", "p4"):
+            assert secret not in raw_body

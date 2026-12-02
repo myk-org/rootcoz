@@ -567,6 +567,8 @@ export interface ResultResponse {
   tracked_in?: Record<string, TrackedInEntry[]>
   /** Job-level metadata (team, tier, version, labels) keyed by job_name. */
   metadata?: JobMetadata | null
+  /** Child job metadata keyed by child job_name. */
+  child_metadata?: Record<string, JobMetadata>
   capabilities?: {
     github_issues_enabled: boolean
     jira_issues_enabled: boolean
@@ -581,10 +583,19 @@ export interface ResultResponse {
     /** Available exporter plugins (`GET /api/exporters` entries, job-scoped). */
     exporters?: ExporterInfo[]
     feedback_enabled?: boolean
+    greenwave_defaults?: {
+      subject_identifier: string
+      testcase: string
+      product_version: string
+      waiver_comment: string
+    }
+    public_base_url?: string
   }
 }
 
 export type Capabilities = NonNullable<ResultResponse['capabilities']>
+
+// -- Exporters ------------------------------------------------------
 
 /** Entry of `GET /api/exporters` — also embedded in result `capabilities.exporters`. */
 export interface ExporterInfo {
@@ -594,6 +605,19 @@ export interface ExporterInfo {
   /** Escape hatch for the unreviewed-failure push gate. Absent on older
    *  servers — read as false so the gate stays on (matches backend default). */
   allow_unreviewed_push?: boolean
+}
+
+/** Generic POST /results/{job_id}/push/{plugin} response. */
+export interface ExporterPushResult {
+  success: boolean
+  message: string
+  pushed?: number
+  skipped?: number
+  waived?: number
+  unmatched?: string[]
+  errors?: string[]
+  launch_id?: number | null
+  details?: Record<string, unknown>
 }
 
 // -- Report Portal --------------------------------------------------

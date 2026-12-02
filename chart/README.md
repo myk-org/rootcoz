@@ -153,6 +153,111 @@ sidecar:
 Custom providers appear in the model catalog (`GET /api/ai-models`, or `rootcoz ai-models`)
 and are selectable as `ai.provider` / `ai.model` like any built-in provider.
 
+## Greenwave exporter auth files (Kerberos / mTLS)
+
+The Greenwave exporter's auth mode (`greenwave_auth_mode`, Server Settings →
+Results exporters → Greenwave, DB-only like `jira_auth_mode`) selects
+`bearer | oidc | kerberos | mtls | basic | none | sso`. Two of those modes
+need **files** that Server Settings cannot hold — it takes a path. The chart
+mounts them:
+
+```yaml
+greenwave:
+  keytabBase64: "" # base64 of a Kerberos keytab — RECOMMENDED for keytabs (see below)
+  keytab: ""        # raw keytab content — text-safe content only
+  clientCert: ""    # mTLS client certificate (PEM)
+  clientKey: ""     # mTLS client private key (PEM)
+  caBundle: ""      # custom CA bundle (PEM) for the Greenwave endpoint
+  krb5Conf: ""      # raw krb5.conf contents — automatic KRB5_CONFIG, needed on k8s/OpenShift
+  mountPath: /var/run/secrets/rootcoz/greenwave
+```
+
+All values are optional; unset values render nothing (no Secret, no volume).
+Files land in one Secret (`<release>-greenwave-auth`) mounted read-only at
+`greenwave.mountPath` with file names `keytab`, `client.crt`, `client.key`,
+`ca.crt`, `krb5.conf`, mode `0440` (group-readable, never world-readable). The container
+runs in GID 0 (OpenShift arbitrary-UID convention), so no `fsGroup` or
+`runAsUser` override is needed — the same ownership model as the Cursor
+auth secret. If you run with a custom `podSecurityContext` that changes the
+pod's group, ensure the container user can still read the mounted files.
+
+`greenwave.mountPath` is validated and normalized at render time: it must be a
+non-root absolute path using only `[A-Za-z0-9._/-]` (no whitespace, `:`, or
+`..` segments), has trailing slashes stripped for both the Secret `volumeMount`
+and `KRB5_CONFIG`, and must not overlap (equal, sit under, or be an ancestor
+of) reserved container, OS, or chart paths (`/app`, `/tmp`, `/etc`, `/usr`,
+`/bin`, `/sbin`, `/lib`, `/lib64`, `/proc`, `/sys`, `/dev`, `/home`,
+`/var/run/secrets/kubernetes.io`, `/gcloud-credentials`, `env.xdgDataHome`,
+`env.xdgConfigHome`, `env.sidecarTranscriptsDir`, or the directory of
+`env.metadataRulesFile`).
+
+After install, set the **paths** in Server Settings → Results exporters → Greenwave:
+
+| Server Setting | Value |
+|----------------|-------|
+| `greenwave_keytab_path` | `/var/run/secrets/rootcoz/greenwave/keytab` |
+| `greenwave_client_cert` | `/var/run/secrets/rootcoz/greenwave/client.crt` |
+| `greenwave_client_key` | `/var/run/secrets/rootcoz/greenwave/client.key` |
+| `greenwave_ca_bundle` | `/var/run/secrets/rootcoz/greenwave/ca.crt` |
+
+The auth mode itself is **not** a chart value — set `greenwave_auth_mode` in
+Server Settings. Omitting a previously set file on upgrade preserves the
+existing Secret value (Helm `lookup`), same as Vertex SA JSON and Cursor
+`auth.json`.
+
+### Keytabs are binary — use `keytabBase64`
+
+A Kerberos keytab is binary and almost never valid UTF-8, so do **not** pass
+it with `--set-file greenwave.keytab=./my.keytab` or as a raw YAML string —
+helm stores/re-renders the mangled value, and a later
+`helm upgrade --reuse-values` that does not re-pass the file writes the
+mangled value over the good Secret, breaking every Kerberos push. Instead,
+base64-encode it yourself; the chart writes it to the Secret `data:` key
+as-is (it is already base64, so it is never re-encoded):
+
+```bash
+helm install rootcoz chart/ ... --set greenwave.keytabBase64=$(base64 -w0 my.keytab)
+```
+
+`greenwave.keytab` remains for text-safe content only, and the two are
+mutually exclusive — setting both fails the render with a clear message.
+The mTLS entries (`clientCert` / `clientKey` / `caBundle`) are PEM text, so
+raw values or `--set-file` are fine there.
+
+### Kerberos needs a `krb5.conf` — set `greenwave.krb5Conf`
+
+A `krb5.conf` must be present for the Kerberos runtime: a pod has none of
+its own, and without one the service realm can only be found through DNS SRV
+records, which most WaiverDB realms do not publish. `greenwave.krb5Conf`
+takes the raw file contents, writes them to the Secret as `krb5.conf`
+(i.e. `<mountPath>/krb5.conf`) and the Deployment automatically exports
+`KRB5_CONFIG=<mountPath>/krb5.conf`, so no extra wiring is needed:
+
+```bash
+helm install rootcoz chart/ ... \
+  --set greenwave.keytabBase64=$(base64 -w0 my.keytab) \
+  --set-file greenwave.krb5Conf=./krb5.conf
+```
+
+Setting `greenwave.krb5Conf` alone is enough to create and mount the auth
+Secret (it rolls the Deployment through `checksum/greenwave-auth`). Leave it
+empty to render nothing — no `KRB5_CONFIG` is set and the krb5 runtime falls
+back to its built-in defaults (no default realm; realm discovery requires DNS
+SRV records). For Kerberos on Kubernetes/OpenShift, set this value. Note that `GREENWAVE_CA_BUNDLE` is **not** Kerberos-only: it applies
+to every auth mode that makes an HTTPS call (WaiverDB and the OIDC
+token endpoint).
+
+### Waiver writes need a WaiverDB permission
+
+Mounting a credential is necessary but not sufficient for waivers: the
+authenticated identity (the rootcoz service account, or the calling user in
+`sso` mode) must also hold **write permission in WaiverDB for the target
+gating testcase**. Without it, waiver submission fails with HTTP 403. This is
+a WaiverDB-side permission, not a chart value — `greenwave_url` in Server
+Settings selects the WaiverDB target, and `greenwave_api_token` supplies its
+credential in `bearer` mode only (every other mode authenticates with the
+selected auth strategy).
+
 ## Bootstrap Secrets
 
 The interactive setup script **requires** an `admin.key` (bootstrap admin API key / first-login password). Manual installs may omit `admin.key` and `encryptionKey` — both are auto-generated on first install and preserved across upgrades (Helm `lookup`).

@@ -162,7 +162,7 @@ rootcoz create-chat-issue --target github --job-id JOB_ID \
 
    At least one of the three must be enabled or the push is refused. Embedded credentials (userinfo) are stripped from CI build, report, and tracked-in URLs before storage and export.
 
-   Manual pushes are also gated on review completion: until every failure **in the pushed scope** is reviewed, the push is refused with `409 job has N unreviewed failure(s) — review them before pushing`. A child-scoped push is a scope of its own, so a fully reviewed child can be pushed while the parent or a sibling still waits for review — the error names the scope it is about (`child job 'x' #5`). Each exporter has its own server-level escape hatch, and they are independent — enabling one does not ungate the other exporter:
+   Manual pushes are also gated on review completion: until every failure **in the pushed scope** is reviewed, the push is refused with `409 job has N unreviewed failure(s) — review them before pushing`. A child-scoped push is a scope of its own, so a fully reviewed child can be pushed while the parent or a sibling still waits for review — the error names the scope it is about (`child job 'x' #5`). The event exporters each have their own server-level escape hatch, and they are independent — enabling one does not ungate the other. Greenwave has none: it stays gated:
 
    | Toggle | Effect when enabled |
    | --- | --- |
@@ -195,9 +195,51 @@ rootcoz create-chat-issue --target github --job-id JOB_ID \
 
    Datadog is a fire-and-forget sink: a failed event (network or HTTP error) is recorded per event in the push result and never breaks the analysis pipeline or the remaining events. The result also reports the scoreboard: `series` is the number of gauge series Datadog accepted and `series_error` the metrics failure, if any. A metrics failure does not undo the events already sent — the result says the events went through, with the series error alongside — and the scoreboard is skipped when the push aborted because Datadog rejected the credentials (`401`/`403`), since the same keys would fail again. When Datadog answers with a non-2xx status, the push error carries the intake's own verdict — the body's `errors[0].detail` and its `source.pointer`, the JSON pointer to the value that caused the error — for example `Failed to emit Datadog event for 'test_login_flow' (HTTP 400: Missing required attribute in body at /data/attributes/attributes/status)`. A body that is not JSON, is empty, or carries no usable detail falls back to the plain `(HTTP 400)` form. Manual Datadog pushes obey the same review gate as Report Portal — the `DD_ALLOW_UNREVIEWED_PUSH` row in the toggle table above is their escape hatch.
 
+9. Submit waivers to Greenwave (WaiverDB).
+
+   The Greenwave exporter is **WaiverDB-only**: it submits a waiver (`POST <GREENWAVE_URL>/api/v1.0/waivers/`) to lift an existing failed gating testcase — CI owns ResultsDB results. It is configured entirely server-side (Server Settings → `Results exporters` → `Greenwave`): the exporter is on when an auth method is selected there (`bearer`, `oidc`, `kerberos`, `mtls`, `basic`, `none`, or `sso`) and that method's fields (including the WaiverDB URL `GREENWAVE_URL`) are configured — there is no `GREENWAVE_AUTH_MODE` environment variable, and with no method selected the exporter stays disabled no matter what credentials are set (see [Configuration Reference](configuration-reference.html) for the upgrade note). `Results exporters` holds all three exporters as collapsible sections, collapsed by default and in alphabetical order — `Datadog`, `Greenwave`, `Report Portal` — and each has its own `Test connection` button inside its section. `GREENWAVE_SUBJECT_TYPE` sets the WaiverDB `subject_type` (default `product-build`), and optional `GREENWAVE_WAIVABLE_CLASSIFICATIONS` defaults to empty (any human-reviewed classification is waivable; set a comma-separated list to restrict waiving to those classifications).
+
+   In `sso` mode every push authenticates with the **caller's own Red Hat SSO browser session**, optionally exchanged for a WaiverDB target audience via RFC 8693 (`GREENWAVE_SSO_AUDIENCE`). CLI and API-key pushes are therefore refused in `sso` mode: OIDC user tokens are strictly browser-session scoped, so the caller must sign in through Red Hat SSO in a browser.
+
+   Every Greenwave waiver push sends four waiver fields — `subject_identifier`, `testcase`, `product_version`, and `waiver_comment`. Each can be overridden per push or defaulted server-side via the optional `GREENWAVE_DEFAULT_*` Server Settings templates (supporting `{job_name}`, `{build_number}`, `{team}`, `{tier}`, and `{version}`; if a template references a placeholder whose value is empty for a job, that template is skipped and falls through to the job-data fallback). For child-scoped pushes (`child_job_name`), job metadata (`team`, `tier`, `version`) resolves child-first — falling back to the parent job's metadata when the child declares no `team`/`tier`/`version` dimensions — both server-side and in the Report UI (via `child_metadata` on `GET /results/{job_id}`):
+
+   - `subject_identifier` (`GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`) — the artifact or build NVR Greenwave gates on; falls back to `<job_name>-<build_number>` (or `<job_name>` if no build number)
+   - `testcase` (`GREENWAVE_DEFAULT_TESTCASE`) — the exact existing gating testcase name to waive; falls back to `<job_name>`
+   - `product_version` (`GREENWAVE_DEFAULT_PRODUCT_VERSION`) — the product version stream in WaiverDB; falls back to the effective job `metadata.version`, then `<job_name>` (or `<child_job_name>` for child-scoped pushes), so all four mandatory WaiverDB fields have automatic non-empty defaults even when no templates or job version metadata are configured
+   - `waiver_comment` (`GREENWAVE_DEFAULT_WAIVER_COMMENT`) — the human justification embedded in the WaiverDB comment; falls back to tracked-in Jira/GitHub link(s) for failures in scope (`Tracked in <urls>`), else `Reviewed in RootCoz: <report_url>` when `PUBLIC_BASE_URL` is set, else `Reviewed in RootCoz (<job_name> #<build_number>)` (or `Reviewed in RootCoz (<job_name>)` when there is no build number)
+
+   On the API and CLI, omitted parameters resolve through server template → job-data fallback, giving all four mandatory WaiverDB fields automatic non-empty defaults whenever a job name is available. If a caller explicitly supplies a blank/whitespace value — or if any required field still cannot be resolved — the push is refused with HTTP `422` before anything is written. **Human-only review gate**: waivers are only submitted when the failures in the pushed scope were reviewed by a human; a failure reviewed only by `rootcoz-ai` is never waived — lifting a gate requires a human decision, and no setting re-enables it.
+
+   You can push from the report page: click `Push to Greenwave` in the report header. The button appears only when the server advertises the Greenwave exporter as enabled (via the `capabilities.exporters` list in the job result), and it is disabled when the job has no failures. All four fields — `Subject identifier`, `Testcase`, `Product version`, and `Waiver comment` — open pre-filled from the configured server templates and job context and can be edited before submitting. Nothing is submitted until all four fields are filled and you tick `I approve the waiver details above.`, and editing any field voids that approval.
+
+   The server posts `{"subject_type", "subject_identifier", "testcase", "product_version", "waived": true, "comment"}` to `POST <GREENWAVE_URL>/api/v1.0/waivers/`, composing the final WaiverDB `comment` as:
+
+   ```text
+   <pushed_by>: <comment> — rootcoz: <classifications>, reviewed by <reviewers>
+   ```
+
+   What you approve in the dialog are the four fields above, including your `<comment>` justification, which the server wraps with your identity, the reviewed classifications, and the human reviewers.
+
+   When every failure in the job has been reviewed, the `All failures reviewed` prompt offers the same push alongside Report Portal and Datadog when those exporters are enabled, and mounts the identical form, so the approval step cannot be skipped by going through the prompt instead of the button. For a pipeline job the prompt covers the root result; each child job has its own push button and its own approved text.
+
+   Push from the CLI (any omitted waiver flag resolves through the server's `GREENWAVE_DEFAULT_*` template and job-data fallback, and `--waiver-comment` also checks a per-server `greenwave_waiver_comment` default in `config.toml`; pass flags explicitly whenever you want to override the resolved values):
+
+   ```bash
+   rootcoz exporters
+   rootcoz push JOB_ID --plugin greenwave \
+     --subject-identifier "pkg-1.0-1.el10" \
+     --testcase "ci.gating.e2e" \
+     --product-version "rhel-10" \
+     --waiver-comment "known flake tracked in PROJ-123"
+   ```
+
+   `AUTO_PUSH_EXPORTERS=greenwave` is a no-op: the automatic path skips exporters requiring waiver/subject confirmation (`requires_subject_identifier`) and `rootcoz-ai` can never waive a gate, so Greenwave is skipped with a log line and never auto-pushed. Push from the button or the CLI instead.
+
+   Manual Greenwave pushes obey the same unreviewed-failure gate as the event exporters: until every failure in the pushed scope is reviewed the request is refused with `409`, and Greenwave has **no** escape-hatch toggle (waivers require human review by design), so there is no way to push unreviewed failures to it.
+
 ## Advanced Usage
 
-Push through the generic exporter endpoint when you want the plugin dispatch rather than the Report Portal shortcut. `POST /results/{job_id}/push/{plugin_name}` takes the same optional `child_job_name` and `child_build_number` parameters and returns the exporter's own result fields plus `success` and `message`. The Report Portal-specific endpoint `POST /results/{job_id}/push-reportportal` remains available and is what the UI button uses.
+Push through the generic exporter endpoint when you want the plugin dispatch rather than the Report Portal shortcut. `POST /results/{job_id}/push/{plugin_name}` takes the same optional `child_job_name` and `child_build_number` parameters, plus the four optional Greenwave query parameters (`subject_identifier`, `testcase`, `product_version`, and `waiver_comment`, which resolve through server templates and job-data fallbacks when omitted), and returns the exporter's own result fields plus `success` and `message`. The Report Portal-specific endpoint `POST /results/{job_id}/push-reportportal` remains available for API clients while the UI uses the generic `/results/{job_id}/push/{plugin_name}` route.
 
 Let the pipeline push for you. When `AUTO_PUSH_EXPORTERS` is set to a comma-separated plugin list (for example `reportportal,datadog`) and auto-review is enabled, RootCoz pushes to those exporters once every failure in the job is reviewed, recording the push under the reserved `rootcoz-ai` identity. An empty `AUTO_PUSH_EXPORTERS` disables this, and auto-push failures are logged rather than surfaced in the UI. This is a server-only setting, so the Server Settings page cannot change it — saving it there is rejected with `400 Server-only settings (env var only)`. Set `AUTO_PUSH_EXPORTERS` in the deployment environment, and note that the value is read into the server's settings cache at startup: changing it on a running process does not take effect until the settings are rebuilt or the server restarts.
 
@@ -247,6 +289,21 @@ For raw endpoints, see [API Endpoint Reference](api-reference.html) for details.
 
 - `Exporters` shows Report Portal as disabled.  
   Run `rootcoz exporters` and check the reason: the integration is off, all three `RP_PUSH_*` toggles are off, or `PUBLIC_BASE_URL` is missing while `RP_PUSH_ROOTCOZ_URL` is on.
+
+- `Exporters` shows Greenwave as disabled.  
+  No auth method is selected in Server Settings → `Results exporters` → `Greenwave` (an unset method disables the exporter entirely — see the upgrade note in [Configuration Reference](configuration-reference.html)), the selected method's required fields (including `GREENWAVE_URL`) are incomplete or invalid, or `ENABLE_GREENWAVE` is set to `false`. The readiness check mirrors what the exporter itself requires, so a plugin advertised as enabled always constructs.
+
+- A Greenwave push returns `409` (`has N unreviewed failure(s)`).  
+  The manual-push review gate applies to Greenwave like every exporter, and Greenwave has no escape-hatch toggle — a human must review the failures before waiving. There is no setting that bypasses this for Greenwave.
+
+- A Greenwave push returns `503` (classification overrides or reviewer data unavailable).  
+  The server could not read the classification-override table or reviewer records it needs before submitting a waiver, so the push was refused **before** anything was sent — waivers must reflect the reviewer's classification and confirm human-only review (`rootcoz-ai` never waives), never stale data. Nothing was written; retry once the database is reachable.
+
+- A Greenwave push returns `422` (missing required waiver fields or prerequisites).  
+  Every Greenwave waiver push needs resolved non-empty values for `subject_identifier`, `testcase`, `product_version`, and `waiver_comment`. Omitted parameters resolve through the configured `GREENWAVE_DEFAULT_*` server templates and job-data fallbacks (including `product_version` falling back to effective `metadata.version` → `<job_name>` or `<child_job_name>`, and `--waiver-comment` in the CLI also checking `greenwave_waiver_comment` in `config.toml`), so all four mandatory fields have automatic non-empty defaults whenever a job name is available. A `422` therefore means a caller explicitly passed a blank/whitespace override, a required field still could not be resolved, or a Greenwave configuration prerequisite is missing. Supply a non-empty value (or configure the server template/settings); the push is refused before anything is written.
+
+- A Greenwave push returns `502`.  
+  WaiverDB transport and HTTP errors are reported inside the push response's `errors` list (`success: false`) rather than as `502`. An HTTP `502` on a Greenwave push indicates a Red Hat SSO audience-exchange failure (`GREENWAVE_SSO_AUDIENCE`) or an unexpected exporter failure — check the configured SSO audience value and server logs.
 
 - The push returns `Operator access required.`  
   Exporter pushes need `operator` or `admin`. Reviewers can create and link issues, but not push.

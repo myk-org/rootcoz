@@ -10,9 +10,10 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
-from rootcoz.cli.client import RootCozError
+from rootcoz.cli.client import RootCozClient, RootCozError
 from rootcoz.cli.config import ServerConfig
 from rootcoz.cli.main import app
 from tests.conftest import host_env, make_test_client
@@ -5264,8 +5265,62 @@ class TestPushRpCommand:
             child_build_number=42,
         )
 
+    def test_push_reportportal_preserves_empty_child_job_name_flag(self, mock_client):
+        mock_client.push_reportportal.return_value = {
+            "pushed": 0,
+            "unmatched": [],
+            "errors": [],
+            "launch_id": None,
+        }
+        result = runner.invoke(
+            app,
+            [
+                "push-reportportal",
+                "job-1",
+                "--child-job-name",
+                "",
+            ],
+        )
+        assert result.exit_code == 0
+        mock_client.push_reportportal.assert_called_once_with(
+            "job-1",
+            child_job_name="",
+            child_build_number=None,
+        )
+
 
 class TestPushCommand:
+    def test_push_help_states_the_identifier_is_required(self):
+        """No surface may promise a job-name fallback the server refuses.
+
+        Every Greenwave push is a gating write keyed on the subject
+        identifier, so a bare ``push --plugin greenwave`` always fails with
+        422. Four places once claimed otherwise (CLI help, both docstrings,
+        the exporter docstring), so all four are pinned here. The option help
+        is read from the click command: the rendered panel is wrapped and
+        clipped to the terminal width, so asserting on it would test Rich's
+        layout instead of the wording.
+        """
+        command = get_command(app).commands["push"]
+        help_by_option = {param.name: param.help or "" for param in command.params}
+
+        for opt in (
+            "subject_identifier",
+            "waiver_comment",
+            "product_version",
+            "testcase",
+        ):
+            opt_help = " ".join(help_by_option[opt].split())
+            assert "Defaults to server template" in opt_help
+            assert "Greenwave pushes" in opt_help
+
+        plugin_help = help_by_option["plugin"]
+        for plugin in ("reportportal", "datadog", "greenwave"):
+            assert plugin in plugin_help
+
+        client_doc = " ".join((RootCozClient.push_to_exporter.__doc__ or "").split())
+        assert "falls back to server template" in client_doc
+
     def test_push(self, mock_client):
         mock_client.push_to_exporter.return_value = {
             "pushed": 3,
@@ -5280,6 +5335,10 @@ class TestPushCommand:
             "reportportal",
             child_job_name=None,
             child_build_number=None,
+            subject_identifier=None,
+            waiver_comment=None,
+            product_version=None,
+            testcase=None,
         )
 
     def test_push_json(self, mock_client):
@@ -5343,6 +5402,230 @@ class TestPushCommand:
             "reportportal",
             child_job_name="my-child",
             child_build_number=42,
+            subject_identifier=None,
+            waiver_comment=None,
+            product_version=None,
+            testcase=None,
+        )
+
+    def test_push_preserves_empty_child_job_name_flag(self, mock_client):
+        mock_client.push_to_exporter.return_value = {
+            "pushed": 0,
+            "errors": [],
+            "message": "",
+        }
+        result = runner.invoke(
+            app,
+            [
+                "push",
+                "job-1",
+                "--plugin",
+                "greenwave",
+                "--child-job-name",
+                "",
+            ],
+        )
+        assert result.exit_code == 0
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-1",
+            "greenwave",
+            child_job_name="",
+            child_build_number=None,
+            subject_identifier=None,
+            waiver_comment=None,
+            product_version=None,
+            testcase=None,
+        )
+
+    def test_push_greenwave_flags(self, mock_client):
+        mock_client.push_to_exporter.return_value = {
+            "pushed": 1,
+            "skipped": 0,
+            "waived": 1,
+            "errors": [],
+            "message": "Pushed 1 result(s) to ResultsDB, 1 waiver(s)",
+        }
+        result = runner.invoke(
+            app,
+            [
+                "push",
+                "job-123",
+                "--plugin",
+                "greenwave",
+                "--subject-identifier",
+                "pkg-1.0-1.el10",
+                "--waiver-comment",
+                "known flake",
+            ],
+        )
+        assert result.exit_code == 0
+        assert "Pushed 1 result(s) to ResultsDB" in result.output
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-123",
+            "greenwave",
+            child_job_name=None,
+            child_build_number=None,
+            subject_identifier="pkg-1.0-1.el10",
+            waiver_comment="known flake",
+            product_version=None,
+            testcase=None,
+        )
+
+    def test_push_greenwave_override_flags(self, mock_client):
+        override_pv = "hco-bundle-registry-container-v4.23.0"
+        override_tc = (
+            "cnv-qe.product-build.fresh-install.tier-2."
+            "test-pytest-cnv-423-network-gating"
+        )
+        subject_id = "hco-bundle-registry-container-v4.23.0.rhel9-146"
+        mock_client.push_to_exporter.return_value = {
+            "pushed": 1,
+            "skipped": 0,
+            "waived": 1,
+            "errors": [],
+            "message": "Pushed 1 result(s) to ResultsDB, 1 waiver(s)",
+        }
+        result = runner.invoke(
+            app,
+            [
+                "push",
+                "job-123",
+                "--plugin",
+                "greenwave",
+                "--subject-identifier",
+                subject_id,
+                "--product-version",
+                override_pv,
+                "--testcase",
+                override_tc,
+                "--waiver-comment",
+                "known flake",
+            ],
+        )
+        assert result.exit_code == 0
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-123",
+            "greenwave",
+            child_job_name=None,
+            child_build_number=None,
+            subject_identifier=subject_id,
+            waiver_comment="known flake",
+            product_version=override_pv,
+            testcase=override_tc,
+        )
+
+    @staticmethod
+    def _invoke_push_with_saved_waiver_comment(
+        mock_client: MagicMock,
+        plugin: str = "greenwave",
+        subject_identifier: str | None = "flag-nvr-3.0",
+        extra_args: list[str] | None = None,
+        saved_comment: str = "cfg comment",
+    ):
+        mock_client.push_to_exporter.return_value = {
+            "pushed": 1,
+            "errors": [],
+            "message": "Pushed 1 result(s) to ResultsDB",
+        }
+        args = ["--server", "mygw", "push", "job-123", "-p", plugin]
+        if subject_identifier is not None:
+            args.extend(["--subject-identifier", subject_identifier])
+        if extra_args:
+            args.extend(extra_args)
+        with patch(
+            "rootcoz.cli.main.get_server_config",
+            return_value=ServerConfig(
+                url=_TEST_SERVER,
+                greenwave_waiver_comment=saved_comment,
+            ),
+        ):
+            # Use a server NAME (not URL) so _resolve_server consults the config
+            return runner.invoke(app, args)
+
+    def test_push_greenwave_config_fallback(self, mock_client):
+        """Only the waiver comment falls back to ServerConfig — the subject
+        identifier is per-build and must come from the CLI flag."""
+        result = self._invoke_push_with_saved_waiver_comment(mock_client)
+        assert result.exit_code == 0
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-123",
+            "greenwave",
+            child_job_name=None,
+            child_build_number=None,
+            subject_identifier="flag-nvr-3.0",
+            waiver_comment="cfg comment",
+            product_version=None,
+            testcase=None,
+        )
+
+    def test_push_greenwave_no_subject_config_fallback(self, mock_client):
+        """No --subject-identifier and no config fallback: nothing is sent.
+
+        A stored default NVR would silently waive the wrong build, so the
+        config file cannot supply the subject identifier.
+        """
+        result = self._invoke_push_with_saved_waiver_comment(
+            mock_client, subject_identifier=None
+        )
+        assert result.exit_code == 0
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-123",
+            "greenwave",
+            child_job_name=None,
+            child_build_number=None,
+            subject_identifier=None,
+            waiver_comment="cfg comment",
+            product_version=None,
+            testcase=None,
+        )
+
+    @pytest.mark.parametrize(
+        ("raw_comment", "expected"),
+        [
+            ("", ""),
+            ("   ", ""),
+            ("  cli comment  ", "cli comment"),
+        ],
+    )
+    def test_push_greenwave_waiver_comment_flag_overrides_profile(
+        self, mock_client, raw_comment, expected
+    ):
+        """Explicit --waiver-comment trims or forwards explicit blank without falling back."""
+        result = self._invoke_push_with_saved_waiver_comment(
+            mock_client,
+            extra_args=["--waiver-comment", raw_comment],
+        )
+        assert result.exit_code == 0
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-123",
+            "greenwave",
+            child_job_name=None,
+            child_build_number=None,
+            subject_identifier="flag-nvr-3.0",
+            waiver_comment=expected,
+            product_version=None,
+            testcase=None,
+        )
+
+    def test_push_non_greenwave_ignores_greenwave_waiver_comment_profile(
+        self, mock_client
+    ):
+        """Non-greenwave plugins ignore greenwave_waiver_comment from config."""
+        result = self._invoke_push_with_saved_waiver_comment(
+            mock_client,
+            plugin="reportportal",
+            subject_identifier=None,
+        )
+        assert result.exit_code == 0
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-123",
+            "reportportal",
+            child_job_name=None,
+            child_build_number=None,
+            subject_identifier=None,
+            waiver_comment=None,
+            product_version=None,
+            testcase=None,
         )
 
 

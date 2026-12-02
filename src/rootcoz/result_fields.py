@@ -26,6 +26,7 @@ RESULT_FIELD_PATHS: frozenset[str] = frozenset(
         "capabilities",
         "tracked_in",
         "metadata",
+        "child_metadata",
         "base_url",
         "result_url",
         "reanalyzed_from_job_id",

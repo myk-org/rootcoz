@@ -107,7 +107,10 @@ The `AI Spend` section of the report page attributes what the job spent: a break
   That is expected. Switching to `CODE ISSUE` removes old bug-report content, switching to `PRODUCT BUG` removes old suggested-fix content, and switching to `INFRASTRUCTURE` removes both.
 
 - `I never see the Report Portal prompt.`  
-  The `All failures reviewed. Update Report Portal?` prompt only appears when every failure in the job is reviewed and Report Portal is enabled for the server.
+  The `All failures reviewed` prompt only appears when every failure in the job is reviewed and at least one exporter is enabled for the server — Report Portal, Datadog, or Greenwave. It then offers each enabled exporter's push.
+
+- `What is the text I have to approve before a Greenwave push?`  
+  The Greenwave exporter is WaiverDB-only — it never writes to ResultsDB. The push dialog pre-fills `Subject identifier`, `Testcase`, `Product version`, and `Waiver comment` from the configured `GREENWAVE_DEFAULT_*` server templates and job context, and you can edit any field before submitting. Nothing is sent until all four fields are filled and you tick `I approve the waiver details above.`; editing any field voids the approval. On submission, the server composes `<username>: <comment> — rootcoz: <classifications>, reviewed by <reviewers>` and posts `waived: true` to WaiverDB. For a pipeline job the prompt pushes the root result only — child jobs carry their own push button and their own waiver form.
 
 ## Related Pages
 

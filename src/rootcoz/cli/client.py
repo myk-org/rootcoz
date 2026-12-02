@@ -221,6 +221,7 @@ class RootCozClient:
         accept_statuses: tuple[int, ...] = (200,),
         timeout: float | None = None,
         may_have_filed_issue: bool = False,
+        preserve_empty_params: bool = False,
     ) -> Any:
         """Send an HTTP request and return parsed JSON.
 
@@ -233,6 +234,9 @@ class RootCozClient:
             accept_statuses: HTTP status codes treated as success.
             timeout: Optional per-request timeout override in seconds.
             may_have_filed_issue: Append duplicate-filing warning when request times out.
+            preserve_empty_params: Keep explicit empty-string query values so
+                endpoints that distinguish omitted from blank (e.g. Greenwave
+                push overrides) receive ``""`` instead of ``None``.
 
         Returns:
             Parsed JSON response.
@@ -240,9 +244,13 @@ class RootCozClient:
         Raises:
             RootCozError: On HTTP errors or connection failures.
         """
-        # Strip None values from params
+        # Strip None values from params (and empty strings unless preserved)
         if params:
-            params = {k: v for k, v in params.items() if v is not None and v != ""}
+            params = {
+                k: v
+                for k, v in params.items()
+                if v is not None and (preserve_empty_params or v != "")
+            }
 
         try:
             response = self._client.request(
@@ -2013,7 +2021,10 @@ class RootCozClient:
         if child_build_number is not None:
             params["child_build_number"] = child_build_number
         return self._request(
-            "POST", f"/results/{job_id}/push-reportportal", params=params
+            "POST",
+            f"/results/{job_id}/push-reportportal",
+            params=params,
+            preserve_empty_params=True,
         )
 
     def push_to_exporter(
@@ -2023,15 +2034,49 @@ class RootCozClient:
         *,
         child_job_name: str | None = None,
         child_build_number: int | None = None,
+        subject_identifier: str | None = None,
+        waiver_comment: str | None = None,
+        product_version: str | None = None,
+        testcase: str | None = None,
     ) -> dict[str, Any]:
-        """Push results to an exporter plugin. POST /results/{job_id}/push/{plugin_name}"""
+        """Push results to an exporter plugin. POST /results/{job_id}/push/{plugin_name}
+
+        Args:
+            job_id: The rootcoz analysis job ID.
+            plugin_name: Exporter plugin name (e.g. 'reportportal', 'greenwave').
+            child_job_name: Optional child job name for scoped push.
+            child_build_number: Optional child build number for scoped push.
+            subject_identifier: Artifact/build identifier (e.g. build NVR);
+                falls back to server template or job/build defaults for
+                Greenwave WaiverDB pushes when omitted.
+            waiver_comment: Human justification comment for WaiverDB waivers;
+                falls back to server template, tracked-in URLs, report URL, or
+                job summary for Greenwave pushes when omitted.
+            product_version: Product version (e.g. product-1.0) for WaiverDB
+                waivers; falls back to server template, job metadata version,
+                or job name for Greenwave pushes when omitted.
+            testcase: Existing failed gating testcase name to waive in
+                WaiverDB; falls back to server template or job name for
+                Greenwave pushes when omitted.
+        """
         params: dict[str, str | int] = {}
         if child_job_name is not None:
             params["child_job_name"] = child_job_name
         if child_build_number is not None:
             params["child_build_number"] = child_build_number
+        if subject_identifier is not None:
+            params["subject_identifier"] = subject_identifier.strip()
+        if waiver_comment is not None:
+            params["waiver_comment"] = waiver_comment.strip()
+        if product_version is not None:
+            params["product_version"] = product_version.strip()
+        if testcase is not None:
+            params["testcase"] = testcase.strip()
         return self._request(
-            "POST", f"/results/{job_id}/push/{plugin_name}", params=params
+            "POST",
+            f"/results/{job_id}/push/{plugin_name}",
+            params=params,
+            preserve_empty_params=True,
         )
 
     def list_exporters(self) -> list[dict[str, Any]]:
