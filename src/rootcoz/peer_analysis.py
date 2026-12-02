@@ -29,13 +29,14 @@ from rootcoz.ai_client import (
 )
 from rootcoz.engine.chat import analysis_http_tools
 from rootcoz.engine.core import (
-    JSON_RESPONSE_SCHEMA,
     TIMELINE_RULE,
     AnalysisIncompleteError,
     _expand_group_to_analyses,
     build_failure_details_instruction,
+    build_json_response_schema,
     build_other_groups_instruction,
     build_prompt_sections,
+    build_rubric_fallback_section,
     build_signature_section,
     parse_json_response,
     prepare_console_file_section,
@@ -404,6 +405,7 @@ def _build_peer_review_prompt(
     artifacts_section: str = "",
     console_file_section: str = "",
     query_section: str = "",
+    system_prompt: str | None = None,
 ) -> str:
     """Build the prompt for a peer analysis turn (blind Round 1 or Round 2+ debate).
 
@@ -427,6 +429,8 @@ def _build_peer_review_prompt(
         artifacts_section: Build artifacts directory pointer section.
         console_file_section: Console output workspace file pointer section.
         query_section: History analysis instruction section (read-only for peers).
+        system_prompt: System prompt sent on this turn, or ``None`` when resuming
+            an existing session (skips rubric fallback injection).
 
     Returns:
         Formatted peer prompt string.
@@ -437,6 +441,9 @@ def _build_peer_review_prompt(
 
     other_groups_instruction = (
         build_other_groups_instruction(other_groups_file) if other_groups_file else ""
+    )
+    rubric_fallback = (
+        "" if system_prompt is None else build_rubric_fallback_section(system_prompt)
     )
 
     if orchestrator_analysis is None:
@@ -453,7 +460,7 @@ Your task: Independently investigate this test failure and provide your root-cau
 classification and detailed evidence-backed reasoning.
 {TIMELINE_RULE}
 {custom_section}{resources_section}
-{_PEER_BLIND_RESPONSE_SCHEMA}
+{rubric_fallback}{_PEER_BLIND_RESPONSE_SCHEMA}
 """
 
     other_peers_section = ""
@@ -489,7 +496,7 @@ factual errors even when the classification label matches — explain why and su
 specific corrections.
 {TIMELINE_RULE}
 {custom_section}{resources_section}
-{_PEER_RESPONSE_SCHEMA}
+{rubric_fallback}{_PEER_RESPONSE_SCHEMA}
 """
 
 
@@ -505,6 +512,7 @@ def _build_revision_prompt(
     artifacts_section: str = "",
     console_file_section: str = "",
     query_section: str = "",
+    system_prompt: str = "",
 ) -> str:
     """Build a prompt for the main AI to revise its analysis based on peer feedback.
 
@@ -520,6 +528,7 @@ def _build_revision_prompt(
         artifacts_section: Build artifacts directory pointer section.
         console_file_section: Console output workspace file pointer section.
         query_section: History analysis instruction section.
+        system_prompt: System prompt sent on the revision turn.
 
     Returns:
         Formatted revision prompt string.
@@ -551,7 +560,7 @@ Revise your analysis considering the peer feedback above. You may keep your orig
 classification if you believe the peers are wrong — justify your reasoning.
 {TIMELINE_RULE}
 {custom_section}{resources_section}
-{JSON_RESPONSE_SCHEMA}
+{build_json_response_schema(system_prompt)}
 """
 
 
@@ -846,6 +855,9 @@ async def analyze_failure_group_with_peers(
                         artifacts_section=artifacts_section,
                         console_file_section=console_file_section,
                         query_section=readonly_query_section,
+                        system_prompt=(
+                            None if peer_sessions.get(idx) else resolved_system_prompt
+                        ),
                     )
                     + peer_prompt_hint
                 )
@@ -1151,6 +1163,7 @@ async def analyze_failure_group_with_peers(
                         artifacts_section=artifacts_section,
                         console_file_section=console_file_section,
                         query_section=readonly_query_section,
+                        system_prompt=resolved_system_prompt,
                     )
                     + peer_prompt_hint
                 )

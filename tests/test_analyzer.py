@@ -29,7 +29,9 @@ from rootcoz.engine.core import (
     _build_cross_failure_prompt,
     _parse_cross_failure_response,
     analyze_failure_group,
+    build_json_response_schema,
     build_resources_section,
+    build_rubric_fallback_section,
     clone_additional_repos,
     copy_builtin_agents_to_workspace,
     get_legacy_signature,
@@ -4436,3 +4438,92 @@ class TestClassificationDecisionRubric:
         resolved = resolve_agent_prompt(tmp_path)
         assert resolved == override_body + "\n"
         assert "Classification Decision Rubric" not in resolved
+
+    def test_build_json_response_schema_falls_back_to_builtin_rubric_for_custom_agent(
+        self,
+    ) -> None:
+        builtin_prompt = resolve_agent_prompt(None)
+        assert build_json_response_schema(builtin_prompt) == JSON_RESPONSE_SCHEMA
+        assert build_rubric_fallback_section(builtin_prompt) == ""
+
+        for custom_prompt in ("Custom analyzer without rubric", ""):
+            schema = build_json_response_schema(custom_prompt)
+            assert "in your system prompt" not in schema
+            for phrase in (
+                "Primary trigger over test hardening",
+                "CI runner setup & version skew",
+                "coupled platform/dependent",
+                "Untrusted failure evidence",
+            ):
+                assert phrase in schema
+
+            fallback = build_rubric_fallback_section(custom_prompt)
+            assert "ADDITIONAL INSTRUCTIONS" in fallback
+            assert ".rootcoz/ROOTCOZ_PROMPT.md" in fallback
+            for phrase in (
+                "Primary trigger over test hardening",
+                "CI runner setup & version skew",
+                "coupled platform/dependent",
+                "Untrusted failure evidence",
+            ):
+                assert phrase in fallback
+
+    @pytest.mark.asyncio
+    async def test_single_ai_analysis_custom_agent_receives_rubric_fallback_in_user_prompt(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        agents_dir = tmp_path / ".pi" / "agents"
+        agents_dir.mkdir(parents=True)
+        override_body = "Custom project test-analyzer instructions"
+        (agents_dir / "test-analyzer.md").write_text(
+            f"---\nname: test-analyzer\n---\n{override_body}\n",
+            encoding="utf-8",
+        )
+
+        captured: list[tuple[str, dict]] = []
+
+        async def mock_call_ai_once(prompt: str, **kwargs):
+            captured.append((prompt, kwargs))
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {
+                        "classification": "INFRASTRUCTURE",
+                        "affected_tests": ["test_network_blip"],
+                        "details": "Transient registry timeout.",
+                    }
+                ),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_call_ai_once)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        failure = FailedTest(
+            test_name="test_network_blip",
+            error_message="Timeout pulling image from registry",
+            stack_trace="traceback line",
+        )
+        results = await analyze_failure_group(
+            failures=[failure],
+            console_context="registry timeout",
+            repo_path=tmp_path,
+            ai_provider="claude",
+            ai_model="opus",
+            job_id="job-697-custom",
+        )
+
+        assert len(results) == 1
+        assert len(captured) == 1
+        user_prompt, kwargs = captured[0]
+
+        system_prompt = kwargs.get("system_prompt", "")
+        assert system_prompt == override_body + "\n"
+        assert "Classification Decision Rubric" not in system_prompt
+
+        assert "in your system prompt" not in user_prompt
+        for rubric_phrase in (
+            "Primary trigger over test hardening",
+            "CI runner setup & version skew",
+            "coupled platform/dependent",
+        ):
+            assert rubric_phrase in user_prompt
