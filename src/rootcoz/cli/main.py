@@ -1005,7 +1005,7 @@ def dashboard(
         "all",
         "--review-status",
         help=(
-            "Filter: all, reviewed, not_reviewed "
+            "Filter: all, reviewed (at least 1 saved review record), not_reviewed "
             "(jobs with failures and no reviews yet; excludes 0-failure runs)."
         ),
     ),
@@ -6719,8 +6719,8 @@ _REPORT_REVIEW_STATUS_OPTION = typer.Option(
     "",
     "--review-status",
     help=(
-        "Filter by review status: 'reviewed' or 'not_reviewed' "
-        "(jobs with failures and no reviews yet; excludes 0-failure runs)."
+        "Filter by review status: 'reviewed' (at least 1 saved review record) "
+        "or 'not_reviewed' (jobs with failures and no reviews yet; excludes 0-failure runs)."
     ),
 )
 _REPORT_SUBMITTED_BY_OPTION = typer.Option(

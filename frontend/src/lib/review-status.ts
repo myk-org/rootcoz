@@ -8,7 +8,7 @@ export const REVIEW_STATUS_LABELS: Record<ReviewStatusFilter, string> = {
 
 export const REVIEW_STATUS_DESCRIPTIONS: Record<ReviewStatusFilter, string> = {
   all: 'All runs regardless of review status',
-  reviewed: 'Runs with at least 1 reviewed failure',
+  reviewed: 'Runs with at least 1 saved review record',
   not_reviewed: 'Runs with failures and no reviews yet (excludes 0-failure runs)',
 }
 

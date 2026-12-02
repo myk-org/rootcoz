@@ -22857,7 +22857,7 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
             str,
             Query(
                 description=(
-                    "Filter: all, reviewed (at least 1 reviewed failure), "
+                    "Filter: all, reviewed (at least 1 saved review record), "
                     "not_reviewed (at least 1 failure and 0 reviewed failures; "
                     "excludes zero-failure runs) (empty = all)"
                 )
