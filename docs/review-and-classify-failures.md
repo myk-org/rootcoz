@@ -59,6 +59,8 @@ Use this when you already know the job ID and test name and only need to confirm
    | Root cause | `CODE ISSUE`, `PRODUCT BUG`, `INFRASTRUCTURE` | The AI blamed the wrong owner or system |
    | Pattern | `NEW`, `REGRESSION`, `FLAKY`, `INTERMITTENT`, `KNOWN BUG`, `PERSISTENT` | The root cause is right, but the failure's behavior over time is wrong |
 
+   > **Note:** Direct human root-cause overrides carry forward to later runs of the same test and parent job only when the failure's error signature matches. Carried-forward copies do not chain onto subsequent runs.
+
 7. Repeat the same flow inside child jobs when the report contains nested failures.
 
    If the result includes a `Child Jobs` section, expand the relevant job and review it the same way. Review and classification controls stay scoped to that child job instead of the top-level failure list.

@@ -102,15 +102,15 @@ def _seed_children(db_path: Path, job_id: str) -> None:
         )
         conn.execute(
             "INSERT INTO failure_history"
-            " (job_id, job_name, build_number, test_name, error_message)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (job_id, job_id, 1, "t1", "boom"),
+            " (job_id, job_name, build_number, test_name, error_message, error_signature)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (job_id, job_id, 1, "t1", "boom", "sig-t1"),
         )
         conn.execute(
             "INSERT INTO test_classifications"
-            " (test_name, classification, created_by, job_id)"
-            " VALUES (?, ?, ?, ?)",
-            ("t1", "PRODUCT BUG", "alice", job_id),
+            " (test_name, classification, created_by, job_id, error_signature)"
+            " VALUES (?, ?, ?, ?, ?)",
+            ("t1", "PRODUCT BUG", "alice", job_id, "sig-t1"),
         )
         conn.execute(
             "INSERT INTO ai_token_usage (id, job_id, ai_provider, ai_model)"
@@ -242,7 +242,7 @@ async def test_pruned_override_is_not_inherited(db: Path) -> None:
     def _result(job_id: str) -> dict[str, Any]:
         return {
             "job_name": "",
-            "failures": [{"test_name": "t1"}],
+            "failures": [{"test_name": "t1", "error_signature": "sig-t1"}],
             "child_job_analyses": [],
         }
 

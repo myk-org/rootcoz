@@ -2450,6 +2450,18 @@ async def init_db() -> None:
             "original_pattern",
             "TEXT NOT NULL DEFAULT ''",
         )
+        await _migrate_add_column(
+            db, "test_classifications", "error_signature", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _add_signature_v2_column(
+            db, "test_classifications", "idx_tc_error_signature_v2"
+        )
+        await _migrate_add_column(
+            db,
+            "test_classifications",
+            "is_carried_forward",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
 
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_tc_test_name ON test_classifications (test_name)"
@@ -2459,6 +2471,9 @@ async def init_db() -> None:
         )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_tc_classification ON test_classifications (classification)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tc_error_signature ON test_classifications (error_signature)"
         )
 
         # Users table — tracks all users (regular and admin)
@@ -3156,6 +3171,7 @@ async def init_db() -> None:
     await backfill_failure_history()
     await _migrate_restore_ai_classifications()
     await _migrate_backfill_pattern_axis()
+    await _migrate_backfill_tc_signatures_and_provenance()
 
 
 async def _migrate_jira_oauth_secret_rename() -> None:
@@ -3530,6 +3546,75 @@ async def _migrate_backfill_pattern_axis() -> None:
         await db.commit()
     if not deferred:
         logger.info("Migration: pattern axis backfill complete")
+
+
+_TC_SIG_PROVENANCE_BACKFILL_KEY = "backfill_tc_signatures_and_provenance_v1"
+
+
+async def _migrate_backfill_tc_signatures_and_provenance() -> None:
+    """One-time migration: backfill provenance and signatures on ``test_classifications``.
+
+    1. Mark legacy carried-forward rows with ``is_carried_forward = 1`` using the
+       exact reason prefix ``carry_forward_user_overrides()`` always wrote.
+    2. Backfill ``error_signature`` and ``error_signature_v2`` from the latest
+       matching ``failure_history`` row where both columns are empty.
+
+    Runs atomically inside a single transaction under ``_claim_migration`` so a
+    partial failure rolls back the claim and retries on the next startup.
+    """
+    fh_match = """
+        fh.job_id = test_classifications.job_id
+        AND fh.test_name = test_classifications.test_name
+        AND fh.child_job_name = test_classifications.job_name
+        AND (
+            (test_classifications.job_name != '' AND test_classifications.child_build_number = 0)
+            OR fh.child_build_number = test_classifications.child_build_number
+        )
+        AND (fh.error_signature != '' OR fh.error_signature_v2 IS NOT NULL)
+    """
+    async with _connect_db() as db:
+        if not await _claim_migration(db, _TC_SIG_PROVENANCE_BACKFILL_KEY):
+            return
+
+        prov_cursor = await db.execute(
+            """
+            UPDATE test_classifications
+            SET is_carried_forward = 1
+            WHERE is_carried_forward = 0
+              AND classification != ''
+              AND (
+                  reason = 'Carried forward from user override'
+                  OR reason LIKE 'Carried forward from user override by %'
+              )
+            """
+        )
+
+        sig_cursor = await db.execute(
+            f"""
+            UPDATE test_classifications
+            SET (error_signature, error_signature_v2) = (
+                SELECT COALESCE(fh.error_signature, ''), fh.error_signature_v2
+                FROM failure_history fh
+                WHERE {fh_match}
+                ORDER BY fh.analyzed_at DESC, fh.id DESC
+                LIMIT 1
+            )
+            WHERE error_signature = ''
+              AND error_signature_v2 IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM failure_history fh WHERE {fh_match}
+              )
+            """
+        )
+
+        await db.commit()
+        if prov_cursor.rowcount or sig_cursor.rowcount:
+            logger.info(
+                "Migration: backfilled test_classifications provenance (%d rows) "
+                "and signatures (%d rows)",
+                prov_cursor.rowcount,
+                sig_cursor.rowcount,
+            )
 
 
 async def _migrate_recompute_normalized_signatures() -> None:
@@ -6528,11 +6613,13 @@ def _warn_unreadable_results(
 
 
 async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any]) -> int:
-    """Carry forward user classification overrides from previous jobs.
+    """Carry forward matching direct user classification overrides from previous jobs.
 
-    When a test was previously classified by a user (not rootcoz-ai),
-    copy that override to the new job so _TC_LATEST_JOIN resolves the
-    user's classification as the effective one.
+    Only direct human overrides (``is_carried_forward = 0``, ``created_by !=
+    AI_SYSTEM_USERNAME``) whose failure error signature matches the new failure
+    under :func:`signatures_match` are carried forward. Failures without any
+    signature hash fail closed. Carried-forward rows are persisted with
+    ``is_carried_forward = 1`` so they never chain across subsequent runs.
 
     Args:
         job_id: The new analysis job ID.
@@ -6544,67 +6631,94 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
     job_name = result_data.get("job_name", "")
     carried = 0
 
-    # Collect all test names from the new job (top-level + children)
-    test_names: list[
-        tuple[str, str, int]
-    ] = []  # (test_name, child_job_name, child_build_number)
-    for f in result_data.get("failures", []):
-        tn = f.get("test_name", "")
-        if tn:
-            test_names.append((tn, "", 0))
-    for child in result_data.get("child_job_analyses", []):
-        child_job = child.get("job_name", "")
-        child_build = child.get("build_number", 0)
-        for f in child.get("failures", []):
-            tn = f.get("test_name", "")
-            if tn:
-                test_names.append((tn, child_job, child_build))
+    failures_to_check: list[tuple[dict[str, Any], str, str, int]] = []
+    for failure, child_job_name, raw_child_build in _iter_all_failures(result_data):
+        if not isinstance(failure, dict):
+            continue
+        tn = failure.get("test_name", "")
+        if not isinstance(tn, str) or not tn or not signature_hashes(failure):
+            continue
+        failures_to_check.append(
+            (failure, tn, child_job_name, _coerce_sqlite_build_number(raw_child_build))
+        )
 
-    if not test_names:
+    if not failures_to_check:
         return 0
 
     async with _connect_db() as db:
-        for test_name, child_job_name, child_build_number in test_names:
-            # Find the most recent user override for this test (from any previous job)
+        for failure, test_name, child_job_name, child_build_number in failures_to_check:
+            # Find candidate direct human overrides for this test and parent job
+            # (newest first; never select carried-forward rows).
             cursor = await db.execute(
-                "SELECT classification, reason, references_info, created_by, "
-                "parent_job_name, child_build_number "
+                "SELECT job_id, job_name, child_build_number, classification, "
+                "reason, references_info, created_by, parent_job_name, "
+                "error_signature, error_signature_v2 "
                 "FROM test_classifications "
                 "WHERE test_name = ? AND job_id != ? AND visible = 1 "
+                "AND is_carried_forward = 0 "
                 "AND created_by != ? "
                 "AND classification != '' "
                 "AND parent_job_name = ? "
-                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                "ORDER BY created_at DESC, id DESC",
                 (test_name, job_id, AI_SYSTEM_USERNAME, job_name),
             )
-            row = await cursor.fetchone()
-            if row is None:
+            matched_row = None
+            for candidate in await cursor.fetchall():
+                if signature_hashes(candidate):
+                    candidate_sig_source: Any = candidate
+                else:
+                    # Legacy unbackfilled row: read-only lookup in failure_history.
+                    cand_child_sql, cand_child_params = _child_scope_sql(
+                        candidate["job_name"] or "",
+                        candidate["child_build_number"] or 0,
+                    )
+                    fh_cursor = await db.execute(
+                        "SELECT error_signature, error_signature_v2 "
+                        "FROM failure_history "
+                        f"WHERE job_id = ? AND test_name = ?{cand_child_sql} "
+                        "ORDER BY analyzed_at DESC, id DESC LIMIT 1",
+                        (candidate["job_id"], test_name, *cand_child_params),
+                    )
+                    candidate_sig_source = await fh_cursor.fetchone()
+                    if candidate_sig_source is None:
+                        continue
+                if signatures_match(candidate_sig_source, failure):
+                    matched_row = candidate
+                    break
+
+            if matched_row is None:
                 continue
 
-            # Copy the user's override to the new job
+            sig_v1 = _signature_field(failure, "error_signature")
+            sig_v2 = _signature_field(failure, "error_signature_v2") or None
+
+            # Copy the user's override to the new job with explicit provenance
             await db.execute(
                 "INSERT INTO test_classifications "
                 "(test_name, job_name, parent_job_name, job_id, classification, "
-                "reason, references_info, created_by, visible, child_build_number) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                "reason, references_info, created_by, visible, child_build_number, "
+                "error_signature, error_signature_v2, is_carried_forward) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 1)",
                 (
                     test_name,
                     child_job_name,
-                    row["parent_job_name"] or job_name,
+                    matched_row["parent_job_name"] or job_name,
                     job_id,
-                    row["classification"],
-                    f"Carried forward from user override{' by ' + row['created_by'] if row['created_by'] else ''}",
-                    row["references_info"] or "",
-                    row["created_by"] or "",
+                    matched_row["classification"],
+                    f"Carried forward from user override{' by ' + matched_row['created_by'] if matched_row['created_by'] else ''}",
+                    matched_row["references_info"] or "",
+                    matched_row["created_by"] or "",
                     child_build_number,
+                    sig_v1,
+                    sig_v2,
                 ),
             )
             carried += 1
             logger.info(
                 "Carried forward user override for %s: %s (by %s) to job %s",
                 test_name,
-                row["classification"],
-                row["created_by"] or "<unattributed>",
+                matched_row["classification"],
+                matched_row["created_by"] or "<unattributed>",
                 job_id,
             )
 
@@ -8648,6 +8762,42 @@ async def _override_failure_field(
         else:
             build_numbers = [child_build_number]
 
+        # Resolve per-(test_name, child_build_number) signatures once so every
+        # sibling in a v2-merged group records its own (v1, v2) signature pair.
+        if group_where:
+            sig_map_cursor = await db.execute(
+                "SELECT test_name, child_build_number, error_signature, error_signature_v2 "
+                "FROM failure_history "
+                f"WHERE job_id = ? AND {group_where}{child_sql} "
+                "ORDER BY analyzed_at DESC, id DESC",
+                (job_id, *group_sig_params, *child_params),
+            )
+        else:
+            sig_map_cursor = await db.execute(
+                "SELECT test_name, child_build_number, error_signature, error_signature_v2 "
+                "FROM failure_history "
+                f"WHERE job_id = ? AND test_name = ?{child_sql} "
+                "ORDER BY analyzed_at DESC, id DESC",
+                (job_id, test_name, *child_params),
+            )
+        sig_map: dict[tuple[str, int], tuple[str, str | None]] = {}
+        for sig_row in await sig_map_cursor.fetchall():
+            sig_map.setdefault(
+                (sig_row["test_name"], sig_row["child_build_number"]),
+                (
+                    _signature_field(sig_row, "error_signature"),
+                    _signature_field(sig_row, "error_signature_v2") or None,
+                ),
+            )
+        fallback_sig: tuple[str, str | None] = (
+            (
+                _signature_field(row, "error_signature"),
+                _signature_field(row, "error_signature_v2") or None,
+            )
+            if row
+            else ("", None)
+        )
+
         # Build classification-specific or pattern-specific INSERT columns.
         if field == "classification":
             extra_cols = "classification, original_classification"
@@ -8666,11 +8816,13 @@ async def _override_failure_field(
                 extra_params = ("", value, original)
 
             for build_num in build_numbers:
+                sig_v1, sig_v2 = sig_map.get((t, build_num), fallback_sig)
                 await db.execute(
                     f"INSERT INTO test_classifications "
                     f"(test_name, job_name, parent_job_name, job_id, {extra_cols}, "
-                    f"reason, created_by, visible, child_build_number) "
-                    f"VALUES (?, ?, ?, ?, {extra_vals}, ?, ?, 1, ?)",
+                    f"reason, created_by, visible, child_build_number, "
+                    f"error_signature, error_signature_v2, is_carried_forward) "
+                    f"VALUES (?, ?, ?, ?, {extra_vals}, ?, ?, 1, ?, ?, ?, 0)",
                     (
                         t,
                         child_job_name,
@@ -8680,6 +8832,8 @@ async def _override_failure_field(
                         reason,
                         username,
                         build_num,
+                        sig_v1,
+                        sig_v2,
                     ),
                 )
 
