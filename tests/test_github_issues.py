@@ -5,6 +5,7 @@ Two questions, two destinations: the code-fix search (``tests_repo_filter`` →
 (``github_duplicate_filter`` → ``ProductBugReport.github_matches``).
 """
 
+import itertools
 import json
 import logging
 import os
@@ -19,11 +20,15 @@ from pi_sidecar_client import AIResult
 from rootcoz.config import Settings
 from rootcoz.github_issues import (
     _CODE_ISSUE_CLASSIFICATIONS,
+    GITHUB_SEARCH_MAX_QUERY_LENGTH,
+    GitHubRateLimitError,
     GitHubSearchError,
     _collect_code_fix_reports,
+    build_github_search_query,
     duplicate_search_blocker,
     enrich_with_github_duplicate_matches,
     enrich_with_tests_repo_matches,
+    github_search_run_scope,
     parse_github_repo_url,
     run_repo_urls,
     search_github_issues,
@@ -1532,3 +1537,933 @@ class TestEnrichWithGithubDuplicateMatches:
         assert "kw-secret" not in query
         assert "repo-secret" not in query
         assert record["scope"] == ["https://github.com/org/allowed-repo"]
+
+
+class TestBuildGitHubSearchQueryLimits:
+    """Tests for 256-char query bounding and owner/repo validation (#706)."""
+
+    def test_enforces_256_char_limit_without_splitting_tokens_or_qualifiers(
+        self,
+    ) -> None:
+        """Long keyword lists are packed at whole-token boundaries within 256 chars."""
+        keywords = [
+            f"descriptive_keyword_token_{i:02d} extra_context_{i:02d}"
+            for i in range(15)
+        ]
+        query = build_github_search_query(keywords, "org", "repo")
+
+        assert query
+        assert len(query) <= GITHUB_SEARCH_MAX_QUERY_LENGTH
+        assert query.endswith(" repo:org/repo is:issue")
+        assert query.count('"') % 2 == 0
+        prefix_tokens = query.removesuffix(" repo:org/repo is:issue").split()
+        all_expected = {tok for kw in keywords for tok in kw.split()}
+        assert prefix_tokens
+        assert all(tok in all_expected for tok in prefix_tokens)
+
+    def test_preserves_balanced_quotes_at_boundary(self) -> None:
+        """A quoted colon token straddling the 256-char limit is omitted cleanly, never sliced."""
+        suffix = " repo:org/repo is:issue"
+        budget = GITHUB_SEARCH_MAX_QUERY_LENGTH - len(suffix)
+        # Fill to 6 chars short of budget so '"status:500"' (12 chars + 1 space) cannot fit.
+        filler_len = budget - 6
+        filler = "a" * filler_len
+        query = build_github_search_query([filler, "status:500"], "org", "repo")
+
+        assert len(query) <= GITHUB_SEARCH_MAX_QUERY_LENGTH
+        assert query == f"{filler}{suffix}"
+        assert query.count('"') == 0
+
+    def test_deduplicates_repeated_tokens_case_insensitively(self) -> None:
+        """Repeated words across keyword phrases are collapsed, preserving first-seen order."""
+        query = build_github_search_query(
+            ["Login timeout error", "ERROR login retry", "Timeout selector"],
+            "org",
+            "repo",
+        )
+        assert query == "Login timeout error retry selector repo:org/repo is:issue"
+
+    def test_skips_single_oversized_token_and_keeps_fitting_tokens(self) -> None:
+        """A single token exceeding budget is skipped so shorter tokens still search."""
+        query = build_github_search_query(
+            ["x" * 300, "timeout", "login"], "org", "repo"
+        )
+        assert query == "timeout login repo:org/repo is:issue"
+        assert len(query) <= GITHUB_SEARCH_MAX_QUERY_LENGTH
+
+    async def test_returns_empty_and_warns_when_no_token_fits(self, caplog) -> None:
+        """When no token fits (or repo qualifier fills the budget), skip with WARNING and 0 HTTP calls."""
+        from tests.conftest import capture_main_logs
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            assert build_github_search_query(["x" * 300], "org", "repo") == ""
+            assert build_github_search_query(["ok"], "a" * 130, "b" * 130) == ""
+            result = await search_github_issues(
+                ["x" * 300], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+            )
+
+        assert result == []
+        mock_cls.assert_not_called()
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        assert "256-char query limit" in logged
+
+    def test_rejects_whitespace_and_control_chars_in_owner_and_repo(
+        self, caplog
+    ) -> None:
+        """Whitespace/qualifier breakout and ANSI/control chars in owner/repo fail closed."""
+        from tests.conftest import capture_main_logs
+
+        with pytest.raises(ValueError, match="Cannot parse"):
+            parse_github_repo_url("https://github.com/org/repo OR org:secret")
+        with pytest.raises(ValueError, match="Cannot parse"):
+            parse_github_repo_url("https://github.com/org/\x1b[31mrepo\r\n")
+
+        with capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"):
+            assert (
+                build_github_search_query(["timeout"], "org", "repo OR org:secret")
+                == ""
+            )
+            assert (
+                build_github_search_query(["timeout"], "org", "\x1b[31mrepo\r\nFORGED")
+                == ""
+            )
+
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        assert "\x1b" not in logged
+        assert "\r" not in logged
+        for record in caplog.records:
+            assert "\n" not in record.getMessage()
+
+
+class TestGitHubSearchRateLimitingAndDiagnostics:
+    """Tests for pacing, Retry-After / X-RateLimit-Reset, short-circuiting, and sanitized logs (#706)."""
+
+    async def test_retries_once_on_short_retry_after_and_succeeds(self, caplog) -> None:
+        """HTTP 429/403 with short Retry-After sleeps once and succeeds on retry."""
+        from tests.conftest import capture_main_logs
+
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_429 = httpx.Response(
+            429,
+            json={"message": "You have exceeded a secondary rate limit"},
+            headers={"Retry-After": "1", "X-RateLimit-Remaining": "25"},
+            request=req,
+        )
+        resp_200 = httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "number": 9,
+                        "title": "Recovered issue",
+                        "body": "desc",
+                        "state": "open",
+                        "html_url": "https://github.com/org/repo/issues/9",
+                    }
+                ]
+            },
+            request=req,
+        )
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=[resp_429, resp_200])
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            candidates = await search_github_issues(
+                ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+            )
+
+        assert len(candidates) == 1
+        assert candidates[0]["number"] == 9
+        assert mock_client.get.await_count == 2
+        mock_sleep.assert_awaited_once_with(1.0)
+        assert "retrying once" in caplog.text
+
+    async def test_retries_once_on_http_date_retry_after(self) -> None:
+        """HTTP-date Retry-After within cap sleeps and retries once."""
+        from datetime import UTC, datetime, timedelta
+        from email.utils import format_datetime
+
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        retry_date = format_datetime(fixed_now + timedelta(seconds=2), usegmt=True)
+        resp_403 = httpx.Response(
+            403,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": retry_date},
+            request=req,
+        )
+        resp_200 = httpx.Response(200, json={"items": []}, request=req)
+
+        with (
+            patch(
+                "rootcoz.github_issues.time.time", return_value=fixed_now.timestamp()
+            ),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=[resp_403, resp_200])
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            result = await search_github_issues(
+                ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+            )
+
+        assert result == []
+        assert mock_client.get.await_count == 2
+        mock_sleep.assert_awaited_once_with(2.0)
+
+    async def test_does_not_retry_when_retry_after_exceeds_cap(self) -> None:
+        """Long Retry-After (>5s) raises GitHubRateLimitError immediately with zero sleep."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_403 = httpx.Response(
+            403,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "60"},
+            request=req,
+        )
+
+        with (
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_403)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with pytest.raises(GitHubRateLimitError, match="403"):
+                await search_github_issues(
+                    ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+                )
+
+        assert mock_client.get.await_count == 1
+        mock_sleep.assert_not_awaited()
+
+    async def test_does_not_loop_when_retry_also_rate_limited(self) -> None:
+        """At most one retry per call even if the second attempt also returns 429."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_429 = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "1"},
+            request=req,
+        )
+
+        with (
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=[resp_429, resp_429])
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with pytest.raises(GitHubRateLimitError, match="429"):
+                await search_github_issues(
+                    ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+                )
+
+        assert mock_client.get.await_count == 2
+        mock_sleep.assert_awaited_once_with(1.0)
+
+    async def test_honors_x_ratelimit_reset_when_remaining_zero(self) -> None:
+        """Short X-RateLimit-Reset retries once; distant X-RateLimit-Reset fails fast."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        now = 1_700_000_000.0
+        resp_short = httpx.Response(
+            403,
+            json={"message": "API rate limit exceeded"},
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(now + 1)),
+            },
+            request=req,
+        )
+        resp_long = httpx.Response(
+            403,
+            json={"message": "API rate limit exceeded"},
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(now + 60)),
+            },
+            request=req,
+        )
+        resp_200 = httpx.Response(200, json={"items": []}, request=req)
+
+        with (
+            patch("rootcoz.github_issues.time.time", return_value=now),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=[resp_short, resp_200])
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            assert (
+                await search_github_issues(
+                    ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+                )
+                == []
+            )
+            assert mock_client.get.await_count == 2
+            mock_sleep.assert_awaited_once_with(1.0)
+
+            mock_sleep.reset_mock()
+            mock_client.get = AsyncMock(return_value=resp_long)
+            with pytest.raises(GitHubRateLimitError, match="403"):
+                await search_github_issues(
+                    ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+                )
+            mock_sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Retry-After": "not-a-date"},
+            {"Retry-After": "9" * 100},
+            {"Retry-After": "-5"},
+            {"Retry-After": "NaN"},
+            {"Retry-After": "inf"},
+            {"Retry-After": "-inf"},
+            {"Retry-After": "1e309"},
+            {"Retry-After": "Mon, 01 Jan 99999 00:00:00 GMT"},
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "NaN"},
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "-10"},
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9" * 100},
+        ],
+    )
+    async def test_malformed_oversized_nonfinite_rate_limit_headers_fail_closed(
+        self, headers: dict[str, str]
+    ) -> None:
+        """Bad Retry-After / X-RateLimit-Reset headers never downgrade GitHubRateLimitError."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp = httpx.Response(
+            429,
+            json={"message": "rate limited"},
+            headers=headers,
+            request=req,
+        )
+
+        with (
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with pytest.raises(GitHubRateLimitError, match="429"):
+                await search_github_issues(
+                    ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+                )
+
+        assert mock_client.get.await_count == 1
+        mock_sleep.assert_not_awaited()
+
+    async def test_non_rate_limit_403_raises_search_error_and_stays_isolated(
+        self, product_bug_with_keywords, settings_with_tests_repo
+    ) -> None:
+        """A permission 403 does not raise GitHubRateLimitError or short-circuit other repos."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_forbidden = httpx.Response(
+            403,
+            json={"message": "Resource not accessible by integration"},
+            headers={"X-RateLimit-Remaining": "29"},
+            request=req,
+        )
+        resp_ok = httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "number": 55,
+                        "title": "Other repo match",
+                        "body": "desc",
+                        "state": "open",
+                        "html_url": "https://github.com/org/repo-b/issues/55",
+                    }
+                ]
+            },
+            request=req,
+        )
+
+        with patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_forbidden)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with pytest.raises(GitHubSearchError) as exc_info:
+                await search_github_issues(
+                    ["login"], "https://github.com/org/repo-a", _TEST_GITHUB_TOKEN
+                )
+            assert not isinstance(exc_info.value, GitHubRateLimitError)
+
+            mock_client.get = AsyncMock(side_effect=[resp_forbidden, resp_ok])
+            with patch(
+                "rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0
+            ):
+                record = await enrich_with_github_duplicate_matches(
+                    [product_bug_with_keywords],
+                    settings_with_tests_repo,
+                    _TEST_GITHUB_TOKEN,
+                    repo_urls=[
+                        "https://github.com/org/repo-a",
+                        "https://github.com/org/repo-b",
+                    ],
+                )
+
+        assert mock_client.get.await_count == 2
+        assert record["searched"] is True
+        assert "1 of 2" in record["reason"]
+        assert (
+            product_bug_with_keywords.analysis.product_bug_report.github_matches[
+                0
+            ].number
+            == 55
+        )
+
+    async def test_multi_repo_search_is_serialized_and_paced(
+        self, product_bug_with_keywords, settings_with_tests_repo
+    ) -> None:
+        """Multi-repo duplicate enrichment runs serially (max_in_flight == 1) with spacing."""
+        import asyncio
+        import time
+
+        in_flight = 0
+        max_in_flight = 0
+        timestamps: list[float] = []
+
+        class _InstrumentedClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc) -> bool:
+                return False
+
+            async def get(self, url, **kwargs):
+                nonlocal in_flight, max_in_flight
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                timestamps.append(time.monotonic())
+                await asyncio.sleep(0.01)
+                in_flight -= 1
+                return httpx.Response(
+                    200, json={"items": []}, request=httpx.Request("GET", url)
+                )
+
+        repos = [f"https://github.com/org/repo-{i}" for i in range(4)]
+        with (
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.05),
+            patch("rootcoz.github_issues.httpx.AsyncClient", _InstrumentedClient),
+        ):
+            record = await enrich_with_github_duplicate_matches(
+                [product_bug_with_keywords],
+                settings_with_tests_repo,
+                _TEST_GITHUB_TOKEN,
+                repo_urls=repos,
+            )
+
+        assert max_in_flight == 1
+        assert len(timestamps) == 4
+        for prev, curr in itertools.pairwise(timestamps):
+            assert curr - prev >= 0.04
+        assert record["searched"] is True
+        assert record["reason"] == ""
+
+    async def test_multi_repo_search_short_circuits_on_rate_limit_without_log_flood(
+        self, product_bug_with_keywords, settings_with_tests_repo, caplog
+    ) -> None:
+        """After a 403 secondary rate limit on repo 2, repos 3-6 never fire or spam logs."""
+        from tests.conftest import capture_main_logs
+
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_ok = httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "number": 12,
+                        "title": "Repo 0 match",
+                        "body": "details",
+                        "state": "open",
+                        "html_url": "https://github.com/org/repo-0/issues/12",
+                    }
+                ]
+            },
+            request=req,
+        )
+        resp_rl = httpx.Response(
+            403,
+            json={"message": "You have exceeded a secondary rate limit"},
+            headers={"Retry-After": "60", "X-RateLimit-Remaining": "28"},
+            request=req,
+        )
+        repos = [f"https://github.com/org/repo-{i}" for i in range(6)]
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=[resp_ok, resp_rl])
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            record = await enrich_with_github_duplicate_matches(
+                [product_bug_with_keywords],
+                settings_with_tests_repo,
+                _TEST_GITHUB_TOKEN,
+                repo_urls=repos,
+            )
+
+        assert mock_client.get.await_count == 2
+        assert record["searched"] is True
+        assert "5 of 6" in record["reason"]
+        matches = product_bug_with_keywords.analysis.product_bug_report.github_matches
+        assert [m.number for m in matches] == [12]
+        # No repeated failure warnings for skipped repos 2..5
+        warning_msgs = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno >= logging.WARNING and r.name == "rootcoz.github_issues"
+        ]
+        assert len(warning_msgs) == 2  # 1 rate-limit warning + 1 short-circuit notice
+        assert not any(
+            "repo-3" in m or "repo-4" in m or "repo-5" in m for m in warning_msgs
+        )
+
+    async def test_cumulative_per_run_rate_limit_wait_budget_prevents_stall(
+        self, product_bug_with_keywords, settings_with_tests_repo
+    ) -> None:
+        """Repeated 5s Retry-After responses across repos stop once the 15s run budget is spent."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_429 = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "5"},
+            request=req,
+        )
+        resp_200 = httpx.Response(200, json={"items": []}, request=req)
+        repos = [f"https://github.com/org/repo-{i}" for i in range(6)]
+        # Repos 0, 1, 2 each sleep 5s (total 15s) and recover; repo 3 exceeds budget -> trips.
+        responses = [
+            resp_429,
+            resp_200,
+            resp_429,
+            resp_200,
+            resp_429,
+            resp_200,
+            resp_429,
+        ]
+
+        with (
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=responses)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            record = await enrich_with_github_duplicate_matches(
+                [product_bug_with_keywords],
+                settings_with_tests_repo,
+                _TEST_GITHUB_TOKEN,
+                repo_urls=repos,
+            )
+
+        slept = sum(call.args[0] for call in mock_sleep.await_args_list)
+        assert slept == 15.0
+        assert (
+            mock_client.get.await_count == 7
+        )  # 3 retried repos (6 calls) + 1 fail-fast call
+        assert record["searched"] is True
+        assert "3 of 6" in record["reason"]
+
+    async def test_proactive_short_circuit_when_200_exhausts_remaining_quota(
+        self, product_bug_with_keywords, settings_with_tests_repo, caplog
+    ) -> None:
+        """HTTP 200 with X-RateLimit-Remaining: 0 and distant reset preserves matches and skips rest."""
+        from tests.conftest import capture_main_logs
+
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        now = 1_700_000_000.0
+        resp_200_exhausted = httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "number": 77,
+                        "title": "Found before quota hit 0",
+                        "body": "desc",
+                        "state": "open",
+                        "html_url": "https://github.com/org/repo-0/issues/77",
+                    }
+                ]
+            },
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(now + 60)),
+            },
+            request=req,
+        )
+        repos = [f"https://github.com/org/repo-{i}" for i in range(4)]
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.time.time", return_value=now),
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_200_exhausted)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            record = await enrich_with_github_duplicate_matches(
+                [product_bug_with_keywords],
+                settings_with_tests_repo,
+                _TEST_GITHUB_TOKEN,
+                repo_urls=repos,
+            )
+
+        assert mock_client.get.await_count == 1
+        assert record["searched"] is True
+        assert "3 of 4" in record["reason"]
+        matches = product_bug_with_keywords.analysis.product_bug_report.github_matches
+        assert [m.number for m in matches] == [77]
+        assert "primary quota exhausted" in caplog.text
+
+    async def test_tests_repo_enrichment_also_short_circuits_multi_keyword_burst(
+        self, settings_with_tests_repo
+    ) -> None:
+        """enrich_with_tests_repo_matches short-circuits remaining keyword sets on 429."""
+        failures = [
+            FailureAnalysis(
+                test_name=f"test_{i}",
+                error="err",
+                analysis=AnalysisDetail(
+                    classification="CODE ISSUE",
+                    details="issue",
+                    code_fix=CodeFix(
+                        file=f"f{i}.py",
+                        line="1",
+                        change="fix",
+                        tests_repo_search_keywords=[f"unique_kw_{i}"],
+                    ),
+                ),
+            )
+            for i in range(4)
+        ]
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_429 = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "60"},
+            request=req,
+        )
+
+        with (
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_429)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            await enrich_with_tests_repo_matches(failures, settings_with_tests_repo)
+
+        assert mock_client.get.await_count == 1
+
+    async def test_failure_log_sanitizes_control_interleaved_tokens_and_headers(
+        self, caplog
+    ) -> None:
+        """WARNING logs include sanitized errors & rate-limit headers with zero secrets or log injection."""
+        from tests.conftest import capture_main_logs
+
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        interleaved_ghp = "ghp_\x00secret1234567890abcdef"  # pragma: allowlist secret
+        interleaved_bearer = "Bearer\x00 my_secret_token_value"
+        errors_payload = [
+            {
+                "resource": "Search",
+                "field": "q",
+                "code": "invalid",
+                "message": "The search query is longer than 256 characters.",
+                "nested": {"ignored": "never-rendered"},
+            },
+            *[{"message": f"extra-{i}"} for i in range(15)],
+        ]
+        resp_422 = httpx.Response(
+            422,
+            json={
+                "message": (
+                    f"Validation Failed {interleaved_ghp} {interleaved_bearer} "
+                    "https://user:urlpass@example.com/p?token=qsecret\r\n"  # pragma: allowlist secret
+                    "\x1b[31mFORGED_LINE"
+                ),
+                "errors": errors_payload,
+            },
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "1700000000",
+                "Retry-After": "60",
+                "Set-Cookie": "session=cookie-secret",
+                "X-Debug-Secret": "header-leaked",  # pragma: allowlist secret
+            },
+            request=req,
+        )
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_422)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with pytest.raises(GitHubSearchError, match="422"):
+                await search_github_issues(
+                    ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+                )
+
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        assert "status=422" in logged
+        assert "Validation Failed" in logged
+        assert "x-ratelimit-remaining=0" in logged
+        assert "x-ratelimit-reset=1700000000" in logged
+        assert "retry-after=60" in logged
+        # Zero credential leakage, zero non-allowlisted headers, zero log injection
+        assert _TEST_GITHUB_TOKEN not in logged
+        assert "secret1234567890abcdef" not in logged
+        assert "my_secret_token_value" not in logged
+        assert "urlpass" not in logged
+        assert "qsecret" not in logged
+        assert "cookie-secret" not in logged
+        assert "header-leaked" not in logged
+        assert "never-rendered" not in logged
+        assert "\x1b" not in logged
+        for record in caplog.records:
+            assert "\n" not in record.getMessage()
+            assert "\r" not in record.getMessage()
+
+    async def test_non_json_error_body_is_never_echoed_to_logs(self, caplog) -> None:
+        """Raw HTML/non-JSON upstream error bodies are never echoed into WARNING logs."""
+        from tests.conftest import capture_main_logs
+
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_502 = httpx.Response(
+            502,
+            text="<html>502 Bad Gateway echoed-raw-secret-body</html>",
+            request=req,
+        )
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_502)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with pytest.raises(GitHubSearchError, match="502"):
+                await search_github_issues(
+                    ["timeout"], "https://github.com/org/repo", _TEST_GITHUB_TOKEN
+                )
+
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        assert "status=502" in logged
+        assert "message=<none>" in logged
+        assert "echoed-raw-secret-body" not in logged
+        assert _TEST_GITHUB_TOKEN not in logged
+
+    async def test_rejects_and_masks_at_token_suffix_in_repo_url_and_query(
+        self, caplog
+    ) -> None:
+        """Repo URLs or slugs carrying ``@<token>`` are rejected and masked in logs (Qodo #710)."""
+        from tests.conftest import capture_main_logs
+
+        token_secret = "tok_repo_suffix_secret_987654"  # pragma: allowlist secret
+        bad_url = f"https://github.com/org/repo@{token_secret}"
+
+        with pytest.raises(ValueError, match="Cannot parse") as exc_info:
+            parse_github_repo_url(bad_url)
+        assert token_secret not in str(exc_info.value)
+        assert "@***" in str(exc_info.value)
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            assert (
+                build_github_search_query(["timeout"], "org", f"repo@{token_secret}")
+                == ""
+            )
+            result = await search_github_issues(
+                ["timeout"], bad_url, _TEST_GITHUB_TOKEN
+            )
+
+        assert result == []
+        mock_cls.assert_not_called()
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        assert token_secret not in logged
+        assert "@***" in logged
+
+    async def test_github_search_run_scope_shares_short_circuit_and_wait_budget_across_phases(
+        self, code_issue_failure, product_bug_with_keywords, settings_with_tests_repo
+    ) -> None:
+        """A rate limit tripped in tests-repo enrichment short-circuits duplicate enrichment in the same run (Qodo #710)."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_429_long = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "60"},
+            request=req,
+        )
+
+        with (
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_429_long)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with github_search_run_scope():
+                await enrich_with_tests_repo_matches(
+                    [code_issue_failure], settings_with_tests_repo
+                )
+                record = await enrich_with_github_duplicate_matches(
+                    [product_bug_with_keywords],
+                    settings_with_tests_repo,
+                    _TEST_GITHUB_TOKEN,
+                    repo_urls=[
+                        "https://github.com/org/repo-a",
+                        "https://github.com/org/repo-b",
+                    ],
+                )
+
+        # Only 1 HTTP call happened in tests-repo enrichment; duplicate enrichment made 0 calls.
+        assert mock_client.get.await_count == 1
+        assert record["searched"] is False
+        assert "all 2" in record["reason"]
+
+        # Verify shared 15s cumulative wait budget across BOTH phases (never 30s).
+        resp_429_5s = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "5"},
+            request=req,
+        )
+        resp_200 = httpx.Response(200, json={"items": []}, request=req)
+        code_failures = [
+            FailureAnalysis(
+                test_name=f"code_{i}",
+                error="err",
+                analysis=AnalysisDetail(
+                    classification="CODE ISSUE",
+                    details="issue",
+                    code_fix=CodeFix(
+                        file=f"f{i}.py",
+                        line="1",
+                        change="fix",
+                        tests_repo_search_keywords=[f"code_kw_{i}"],
+                    ),
+                ),
+            )
+            for i in range(2)
+        ]
+        # Phase 1 consumes 10s (2 retries x 5s); Phase 2 can consume at most 5s (1 retry), then trips.
+        seq = [
+            resp_429_5s,
+            resp_200,
+            resp_429_5s,
+            resp_200,
+            resp_429_5s,
+            resp_200,
+            resp_429_5s,
+        ]
+        with (
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=seq)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with github_search_run_scope():
+                await enrich_with_tests_repo_matches(
+                    code_failures, settings_with_tests_repo
+                )
+                record2 = await enrich_with_github_duplicate_matches(
+                    [product_bug_with_keywords],
+                    settings_with_tests_repo,
+                    _TEST_GITHUB_TOKEN,
+                    repo_urls=[
+                        "https://github.com/org/repo-a",
+                        "https://github.com/org/repo-b",
+                        "https://github.com/org/repo-c",
+                    ],
+                )
+
+        assert sum(c.args[0] for c in mock_sleep.await_args_list) == 15.0
+        assert mock_client.get.await_count == 7
+        assert record2["searched"] is True
+        assert "2 of 3" in record2["reason"]

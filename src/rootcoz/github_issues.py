@@ -14,8 +14,15 @@ same search loop (``issue_matching.run_tracker_search``).
 Mirrors the Jira integration pattern in ``jira.py``.
 """
 
+import asyncio
+import contextvars
+import math
 import re
-from collections.abc import Awaitable, Callable, Sequence
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -23,6 +30,7 @@ import httpx
 from rootcoz import get_child_logger
 from rootcoz.bug_creation import parse_github_repo_url
 from rootcoz.config import Settings, parse_repo_ref
+from rootcoz.feedback import scrub_sensitive_data
 from rootcoz.issue_matching import (
     TrackerSearch,
     TrackerSearchSpec,
@@ -40,10 +48,12 @@ from rootcoz.models import (
     SimilarIssue,
 )
 from rootcoz.url_utils import (
+    has_whitespace_or_control,
     mask_stored_url,
     redact_urls_in_text,
     strip_url_credentials,
 )
+from rootcoz.utils import single_line_diagnostic
 
 logger = get_child_logger(__name__)
 
@@ -158,26 +168,129 @@ def _sanitize_github_search_keyword(keyword: str) -> str:
     return " ".join(safe_tokens)
 
 
-def build_github_search_query(keywords: Sequence[str], owner: str, repo: str) -> str:
-    """Build a scoped, sanitized GitHub Issues search ``q`` parameter.
+# GitHub REST Search API hard limit on the ``q`` query string length.
+GITHUB_SEARCH_MAX_QUERY_LENGTH = 256
 
-    Returns an empty string when no searchable terms remain after sanitization.
+# Cap on upstream error text copied into one WARNING line (shared with main.py).
+UPSTREAM_ERROR_MESSAGE_LIMIT = 300
+
+# Pre-regex bound on untrusted upstream error text and list length so large
+# payloads cannot spend excessive CPU before truncation.
+_GITHUB_PRE_SCRUB_LIMIT = 4096
+_GITHUB_ERROR_ITEMS_LIMIT = 10
+_GITHUB_RATE_LIMIT_HEADER_VALUE_LIMIT = 64
+_GITHUB_RATE_LIMIT_HEADERS = (
+    "x-ratelimit-limit",
+    "x-ratelimit-remaining",
+    "x-ratelimit-reset",
+    "x-ratelimit-resource",
+    "retry-after",
+)
+
+# Per-run pacing and retry bounds for GitHub ``/search/issues`` (30 req/min
+# primary limit; GitHub advises serial requests to avoid secondary bursts).
+_GITHUB_SEARCH_MAX_CONCURRENCY = 1
+_GITHUB_SEARCH_MIN_INTERVAL_SECONDS = 0.25
+_GITHUB_SEARCH_MAX_RETRY_AFTER_SECONDS = 5.0
+_GITHUB_SEARCH_MAX_RUN_RATE_LIMIT_WAIT_SECONDS = 15.0
+
+
+def _format_safe_repo_for_log(owner: str, repo: str) -> str:
+    """Format an ``owner/repo`` pair safely for logs, masking any ``@token`` suffix."""
+    masked = mask_stored_url(f"{owner}/{repo}")
+    return _sanitize_github_diagnostic_text(masked, limit=160) or "<invalid>"
+
+
+def build_github_search_query(keywords: Sequence[str], owner: str, repo: str) -> str:
+    """Build a scoped, sanitized, length-bounded GitHub Issues search ``q``.
+
+    Enforces GitHub's 256-character ``q`` limit at whole-token boundaries
+    without splitting tokens, unbalancing quotes, or mangling the trailing
+    ``repo:<owner>/<repo> is:issue`` qualifiers. Returns an empty string when
+    ``owner``/``repo`` are invalid or no searchable token fits.
     """
-    sanitized_parts = [
-        part for kw in keywords if (part := _sanitize_github_search_keyword(kw))
-    ]
-    if not sanitized_parts:
+    if (
+        not owner
+        or not repo
+        or has_whitespace_or_control(owner)
+        or has_whitespace_or_control(repo)
+        or "@" in owner
+        or "@" in repo
+    ):
+        logger.warning(
+            "GitHub search skipped: invalid owner/repo %s",
+            _format_safe_repo_for_log(str(owner), str(repo)),
+        )
+        return ""
+
+    safe_repo = _format_safe_repo_for_log(owner, repo)
+    suffix = f" repo:{owner}/{repo} is:issue"
+    budget = GITHUB_SEARCH_MAX_QUERY_LENGTH - len(suffix)
+    if budget <= 0:
+        logger.warning(
+            "GitHub search for %s skipped: repo qualifier leaves no budget "
+            "within GitHub's %d-char query limit",
+            safe_repo,
+            GITHUB_SEARCH_MAX_QUERY_LENGTH,
+        )
+        return ""
+
+    deduped_tokens: list[str] = []
+    seen_lower: set[str] = set()
+    for kw in keywords:
+        sanitized = _sanitize_github_search_keyword(kw)
+        if not sanitized:
+            continue
+        for token in sanitized.split():
+            lowered = token.lower()
+            if lowered in seen_lower:
+                continue
+            seen_lower.add(lowered)
+            deduped_tokens.append(token)
+
+    if not deduped_tokens:
         non_empty_count = sum(1 for kw in keywords if kw and kw.strip())
         if non_empty_count:
             logger.warning(
-                "GitHub search for %s/%s skipped: all %d keyword(s) were "
+                "GitHub search for %s skipped: all %d keyword(s) were "
                 "removed by search-query sanitization",
-                owner,
-                repo,
+                safe_repo,
                 non_empty_count,
             )
         return ""
-    return f"{' '.join(sanitized_parts)} repo:{owner}/{repo} is:issue"
+
+    selected: list[str] = []
+    used = 0
+    for token in deduped_tokens:
+        if len(token) > budget:
+            # A single token longer than the whole budget cannot fit without
+            # mid-token slicing; skip it so shorter tokens can still be used.
+            continue
+        needed = len(token) if not selected else len(token) + 1
+        if used + needed > budget:
+            break
+        selected.append(token)
+        used += needed
+
+    if not selected:
+        logger.warning(
+            "GitHub search for %s skipped: no sanitized keyword token fits "
+            "within GitHub's %d-char query limit",
+            safe_repo,
+            GITHUB_SEARCH_MAX_QUERY_LENGTH,
+        )
+        return ""
+
+    query = f"{' '.join(selected)}{suffix}"
+    if len(selected) < len(deduped_tokens):
+        logger.debug(
+            "Trimmed GitHub search query for %s to %d chars (%d of %d unique token(s) kept)",
+            safe_repo,
+            len(query),
+            len(selected),
+            len(deduped_tokens),
+        )
+    return query
 
 
 # AI token-tracking label for each question, kept distinct so spend per
@@ -194,11 +307,303 @@ class GitHubSearchError(RuntimeError):
     """
 
 
+class GitHubRateLimitError(GitHubSearchError):
+    """GitHub Search API primary or secondary rate limit reached."""
+
+
+def _sanitize_github_diagnostic_text(text: str, *, limit: int) -> str:
+    """Normalize remote text before scrubbing secrets and capping length.
+
+    ``single_line_diagnostic`` runs first so control-byte-interleaved tokens
+    (such as ``ghp_\\x00...`` or ``Bearer\\x00 ...``) cannot bypass secret
+    scrubbing and reassemble verbatim afterwards.
+    """
+    if not text:
+        return ""
+    normalized = single_line_diagnostic(text[:_GITHUB_PRE_SCRUB_LIMIT])
+    if not normalized:
+        return ""
+    return scrub_sensitive_data(redact_urls_in_text(normalized))[:limit]
+
+
+def _extract_github_error_message(response: httpx.Response) -> str:
+    """Extract sanitized scalar error details from a GitHub JSON response.
+
+    Never reads raw ``response.text`` for logging so non-JSON outage pages or
+    echoed request data cannot leak into logs.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+
+    parts: list[str] = []
+    for key in ("message", "documentation_url"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        for item in errors[:_GITHUB_ERROR_ITEMS_LIMIT]:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                item_parts = [
+                    val.strip()
+                    for field in ("resource", "field", "code", "message")
+                    if isinstance((val := item.get(field)), str) and val.strip()
+                ]
+                if item_parts:
+                    parts.append(" ".join(item_parts))
+
+    if not parts:
+        return ""
+    return _sanitize_github_diagnostic_text(
+        " ".join(parts), limit=UPSTREAM_ERROR_MESSAGE_LIMIT
+    )
+
+
+def _extract_rate_limit_headers(response: httpx.Response) -> dict[str, str]:
+    """Extract sanitized values for allowlisted GitHub rate-limit headers only."""
+    headers: dict[str, str] = {}
+    for key in _GITHUB_RATE_LIMIT_HEADERS:
+        raw = response.headers.get(key)
+        if raw is None:
+            continue
+        clean = _sanitize_github_diagnostic_text(
+            raw, limit=_GITHUB_RATE_LIMIT_HEADER_VALUE_LIMIT
+        )
+        if clean:
+            headers[key] = clean
+    return headers
+
+
+def format_github_response_diagnostic(response: httpx.Response) -> str:
+    """Format status, sanitized error message, and rate-limit headers for logs."""
+    message = _extract_github_error_message(response) or "<none>"
+    rl_headers = _extract_rate_limit_headers(response)
+    headers_text = (
+        ", ".join(f"{k}={v}" for k, v in rl_headers.items()) if rl_headers else "none"
+    )
+    return f"status={response.status_code} message={message} headers={headers_text}"
+
+
+def is_github_rate_limited(response: httpx.Response) -> bool:
+    """Return True if *response* indicates a GitHub primary or secondary rate limit."""
+    if response.status_code == 429:
+        return True
+    if response.status_code != 403:
+        return False
+    if (response.headers.get("retry-after") or "").strip():
+        return True
+    if (response.headers.get("x-ratelimit-remaining") or "").strip() == "0":
+        return True
+    lowered = response.text.lower()
+    return "rate limit" in lowered or "abuse detection" in lowered
+
+
+def _parse_retry_after_seconds(value: str | None, *, now: float) -> float | None:
+    """Parse a ``Retry-After`` header (seconds or HTTP-date) fail-closed."""
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw or len(raw) > _GITHUB_RATE_LIMIT_HEADER_VALUE_LIMIT:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        pass
+    else:
+        if not math.isfinite(seconds) or seconds < 0.0:
+            return None
+        return seconds
+
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        ts = dt.timestamp()
+    except TypeError, ValueError, OverflowError, IndexError, OSError:
+        return None
+    if not math.isfinite(ts):
+        return None
+    return max(0.0, ts - now)
+
+
+def _parse_ratelimit_reset_seconds(value: str | None, *, now: float) -> float | None:
+    """Parse an ``X-RateLimit-Reset`` Unix epoch header into wait seconds."""
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw or len(raw) > _GITHUB_RATE_LIMIT_HEADER_VALUE_LIMIT:
+        return None
+    try:
+        reset_epoch = float(raw)
+    except TypeError, ValueError, OverflowError:
+        return None
+    if not math.isfinite(reset_epoch) or reset_epoch <= 0.0:
+        return None
+    return max(0.0, reset_epoch - now)
+
+
+class _GitHubSearchLimiter:
+    """Per-run concurrency, pacing, retry-wait budget, and short-circuit coordinator."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrency: int | None = None,
+        min_interval: float | None = None,
+        max_retry_after: float | None = None,
+        max_run_rate_limit_wait: float | None = None,
+    ) -> None:
+        self._semaphore = asyncio.Semaphore(
+            _GITHUB_SEARCH_MAX_CONCURRENCY
+            if max_concurrency is None
+            else max_concurrency
+        )
+        self._pace_lock = asyncio.Lock()
+        self._min_interval = (
+            _GITHUB_SEARCH_MIN_INTERVAL_SECONDS
+            if min_interval is None
+            else min_interval
+        )
+        self._max_retry_after = (
+            _GITHUB_SEARCH_MAX_RETRY_AFTER_SECONDS
+            if max_retry_after is None
+            else max_retry_after
+        )
+        self._max_run_rate_limit_wait = (
+            _GITHUB_SEARCH_MAX_RUN_RATE_LIMIT_WAIT_SECONDS
+            if max_run_rate_limit_wait is None
+            else max_run_rate_limit_wait
+        )
+        self._next_allowed_at: float | None = None
+        self._rate_limit_wait_used: float = 0.0
+        self._short_circuit_reason: str = ""
+
+    @property
+    def is_short_circuited(self) -> bool:
+        return bool(self._short_circuit_reason)
+
+    @property
+    def short_circuit_reason(self) -> str:
+        return self._short_circuit_reason
+
+    def trip(self, reason: str) -> bool:
+        """Mark the run short-circuited; returns True on the first transition only."""
+        if self._short_circuit_reason:
+            return False
+        self._short_circuit_reason = reason
+        return True
+
+    def reserve_rate_limit_wait(self, wait_seconds: float) -> bool:
+        """Reserve *wait_seconds* from both single-wait and per-run budgets."""
+        if not math.isfinite(wait_seconds) or wait_seconds < 0.0:
+            return False
+        if wait_seconds > self._max_retry_after:
+            return False
+        if self._rate_limit_wait_used + wait_seconds > self._max_run_rate_limit_wait:
+            return False
+        self._rate_limit_wait_used += wait_seconds
+        return True
+
+    def defer_until(self, wait_seconds: float) -> None:
+        """Push the next allowed dispatch time out by *wait_seconds*."""
+        target = time.monotonic() + max(0.0, wait_seconds)
+        if self._next_allowed_at is None or target > self._next_allowed_at:
+            self._next_allowed_at = target
+
+    def observe_success(self, response: httpx.Response) -> None:
+        """React proactively when HTTP 200 reports ``X-RateLimit-Remaining: 0``."""
+        if (response.headers.get("x-ratelimit-remaining") or "").strip() != "0":
+            return
+        wait = _parse_ratelimit_reset_seconds(
+            response.headers.get("x-ratelimit-reset"), now=time.time()
+        )
+        if wait is not None and self.reserve_rate_limit_wait(wait):
+            self.defer_until(wait)
+            return
+        reason = "GitHub search primary rate limit exhausted (X-RateLimit-Remaining: 0)"
+        if self.trip(reason):
+            logger.warning(
+                "GitHub search primary quota exhausted (%s); short-circuiting "
+                "remaining searches in this run",
+                format_github_response_diagnostic(response),
+            )
+
+    async def wait_turn(self) -> None:
+        """Pace consecutive HTTP requests within the run."""
+        async with self._pace_lock:
+            now = time.monotonic()
+            if self._next_allowed_at is not None and self._next_allowed_at > now:
+                delay = self._next_allowed_at - now
+                self._next_allowed_at = self._next_allowed_at + self._min_interval
+            else:
+                delay = 0.0
+                self._next_allowed_at = now + self._min_interval
+        if delay > 0.0:
+            await asyncio.sleep(delay)
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        async with self._semaphore:
+            yield
+
+    @contextmanager
+    def activate(self) -> Iterator[None]:
+        token = _ACTIVE_GITHUB_SEARCH_LIMITER.set(self)
+        try:
+            yield
+        finally:
+            _ACTIVE_GITHUB_SEARCH_LIMITER.reset(token)
+
+
+_ACTIVE_GITHUB_SEARCH_LIMITER: contextvars.ContextVar[_GitHubSearchLimiter | None] = (
+    contextvars.ContextVar("_ACTIVE_GITHUB_SEARCH_LIMITER", default=None)
+)
+
+
+@contextmanager
+def github_search_run_scope() -> Iterator[None]:
+    """Share one GitHub search limiter across all enrichment steps in a run.
+
+    Wrapping both ``enrich_with_tests_repo_matches`` and
+    ``enrich_with_github_duplicate_matches`` in this scope preserves serial
+    pacing, the cumulative 15-second rate-limit wait budget, and any tripped
+    short-circuit across the entire analysis run instead of resetting them
+    between phases.
+    """
+    with _active_or_new_github_search_limiter():
+        yield
+
+
+@contextmanager
+def _active_or_new_github_search_limiter() -> Iterator[_GitHubSearchLimiter]:
+    """Reuse an outer run's active limiter if present, else scope a fresh one."""
+    existing = _ACTIVE_GITHUB_SEARCH_LIMITER.get()
+    if existing is not None:
+        yield existing
+        return
+    limiter = _GitHubSearchLimiter()
+    with limiter.activate():
+        yield limiter
+
+
 async def search_github_issues(
     keywords: list[str],
     repo_url: str,
     github_token: str = "",
     max_results: int = 10,
+    *,
+    timeout: float = 15.0,
+    sort: str | None = "updated",
+    order: str | None = "desc",
 ) -> list[dict[str, Any]]:
     """Search GitHub Issues API for issues matching the given keywords.
 
@@ -207,14 +612,18 @@ async def search_github_issues(
         repo_url: GitHub repository URL (e.g. https://github.com/owner/repo).
         github_token: Optional GitHub token for authenticated requests.
         max_results: Maximum number of results to return.
+        timeout: HTTP timeout in seconds.
+        sort: Optional GitHub search ``sort`` parameter (omit when ``None``).
+        order: Optional GitHub search ``order`` parameter (omit when ``None``).
 
     Returns:
         List of candidate dicts with key, title, description, status, url.
         Empty list when there is nothing to search (no keywords, unparseable
-        repository URL).
+        repository URL, or no searchable token fits within 256 chars).
 
     Raises:
-        GitHubSearchError: On a transport error or a non-200 response.
+        GitHubRateLimitError: On an unrecovered 403/429 rate limit.
+        GitHubSearchError: On a transport error or other non-200 response.
     """
     if not keywords:
         return []
@@ -232,45 +641,115 @@ async def search_github_issues(
     if not search_query:
         return []
 
+    safe_repo = _format_safe_repo_for_log(owner, repo)
     headers: dict[str, str] = {"Accept": "application/vnd.github.v3+json"}
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
 
+    params: dict[str, Any] = {
+        "q": search_query,
+        "per_page": max_results,
+    }
+    if sort:
+        params["sort"] = sort
+    if order:
+        params["order"] = order
+
+    limiter = _ACTIVE_GITHUB_SEARCH_LIMITER.get()
+
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(
-                "https://api.github.com/search/issues",
-                params={
-                    "q": search_query,
-                    "per_page": max_results,
-                    "sort": "updated",
-                    "order": "desc",
-                },
-                headers=headers,
-            )
-            if resp.status_code != 200:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for attempt in (0, 1):
+                if limiter is not None:
+                    if limiter.is_short_circuited:
+                        raise GitHubRateLimitError(limiter.short_circuit_reason)
+                    await limiter.wait_turn()
+                    if limiter.is_short_circuited:
+                        raise GitHubRateLimitError(limiter.short_circuit_reason)
+
+                resp = await client.get(
+                    "https://api.github.com/search/issues",
+                    params=params,
+                    headers=headers,
+                )
+                if resp.status_code == 200:
+                    if limiter is not None:
+                        limiter.observe_success(resp)
+                    data = resp.json()
+                    candidates: list[dict[str, Any]] = []
+                    for item in data.get("items", []):
+                        candidates.append(
+                            {
+                                "key": str(item["number"]),
+                                "title": item.get("title", ""),
+                                "summary": item.get("title", ""),
+                                "description": item.get("body", "") or "",
+                                "status": item.get("state", ""),
+                                "url": item.get("html_url", ""),
+                                "number": item["number"],
+                            }
+                        )
+                    return candidates
+
+                diagnostic = format_github_response_diagnostic(resp)
+                if is_github_rate_limited(resp):
+                    now = time.time()
+                    wait = _parse_retry_after_seconds(
+                        resp.headers.get("retry-after"), now=now
+                    )
+                    if (
+                        wait is None
+                        and (resp.headers.get("x-ratelimit-remaining") or "").strip()
+                        == "0"
+                    ):
+                        wait = _parse_ratelimit_reset_seconds(
+                            resp.headers.get("x-ratelimit-reset"), now=now
+                        )
+                    can_retry = (
+                        attempt == 0
+                        and wait is not None
+                        and (
+                            limiter.reserve_rate_limit_wait(wait)
+                            if limiter is not None
+                            else wait <= _GITHUB_SEARCH_MAX_RETRY_AFTER_SECONDS
+                        )
+                    )
+                    if can_retry and wait is not None:
+                        logger.warning(
+                            "GitHub Issues search rate-limited for %s (%s); "
+                            "retrying once after %.2fs",
+                            safe_repo,
+                            diagnostic,
+                            wait,
+                        )
+                        await asyncio.sleep(wait)
+                        continue
+
+                    logger.warning(
+                        "GitHub Issues search rate-limited for %s (%s)",
+                        safe_repo,
+                        diagnostic,
+                    )
+                    raise GitHubRateLimitError(
+                        f"GitHub Issues search returned status {resp.status_code} "
+                        "(rate limited)"
+                    )
+
+                logger.warning(
+                    "GitHub Issues search failed for %s (%s)",
+                    safe_repo,
+                    diagnostic,
+                )
                 raise GitHubSearchError(
                     f"GitHub Issues search returned status {resp.status_code}"
                 )
-            data = resp.json()
-            candidates: list[dict[str, Any]] = []
-            for item in data.get("items", []):
-                candidates.append(
-                    {
-                        "key": str(item["number"]),
-                        "title": item.get("title", ""),
-                        "summary": item.get("title", ""),
-                        "description": item.get("body", "") or "",
-                        "status": item.get("state", ""),
-                        "url": item.get("html_url", ""),
-                        "number": item["number"],
-                    }
-                )
-            return candidates
     except GitHubSearchError:
         raise
     except Exception as exc:
         raise GitHubSearchError("GitHub Issues search failed") from exc
+
+    # Unreachable: the 2-iteration loop either returns or raises.
+    raise GitHubSearchError("GitHub Issues search exhausted retries")
 
 
 def run_repo_urls(
@@ -484,6 +963,37 @@ def _code_fix_bug_context(pair: tuple[FailureAnalysis, CodeFix]) -> tuple[str, s
     )
 
 
+def _make_paced_github_search(
+    github_token: str,
+    limiter: _GitHubSearchLimiter,
+) -> Callable[[tuple[str, ...], str], Awaitable[list[dict[str, Any]] | None]]:
+    """Build the paced, short-circuiting ``search_one`` callback for a run."""
+
+    async def _search_one(
+        keywords: tuple[str, ...], target: str
+    ) -> list[dict[str, Any]] | None:
+        async with limiter.slot():
+            if limiter.is_short_circuited:
+                logger.debug(
+                    "Skipping GitHub search for %s: %s",
+                    mask_stored_url(target),
+                    limiter.short_circuit_reason,
+                )
+                return None
+            try:
+                return await search_github_issues(list(keywords), target, github_token)
+            except GitHubRateLimitError as exc:
+                if limiter.trip(str(exc)):
+                    logger.warning(
+                        "GitHub search rate limit hit; short-circuiting "
+                        "remaining searches in this run (%s)",
+                        exc,
+                    )
+                return None
+
+    return _search_one
+
+
 async def enrich_with_tests_repo_matches(
     failures: Sequence[FailureAnalysis],
     settings: Settings,
@@ -537,45 +1047,42 @@ async def enrich_with_tests_repo_matches(
         len(code_fix_pairs),
     )
 
-    async def _search_one(
-        keywords: tuple[str, ...], target: str
-    ) -> list[dict[str, Any]] | None:
-        return await search_github_issues(list(keywords), target, github_token)
-
     def _attach(
         pair: tuple[FailureAnalysis, CodeFix], matches: list[SimilarIssue]
     ) -> None:
         pair[1].tests_repo_matches = matches
 
     repo_url = strip_url_credentials(str(tests_repo_url))
-    spec = TrackerSearchSpec(
-        label="GitHub tests-repo search",
-        search_label="GitHub issue search(es)",
-        filter_label="GitHub relevance filter",
-        scope=[repo_url],
-        search_targets=(repo_url,),
-        search_one=_search_one,
-        namespace=_namespace_candidates,
-        bug_context=_code_fix_bug_context,
-        filter_matches=(
-            _github_filter(
-                _CODE_FIX_CALL_TYPE,
-                ai_provider,
-                ai_model,
-                settings.ai_call_timeout,
-                job_id,
-            )
-            if ai_provider and ai_model
-            else None
-        ),
-        all_matches=_to_similar_issues,
-        attach=_attach,
+    filter_matches = (
+        _github_filter(
+            _CODE_FIX_CALL_TYPE,
+            ai_provider,
+            ai_model,
+            settings.ai_call_timeout,
+            job_id,
+        )
+        if ai_provider and ai_model
+        else None
     )
 
     try:
         # This search answers the code-fix question, so its record is not one
         # of the two the caller stamps on the result.
-        await run_tracker_search(keyword_to_pairs, spec, job_id=job_id)
+        with _active_or_new_github_search_limiter() as limiter:
+            spec = TrackerSearchSpec(
+                label="GitHub tests-repo search",
+                search_label="GitHub issue search(es)",
+                filter_label="GitHub relevance filter",
+                scope=[repo_url],
+                search_targets=(repo_url,),
+                search_one=_make_paced_github_search(github_token, limiter),
+                namespace=_namespace_candidates,
+                bug_context=_code_fix_bug_context,
+                filter_matches=filter_matches,
+                all_matches=_to_similar_issues,
+                attach=_attach,
+            )
+            await run_tracker_search(keyword_to_pairs, spec, job_id=job_id)
     except Exception:
         logger.exception("GitHub Issues enrichment failed unexpectedly")
 
@@ -593,9 +1100,9 @@ async def enrich_with_github_duplicate_matches(
 
     Collects ``PRODUCT BUG`` failures carrying ``jira_search_keywords`` (the
     same population and the same tracker-neutral terms the Jira search uses),
-    searches every repository in ``repo_urls`` in parallel, filters with the
-    shared AI relevance step and attaches the survivors to
-    ``ProductBugReport.github_matches``.
+    searches every repository in ``repo_urls`` with per-run pacing and
+    rate-limit short-circuiting, filters with the shared AI relevance step, and
+    attaches the survivors to ``ProductBugReport.github_matches``.
 
     Never raises: a broken tracker is recorded in the returned
     :class:`~rootcoz.issue_matching.TrackerSearch`, never propagated.
@@ -634,40 +1141,37 @@ async def enrich_with_github_duplicate_matches(
         job_id,
     )
 
-    async def _search_one(
-        keywords: tuple[str, ...], target: str
-    ) -> list[dict[str, Any]] | None:
-        return await search_github_issues(list(keywords), target, github_token)
-
     def _attach(report: ProductBugReport, matches: list[SimilarIssue]) -> None:
         report.github_matches = matches
 
-    spec = TrackerSearchSpec(
-        label="GitHub duplicate search",
-        search_label="GitHub issue search(es)",
-        filter_label="GitHub relevance filter",
-        scope=scope,
-        search_targets=scope,
-        search_one=_search_one,
-        namespace=_namespace_candidates,
-        bug_context=lambda report: (report.title, report.description),
-        filter_matches=(
-            _github_filter(
-                _DUPLICATE_CALL_TYPE,
-                ai_provider,
-                ai_model,
-                settings.ai_call_timeout,
-                job_id,
-            )
-            if ai_provider and ai_model
-            else None
-        ),
-        all_matches=_to_similar_issues,
-        attach=_attach,
+    filter_matches = (
+        _github_filter(
+            _DUPLICATE_CALL_TYPE,
+            ai_provider,
+            ai_model,
+            settings.ai_call_timeout,
+            job_id,
+        )
+        if ai_provider and ai_model
+        else None
     )
 
     try:
-        return await run_tracker_search(keyword_to_reports, spec, job_id=job_id)
+        with _active_or_new_github_search_limiter() as limiter:
+            spec = TrackerSearchSpec(
+                label="GitHub duplicate search",
+                search_label="GitHub issue search(es)",
+                filter_label="GitHub relevance filter",
+                scope=scope,
+                search_targets=scope,
+                search_one=_make_paced_github_search(github_token, limiter),
+                namespace=_namespace_candidates,
+                bug_context=lambda report: (report.title, report.description),
+                filter_matches=filter_matches,
+                all_matches=_to_similar_issues,
+                attach=_attach,
+            )
+            return await run_tracker_search(keyword_to_reports, spec, job_id=job_id)
     except Exception:
         logger.exception("GitHub duplicate enrichment failed unexpectedly")
         return tracker_search(

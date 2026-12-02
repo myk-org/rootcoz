@@ -35,7 +35,11 @@ from rootcoz.models import (
     FailureAnalysis,
     ProductBugReport,
 )
-from rootcoz.url_utils import mask_stored_url, strip_url_credentials
+from rootcoz.url_utils import (
+    has_whitespace_or_control,
+    mask_stored_url,
+    strip_url_credentials,
+)
 
 logger = get_child_logger(__name__)
 
@@ -590,7 +594,17 @@ def parse_github_repo_url(repo_url: str) -> tuple[str, str]:
         raise ValueError(
             f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
         )
-    return match.group(1), match.group(2)
+    owner, repo = match.group(1), match.group(2)
+    if (
+        has_whitespace_or_control(owner)
+        or has_whitespace_or_control(repo)
+        or "@" in owner
+        or "@" in repo
+    ):
+        raise ValueError(
+            f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
+        )
+    return owner, repo
 
 
 async def search_github_duplicates(
@@ -600,54 +614,37 @@ async def search_github_duplicates(
 ) -> list[dict[str, Any]]:
     """Search GitHub for similar issues by title keywords.
 
+    Delegates to :func:`rootcoz.github_issues.search_github_issues` so query
+    bounding, rate-limit retries, and sanitized error logging live in one place.
     Returns list of dicts with number, title, url, status keys.
     Swallows all errors and returns [].
     """
+    from rootcoz.github_issues import GitHubSearchError, search_github_issues
+
     try:
-        owner, repo = parse_github_repo_url(repo_url)
-    except ValueError:
-        logger.warning(
-            "Could not parse GitHub repo URL for duplicate search: %s",
-            mask_stored_url(str(repo_url).strip()),
+        candidates = await search_github_issues(
+            [title],
+            repo_url,
+            github_token=github_token,
+            max_results=5,
+            timeout=10.0,
+            sort=None,
+            order=None,
         )
+    except GitHubSearchError:
         return []
-
-    from rootcoz.github_issues import build_github_search_query
-
-    search_query = build_github_search_query([title], owner, repo)
-    if not search_query:
-        return []
-
-    headers: dict[str, str] = {"Accept": "application/vnd.github.v3+json"}
-    if github_token:
-        headers["Authorization"] = f"Bearer {github_token}"
-
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(
-                "https://api.github.com/search/issues",
-                params={
-                    "q": search_query,
-                    "per_page": 5,
-                },
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                logger.debug("GitHub search returned status %d", resp.status_code)
-                return []
-            data = resp.json()
-            return [
-                {
-                    "number": item["number"],
-                    "title": item["title"],
-                    "url": item["html_url"],
-                    "status": item.get("state", ""),
-                }
-                for item in data.get("items", [])[:5]
-            ]
     except Exception:
         logger.debug("GitHub duplicate search failed", exc_info=True)
         return []
+    return [
+        {
+            "number": item["number"],
+            "title": item["title"],
+            "url": item["url"],
+            "status": item["status"],
+        }
+        for item in candidates[:5]
+    ]
 
 
 async def search_jira_duplicates(

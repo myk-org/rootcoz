@@ -216,9 +216,13 @@ from rootcoz.feedback import (
     scrub_sensitive_data,
 )
 from rootcoz.github_issues import (
+    UPSTREAM_ERROR_MESSAGE_LIMIT,
     duplicate_search_blocker,
     enrich_with_github_duplicate_matches,
     enrich_with_tests_repo_matches,
+    format_github_response_diagnostic,
+    github_search_run_scope,
+    is_github_rate_limited,
     run_repo_urls,
 )
 from rootcoz.health_monitor import run_health_monitor
@@ -7100,25 +7104,26 @@ async def _process_ci_source_analysis(
                     requested_enable_jira=body.enable_jira,
                     deployment=deployment,
                 )
-                if merged.tests_repo_url or tests_repo_url:
-                    await _enrich_result_with_tests_repo_matches(
+                with github_search_run_scope():
+                    if merged.tests_repo_url or tests_repo_url:
+                        await _enrich_result_with_tests_repo_matches(
+                            child_job_analyses,
+                            merged,
+                            ai_provider,
+                            ai_model,
+                            job_id=job_id,
+                            tests_repo_url=tests_repo_url,
+                        )
+                    github_record = await _enrich_result_with_github_duplicates(
                         child_job_analyses,
                         merged,
+                        deployment,
                         ai_provider,
                         ai_model,
                         job_id=job_id,
-                        tests_repo_url=tests_repo_url,
+                        tests_repo_url=resolve_tests_repo_url(body, merged),
+                        additional_repos=additional_repos_list,
                     )
-                github_record = await _enrich_result_with_github_duplicates(
-                    child_job_analyses,
-                    merged,
-                    deployment,
-                    ai_provider,
-                    ai_model,
-                    job_id=job_id,
-                    tests_repo_url=resolve_tests_repo_url(body, merged),
-                    additional_repos=additional_repos_list,
-                )
 
                 analysis_result = FailureAnalysisResult(
                     job_id=job_id,
@@ -7271,31 +7276,35 @@ async def _process_ci_source_analysis(
             deployment=deployment,
         )
 
-        # Enrich with tests repo matches
-        logger.debug(
-            f"Enriching with tests repo matches (tests_repo_url={redact_url(str(tests_repo_url or ''))})"
-        )
-        if merged.tests_repo_url or tests_repo_url:
-            await _enrich_result_with_tests_repo_matches(
+        # Share one GitHub search limiter across tests-repo and duplicate
+        # enrichment so pacing, the 15s wait budget, and rate-limit
+        # short-circuiting carry across both phases of the run.
+        with github_search_run_scope():
+            # Enrich with tests repo matches
+            logger.debug(
+                f"Enriching with tests repo matches (tests_repo_url={redact_url(str(tests_repo_url or ''))})"
+            )
+            if merged.tests_repo_url or tests_repo_url:
+                await _enrich_result_with_tests_repo_matches(
+                    enrich_targets,
+                    merged,
+                    ai_provider,
+                    ai_model,
+                    job_id=job_id,
+                    tests_repo_url=tests_repo_url,
+                )
+
+            # Enrich with already-filed GitHub issues over the run's repositories
+            github_record = await _enrich_result_with_github_duplicates(
                 enrich_targets,
                 merged,
+                deployment,
                 ai_provider,
                 ai_model,
                 job_id=job_id,
-                tests_repo_url=tests_repo_url,
+                tests_repo_url=resolve_tests_repo_url(body, merged),
+                additional_repos=additional_repos_list,
             )
-
-        # Enrich with already-filed GitHub issues over the run's repositories
-        github_record = await _enrich_result_with_github_duplicates(
-            enrich_targets,
-            merged,
-            deployment,
-            ai_provider,
-            ai_model,
-            job_id=job_id,
-            tests_repo_url=resolve_tests_repo_url(body, merged),
-            additional_repos=additional_repos_list,
-        )
 
         # Build enriched XML if applicable (FileSource exposes raw_xml)
         enriched_xml = None
@@ -23389,23 +23398,15 @@ async def preview_feedback(
         ai_username.reset(token)
 
 
-# Cap on the tracker error text copied into one WARNING line. GitHub's
-# ``message`` plus ``documentation_url`` fit comfortably; Jira can return an
-# ``errorMessages`` list long enough to flood the log, so its tail is dropped
-# on purpose — the upstream status leads the same line and is what an outage
-# investigation actually needs.
-_UPSTREAM_MESSAGE_LIMIT = 300
-
-
 def _upstream_error_message(response: httpx.Response) -> str:
-    """The tracker's own error text, parsed defensively.
+    """Jira's own error text, parsed defensively.
 
-    Only GitHub's ``message``/``documentation_url`` and Jira's
-    ``errorMessages`` are read and the result is capped at
-    ``_UPSTREAM_MESSAGE_LIMIT``: the response text is never logged (it can echo
-    the request) and neither is the request itself, so no token can reach the
-    log. Control characters are stripped too, so a newline in the tracker's own
-    text cannot start a forged record inside the WARNING line that carries it.
+    Only Jira's ``message`` and ``errorMessages`` are read and the result is
+    capped at ``UPSTREAM_ERROR_MESSAGE_LIMIT``: the raw response text is never
+    logged (it can echo the request) and neither is the request itself, so no
+    token can reach the log. Control characters are stripped too, so a newline
+    in the tracker's own text cannot start a forged record inside the WARNING
+    line that carries it.
     """
     try:
         payload = response.json()
@@ -23413,15 +23414,18 @@ def _upstream_error_message(response: httpx.Response) -> str:
         return ""
     if not isinstance(payload, dict):
         return ""
-    parts = [
-        str(payload[key]).strip()
-        for key in ("message", "documentation_url")
-        if str(payload.get(key) or "").strip()
-    ]
+    parts: list[str] = []
+    message = payload.get("message")
+    if isinstance(message, str) and message.strip():
+        parts.append(message.strip())
     error_messages = payload.get("errorMessages")
     if isinstance(error_messages, list):
-        parts.extend(str(item).strip() for item in error_messages if str(item).strip())
-    return _sanitize_control_chars(" ".join(parts))[:_UPSTREAM_MESSAGE_LIMIT]
+        parts.extend(
+            item.strip()
+            for item in error_messages
+            if isinstance(item, str) and item.strip()
+        )
+    return _sanitize_control_chars(" ".join(parts))[:UPSTREAM_ERROR_MESSAGE_LIMIT]
 
 
 def _upstream_status(exc: BaseException) -> int | None:
@@ -23470,17 +23474,10 @@ def _github_issue_refusal(
     if isinstance(exc, httpx.HTTPStatusError):
         response = exc.response
         logger.warning(
-            "GitHub refused the issue creation: status=%s message=%s",
-            response.status_code,
-            _upstream_error_message(response) or "<none>",
+            "GitHub refused the issue creation: %s",
+            format_github_response_diagnostic(response),
         )
-        if response.status_code == 429 or (
-            response.status_code == 403
-            and (
-                response.headers.get("x-ratelimit-remaining") == "0"
-                or "rate limit" in response.text.lower()
-            )
-        ):
+        if is_github_rate_limited(response):
             # A new token cannot fix a spent quota, so never point at the token.
             return HTTPException(
                 status_code=429,
