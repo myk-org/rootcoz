@@ -1,7 +1,8 @@
 import { SingleSelectFilter } from '@/components/shared/SingleSelectFilter'
 import {
-  REVIEW_STATUS_OPTIONS,
+  REVIEW_STATUS_DESCRIPTIONS,
   REVIEW_STATUS_LABELS,
+  REVIEW_STATUS_OPTIONS,
   type ReviewStatusFilter as ReviewStatusValue,
 } from '@/lib/review-status'
 
@@ -19,6 +20,7 @@ export function ReviewStatusFilter({ value, onChange }: ReviewStatusFilterProps)
       prefix="Review"
       options={REVIEW_STATUS_OPTIONS}
       labels={REVIEW_STATUS_LABELS}
+      descriptions={REVIEW_STATUS_DESCRIPTIONS}
     />
   )
 }

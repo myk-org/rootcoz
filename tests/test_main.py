@@ -10110,6 +10110,109 @@ class TestMergeSettingsJiraServerMode:
         assert merged.jira_oauth_client_secret.get_secret_value() == "server-oauth"
 
 
+class TestMergeSettingsJenkinsOriginCredentials:
+    """Server Jenkins credentials must never be paired with a cross-origin jenkins_url."""
+
+    def test_cross_origin_jenkins_url_clears_inherited_credentials(
+        self, mock_settings
+    ) -> None:
+        from rootcoz.config import Settings
+        from rootcoz.main import _merge_settings
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        settings = Settings(
+            _env_file=None,
+            jenkins_url="https://jenkins.corp.example.com",
+            jenkins_user="ci-bot",
+            jenkins_password="server-jenkins-secret",  # pragma: allowlist secret
+        )
+        body = UnifiedAnalyzeRequest(
+            type="jenkins",
+            job_name="my-job",
+            build_number=42,
+            jenkins_url="https://other-jenkins.example.org",
+        )
+        merged = _merge_settings(body, settings)
+        assert merged.jenkins_url == "https://other-jenkins.example.org"
+        assert merged.jenkins_user == ""
+        assert merged.jenkins_password == ""
+
+    def test_same_origin_jenkins_url_preserves_inherited_credentials(
+        self, mock_settings
+    ) -> None:
+        from rootcoz.config import Settings
+        from rootcoz.main import _merge_settings
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        settings = Settings(
+            _env_file=None,
+            jenkins_url="https://jenkins.corp.example.com",
+            jenkins_user="ci-bot",
+            jenkins_password="server-jenkins-secret",  # pragma: allowlist secret
+        )
+        body = UnifiedAnalyzeRequest(
+            type="jenkins",
+            job_name="my-job",
+            build_number=42,
+            jenkins_url="https://jenkins.corp.example.com/jenkins",
+        )
+        merged = _merge_settings(body, settings)
+        assert merged.jenkins_url == "https://jenkins.corp.example.com/jenkins"
+        assert merged.jenkins_user == "ci-bot"
+        expected_pw = "server-jenkins-secret"  # pragma: allowlist secret
+        assert merged.jenkins_password == expected_pw
+
+    def test_cross_origin_jenkins_url_keeps_explicit_caller_credentials(
+        self, mock_settings
+    ) -> None:
+        from rootcoz.config import Settings
+        from rootcoz.main import _merge_settings
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        settings = Settings(
+            _env_file=None,
+            jenkins_url="https://jenkins.corp.example.com",
+            jenkins_user="ci-bot",
+            jenkins_password="server-jenkins-secret",  # pragma: allowlist secret
+        )
+        body = UnifiedAnalyzeRequest(
+            type="jenkins",
+            job_name="my-job",
+            build_number=42,
+            jenkins_url="https://other-jenkins.example.org",
+            jenkins_user="caller-user",
+            jenkins_password="caller-token",  # pragma: allowlist secret
+        )
+        merged = _merge_settings(body, settings)
+        assert merged.jenkins_url == "https://other-jenkins.example.org"
+        assert merged.jenkins_user == "caller-user"
+        assert merged.jenkins_password == "caller-token"  # pragma: allowlist secret
+
+    def test_unset_server_jenkins_url_does_not_leak_stray_credentials(
+        self, mock_settings
+    ) -> None:
+        from rootcoz.config import Settings
+        from rootcoz.main import _merge_settings
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        settings = Settings(
+            _env_file=None,
+            jenkins_url="",
+            jenkins_user="stray-bot",
+            jenkins_password="stray-secret",  # pragma: allowlist secret
+        )
+        body = UnifiedAnalyzeRequest(
+            type="jenkins",
+            job_name="my-job",
+            build_number=42,
+            jenkins_url="https://other-jenkins.example.org",
+        )
+        merged = _merge_settings(body, settings)
+        assert merged.jenkins_url == "https://other-jenkins.example.org"
+        assert merged.jenkins_user == ""
+        assert merged.jenkins_password == ""
+
+
 class TestReconstructFromParams:
     """Tests for _reconstruct_from_params helper."""
 

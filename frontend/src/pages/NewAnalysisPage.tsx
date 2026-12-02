@@ -1,10 +1,12 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { api, ApiError, apiDetailMessages, extractApiDetail } from '@/lib/api'
 import { toIntInRange, PROW_JOB_NAME_RE, PROW_BUILD_ID_RE } from '@/lib/utils'
 import { extractSuiteNameFromXml, validateFileJobName } from '@/lib/junitXml'
+import { parseJobUrl, type ParsedJobUrl } from '@/lib/jobUrlParser'
+import type { PastedJobNavigationState } from '@/lib/useJobUrlPaste'
 import { Section } from '@/components/shared/Section'
 import { Toggle } from '@/components/shared/Toggle'
 import { FieldLabel } from '@/components/shared/FieldLabel'
@@ -15,11 +17,30 @@ import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
-import { Send, Upload, Loader2 } from 'lucide-react'
+import { Send, Upload, Loader2, Link2, X } from 'lucide-react'
 import type { DefaultServerSettings } from '@/types'
 import { useAuth } from '@/lib/auth'
 
 const DUPLICATE_PREFIX = 'Duplicate additional repo names: '
+const QUICK_FILL_INVALID_ERROR =
+  'Unrecognized job URL. Paste a Jenkins build URL or an HTTPS Prow Deck / GCS build URL.'
+
+/** True when both values are valid HTTP(S) URLs sharing the exact same origin. */
+function isSameHttpOrigin(a: string, b: string): boolean {
+  const trimmedA = a.trim()
+  const trimmedB = b.trim()
+  if (!trimmedA || !trimmedB) return false
+  try {
+    const urlA = new URL(trimmedA)
+    const urlB = new URL(trimmedB)
+    return (
+      (urlA.protocol === 'http:' || urlA.protocol === 'https:') &&
+      urlA.origin === urlB.origin
+    )
+  } catch {
+    return false
+  }
+}
 
 /**
  * The names that clash, read from one detail entry so a name may contain `;` and a second
@@ -42,7 +63,16 @@ function submitErrorMessage(err: unknown): string | null {
 
 export function NewAnalysisPage() {
   const navigate = useNavigate()
+  const location = useLocation()
   const { canUseServerProviders, canUseFreeProviders } = useAuth()
+
+  // Quick-fill from pasted job URL
+  const defaultJenkinsUrlRef = useRef('')
+  const defaultProwUrlRef = useRef('')
+  const lastAppliedPasteIdRef = useRef<string | null>(null)
+  const [quickFillUrl, setQuickFillUrl] = useState('')
+  const [quickFillError, setQuickFillError] = useState('')
+  const [autoFilledNotice, setAutoFilledNotice] = useState('')
 
   // Input mode
   const [inputMode, setInputMode] = useState<'jenkins' | 'prow' | 'paste' | 'upload'>('jenkins')
@@ -150,9 +180,15 @@ export function NewAnalysisPage() {
       setWaitForCompletion(defaults.wait_for_completion)
       setPollInterval(defaults.poll_interval_minutes)
       setMaxWait(defaults.max_wait_minutes)
-      if (defaults.jenkins_url) setJenkinsUrl(defaults.jenkins_url)
-      if (defaults.prow_url) setProwUrl(defaults.prow_url)
-      if (defaults.gcs_bucket) setGcsBucket(defaults.gcs_bucket)
+      if (defaults.jenkins_url) {
+        defaultJenkinsUrlRef.current = defaults.jenkins_url
+        setJenkinsUrl((prev) => prev || defaults.jenkins_url!)
+      }
+      if (defaults.prow_url) {
+        defaultProwUrlRef.current = defaults.prow_url
+        setProwUrl((prev) => prev || defaults.prow_url!)
+      }
+      if (defaults.gcs_bucket) setGcsBucket((prev) => prev || defaults.gcs_bucket!)
     }).catch((err) => {
       if (resolved) return
       console.warn('Failed to load analysis defaults:', err)
@@ -174,6 +210,74 @@ export function NewAnalysisPage() {
 
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+
+  const applyParsedJobUrl = useCallback(
+    (parsed: ParsedJobUrl) => {
+      setQuickFillError('')
+      setError('')
+      if (parsed.type === 'jenkins') {
+        const currentNormalized = jenkinsUrl.trim().replace(/\/+$/, '')
+        const nextNormalized = parsed.jenkinsUrl.replace(/\/+$/, '')
+        if (currentNormalized !== nextNormalized) {
+          setJenkinsUser('')
+          setJenkinsPassword('')
+        }
+        setInputMode('jenkins')
+        setJobName(parsed.jobName)
+        setBuildNumber(parsed.buildNumber)
+        setJenkinsUrl(parsed.jenkinsUrl)
+        setAutoFilledNotice(
+          `Auto-filled Jenkins job ${parsed.jobName} #${parsed.buildNumber} from pasted URL — review details before submitting.`,
+        )
+      } else {
+        setInputMode('prow')
+        setProwJobName(parsed.prowJobName)
+        setProwBuildId(parsed.buildId)
+        setGcsBucket(parsed.gcsBucket)
+        setGcsPrefix(parsed.gcsPrefix)
+        setProwUrl(parsed.prowUrl || defaultProwUrlRef.current)
+        setAutoFilledNotice(
+          `Auto-filled Prow job ${parsed.prowJobName} #${parsed.buildId} from pasted URL — review details before submitting.`,
+        )
+      }
+    },
+    [jenkinsUrl],
+  )
+
+  useEffect(() => {
+    const state = location.state as PastedJobNavigationState | null
+    if (!state?.pastedJob || !state.pasteId) return
+    if (lastAppliedPasteIdRef.current === state.pasteId) return
+    lastAppliedPasteIdRef.current = state.pasteId
+    applyParsedJobUrl(state.pastedJob)
+    navigate(location.pathname, { replace: true, state: null })
+  }, [location.state, location.pathname, navigate, applyParsedJobUrl])
+
+  const handleQuickFillPaste = useCallback(
+    (e: React.ClipboardEvent<HTMLInputElement>) => {
+      e.preventDefault()
+      const text = e.clipboardData.getData('text/plain')
+      const parsed = parseJobUrl(text)
+      setQuickFillUrl('')
+      if (parsed) {
+        applyParsedJobUrl(parsed)
+      } else {
+        setQuickFillError(QUICK_FILL_INVALID_ERROR)
+      }
+    },
+    [applyParsedJobUrl],
+  )
+
+  const handleQuickFillParse = useCallback(() => {
+    if (!quickFillUrl.trim()) return
+    const parsed = parseJobUrl(quickFillUrl)
+    if (parsed) {
+      applyParsedJobUrl(parsed)
+      setQuickFillUrl('')
+    } else {
+      setQuickFillError(QUICK_FILL_INVALID_ERROR)
+    }
+  }, [quickFillUrl, applyParsedJobUrl])
 
   const xmlJobNameError = inputMode === 'paste' ? validateFileJobName(xmlJobName) : null
 
@@ -267,15 +371,27 @@ export function NewAnalysisPage() {
       }
 
       if (inputMode === 'jenkins') {
+        const trimmedJenkinsUrl = jenkinsUrl.trim()
+        const isCrossOriginJenkins =
+          Boolean(trimmedJenkinsUrl) &&
+          !isSameHttpOrigin(trimmedJenkinsUrl, defaultJenkinsUrlRef.current)
         const body: Record<string, unknown> = {
           ...commonFields,
           type: 'jenkins',
           job_name: jobName.trim(),
           build_number: buildNumber,
           ...(tags.length > 0 && { tags }),
-          ...(jenkinsUrl && { jenkins_url: jenkinsUrl }),
-          ...(jenkinsUser && { jenkins_user: jenkinsUser }),
-          ...(jenkinsPassword && { jenkins_password: jenkinsPassword }),
+          ...(trimmedJenkinsUrl && { jenkins_url: trimmedJenkinsUrl }),
+          ...(jenkinsUser
+            ? { jenkins_user: jenkinsUser }
+            : isCrossOriginJenkins
+              ? { jenkins_user: '' }
+              : {}),
+          ...(jenkinsPassword
+            ? { jenkins_password: jenkinsPassword }
+            : isCrossOriginJenkins
+              ? { jenkins_password: '' }
+              : {}),
           wait_for_completion: waitForCompletion,
           poll_interval_minutes: pollInterval,
           max_wait_minutes: maxWait,
@@ -361,7 +477,7 @@ export function NewAnalysisPage() {
       <div>
         <h1 className="font-display text-xl font-bold text-text-primary">New Analysis</h1>
         <p className="mt-0.5 text-sm text-text-tertiary">
-          Submit a CI job for AI-powered failure analysis.
+          Submit a CI job for AI-powered failure analysis, or paste a Jenkins/Prow URL anywhere in the app to auto-fill.
         </p>
       </div>
 
@@ -378,6 +494,62 @@ export function NewAnalysisPage() {
           </div>
         )}
         <div className="space-y-1 p-6">
+          {/* Quick-fill from Job URL */}
+          <div className="space-y-2 pb-3">
+            <FieldLabel htmlFor="quick-fill-job-url">Quick-fill from Job URL</FieldLabel>
+            <div className="flex gap-2">
+              <Input
+                id="quick-fill-job-url"
+                aria-label="Paste a Jenkins or Prow job URL"
+                placeholder="Paste a Jenkins or Prow job URL to auto-fill..."
+                value={quickFillUrl}
+                onChange={(e) => {
+                  setQuickFillUrl(e.target.value)
+                  if (quickFillError) setQuickFillError('')
+                }}
+                onPaste={handleQuickFillPaste}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleQuickFillParse()
+                  }
+                }}
+                className={quickFillError ? 'border-signal-red' : undefined}
+                aria-invalid={quickFillError ? true : undefined}
+                aria-describedby={quickFillError ? 'quick-fill-job-url-error' : undefined}
+              />
+              <Button type="button" variant="outline" onClick={handleQuickFillParse}>
+                Parse
+              </Button>
+            </div>
+            {quickFillError && (
+              <p id="quick-fill-job-url-error" role="alert" className="text-xs text-signal-red">
+                {quickFillError}
+              </p>
+            )}
+            {autoFilledNotice && (
+              <div
+                role="status"
+                className="flex items-start justify-between gap-2 rounded-md border border-signal-blue/30 bg-glow-blue px-3 py-2 text-xs text-text-primary"
+              >
+                <div className="flex items-start gap-2">
+                  <Link2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-signal-blue" aria-hidden="true" />
+                  <span>{autoFilledNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAutoFilledNotice('')}
+                  aria-label="Dismiss auto-fill notice"
+                  className="shrink-0 rounded p-0.5 text-text-tertiary hover:bg-surface-hover hover:text-text-primary transition-colors"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          <hr className="border-border-muted" />
+
           {/* Input Mode Selector */}
           <div className="flex gap-2 pb-2">
             {(['jenkins', 'prow', 'paste', 'upload'] as const).map((mode) => (

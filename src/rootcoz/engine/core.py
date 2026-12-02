@@ -2115,6 +2115,7 @@ def build_prompt_sections(
     *,
     additional_repos: dict[str, Path] | None = None,
     auth_header: str = "",
+    include_classify: bool = True,
 ) -> tuple[str, str, str, str, str]:
     """Build common prompt sections used across all analysis flows.
 
@@ -2191,19 +2192,38 @@ These instructions complement (do not replace) the main instructions above.
 
         auth_instruction = ""
         if history_token:
-            auth_instruction = (
-                "\nHistory tools are already authenticated — call "
-                "get_failure_history, search_error_signature, "
-                "get_classification_history, get_job_history_stats, and "
-                "classify_test_pattern. Do not curl and do not invent tokens."
+            if include_classify:
+                auth_instruction = (
+                    "\nHistory tools are already authenticated — call "
+                    "get_failure_history, search_error_signature, "
+                    "get_classification_history, get_job_history_stats, and "
+                    "classify_test_pattern. Do not curl and do not invent tokens."
+                )
+            else:
+                auth_instruction = (
+                    "\nHistory tools are already authenticated — call "
+                    "get_failure_history, search_error_signature, "
+                    "get_classification_history, and get_job_history_stats. "
+                    "Do not curl and do not invent tokens."
+                )
+
+        history_scope = "history/classify" if include_classify else "read-only history"
+        classify_note = (
+            ""
+            if include_classify
+            else (
+                "\nNote: This session has read-only history access — "
+                "skip the classify_test_pattern write step in FAILURE_HISTORY_ANALYSIS.md; "
+                "only the initial primary analysis records test patterns."
             )
+        )
 
         query_section = f"""
 
 MANDATORY: Before analyzing any failure, you MUST read and follow the instructions in {QUERY_MD_PATH}.
 Use job_id={job_id} context from those tools (exclude_job_id is already applied).{auth_instruction}
 These instructions are NOT optional. You MUST complete ALL steps for EVERY test.
-You do not have bash — use the history HTTP tools only for history/classify steps; do not skip STEP 0 project agents or other available-tool requirements.
+You do not have bash — use the history HTTP tools only for {history_scope} steps; do not skip STEP 0 project agents or other available-tool requirements.{classify_note}
 {repo_history_prompt}
 """
 
@@ -2340,6 +2360,35 @@ def build_failure_details_instruction(filepath: Path) -> str:
         "\u26a0\ufe0f  MANDATORY: You MUST read this file BEFORE analyzing. "
         "It contains the error message, stack trace, and affected test names.\n"
         "Failure to read it is a violation of your instructions.\n"
+    )
+
+
+def prepare_console_file_section(
+    console_context: str,
+    error_signature: str,
+    workspace_dir: Path,
+) -> str:
+    """Write console context to a workspace file and return its prompt pointer section.
+
+    Returns an empty string when *console_context* is empty.
+    """
+    if not console_context:
+        return ""
+    console_file = workspace_dir / f"console-output-{error_signature}.txt"
+    try:
+        console_file.write_text(console_context)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to write console output to {console_file}: {exc}. "
+            "Check filesystem permissions and available disk space."
+        ) from exc
+    return (
+        f"\n\n=== CONSOLE OUTPUT (MANDATORY) ===\n"
+        f"Console output saved to: {console_file}\n\n"
+        "\u26a0\ufe0f  MANDATORY: You MUST read the console output file "
+        "BEFORE making any classification. It contains critical error messages, "
+        "stack traces, and failure context from the CI job.\n"
+        "Failure to read console output is a violation of your instructions."
     )
 
 
@@ -2764,24 +2813,9 @@ async def run_single_ai_analysis(
     )
 
     # Save console context to file so it's not embedded in the prompt
-    console_file_section = ""
-    if console_context:
-        console_file = repo_path / f"console-output-{error_signature}.txt"
-        try:
-            console_file.write_text(console_context)
-        except OSError as exc:
-            raise RuntimeError(
-                f"Failed to write console output to {console_file}: {exc}. "
-                "Check filesystem permissions and available disk space."
-            ) from exc
-        console_file_section = (
-            f"\n\n=== CONSOLE OUTPUT (MANDATORY) ===\n"
-            f"Console output saved to: {console_file}\n\n"
-            "\u26a0\ufe0f  MANDATORY: You MUST read the console output file "
-            "BEFORE making any classification. It contains critical error messages, "
-            "stack traces, and failure context from the CI job.\n"
-            "Failure to read console output is a violation of your instructions."
-        )
+    console_file_section = prepare_console_file_section(
+        console_context, error_signature, repo_path
+    )
 
     # Write failure-details / cross-reference files into the analysis workspace
     workspace_dir = repo_path
@@ -2900,7 +2934,7 @@ async def analyze_failure_group(
     max_concurrent_ai_calls: int = 3,
     auth_header: str = "",
     all_groups: dict[str, list[FailedTest]] | None = None,
-    system_prompt: str = "",
+    system_prompt: str | None = None,
 ) -> list[FailureAnalysis]:
     """Analyze a group of failures with the same error signature.
 
@@ -2928,7 +2962,9 @@ async def analyze_failure_group(
         all_groups: All failure groups keyed by error signature. When provided,
             cross-reference data is written to a workspace file for the AI to read.
         system_prompt: Optional system prompt (e.g. test-analyzer agent body).
-            Passed on the non-peer path only.
+            When ``None``, resolved from ``repo_path`` via
+            ``resolve_agent_prompt(repo_path)``. Passed to both single-AI and
+            peer analysis paths.
 
     Returns:
         List of FailureAnalysis objects, one per failure in the group.
@@ -2937,6 +2973,9 @@ async def analyze_failure_group(
         f"analyze_failure_group called with server_url='{server_url}', job_id='{job_id}'"
     )
     repo_path = require_workspace(repo_path)
+    resolved_system_prompt = (
+        resolve_agent_prompt(repo_path) if system_prompt is None else system_prompt
+    )
 
     if peer_ai_configs:
         _peer_mod = importlib.import_module("rootcoz.peer_analysis")
@@ -2961,7 +3000,7 @@ async def analyze_failure_group(
             max_concurrent_ai_calls=max_concurrent_ai_calls,
             auth_header=auth_header,
             all_groups=all_groups,
-            system_prompt=system_prompt,
+            system_prompt=resolved_system_prompt,
         )
 
     parsed, error_signature = await run_single_ai_analysis(
@@ -2978,7 +3017,7 @@ async def analyze_failure_group(
         additional_repos=additional_repos,
         auth_header=auth_header,
         all_groups=all_groups,
-        system_prompt=system_prompt,
+        system_prompt=resolved_system_prompt,
     )
 
     # Apply the same analysis to all failures in the group.

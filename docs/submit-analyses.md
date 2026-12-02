@@ -22,6 +22,8 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
 
    You are signed in as `operator` or `admin`; otherwise the `New Analysis` link is not available and the API returns a permission error.
 
+   > **Tip — Paste a job URL directly:** Operators and admins can press `Ctrl+V` (`Cmd+V` on macOS) anywhere in the signed-in UI — outside text inputs, editors, and open dialogs — with a Jenkins build URL (standard, nested folders, top-level or folder views, context subpaths, or build sub-pages such as `/console` or `/testReport`) or an HTTPS Prow build URL (Deck `/view/gs/` or `/view/gcs/`, `storage.googleapis.com`, or `gcsweb` paths under `logs/` or `pr-logs/`). RootCoz opens `New Analysis` with the matching mode and fields pre-filled for review and never auto-submits. You can also paste or type a build URL into the `Quick-fill from Job URL` field at the top of `New Analysis`. Any embedded URL credentials, query strings, and fragments are stripped before pre-filling; pasting a Jenkins URL for a different host (or after clearing the Jenkins URL field) clears any entered Jenkins user and password, and cross-origin Jenkins URL overrides never inherit the server's configured Jenkins credentials. Viewers and reviewers cannot trigger `New Analysis` via paste.
+
 2. **Pick the input mode that matches what you have.**
 
    The four mode buttons are `Jenkins Job`, `Prow Job`, `Paste XML`, and `Upload File`. `Upload File` and `Paste XML` are both JUnit XML input and send the same `file` request type; the difference is only how the XML gets into the form.

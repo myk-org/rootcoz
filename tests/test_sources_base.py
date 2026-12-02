@@ -537,3 +537,113 @@ def test_cleanup_extract_dir_reports_survivors(
     survived = re.search(r"survived=(\d+)", caplog.text)
     assert survived and int(survived.group(1)) >= 1
     assert extract.exists()
+
+
+class TestSystemPromptResolutionForDirectCallers:
+    """Issue #696: run_console_only_analysis and direct analyze_failure_group resolve system_prompt."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_override", [False, True])
+    async def test_run_console_only_analysis_resolves_system_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_override: bool
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from pi_sidecar_client import AIResult
+
+        from rootcoz.engine.core import resolve_agent_prompt
+        from rootcoz.sources.base import run_console_only_analysis
+
+        if with_override:
+            agents_dir = tmp_path / ".pi" / "agents"
+            agents_dir.mkdir(parents=True)
+            (agents_dir / "test-analyzer.md").write_text(
+                "---\nname: test-analyzer\n---\nUSER OVERRIDE CONSOLE ANALYZER\n"
+            )
+
+        expected_prompt = resolve_agent_prompt(tmp_path)
+        assert expected_prompt
+        if with_override:
+            assert expected_prompt == "USER OVERRIDE CONSOLE ANALYZER\n"
+        else:
+            assert expected_prompt == resolve_agent_prompt(None)
+
+        captured_kwargs: dict[str, object] = {}
+
+        async def mock_call_ai_once(_prompt: str, **kwargs: object) -> AIResult:
+            captured_kwargs.update(kwargs)
+            return AIResult(
+                success=True,
+                text='{"classification": "INFRASTRUCTURE", "details": "console crash"}',
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_call_ai_once)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        success, results, error_text = await run_console_only_analysis(
+            test_name="my-job#7",
+            console_context="FATAL build failure",
+            artifacts_context="",
+            repo_path=tmp_path,
+            ai_provider="claude",
+            ai_model="opus",
+            ai_call_timeout=None,
+            custom_prompt="",
+            server_url="",
+            job_id="job-console-696",
+            additional_repos=None,
+            auth_header="",
+        )
+
+        assert success is True
+        assert error_text == ""
+        assert len(results) == 1
+        assert captured_kwargs.get("system_prompt") == expected_prompt
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_override", [False, True])
+    async def test_direct_analyze_failure_group_resolves_system_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_override: bool
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from pi_sidecar_client import AIResult
+
+        from rootcoz.engine.core import analyze_failure_group, resolve_agent_prompt
+        from rootcoz.models import FailedTest
+
+        if with_override:
+            agents_dir = tmp_path / ".pi" / "agents"
+            agents_dir.mkdir(parents=True)
+            (agents_dir / "test-analyzer.md").write_text(
+                "---\nname: test-analyzer\n---\nUSER OVERRIDE GROUP ANALYZER\n"
+            )
+
+        expected_prompt = resolve_agent_prompt(tmp_path)
+        assert expected_prompt
+
+        captured_kwargs: dict[str, object] = {}
+
+        async def mock_call_ai_once(_prompt: str, **kwargs: object) -> AIResult:
+            captured_kwargs.update(kwargs)
+            return AIResult(
+                success=True,
+                text='{"classification": "CODE ISSUE", "details": "direct group failure"}',
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_call_ai_once)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group(
+            failures=[
+                FailedTest(test_name="test_direct", error_message="AssertionError")
+            ],
+            console_context="console line",
+            repo_path=tmp_path,
+            ai_provider="claude",
+            ai_model="opus",
+            job_id="job-direct-696",
+        )
+
+        assert len(results) == 1
+        assert captured_kwargs.get("system_prompt") == expected_prompt

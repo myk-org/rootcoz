@@ -1466,6 +1466,34 @@ class TestDashboardCommand:
         mock_client.dashboard_filtered.assert_not_called()
         mock_client.dashboard.assert_called_once_with(limit=500)
 
+    def test_dashboard_review_status_not_reviewed_help_and_passthrough(
+        self, mock_client
+    ):
+        help_res = runner.invoke(app, ["results", "dashboard", "--help"])
+        assert help_res.exit_code == 0, help_res.output
+        normalized_help = re.sub(r"(?:\x1b\[[0-9;]*m|[│\s])+", " ", help_res.output)
+        assert "not_reviewed" in normalized_help
+        assert "jobs with failures and no reviews yet" in normalized_help
+
+        mock_client.dashboard_filtered.return_value = {"jobs": [], "total": 0}
+        result = runner.invoke(
+            app, ["results", "dashboard", "--review-status", "not_reviewed"]
+        )
+        assert result.exit_code == 0, result.output
+        mock_client.dashboard.assert_not_called()
+        mock_client.dashboard_filtered.assert_called_once_with(
+            labels=None,
+            exclude_labels=None,
+            search="",
+            review_status="not_reviewed",
+            analysis_state="",
+            test_result="all",
+            submitted_by=None,
+            test_name="",
+            test_name_mode="contains",
+            limit=500,
+        )
+
 
 class TestAnalyzeCommand:
     def test_analyze_async(self, mock_client):
@@ -9266,6 +9294,61 @@ class TestReportsCommands:
         assert (
             mock_client.report_issues_created.call_args.kwargs["test_result"]
             == "no_failures"
+        )
+
+    def test_reports_review_status_not_reviewed_help_and_passthrough(self, mock_client):
+        help_res = runner.invoke(app, ["reports", "totals", "--help"])
+        assert help_res.exit_code == 0, help_res.output
+        normalized_help = re.sub(r"(?:\x1b\[[0-9;]*m|[│\s])+", " ", help_res.output)
+        assert "not_reviewed" in normalized_help
+        assert "jobs with failures and no reviews yet" in normalized_help
+
+        mock_client.report_totals.return_value = {
+            "total_jobs": 0,
+            "total_failures": 0,
+            "total_reviewed": 0,
+            "total_details": 0,
+            "jobs": [],
+        }
+        mock_client.report_classification_overrides.return_value = {
+            "total": 0,
+            "groups": [],
+            "details": [],
+        }
+        mock_client.report_issues_created.return_value = {
+            "total": 0,
+            "github_total": 0,
+            "jira_total": 0,
+            "issues": [],
+        }
+
+        res_totals = runner.invoke(
+            app, ["reports", "totals", "--review-status", "not_reviewed"]
+        )
+        assert res_totals.exit_code == 0, res_totals.output
+        assert (
+            mock_client.report_totals.call_args.kwargs["review_status"]
+            == "not_reviewed"
+        )
+
+        res_overrides = runner.invoke(
+            app, ["reports", "overrides", "--review-status", "not_reviewed"]
+        )
+        assert res_overrides.exit_code == 0, res_overrides.output
+        assert (
+            mock_client.report_classification_overrides.call_args.kwargs[
+                "review_status"
+            ]
+            == "not_reviewed"
+        )
+
+        res_issues = runner.invoke(
+            app, ["reports", "issues", "--review-status", "not_reviewed"]
+        )
+        assert res_issues.exit_code == 0, res_issues.output
+        assert (
+            mock_client.report_issues_created.call_args.kwargs["review_status"]
+            == "not_reviewed"
         )
 
     def test_reports_overrides(self, mock_client):

@@ -656,6 +656,48 @@ class TestAgentGateSection:
         assert "MANDATORY" in query_with_auth
         assert "FAILURE_HISTORY_ANALYSIS.md" in query_with_auth
 
+    def test_build_prompt_sections_include_classify_false_is_readonly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz.engine import core as core_mod
+
+        history_md = tmp_path / "FAILURE_HISTORY_ANALYSIS.md"
+        history_md.write_text("history steps")
+        monkeypatch.setattr(core_mod, "QUERY_MD_PATH", history_md)
+
+        *_, peer_query = core_mod.build_prompt_sections(
+            "",
+            "",
+            tmp_path,
+            "http://localhost:8000",
+            "job-1",
+            auth_header="Bearer tok",
+            include_classify=False,
+        )
+        assert (
+            "call get_failure_history, search_error_signature, "
+            "get_classification_history, and get_job_history_stats."
+        ) in peer_query
+        assert "and classify_test_pattern" not in peer_query
+        assert "read-only history" in peer_query
+        assert (
+            "Note: This session has read-only history access — "
+            "skip the classify_test_pattern write step in FAILURE_HISTORY_ANALYSIS.md; "
+            "only the initial primary analysis records test patterns."
+        ) in peer_query
+
+        *_, primary_query = core_mod.build_prompt_sections(
+            "",
+            "",
+            tmp_path,
+            "http://localhost:8000",
+            "job-1",
+            auth_header="Bearer tok",
+            include_classify=True,
+        )
+        assert "and classify_test_pattern" in primary_query
+        assert "This session has read-only history access" not in primary_query
+
     def test_gate_empty_without_agents(self):
         from rootcoz.engine.core import build_agent_gate_section
 

@@ -243,6 +243,66 @@ class TestReportTotals:
             assert result["total_jobs"] == 1
             assert result["jobs"][0]["job_name"] == "tagged-job"
 
+    @pytest.mark.asyncio
+    async def test_not_reviewed_excludes_zero_failure_jobs_across_all_reports(
+        self, populated_db: Path
+    ):
+        """Issue #695: review_status='not_reviewed' excludes 0-failure jobs across totals, overrides, and issues."""
+        with patch.object(storage, "DB_PATH", populated_db):
+            # Add an all-passed + skipped completed job (0 failures) and an issue comment on it
+            await storage.save_result(
+                job_id="job-zero-fail",
+                jenkins_url="https://jenkins.example.com/job/green-job/1/",
+                status="completed",
+                result={
+                    "job_name": "green-job",
+                    "build_number": 101,
+                    "passed_count": 12,
+                    "skipped_count": 3,
+                    "failures": [],
+                },
+            )
+            await storage.add_comment(
+                job_id="job-zero-fail",
+                test_name="green_note",
+                comment="GitHub Issue [GH-999]: [Note on green run](https://github.com/org/repo/issues/999)",
+                username="creator",
+            )
+            # Also add an issue comment on job-2 (unreviewed failing job)
+            await storage.add_comment(
+                job_id="job-2",
+                test_name="test_bar",
+                comment="GitHub Issue [GH-222]: [Real failure bug](https://github.com/org/repo/issues/222)",
+                username="creator",
+            )
+
+            # 1. get_report_totals: excludes job-zero-fail (0 failures) and job-1 (reviewed), keeps job-2
+            totals = await storage.get_report_totals(
+                review_status="not_reviewed",
+                status=["completed", "failed"],
+            )
+            assert totals["total_jobs"] == 1
+            assert [j["job_id"] for j in totals["jobs"]] == ["job-2"]
+            assert totals["jobs"][0]["job_name"] == "tagged-job"
+
+            # 2. get_report_classification_overrides (optional_inner): joins results cleanly without SQL error
+            overrides = await storage.get_report_classification_overrides(
+                review_status="not_reviewed"
+            )
+            assert overrides["total"] == 0
+            assert overrides["total_reviewed"] == 0
+            assert overrides["details"] == []
+
+            # 3. get_report_issues_created (left_or_inner -> inner JOIN): includes job-2 issue, excludes job-zero-fail
+            issues = await storage.get_report_issues_created(
+                review_status="not_reviewed"
+            )
+            assert issues["total"] == 1
+            assert [i["job_id"] for i in issues["issues"]] == ["job-2"]
+            assert (
+                issues["issues"][0]["url"] == "https://github.com/org/repo/issues/222"
+            )
+
 
 class TestReportOverrides:
     @pytest.mark.asyncio

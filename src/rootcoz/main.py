@@ -418,6 +418,7 @@ from rootcoz.transcripts import (
 )
 from rootcoz.url_utils import (
     _parse_valid_url,
+    is_same_origin,
     mask_url_value,
     redact_urls_in_text,
     sanitize_http_href,
@@ -4683,6 +4684,16 @@ def _merge_settings(body: BaseAnalysisRequest, settings: Settings) -> Settings:
             value = getattr(body, field, None)
             if value is not None:
                 overrides[field] = value
+
+        # Never pair the deployment's Jenkins credentials with a different
+        # Jenkins origin supplied per request (e.g. a pasted third-party URL).
+        if body.jenkins_url and not is_same_origin(
+            body.jenkins_url, settings.jenkins_url
+        ):
+            if body.jenkins_user is None:
+                overrides["jenkins_user"] = ""
+            if body.jenkins_password is None:
+                overrides["jenkins_password"] = ""
 
         # Monitoring fields have non-None defaults in the model.  Only
         # apply them as overrides when explicitly sent by the caller
@@ -22854,7 +22865,14 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
         date_from: Annotated[str | None, Query(description="Start date (ISO)")] = None,
         date_to: Annotated[str | None, Query(description="End date (ISO)")] = None,
         review_status: Annotated[
-            str, Query(description="Filter: all, reviewed, not_reviewed (empty = all)")
+            str,
+            Query(
+                description=(
+                    "Filter: all, reviewed (at least 1 saved review record), "
+                    "not_reviewed (at least 1 failure and 0 reviewed failures; "
+                    "excludes zero-failure runs) (empty = all)"
+                )
+            ),
         ] = "",
         analysis_state: Annotated[
             str, Query(description="Filter: submitted, analyzed (empty = all)")

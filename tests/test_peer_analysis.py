@@ -256,8 +256,28 @@ class TestCheckConsensus:
         # Consensus should be False because classification != orchestrator's "CODE ISSUE"
         assert _check_consensus("CODE ISSUE", rounds) is False
 
-    def test_check_consensus_classification_match_overrides_disagrees(self) -> None:
-        """Peer that says disagrees but has matching classification -> consensus True."""
+    def test_check_consensus_honors_explicit_disagreement_despite_label_match(
+        self,
+    ) -> None:
+        """Peer that explicitly disagrees with matching classification -> consensus False."""
+        from rootcoz.models import PeerRound
+        from rootcoz.peer_analysis import _check_consensus
+
+        rounds = [
+            PeerRound(
+                round=2,
+                ai_provider="gemini",
+                ai_model="gemini-2.5-pro",
+                role="peer",
+                classification="CODE ISSUE",
+                details="Timeline is backwards",
+                agrees_with_orchestrator=False,
+            ),
+        ]
+        assert _check_consensus("CODE ISSUE", rounds) is False
+
+    def test_check_consensus_empty_orchestrator_returns_false(self) -> None:
+        """Empty orchestrator classification -> consensus False even if peer agrees."""
         from rootcoz.models import PeerRound
         from rootcoz.peer_analysis import _check_consensus
 
@@ -268,11 +288,11 @@ class TestCheckConsensus:
                 ai_model="gemini-2.5-pro",
                 role="peer",
                 classification="CODE ISSUE",
-                details="I disagree but",
-                agrees_with_orchestrator=False,  # self-reported, should be ignored
+                details="agree",
+                agrees_with_orchestrator=True,
             ),
         ]
-        assert _check_consensus("CODE ISSUE", rounds) is True
+        assert _check_consensus("", rounds) is False
 
     def test_check_consensus_case_insensitive(self) -> None:
         """Classification comparison is case-insensitive."""
@@ -4275,6 +4295,12 @@ class TestPeerTurnDiagnostics:
             _make_peer_json_response(agrees=True, classification="CODE ISSUE"),
             json.dumps(
                 {
+                    "classification": "CODE ISSUE",
+                    "reasoning": "independent blind analysis without agrees key",
+                }
+            ),
+            json.dumps(
+                {
                     "agrees": True,
                     "classification": "maybe",
                     "reasoning": "x",
@@ -4286,7 +4312,7 @@ class TestPeerTurnDiagnostics:
     async def test_one_usability_rule(
         self, monkeypatch, tmp_path: Path, peer_answer: str
     ) -> None:
-        """``_peer_turn_usable`` is True exactly when the ladder produced a review."""
+        """Round 1 blind: ``_peer_turn_usable(..., require_agrees=False)`` matches the ladder."""
         from rootcoz.peer_analysis import _peer_turn_usable
 
         orchestrator_json = _make_ai_json_response(classification="CODE ISSUE")
@@ -4308,4 +4334,526 @@ class TestPeerTurnDiagnostics:
         )
         peer_round = next(r for r in results[0].peer_debate.rounds if r.role == "peer")
         ladder_usable = peer_round.agrees_with_orchestrator is not None
-        assert _peer_turn_usable(peer_answer) is ladder_usable
+        assert _peer_turn_usable(peer_answer, require_agrees=False) is ladder_usable
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("round2_answer", "expected_usable"),
+        [
+            (
+                _make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+                True,
+            ),
+            (
+                json.dumps(
+                    {
+                        "classification": "CODE ISSUE",
+                        "reasoning": "missing agrees in round 2",
+                    }
+                ),
+                False,
+            ),
+            (
+                json.dumps(
+                    {
+                        "agrees": True,
+                        "classification": "maybe",
+                        "reasoning": "x",
+                    }
+                ),
+                False,
+            ),
+            ("total narration with no JSON at all", False),
+        ],
+    )
+    async def test_one_usability_rule_round2_requires_agrees(
+        self,
+        monkeypatch,
+        tmp_path: Path,
+        round2_answer: str,
+        expected_usable: bool,
+    ) -> None:
+        """Round 2+: ``_peer_turn_usable(..., require_agrees=True)`` rejects missing ``agrees``."""
+        from rootcoz.peer_analysis import _peer_turn_usable
+
+        orchestrator_r0 = json.dumps(
+            {"classification": "PRODUCT BUG", "details": "Initial analysis"}
+        )
+        peer_r1_blind = json.dumps(
+            {"classification": "CODE ISSUE", "reasoning": "Independent test issue"}
+        )
+        revision_r1 = json.dumps(
+            {"classification": "CODE ISSUE", "details": "Revised analysis"}
+        )
+        call_count = 0
+
+        async def cli_side_effect(prompt, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return AIResult(success=True, text=orchestrator_r0)
+            if call_count == 2:
+                return AIResult(success=True, text=peer_r1_blind, session_id="p-sess")
+            if call_count == 3:
+                return AIResult(success=True, text=revision_r1)
+            return AIResult(success=True, text=round2_answer, session_id="p-sess")
+
+        results = await _run_peer_analysis(
+            monkeypatch,
+            tmp_path=tmp_path,
+            cli_side_effect=cli_side_effect,
+            peer_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+        )
+        r2_peer = next(
+            r
+            for r in results[0].peer_debate.rounds
+            if r.role == "peer" and r.round == 2
+        )
+        ladder_usable = r2_peer.agrees_with_orchestrator is not None
+        assert ladder_usable is expected_usable
+        assert _peer_turn_usable(round2_answer, require_agrees=True) is ladder_usable
+
+
+# ===========================================================================
+# Issue #696: consensus honors agrees=false, peer/revision prompts & tools,
+# and blind Round 1 vs Round 2+ debate
+# ===========================================================================
+
+
+class TestIssue696PeerConsensusPromptsAndBlindRound1:
+    @pytest.mark.asyncio
+    async def test_round2_disagree_with_matching_label_triggers_revision(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """Round 2 agrees=false with matching classification triggers revision round 2."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        orchestrator_r0 = json.dumps(
+            {"classification": "PRODUCT BUG", "details": "Initial product bug"}
+        )
+        peer_r1 = json.dumps(
+            {
+                "classification": "CODE ISSUE",
+                "reasoning": "Test assertion itself is wrong",
+            }
+        )
+        revision_r1 = json.dumps(
+            {"classification": "CODE ISSUE", "details": "Revised with bad timeline"}
+        )
+        peer_r2 = json.dumps(
+            {
+                "agrees": False,
+                "classification": "CODE ISSUE",
+                "reasoning": "Timeline is backwards",
+                "suggested_changes": "Fix event order",
+            }
+        )
+        revision_r2 = json.dumps(
+            {"classification": "CODE ISSUE", "details": "Revised with fixed timeline"}
+        )
+        peer_r3 = json.dumps(
+            {
+                "agrees": True,
+                "classification": "CODE ISSUE",
+                "reasoning": "Event order is now accurate",
+                "suggested_changes": "",
+            }
+        )
+
+        revision_prompts: list[str] = []
+        peer_calls = 0
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(success=True, text=orchestrator_r0)
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            revision_prompts.append(prompt)
+            if len(revision_prompts) == 1:
+                return AIResult(success=True, text=revision_r1)
+            return AIResult(success=True, text=revision_r2)
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            nonlocal peer_calls
+            peer_calls += 1
+            if peer_calls == 1:
+                return AIResult(success=True, text=peer_r1, session_id="peer-s1")
+            if peer_calls == 2:
+                return AIResult(success=True, text=peer_r2, session_id="peer-s1")
+            return AIResult(success=True, text=peer_r3, session_id="peer-s1")
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console output",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=3,
+            job_id="job-696-consensus",
+        )
+
+        debate = results[0].peer_debate
+        assert debate is not None
+        r2_peer = next(r for r in debate.rounds if r.role == "peer" and r.round == 2)
+        assert r2_peer.classification == "CODE ISSUE"
+        assert r2_peer.agrees_with_orchestrator is False
+        assert len(revision_prompts) == 2
+        assert "Timeline is backwards" in revision_prompts[1]
+        assert debate.consensus_reached is True
+        assert debate.rounds_used == 3
+
+    @pytest.mark.asyncio
+    async def test_peer_and_revision_receive_system_prompt_sections_and_scoped_tools(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """Peers and revisions get resolved system_prompt, full prompt sections, and read-only history tools (no classify_test_pattern)."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.engine import core as core_mod
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        # Workspace user override for test-analyzer.md
+        agents_dir = tmp_path / ".pi" / "agents"
+        agents_dir.mkdir(parents=True)
+        override_body = "CUSTOM WORKSPACE TEST ANALYZER PROMPT"
+        (agents_dir / "test-analyzer.md").write_text(
+            f"---\nname: test-analyzer\n---\n{override_body}\n"
+        )
+        assert core_mod.resolve_agent_prompt(tmp_path) == override_body + "\n"
+
+        # Repo with .rootcoz/ROOTCOZ_PROMPT.md hard gate
+        app_repo = tmp_path / "app-repo"
+        (app_repo / ".rootcoz").mkdir(parents=True)
+        (app_repo / ".rootcoz" / "ROOTCOZ_PROMPT.md").write_text(
+            "Mandatory repo-specific rootcoz instructions"
+        )
+
+        # Cwd-independent history guide file
+        history_md = tmp_path / "FAILURE_HISTORY_ANALYSIS.md"
+        history_md.write_text("History analysis steps")
+        monkeypatch.setattr(core_mod, "QUERY_MD_PATH", history_md)
+
+        peer_invocations: list[tuple[str, dict]] = []
+        revision_invocations: list[tuple[str, dict]] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {"classification": "PRODUCT BUG", "details": "Initial diagnosis"}
+                ),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            revision_invocations.append((prompt, kwargs))
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {"classification": "CODE ISSUE", "details": "Revised diagnosis"}
+                ),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            peer_invocations.append((prompt, kwargs))
+            if len(peer_invocations) == 1:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {
+                            "classification": "CODE ISSUE",
+                            "reasoning": "Independent test issue",
+                        }
+                    ),
+                    session_id="peer-sess-696",
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(
+                    agrees=True,
+                    classification="CODE ISSUE",
+                    reasoning="Agree after revision",
+                ),
+                session_id="peer-sess-696",
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        failure = _make_failure()
+        expected_sig = core_mod.get_failure_signature(failure)
+        expected_system_prompt = core_mod.resolve_agent_prompt(tmp_path)
+
+        await analyze_failure_group_with_peers(
+            failures=[failure],
+            console_context="FATAL crash line",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            artifacts_context="/tmp/arts",
+            server_url="http://127.0.0.1:8000",
+            job_id="job-1",
+            additional_repos={"app-repo": app_repo},
+            auth_header="Bearer tok",
+        )
+
+        # Peer Round 1 (session creation) & Round 2 (resumed session)
+        assert len(peer_invocations) == 2
+        r1_prompt, r1_kwargs = peer_invocations[0]
+        r2_prompt, r2_kwargs = peer_invocations[1]
+
+        assert r1_kwargs.get("system_prompt") == expected_system_prompt
+        assert "system_prompt" not in r2_kwargs
+        assert r2_kwargs.get("session_id") == "peer-sess-696"
+        assert "custom_tools" not in r2_kwargs
+
+        peer_tool_names = [t["name"] for t in r1_kwargs.get("custom_tools") or []]
+        for read_tool in (
+            "get_failure_history",
+            "search_error_signature",
+            "get_classification_history",
+            "get_job_history_stats",
+        ):
+            assert read_tool in peer_tool_names
+        assert "classify_test_pattern" not in peer_tool_names
+
+        console_file = tmp_path / f"console-output-{expected_sig}.txt"
+        assert console_file.exists()
+        assert console_file.read_text() == "FATAL crash line"
+
+        for prompt_text in (r1_prompt, r2_prompt):
+            assert "STEP 0b" in prompt_text
+            assert "ROOTCOZ_PROMPT.md" in prompt_text
+            assert "BUILD ARTIFACTS (MANDATORY)" in prompt_text
+            assert "CONSOLE OUTPUT (MANDATORY)" in prompt_text
+            assert str(console_file) in prompt_text
+            assert "FAILURE_HISTORY_ANALYSIS.md" in prompt_text
+            assert "skip the classify_test_pattern write step" in prompt_text
+
+        # Orchestrator revision call receives full prompt sections + read-only history tools
+        assert len(revision_invocations) == 1
+        rev_prompt, rev_kwargs = revision_invocations[0]
+        assert rev_kwargs.get("system_prompt") == expected_system_prompt
+        rev_tool_names = [t["name"] for t in rev_kwargs.get("custom_tools") or []]
+        assert "classify_test_pattern" not in rev_tool_names
+        for read_tool in (
+            "get_failure_history",
+            "search_error_signature",
+            "get_classification_history",
+            "get_job_history_stats",
+        ):
+            assert read_tool in rev_tool_names
+        assert "STEP 0b" in rev_prompt
+        assert "ROOTCOZ_PROMPT.md" in rev_prompt
+        assert "BUILD ARTIFACTS (MANDATORY)" in rev_prompt
+        assert "CONSOLE OUTPUT (MANDATORY)" in rev_prompt
+        assert str(console_file) in rev_prompt
+        assert "FAILURE_HISTORY_ANALYSIS.md" in rev_prompt
+        assert "skip the classify_test_pattern write step" in rev_prompt
+        assert "This session has read-only history access" in rev_prompt
+
+    @pytest.mark.asyncio
+    async def test_round1_blind_omits_orchestrator_and_reaches_consensus(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """Round 1 peer prompt is blind and accepts {classification, reasoning} without agrees."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        orch_sentinel = "UNIQUE_ORCH_SENTINEL_REASONING"
+        captured_peer_prompts: list[str] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {"classification": "CODE ISSUE", "details": orch_sentinel}
+                ),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            captured_peer_prompts.append(prompt)
+            # Verify Round 1 accept_turn accepts blind JSON without "agrees"
+            blind_json = json.dumps(
+                {
+                    "classification": "CODE ISSUE",
+                    "reasoning": "Independent analysis without agrees",
+                }
+            )
+            assert kwargs["accept_turn"](blind_json) is True
+            return AIResult(success=True, text=blind_json, session_id="blind-s1")
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console output",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=3,
+            job_id="job-blind-r1",
+        )
+
+        assert len(captured_peer_prompts) == 1
+        r1_prompt = captured_peer_prompts[0]
+        assert "ORCHESTRATOR'S ANALYSIS" not in r1_prompt
+        assert "Classification: CODE ISSUE" not in r1_prompt
+        assert orch_sentinel not in r1_prompt
+        assert '"agrees"' not in r1_prompt
+
+        debate = results[0].peer_debate
+        assert debate is not None
+        assert debate.consensus_reached is True
+        assert debate.rounds_used == 1
+        peer_round = next(r for r in debate.rounds if r.role == "peer")
+        assert peer_round.agrees_with_orchestrator is True
+
+    @pytest.mark.asyncio
+    async def test_round2_debate_shares_analyses_and_rejects_missing_agrees(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """On Round 1 divergence, Round 2 includes orchestrator + other peers and requires agrees."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        orch_r0_sentinel = "UNIQUE_ORCH_SENTINEL_REASONING"
+        orch_r1_sentinel = "REVISED_ORCH_SENTINEL_DETAILS"
+        peer0_r1_sentinel = "PEER0_INDEPENDENT_PRODUCT_BUG"
+        peer1_r1_sentinel = "PEER1_INDEPENDENT_INFRA_FAILURE"
+
+        peer_prompts_by_round: dict[int, dict[str, str]] = {1: {}, 2: {}}
+        r2_accept_turns: dict[str, object] = {}
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {"classification": "CODE ISSUE", "details": orch_r0_sentinel}
+                ),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {"classification": "PRODUCT BUG", "details": orch_r1_sentinel}
+                ),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            provider = kwargs["ai_provider"]
+            round_num = 1 if kwargs.get("session_id") is None else 2
+            peer_prompts_by_round[round_num][provider] = prompt
+            if round_num == 1:
+                if provider == "gemini":
+                    return AIResult(
+                        success=True,
+                        text=json.dumps(
+                            {
+                                "classification": "PRODUCT BUG",
+                                "reasoning": peer0_r1_sentinel,
+                            }
+                        ),
+                        session_id="sess-gemini",
+                    )
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {
+                            "classification": "INFRASTRUCTURE",
+                            "reasoning": peer1_r1_sentinel,
+                        }
+                    ),
+                    session_id="sess-claude",
+                )
+
+            r2_accept_turns[provider] = kwargs["accept_turn"]
+            if provider == "gemini":
+                # Missing "agrees" in Round 2 must be rejected
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {
+                            "classification": "PRODUCT BUG",
+                            "reasoning": "Forgot agrees field",
+                        }
+                    ),
+                    session_id="sess-gemini",
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(
+                    agrees=True,
+                    classification="PRODUCT BUG",
+                    reasoning="Agree with revised product bug",
+                ),
+                session_id="sess-claude",
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console output",
+            repo_path=tmp_path,
+            main_ai_provider="openai",
+            main_ai_model="gpt-5",
+            peer_ai_configs=_peer_configs(),
+            max_rounds=2,
+            job_id="job-blind-r2",
+        )
+
+        # Round 1 prompts are blind
+        for prompt_text in peer_prompts_by_round[1].values():
+            assert "ORCHESTRATOR'S ANALYSIS" not in prompt_text
+            assert orch_r0_sentinel not in prompt_text
+            assert '"agrees"' not in prompt_text
+
+        # Round 2 prompts include orchestrator revised analysis, other peer's R1 response, and "agrees"
+        gemini_r2 = peer_prompts_by_round[2]["gemini"]
+        claude_r2 = peer_prompts_by_round[2]["claude"]
+        for prompt_text in (gemini_r2, claude_r2):
+            assert "ORCHESTRATOR'S ANALYSIS" in prompt_text
+            assert orch_r1_sentinel in prompt_text
+            assert '"agrees"' in prompt_text
+        assert peer1_r1_sentinel in gemini_r2
+        assert peer0_r1_sentinel not in gemini_r2
+        assert peer0_r1_sentinel in claude_r2
+        assert peer1_r1_sentinel not in claude_r2
+
+        # Round 2 rejects missing "agrees" in both accept_turn and parsed PeerRound
+        missing_agrees_payload = json.dumps(
+            {"classification": "PRODUCT BUG", "reasoning": "Forgot agrees field"}
+        )
+        assert callable(r2_accept_turns["gemini"])
+        assert r2_accept_turns["gemini"](missing_agrees_payload) is False
+
+        debate = results[0].peer_debate
+        assert debate is not None
+        gemini_r2_entry = next(
+            r
+            for r in debate.rounds
+            if r.role == "peer" and r.round == 2 and r.ai_provider == "gemini"
+        )
+        assert gemini_r2_entry.agrees_with_orchestrator is None
+        assert gemini_r2_entry.error is not None
