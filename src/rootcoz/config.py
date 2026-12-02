@@ -682,6 +682,16 @@ class Settings(BaseSettings):
             " submissions are accepted and queued as 'pending' until a slot frees."
         ),
     )
+    analysis_clone_depth: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Commits cloned per repository for an analysis workspace (tests "
+            "repository and additional repositories). Defaults to 1 because "
+            "analysis reads the working tree and code graph rather than git "
+            "history; raise only if custom project tooling requires history."
+        ),
+    )
     chat_clone_depth: int = Field(
         default=1,
         ge=1,

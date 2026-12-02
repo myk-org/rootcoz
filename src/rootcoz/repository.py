@@ -95,7 +95,14 @@ _LABELS: tuple[tuple[tuple[str, ...], str], ...] = (
         "Branch or ref not found",
     ),
     (
-        ("ssl certificate", "certificate verify", "server verification failed"),
+        (
+            "ssl certificate",
+            "certificate verify",
+            "certificate verification failed",
+            "self-signed certificate",
+            "self signed certificate",
+            "server verification failed",
+        ),
         "SSL verification failed",
     ),
     (("permission denied",), "Permission denied"),
@@ -417,6 +424,68 @@ def _run_git_in_group(
         )
 
 
+_BLOBLESS_FILTER = "blob:none"
+
+_FILTER_UNSUPPORTED_PATTERNS: tuple[str, ...] = (
+    "filtering not recognized",
+    "invalid filter-spec",
+    "unsupported filter",
+    "does not support --filter",
+    "does not support filter",
+    "unexpected 'filter'",
+    "filter is not supported",
+    "filter is disabled",
+    "filtering is not supported",
+    "object filtering not supported",
+    "uploadpack.allowfilter",
+)
+
+_NON_FILTER_FALLBACK_LABELS = frozenset(
+    {
+        "Authentication failed",
+        "Permission denied",
+        "Network DNS resolution failed",
+        "Clone timed out",
+        "Repository not found",
+        "SSL verification failed",
+    }
+)
+
+
+def _is_ssl_error(exc: GitCommandError) -> bool:
+    """True only when stderr classifies as an SSL/TLS verification failure."""
+    return clone_failure_reason(exc) == "SSL verification failed"
+
+
+def _is_explicit_filter_error(exc: GitCommandError) -> bool:
+    """True when the remote explicitly rejected the partial-clone filter option."""
+    stderr = (exc.stderr or "").lower()
+    return any(pattern in stderr for pattern in _FILTER_UNSUPPORTED_PATTERNS)
+
+
+def _is_promisor_fetch_fallback(exc: GitCommandError) -> bool:
+    """True when a promisor lazy-fetch failed for non-transport/non-auth reasons."""
+    stderr = (exc.stderr or "").lower()
+    return (
+        "promisor remote" in stderr
+        and clone_failure_reason(exc) not in _NON_FILTER_FALLBACK_LABELS
+    )
+
+
+def _is_partial_clone_fallback_error(exc: GitCommandError) -> bool:
+    """True when retrying without ``--filter`` can recover from a partial-clone failure."""
+    return _is_explicit_filter_error(exc) or _is_promisor_fetch_fallback(exc)
+
+
+def _should_use_blobless_filter(depth: int | None) -> bool:
+    """Use ``--filter=blob:none`` only when multiple commits or full history are fetched.
+
+    A ``depth=1`` clone has a single commit whose blobs are all needed immediately
+    for checkout; omitting ``--filter`` there avoids a second network round trip.
+    """
+    return depth is None or depth > 1
+
+
 def _git_clone(
     repo_url: str,
     clone_dir: Path,
@@ -424,12 +493,18 @@ def _git_clone(
     kill_after_timeout: float,
     depth: int | None = None,
     branch: str = "",
+    filter_spec: str = "",
+    no_checkout: bool = False,
     env: dict[str, str] | None = None,
 ) -> None:
     """``git clone`` in its own process group, killed **as a group** on timeout."""
     cmd_args = ["clone"]
     if depth is not None:
         cmd_args += ["--depth", str(depth)]
+    if filter_spec:
+        cmd_args.append(f"--filter={filter_spec}")
+    if no_checkout:
+        cmd_args.append("--no-checkout")
     if branch:
         cmd_args += ["--branch", branch]
     cmd_args += ["--", str(repo_url), str(clone_dir)]
@@ -447,16 +522,34 @@ def _git_fetch(
     *,
     kill_after_timeout: float,
     depth: int | None = None,
+    filter_spec: str = "",
 ) -> None:
     """``git fetch`` one object id in its own process group, killed as a group on timeout."""
     cmd_args = ["fetch"]
     if depth:
         cmd_args += ["--depth", str(depth)]
+    if filter_spec:
+        cmd_args.append(f"--filter={filter_spec}")
     cmd_args += ["--", "origin", sha]
     _run_git_in_group(
         cmd_args,
         cwd=target_dir,
         kill_after_timeout=kill_after_timeout,
+    )
+
+
+def _git_checkout(
+    target_dir: Path,
+    *checkout_args: str,
+    kill_after_timeout: float,
+    env: dict[str, str] | None = None,
+) -> None:
+    """``git checkout`` in its own process group, killed as a group on timeout."""
+    _run_git_in_group(
+        ["checkout", *checkout_args],
+        cwd=target_dir,
+        kill_after_timeout=kill_after_timeout,
+        env=env,
     )
 
 
@@ -485,8 +578,12 @@ def _clone_with_ssl_retry(
     depth: int | None = None,
     branch: str = "",
     deadline: float | None = None,
-) -> None:
-    """Clone a repo, retrying without SSL verification on cert errors.
+    *,
+    filter_spec: str = "",
+    no_checkout: bool = False,
+    ssl_no_verify: bool = False,
+) -> bool:
+    """Clone a repo, retrying on partial-clone refusal and HTTPS cert errors.
 
     Args:
         repo_url: Repository URL to clone.
@@ -494,53 +591,87 @@ def _clone_with_ssl_retry(
         depth: Number of commits to fetch. None means full clone (no --depth).
         branch: Git ref (branch/tag) to check out. Empty string means default branch.
         deadline: ``time.monotonic()`` value the whole clone must finish by.
+        filter_spec: Optional git partial-clone filter (e.g. ``"blob:none"``).
+        no_checkout: When True, pass ``--no-checkout`` to ``git clone``.
+        ssl_no_verify: When True, start directly with ``GIT_SSL_NO_VERIFY=1``.
+
+    Returns:
+        True if SSL verification was disabled for the successful clone.
     """
-    kwargs: dict[str, Any] = {}
-    if depth is not None:
-        kwargs["depth"] = depth
-    if branch:
-        kwargs["branch"] = branch
-    try:
-        _git_clone(
-            repo_url,
-            clone_dir,
-            kill_after_timeout=_remaining(deadline),
-            **kwargs,
-        )
-    except GitCommandError as exc:
-        stderr = str(exc)
-        if (
-            "SSL" in stderr
-            or "certificate" in stderr
-            or "server verification failed" in stderr
-        ):
-            logger.warning(
-                f"SSL certificate verification failed for {redact_url(str(repo_url))}, "
-                "retrying with SSL verification disabled (GIT_SSL_NO_VERIFY=1)"
-            )
-            # Clean up the partial clone before the retry.
-            _reset_target(clone_dir)
+    active_filter = filter_spec
+    disable_ssl = ssl_no_verify
+    is_https = str(repo_url).lower().startswith("https://")
+    clean_url = strip_url_credentials(str(repo_url))
+
+    while True:
+        kwargs: dict[str, Any] = {}
+        if depth is not None:
+            kwargs["depth"] = depth
+        if branch:
+            kwargs["branch"] = branch
+        if active_filter:
+            kwargs["filter_spec"] = active_filter
+        if no_checkout:
+            kwargs["no_checkout"] = True
+        if disable_ssl:
+            kwargs["env"] = {"GIT_SSL_NO_VERIFY": "1"}
+        try:
             _git_clone(
                 repo_url,
                 clone_dir,
                 kill_after_timeout=_remaining(deadline),
                 **kwargs,
-                env={"GIT_SSL_NO_VERIFY": "1"},
             )
-        else:
+            return disable_ssl
+        except GitCommandError as exc:
+            if active_filter and _is_explicit_filter_error(exc):
+                logger.info(
+                    "Remote rejected partial-clone filter for %s; retrying without --filter",
+                    clean_url,
+                )
+                active_filter = ""
+                _reset_target(clone_dir)
+                continue
+            if not disable_ssl and is_https and _is_ssl_error(exc):
+                logger.warning(
+                    "SSL certificate verification failed for %s, "
+                    "retrying with SSL verification disabled (GIT_SSL_NO_VERIFY=1)",
+                    clean_url,
+                )
+                disable_ssl = True
+                _reset_target(clone_dir)
+                continue
+            if active_filter and _is_promisor_fetch_fallback(exc):
+                logger.info(
+                    "Promisor blob fetch failed for %s; retrying without --filter",
+                    clean_url,
+                )
+                active_filter = ""
+                _reset_target(clone_dir)
+                continue
             raise
 
 
-def _has_remote_branch(git: Git, ref: str) -> bool:
+def _has_remote_branch(target_dir: Path, ref: str, deadline: float | None) -> bool:
     """Does ``refs/remotes/origin/<ref>`` resolve? A non-zero rev-parse is the answer."""
     try:
-        git.rev_parse("--verify", "--quiet", f"refs/remotes/origin/{ref}")
+        _run_git_in_group(
+            ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{ref}"],
+            cwd=target_dir,
+            kill_after_timeout=_remaining(deadline),
+        )
     except GitCommandError:
         return False
     return True
 
 
-def _checkout_ref(target_dir: Path, ref: str, deadline: float | None) -> None:
+def _checkout_ref(
+    target_dir: Path,
+    ref: str,
+    deadline: float | None,
+    *,
+    ssl_no_verify: bool = False,
+) -> None:
     """Check *ref* out, then retry it as a remote branch **only if that branch exists**.
 
     git never DWIMs a 40-hex argument as a ref name (git-branch(1): "it will be
@@ -557,14 +688,18 @@ def _checkout_ref(target_dir: Path, ref: str, deadline: float | None) -> None:
     abbreviated id gives ``pathspec ... did not match`` ("Branch or ref
     not found").
     """
-    git = Repo(target_dir).git
+    env = {"GIT_SSL_NO_VERIFY": "1"} if ssl_no_verify else None
     try:
-        git.checkout(ref, kill_after_timeout=_remaining(deadline))
+        _git_checkout(target_dir, ref, kill_after_timeout=_remaining(deadline), env=env)
     except GitCommandError:
-        if not _has_remote_branch(git, ref):
+        if not _has_remote_branch(target_dir, ref, deadline):
             raise
-        git.checkout(
-            "--detach", f"origin/{ref}", kill_after_timeout=_remaining(deadline)
+        _git_checkout(
+            target_dir,
+            "--detach",
+            f"origin/{ref}",
+            kill_after_timeout=_remaining(deadline),
+            env=env,
         )
 
 
@@ -616,27 +751,47 @@ def _fetch_commit_by_id(
     (auth, DNS, TLS, timeout) is raised at once: falling back against the same
     dead remote would spend a second deadline to learn the same thing.
     """
-    try:
-        repo = Repo.init(target_dir)
-        repo.create_remote("origin", str(repo_url))
-        _git_fetch(
-            target_dir,
-            sha,
-            depth=depth,
-            kill_after_timeout=_remaining(deadline),
-        )
-        repo.git.checkout(
-            "--detach", "FETCH_HEAD", kill_after_timeout=_remaining(deadline)
-        )
-    except GitCommandError as exc:
-        label = clone_failure_reason(exc)
-        if label in _FALLBACK_LABELS:
-            logger.info(
-                "Remote did not serve %s by id (%s); using a full clone", sha, label
+    active_filter = _BLOBLESS_FILTER if _should_use_blobless_filter(depth) else ""
+    clean_url = strip_url_credentials(str(repo_url))
+
+    while True:
+        try:
+            repo = Repo.init(target_dir)
+            repo.create_remote("origin", str(repo_url))
+            fetch_kwargs: dict[str, Any] = {
+                "depth": depth,
+                "kill_after_timeout": _remaining(deadline),
+            }
+            if active_filter:
+                fetch_kwargs["filter_spec"] = active_filter
+            _git_fetch(target_dir, sha, **fetch_kwargs)
+            _git_checkout(
+                target_dir,
+                "--detach",
+                "FETCH_HEAD",
+                kill_after_timeout=_remaining(deadline),
             )
-            return False
-        raise CloneRefUnavailableError(label, _ref_message(repo_url, sha, exc)) from exc
-    return True
+            return True
+        except GitCommandError as exc:
+            if active_filter and _is_partial_clone_fallback_error(exc):
+                logger.info(
+                    "Remote rejected partial-clone fetch for %s; retrying without --filter",
+                    clean_url,
+                )
+                active_filter = ""
+                _reset_target(target_dir)
+                continue
+            label = clone_failure_reason(exc)
+            if label in _FALLBACK_LABELS:
+                logger.info(
+                    "Remote did not serve %s by id (%s); using a full clone",
+                    sha,
+                    label,
+                )
+                return False
+            raise CloneRefUnavailableError(
+                label, _ref_message(repo_url, sha, exc)
+            ) from exc
 
 
 def _clone_by_ref_type(
@@ -653,10 +808,11 @@ def _clone_by_ref_type(
     A **full 40-hex** ref is fetched by object id (``git fetch --depth <d> origin
     <sha>`` + ``checkout --detach FETCH_HEAD``), so a commit that no branch or tag
     advertises can be obtained without cloning the whole history. When that is
-    impossible the ref is resolved the way this path always has -- a full clone
-    plus an explicit checkout -- because ``git clone --branch`` does not accept
-    raw SHAs, and for a strict server the commit may live only on a side branch.
-    Branch and tag refs keep the shallow-clone path.
+    impossible the ref is resolved via a blobless ``--no-checkout`` clone plus
+    explicit checkout (falling back to an unfiltered clone if the remote rejects
+    partial clones) so only the target commit's blobs are transferred. Branch and
+    tag refs use shallow clones, adding ``--filter=blob:none`` whenever
+    ``depth > 1`` or ``depth is None``.
 
     Args:
         repo_url: URL of the git repository to clone.
@@ -681,20 +837,50 @@ def _clone_by_ref_type(
             )
             return
         # Either the remote would not serve the object by id, or this is an
-        # abbreviated id no remote can be asked for. Resolve it the way this
-        # path always has, so nothing that works today stops working.
+        # abbreviated id no remote can be asked for. Resolve it locally via a
+        # blobless --no-checkout clone so only the target commit's blobs transfer.
         logger.info(f"{log_prefix} to {target_dir} (sha={branch}, local resolution)")
         _reset_target(target_dir)  # the fetch rung may have left a .git/ behind
         try:
-            _clone_with_ssl_retry(repo_url, target_dir, deadline=deadline)
-            _checkout_ref(target_dir, branch, deadline)
+            ssl_no_verify = _clone_with_ssl_retry(
+                repo_url,
+                target_dir,
+                deadline=deadline,
+                filter_spec=_BLOBLESS_FILTER,
+                no_checkout=True,
+            )
+            try:
+                _checkout_ref(target_dir, branch, deadline, ssl_no_verify=ssl_no_verify)
+            except GitCommandError as checkout_exc:
+                if not _is_partial_clone_fallback_error(checkout_exc):
+                    raise
+                logger.info(
+                    "Remote rejected partial-clone blob fetch on checkout for %s; "
+                    "retrying without --filter",
+                    strip_url_credentials(str(repo_url)),
+                )
+                _reset_target(target_dir)
+                ssl_no_verify = _clone_with_ssl_retry(
+                    repo_url,
+                    target_dir,
+                    deadline=deadline,
+                    no_checkout=True,
+                    ssl_no_verify=ssl_no_verify,
+                )
+                _checkout_ref(target_dir, branch, deadline, ssl_no_verify=ssl_no_verify)
         except GitCommandError as exc:
             raise _ref_unavailable(repo_url, branch, exc) from exc
     else:
         ref_msg = f" (ref={branch})" if branch else ""
         logger.info(f"{log_prefix} to {target_dir}{ref_msg}")
+        filter_spec = _BLOBLESS_FILTER if _should_use_blobless_filter(depth) else ""
         _clone_with_ssl_retry(
-            repo_url, target_dir, depth, branch=branch, deadline=deadline
+            repo_url,
+            target_dir,
+            depth,
+            branch=branch,
+            deadline=deadline,
+            filter_spec=filter_spec,
         )
 
 
@@ -707,7 +893,7 @@ class RepositoryManager:
         self.base_path.mkdir(parents=True, exist_ok=True)
         self.temp_dirs: list[Path] = []
 
-    def clone(self, repo_url: str | HttpUrl, depth: int = 50, branch: str = "") -> Path:
+    def clone(self, repo_url: str | HttpUrl, depth: int = 1, branch: str = "") -> Path:
         """Clone repository to a unique temporary directory.
 
         Each clone gets a UUID-based directory to support parallel webhook calls.
