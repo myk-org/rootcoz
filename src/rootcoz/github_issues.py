@@ -579,11 +579,7 @@ def github_search_run_scope() -> Iterator[None]:
     short-circuit across the entire analysis run instead of resetting them
     between phases.
     """
-    if _ACTIVE_GITHUB_SEARCH_LIMITER.get() is not None:
-        yield
-        return
-    limiter = _GitHubSearchLimiter()
-    with limiter.activate():
+    with _active_or_new_github_search_limiter():
         yield
 
 
