@@ -71,7 +71,9 @@ This clones the tests repository plus both extra repositories into the analysis 
 
 4. **Add peer AI configs for cross-model review.**
 
-   Turn on `Enable peer review` in the `Peer Analysis` section and add one entry per peer model. The main model analyzes first, the peers review in parallel, and the loop continues until they agree or the round limit is reached. Nobody has veto power — it is a debate that ends in a consensus answer.
+   Turn on `Enable peer review` in the `Peer Analysis` section and add one entry per peer model. Round 1 runs blind. After the orchestrator produces its initial analysis, each peer runs independently without seeing the orchestrator's classification or reasoning. Peers work from the same workspace evidence: failure details, console output, build artifacts, cloned repositories, `.rootcoz/` prompt gates, and read-only failure history.
+
+   If all valid participants agree on the classification after Round 1, the debate reaches consensus and stops. If verdicts diverge, the orchestrator revises its analysis and starts Round 2. From Round 2 onward, each peer receives the orchestrator's analysis and the other peers' previous-round assessments. A peer can also explicitly disagree (`agrees: false`) on factual, timeline, or root-cause errors even when the classification label matches. That disagreement triggers another revision round, up to `peer_analysis_max_rounds`.
 
    | Field | Server setting | Default |
    | --- | --- | --- |

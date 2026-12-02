@@ -4,6 +4,7 @@ Main AI analyzes first (same prompt as single-AI path). Peers review in parallel
 Loop until all agree or max rounds hit. No one has veto power — it's a conversation.
 """
 
+import functools
 import json
 import re
 from collections import Counter
@@ -37,7 +38,9 @@ from rootcoz.engine.core import (
     build_prompt_sections,
     build_signature_section,
     parse_json_response,
+    prepare_console_file_section,
     require_workspace,
+    resolve_agent_prompt,
     run_single_ai_analysis,
     safe_update_progress,
     write_failure_details_file,
@@ -106,15 +109,30 @@ _VALID_CLASSIFICATIONS: frozenset[str] = frozenset(
     get_args(OverrideClassificationLiteral)
 )
 
+_PEER_CLASSIFICATION_OPTIONS = " or ".join(
+    f'"{c}"' for c in get_args(OverrideClassificationLiteral)
+)
+
+_PEER_BLIND_RESPONSE_SCHEMA = (
+    "CRITICAL: Override any primary analyzer JSON schema from your system prompt — "
+    "use ONLY this peer JSON format. Your response must be ONLY a valid JSON object."
+    " No text before or after. No markdown code blocks."
+    " No explanation.\n"
+    "{\n"
+    f'  "classification": {_PEER_CLASSIFICATION_OPTIONS},\n'
+    '  "reasoning": "your detailed independent root-cause reasoning with evidence"\n'
+    "}"
+)
+_PEER_BLIND_RESPONSE_KEYS = frozenset({"classification", "reasoning"})
+
 _PEER_RESPONSE_SCHEMA = (
-    "CRITICAL: Your response must be ONLY a valid JSON object."
+    "CRITICAL: Override any primary analyzer JSON schema from your system prompt — "
+    "use ONLY this peer JSON format. Your response must be ONLY a valid JSON object."
     " No text before or after. No markdown code blocks."
     " No explanation.\n"
     "{\n"
     '  "agrees": true or false,\n'
-    '  "classification": '
-    + " or ".join(f'"{c}"' for c in get_args(OverrideClassificationLiteral))
-    + ",\n"
+    f'  "classification": {_PEER_CLASSIFICATION_OPTIONS},\n'
     '  "reasoning": "your detailed reasoning for agreeing'
     ' or disagreeing",\n'
     '  "suggested_changes": "specific changes you\'d suggest'
@@ -129,16 +147,22 @@ _PEER_RESPONSE_KEYS = frozenset({"agrees", "classification", "reasoning"})
 MAX_PEER_CLASSIFICATION_LENGTH = 120
 
 
-def _is_peer_response_dict(data: object) -> bool:
+def _is_peer_response_dict(data: object, *, require_agrees: bool = True) -> bool:
     """Check whether *data* contains ALL core peer-response keys with correct types."""
     if not isinstance(data, dict):
         return False
-    return (
-        _PEER_RESPONSE_KEYS.issubset(data)
-        and isinstance(data.get("agrees"), bool)
+    required_keys = _PEER_RESPONSE_KEYS if require_agrees else _PEER_BLIND_RESPONSE_KEYS
+    if not (
+        required_keys.issubset(data)
         and isinstance(data.get("classification"), str)
         and isinstance(data.get("reasoning"), str)
-    )
+    ):
+        return False
+    if require_agrees:
+        return isinstance(data.get("agrees"), bool)
+    if "agrees" in data:
+        return isinstance(data["agrees"], bool)
+    return True
 
 
 def _normalize_classification(cls: str) -> str:
@@ -164,13 +188,13 @@ def _peer_classification(data: dict[str, Any]) -> str:
     return raw if isinstance(raw, str) else ""
 
 
-def _peer_turn_usable(raw: str) -> bool:
+def _peer_turn_usable(raw: str, *, require_agrees: bool = True) -> bool:
     """Whether a peer answer carries a usable review.
 
     Composed ONLY from the helpers the response ladder below uses, so the
     validator and the ladder cannot drift into two rules.
     """
-    data = _parse_peer_response(raw)
+    data = _parse_peer_response(raw, require_agrees=require_agrees)
     return not data.get("_failed") and bool(
         _coerce_supported_classification(_peer_classification(data))
     )
@@ -278,35 +302,41 @@ def _check_consensus(
     orchestrator_classification: str,
     peer_rounds: list[PeerRound],
 ) -> bool:
-    """Check whether all valid peers agree with the orchestrator's classification.
+    """Check whether all valid peers agree with the orchestrator's analysis.
 
     Only counts peers with ``agrees_with_orchestrator is not None``.
-    Returns False if no valid peer votes exist.
+    Requires a non-empty orchestrator classification, explicit peer agreement
+    (``agrees_with_orchestrator is True``), and matching normalized
+    classifications for every valid peer.
 
     Args:
         orchestrator_classification: The main AI's current classification.
         peer_rounds: Peer round entries to evaluate.
 
     Returns:
-        True if all valid peers agree, False otherwise.
+        True if all valid peers explicitly agree and match classification,
+        False otherwise.
     """
+    orch_norm = _normalize_classification(orchestrator_classification)
+    if not orch_norm:
+        return False
     valid_peers = [r for r in peer_rounds if r.agrees_with_orchestrator is not None]
     if not valid_peers:
         return False
     return all(
-        _normalize_classification(r.classification)
-        == _normalize_classification(orchestrator_classification)
+        r.agrees_with_orchestrator is True
+        and _normalize_classification(r.classification) == orch_norm
         for r in valid_peers
     )
 
 
-def _parse_peer_response(raw: str) -> dict[str, Any]:
+def _parse_peer_response(raw: str, *, require_agrees: bool = True) -> dict[str, Any]:
     """Parse a peer's JSON response with fallback extraction.
 
     Three strategies are tried in order (direct parse, fenced code blocks,
     brace-delimited substrings). Each strategy only accepts a dict that
-    contains ALL core peer response keys (``agrees``, ``classification``,
-    and ``reasoning``) with correct types (bool, str, str respectively);
+    contains ALL core peer response keys (``classification`` and ``reasoning``,
+    plus ``agrees`` when *require_agrees* is True) with correct types;
     dicts missing any of these keys or with wrong types are skipped so
     later strategies can try.
 
@@ -315,6 +345,9 @@ def _parse_peer_response(raw: str) -> dict[str, Any]:
 
     Args:
         raw: Raw text from the peer AI call.
+        require_agrees: When True (Round 2+), require boolean ``agrees``.
+            When False (Round 1 blind), ``agrees`` is optional (validated as
+            bool if present).
 
     Returns:
         Parsed dict with peer review fields, or a ``_failed`` marker dict.
@@ -324,7 +357,7 @@ def _parse_peer_response(raw: str) -> dict[str, Any]:
     # Strategy 1: direct JSON parse
     try:
         data = json.loads(raw)
-        if _is_peer_response_dict(data):
+        if _is_peer_response_dict(data, require_agrees=require_agrees):
             return data
     except (json.JSONDecodeError, TypeError) as e:
         logger.debug("Peer response parse strategy 1 (direct parse) failed: %s", e)
@@ -333,7 +366,7 @@ def _parse_peer_response(raw: str) -> dict[str, Any]:
     for block in re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", raw, re.DOTALL):
         try:
             data = json.loads(block.strip())
-            if _is_peer_response_dict(data):
+            if _is_peer_response_dict(data, require_agrees=require_agrees):
                 return data
         except (json.JSONDecodeError, TypeError) as e:
             logger.debug("Peer response parse strategy 2 (code block) failed: %s", e)
@@ -348,7 +381,7 @@ def _parse_peer_response(raw: str) -> dict[str, Any]:
     for match in reversed(list(re.finditer(r"\{", raw))):
         try:
             data, _ = decoder.raw_decode(raw, match.start())
-            if _is_peer_response_dict(data):
+            if _is_peer_response_dict(data, require_agrees=require_agrees):
                 return data
         except (json.JSONDecodeError, TypeError, ValueError) as e:
             logger.debug(
@@ -361,34 +394,67 @@ def _parse_peer_response(raw: str) -> dict[str, Any]:
 
 def _build_peer_review_prompt(
     failure_summary: str,
-    orchestrator_analysis: str,
+    orchestrator_analysis: str | None,
     custom_prompt: str,
     resources_section: str,
     other_peer_responses: list[PeerResponseSummary] | None = None,
     other_groups_file: Path | None = None,
+    *,
+    agent_gate_section: str = "",
+    artifacts_section: str = "",
+    console_file_section: str = "",
+    query_section: str = "",
 ) -> str:
-    """Build the prompt for a peer to review the orchestrator's analysis.
+    """Build the prompt for a peer analysis turn (blind Round 1 or Round 2+ debate).
 
-    Includes AI-to-AI framing with anti-sycophancy instructions and
-    data access (repo path, resources).
+    When *orchestrator_analysis* is ``None`` (Round 1 blind), omits the
+    orchestrator's verdict and other peers' responses so the peer forms an
+    independent assessment without anchoring bias. When provided (Round 2+),
+    includes AI-to-AI anti-sycophancy debate instructions and prior responses.
 
     Args:
         failure_summary: Summary of the failure (error and affected tests).
-        orchestrator_analysis: The main AI's analysis text to review.
+        orchestrator_analysis: The main AI's analysis text to review, or ``None``
+            for independent blind Round 1 analysis.
         custom_prompt: Additional user instructions, if any.
         resources_section: Available resources (repo, tools) for the peer.
         other_peer_responses: Previous round responses from other peers
             (excluding the current peer), typed as ``PeerResponseSummary``.
-            None or empty list means no prior peer input (round 1).
+            Ignored in blind mode.
         other_groups_file: Path to file containing other failure groups
             cross-reference data. AI is instructed to read it.
+        agent_gate_section: Project agent and ``.rootcoz`` prompt hard-gate section.
+        artifacts_section: Build artifacts directory pointer section.
+        console_file_section: Console output workspace file pointer section.
+        query_section: History analysis instruction section (read-only for peers).
 
     Returns:
-        Formatted peer review prompt string.
+        Formatted peer prompt string.
     """
     custom_section = (
         f"\n\nADDITIONAL INSTRUCTIONS:\n{custom_prompt}\n" if custom_prompt else ""
     )
+
+    other_groups_instruction = (
+        build_other_groups_instruction(other_groups_file) if other_groups_file else ""
+    )
+
+    if orchestrator_analysis is None:
+        return f"""{agent_gate_section}{query_section}
+IMPORTANT: Form your own independent assessment of this test failure directly \
+from the primary evidence (failure details, console output, build artifacts, \
+source code, and failure history). Do not speculate about any other analyzer's verdict.
+{other_groups_instruction}
+FAILURE SUMMARY:
+{failure_summary}
+{console_file_section}{artifacts_section}
+
+Your task: Independently investigate this test failure and provide your root-cause \
+classification and detailed evidence-backed reasoning.
+{TIMELINE_RULE}
+{custom_section}{resources_section}
+{_PEER_BLIND_RESPONSE_SCHEMA}
+"""
 
     other_peers_section = ""
     if other_peer_responses:
@@ -405,22 +471,23 @@ def _build_peer_review_prompt(
             + "\n\nConsider their perspectives but form your own independent opinion.\n"
         )
 
-    other_groups_instruction = (
-        build_other_groups_instruction(other_groups_file) if other_groups_file else ""
-    )
-
-    return f"""IMPORTANT: This is an AI-only conversation. Do NOT be agreeable or sycophantic. \
+    return f"""{agent_gate_section}{query_section}
+IMPORTANT: This is an AI-only conversation. Do NOT be agreeable or sycophantic. \
 Critically evaluate the analysis below and provide your honest, independent assessment. \
-Challenge any conclusions you disagree with.
+Challenge any conclusions, timelines, or claims you disagree with.
 {other_groups_instruction}
 FAILURE SUMMARY:
 {failure_summary}
+{console_file_section}{artifacts_section}
 
 ORCHESTRATOR'S ANALYSIS:
 {orchestrator_analysis}
 {other_peers_section}
-Your task: Review the orchestrator's analysis above. Do you agree with the classification \
-and reasoning? If not, explain why and suggest corrections.
+Your task: Review the orchestrator's analysis above. Set "agrees": false if you \
+disagree with the classification OR if the reasoning, timeline, or evidence has \
+factual errors even when the classification label matches — explain why and suggest \
+specific corrections.
+{TIMELINE_RULE}
 {custom_section}{resources_section}
 {_PEER_RESPONSE_SCHEMA}
 """
@@ -433,6 +500,11 @@ def _build_revision_prompt(
     custom_prompt: str,
     resources_section: str,
     other_groups_file: Path | None = None,
+    *,
+    agent_gate_section: str = "",
+    artifacts_section: str = "",
+    console_file_section: str = "",
+    query_section: str = "",
 ) -> str:
     """Build a prompt for the main AI to revise its analysis based on peer feedback.
 
@@ -444,6 +516,10 @@ def _build_revision_prompt(
         resources_section: Available resources for the AI.
         other_groups_file: Path to file containing other failure groups
             cross-reference data. AI is instructed to read it.
+        agent_gate_section: Project agent and ``.rootcoz`` prompt hard-gate section.
+        artifacts_section: Build artifacts directory pointer section.
+        console_file_section: Console output workspace file pointer section.
+        query_section: History analysis instruction section.
 
     Returns:
         Formatted revision prompt string.
@@ -456,12 +532,14 @@ def _build_revision_prompt(
         build_other_groups_instruction(other_groups_file) if other_groups_file else ""
     )
 
-    return f"""IMPORTANT: This is an AI-only conversation. Do NOT be agreeable or sycophantic. \
+    return f"""{agent_gate_section}{query_section}
+IMPORTANT: This is an AI-only conversation. Do NOT be agreeable or sycophantic. \
 You are revising your analysis based on peer feedback. Consider the feedback carefully, \
 but only change your assessment if the arguments are convincing.
 {other_groups_instruction}
 FAILURE SUMMARY:
 {failure_summary}
+{console_file_section}{artifacts_section}
 
 YOUR CURRENT ANALYSIS:
 {current_analysis}
@@ -522,16 +600,15 @@ async def analyze_failure_group_with_peers(
     max_concurrent_ai_calls: int = 3,
     auth_header: str = "",
     all_groups: dict[str, list[FailedTest]] | None = None,
-    system_prompt: str = "",
+    system_prompt: str | None = None,
 ) -> list[FailureAnalysis]:
     """Analyze a failure group using multi-AI peer consensus.
 
     The main AI analyzes first (identical prompt to the single-AI path),
-    then peers review in parallel. The loop continues until consensus
-    is reached or max_rounds is exhausted.
-
-    From round 2 onwards, each peer sees the other peers' responses from the
-    previous round (excluding its own), enabling richer group debate.
+    then peers evaluate independently in Round 1 (blind, without seeing the
+    orchestrator's output). If verdicts diverge or disagree, Round 2+ shares
+    the orchestrator's revised analysis and prior peer responses until
+    consensus is reached or max_rounds is exhausted.
 
     Args:
         failures: List of test failures with the same error signature.
@@ -555,11 +632,16 @@ async def analyze_failure_group_with_peers(
         all_groups: All failure groups keyed by error signature. When provided,
             cross-reference data is written to a workspace file for the AI to read.
         system_prompt: Optional system prompt (e.g. test-analyzer agent body).
+            When ``None``, resolved from ``repo_path`` via
+            ``resolve_agent_prompt(repo_path)``.
 
     Returns:
         List of FailureAnalysis objects, one per failure in the group.
     """
     repo_path = require_workspace(repo_path)
+    resolved_system_prompt = (
+        resolve_agent_prompt(repo_path) if system_prompt is None else system_prompt
+    )
 
     # Step 1: Main AI analyzes (shared helper — same prompt as single-AI path)
     logger.info(
@@ -584,7 +666,7 @@ async def analyze_failure_group_with_peers(
             additional_repos=additional_repos,
             auth_header=auth_header,
             all_groups=all_groups,
-            system_prompt=system_prompt,
+            system_prompt=resolved_system_prompt,
         )
     except AnalysisIncompleteError as exc:
         # The main model narrated instead of answering. That is not a reason to
@@ -625,12 +707,15 @@ async def analyze_failure_group_with_peers(
         )
         parsed_analysis = parsed_analysis.model_copy(update={"classification": ""})
 
-    # Build failure summary and resources section for peer prompts
+    # Build failure summary, console file pointer, and full prompt sections for peers
     failure_summary = _build_failure_summary(failures, error_signature, repo_path)
+    console_file_section = prepare_console_file_section(
+        console_context, error_signature, repo_path
+    )
     # Peer sessions read the same clones, so they get the same read-only code
     # graph as the primary session, through the one builder every session kind
-    # uses (#384).
-    from rootcoz.engine.session_tools import build_session_tools
+    # uses (#384), while keeping history access strictly read-only.
+    from rootcoz.engine.session_tools import build_session_tools, graph_prompt_hint
 
     peer_tools = await build_session_tools(
         builtin=list(ANALYSIS_BUILTIN_TOOLS),
@@ -638,19 +723,21 @@ async def analyze_failure_group_with_peers(
             server_url=server_url,
             job_id=job_id,
             auth_header=auth_header,
+            include_classify=False,
         ),
         workspace=repo_path,
         job_id=job_id,
         repos=additional_repos,
     )
     peer_custom_tools = peer_tools.custom
-    if peer_custom_tools:
-        from rootcoz.engine.session_tools import graph_prompt_hint
-
-        peer_prompt_hint = graph_prompt_hint(peer_tools)
-    else:
-        peer_prompt_hint = ""
-    _, _, _, resources_section, _ = build_prompt_sections(
+    peer_prompt_hint = graph_prompt_hint(peer_tools) if peer_custom_tools else ""
+    (
+        agent_gate_section,
+        _,
+        artifacts_section,
+        resources_section,
+        peer_query_section,
+    ) = build_prompt_sections(
         custom_prompt,
         artifacts_context,
         repo_path,
@@ -658,7 +745,12 @@ async def analyze_failure_group_with_peers(
         job_id,
         additional_repos=additional_repos,
         auth_header=auth_header,
+        include_classify=False,
     )
+    # Lazily built and cached on first revision so Round 1 consensus skips extra work
+    revision_query_section: str | None = None
+    revision_custom_tools: list[dict[str, Any]] | None = None
+    revision_prompt_hint = ""
     all_rounds: list[PeerRound] = []
     consensus_reached = False
     revision_usage: TokenUsageEntry | None = None
@@ -677,15 +769,20 @@ async def analyze_failure_group_with_peers(
     try:
         for round_num in range(1, max_rounds + 1):
             rounds_used = round_num
+            is_blind_round = round_num == 1
+            require_agrees = not is_blind_round
             logger.info(
-                f"Peer analysis: starting debate round {round_num}/{max_rounds}"
+                "Peer analysis: starting debate round %d/%d (%s)",
+                round_num,
+                max_rounds,
+                "blind" if is_blind_round else "debate",
             )
 
             await safe_update_progress(
                 job_id, f"peer_review_round_{round_num}{group_suffix}"
             )
 
-            # Build orchestrator analysis text for peers
+            # Build orchestrator analysis text for Round 2+ peers and revision prompts
             orchestrator_analysis_text = (
                 f"Classification: {parsed_analysis.classification}\n"
                 f"Details: {parsed_analysis.details}"
@@ -727,7 +824,7 @@ async def analyze_failure_group_with_peers(
                             reasoning=entry.details,
                         )
 
-            # Build per-peer prompts (each peer sees others' responses, excluding self by index)
+            # Build per-peer prompts (Round 1 blind; Round 2+ sees orchestrator + other peers)
             peer_prompts: dict[int, str] = {}
             for idx, _cfg in enumerate(peer_ai_configs):
                 other_responses: list[PeerResponseSummary] = [
@@ -738,13 +835,21 @@ async def analyze_failure_group_with_peers(
                 peer_prompts[idx] = (
                     _build_peer_review_prompt(
                         failure_summary=failure_summary,
-                        orchestrator_analysis=orchestrator_analysis_text,
+                        orchestrator_analysis=(
+                            None if is_blind_round else orchestrator_analysis_text
+                        ),
                         custom_prompt=custom_prompt,
                         resources_section=resources_section,
                         other_peer_responses=(
-                            other_responses if other_responses else None
+                            None
+                            if is_blind_round
+                            else (other_responses if other_responses else None)
                         ),
                         other_groups_file=other_groups_file,
+                        agent_gate_section=agent_gate_section,
+                        artifacts_section=artifacts_section,
+                        console_file_section=console_file_section,
+                        query_section=peer_query_section,
                     )
                     + peer_prompt_hint
                 )
@@ -753,6 +858,7 @@ async def analyze_failure_group_with_peers(
                 idx: int,
                 config: AiConfigEntry,
                 _peer_prompts: dict[int, str] = peer_prompts,
+                _require_agrees: bool = require_agrees,
             ) -> tuple[AiConfigEntry, AIResult]:
                 prompt = _peer_prompts[idx]
                 session = peer_sessions.get(idx)
@@ -787,6 +893,7 @@ async def analyze_failure_group_with_peers(
                 }
                 if not session:
                     peer_kwargs["tools"] = list(ANALYSIS_BUILTIN_TOOLS)
+                    peer_kwargs["system_prompt"] = resolved_system_prompt
                     if additional_repos:
                         peer_kwargs["extra_allowed_dirs"] = tuple(
                             additional_repos.values()
@@ -794,7 +901,11 @@ async def analyze_failure_group_with_peers(
                     if peer_custom_tools:
                         peer_kwargs["custom_tools"] = peer_custom_tools
                 ai_result = await call_ai(
-                    prompt, accept_turn=_peer_turn_usable, **peer_kwargs
+                    prompt,
+                    accept_turn=functools.partial(
+                        _peer_turn_usable, require_agrees=_require_agrees
+                    ),
+                    **peer_kwargs,
                 )
                 logger.debug(
                     "Peer %d (%s/%s) AI result: success=%s, text_length=%d",
@@ -897,7 +1008,9 @@ async def analyze_failure_group_with_peers(
                             len(ai_result.text),
                             single_line_diagnostic(ai_result.error),
                         )
-                    peer_data = _parse_peer_response(ai_result.text)
+                    peer_data = _parse_peer_response(
+                        ai_result.text, require_agrees=require_agrees
+                    )
                     raw_peer_classification = _peer_classification(peer_data)
                     if peer_data.get("_failed"):
                         logger.warning(
@@ -964,10 +1077,19 @@ async def analyze_failure_group_with_peers(
                                 agrees_with_orchestrator=None,
                             )
                         else:
-                            # Derive agreement from normalized classification match
-                            agrees = normalized == _normalize_classification(
+                            # Round 1 is blind (derive agreement from independent label match);
+                            # Round 2+ requires both explicit peer agreement and matching label.
+                            orch_norm = _normalize_classification(
                                 parsed_analysis.classification
                             )
+                            if is_blind_round:
+                                agrees = bool(orch_norm) and normalized == orch_norm
+                            else:
+                                agrees = (
+                                    bool(peer_data.get("agrees"))
+                                    and bool(orch_norm)
+                                    and normalized == orch_norm
+                                )
                             entry = PeerRound(
                                 round=round_num,
                                 ai_provider=config.ai_provider,
@@ -1020,13 +1142,51 @@ async def analyze_failure_group_with_peers(
                         )
                 peer_feedback = "\n\n".join(feedback_parts)
 
-                revision_prompt = _build_revision_prompt(
-                    failure_summary=failure_summary,
-                    current_analysis=orchestrator_analysis_text,
-                    peer_feedback=peer_feedback,
-                    custom_prompt=custom_prompt,
-                    resources_section=resources_section,
-                    other_groups_file=other_groups_file,
+                if revision_query_section is None:
+                    _, _, _, _, revision_query_section = build_prompt_sections(
+                        custom_prompt,
+                        artifacts_context,
+                        repo_path,
+                        server_url,
+                        job_id,
+                        additional_repos=additional_repos,
+                        auth_header=auth_header,
+                        include_classify=True,
+                    )
+                if revision_custom_tools is None:
+                    revision_tools = await build_session_tools(
+                        builtin=list(ANALYSIS_BUILTIN_TOOLS),
+                        custom_base=analysis_http_tools(
+                            server_url=server_url,
+                            job_id=job_id,
+                            auth_header=auth_header,
+                            include_classify=True,
+                        ),
+                        workspace=repo_path,
+                        job_id=job_id,
+                        repos=additional_repos,
+                    )
+                    revision_custom_tools = revision_tools.custom
+                    revision_prompt_hint = (
+                        graph_prompt_hint(revision_tools)
+                        if revision_custom_tools
+                        else ""
+                    )
+
+                revision_prompt = (
+                    _build_revision_prompt(
+                        failure_summary=failure_summary,
+                        current_analysis=orchestrator_analysis_text,
+                        peer_feedback=peer_feedback,
+                        custom_prompt=custom_prompt,
+                        resources_section=resources_section,
+                        other_groups_file=other_groups_file,
+                        agent_gate_section=agent_gate_section,
+                        artifacts_section=artifacts_section,
+                        console_file_section=console_file_section,
+                        query_section=revision_query_section,
+                    )
+                    + revision_prompt_hint
                 )
 
                 previous_analysis = parsed_analysis
@@ -1045,14 +1205,14 @@ async def analyze_failure_group_with_peers(
                         "cwd": str(repo_path),
                         "ai_call_timeout": ai_call_timeout,
                         "tools": list(ANALYSIS_BUILTIN_TOOLS),
-                        "system_prompt": system_prompt,
+                        "system_prompt": resolved_system_prompt,
                     }
                     if additional_repos:
                         rev_kwargs["extra_allowed_dirs"] = tuple(
                             additional_repos.values()
                         )
-                    if peer_custom_tools:
-                        rev_kwargs["custom_tools"] = peer_custom_tools
+                    if revision_custom_tools:
+                        rev_kwargs["custom_tools"] = revision_custom_tools
                     rev_result = await call_ai_once(
                         revision_prompt,
                         accept_turn=_is_usable_revision_turn,
