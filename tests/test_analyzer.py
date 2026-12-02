@@ -4273,3 +4273,277 @@ def test_no_ephemeral_workspace_fallbacks() -> None:
             assert prefix not in source, (
                 f"{prefix} transient workspace re-added in {relative}"
             )
+
+
+class TestExecuteAiCallWithRetry:
+    """Shared bounded retry helper used by primary, peer, and revision calls (#708)."""
+
+    @pytest.mark.asyncio
+    async def test_execute_ai_call_with_retry_sleeps_backoff_and_reduces_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz.engine import core
+
+        now = 100.0
+        slept: list[float] = []
+        seen_timeouts: list[float | None] = []
+
+        def fake_monotonic() -> float:
+            return now
+
+        async def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            slept.append(seconds)
+            now += seconds
+
+        monkeypatch.setattr(core.time, "monotonic", fake_monotonic)
+        monkeypatch.setattr(core.asyncio, "sleep", fake_sleep)
+
+        async def invoke(attempt: int, attempt_timeout: float | None) -> AIResult:
+            nonlocal now
+            seen_timeouts.append(attempt_timeout)
+            if attempt == 1:
+                now += 30.0  # 30s elapsed out of 120s budget
+                return AIResult(success=False, text="", error="502 Bad Gateway")
+            return AIResult(success=True, text="recovered")
+
+        result = await core.execute_ai_call_with_retry(
+            invoke,
+            ai_provider="openai",
+            ai_model="gpt-5",
+            job_id="job-backoff",
+            call_type="peer",
+            prompt_chars=42,
+            ai_call_timeout=2,
+            retry_backoff_seconds=1.5,
+        )
+
+        assert result.success is True
+        assert result.text == "recovered"
+        assert slept == [1.5]
+        assert seen_timeouts[0] == 2
+        assert seen_timeouts[1] == pytest.approx((120.0 - 30.0 - 1.5) / 60.0)
+
+    @pytest.mark.asyncio
+    async def test_execute_ai_call_with_retry_skips_retry_when_timeout_budget_exhausted(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from rootcoz.engine import core
+
+        now = 100.0
+        slept: list[float] = []
+        attempts = 0
+
+        def fake_monotonic() -> float:
+            return now
+
+        async def fake_sleep(seconds: float) -> None:
+            slept.append(seconds)
+
+        monkeypatch.setattr(core.time, "monotonic", fake_monotonic)
+        monkeypatch.setattr(core.asyncio, "sleep", fake_sleep)
+
+        async def invoke(attempt: int, _timeout: float | None) -> AIResult:
+            nonlocal now, attempts
+            attempts += 1
+            now += 59.5  # 0.5s left <= 1.0s backoff
+            return AIResult(success=False, text="", error="502 Bad Gateway")
+
+        with capture_main_logs(caplog, logging.WARNING, logger=core.logger):
+            result = await core.execute_ai_call_with_retry(
+                invoke,
+                ai_provider="openai",
+                ai_model="gpt-5",
+                job_id="job-budget",
+                call_type="peer",
+                prompt_chars=42,
+                ai_call_timeout=1,
+                retry_backoff_seconds=1.0,
+            )
+
+        assert result.success is False
+        assert attempts == 1
+        assert slept == []
+        assert "timeout budget exhausted" in caplog.text
+        assert "retrying recoverable failure" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_execute_ai_call_with_retry_is_usable_exception_fails_closed_and_retries(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from rootcoz.engine import core
+
+        raw_narration = "UNLOGGED_RAW_MODEL_OUTPUT_708"
+        attempts = 0
+
+        async def invoke(attempt: int, _timeout: float | None) -> AIResult:
+            nonlocal attempts
+            attempts += 1
+            if attempt == 1:
+                return AIResult(success=True, text=raw_narration)
+            return AIResult(success=True, text="valid")
+
+        def flaky_validator(text: str) -> bool:
+            if text == raw_narration:
+                raise RuntimeError("PRIVATE_VALIDATOR_DETAIL_708")
+            return text == "valid"
+
+        with capture_main_logs(caplog, logging.WARNING, logger=core.logger):
+            result = await core.execute_ai_call_with_retry(
+                invoke,
+                ai_provider="openai",
+                ai_model="gpt-5",
+                job_id="job-usable-exc",
+                call_type="peer",
+                prompt_chars=20,
+                is_usable=flaky_validator,
+                retry_backoff_seconds=0.0,
+            )
+
+        assert result.success is True
+        assert result.text == "valid"
+        assert attempts == 2
+        assert "usability check raised" in caplog.text
+        assert raw_narration not in caplog.text
+        assert "PRIVATE_VALIDATOR_DETAIL_708" not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            AIResult(success=False, text="", error="AI session unavailable"),
+            AIResult(
+                success=False,
+                text="",
+                error="Server provider access requires an administrator grant",
+            ),
+            ValueError("Server provider access requires an administrator grant"),
+            TypeError("bad argument"),
+        ],
+    )
+    async def test_execute_ai_call_with_retry_fatal_exceptions_and_errors_do_not_retry(
+        self, outcome: object
+    ) -> None:
+        from rootcoz.ai_client import (
+            ExcludedServerModelError,
+            InactiveServerProviderError,
+            RejectedUserKeyError,
+            SessionCreationRefused,
+        )
+        from rootcoz.engine import core
+        from rootcoz.storage import AiSessionCollisionError
+
+        cases: list[object] = [
+            outcome,
+            InactiveServerProviderError("deactivated"),
+            ExcludedServerModelError("excluded"),
+            RejectedUserKeyError("rejected"),
+            AiSessionCollisionError("collision"),
+            SessionCreationRefused("AI session refused: undeclared"),
+        ]
+        for case in cases:
+            attempts = 0
+
+            async def invoke(
+                _attempt: int, _timeout: float | None, _case: object = case
+            ) -> AIResult:
+                nonlocal attempts
+                attempts += 1
+                if isinstance(_case, Exception):
+                    raise _case
+                assert isinstance(_case, AIResult)
+                return _case
+
+            result = await core.execute_ai_call_with_retry(
+                invoke,
+                ai_provider="openai",
+                ai_model="gpt-5",
+                job_id="job-fatal",
+                call_type="peer",
+                prompt_chars=10,
+                retry_backoff_seconds=0.0,
+            )
+            assert result.success is False
+            assert attempts == 1, f"Expected fail-fast for {case!r}, got {attempts}"
+
+    @pytest.mark.asyncio
+    async def test_execute_ai_call_with_retry_accumulates_token_usage_without_double_db_recording(
+        self,
+    ) -> None:
+        from pi_sidecar_client import AITokenUsage
+
+        from rootcoz.engine import core
+
+        recorded_usages: list[tuple[int, int, float | None, bool]] = []
+
+        def _make_result(
+            *, success: bool, text: str, error: str | None, usage: AITokenUsage
+        ) -> AIResult:
+            res = AIResult(success=success, text=text, error=error, usage=usage)
+
+            async def _record(**_kwargs: object) -> None:
+                assert res.usage is not None
+                recorded_usages.append(
+                    (
+                        res.usage.input_tokens,
+                        res.usage.output_tokens,
+                        res.usage.cost_usd,
+                        bool(res.usage.cost_partial),
+                    )
+                )
+
+            res.record_usage = _record  # type: ignore[method-assign]
+            return res
+
+        async def invoke(attempt: int, _timeout: float | None) -> AIResult:
+            if attempt == 1:
+                return _make_result(
+                    success=False,
+                    text="",
+                    error="502 Bad Gateway",
+                    usage=AITokenUsage(
+                        input_tokens=100,
+                        output_tokens=20,
+                        cache_read_tokens=10,
+                        cache_write_tokens=5,
+                        cost_usd=None,
+                        cost_partial=False,
+                        duration_ms=200,
+                    ),
+                )
+            return _make_result(
+                success=True,
+                text="ok",
+                error=None,
+                usage=AITokenUsage(
+                    input_tokens=150,
+                    output_tokens=30,
+                    cache_read_tokens=15,
+                    cache_write_tokens=7,
+                    cost_usd=0.004,
+                    cost_partial=False,
+                    duration_ms=350,
+                ),
+            )
+
+        final = await core.execute_ai_call_with_retry(
+            invoke,
+            ai_provider="openai",
+            ai_model="gpt-5",
+            job_id="job-usage",
+            call_type="peer",
+            prompt_chars=50,
+            retry_backoff_seconds=0.0,
+        )
+
+        # DB received each attempt's raw usage once (no double counting).
+        assert recorded_usages == [(100, 20, None, False), (150, 30, 0.004, False)]
+        # Returned result carries combined usage with cost_partial=True because attempt 1 had cost_usd=None.
+        assert final.usage is not None
+        assert final.usage.input_tokens == 250
+        assert final.usage.output_tokens == 50
+        assert final.usage.cache_read_tokens == 25
+        assert final.usage.cache_write_tokens == 12
+        assert final.usage.cost_usd == pytest.approx(0.004)
+        assert final.usage.cost_partial is True
+        assert final.usage.duration_ms == 550

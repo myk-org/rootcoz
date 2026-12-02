@@ -37,6 +37,7 @@ from rootcoz.engine.core import (
     build_other_groups_instruction,
     build_prompt_sections,
     build_signature_section,
+    execute_ai_call_with_retry,
     parse_json_response,
     prepare_console_file_section,
     require_workspace,
@@ -56,7 +57,6 @@ from rootcoz.models import (
     PeerRound,
     TokenUsageEntry,
 )
-from rootcoz.utils import single_line_diagnostic
 
 logger = get_child_logger(__name__)
 
@@ -80,6 +80,7 @@ def _round_usage(
         cache_write_tokens=usage.cache_write_tokens,
         total_tokens=usage.input_tokens + usage.output_tokens,
         cost_usd=usage.cost_usd,
+        cost_partial=bool(getattr(usage, "cost_partial", False)),
         duration_ms=usage.duration_ms,
     )
 
@@ -753,8 +754,10 @@ async def analyze_failure_group_with_peers(
     rounds_used = 0
     group_suffix = f" (group {group_label})" if group_label else ""
 
-    # Track AI sessions per peer for conversation continuity
+    # Track AI sessions per peer for conversation continuity, plus every created
+    # session ID across attempts/rounds so retries and cancellations never leak.
     peer_sessions: dict[int, str] = {}  # peer_idx -> session_id
+    peer_sessions_to_cleanup: set[str] = set()
 
     # Step 2: Debate loop
     logger.info(
@@ -880,28 +883,54 @@ async def analyze_failure_group_with_peers(
                     idx,
                     job_id,
                 )
-                peer_kwargs: dict[str, Any] = {
-                    "ai_provider": config.ai_provider,
-                    "ai_model": config.ai_model,
-                    "cwd": str(repo_path),
-                    "ai_call_timeout": ai_call_timeout,
-                    "session_id": session,
-                }
-                if not session:
-                    peer_kwargs["tools"] = list(ANALYSIS_BUILTIN_TOOLS)
-                    peer_kwargs["system_prompt"] = resolved_system_prompt
-                    if additional_repos:
-                        peer_kwargs["extra_allowed_dirs"] = tuple(
-                            additional_repos.values()
-                        )
-                    if peer_custom_tools:
-                        peer_kwargs["custom_tools"] = peer_custom_tools
-                ai_result = await call_ai(
-                    prompt,
-                    accept_turn=functools.partial(
-                        _peer_turn_usable, require_agrees=_require_agrees
-                    ),
-                    **peer_kwargs,
+                peer_accept_turn = functools.partial(
+                    _peer_turn_usable, require_agrees=_require_agrees
+                )
+
+                async def _invoke(
+                    attempt: int, attempt_timeout: float | None
+                ) -> AIResult:
+                    # Attempt 1 resumes the peer's existing session (if any);
+                    # attempt 2 starts a fresh session with full tools so a
+                    # wedged or evicted session cannot poison the retry.
+                    use_session = session if attempt == 1 else None
+                    peer_kwargs: dict[str, Any] = {
+                        "ai_provider": config.ai_provider,
+                        "ai_model": config.ai_model,
+                        "cwd": str(repo_path),
+                        "ai_call_timeout": attempt_timeout,
+                        "session_id": use_session,
+                    }
+                    if not use_session:
+                        peer_kwargs["tools"] = list(ANALYSIS_BUILTIN_TOOLS)
+                        peer_kwargs["system_prompt"] = resolved_system_prompt
+                        if additional_repos:
+                            peer_kwargs["extra_allowed_dirs"] = tuple(
+                                additional_repos.values()
+                            )
+                        if peer_custom_tools:
+                            peer_kwargs["custom_tools"] = peer_custom_tools
+                    res = await call_ai(
+                        prompt,
+                        accept_turn=peer_accept_turn,
+                        **peer_kwargs,
+                    )
+                    # Register immediately before record_usage/is_usable/backoff
+                    # so even cancellation mid-retry cleans up the session.
+                    if res.session_id:
+                        peer_sessions_to_cleanup.add(res.session_id)
+                    return res
+
+                ai_result = await execute_ai_call_with_retry(
+                    _invoke,
+                    ai_provider=config.ai_provider,
+                    ai_model=config.ai_model,
+                    job_id=job_id,
+                    call_type="peer",
+                    prompt_chars=len(prompt),
+                    ai_call_timeout=ai_call_timeout,
+                    is_usable=peer_accept_turn,
+                    allow_lost_session_retry=bool(session),
                 )
                 logger.debug(
                     "Peer %d (%s/%s) AI result: success=%s, text_length=%d",
@@ -910,13 +939,6 @@ async def analyze_failure_group_with_peers(
                     config.ai_model,
                     ai_result.success,
                     len(ai_result.text),
-                )
-                await ai_result.record_usage(
-                    request_id=job_id,
-                    call_type="peer",
-                    prompt_chars=len(prompt),
-                    ai_provider=config.ai_provider,
-                    ai_model=config.ai_model,
                 )
                 return config, ai_result
 
@@ -927,13 +949,26 @@ async def analyze_failure_group_with_peers(
                 peer_tasks, max_concurrency=max_concurrent_ai_calls
             )
 
-            # Capture session IDs from peer responses
+            # Capture session IDs from usable peer responses; clear stale
+            # entries after exhaustion so the next round rebuilds fresh.
             for i, result in enumerate(peer_results):
+                if isinstance(result, BaseException) and not isinstance(
+                    result, Exception
+                ):
+                    raise result
                 if isinstance(result, Exception):
+                    peer_sessions.pop(i, None)
                     continue
                 _cfg_r, ai_result_r = result
-                if ai_result_r.session_id:
+                if (
+                    ai_result_r.success
+                    and ai_result_r.session_id
+                    and _peer_turn_usable(
+                        ai_result_r.text, require_agrees=require_agrees
+                    )
+                ):
                     peer_sessions[i] = ai_result_r.session_id
+                    peer_sessions_to_cleanup.add(ai_result_r.session_id)
                     logger.debug(
                         "Peer %d (%s/%s): captured session_id=%s",
                         i,
@@ -941,6 +976,8 @@ async def analyze_failure_group_with_peers(
                         _cfg_r.ai_model,
                         ai_result_r.session_id,
                     )
+                else:
+                    peer_sessions.pop(i, None)
 
             # Process peer responses
             round_peer_entries: list[PeerRound] = []
@@ -970,17 +1007,6 @@ async def analyze_failure_group_with_peers(
                     continue
                 config, ai_result = result
                 if not ai_result.success:
-                    logger.error(
-                        "Peer %d (%s/%s) round %d AI call failed "
-                        "(status=%s, text_length=%d): %s",
-                        i,
-                        config.ai_provider,
-                        config.ai_model,
-                        round_num,
-                        ai_result.status_code,
-                        len(ai_result.text),
-                        single_line_diagnostic(format_ai_diagnostic(ai_result)),
-                    )
                     entry = PeerRound(
                         round=round_num,
                         ai_provider=config.ai_provider,
@@ -992,18 +1018,6 @@ async def analyze_failure_group_with_peers(
                         agrees_with_orchestrator=None,
                     )
                 else:
-                    if ai_result.error:
-                        logger.warning(
-                            "Peer %d (%s/%s) round %d completed with turn warning "
-                            "(status=%s, text_length=%d): %s",
-                            i,
-                            config.ai_provider,
-                            config.ai_model,
-                            round_num,
-                            ai_result.status_code,
-                            len(ai_result.text),
-                            single_line_diagnostic(ai_result.error),
-                        )
                     peer_data = _parse_peer_response(
                         ai_result.text, require_agrees=require_agrees
                     )
@@ -1157,82 +1171,68 @@ async def analyze_failure_group_with_peers(
 
                 previous_analysis = parsed_analysis
                 revision_usage = None
-                try:
-                    logger.info(
-                        "AI call: provider=%s, model=%s, call_type=revision, round=%d, job_id=%s",
-                        main_ai_provider,
-                        main_ai_model,
-                        round_num,
-                        job_id,
+                logger.info(
+                    "AI call: provider=%s, model=%s, call_type=revision, round=%d, job_id=%s",
+                    main_ai_provider,
+                    main_ai_model,
+                    round_num,
+                    job_id,
+                )
+                rev_kwargs: dict[str, Any] = {
+                    "ai_provider": main_ai_provider,
+                    "ai_model": main_ai_model,
+                    "cwd": str(repo_path),
+                    "ai_call_timeout": ai_call_timeout,
+                    "tools": list(ANALYSIS_BUILTIN_TOOLS),
+                    "system_prompt": resolved_system_prompt,
+                }
+                if additional_repos:
+                    rev_kwargs["extra_allowed_dirs"] = tuple(additional_repos.values())
+                if peer_custom_tools:
+                    rev_kwargs["custom_tools"] = peer_custom_tools
+
+                async def _invoke_revision(
+                    _attempt: int,
+                    attempt_timeout: float | None,
+                    _rev_prompt: str = revision_prompt,
+                    _rev_kwargs: dict[str, Any] = rev_kwargs,
+                ) -> AIResult:
+                    attempt_kwargs = (
+                        {**_rev_kwargs, "ai_call_timeout": attempt_timeout}
+                        if attempt_timeout != ai_call_timeout
+                        else _rev_kwargs
                     )
-                    rev_kwargs: dict[str, Any] = {
-                        "ai_provider": main_ai_provider,
-                        "ai_model": main_ai_model,
-                        "cwd": str(repo_path),
-                        "ai_call_timeout": ai_call_timeout,
-                        "tools": list(ANALYSIS_BUILTIN_TOOLS),
-                        "system_prompt": resolved_system_prompt,
-                    }
-                    if additional_repos:
-                        rev_kwargs["extra_allowed_dirs"] = tuple(
-                            additional_repos.values()
-                        )
-                    if peer_custom_tools:
-                        rev_kwargs["custom_tools"] = peer_custom_tools
-                    rev_result = await call_ai_once(
-                        revision_prompt,
+                    return await call_ai_once(
+                        _rev_prompt,
                         accept_turn=_is_usable_revision_turn,
-                        **rev_kwargs,
+                        **attempt_kwargs,
                     )
-                    logger.debug(
-                        "Revision round %d AI result: success=%s, text_length=%d, provider=%s, model=%s",
-                        round_num,
-                        rev_result.success,
-                        len(rev_result.text),
-                        main_ai_provider,
-                        main_ai_model,
+
+                rev_result = await execute_ai_call_with_retry(
+                    _invoke_revision,
+                    ai_provider=main_ai_provider,
+                    ai_model=main_ai_model,
+                    job_id=job_id,
+                    call_type="revision",
+                    prompt_chars=len(revision_prompt),
+                    ai_call_timeout=ai_call_timeout,
+                    is_usable=_is_usable_revision_turn,
+                )
+                logger.debug(
+                    "Revision round %d AI result: success=%s, text_length=%d, provider=%s, model=%s",
+                    round_num,
+                    rev_result.success,
+                    len(rev_result.text),
+                    main_ai_provider,
+                    main_ai_model,
+                )
+                revision_usage = (
+                    _round_usage(
+                        rev_result, main_ai_provider, main_ai_model, "revision"
                     )
-                    if not rev_result.success:
-                        logger.error(
-                            "Revision round %d AI call failed "
-                            "(status=%s, text_length=%d): %s",
-                            round_num,
-                            rev_result.status_code,
-                            len(rev_result.text),
-                            single_line_diagnostic(format_ai_diagnostic(rev_result)),
-                        )
-                    elif rev_result.error:
-                        logger.warning(
-                            "Revision round %d completed with turn warning: %s",
-                            round_num,
-                            single_line_diagnostic(rev_result.error),
-                        )
-                    revision_usage = (
-                        _round_usage(
-                            rev_result, main_ai_provider, main_ai_model, "revision"
-                        )
-                        if rev_result.usage is not None
-                        else None
-                    )
-                    await rev_result.record_usage(
-                        request_id=job_id,
-                        call_type="revision",
-                        prompt_chars=len(revision_prompt),
-                        ai_provider=main_ai_provider,
-                        ai_model=main_ai_model,
-                    )
-                except (
-                    TimeoutError,
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                    TypeError,
-                ) as exc:
-                    logger.warning(
-                        f"Revision round {round_num} raised {type(exc).__name__}; keeping prior analysis"
-                    )
-                    parsed_analysis = previous_analysis
-                    continue
+                    if rev_result.usage is not None
+                    else None
+                )
 
                 if rev_result.success:
                     revised = parse_json_response(rev_result.text)
@@ -1344,11 +1344,11 @@ async def analyze_failure_group_with_peers(
             rounds=all_rounds,
         )
     finally:
-        # Clean up all peer sessions
+        # Clean up every peer session created across all rounds and retries
         client = get_sidecar_client()
         from rootcoz.ai_client import delete_ai_session
 
-        for peer_sid in peer_sessions.values():
+        for peer_sid in peer_sessions_to_cleanup:
             try:
                 await delete_ai_session(client, peer_sid)
             except Exception:

@@ -15,13 +15,14 @@ import os
 import re
 import shutil
 import threading
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from git.exc import GitCommandError
-from pi_sidecar_client import run_parallel_with_limit
+from pi_sidecar_client import AITokenUsage, run_parallel_with_limit
 from pydantic import HttpUrl
 
 from rootcoz import get_child_logger
@@ -30,9 +31,13 @@ from rootcoz.ai_client import (
     RESOURCE_REPO_BROWSE_HINT,
     SESSION_REFUSAL_MARKER,
     AIResult,
+    SessionCreationRefused,
+    _is_lost_session_error,
     _is_refusal_text,
+    _sanitize_diagnostic,
     call_ai_once,
     format_ai_diagnostic,
+    replace_ai_result,
 )
 from rootcoz.config import Settings, get_settings, parse_additional_repos
 from rootcoz.engine.chat import analysis_http_tools
@@ -2486,13 +2491,17 @@ def _is_empty_ai_text(result: AIResult) -> bool:
     return bool(result.success) and not (result.text or "").strip()
 
 
-# Auth and session faults do not resolve themselves; a second attempt only
-# repeats the failure. A redacted user-key failure arrives as "AI call failed",
-# which is deliberately absent here so a recoverable failure stays retryable.
-# Both spellings of the invalid-key marker are listed because the sidecar and the
-# credential-verification path use different ones.
+# Auth, grant, and session-ownership faults do not resolve themselves; a second
+# attempt only repeats the failure (or, on a resumed peer retry that rebuilds a
+# fresh session, could bypass a resumed session's credential refusal). A redacted
+# user-key failure arrives as "AI call failed", which is deliberately absent here
+# so a recoverable failure stays retryable. Both spellings of the invalid-key
+# marker are listed because the sidecar and the credential-verification path use
+# different ones.
 _NON_RETRYABLE_AI_ERRORS = (
     "session not found",
+    "ai session unavailable",
+    "server provider access requires an administrator grant",
     "authentication required",
     "not authenticated",
     "not logged in",
@@ -2502,6 +2511,74 @@ _NON_RETRYABLE_AI_ERRORS = (
     # blip: the retry decision lowercases the detail before matching.
     SESSION_REFUSAL_MARKER.casefold(),
 )
+
+AI_RETRY_BACKOFF_SECONDS: float = 1.0
+_AI_CALL_MAX_ATTEMPTS: int = 2
+_AI_RETRY_EXCEPTIONS = (ValueError, RuntimeError, OSError, TimeoutError, TypeError)
+# ValueError covers InactiveServerProviderError, ExcludedServerModelError,
+# RejectedUserKeyError, AiSessionCollisionError, and plain grant/credential
+# refusals; TypeError is a programming error; SessionCreationRefused is a
+# RuntimeError subclass signaling a terminal sidecar refusal.
+_NON_RETRYABLE_AI_EXCEPTIONS = (ValueError, TypeError, SessionCreationRefused)
+
+
+def _is_retryable_ai_error(
+    error: str | None, *, allow_lost_session_retry: bool = False
+) -> bool:
+    """Whether a transport-level AI failure warrants a retry attempt.
+
+    Evaluates ONLY ``result.error`` (never ``result.text``), because model
+    narration may quote an auth phrase without the call itself being one.
+    """
+    detail = (error or "").lower()
+    if allow_lost_session_retry and _is_lost_session_error(detail):
+        # A resumed peer whose sidecar session was evicted can recover on a
+        # fresh session as long as no other fatal marker is present.
+        return not any(
+            marker != "session not found" and marker in detail
+            for marker in _NON_RETRYABLE_AI_ERRORS
+        )
+    return not any(marker in detail for marker in _NON_RETRYABLE_AI_ERRORS)
+
+
+def _merge_token_usage(
+    total: AITokenUsage | None, current: AITokenUsage | None
+) -> AITokenUsage | None:
+    """Accumulate token usage across retry attempts while preserving partial-cost flags."""
+    if current is None:
+        return total
+    if total is None:
+        return current
+    total_cost = total.cost_usd
+    curr_cost = current.cost_usd
+    if total_cost is not None and curr_cost is not None:
+        merged_cost: float | None = total_cost + curr_cost
+        merged_partial = bool(total.cost_partial or current.cost_partial)
+    elif total_cost is not None or curr_cost is not None:
+        merged_cost = (total_cost or 0.0) + (curr_cost or 0.0)
+        merged_partial = True
+    else:
+        merged_cost = None
+        merged_partial = bool(total.cost_partial or current.cost_partial)
+
+    if total.duration_ms is not None or current.duration_ms is not None:
+        merged_duration: int | None = (total.duration_ms or 0) + (
+            current.duration_ms or 0
+        )
+    else:
+        merged_duration = None
+
+    return AITokenUsage(
+        input_tokens=total.input_tokens + current.input_tokens,
+        output_tokens=total.output_tokens + current.output_tokens,
+        cache_read_tokens=total.cache_read_tokens + current.cache_read_tokens,
+        cache_write_tokens=total.cache_write_tokens + current.cache_write_tokens,
+        cost_usd=merged_cost,
+        cost_partial=merged_partial,
+        duration_ms=merged_duration,
+        provider=current.provider or total.provider,
+        model=current.model or total.model,
+    )
 
 
 #: Leading hex characters of the answer's SHA-256 kept in the WARNING line. The
@@ -2525,6 +2602,221 @@ def log_scrubbed_answer(answer: str, *, why: str) -> None:
         logger.debug("%s (scrubbed): %s", why, scrub_sensitive_data(answer))
 
 
+async def execute_ai_call_with_retry(
+    invoke: Callable[[int, float | None], Awaitable[AIResult]],
+    *,
+    ai_provider: str,
+    ai_model: str,
+    job_id: str,
+    call_type: str,
+    prompt_chars: int,
+    ai_call_timeout: float | None = None,
+    is_usable: Callable[[str], bool] | None = None,
+    max_attempts: int = _AI_CALL_MAX_ATTEMPTS,
+    retry_backoff_seconds: float | None = None,
+    allow_lost_session_retry: bool = False,
+) -> AIResult:
+    """Execute an AI call with bounded retry, backoff, timeout budget, and usage tracking.
+
+    Shared by primary analysis (``_call_ai_with_retry``), peer review
+    (``_call_peer``), and orchestrator revision calls so every path enforces the
+    same retry, redaction, and accounting rules.
+    """
+    backoff = (
+        AI_RETRY_BACKOFF_SECONDS
+        if retry_backoff_seconds is None
+        else max(0.0, retry_backoff_seconds)
+    )
+    deadline = (
+        time.monotonic() + ai_call_timeout * 60.0
+        if ai_call_timeout is not None and ai_call_timeout > 0
+        else None
+    )
+    attempt_timeout: float | None = ai_call_timeout
+    accumulated_usage: AITokenUsage | None = None
+    result = AIResult(success=False, text="AI call failed unexpectedly")
+
+    for attempt in range(1, max_attempts + 1):
+        raised_exc: Exception | None = None
+        try:
+            result = await invoke(attempt, attempt_timeout)
+        except _AI_RETRY_EXCEPTIONS as exc:
+            from rootcoz.engine.chat import safe_exception_frames
+
+            raised_exc = exc
+            logger.error(
+                "AI call raised %s: provider=%s, model=%s, attempt=%d\n%s",
+                type(exc).__name__,
+                ai_provider,
+                ai_model,
+                attempt,
+                safe_exception_frames(exc),
+            )
+            exc_label = f"AI call raised {type(exc).__name__}"
+            result = AIResult(success=False, text=exc_label, error=exc_label)
+
+        logger.info(
+            "AI call result: success=%s, text_length=%d, provider=%s, model=%s, "
+            "call_type=%s, attempt=%d",
+            result.success,
+            len(result.text),
+            ai_provider,
+            ai_model,
+            call_type,
+            attempt,
+        )
+
+        if not result.success:
+            logger.error(
+                "AI call failed (provider=%s, model=%s, status=%s, "
+                "text_length=%d, attempt=%d): %s",
+                ai_provider,
+                ai_model,
+                result.status_code,
+                len(result.text),
+                attempt,
+                single_line_diagnostic(format_ai_diagnostic(result)),
+            )
+        elif result.error:
+            logger.warning(
+                "AI call completed with turn warning (provider=%s, model=%s, "
+                "call_type=%s, status=%s): %s",
+                ai_provider,
+                ai_model,
+                call_type,
+                result.status_code,
+                single_line_diagnostic(_sanitize_diagnostic(result.error, ()) or ""),
+            )
+
+        await result.record_usage(
+            request_id=job_id,
+            call_type=call_type,
+            prompt_chars=prompt_chars,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+        )
+        accumulated_usage = _merge_token_usage(accumulated_usage, result.usage)
+
+        retry_reason: str | None = None
+        if not result.success:
+            if raised_exc is not None:
+                recoverable = not isinstance(raised_exc, _NON_RETRYABLE_AI_EXCEPTIONS)
+            else:
+                recoverable = _is_retryable_ai_error(
+                    result.error,
+                    allow_lost_session_retry=(
+                        allow_lost_session_retry and attempt == 1
+                    ),
+                )
+            if not recoverable or attempt >= max_attempts:
+                break
+            retry_reason = "failure"
+        elif _is_empty_ai_text(result):
+            logger.debug(
+                "AI returned empty response (attempt=%d/%d), provider=%s, "
+                "model=%s, call_type=%s, job_id=%s",
+                attempt,
+                max_attempts,
+                ai_provider,
+                ai_model,
+                call_type,
+                job_id,
+            )
+            if attempt >= max_attempts:
+                break
+            retry_reason = "empty"
+        elif is_usable is not None:
+            try:
+                usable = is_usable(result.text) is True
+            except Exception:  # noqa: BLE001 - a validator's bug must fail closed
+                logger.warning(
+                    "AI turn usability check raised; treating answer as unusable "
+                    "(provider=%s, model=%s, call_type=%s, job_id=%s)",
+                    ai_provider,
+                    ai_model,
+                    call_type,
+                    job_id,
+                )
+                usable = False
+            if usable:
+                break
+            # Narration or unparseable text without a usable answer: retry it.
+            # The text itself stays out of WARNING (see log_scrubbed_answer).
+            logger.warning(
+                "AI answer has no usable classification (attempt=%d/%d) "
+                "provider=%s, model=%s, call_type=%s, job_id=%s, "
+                "text_length=%d, text_sha256=%s",
+                attempt,
+                max_attempts,
+                ai_provider,
+                ai_model,
+                call_type,
+                job_id,
+                len(result.text or ""),
+                hashlib.sha256((result.text or "").encode()).hexdigest()[
+                    :AI_LOG_DIGEST_CHARS
+                ],
+            )
+            log_scrubbed_answer(
+                result.text or "", why="AI answer with no usable classification"
+            )
+            if attempt >= max_attempts:
+                break
+            retry_reason = "unusable"
+        else:
+            break
+
+        # Enforce timeout budget BEFORE logging retry intent or sleeping backoff.
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= backoff:
+                logger.warning(
+                    "AI call retry skipped: timeout budget exhausted "
+                    "(provider=%s, model=%s, call_type=%s, job_id=%s)",
+                    ai_provider,
+                    ai_model,
+                    call_type,
+                    job_id,
+                )
+                break
+
+        if retry_reason == "failure":
+            # Never log the provider error text. On a server-credential call it
+            # passes through unredacted and may echo a key, and this engine is
+            # shared by the user-key path too.
+            logger.warning(
+                "AI call failed (attempt=%d/%d); retrying recoverable failure: "
+                "provider=%s, model=%s, call_type=%s, job_id=%s",
+                attempt,
+                max_attempts,
+                ai_provider,
+                ai_model,
+                call_type,
+                job_id,
+            )
+
+        if backoff > 0:
+            await asyncio.sleep(backoff)
+
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "AI call retry skipped: timeout budget exhausted "
+                    "(provider=%s, model=%s, call_type=%s, job_id=%s)",
+                    ai_provider,
+                    ai_model,
+                    call_type,
+                    job_id,
+                )
+                break
+            attempt_timeout = remaining / 60.0
+
+    if accumulated_usage is not None and accumulated_usage is not result.usage:
+        result = replace_ai_result(result, usage=accumulated_usage)
+    return result
+
+
 async def _call_ai_with_retry(
     prompt: str,
     *,
@@ -2540,10 +2832,10 @@ async def _call_ai_with_retry(
     repos: dict[str, Path] | None = None,
     require_usable_analysis: bool = False,
 ) -> AIResult:
-    """Call AI with retry on empty response and record usage.
+    """Call AI with retry on recoverable/empty/unusable response and record usage.
 
-    Builds call kwargs, retries once on empty text, and records token
-    usage for each attempt. Used by both per-group and orchestrated
+    Builds call kwargs and delegates retry orchestration to
+    :func:`execute_ai_call_with_retry`. Used by both per-group and orchestrated
     analysis paths.
 
     Args:
@@ -2595,140 +2887,31 @@ async def _call_ai_with_retry(
         call_kwargs["system_prompt"] = system_prompt
     if custom_tools:
         call_kwargs["custom_tools"] = custom_tools
+    usability_check: Callable[[str], bool] | None = None
     if require_usable_analysis:
         # An error-bearing turn counts only when it already parses into an analysis;
         # without `accept_turn` a turn with no stop reason stays failed and retries.
-        call_kwargs["accept_turn"] = lambda text: parse_json_response(text) is not None
+        usability_check = lambda text: parse_json_response(text) is not None
+        call_kwargs["accept_turn"] = usability_check
 
-    max_attempts = 2
-    result = AIResult(success=False, text="AI call failed unexpectedly")
-    for attempt in range(1, max_attempts + 1):
-        try:
-            result = await call_ai_once(prompt, **call_kwargs)
-        except (ValueError, RuntimeError, OSError, TimeoutError, TypeError) as exc:
-            from rootcoz.engine.chat import safe_exception_frames
-
-            logger.error(
-                "AI call raised %s: provider=%s, model=%s, attempt=%d\n%s",
-                type(exc).__name__,
-                ai_provider,
-                ai_model,
-                attempt,
-                safe_exception_frames(exc),
-            )
-            result = AIResult(success=False, text="AI call failed unexpectedly")
-
-        logger.info(
-            "AI call result: success=%s, text_length=%d, provider=%s, model=%s, "
-            "call_type=%s, attempt=%d",
-            result.success,
-            len(result.text),
-            ai_provider,
-            ai_model,
-            call_type,
-            attempt,
+    async def _invoke(_attempt: int, attempt_timeout: float | None) -> AIResult:
+        attempt_kwargs = (
+            {**call_kwargs, "ai_call_timeout": attempt_timeout}
+            if attempt_timeout != ai_call_timeout
+            else call_kwargs
         )
+        return await call_ai_once(prompt, **attempt_kwargs)
 
-        if not result.success:
-            logger.error(
-                "AI call failed (provider=%s, model=%s, status=%s, "
-                "text_length=%d, attempt=%d): %s",
-                ai_provider,
-                ai_model,
-                result.status_code,
-                len(result.text),
-                attempt,
-                single_line_diagnostic(format_ai_diagnostic(result)),
-            )
-        elif result.error:
-            logger.warning(
-                "AI call completed with turn warning (provider=%s, model=%s, "
-                "status=%s): %s",
-                ai_provider,
-                ai_model,
-                result.status_code,
-                single_line_diagnostic(result.error),
-            )
-
-        await result.record_usage(
-            request_id=job_id,
-            call_type=call_type,
-            prompt_chars=len(prompt),
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-        )
-
-        if not result.success:
-            # A provider stream can end without a terminal event after the model
-            # has already emitted a full analysis, discarding it as a failure.
-            # That is transport-level, and a second attempt usually completes.
-            # Only the transport error decides recoverability: result.text is
-            # model-authored analysis and may quote a phrase that reads like an
-            # auth failure without the call being one.
-            detail = (result.error or "").lower()
-            recoverable = not any(
-                marker in detail for marker in _NON_RETRYABLE_AI_ERRORS
-            )
-            if not recoverable or attempt >= max_attempts:
-                break
-            # Never log the provider error text. On a server-credential call it
-            # passes through unredacted and may echo a key, and this engine is
-            # shared by the user-key path too.
-            logger.warning(
-                "AI call failed (attempt=%d/%d); retrying recoverable failure: "
-                "provider=%s, model=%s, job_id=%s",
-                attempt,
-                max_attempts,
-                ai_provider,
-                ai_model,
-                job_id,
-            )
-            continue
-
-        if not _is_empty_ai_text(result):
-            if (
-                not require_usable_analysis
-                or parse_json_response(result.text) is not None
-            ):
-                break
-            # Narration without a final answer is not an analysis: retry it.
-            # The text itself stays out of WARNING (see log_scrubbed_answer).
-            logger.warning(
-                "AI answer has no usable classification (attempt=%d/%d) "
-                "provider=%s, model=%s, call_type=%s, job_id=%s, "
-                "text_length=%d, text_sha256=%s",
-                attempt,
-                max_attempts,
-                ai_provider,
-                ai_model,
-                call_type,
-                job_id,
-                len(result.text or ""),
-                hashlib.sha256((result.text or "").encode()).hexdigest()[
-                    :AI_LOG_DIGEST_CHARS
-                ],
-            )
-            log_scrubbed_answer(
-                result.text or "", why="AI answer with no usable classification"
-            )
-            if attempt >= max_attempts:
-                break
-            continue
-
-        logger.debug(
-            "AI returned empty response (attempt=%d/%d), provider=%s, "
-            "model=%s, call_type=%s, job_id=%s",
-            attempt,
-            max_attempts,
-            ai_provider,
-            ai_model,
-            call_type,
-            job_id,
-        )
-        if attempt >= max_attempts:
-            break
-
-    return result
+    return await execute_ai_call_with_retry(
+        _invoke,
+        ai_provider=ai_provider,
+        ai_model=ai_model,
+        job_id=job_id,
+        call_type=call_type,
+        prompt_chars=len(prompt),
+        ai_call_timeout=ai_call_timeout,
+        is_usable=usability_check,
+    )
 
 
 async def run_single_ai_analysis(

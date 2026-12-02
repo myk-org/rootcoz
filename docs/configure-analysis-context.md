@@ -75,6 +75,8 @@ This clones the tests repository plus both extra repositories into the analysis 
 
    If all valid participants agree on the classification after Round 1, the debate reaches consensus and stops. If verdicts diverge, the orchestrator revises its analysis and starts Round 2. From Round 2 onward, each peer receives the orchestrator's analysis and the other peers' previous-round assessments. A peer can also explicitly disagree (`agrees: false`) on factual, timeline, or root-cause errors even when the classification label matches. That disagreement triggers another revision round, up to `peer_analysis_max_rounds`.
 
+   Each peer review call and orchestrator revision call retries once on recoverable transient errors, empty responses, or unparseable output (bounded by the call timeout budget, failing fast on authentication, grant, or session-refusal errors) before excluding the peer from consensus or keeping the prior orchestrator analysis.
+
    | Field | Server setting | Default |
    | --- | --- | --- |
    | Peer list | `peer_ai_configs`, stored as `provider:model,provider:model` | empty (no peers) |

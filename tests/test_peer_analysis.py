@@ -732,6 +732,7 @@ class TestAnalyzeWithPeers:
                 AIResult(
                     success=False,
                     text="failed",
+                    error="authentication required",
                     usage=AITokenUsage(input_tokens=22, output_tokens=2, cost_usd=0.02),
                 ),
                 AIResult(
@@ -938,8 +939,6 @@ class TestAnalyzeWithPeers:
             reasoning="ok",
         )
 
-        call_count = 0
-
         async def mock_peer_and_revision_call(
             prompt,
             *,
@@ -950,15 +949,12 @@ class TestAnalyzeWithPeers:
             session_id=None,
             **_kwargs,
         ):
-            nonlocal call_count
-            call_count += 1
-            # Calls 1-2: round 1 peers disagree
-            if call_count <= 2:
-                return AIResult(success=True, text=peer_disagree)
-            # Call 3: orchestrator revision FAILS
-            if call_count == 3:
+            # Orchestrator revision fails on every attempt
+            if "YOUR CURRENT ANALYSIS" in prompt:
                 return AIResult(success=False, text="CLI error: connection refused")
-            # Calls 4-5: round 2 peers agree (should see CODE ISSUE, preserved)
+            # Round 1 peers disagree; Round 2 peers agree (should see CODE ISSUE, preserved)
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                return AIResult(success=True, text=peer_disagree)
             return AIResult(success=True, text=peer_agree)
 
         with (
@@ -1015,8 +1011,6 @@ class TestAnalyzeWithPeers:
             reasoning="ok",
         )
 
-        call_count = 0
-
         async def mock_peer_and_revision_call(
             prompt,
             *,
@@ -1027,15 +1021,12 @@ class TestAnalyzeWithPeers:
             session_id=None,
             **_kwargs,
         ):
-            nonlocal call_count
-            call_count += 1
-            # Calls 1-2: round 1 peers disagree
-            if call_count <= 2:
-                return AIResult(success=True, text=peer_disagree)
-            # Call 3: orchestrator revision RAISES an exception
-            if call_count == 3:
+            # Orchestrator revision raises on every attempt
+            if "YOUR CURRENT ANALYSIS" in prompt:
                 raise RuntimeError("CLI process crashed")
-            # Calls 4-5: round 2 peers agree with preserved CODE ISSUE
+            # Round 1 peers disagree; Round 2 peers agree with preserved CODE ISSUE
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                return AIResult(success=True, text=peer_disagree)
             return AIResult(success=True, text=peer_agree)
 
         with (
@@ -1531,8 +1522,6 @@ class TestAnalyzeWithPeers:
         )
         peer_agree = _make_peer_json_response(agrees=True, classification="CODE ISSUE")
 
-        call_count = 0
-
         async def mock_peer_call(
             prompt,
             *,
@@ -1543,10 +1532,8 @@ class TestAnalyzeWithPeers:
             session_id=None,
             **_kwargs,
         ):
-            nonlocal call_count
-            call_count += 1
-            # First peer fails, second agrees
-            if call_count == 1:
+            # First peer (gemini) fails on both attempts, second agrees
+            if ai_provider == "gemini":
                 return AIResult(success=False, text="CLI crashed")
             return AIResult(success=True, text=peer_agree)
 
@@ -1813,9 +1800,8 @@ class TestAnalyzeWithPeers:
                 "sig123",
             )
         )
-        # One peer returns invalid classification, other agrees
-        call_count = 0
 
+        # One peer returns invalid classification, other agrees
         async def mock_peer_call(
             prompt,
             *,
@@ -1826,10 +1812,8 @@ class TestAnalyzeWithPeers:
             session_id=None,
             **_kwargs,
         ):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # Invalid classification
+            if ai_provider == "gemini":
+                # Invalid classification on every attempt
                 return AIResult(
                     success=True,
                     text=_make_peer_json_response(
@@ -2369,7 +2353,6 @@ class TestAnalyzeWithPeers:
         peer_agree = _make_peer_json_response(agrees=True, classification="CODE ISSUE")
 
         captured_round2: list[tuple[str, str, str]] = []  # (provider, model, prompt)
-        call_count = 0
 
         async def mock_calls(
             prompt,
@@ -2381,16 +2364,14 @@ class TestAnalyzeWithPeers:
             session_id=None,
             **_kwargs,
         ):
-            nonlocal call_count
-            call_count += 1
-            # Round 1: peer1 succeeds, peer2 CLI fails
-            if call_count == 1:
-                return AIResult(success=True, text=peer1_r1)
-            if call_count == 2:
-                return AIResult(success=False, text=cli_error_output)
             # Revision call
-            if call_count == 3:
+            if "YOUR CURRENT ANALYSIS" in prompt:
                 return AIResult(success=True, text=main_response_r2)
+            # Round 1: peer1 (gemini) succeeds, peer2 (claude) fails on both attempts
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                if ai_provider == "gemini":
+                    return AIResult(success=True, text=peer1_r1)
+                return AIResult(success=False, text=cli_error_output)
             # Round 2 peers
             captured_round2.append((ai_provider, ai_model, prompt))
             return AIResult(success=True, text=peer_agree)
@@ -2462,8 +2443,6 @@ class TestAnalyzeWithPeers:
         # "CODE ISSUE" since the invalid revision was rejected)
         peer_agree = _make_peer_json_response(agrees=True, classification="CODE ISSUE")
 
-        call_count = 0
-
         async def mock_calls(
             prompt,
             *,
@@ -2474,14 +2453,12 @@ class TestAnalyzeWithPeers:
             session_id=None,
             **_kwargs,
         ):
-            nonlocal call_count
-            call_count += 1
-            # Round 1 peer calls (2 peers)
-            if call_count <= 2:
-                return AIResult(success=True, text=peer_disagree)
-            # Revision call after round 1
-            if call_count == 3:
+            # Revision call returns malformed classification on every attempt
+            if "YOUR CURRENT ANALYSIS" in prompt:
                 return AIResult(success=True, text=revision_response)
+            # Round 1 peer calls
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                return AIResult(success=True, text=peer_disagree)
             # Round 2 peer calls
             return AIResult(success=True, text=peer_agree)
 
@@ -2624,7 +2601,6 @@ class TestAnalyzeWithPeers:
         ]
 
         captured_round2: list[tuple[str, str, str]] = []  # (provider, model, prompt)
-        call_count = 0
 
         async def mock_calls(
             prompt,
@@ -2636,19 +2612,17 @@ class TestAnalyzeWithPeers:
             session_id=None,
             **_kwargs,
         ):
-            nonlocal call_count
-            call_count += 1
-            # Round 1: peer0 succeeds, peer1 fails, peer2 succeeds
-            if call_count == 1:
-                return AIResult(success=True, text=peer0_r1)
-            if call_count == 2:
-                return AIResult(success=False, text="CLI_FAILURE_OUTPUT")
-            if call_count == 3:
-                return AIResult(success=True, text=peer2_r1)
-            # Call 4: revision
-            if call_count == 4:
+            # Revision call
+            if "YOUR CURRENT ANALYSIS" in prompt:
                 return AIResult(success=True, text=main_response_r2)
-            # Calls 5-7: round 2 peers
+            # Round 1: peer0 (gemini) succeeds, peer1 (cursor) fails on both attempts, peer2 (claude) succeeds
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                if ai_provider == "gemini":
+                    return AIResult(success=True, text=peer0_r1)
+                if ai_provider == "cursor":
+                    return AIResult(success=False, text="CLI_FAILURE_OUTPUT")
+                return AIResult(success=True, text=peer2_r1)
+            # Round 2 peers
             captured_round2.append((ai_provider, ai_model, prompt))
             return AIResult(success=True, text=peer_agree)
 
@@ -4759,7 +4733,7 @@ class TestIssue696PeerConsensusPromptsAndBlindRound1:
 
         async def mock_peer_call_ai(prompt, **kwargs):
             provider = kwargs["ai_provider"]
-            round_num = 1 if kwargs.get("session_id") is None else 2
+            round_num = 1 if "ORCHESTRATOR'S ANALYSIS" not in prompt else 2
             peer_prompts_by_round[round_num][provider] = prompt
             if round_num == 1:
                 if provider == "gemini":
@@ -4857,3 +4831,834 @@ class TestIssue696PeerConsensusPromptsAndBlindRound1:
         )
         assert gemini_r2_entry.agrees_with_orchestrator is None
         assert gemini_r2_entry.error is not None
+
+
+# ===========================================================================
+# Issue #708: bounded retry for peer and orchestrator revision calls
+# ===========================================================================
+
+
+class TestIssue708PeerAndRevisionRetry:
+    @pytest.mark.asyncio
+    async def test_peer_retries_once_on_transient_error_and_reaches_consensus(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Peer attempt 1 transient error retries once, reaches consensus, and combines usage + cost_partial."""
+        from unittest.mock import AsyncMock
+
+        from pi_sidecar_client import AITokenUsage
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        peer_attempts = 0
+        recorded_per_attempt: list[int] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            nonlocal peer_attempts
+            peer_attempts += 1
+            if peer_attempts == 1:
+                res = AIResult(
+                    success=False,
+                    text="",
+                    error="502 Bad Gateway",
+                    status_code=502,
+                    usage=AITokenUsage(
+                        input_tokens=100,
+                        output_tokens=20,
+                        cost_usd=None,
+                        duration_ms=200,
+                    ),
+                )
+            else:
+                res = AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {
+                            "classification": "CODE ISSUE",
+                            "reasoning": "Recovered after 502 retry",
+                        }
+                    ),
+                    session_id="sess-peer-ok",
+                    usage=AITokenUsage(
+                        input_tokens=120,
+                        output_tokens=30,
+                        cost_usd=0.002,
+                        duration_ms=250,
+                    ),
+                )
+
+            async def _record(**_kw):
+                assert res.usage is not None
+                recorded_per_attempt.append(res.usage.input_tokens)
+
+            res.record_usage = _record  # type: ignore[method-assign]
+            return res
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=1,
+            job_id="job-708-peer-transient",
+        )
+
+        assert peer_attempts == 2
+        assert recorded_per_attempt == [100, 120]
+        debate = results[0].peer_debate
+        assert debate is not None
+        assert debate.consensus_reached is True
+        peer_round = next(r for r in debate.rounds if r.role == "peer")
+        assert peer_round.agrees_with_orchestrator is True
+        assert peer_round.error is None
+        assert peer_round.token_usage is not None
+        assert peer_round.token_usage.input_tokens == 220
+        assert peer_round.token_usage.output_tokens == 50
+        assert peer_round.token_usage.cost_usd == pytest.approx(0.002)
+        assert peer_round.token_usage.cost_partial is True
+        assert peer_round.token_usage.duration_ms == 450
+
+    @pytest.mark.asyncio
+    async def test_peer_retries_once_on_unparseable_json_with_fresh_session(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Unparseable peer output retries on a fresh session with full tools and deletes every created session."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        peer_calls: list[dict] = []
+        deleted_sessions: list[str] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="PRODUCT BUG"),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            peer_calls.append(dict(kwargs))
+            idx = len(peer_calls)
+            if idx == 1:
+                # Round 1 attempt 1: unparseable prose with newly created session
+                return AIResult(
+                    success=True,
+                    text="Not JSON at all",
+                    session_id="sess-r1-bad",
+                )
+            if idx == 2:
+                # Round 1 attempt 2 (fresh): valid blind JSON disagreeing with PRODUCT BUG
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "CODE ISSUE", "reasoning": "Test bug"}
+                    ),
+                    session_id="sess-r1-ok",
+                )
+            if idx == 3:
+                # Round 2 attempt 1 (resuming sess-r1-ok): unparseable
+                return AIResult(
+                    success=True,
+                    text="Still narrating...",
+                    session_id="sess-r1-ok",
+                )
+            # Round 2 attempt 2 (fresh): valid Round 2 JSON with agrees=True
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+                session_id="sess-r2-fresh",
+            )
+
+        async def fake_delete(_client, sid: str) -> None:
+            deleted_sessions.append(sid)
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.ai_client.delete_ai_session", fake_delete)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            job_id="job-708-unparseable",
+        )
+
+        debate = results[0].peer_debate
+        assert debate is not None
+        assert debate.consensus_reached is True
+        assert len(peer_calls) == 4
+        # Round 1 attempt 2 is fresh with tools/system_prompt
+        assert peer_calls[1]["session_id"] is None
+        assert "tools" in peer_calls[1] and "system_prompt" in peer_calls[1]
+        # Round 2 attempt 1 resumed sess-r1-ok; attempt 2 rebuilt fresh with tools/system_prompt
+        assert peer_calls[2]["session_id"] == "sess-r1-ok"
+        assert peer_calls[3]["session_id"] is None
+        assert "tools" in peer_calls[3] and "system_prompt" in peer_calls[3]
+        # Every created session ID was cleaned up in finally
+        assert set(deleted_sessions) == {"sess-r1-bad", "sess-r1-ok", "sess-r2-fresh"}
+
+    @pytest.mark.asyncio
+    async def test_peer_round2_lost_session_recovers_with_fresh_session(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Round 2 resumed peer hitting 'session not found' rebuilds a fresh session on attempt 2."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        peer_calls: list[dict] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="PRODUCT BUG"),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            peer_calls.append(dict(kwargs))
+            idx = len(peer_calls)
+            if idx == 1:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "CODE ISSUE", "reasoning": "Disagree"}
+                    ),
+                    session_id="sess-evicted",
+                )
+            if idx == 2:
+                return AIResult(
+                    success=False,
+                    text="session not found",
+                    error="session not found",
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+                session_id="sess-rebuilt",
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            job_id="job-708-lost-session",
+        )
+
+        debate = results[0].peer_debate
+        assert debate is not None
+        assert debate.consensus_reached is True
+        assert [c["session_id"] for c in peer_calls] == [None, "sess-evicted", None]
+        assert "tools" in peer_calls[2] and "system_prompt" in peer_calls[2]
+
+    @pytest.mark.asyncio
+    async def test_peer_retries_once_on_transient_exception(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Peer raising TimeoutError on attempt 1 retries once and recovers."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        attempts = 0
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("upstream timed out")
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {"classification": "CODE ISSUE", "reasoning": "Recovered"}
+                ),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=1,
+            job_id="job-708-peer-exc",
+        )
+
+        assert attempts == 2
+        assert results[0].peer_debate is not None
+        assert results[0].peer_debate.consensus_reached is True
+
+    @pytest.mark.asyncio
+    async def test_peer_retry_exhaustion_drops_peer_clears_stale_session_and_preserves_error(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Exhausting 2 retries drops the peer, preserves error, and clears stale session for next round."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        peer1_session_ids: list[str | None] = []
+        peer1_r2_calls = 0
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            nonlocal peer1_r2_calls
+            provider = kwargs["ai_provider"]
+            is_r1 = "ORCHESTRATOR'S ANALYSIS" not in prompt
+            if provider == "gemini":
+                if is_r1:
+                    return AIResult(
+                        success=True,
+                        text=json.dumps(
+                            {"classification": "PRODUCT BUG", "reasoning": "r1"}
+                        ),
+                        session_id="sess-p0",
+                    )
+                if len(peer1_session_ids) < 3:
+                    return AIResult(
+                        success=True,
+                        text=_make_peer_json_response(
+                            agrees=False, classification="PRODUCT BUG"
+                        ),
+                        session_id="sess-p0",
+                    )
+                return AIResult(
+                    success=True,
+                    text=_make_peer_json_response(
+                        agrees=True, classification="CODE ISSUE"
+                    ),
+                    session_id="sess-p0",
+                )
+            # Peer 1 (claude): R1 succeeds -> establishes sess-p1-r1; R2 exhausts 2 retries; R3 must start fresh!
+            peer1_session_ids.append(kwargs.get("session_id"))
+            if is_r1:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "PRODUCT BUG", "reasoning": "r1"}
+                    ),
+                    session_id="sess-p1-r1",
+                )
+            if peer1_r2_calls < 2:
+                peer1_r2_calls += 1
+                return AIResult(
+                    success=False,
+                    text="",
+                    error="503 Service Unavailable",
+                    status_code=503,
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+                session_id="sess-p1-r3",
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="openai",
+            main_ai_model="gpt-5",
+            peer_ai_configs=_peer_configs(),
+            max_rounds=3,
+            max_concurrent_ai_calls=1,
+            job_id="job-708-exhaust",
+        )
+
+        assert peer1_r2_calls == 2
+        # R1=None, R2 attempt1="sess-p1-r1", R2 attempt2=None, R3=None (stale session cleared!)
+        assert peer1_session_ids == [None, "sess-p1-r1", None, None]
+        debate = results[0].peer_debate
+        assert debate is not None
+        r2_claude = next(
+            r
+            for r in debate.rounds
+            if r.role == "peer" and r.round == 2 and r.ai_provider == "claude"
+        )
+        assert r2_claude.agrees_with_orchestrator is None
+        assert r2_claude.error is not None
+        assert "503" in r2_claude.error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure_outcome",
+        [
+            AIResult(success=False, text="", error="authentication required"),
+            AIResult(success=False, text="", error="invalid_api_key"),
+            AIResult(success=False, text="", error="AI session unavailable"),
+            AIResult(
+                success=False,
+                text="",
+                error="Server provider access requires an administrator grant",
+            ),
+            AIResult(
+                success=False,
+                text="",
+                error="AI session refused: model undeclared",
+            ),
+            "inactive_exc",
+            "refused_exc",
+        ],
+    )
+    async def test_peer_non_retryable_error_fails_fast(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure_outcome: object
+    ) -> None:
+        """Non-retryable auth/grant/session-unavailable/refusal errors fail fast in 1 attempt."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.ai_client import (
+            InactiveServerProviderError,
+            SessionCreationRefused,
+        )
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        attempts = 0
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if failure_outcome == "inactive_exc":
+                raise InactiveServerProviderError("deactivated")
+            if failure_outcome == "refused_exc":
+                raise SessionCreationRefused("AI session refused: bad model")
+            assert isinstance(failure_outcome, AIResult)
+            return failure_outcome
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=1,
+            job_id="job-708-failfast",
+        )
+
+        assert attempts == 1
+        assert results[0].peer_debate is not None
+        peer_round = next(r for r in results[0].peer_debate.rounds if r.role == "peer")
+        assert peer_round.agrees_with_orchestrator is None
+        assert peer_round.error is not None
+
+    @pytest.mark.asyncio
+    async def test_peer_session_cleaned_up_on_cancellation_mid_retry(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A newly created peer session is deleted in finally even if cancelled during retry backoff."""
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from rootcoz.engine import core
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        deleted_sessions: list[str] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            # Returns unparseable text with a live session_id so retry backoff runs.
+            return AIResult(
+                success=True,
+                text="not valid json",
+                session_id="sess-cancelled-mid-retry",
+            )
+
+        async def cancelling_sleep(_seconds: float) -> None:
+            raise asyncio.CancelledError()
+
+        async def fake_delete(_client, sid: str) -> None:
+            deleted_sessions.append(sid)
+
+        monkeypatch.setattr(core, "AI_RETRY_BACKOFF_SECONDS", 0.5)
+        monkeypatch.setattr(core.asyncio, "sleep", cancelling_sleep)
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.ai_client.delete_ai_session", fake_delete)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        with pytest.raises(asyncio.CancelledError):
+            await analyze_failure_group_with_peers(
+                failures=[_make_failure()],
+                console_context="console",
+                repo_path=tmp_path,
+                main_ai_provider="claude",
+                main_ai_model="opus",
+                peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+                max_rounds=1,
+                job_id="job-708-cancel",
+            )
+
+        assert deleted_sessions == ["sess-cancelled-mid-retry"]
+
+    @pytest.mark.asyncio
+    async def test_revision_retries_once_on_transient_error_and_applies_revision(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Revision transient failure retries once, applies revised analysis, combines usage, keeps read-only tools."""
+        from unittest.mock import AsyncMock
+
+        from pi_sidecar_client import AITokenUsage
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        rev_calls: list[dict] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(
+                    classification="PRODUCT BUG", details="Initial"
+                ),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            rev_calls.append(dict(kwargs))
+            if len(rev_calls) == 1:
+                return AIResult(
+                    success=False,
+                    text="",
+                    error="502 Bad Gateway",
+                    status_code=502,
+                    usage=AITokenUsage(
+                        input_tokens=80,
+                        output_tokens=10,
+                        cost_usd=None,
+                        duration_ms=100,
+                    ),
+                )
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(
+                    classification="CODE ISSUE", details="Revised after retry"
+                ),
+                usage=AITokenUsage(
+                    input_tokens=90,
+                    output_tokens=15,
+                    cost_usd=0.003,
+                    duration_ms=150,
+                ),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            is_r1 = "ORCHESTRATOR'S ANALYSIS" not in prompt
+            if is_r1:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "CODE ISSUE", "reasoning": "Disagree"}
+                    ),
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            server_url="http://server.invalid",
+            job_id="job-708-rev-transient",
+        )
+
+        assert len(rev_calls) == 2
+        for call_kw in rev_calls:
+            tool_names = [t["name"] for t in call_kw.get("custom_tools", [])]
+            assert "classify_test_pattern" not in tool_names
+        assert results[0].analysis.classification == "CODE ISSUE"
+        assert results[0].analysis.details == "Revised after retry"
+        debate = results[0].peer_debate
+        assert debate is not None
+        assert debate.consensus_reached is True
+        r2_orch = next(
+            r for r in debate.rounds if r.role == "orchestrator" and r.round == 2
+        )
+        assert r2_orch.token_usage is not None
+        assert r2_orch.token_usage.input_tokens == 170
+        assert r2_orch.token_usage.output_tokens == 25
+        assert r2_orch.token_usage.cost_usd == pytest.approx(0.003)
+        assert r2_orch.token_usage.cost_partial is True
+
+    @pytest.mark.asyncio
+    async def test_revision_retries_once_on_unparseable_output_and_applies_revision(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Revision unparseable/invalid output retries once and applies the valid second attempt."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        rev_attempts = 0
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(
+                    classification="PRODUCT BUG", details="Initial"
+                ),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            nonlocal rev_attempts
+            rev_attempts += 1
+            if rev_attempts == 1:
+                return AIResult(success=True, text="Thinking out loud without JSON")
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(
+                    classification="CODE ISSUE", details="Revised JSON"
+                ),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "CODE ISSUE", "reasoning": "Disagree"}
+                    ),
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            job_id="job-708-rev-unparseable",
+        )
+
+        assert rev_attempts == 2
+        assert results[0].analysis.classification == "CODE ISSUE"
+        assert results[0].analysis.details == "Revised JSON"
+
+    @pytest.mark.asyncio
+    async def test_revision_retry_exhaustion_keeps_prior_analysis(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Revision failing twice stops at 2 attempts and preserves prior analysis."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        rev_attempts = 0
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(
+                    classification="CODE ISSUE", details="Prior analysis"
+                ),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            nonlocal rev_attempts
+            rev_attempts += 1
+            return AIResult(success=True, text="Still unparseable")
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "PRODUCT BUG", "reasoning": "Disagree"}
+                    ),
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            job_id="job-708-rev-exhaust",
+        )
+
+        assert rev_attempts == 2
+        assert results[0].analysis.classification == "CODE ISSUE"
+        assert results[0].analysis.details == "Prior analysis"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure_outcome",
+        [
+            AIResult(success=False, text="", error="authentication required"),
+            AIResult(success=False, text="", error="AI session unavailable"),
+            "excluded_exc",
+            "grant_value_error",
+        ],
+    )
+    async def test_revision_non_retryable_error_fails_fast(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure_outcome: object
+    ) -> None:
+        """Revision non-retryable auth/grant/session errors fail fast in 1 attempt and keep prior analysis."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.ai_client import ExcludedServerModelError
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        rev_attempts = 0
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(
+                    classification="CODE ISSUE", details="Prior kept"
+                ),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            nonlocal rev_attempts
+            rev_attempts += 1
+            if failure_outcome == "excluded_exc":
+                raise ExcludedServerModelError("excluded")
+            if failure_outcome == "grant_value_error":
+                raise ValueError(
+                    "Server provider access requires an administrator grant"
+                )
+            assert isinstance(failure_outcome, AIResult)
+            return failure_outcome
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "PRODUCT BUG", "reasoning": "Disagree"}
+                    ),
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            job_id="job-708-rev-failfast",
+        )
+
+        assert rev_attempts == 1
+        assert results[0].analysis.classification == "CODE ISSUE"
+        assert results[0].analysis.details == "Prior kept"
