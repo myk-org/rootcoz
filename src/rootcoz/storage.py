@@ -2472,9 +2472,6 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_tc_classification ON test_classifications (classification)"
         )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tc_error_signature ON test_classifications (error_signature)"
-        )
 
         # Users table — tracks all users (regular and admin)
         await db.execute("""
@@ -8816,6 +8813,8 @@ async def _override_failure_field(
                 extra_params = ("", value, original)
 
             for build_num in build_numbers:
+                if is_wildcard and (t, build_num) not in sig_map:
+                    continue
                 sig_v1, sig_v2 = sig_map.get((t, build_num), fallback_sig)
                 await db.execute(
                     f"INSERT INTO test_classifications "

@@ -537,6 +537,82 @@ async def test_override_classification_persists_per_test_signatures_and_provenan
     assert pat_by_test["t2"]["is_carried_forward"] == 0
 
 
+async def test_wildcard_child_override_inserts_only_real_test_build_pairs(
+    setup_test_db: Path,
+) -> None:
+    """Wildcard child override inserts only real (test, build) pairs with their own signatures."""
+    await _add_failure_history(
+        setup_test_db,
+        "job-wild",
+        "t1",
+        job_name="pipe",
+        error_signature="v1_t1",
+        error_signature_v2="v2_shared",
+        child_job_name="child-a",
+        child_build_number=10,
+    )
+    await _add_failure_history(
+        setup_test_db,
+        "job-wild",
+        "t2",
+        job_name="pipe",
+        error_signature="v1_t2",
+        error_signature_v2="v2_shared",
+        child_job_name="child-a",
+        child_build_number=20,
+    )
+
+    group = await storage.override_classification(
+        job_id="job-wild",
+        test_name="t1",
+        classification="PRODUCT BUG",
+        child_job_name="child-a",
+        child_build_number=0,
+        username="alice",
+        parent_job_name="pipe",
+    )
+    assert set(group) == {"t1", "t2"}
+
+    rows = await _fetch_tc_rows(setup_test_db, "job-wild")
+    assert len(rows) == 2
+
+    rows_by_pair = {(r["test_name"], r["child_build_number"]): r for r in rows}
+    assert set(rows_by_pair) == {("t1", 10), ("t2", 20)}
+    assert ("t1", 20) not in rows_by_pair
+    assert ("t2", 10) not in rows_by_pair
+
+    assert rows_by_pair[("t1", 10)]["error_signature"] == "v1_t1"
+    assert rows_by_pair[("t1", 10)]["error_signature_v2"] == "v2_shared"
+    assert rows_by_pair[("t1", 10)]["is_carried_forward"] == 0
+
+    assert rows_by_pair[("t2", 20)]["error_signature"] == "v1_t2"
+    assert rows_by_pair[("t2", 20)]["error_signature_v2"] == "v2_shared"
+    assert rows_by_pair[("t2", 20)]["is_carried_forward"] == 0
+
+    # Ensure t1's v1 anchor did not leak onto t2.
+    carried = await storage.carry_forward_user_overrides(
+        "job-wild-next",
+        _result_payload(
+            [],
+            job_name="pipe",
+            child_job_analyses=[
+                {
+                    "job_name": "child-a",
+                    "build_number": 21,
+                    "failures": [
+                        {
+                            "test_name": "t2",
+                            "error_signature": "v1_t1",
+                            "error_signature_v2": None,
+                        }
+                    ],
+                }
+            ],
+        ),
+    )
+    assert carried == 0
+
+
 async def test_legacy_unbackfilled_row_falls_back_readonly_to_failure_history(
     setup_test_db: Path,
 ) -> None:
