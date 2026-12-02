@@ -1087,9 +1087,14 @@ async def _internal_call(client, monkeypatch, prompt="hello", **kwargs):
 @pytest.mark.parametrize(
     ("stop_reason", "accept_turn", "expected_success"),
     [
-        # An explicit normal stop proves the turn finished.
+        # An explicit normal stop without a validator proves the turn finished.
         ("stop", None, True),
         ("end_turn", None, True),
+        # An explicit normal stop MUST still pass accept_turn when provided (#708).
+        ("stop", lambda _text: True, True),
+        ("end_turn", lambda _text: True, True),
+        ("stop", lambda _text: False, False),
+        ("end_turn", lambda _text: False, False),
         # No stop reason: only the caller's schema check can accept the turn.
         (None, lambda _text: True, True),
         (None, None, False),
@@ -1133,6 +1138,87 @@ async def test_error_bearing_turn_usability(
         assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
         assert result.session_id is None
         assert result.transcript_session_id == "s-new"
+
+
+@pytest.mark.asyncio
+async def test_error_bearing_turn_validator_exception_fails_closed_on_normal_stop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A raising ``accept_turn`` rejects the turn even on ``stop_reason='stop'``."""
+
+    def _boom(_text: str) -> bool:
+        raise RuntimeError("validator exploded")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sessions":
+            return httpx.Response(200, json={"session_id": "s-boom"})
+        if request.url.path.endswith("/prompt"):
+            return httpx.Response(
+                200,
+                json={
+                    "text": "some degraded text",
+                    "error": "502 Bad Gateway",
+                    "stop_reason": "stop",
+                },
+            )
+        return httpx.Response(204)
+
+    client, requests = _make_sidecar(handle)
+    try:
+        with capture_main_logs(caplog, logging.WARNING, logger=ai_client.logger):
+            result = await _internal_call(client, monkeypatch, accept_turn=_boom)
+    finally:
+        await client.close()
+    assert result.success is False
+    assert result.text == "502 Bad Gateway"
+    assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
+    assert result.session_id is None
+    assert "validator raised" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_run_session_prompt_deletes_created_session_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling mid-prompt (even repeatedly) completes session deletion before re-raising."""
+    cleanup_started = asyncio.Event()
+    allow_cleanup_finish = asyncio.Event()
+    cleanup_completed = False
+    deleted_sessions: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sessions":
+            return httpx.Response(200, json={"session_id": "s-cancel-mid-prompt"})
+        return httpx.Response(204)
+
+    async def cancelling_prompt(*_args, **_kwargs):
+        raise asyncio.CancelledError()
+
+    async def slow_delete(_client, session_id: str) -> None:
+        nonlocal cleanup_completed
+        deleted_sessions.append(session_id)
+        cleanup_started.set()
+        await allow_cleanup_finish.wait()
+        cleanup_completed = True
+
+    client, _requests = _make_sidecar(handle)
+    monkeypatch.setattr(ai_client, "_prompt_safely", cancelling_prompt)
+    monkeypatch.setattr(ai_client, "delete_ai_session", slow_delete)
+    try:
+        task = asyncio.create_task(_internal_call(client, monkeypatch))
+        await cleanup_started.wait()
+        # Deliver a second cancellation while cleanup is still in flight.
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        allow_cleanup_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await client.close()
+
+    assert deleted_sessions == ["s-cancel-mid-prompt"]
+    assert cleanup_completed is True
 
 
 @pytest.mark.asyncio

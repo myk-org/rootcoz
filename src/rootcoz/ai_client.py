@@ -42,9 +42,9 @@ from rootcoz.utils import _ANSI_SEQUENCE_RE, single_line_diagnostic
 
 logger = get_child_logger(__name__)
 
-# Stop reasons that mean the model finished its turn normally: only these (or an
-# explicit `accept_turn` verdict on a sidecar that reports no stop reason) let a
-# turn that also recorded an error count as usable.
+# Stop reasons that mean the model finished its turn normally: an explicit
+# abnormal stop is always rejected; a normal stop (or omitted stop reason) also
+# requires `accept_turn(text)` to pass whenever the caller supplied one.
 _NORMAL_STOP_REASONS = frozenset({"stop", "end_turn"})
 
 # The sidecar reports line separators as data; collapse them before a diagnostic
@@ -2324,9 +2324,10 @@ async def _prompt_safely(
     it the call is exactly today's POST.
 
     ``accept_turn`` is the ONE turn-usability owner: an HTTP 200 that also records an
-    error is usable only when the answer is non-empty and the turn provably finished
-    (``stop_reason`` normal, or no stop reason and the caller's schema check accepts
-    the text). A lost-session error is never usable: its text is a fragment from
+    error is usable only when the answer is non-empty, ``stop_reason`` is not
+    abnormal (normal or omitted), and whenever ``accept_turn`` is provided it returns
+    ``True`` (when ``accept_turn`` is omitted, an explicit normal ``stop_reason`` is
+    required). A lost-session error is never usable: its text is a fragment from
     before the session vanished, and the caller rebuilds instead. Everything
     downstream — session cleanup, source persistence, usage — therefore sees a
     single verdict.
@@ -2410,19 +2411,22 @@ def _turn_usable(
 ) -> bool:
     """Whether an error-bearing turn still produced a usable answer.
 
-    A validator that raises rejects the turn: an unusable turn must fail closed.
+    Empty text and explicit abnormal stop reasons are always rejected. When
+    ``accept_turn`` is provided it must always return ``True``, even if
+    ``stop_reason`` is normal; without ``accept_turn``, an explicit normal
+    ``stop_reason`` is required. A validator that raises fails closed.
     """
     if not text.strip():
         return False
-    if stop_reason is not None:
-        return stop_reason in _NORMAL_STOP_REASONS
-    if accept_turn is None:
+    if stop_reason is not None and stop_reason not in _NORMAL_STOP_REASONS:
         return False
-    try:
-        return accept_turn(text) is True
-    except Exception:  # noqa: BLE001 - a validator's bug must fail the turn closed
-        logger.warning("AI turn validator raised; treating the turn as unusable")
-        return False
+    if accept_turn is not None:
+        try:
+            return accept_turn(text) is True
+        except Exception:  # noqa: BLE001 - a validator's bug must fail the turn closed
+            logger.warning("AI turn validator raised; treating the turn as unusable")
+            return False
+    return stop_reason is not None
 
 
 async def _stream_prompt_safely(
@@ -2630,6 +2634,18 @@ async def _run_session_prompt(
         # Correlation handle for recorded transcripts (#328): the JSONL
         # file is keyed by this id and survives session deletion.
         result.transcript_session_id = session_id
+    except asyncio.CancelledError:
+        if created and session_id:
+            cleanup_task = asyncio.create_task(delete_ai_session(client, session_id))
+            try:
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        continue
+            except Exception:  # noqa: BLE001 - best-effort cleanup on cancel
+                logger.warning("Unable to clean up cancelled AI session")
+        raise
     except (
         httpx.HTTPError,
         OSError,

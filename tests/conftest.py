@@ -743,6 +743,7 @@ def _mock_sidecar_calls():
         # --- call sites that import call_ai* by name ---
         patch("rootcoz.engine.chat.call_ai", deny_ai),
         patch("rootcoz.engine.core.call_ai_once", deny_ai),
+        patch("rootcoz.engine.core.AI_RETRY_BACKOFF_SECONDS", 0.0),
         patch("rootcoz.peer_analysis.call_ai", deny_ai),
         patch("rootcoz.peer_analysis.call_ai_once", deny_ai),
         patch("pi_sidecar_client.call_ai", deny_ai),
