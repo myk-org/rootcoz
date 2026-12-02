@@ -680,11 +680,11 @@ class TestAgentGateSection:
         ) in peer_query
         assert "and classify_test_pattern" not in peer_query
         assert "read-only history" in peer_query
-        assert "Note for peer reviewers" in peer_query
         assert (
-            "skip the classify_test_pattern write step in FAILURE_HISTORY_ANALYSIS.md"
-            in peer_query
-        )
+            "Note: This session has read-only history access — "
+            "skip the classify_test_pattern write step in FAILURE_HISTORY_ANALYSIS.md; "
+            "only the initial primary analysis records test patterns."
+        ) in peer_query
 
         *_, primary_query = core_mod.build_prompt_sections(
             "",
@@ -696,7 +696,7 @@ class TestAgentGateSection:
             include_classify=True,
         )
         assert "and classify_test_pattern" in primary_query
-        assert "Note for peer reviewers" not in primary_query
+        assert "This session has read-only history access" not in primary_query
 
     def test_gate_empty_without_agents(self):
         from rootcoz.engine.core import build_agent_gate_section

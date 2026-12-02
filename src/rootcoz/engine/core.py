@@ -2212,9 +2212,9 @@ These instructions complement (do not replace) the main instructions above.
             ""
             if include_classify
             else (
-                "\nNote for peer reviewers: You have read-only history access — "
+                "\nNote: This session has read-only history access — "
                 "skip the classify_test_pattern write step in FAILURE_HISTORY_ANALYSIS.md; "
-                "only the primary analyzer records test patterns."
+                "only the initial primary analysis records test patterns."
             )
         )
 

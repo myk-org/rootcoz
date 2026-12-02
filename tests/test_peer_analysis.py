@@ -4514,7 +4514,7 @@ class TestIssue696PeerConsensusPromptsAndBlindRound1:
     async def test_peer_and_revision_receive_system_prompt_sections_and_scoped_tools(
         self, monkeypatch, tmp_path: Path
     ) -> None:
-        """Peers get resolved system_prompt on creation, full prompt sections, and read-only tools; revisions keep classify_test_pattern."""
+        """Peers and revisions get resolved system_prompt, full prompt sections, and read-only history tools (no classify_test_pattern)."""
         from unittest.mock import AsyncMock
 
         from rootcoz.engine import core as core_mod
@@ -4641,12 +4641,12 @@ class TestIssue696PeerConsensusPromptsAndBlindRound1:
             assert "FAILURE_HISTORY_ANALYSIS.md" in prompt_text
             assert "skip the classify_test_pattern write step" in prompt_text
 
-        # Orchestrator revision call receives full prompt sections + classify_test_pattern
+        # Orchestrator revision call receives full prompt sections + read-only history tools
         assert len(revision_invocations) == 1
         rev_prompt, rev_kwargs = revision_invocations[0]
         assert rev_kwargs.get("system_prompt") == expected_system_prompt
         rev_tool_names = [t["name"] for t in rev_kwargs.get("custom_tools") or []]
-        assert "classify_test_pattern" in rev_tool_names
+        assert "classify_test_pattern" not in rev_tool_names
         for read_tool in (
             "get_failure_history",
             "search_error_signature",
@@ -4660,7 +4660,8 @@ class TestIssue696PeerConsensusPromptsAndBlindRound1:
         assert "CONSOLE OUTPUT (MANDATORY)" in rev_prompt
         assert str(console_file) in rev_prompt
         assert "FAILURE_HISTORY_ANALYSIS.md" in rev_prompt
-        assert "Note for peer reviewers" not in rev_prompt
+        assert "skip the classify_test_pattern write step" in rev_prompt
+        assert "This session has read-only history access" in rev_prompt
 
     @pytest.mark.asyncio
     async def test_round1_blind_omits_orchestrator_and_reaches_consensus(

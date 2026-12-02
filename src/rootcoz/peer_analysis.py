@@ -736,7 +736,7 @@ async def analyze_failure_group_with_peers(
         _,
         artifacts_section,
         resources_section,
-        peer_query_section,
+        readonly_query_section,
     ) = build_prompt_sections(
         custom_prompt,
         artifacts_context,
@@ -747,10 +747,6 @@ async def analyze_failure_group_with_peers(
         auth_header=auth_header,
         include_classify=False,
     )
-    # Lazily built and cached on first revision so Round 1 consensus skips extra work
-    revision_query_section: str | None = None
-    revision_custom_tools: list[dict[str, Any]] | None = None
-    revision_prompt_hint = ""
     all_rounds: list[PeerRound] = []
     consensus_reached = False
     revision_usage: TokenUsageEntry | None = None
@@ -849,7 +845,7 @@ async def analyze_failure_group_with_peers(
                         agent_gate_section=agent_gate_section,
                         artifacts_section=artifacts_section,
                         console_file_section=console_file_section,
-                        query_section=peer_query_section,
+                        query_section=readonly_query_section,
                     )
                     + peer_prompt_hint
                 )
@@ -1142,37 +1138,7 @@ async def analyze_failure_group_with_peers(
                         )
                 peer_feedback = "\n\n".join(feedback_parts)
 
-                if revision_query_section is None:
-                    _, _, _, _, revision_query_section = build_prompt_sections(
-                        custom_prompt,
-                        artifacts_context,
-                        repo_path,
-                        server_url,
-                        job_id,
-                        additional_repos=additional_repos,
-                        auth_header=auth_header,
-                        include_classify=True,
-                    )
-                if revision_custom_tools is None:
-                    revision_tools = await build_session_tools(
-                        builtin=list(ANALYSIS_BUILTIN_TOOLS),
-                        custom_base=analysis_http_tools(
-                            server_url=server_url,
-                            job_id=job_id,
-                            auth_header=auth_header,
-                            include_classify=True,
-                        ),
-                        workspace=repo_path,
-                        job_id=job_id,
-                        repos=additional_repos,
-                    )
-                    revision_custom_tools = revision_tools.custom
-                    revision_prompt_hint = (
-                        graph_prompt_hint(revision_tools)
-                        if revision_custom_tools
-                        else ""
-                    )
-
+                # Reuse read-only history tools: primary analysis already recorded patterns, and set_test_classification inserts a new row per call.
                 revision_prompt = (
                     _build_revision_prompt(
                         failure_summary=failure_summary,
@@ -1184,9 +1150,9 @@ async def analyze_failure_group_with_peers(
                         agent_gate_section=agent_gate_section,
                         artifacts_section=artifacts_section,
                         console_file_section=console_file_section,
-                        query_section=revision_query_section,
+                        query_section=readonly_query_section,
                     )
-                    + revision_prompt_hint
+                    + peer_prompt_hint
                 )
 
                 previous_analysis = parsed_analysis
@@ -1211,8 +1177,8 @@ async def analyze_failure_group_with_peers(
                         rev_kwargs["extra_allowed_dirs"] = tuple(
                             additional_repos.values()
                         )
-                    if revision_custom_tools:
-                        rev_kwargs["custom_tools"] = revision_custom_tools
+                    if peer_custom_tools:
+                        rev_kwargs["custom_tools"] = peer_custom_tools
                     rev_result = await call_ai_once(
                         revision_prompt,
                         accept_turn=_is_usable_revision_turn,
