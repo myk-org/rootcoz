@@ -7,6 +7,7 @@ system.
 """
 
 import asyncio
+import functools
 import hashlib
 import importlib
 import json
@@ -1173,6 +1174,17 @@ _ARTIFACTS_EVIDENCE_FORMAT = (
     "Separate distinct artifact entries with paragraph breaks (double newlines)."
 )
 
+_RUBRIC_START_MARKER = "#### Classification Decision Rubric"
+_RUBRIC_END_MARKER = "### Step 3: Return JSON response"
+_RUBRIC_SYSTEM_PROMPT_POINTER = (
+    "apply the Classification Decision Rubric in your system prompt — refined by per-request\n"
+    "  ADDITIONAL INSTRUCTIONS first, then repository .rootcoz/ROOTCOZ_PROMPT.md when present)"
+)
+_RUBRIC_FALLBACK_POINTER = (
+    "apply the default Classification Decision Rubric below — refined by per-request\n"
+    "  ADDITIONAL INSTRUCTIONS first, then repository .rootcoz/ROOTCOZ_PROMPT.md or custom agent instructions when present)"
+)
+
 JSON_RESPONSE_SCHEMA = (
     "CRITICAL: Your FINAL response must be ONLY a valid JSON object. No text before or after. No markdown code"
     " blocks. No explanation.\n"
@@ -1183,10 +1195,8 @@ JSON_RESPONSE_SCHEMA = (
     "TWO-AXIS CLASSIFICATION SYSTEM:\n"
     "Every failure must be classified along TWO independent axes:\n"
     "\n"
-    'Axis 1 — "classification" (Root Cause — what is broken):\n'
-    '  - "CODE ISSUE" — test code is wrong\n'
-    '  - "PRODUCT BUG" — product under test has a defect\n'
-    '  - "INFRASTRUCTURE" — environment/cluster/resource problem\n'
+    'Axis 1 — "classification" (Root Cause — one of "CODE ISSUE", "PRODUCT BUG", "INFRASTRUCTURE";\n'
+    f"  {_RUBRIC_SYSTEM_PROMPT_POINTER}\n"
     "\n"
     'Axis 2 — "pattern" (how the failure manifests — set to "NEW" for initial analysis;\n'
     "  history analysis may refine it later):\n"
@@ -1272,6 +1282,86 @@ JSON_RESPONSE_SCHEMA = (
     f'{_ARTIFACTS_EVIDENCE_FORMAT}"\n'
     "}"
 )
+
+
+@functools.lru_cache(maxsize=4)
+def _load_classification_rubric_from(builtin: Path) -> str:
+    """Extract the single-source Classification Decision Rubric from *builtin*."""
+    if not builtin.is_file():
+        logger.warning(
+            "Built-in test-analyzer agent not found at %s; cannot load Classification Decision Rubric fallback",
+            builtin,
+        )
+        return ""
+    try:
+        content = builtin.read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        logger.warning(
+            "Failed to read built-in test-analyzer agent at %s; cannot load Classification Decision Rubric fallback",
+            builtin,
+            exc_info=True,
+        )
+        return ""
+    start = content.find(_RUBRIC_START_MARKER)
+    if start == -1:
+        logger.warning(
+            "Marker %r not found in %s; cannot load Classification Decision Rubric fallback",
+            _RUBRIC_START_MARKER,
+            builtin,
+        )
+        return ""
+    end = content.find(_RUBRIC_END_MARKER, start)
+    if end == -1:
+        logger.warning(
+            "Marker %r not found in %s; cannot load Classification Decision Rubric fallback",
+            _RUBRIC_END_MARKER,
+            builtin,
+        )
+        return ""
+    return content[start:end].strip()
+
+
+def _load_builtin_classification_rubric() -> str:
+    """Extract the single-source Classification Decision Rubric from built-in test-analyzer.md."""
+    return _load_classification_rubric_from(
+        ORCHESTRATOR_AGENTS_DIR / "test-analyzer.md"
+    )
+
+
+def build_rubric_fallback_section(system_prompt: str = "") -> str:
+    """Return a single-source rubric fallback block when *system_prompt* omits it."""
+    if "Classification Decision Rubric" in system_prompt:
+        return ""
+    rubric = _load_builtin_classification_rubric()
+    if not rubric:
+        return ""
+    logger.debug(
+        "System prompt omits Classification Decision Rubric; injecting single-source fallback section"
+    )
+    return (
+        "CLASSIFICATION DECISION RUBRIC (default fallback — apply per-request "
+        "ADDITIONAL INSTRUCTIONS first, then repository .rootcoz/ROOTCOZ_PROMPT.md "
+        "or custom agent instructions, then these built-in defaults):\n"
+        f"{rubric}\n\n"
+    )
+
+
+def build_json_response_schema(system_prompt: str = "") -> str:
+    """Return JSON_RESPONSE_SCHEMA, inlining the single-source rubric when omitted from *system_prompt*."""
+    if "Classification Decision Rubric" in system_prompt:
+        return JSON_RESPONSE_SCHEMA
+    rubric = _load_builtin_classification_rubric()
+    if not rubric:
+        return JSON_RESPONSE_SCHEMA
+    logger.debug(
+        "System prompt omits Classification Decision Rubric; injecting single-source fallback into JSON schema"
+    )
+    return JSON_RESPONSE_SCHEMA.replace(
+        _RUBRIC_SYSTEM_PROMPT_POINTER,
+        f"{_RUBRIC_FALLBACK_POINTER}\n\n{rubric}",
+        1,
+    )
+
 
 TIMELINE_RULE = (
     "\nTIMELINE RULE: All timestamps you cite in your analysis MUST be in "
@@ -2853,7 +2943,7 @@ Analyze this test failure from a CI job.
 Note: Multiple tests failed with the same error. Provide ONE analysis that applies to all of them.
 {TIMELINE_RULE}
 {custom_prompt_section}{resources_section}
-{JSON_RESPONSE_SCHEMA}
+{build_json_response_schema(system_prompt)}
 """
 
     if artifacts_context:

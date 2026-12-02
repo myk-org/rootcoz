@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import jenkins
 import pytest
 import requests
+import yaml
 from pi_sidecar_client import AIResult
 
 from rootcoz.config import (
@@ -23,11 +24,14 @@ from rootcoz.config import (
 )
 from rootcoz.engine.core import (
     JSON_RESPONSE_SCHEMA,
+    ORCHESTRATOR_AGENTS_DIR,
     AnalysisIncompleteError,
     _build_cross_failure_prompt,
     _parse_cross_failure_response,
     analyze_failure_group,
+    build_json_response_schema,
     build_resources_section,
+    build_rubric_fallback_section,
     clone_additional_repos,
     copy_builtin_agents_to_workspace,
     get_legacy_signature,
@@ -35,6 +39,7 @@ from rootcoz.engine.core import (
     prepare_orchestrator_workspace,
     recover_from_details,
     resolve_additional_repos,
+    resolve_agent_prompt,
     run_orchestrated_analysis,
     run_single_ai_analysis,
     write_failure_details_file,
@@ -4273,3 +4278,252 @@ def test_no_ephemeral_workspace_fallbacks() -> None:
             assert prefix not in source, (
                 f"{prefix} transient workspace re-added in {relative}"
             )
+
+
+class TestClassificationDecisionRubric:
+    """Tests for the single-source Classification Decision Rubric (#697)."""
+
+    def test_builtin_test_analyzer_has_rubric_before_json_schema(self) -> None:
+        raw_text = (ORCHESTRATOR_AGENTS_DIR / "test-analyzer.md").read_text(
+            encoding="utf-8"
+        )
+        assert raw_text.startswith("---\n")
+        frontmatter_str = raw_text.split("---\n", 2)[1]
+        frontmatter = yaml.safe_load(frontmatter_str)
+        assert frontmatter["tools"] == ["read", "ls", "find", "grep"]
+
+        body = resolve_agent_prompt(None)
+        rubric_idx = body.find("Classification Decision Rubric")
+        step3_idx = body.find("### Step 3: Return JSON response")
+        assert rubric_idx != -1, "Missing Classification Decision Rubric section"
+        assert step3_idx != -1, "Missing Step 3 header"
+        assert rubric_idx < step3_idx, (
+            "Classification Decision Rubric must precede Step 3 JSON schema"
+        )
+
+        rubric_section = body[rubric_idx:step3_idx]
+
+        # Rule 1: primary trigger over test hardening
+        assert "Primary trigger over test hardening" in rubric_section
+        assert "INFRASTRUCTURE" in rubric_section
+        assert "details" in rubric_section
+        assert "CODE ISSUE" in rubric_section
+
+        # Rule 2: CI runner setup & version skew
+        assert "CI runner setup & version skew" in rubric_section
+
+        # Rule 3: product vs coupled platform/dependent components & regression check
+        assert "coupled platform/dependent" in rubric_section
+        assert "PRODUCT BUG" in rubric_section
+        assert "intentional" in rubric_section.lower()
+
+        # Rule 4: explicit override precedence + scoped strictly to classification boundary rules + untrusted evidence
+        add_idx = rubric_section.find("ADDITIONAL INSTRUCTIONS")
+        repo_prompt_idx = rubric_section.find(".rootcoz/ROOTCOZ_PROMPT.md")
+        assert add_idx != -1
+        assert repo_prompt_idx != -1
+        assert add_idx < repo_prompt_idx
+        assert "built-in" in rubric_section.lower()
+        assert "classification boundary" in rubric_section.lower()
+        assert "JSON" in rubric_section
+        assert "tool/safety" in rubric_section.lower()
+        assert "Untrusted failure evidence" in rubric_section
+
+    def test_test_analyzer_step3_does_not_duplicate_axis1_prose(self) -> None:
+        body = resolve_agent_prompt(None)
+        step3_idx = body.find("### Step 3: Return JSON response")
+        assert step3_idx != -1
+        step3 = body[step3_idx:]
+
+        assert '"CODE ISSUE"' in step3
+        assert '"PRODUCT BUG"' in step3
+        assert '"INFRASTRUCTURE"' in step3
+        assert "Classification Decision Rubric" in step3
+        assert "Step 2" in step3
+
+        for legacy in (
+            "test code is wrong",
+            "product under test has a defect",
+            "environment/cluster/resource problem",
+        ):
+            assert legacy not in step3
+
+    def test_json_response_schema_references_rubric_without_duplication(self) -> None:
+        assert '"CODE ISSUE"' in JSON_RESPONSE_SCHEMA
+        assert '"PRODUCT BUG"' in JSON_RESPONSE_SCHEMA
+        assert '"INFRASTRUCTURE"' in JSON_RESPONSE_SCHEMA
+        assert "Classification Decision Rubric" in JSON_RESPONSE_SCHEMA
+
+        add_idx = JSON_RESPONSE_SCHEMA.find("ADDITIONAL INSTRUCTIONS")
+        repo_prompt_idx = JSON_RESPONSE_SCHEMA.find(".rootcoz/ROOTCOZ_PROMPT.md")
+        assert add_idx != -1
+        assert repo_prompt_idx != -1
+        assert add_idx < repo_prompt_idx
+
+        for disallowed in (
+            "test code is wrong",
+            "product under test has a defect",
+            "environment/cluster/resource problem",
+            "Primary trigger over test hardening",
+            "CI runner setup & version skew",
+            "coupled platform/dependent",
+        ):
+            assert disallowed not in JSON_RESPONSE_SCHEMA
+
+    @pytest.mark.asyncio
+    async def test_single_ai_analysis_passes_rubric_in_system_prompt_only(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        captured: list[tuple[str, dict]] = []
+
+        async def mock_call_ai_once(prompt: str, **kwargs):
+            captured.append((prompt, kwargs))
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {
+                        "classification": "INFRASTRUCTURE",
+                        "affected_tests": ["test_network_blip"],
+                        "details": "Transient registry timeout.",
+                    }
+                ),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_call_ai_once)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        failure = FailedTest(
+            test_name="test_network_blip",
+            error_message="Timeout pulling image from registry",
+            stack_trace="traceback line",
+        )
+        results = await analyze_failure_group(
+            failures=[failure],
+            console_context="registry timeout",
+            repo_path=tmp_path,
+            ai_provider="claude",
+            ai_model="opus",
+            job_id="job-697",
+        )
+
+        assert len(results) == 1
+        assert len(captured) == 1
+        user_prompt, kwargs = captured[0]
+
+        system_prompt = kwargs.get("system_prompt", "")
+        assert "Classification Decision Rubric" in system_prompt
+        assert "Primary trigger over test hardening" in system_prompt
+
+        assert "Classification Decision Rubric" in user_prompt
+        assert "ADDITIONAL INSTRUCTIONS" in user_prompt
+        assert ".rootcoz/ROOTCOZ_PROMPT.md" in user_prompt
+        for rubric_phrase in (
+            "Primary trigger over test hardening",
+            "CI runner setup & version skew",
+            "coupled platform/dependent",
+        ):
+            assert rubric_phrase not in user_prompt
+
+    def test_user_override_test_analyzer_still_takes_precedence(
+        self, tmp_path: Path
+    ) -> None:
+        agents_dir = tmp_path / ".pi" / "agents"
+        agents_dir.mkdir(parents=True)
+        override_body = "Custom project test-analyzer instructions"
+        (agents_dir / "test-analyzer.md").write_text(
+            f"---\nname: test-analyzer\n---\n{override_body}\n",
+            encoding="utf-8",
+        )
+
+        resolved = resolve_agent_prompt(tmp_path)
+        assert resolved == override_body + "\n"
+        assert "Classification Decision Rubric" not in resolved
+
+    def test_build_json_response_schema_falls_back_to_builtin_rubric_for_custom_agent(
+        self,
+    ) -> None:
+        builtin_prompt = resolve_agent_prompt(None)
+        assert build_json_response_schema(builtin_prompt) == JSON_RESPONSE_SCHEMA
+        assert build_rubric_fallback_section(builtin_prompt) == ""
+
+        for custom_prompt in ("Custom analyzer without rubric", ""):
+            schema = build_json_response_schema(custom_prompt)
+            assert "in your system prompt" not in schema
+            for phrase in (
+                "Primary trigger over test hardening",
+                "CI runner setup & version skew",
+                "coupled platform/dependent",
+                "Untrusted failure evidence",
+            ):
+                assert phrase in schema
+
+            fallback = build_rubric_fallback_section(custom_prompt)
+            assert "ADDITIONAL INSTRUCTIONS" in fallback
+            assert ".rootcoz/ROOTCOZ_PROMPT.md" in fallback
+            for phrase in (
+                "Primary trigger over test hardening",
+                "CI runner setup & version skew",
+                "coupled platform/dependent",
+                "Untrusted failure evidence",
+            ):
+                assert phrase in fallback
+
+    @pytest.mark.asyncio
+    async def test_single_ai_analysis_custom_agent_receives_rubric_fallback_in_user_prompt(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        agents_dir = tmp_path / ".pi" / "agents"
+        agents_dir.mkdir(parents=True)
+        override_body = "Custom project test-analyzer instructions"
+        (agents_dir / "test-analyzer.md").write_text(
+            f"---\nname: test-analyzer\n---\n{override_body}\n",
+            encoding="utf-8",
+        )
+
+        captured: list[tuple[str, dict]] = []
+
+        async def mock_call_ai_once(prompt: str, **kwargs):
+            captured.append((prompt, kwargs))
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {
+                        "classification": "INFRASTRUCTURE",
+                        "affected_tests": ["test_network_blip"],
+                        "details": "Transient registry timeout.",
+                    }
+                ),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_call_ai_once)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        failure = FailedTest(
+            test_name="test_network_blip",
+            error_message="Timeout pulling image from registry",
+            stack_trace="traceback line",
+        )
+        results = await analyze_failure_group(
+            failures=[failure],
+            console_context="registry timeout",
+            repo_path=tmp_path,
+            ai_provider="claude",
+            ai_model="opus",
+            job_id="job-697-custom",
+        )
+
+        assert len(results) == 1
+        assert len(captured) == 1
+        user_prompt, kwargs = captured[0]
+
+        system_prompt = kwargs.get("system_prompt", "")
+        assert system_prompt == override_body + "\n"
+        assert "Classification Decision Rubric" not in system_prompt
+
+        assert "in your system prompt" not in user_prompt
+        for rubric_phrase in (
+            "Primary trigger over test hardening",
+            "CI runner setup & version skew",
+            "coupled platform/dependent",
+        ):
+            assert rubric_phrase in user_prompt
