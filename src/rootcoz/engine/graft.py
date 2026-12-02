@@ -886,7 +886,7 @@ def _index_one(
                 }
                 if head is not None:
                     failed_payload["head"] = head
-                if isinstance(exc, _Limit):
+                if isinstance(exc, _Limit) and str(exc) == "workspace graph budget":
                     failed_payload["budget_limit"] = max_workspace_graph_bytes()
                 (destination / "failed.json").write_text(json.dumps(failed_payload))
             except OSError:

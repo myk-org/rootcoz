@@ -1295,6 +1295,22 @@ def test_head_keyed_failed_marker_skips_rescan_on_unchanged_head_and_resets_on_n
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
     assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
 
+    # Non-budget _Limit (e.g. missing graph directory) must NOT record budget_limit
+    # or retry when the workspace graph budget increases.
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
+    monkeypatch.setattr(
+        graft,
+        "_run",
+        lambda argv, **k: (_ for _ in ()).throw(graft._Limit("graph disk limit")),
+    )
+    graft.index_repositories(workspace, {"repo": repo})
+    failed_disk = json.loads(
+        (graft._root(workspace) / "repo" / "failed.json").read_text()
+    )
+    assert "budget_limit" not in failed_disk
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+
 
 def test_repo_head_ignores_inherited_git_dir_and_symlinks_and_budget_withheld_validates(
     tmp_path, monkeypatch
