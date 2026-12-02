@@ -233,7 +233,7 @@ def tests_repo_target(
     ref: str,
     additional_repos: Sequence[AdditionalRepo] | None = None,
     *,
-    depth: int = 50,
+    depth: int = 1,
 ) -> RepoTarget | None:
     """Build the tests-repo target, or ``None`` when there is no name to use.
 
@@ -644,7 +644,7 @@ async def clone_additional_repos(
                 name=repo.name,
                 url=repo.url,
                 ref=repo.ref,
-                depth=1,
+                depth=settings.analysis_clone_depth,
                 token=repo.token,
             )
             for repo in additional_repos_list

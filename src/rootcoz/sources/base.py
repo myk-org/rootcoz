@@ -536,6 +536,7 @@ async def setup_analysis_workspace(
         Tuple of ``(WorkspaceSetupResult, effective_artifacts_context)``.
         ``artifacts_context`` may be cleared if artifact linking fails.
     """
+    from rootcoz.config import get_settings
     from rootcoz.engine.core import (
         CLONE_FAILURES,
         RepoTarget,
@@ -558,7 +559,10 @@ async def setup_analysis_workspace(
 
     target = (
         tests_repo_target(
-            tests_repo_url, tests_repo_ref, additional_repos or [], depth=50
+            tests_repo_url,
+            tests_repo_ref,
+            additional_repos or [],
+            depth=get_settings().analysis_clone_depth,
         )
         if tests_repo_url
         else None

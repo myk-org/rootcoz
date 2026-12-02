@@ -582,7 +582,7 @@ def test_a_derived_name_colliding_with_an_additional_repo_is_renamed() -> None:
     assert target is not None
     assert target.name == "tests-repo-1"
     assert target.kind == "tests_repo"
-    assert target.depth == 50
+    assert target.depth == 1
 
 
 def test_a_url_without_a_name_yields_one_warning_and_no_target(caplog) -> None:
@@ -641,12 +641,99 @@ async def test_analysis_caller_pins_its_token_depth_ref_and_context(
 
     _url, _path, depth, branch, token = manager.calls[0]
     assert token == "tok"
-    assert (depth, branch) == (50, "main")
+    assert (depth, branch) == (1, "main")
     assert result.tests_repo_path == (tmp_path / "workspace-1" / "tests").resolve()
     assert result.cloned_repos == {"tests": result.tests_repo_path}
     assert result.repo_context == (
         "\nTest repository cloned from: https://gitlab.internal/group/tests (at tests/)"
     )
+
+
+async def test_analysis_clone_depth_reaches_tests_and_additional_repos(
+    tmp_path,
+) -> None:
+    """`analysis_clone_depth` controls both tests_repo and additional_repos in analysis."""
+    from rootcoz.engine.core import clone_additional_repos
+    from rootcoz.sources.base import setup_analysis_workspace
+
+    manager = RecordingManager(root=tmp_path)
+    custom = Settings(analysis_clone_depth=7, max_concurrent_repo_clones=4)
+    with (
+        patch("rootcoz.config.get_settings", return_value=custom),
+        patch("rootcoz.engine.core.get_settings", return_value=custom),
+    ):
+        await setup_analysis_workspace(
+            manager,
+            tests_repo_url="https://example.com/org/tests",
+            tests_repo_ref="main",
+            additional_repos=[
+                AdditionalRepo(name="extra", url="https://example.com/org/extra")
+            ],
+            job_id="",
+        )
+        await clone_additional_repos(
+            manager,
+            [AdditionalRepo(name="extra", url="https://example.com/org/extra")],
+            tmp_path / "workspace-1",
+        )
+
+    assert [call[2] for call in manager.calls] == [7, 7]
+
+
+async def test_reanalysis_caller_honors_analysis_clone_depth(
+    tmp_path, monkeypatch
+) -> None:
+    """_reanalyze_failure_background reads analysis_clone_depth from settings."""
+    from unittest.mock import AsyncMock
+
+    from rootcoz import storage
+    from rootcoz.main import _reanalyze_failure_background
+    from rootcoz.rootcoz_repo_settings import RootcozSettingsError
+
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "reanalysis-depth.db")
+    await storage.init_db()
+    await storage.save_result(
+        "job-reanalysis-depth",
+        "",
+        "completed",
+        {"failures": [{"id": "failure-depth", "reanalysis_status": "running"}]},
+    )
+    manager = RecordingManager(root=tmp_path)
+    custom = Settings(analysis_clone_depth=7)
+
+    with (
+        patch("rootcoz.main.get_settings", return_value=custom),
+        patch("rootcoz.main.RepositoryManager", return_value=manager),
+        patch(
+            "rootcoz.main._create_ai_auth_header",
+            new_callable=AsyncMock,
+            return_value="",
+        ),
+        patch("rootcoz.main.safe_update_clone_progress", new_callable=AsyncMock),
+        patch(
+            "rootcoz.main.resolve_repo_analysis_settings",
+            side_effect=RootcozSettingsError("stop here"),
+        ),
+    ):
+        await _reanalyze_failure_background(
+            "job-reanalysis-depth",
+            "failure-depth",
+            {},
+            "claude",
+            "opus",
+            None,
+            "",
+            None,
+            1,
+            "https://self.hosted/tests",
+            "main",
+            "tests-token",
+            None,
+            "admin",
+            1,
+        )
+
+    assert manager.calls[0][2] == 7
 
 
 async def test_analysis_caller_reports_a_refusal_as_a_redacted_failure(
@@ -1038,7 +1125,7 @@ async def test_reanalysis_caller_keeps_its_token_depth_and_warn_only_policy(
         )
 
     _url, _path, depth, branch, token = manager.calls[0]
-    assert (depth, branch, token) == (50, "main", "tests-token")
+    assert (depth, branch, token) == (1, "main", "tests-token")
     assert [(r["name"], r["active"], r["operation_id"]) for r in recorded] == [
         ("tests", True, "failure-pin:tests"),
         ("tests", False, "failure-pin:tests"),

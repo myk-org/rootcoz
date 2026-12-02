@@ -847,6 +847,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec("tests_repo_token", sensitive=True),
             SettingSpec("additional_repos"),
             SettingSpec("max_concurrent_repo_clones"),
+            SettingSpec("analysis_clone_depth"),
             SettingSpec("chat_clone_depth"),
             SettingSpec("repo_clone_timeout_seconds"),
             SettingSpec(

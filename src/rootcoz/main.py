@@ -8707,7 +8707,7 @@ async def _reanalyze_failure_background(
                 str(tests_repo_url),
                 tests_repo_ref,
                 additional_repos_list or [],
-                depth=50,
+                depth=get_settings().analysis_clone_depth,
             )
             if tests_repo_url
             else None
