@@ -25,6 +25,23 @@ const DUPLICATE_PREFIX = 'Duplicate additional repo names: '
 const QUICK_FILL_INVALID_ERROR =
   'Unrecognized job URL. Paste a Jenkins build URL or an HTTPS Prow Deck / GCS build URL.'
 
+/** True when both values are valid HTTP(S) URLs sharing the exact same origin. */
+function isSameHttpOrigin(a: string, b: string): boolean {
+  const trimmedA = a.trim()
+  const trimmedB = b.trim()
+  if (!trimmedA || !trimmedB) return false
+  try {
+    const urlA = new URL(trimmedA)
+    const urlB = new URL(trimmedB)
+    return (
+      (urlA.protocol === 'http:' || urlA.protocol === 'https:') &&
+      urlA.origin === urlB.origin
+    )
+  } catch {
+    return false
+  }
+}
+
 /**
  * The names that clash, read from one detail entry so a name may contain `;` and a second
  * validator message joined into the same detail cannot leak into the copy.
@@ -50,6 +67,7 @@ export function NewAnalysisPage() {
   const { canUseServerProviders, canUseFreeProviders } = useAuth()
 
   // Quick-fill from pasted job URL
+  const defaultJenkinsUrlRef = useRef('')
   const defaultProwUrlRef = useRef('')
   const lastAppliedPasteIdRef = useRef<string | null>(null)
   const [quickFillUrl, setQuickFillUrl] = useState('')
@@ -162,7 +180,10 @@ export function NewAnalysisPage() {
       setWaitForCompletion(defaults.wait_for_completion)
       setPollInterval(defaults.poll_interval_minutes)
       setMaxWait(defaults.max_wait_minutes)
-      if (defaults.jenkins_url) setJenkinsUrl((prev) => prev || defaults.jenkins_url!)
+      if (defaults.jenkins_url) {
+        defaultJenkinsUrlRef.current = defaults.jenkins_url
+        setJenkinsUrl((prev) => prev || defaults.jenkins_url!)
+      }
       if (defaults.prow_url) {
         defaultProwUrlRef.current = defaults.prow_url
         setProwUrl((prev) => prev || defaults.prow_url!)
@@ -195,9 +216,9 @@ export function NewAnalysisPage() {
       setQuickFillError('')
       setError('')
       if (parsed.type === 'jenkins') {
-        const currentNormalized = jenkinsUrl.replace(/\/+$/, '')
+        const currentNormalized = jenkinsUrl.trim().replace(/\/+$/, '')
         const nextNormalized = parsed.jenkinsUrl.replace(/\/+$/, '')
-        if (currentNormalized && currentNormalized !== nextNormalized) {
+        if (currentNormalized !== nextNormalized) {
           setJenkinsUser('')
           setJenkinsPassword('')
         }
@@ -350,15 +371,27 @@ export function NewAnalysisPage() {
       }
 
       if (inputMode === 'jenkins') {
+        const trimmedJenkinsUrl = jenkinsUrl.trim()
+        const isCrossOriginJenkins =
+          Boolean(trimmedJenkinsUrl) &&
+          !isSameHttpOrigin(trimmedJenkinsUrl, defaultJenkinsUrlRef.current)
         const body: Record<string, unknown> = {
           ...commonFields,
           type: 'jenkins',
           job_name: jobName.trim(),
           build_number: buildNumber,
           ...(tags.length > 0 && { tags }),
-          ...(jenkinsUrl && { jenkins_url: jenkinsUrl }),
-          ...(jenkinsUser && { jenkins_user: jenkinsUser }),
-          ...(jenkinsPassword && { jenkins_password: jenkinsPassword }),
+          ...(trimmedJenkinsUrl && { jenkins_url: trimmedJenkinsUrl }),
+          ...(jenkinsUser
+            ? { jenkins_user: jenkinsUser }
+            : isCrossOriginJenkins
+              ? { jenkins_user: '' }
+              : {}),
+          ...(jenkinsPassword
+            ? { jenkins_password: jenkinsPassword }
+            : isCrossOriginJenkins
+              ? { jenkins_password: '' }
+              : {}),
           wait_for_completion: waitForCompletion,
           poll_interval_minutes: pollInterval,
           max_wait_minutes: maxWait,

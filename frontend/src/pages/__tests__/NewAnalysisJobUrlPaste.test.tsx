@@ -320,6 +320,114 @@ describe('NewAnalysisPage Job URL Paste & Quick-Fill', () => {
     expect(urlInput.value).toBe('https://other-jenkins.example.com')
     expect(userInput.value).toBe('')
     expect(passInput.value).toBe('')
+
+    // Clearing Jenkins URL while credentials are populated and then pasting a server clears them too
+    await user.clear(urlInput)
+    await user.type(userInput, 'bob')
+    await user.type(passInput, 'demo-token-2')
+    fireEvent.paste(quickFill, {
+      clipboardData: {
+        getData: () => 'https://third-jenkins.example.org/job/third-job/30/',
+      },
+    })
+    await waitFor(() => {
+      expect((screen.getByPlaceholderText('folder/job-name') as HTMLInputElement).value).toBe(
+        'third-job',
+      )
+    })
+    expect(urlInput.value).toBe('https://third-jenkins.example.org')
+    expect(userInput.value).toBe('')
+    expect(passInput.value).toBe('')
+  })
+
+  it('sends explicit empty Jenkins credentials when submitting a cross-origin pasted URL, and omits them for the server default origin', async () => {
+    setupApi()
+    const user = userEvent.setup()
+
+    render(
+      <AuthProvider>
+        <MemoryRouter initialEntries={['/new-analysis']}>
+          <Routes>
+            <Route path="/new-analysis" element={<NewAnalysisPage />} />
+            <Route path="/status/:jobId" element={<div>Status Page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+
+    const quickFill = (await screen.findByLabelText(
+      'Paste a Jenkins or Prow job URL',
+    )) as HTMLInputElement
+    const urlInput = screen.getByPlaceholderText(
+      'https://jenkins.example.com (overrides server default)',
+    ) as HTMLInputElement
+    await waitFor(() => expect(urlInput.value).toBe('https://default-jenkins.example.com'))
+
+    // Paste cross-origin Jenkins URL and submit -> explicit empty credentials prevent server secret inheritance
+    fireEvent.paste(quickFill, {
+      clipboardData: {
+        getData: () => 'https://other-jenkins.example.org/job/ext-job/55/',
+      },
+    })
+    await waitFor(() => expect(urlInput.value).toBe('https://other-jenkins.example.org'))
+    const submitBtn = screen.getByRole('button', { name: 'Submit Analysis' })
+    await waitFor(() => expect(submitBtn).toBeEnabled())
+    await user.click(submitBtn)
+
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+    expect(post).toHaveBeenCalledWith(
+      '/analyze',
+      expect.objectContaining({
+        type: 'jenkins',
+        jenkins_url: 'https://other-jenkins.example.org',
+        jenkins_user: '',
+        jenkins_password: '',
+      }),
+    )
+  })
+
+  it('omits blank Jenkins credentials when submitting a pasted URL matching the server default origin', async () => {
+    setupApi()
+    const user = userEvent.setup()
+
+    render(
+      <AuthProvider>
+        <MemoryRouter initialEntries={['/new-analysis']}>
+          <Routes>
+            <Route path="/new-analysis" element={<NewAnalysisPage />} />
+            <Route path="/status/:jobId" element={<div>Status Page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+
+    const quickFill = (await screen.findByLabelText(
+      'Paste a Jenkins or Prow job URL',
+    )) as HTMLInputElement
+    const urlInput = screen.getByPlaceholderText(
+      'https://jenkins.example.com (overrides server default)',
+    ) as HTMLInputElement
+    await waitFor(() => expect(urlInput.value).toBe('https://default-jenkins.example.com'))
+
+    fireEvent.paste(quickFill, {
+      clipboardData: {
+        getData: () => 'https://default-jenkins.example.com/job/internal-job/12/',
+      },
+    })
+    await waitFor(() => {
+      expect((screen.getByPlaceholderText('folder/job-name') as HTMLInputElement).value).toBe(
+        'internal-job',
+      )
+    })
+    const submitBtn = screen.getByRole('button', { name: 'Submit Analysis' })
+    await waitFor(() => expect(submitBtn).toBeEnabled())
+    await user.click(submitBtn)
+
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+    const [, body] = post.mock.calls[0] as [string, Record<string, unknown>]
+    expect(body.jenkins_url).toBe('https://default-jenkins.example.com')
+    expect('jenkins_user' in body).toBe(false)
+    expect('jenkins_password' in body).toBe(false)
   })
 
   it('quick-fill onPaste prevents default and never leaks credentials into DOM on valid or invalid pastes', async () => {
