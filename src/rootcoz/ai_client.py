@@ -2634,6 +2634,13 @@ async def _run_session_prompt(
         # Correlation handle for recorded transcripts (#328): the JSONL
         # file is keyed by this id and survives session deletion.
         result.transcript_session_id = session_id
+    except asyncio.CancelledError:
+        if created and session_id:
+            try:
+                await asyncio.shield(delete_ai_session(client, session_id))
+            except BaseException:  # noqa: BLE001 - best-effort cleanup on cancel
+                logger.warning("Unable to clean up cancelled AI session")
+        raise
     except (
         httpx.HTTPError,
         OSError,

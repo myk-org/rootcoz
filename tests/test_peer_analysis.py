@@ -4734,7 +4734,7 @@ class TestIssue696PeerConsensusPromptsAndBlindRound1:
         async def mock_peer_call_ai(prompt, **kwargs):
             provider = kwargs["ai_provider"]
             round_num = 1 if "ORCHESTRATOR'S ANALYSIS" not in prompt else 2
-            peer_prompts_by_round[round_num][provider] = prompt
+            peer_prompts_by_round[round_num].setdefault(provider, prompt)
             if round_num == 1:
                 if provider == "gemini":
                     return AIResult(
@@ -5662,6 +5662,171 @@ class TestIssue708PeerAndRevisionRetry:
         assert rev_attempts == 1
         assert results[0].analysis.classification == "CODE ISSUE"
         assert results[0].analysis.details == "Prior kept"
+
+    @pytest.mark.asyncio
+    async def test_peer_fresh_retry_includes_own_previous_verdict_and_accurate_prompt_chars(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Round 2 fresh retry includes peer's own Round 1 assessment and records exact prompt_chars per attempt."""
+        from unittest.mock import AsyncMock
+
+        from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+        peer_prompts: list[str] = []
+        recorded_prompt_chars: list[int] = []
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="PRODUCT BUG"),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(classification="CODE ISSUE"),
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            peer_prompts.append(prompt)
+            idx = len(peer_prompts)
+            if idx == 1:
+                res = AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {
+                            "classification": "CODE ISSUE",
+                            "reasoning": "UNIQUE_OWN_R1_VERDICT_708",
+                        }
+                    ),
+                    session_id="sess-r1-own",
+                )
+            elif idx == 2:
+                # Round 2 attempt 1 (resuming sess-r1-own): transient 502
+                res = AIResult(
+                    success=False,
+                    text="",
+                    error="502 Bad Gateway",
+                    status_code=502,
+                )
+            else:
+                # Round 2 attempt 2 (fresh retry)
+                res = AIResult(
+                    success=True,
+                    text=_make_peer_json_response(
+                        agrees=True, classification="CODE ISSUE"
+                    ),
+                    session_id="sess-r2-fresh",
+                )
+
+            async def _record(**rec_kwargs):
+                recorded_prompt_chars.append(rec_kwargs["prompt_chars"])
+
+            res.record_usage = _record  # type: ignore[method-assign]
+            return res
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        results = await analyze_failure_group_with_peers(
+            failures=[_make_failure()],
+            console_context="console",
+            repo_path=tmp_path,
+            main_ai_provider="claude",
+            main_ai_model="opus",
+            peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+            max_rounds=2,
+            job_id="job-708-own-verdict",
+            system_prompt="Custom agent without rubric",
+        )
+
+        assert results[0].peer_debate is not None
+        assert results[0].peer_debate.consensus_reached is True
+        assert len(peer_prompts) == 3
+        # Round 2 attempt 1 (resumed session): does not repeat own prior assessment or rubric
+        assert "YOUR PREVIOUS ROUND ASSESSMENT:" not in peer_prompts[1]
+        # Round 2 attempt 2 (fresh session): carries own prior assessment AND custom-agent rubric
+        assert "YOUR PREVIOUS ROUND ASSESSMENT:" in peer_prompts[2]
+        assert "UNIQUE_OWN_R1_VERDICT_708" in peer_prompts[2]
+        assert len(peer_prompts[2]) > len(peer_prompts[1])
+        # Each attempt recorded its own exact prompt length
+        assert recorded_prompt_chars == [len(p) for p in peer_prompts]
+
+    @pytest.mark.asyncio
+    async def test_failed_revision_logs_diagnostic_cause_and_call_type(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
+    ) -> None:
+        """Exhausted revision logs its status/cause and includes call_type=revision on error lines."""
+        import logging
+        from unittest.mock import AsyncMock
+
+        from rootcoz.engine import core
+        from rootcoz.peer_analysis import (
+            analyze_failure_group_with_peers,
+        )
+        from rootcoz.peer_analysis import (
+            logger as peer_logger,
+        )
+        from tests.conftest import capture_main_logs
+
+        async def mock_primary_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=True,
+                text=_make_ai_json_response(
+                    classification="CODE ISSUE", details="Initial"
+                ),
+            )
+
+        async def mock_revision_ai_once(prompt, **kwargs):
+            return AIResult(
+                success=False,
+                text="",
+                error="503 Upstream Timeout",
+                status_code=503,
+            )
+
+        async def mock_peer_call_ai(prompt, **kwargs):
+            if "ORCHESTRATOR'S ANALYSIS" not in prompt:
+                return AIResult(
+                    success=True,
+                    text=json.dumps(
+                        {"classification": "PRODUCT BUG", "reasoning": "Disagree"}
+                    ),
+                )
+            return AIResult(
+                success=True,
+                text=_make_peer_json_response(agrees=True, classification="CODE ISSUE"),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, logger=peer_logger),
+            capture_main_logs(caplog, logging.WARNING, logger=core.logger),
+        ):
+            await analyze_failure_group_with_peers(
+                failures=[_make_failure()],
+                console_context="console",
+                repo_path=tmp_path,
+                main_ai_provider="claude",
+                main_ai_model="opus",
+                peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+                max_rounds=2,
+                job_id="job-708-rev-log",
+            )
+
+        assert "call_type=revision" in caplog.text
+        assert (
+            "Revision round 1 failed (status=503): 503 Upstream Timeout" in caplog.text
+        )
 
 
 @pytest.mark.asyncio

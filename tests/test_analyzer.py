@@ -4553,6 +4553,52 @@ class TestExecuteAiCallWithRetry:
         assert final.usage.cost_partial is True
         assert final.usage.duration_ms == 550
 
+    @pytest.mark.asyncio
+    async def test_primary_call_ai_with_retry_preserves_full_timeout_on_retry(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Primary analysis keeps full per-attempt ai_call_timeout even if attempt 1 ran long."""
+        from rootcoz.engine import core
+
+        now = 100.0
+        seen_timeouts: list[float | None] = []
+
+        monkeypatch.setattr(core.time, "monotonic", lambda: now)
+
+        async def mock_call_ai_once(_prompt: str, **kwargs: object) -> AIResult:
+            nonlocal now
+            seen_timeouts.append(kwargs.get("ai_call_timeout"))  # type: ignore[arg-type]
+            if len(seen_timeouts) == 1:
+                now += 120.0  # Exceeds 1-minute ai_call_timeout
+                return AIResult(success=False, text="", error="502 Bad Gateway")
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {
+                        "classification": "CODE ISSUE",
+                        "affected_tests": ["test_foo"],
+                        "details": "recovered",
+                    }
+                ),
+            )
+
+        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_call_ai_once)
+
+        result = await core._call_ai_with_retry(
+            "analyze failure",
+            ai_provider="openai",
+            ai_model="gpt-5",
+            workspace_dir=tmp_path,
+            ai_call_timeout=1,
+            server_url="",
+            job_id="job-primary-timeout",
+            auth_header="",
+            require_usable_analysis=True,
+        )
+
+        assert result.success is True
+        assert seen_timeouts == [1, 1]
+
 
 class TestClassificationDecisionRubric:
     """Tests for the single-source Classification Decision Rubric (#697)."""

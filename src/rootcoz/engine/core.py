@@ -2699,12 +2699,13 @@ async def execute_ai_call_with_retry(
     ai_model: str,
     job_id: str,
     call_type: str,
-    prompt_chars: int,
+    prompt_chars: int | Callable[[int], int],
     ai_call_timeout: float | None = None,
     is_usable: Callable[[str], bool] | None = None,
     max_attempts: int = _AI_CALL_MAX_ATTEMPTS,
     retry_backoff_seconds: float | None = None,
     allow_lost_session_retry: bool = False,
+    enforce_total_timeout_budget: bool = True,
 ) -> AIResult:
     """Execute an AI call with bounded retry, backoff, timeout budget, and usage tracking.
 
@@ -2719,12 +2720,30 @@ async def execute_ai_call_with_retry(
     )
     deadline = (
         time.monotonic() + ai_call_timeout * 60.0
-        if ai_call_timeout is not None and ai_call_timeout > 0
+        if enforce_total_timeout_budget
+        and ai_call_timeout is not None
+        and ai_call_timeout > 0
         else None
     )
     attempt_timeout: float | None = ai_call_timeout
     accumulated_usage: AITokenUsage | None = None
     result = AIResult(success=False, text="AI call failed unexpectedly")
+
+    def _remaining_or_log_exhausted(min_remaining: float) -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= min_remaining:
+            logger.warning(
+                "AI call retry skipped: timeout budget exhausted "
+                "(provider=%s, model=%s, call_type=%s, job_id=%s)",
+                ai_provider,
+                ai_model,
+                call_type,
+                job_id,
+            )
+            return -1.0
+        return remaining
 
     for attempt in range(1, max_attempts + 1):
         raised_exc: Exception | None = None
@@ -2735,10 +2754,11 @@ async def execute_ai_call_with_retry(
 
             raised_exc = exc
             logger.error(
-                "AI call raised %s: provider=%s, model=%s, attempt=%d\n%s",
+                "AI call raised %s: provider=%s, model=%s, call_type=%s, attempt=%d\n%s",
                 type(exc).__name__,
                 ai_provider,
                 ai_model,
+                call_type,
                 attempt,
                 safe_exception_frames(exc),
             )
@@ -2758,10 +2778,11 @@ async def execute_ai_call_with_retry(
 
         if not result.success:
             logger.error(
-                "AI call failed (provider=%s, model=%s, status=%s, "
+                "AI call failed (provider=%s, model=%s, call_type=%s, status=%s, "
                 "text_length=%d, attempt=%d): %s",
                 ai_provider,
                 ai_model,
+                call_type,
                 result.status_code,
                 len(result.text),
                 attempt,
@@ -2778,10 +2799,13 @@ async def execute_ai_call_with_retry(
                 single_line_diagnostic(_sanitize_diagnostic(result.error, ()) or ""),
             )
 
+        attempt_prompt_chars = (
+            prompt_chars(attempt) if callable(prompt_chars) else prompt_chars
+        )
         await result.record_usage(
             request_id=job_id,
             call_type=call_type,
-            prompt_chars=prompt_chars,
+            prompt_chars=attempt_prompt_chars,
             ai_provider=ai_provider,
             ai_model=ai_model,
         )
@@ -2857,18 +2881,8 @@ async def execute_ai_call_with_retry(
             break
 
         # Enforce timeout budget BEFORE logging retry intent or sleeping backoff.
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= backoff:
-                logger.warning(
-                    "AI call retry skipped: timeout budget exhausted "
-                    "(provider=%s, model=%s, call_type=%s, job_id=%s)",
-                    ai_provider,
-                    ai_model,
-                    call_type,
-                    job_id,
-                )
-                break
+        if _remaining_or_log_exhausted(backoff) == -1.0:
+            break
 
         if retry_reason == "failure":
             # Never log the provider error text. On a server-credential call it
@@ -2888,18 +2902,10 @@ async def execute_ai_call_with_retry(
         if backoff > 0:
             await asyncio.sleep(backoff)
 
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                logger.warning(
-                    "AI call retry skipped: timeout budget exhausted "
-                    "(provider=%s, model=%s, call_type=%s, job_id=%s)",
-                    ai_provider,
-                    ai_model,
-                    call_type,
-                    job_id,
-                )
-                break
+        remaining = _remaining_or_log_exhausted(0.0)
+        if remaining == -1.0:
+            break
+        if remaining is not None:
             attempt_timeout = remaining / 60.0
 
     if accumulated_usage is not None and accumulated_usage is not result.usage:
@@ -3001,6 +3007,9 @@ async def _call_ai_with_retry(
         prompt_chars=len(prompt),
         ai_call_timeout=ai_call_timeout,
         is_usable=usability_check,
+        # Primary analysis preserves full per-attempt ai_call_timeout so a
+        # long/timed-out first attempt still gets a full second attempt.
+        enforce_total_timeout_budget=False,
     )
 
 

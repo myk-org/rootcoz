@@ -58,6 +58,7 @@ from rootcoz.models import (
     PeerRound,
     TokenUsageEntry,
 )
+from rootcoz.utils import single_line_diagnostic
 
 logger = get_child_logger(__name__)
 
@@ -407,6 +408,7 @@ def _build_peer_review_prompt(
     console_file_section: str = "",
     query_section: str = "",
     system_prompt: str | None = None,
+    own_previous_response: PeerResponseSummary | None = None,
 ) -> str:
     """Build the prompt for a peer analysis turn (blind Round 1 or Round 2+ debate).
 
@@ -464,6 +466,14 @@ classification and detailed evidence-backed reasoning.
 {rubric_fallback}{_PEER_BLIND_RESPONSE_SCHEMA}
 """
 
+    own_previous_section = ""
+    if own_previous_response:
+        own_previous_section = (
+            "\n\nYOUR PREVIOUS ROUND ASSESSMENT:\n"
+            f"  Classification: {own_previous_response['classification']}\n"
+            f"  Response: {_quote_lines(own_previous_response['reasoning'])}\n"
+        )
+
     other_peers_section = ""
     if other_peer_responses:
         lines = []
@@ -490,7 +500,7 @@ FAILURE SUMMARY:
 
 ORCHESTRATOR'S ANALYSIS:
 {orchestrator_analysis}
-{other_peers_section}
+{own_previous_section}{other_peers_section}
 Your task: Review the orchestrator's analysis above. Set "agrees": false if you \
 disagree with the classification OR if the reasoning, timeline, or evidence has \
 factual errors even when the classification label matches — explain why and suggest \
@@ -840,6 +850,7 @@ async def analyze_failure_group_with_peers(
                 idx: int,
                 *,
                 resuming_session: bool,
+                include_own_previous: bool = False,
                 _is_blind: bool = is_blind_round,
                 _orch_text: str = orchestrator_analysis_text,
                 _prev_by_idx: dict[int, PeerResponseSummary] = prev_round_by_idx,
@@ -866,6 +877,11 @@ async def analyze_failure_group_with_peers(
                         system_prompt=(
                             None if resuming_session else resolved_system_prompt
                         ),
+                        own_previous_response=(
+                            _prev_by_idx.get(idx)
+                            if include_own_previous and not _is_blind
+                            else None
+                        ),
                     )
                     + peer_prompt_hint
                 )
@@ -878,6 +894,7 @@ async def analyze_failure_group_with_peers(
             ) -> tuple[AiConfigEntry, AIResult]:
                 session = peer_sessions.get(idx)
                 initial_prompt = _build_prompt(idx, resuming_session=bool(session))
+                last_prompt_chars = len(initial_prompt)
                 if session:
                     logger.debug(
                         "Peer %d (%s/%s): resuming session %s",
@@ -907,6 +924,7 @@ async def analyze_failure_group_with_peers(
                 async def _invoke(
                     attempt: int, attempt_timeout: float | None
                 ) -> AIResult:
+                    nonlocal last_prompt_chars
                     # Attempt 1 resumes the peer's existing session (if any);
                     # attempt 2 starts a fresh session with full tools so a
                     # wedged or evicted session cannot poison the retry.
@@ -914,8 +932,13 @@ async def analyze_failure_group_with_peers(
                     attempt_prompt = (
                         initial_prompt
                         if attempt == 1 or not session
-                        else _build_prompt(idx, resuming_session=False)
+                        else _build_prompt(
+                            idx,
+                            resuming_session=False,
+                            include_own_previous=True,
+                        )
                     )
+                    last_prompt_chars = len(attempt_prompt)
                     peer_kwargs: dict[str, Any] = {
                         "ai_provider": config.ai_provider,
                         "ai_model": config.ai_model,
@@ -949,7 +972,7 @@ async def analyze_failure_group_with_peers(
                     ai_model=config.ai_model,
                     job_id=job_id,
                     call_type="peer",
-                    prompt_chars=len(initial_prompt),
+                    prompt_chars=lambda _attempt: last_prompt_chars,
                     ai_call_timeout=ai_call_timeout,
                     is_usable=peer_accept_turn,
                     allow_lost_session_retry=bool(session),
@@ -1311,7 +1334,10 @@ async def analyze_failure_group_with_peers(
                         parsed_analysis = previous_analysis
                 else:
                     logger.warning(
-                        f"Revision round {round_num} failed; keeping prior analysis"
+                        "Revision round %d failed (status=%s): %s; keeping prior analysis",
+                        round_num,
+                        rev_result.status_code,
+                        single_line_diagnostic(format_ai_diagnostic(rev_result)),
                     )
                     parsed_analysis = previous_analysis
 
