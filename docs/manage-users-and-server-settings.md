@@ -130,7 +130,7 @@ That creates an active operator who can submit analyses, and one server setting 
    | `Auth & Security` | `admin_key` (displayed masked, read-only), `secure_cookies`, `trust_proxy_headers`, `require_approval`, `admin_wait_approve_msg`, `allowed_users`, `default_user_role`, `session_ttl_hours`, `login_lockout_enabled`, `login_lockout_threshold` |
    | `Notifications` | `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password`, `smtp_from`, `alert_email_to`, `slack_webhook_url`, `enable_health_monitor`, `health_monitor_interval_seconds`, `health_alert_unhealthy_seconds`, `health_alert_error_rate_percent`, `health_alert_error_rate_seconds`, `health_alert_stuck_analysis_seconds`, `vapid_public_key`, `vapid_private_key`, `vapid_claim_email` |
    | `Data & retention` | `audit_retention_days`, `audit_max_rows`, `audit_auth_failure_max_per_minute`, `results_retention_days`, `results_max_rows`, `pi_sidecar_transcripts_max_age_days`, `pi_sidecar_transcripts_max_size_mb` |
-   | `Repos & workspace` | `tests_repo_url`, `tests_repo_token`, `additional_repos`, `max_concurrent_repo_clones`, `chat_clone_depth`, `repo_clone_timeout_seconds`, `max_workspace_graph_mb` |
+   | `Repos & workspace` | `tests_repo_url`, `tests_repo_token`, `additional_repos`, `max_concurrent_repo_clones`, `analysis_clone_depth`, `chat_clone_depth`, `repo_clone_timeout_seconds`, `max_workspace_graph_mb` |
    | `Logging` | `log_level`, `log_max_bytes`, `log_backup_count`, `log_min_free_bytes`, `pi_sidecar_log_level` |
    | `Advanced` | `sidecar_host`, `sidecar_port`, `sidecar_url`, `node_binary`, `pi_sidecar_transcripts_dir` |
 

@@ -1211,6 +1211,53 @@ def test_repo_clone_timeout_is_a_repos_setting(client):
 # --- chat clone depth (#547) ---
 
 
+def test_analysis_clone_depth_is_a_repos_setting(client, monkeypatch):
+    """Registered in Repos & workspace, default 1, env default, DB override wins, >= 1 enforced."""
+    assert (
+        "analysis_clone_depth"
+        in settings_registry.SETTINGS_CATEGORIES["Repos & workspace"]
+    )
+    by_key = {
+        item["key"]: item
+        for item in client.get("/api/admin/settings", headers=_admin_headers()).json()
+    }
+    row = by_key["analysis_clone_depth"]
+    assert (row["category"], row["default"], row["env_var"]) == (
+        "Repos & workspace",
+        "1",
+        "ANALYSIS_CLONE_DEPTH",
+    )
+    assert (row["restart_required"], row["sensitive"]) == (False, False)
+
+    rejected = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"analysis_clone_depth": 0}},
+    )
+    assert rejected.status_code == 400
+
+    boolean = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"analysis_clone_depth": True}},
+    )
+    assert boolean.status_code == 400
+    clear_settings_cache()
+    assert get_settings().analysis_clone_depth == 1
+
+    monkeypatch.setenv("ANALYSIS_CLONE_DEPTH", "4")
+    clear_settings_cache()
+    assert get_settings().analysis_clone_depth == 4
+    saved = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"analysis_clone_depth": "2"}},
+    )
+    assert saved.status_code == 200
+    clear_settings_cache()
+    assert get_settings().analysis_clone_depth == 2
+
+
 def test_chat_clone_depth_is_a_repos_setting(client, monkeypatch):
     """Registered, default 1, env-supplied default, DB override wins, ≥ 1 enforced."""
     assert (
@@ -1662,6 +1709,7 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "tests_repo_token",
         "additional_repos",
         "max_concurrent_repo_clones",
+        "analysis_clone_depth",
         "chat_clone_depth",
         "repo_clone_timeout_seconds",
         "max_workspace_graph_mb",
@@ -1729,7 +1777,7 @@ def test_settings_categories_match_the_agreed_tabs():
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
     assert set(placed) == set(Settings.model_fields)
-    assert len(placed) == 136
+    assert len(placed) == 137
 
 
 def test_every_setting_has_a_description():

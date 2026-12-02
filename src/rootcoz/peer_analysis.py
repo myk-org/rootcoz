@@ -29,13 +29,14 @@ from rootcoz.ai_client import (
 )
 from rootcoz.engine.chat import analysis_http_tools
 from rootcoz.engine.core import (
-    JSON_RESPONSE_SCHEMA,
     TIMELINE_RULE,
     AnalysisIncompleteError,
     _expand_group_to_analyses,
     build_failure_details_instruction,
+    build_json_response_schema,
     build_other_groups_instruction,
     build_prompt_sections,
+    build_rubric_fallback_section,
     build_signature_section,
     execute_ai_call_with_retry,
     parse_json_response,
@@ -405,6 +406,7 @@ def _build_peer_review_prompt(
     artifacts_section: str = "",
     console_file_section: str = "",
     query_section: str = "",
+    system_prompt: str | None = None,
 ) -> str:
     """Build the prompt for a peer analysis turn (blind Round 1 or Round 2+ debate).
 
@@ -428,6 +430,8 @@ def _build_peer_review_prompt(
         artifacts_section: Build artifacts directory pointer section.
         console_file_section: Console output workspace file pointer section.
         query_section: History analysis instruction section (read-only for peers).
+        system_prompt: System prompt sent on this turn, or ``None`` when resuming
+            an existing session (skips rubric fallback injection).
 
     Returns:
         Formatted peer prompt string.
@@ -438,6 +442,9 @@ def _build_peer_review_prompt(
 
     other_groups_instruction = (
         build_other_groups_instruction(other_groups_file) if other_groups_file else ""
+    )
+    rubric_fallback = (
+        "" if system_prompt is None else build_rubric_fallback_section(system_prompt)
     )
 
     if orchestrator_analysis is None:
@@ -454,7 +461,7 @@ Your task: Independently investigate this test failure and provide your root-cau
 classification and detailed evidence-backed reasoning.
 {TIMELINE_RULE}
 {custom_section}{resources_section}
-{_PEER_BLIND_RESPONSE_SCHEMA}
+{rubric_fallback}{_PEER_BLIND_RESPONSE_SCHEMA}
 """
 
     other_peers_section = ""
@@ -490,7 +497,7 @@ factual errors even when the classification label matches — explain why and su
 specific corrections.
 {TIMELINE_RULE}
 {custom_section}{resources_section}
-{_PEER_RESPONSE_SCHEMA}
+{rubric_fallback}{_PEER_RESPONSE_SCHEMA}
 """
 
 
@@ -506,6 +513,7 @@ def _build_revision_prompt(
     artifacts_section: str = "",
     console_file_section: str = "",
     query_section: str = "",
+    system_prompt: str = "",
 ) -> str:
     """Build a prompt for the main AI to revise its analysis based on peer feedback.
 
@@ -521,6 +529,7 @@ def _build_revision_prompt(
         artifacts_section: Build artifacts directory pointer section.
         console_file_section: Console output workspace file pointer section.
         query_section: History analysis instruction section.
+        system_prompt: System prompt sent on the revision turn.
 
     Returns:
         Formatted revision prompt string.
@@ -552,7 +561,7 @@ Revise your analysis considering the peer feedback above. You may keep your orig
 classification if you believe the peers are wrong — justify your reasoning.
 {TIMELINE_RULE}
 {custom_section}{resources_section}
-{JSON_RESPONSE_SCHEMA}
+{build_json_response_schema(system_prompt)}
 """
 
 
@@ -823,25 +832,30 @@ async def analyze_failure_group_with_peers(
                             reasoning=entry.details,
                         )
 
-            # Build per-peer prompts (Round 1 blind; Round 2+ sees orchestrator + other peers)
-            peer_prompts: dict[int, str] = {}
-            for idx, _cfg in enumerate(peer_ai_configs):
+            # Build per-peer prompts (Round 1 blind; Round 2+ sees orchestrator + other peers).
+            # A helper builds the prompt for a given `use_session` so a resumed Round 2+
+            # peer whose retry falls back to a fresh session (`use_session=None`) still
+            # receives any custom-agent rubric fallback.
+            def _make_peer_prompt(
+                idx: int,
+                *,
+                resuming_session: bool,
+                _is_blind: bool = is_blind_round,
+                _orch_text: str = orchestrator_analysis_text,
+                _prev_by_idx: dict[int, PeerResponseSummary] = prev_round_by_idx,
+            ) -> str:
                 other_responses: list[PeerResponseSummary] = [
-                    resp
-                    for peer_idx, resp in prev_round_by_idx.items()
-                    if peer_idx != idx
+                    resp for peer_idx, resp in _prev_by_idx.items() if peer_idx != idx
                 ]
-                peer_prompts[idx] = (
+                return (
                     _build_peer_review_prompt(
                         failure_summary=failure_summary,
-                        orchestrator_analysis=(
-                            None if is_blind_round else orchestrator_analysis_text
-                        ),
+                        orchestrator_analysis=(None if _is_blind else _orch_text),
                         custom_prompt=custom_prompt,
                         resources_section=resources_section,
                         other_peer_responses=(
                             None
-                            if is_blind_round
+                            if _is_blind
                             else (other_responses if other_responses else None)
                         ),
                         other_groups_file=other_groups_file,
@@ -849,6 +863,9 @@ async def analyze_failure_group_with_peers(
                         artifacts_section=artifacts_section,
                         console_file_section=console_file_section,
                         query_section=readonly_query_section,
+                        system_prompt=(
+                            None if resuming_session else resolved_system_prompt
+                        ),
                     )
                     + peer_prompt_hint
                 )
@@ -856,11 +873,11 @@ async def analyze_failure_group_with_peers(
             async def _call_peer(
                 idx: int,
                 config: AiConfigEntry,
-                _peer_prompts: dict[int, str] = peer_prompts,
+                _build_prompt: Any = _make_peer_prompt,
                 _require_agrees: bool = require_agrees,
             ) -> tuple[AiConfigEntry, AIResult]:
-                prompt = _peer_prompts[idx]
                 session = peer_sessions.get(idx)
+                initial_prompt = _build_prompt(idx, resuming_session=bool(session))
                 if session:
                     logger.debug(
                         "Peer %d (%s/%s): resuming session %s",
@@ -894,6 +911,11 @@ async def analyze_failure_group_with_peers(
                     # attempt 2 starts a fresh session with full tools so a
                     # wedged or evicted session cannot poison the retry.
                     use_session = session if attempt == 1 else None
+                    attempt_prompt = (
+                        initial_prompt
+                        if attempt == 1 or not session
+                        else _build_prompt(idx, resuming_session=False)
+                    )
                     peer_kwargs: dict[str, Any] = {
                         "ai_provider": config.ai_provider,
                         "ai_model": config.ai_model,
@@ -911,7 +933,7 @@ async def analyze_failure_group_with_peers(
                         if peer_custom_tools:
                             peer_kwargs["custom_tools"] = peer_custom_tools
                     res = await call_ai(
-                        prompt,
+                        attempt_prompt,
                         accept_turn=peer_accept_turn,
                         **peer_kwargs,
                     )
@@ -927,7 +949,7 @@ async def analyze_failure_group_with_peers(
                     ai_model=config.ai_model,
                     job_id=job_id,
                     call_type="peer",
-                    prompt_chars=len(prompt),
+                    prompt_chars=len(initial_prompt),
                     ai_call_timeout=ai_call_timeout,
                     is_usable=peer_accept_turn,
                     allow_lost_session_retry=bool(session),
@@ -1165,6 +1187,7 @@ async def analyze_failure_group_with_peers(
                         artifacts_section=artifacts_section,
                         console_file_section=console_file_section,
                         query_section=readonly_query_section,
+                        system_prompt=resolved_system_prompt,
                     )
                     + peer_prompt_hint
                 )
