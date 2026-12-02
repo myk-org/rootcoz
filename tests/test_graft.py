@@ -92,6 +92,29 @@ def git(repo: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
 
+def _commit(repo: Path, message: str = "commit") -> str:
+    git(repo, "add", "-A", "-f")
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    return subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+
 def test_index_only_git_visible_files_and_external_graph(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     repo = workspace / "code"
@@ -973,3 +996,272 @@ def test_workspace_budget_is_a_hard_bound(tmp_path, monkeypatch):
     graph_root = graft._root(tight)
     assert not (graph_root / "repo" / "graph").exists()
     assert (graph_root / "repo" / "budget.json").exists()
+
+
+def test_excludes_vendored_dependency_and_build_trees_from_sources_and_snapshot(
+    tmp_path, monkeypatch
+):
+    """Vendored/dependency/build/cache directories are skipped everywhere; basenames stay."""
+    workspace = tmp_path / "workspace"
+    repo = workspace / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    files = {
+        ".gitignore": "*.tmp\n",
+        "build": "#!/bin/sh\necho ok\n",
+        "main.go": "package main\nfunc Main() {}\n",
+        "pkg/vendor.go": "package pkg\nfunc Helper() {}\n",
+        "vendor/dep/lib.go": "package dep\nfunc Vendored() {}\n",
+        "pkg/sub/vendor/nested.go": "package nested\n",
+        "frontend/node_modules/pkg/index.js": "export const x = 1;\n",
+        "dist/bundle.js": "console.log(1);\n",
+        "__pycache__/mod.cpython-314.pyc": "bytecode",
+    }
+    for rel, content in files.items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    _commit(repo, "initial")
+
+    sources = graft._sources(repo)
+    assert set(sources) == {".gitignore", "build", "main.go", "pkg/vendor.go"}
+
+    def fake_run(argv, **kwargs):
+        if "build" in argv:
+            Path(argv[2]).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+    outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
+    assert outcome["status"] == "indexed"
+    assert outcome["files"] == 4
+
+    snapshot = graft._root(workspace) / "repo" / "snapshot"
+    snapshot_files = sorted(
+        str(p.relative_to(snapshot)) for p in snapshot.rglob("*") if p.is_file()
+    )
+    assert snapshot_files == [".gitignore", "build", "main.go", "pkg/vendor.go"]
+
+    stamp_before = graft._source_stamp(repo)
+    (repo / "vendor/dep/lib.go").write_text("package dep\nfunc Changed() {}\n")
+    assert graft._source_stamp(repo) == stamp_before
+    assert graft._sources(repo) == sources
+
+
+def test_sources_opens_each_file_once_on_cache_miss(tmp_path, monkeypatch):
+    """Cold _sources() opens each regular file once and hashes from that handle."""
+    import hashlib
+
+    workspace = tmp_path / "workspace"
+    repo = workspace / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    payload = {"a.py": b"def alpha():\n    return 1\n", "b.py": b"x = 42\n"}
+    for name, content in payload.items():
+        (repo / name).write_bytes(content)
+    _commit(repo, "initial")
+
+    graft._HASH_CACHE.clear()
+    opens: dict[Path, int] = {}
+    original_os_open = os.open
+
+    def counting_open(path, flags, *args, **kwargs):
+        resolved = Path(path).resolve()
+        opens[resolved] = opens.get(resolved, 0) + 1
+        return original_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(graft.os, "open", counting_open)
+    manifest = graft._sources(repo)
+
+    for name, content in payload.items():
+        assert manifest[name] == hashlib.sha256(content).hexdigest()
+        assert opens.get((repo / name).resolve(), 0) == 1
+
+
+def test_head_keyed_budget_marker_backoff_and_resets(tmp_path, monkeypatch):
+    """Budget refusals hold 24h on unchanged HEAD and reset on raised budget or new commit;
+    shared-clock deadline refusals keep 300s TTL and reset immediately on new commit."""
+    workspace = tmp_path / "workspace"
+    repo = workspace / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    (repo / "main.go").write_text("package main\n" + "x" * 200)
+    c1 = _commit(repo, "c1")
+
+    now = 1_700_000_000.0
+    monkeypatch.setattr(graft.time, "time", lambda: now)
+
+    # 1. Workspace graph budget refusal at C1
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 160)
+    monkeypatch.setattr(
+        graft,
+        "_run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not build")),
+    )
+    outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
+    assert outcome == {"status": "skipped", "reason": "workspace graph budget"}
+    dest = graft._root(workspace) / "repo"
+    marker = json.loads((dest / "budget.json").read_text())
+    assert marker["head"] == c1
+    assert marker["budget_limit"] == 160
+    assert marker["retry_after"] > now + graft.FAILED_RETRY_SECONDS
+
+    # Past 5 minutes on unchanged C1: still withheld.
+    now += graft.FAILED_RETRY_SECONDS + 60
+    assert graft.budget_marker_reason(dest, repo=repo) == "workspace graph budget"
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+
+    # Raising workspace budget clears the refusal immediately even at C1.
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**6)
+    assert graft.budget_marker_reason(dest, repo=repo) is None
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
+    # Re-trigger budget refusal at C1, then advance HEAD to C2 -> resets immediately.
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 160)
+    graft.index_repositories(workspace, {"repo": repo})
+    assert graft.budget_marker_reason(dest, repo=repo) == "workspace graph budget"
+    (repo / "main.go").write_text("package main\n// c2\n" + "x" * 200)
+    c2 = _commit(repo, "c2")
+    assert c2 != c1
+    assert graft.budget_marker_reason(dest, repo=repo) is None
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
+    # 2. Deadline firing during _sources() records HEAD, keeps 300s TTL, resets on C3.
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
+    monkeypatch.setattr(graft, "_deadline_fired", lambda deadline: deadline is not None)
+    original_sources = graft._sources
+
+    def timeout_sources(_path, deadline=None):
+        raise TimeoutError("source scan timed out")
+
+    monkeypatch.setattr(graft, "_sources", timeout_sources)
+    deadline_out = graft.index_repositories(
+        workspace, {"repo": repo}, deadline=time.monotonic() + 3600
+    )["repo"]
+    assert deadline_out == {"status": "skipped", "reason": "deadline"}
+    deadline_marker = json.loads((dest / "budget.json").read_text())
+    assert deadline_marker["reason"] == "deadline"
+    assert deadline_marker["head"] == c2
+    assert now < deadline_marker["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
+
+    monkeypatch.setattr(graft, "_sources", original_sources)
+    monkeypatch.setattr(graft, "_deadline_fired", lambda deadline: False)
+    assert graft.budget_marker_reason(dest, repo=repo) == "deadline"
+    (repo / "main.go").write_text("package main\n// c3\n")
+    _commit(repo, "c3")
+    assert graft.budget_marker_reason(dest, repo=repo) is None
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
+    # 3. Expired marker short-circuits before calling _repo_head.
+    (dest / "budget.json").write_text(
+        json.dumps(
+            {
+                "budget_used": 0,
+                "retry_after": now - 1,
+                "reason": "deadline",
+                "head": c2,
+            }
+        )
+    )
+    monkeypatch.setattr(
+        graft,
+        "_repo_head",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("_repo_head called for expired marker")
+        ),
+    )
+    assert graft.budget_marker_reason(dest, repo=repo) is None
+
+
+def test_head_keyed_failed_marker_skips_rescan_on_unchanged_head_and_resets_on_new_commit(
+    tmp_path, monkeypatch
+):
+    """Per-repo timeout failure skips _source_stamp, backs off 24h on unchanged HEAD,
+    avoids rescanning during backoff, and resets immediately on a new commit."""
+    workspace = tmp_path / "workspace"
+    repo = workspace / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    (repo / "a.py").write_text("x = 1\n")
+    c1 = _commit(repo, "c1")
+
+    now = 1_700_000_000.0
+    monkeypatch.setattr(graft.time, "time", lambda: now)
+
+    def timeout_sources(_path, deadline=None):
+        raise TimeoutError("source scan timed out")
+
+    def forbidden_stamp(_path):
+        raise AssertionError("_source_stamp must not run when HEAD is known")
+
+    monkeypatch.setattr(graft, "_sources", timeout_sources)
+    monkeypatch.setattr(graft, "_source_stamp", forbidden_stamp)
+
+    outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
+    assert outcome["status"] == "failed"
+    assert outcome["reason"] == "TimeoutError"
+
+    failed = json.loads((graft._root(workspace) / "repo" / "failed.json").read_text())
+    assert failed["head"] == c1
+    assert failed["stamp"] is None
+    assert failed["retry_after"] > now + graft.FAILED_RETRY_SECONDS
+
+    # Past 5 minutes on unchanged C1: skipped without calling _sources or _source_stamp.
+    now += graft.FAILED_RETRY_SECONDS + 60
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+
+    # New commit C2 immediately resets eligibility.
+    (repo / "a.py").write_text("x = 2\n")
+    c2 = _commit(repo, "c2")
+    assert c2 != c1
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
+
+def test_repo_head_ignores_inherited_git_dir_and_symlinks_and_budget_withheld_validates(
+    tmp_path, monkeypatch
+):
+    """_repo_head strips GIT_DIR and refuses symlinks; _budget_withheld validates repos."""
+    from rootcoz.engine import session_tools
+
+    workspace = tmp_path / "workspace"
+    real_repo = workspace / "repo"
+    real_repo.mkdir(parents=True)
+    git(real_repo, "init")
+    (real_repo / "a.py").write_text("x = 1\n")
+    c1 = _commit(real_repo, "c1")
+    assert graft._repo_head(real_repo) == c1
+
+    fake_repo = workspace / "fake"
+    (fake_repo / ".git").mkdir(parents=True)
+    monkeypatch.setenv("GIT_DIR", str(real_repo / ".git"))
+    assert graft._repo_head(fake_repo) is None
+    monkeypatch.delenv("GIT_DIR")
+
+    sym_repo = workspace / "sym_repo"
+    sym_repo.symlink_to(real_repo, target_is_directory=True)
+    assert graft._repo_head(sym_repo) is None
+
+    sym_git = workspace / "sym_git"
+    sym_git.mkdir()
+    (sym_git / ".git").symlink_to(real_repo / ".git", target_is_directory=True)
+    assert graft._repo_head(sym_git) is None
+
+    dest = graft._root(workspace) / "repo"
+    dest.mkdir(parents=True)
+    (dest / "budget.json").write_text(
+        json.dumps(
+            {
+                "budget_used": 0,
+                "retry_after": time.time() + 300,
+                "reason": "deadline",
+                "head": c1,
+            }
+        )
+    )
+    assert session_tools._budget_withheld(
+        workspace, {"repo": real_repo, "sym_repo": sym_repo, "../bad": real_repo}
+    ) == {"repo": "deadline"}
+
+    (real_repo / "a.py").write_text("x = 2\n")
+    _commit(real_repo, "c2")
+    assert session_tools._budget_withheld(workspace, {"repo": real_repo}) == {}
