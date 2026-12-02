@@ -383,18 +383,22 @@ def build_analysis_history_tools(
     server_url: str,
     auth_token: str,
     job_id: str,
+    include_classify: bool = True,
 ) -> list[dict[str, Any]]:
     """HTTP-backed history tools for analysis sessions.
 
     Auth stays in tool ``http.headers`` (sidecar executes the request).
     The AI never sees the token and has no bash/curl.
     Reuses shared history GET builders with chat; adds analysis-only tools.
+    When ``include_classify`` is False (peer review sessions), only the four
+    read-only GET history tools are returned and ``classify_test_pattern`` is
+    omitted.
     """
     server_url = server_url.rstrip("/")
     auth_headers = _bearer_headers(auth_token)
     exclude = {"exclude_job_id": job_id}
 
-    return [
+    tools: list[dict[str, Any]] = [
         _tool_get_failure_history(
             server_url=server_url,
             auth_headers=auth_headers,
@@ -477,60 +481,64 @@ def build_analysis_history_tools(
                 "query_params": exclude,
             },
         },
-        {
-            "name": "classify_test_pattern",
-            "description": (
-                "MANDATORY for every analyzed test, including tests with human "
-                "root-cause classifications. Records pattern only (NEW/REGRESSION/"
-                "FLAKY/INTERMITTENT/KNOWN_BUG/PERSISTENT). source is always ai."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "test_name": {"type": "string"},
-                    "classification": {
-                        "type": "string",
-                        "description": (
-                            "Pattern: NEW, REGRESSION, FLAKY, INTERMITTENT, "
-                            "KNOWN_BUG, or PERSISTENT"
-                        ),
-                    },
-                    "reason": {
-                        "type": "string",
-                        "description": "Evidence-backed reason citing history data",
-                    },
-                    "job_name": {"type": "string"},
-                    "references": {
-                        "type": "string",
-                        "description": (
-                            "Jira keys / URLs / evidence ids, or empty string if none"
-                        ),
-                    },
-                },
-                "required": [
-                    "test_name",
-                    "classification",
-                    "reason",
-                    "job_name",
-                    "references",
-                ],
-            },
-            "http": {
-                "method": "POST",
-                "url": f"{server_url}/history/classify",
-                "headers": {**auth_headers, "Content-Type": "application/json"},
-                "body_template": {
-                    "test_name": "{test_name}",
-                    "classification": "{classification}",
-                    "reason": "{reason}",
-                    "job_name": "{job_name}",
-                    "job_id": job_id,
-                    "references": "{references}",
-                    "source": "ai",
-                },
-            },
-        },
     ]
+    if include_classify:
+        tools.append(
+            {
+                "name": "classify_test_pattern",
+                "description": (
+                    "MANDATORY for every analyzed test, including tests with human "
+                    "root-cause classifications. Records pattern only (NEW/REGRESSION/"
+                    "FLAKY/INTERMITTENT/KNOWN_BUG/PERSISTENT). source is always ai."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "test_name": {"type": "string"},
+                        "classification": {
+                            "type": "string",
+                            "description": (
+                                "Pattern: NEW, REGRESSION, FLAKY, INTERMITTENT, "
+                                "KNOWN_BUG, or PERSISTENT"
+                            ),
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Evidence-backed reason citing history data",
+                        },
+                        "job_name": {"type": "string"},
+                        "references": {
+                            "type": "string",
+                            "description": (
+                                "Jira keys / URLs / evidence ids, or empty string if none"
+                            ),
+                        },
+                    },
+                    "required": [
+                        "test_name",
+                        "classification",
+                        "reason",
+                        "job_name",
+                        "references",
+                    ],
+                },
+                "http": {
+                    "method": "POST",
+                    "url": f"{server_url}/history/classify",
+                    "headers": {**auth_headers, "Content-Type": "application/json"},
+                    "body_template": {
+                        "test_name": "{test_name}",
+                        "classification": "{classification}",
+                        "reason": "{reason}",
+                        "job_name": "{job_name}",
+                        "job_id": job_id,
+                        "references": "{references}",
+                        "source": "ai",
+                    },
+                },
+            }
+        )
+    return tools
 
 
 def analysis_http_tools(
@@ -538,6 +546,7 @@ def analysis_http_tools(
     server_url: str,
     job_id: str,
     auth_header: str,
+    include_classify: bool = True,
 ) -> list[dict[str, Any]]:
     """Optional authenticated history tools for analysis sessions."""
     tools: list[dict[str, Any]] = []
@@ -550,6 +559,7 @@ def analysis_http_tools(
                 server_url=server_url,
                 auth_token=token,
                 job_id=job_id,
+                include_classify=include_classify,
             )
         )
     return tools

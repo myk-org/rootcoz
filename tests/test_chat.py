@@ -6504,3 +6504,36 @@ class TestUserDirectoryIsolationIssue607:
         assert dir_underscore == dir_upper
         assert dir_underscore.name == user_dir_key("alice_1")
         assert dir_underscore.parent == main_mod._ADMIN_ARTIFACTS_BASE
+
+
+class TestAnalysisHttpToolsReadOnly:
+    """Issue #696: analysis_http_tools(..., include_classify=False) exposes only read-only GET tools."""
+
+    def test_include_classify_false_returns_four_readonly_get_tools(self) -> None:
+        from rootcoz.engine.chat import analysis_http_tools
+
+        readonly_tools = analysis_http_tools(
+            server_url="http://127.0.0.1:8000",
+            job_id="job-696",
+            auth_header="Bearer test-token",
+            include_classify=False,
+        )
+        names = [t["name"] for t in readonly_tools]
+        assert names == [
+            "get_failure_history",
+            "search_error_signature",
+            "get_classification_history",
+            "get_job_history_stats",
+        ]
+        assert "classify_test_pattern" not in names
+        assert all(t["http"]["method"] == "GET" for t in readonly_tools)
+
+        full_tools = analysis_http_tools(
+            server_url="http://127.0.0.1:8000",
+            job_id="job-696",
+            auth_header="Bearer test-token",
+            include_classify=True,
+        )
+        full_names = [t["name"] for t in full_tools]
+        assert len(full_tools) == 5
+        assert "classify_test_pattern" in full_names

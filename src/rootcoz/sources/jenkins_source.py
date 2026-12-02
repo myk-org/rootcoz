@@ -31,6 +31,7 @@ from rootcoz.engine.core import (
     extract_relevant_console_lines,
     get_failure_signature,
     incomplete_reason,
+    resolve_agent_prompt,
 )
 from rootcoz.error_messages import make_user_friendly_error
 from rootcoz.jenkins import JenkinsClient
@@ -1178,6 +1179,7 @@ async def analyze_child_job(
     max_concurrent_ai_calls: int = 3,
     auth_header: str = "",
     ingest_only: bool = False,
+    system_prompt: str | None = None,
 ) -> ChildJobResult:
     """Analyze a single child job, recursively analyzing its failed children.
 
@@ -1240,6 +1242,13 @@ async def analyze_child_job(
             )
         )
 
+    # Resolve system_prompt from the trusted parent workspace BEFORE
+    # substituting source_result.extract_path (untrusted build artifacts)
+    # so artifacts cannot inject .pi/agents/test-analyzer.md.
+    effective_system_prompt = (
+        resolve_agent_prompt(repo_path) if system_prompt is None else system_prompt
+    )
+
     try:
         return await _analyze_child_job_inner(
             source=source,
@@ -1263,6 +1272,7 @@ async def analyze_child_job(
             max_concurrent_ai_calls=max_concurrent_ai_calls,
             auth_header=auth_header,
             ingest_only=ingest_only,
+            system_prompt=effective_system_prompt,
         )
     finally:
         await source.cleanup_async()
@@ -1286,6 +1296,7 @@ async def _analyze_grouped_failures(
     peer_analysis_max_rounds: int = 3,
     max_concurrent_ai_calls: int = 3,
     auth_header: str = "",
+    system_prompt: str | None = None,
 ) -> tuple[list[FailureAnalysis], int, int]:
     """Group failures by signature, fan out analyze_failure_group, flatten + map exceptions.
 
@@ -1333,6 +1344,7 @@ async def _analyze_grouped_failures(
                 max_concurrent_ai_calls=max_concurrent_ai_calls,
                 auth_header=auth_header,
                 all_groups=failure_groups,
+                system_prompt=system_prompt,
             )
         )
     group_results = await run_parallel_with_limit(
@@ -1484,6 +1496,7 @@ async def _analyze_child_job_inner(
     max_concurrent_ai_calls: int,
     auth_header: str,
     ingest_only: bool,
+    system_prompt: str | None = None,
 ) -> ChildJobResult:
     """Inner logic for analyze_child_job, separated to allow cleanup after completion."""
     child_artifacts_context = source_result.artifacts_context
@@ -1528,6 +1541,7 @@ async def _analyze_child_job_inner(
                 additional_repos=additional_repos,
                 max_concurrent_ai_calls=max_concurrent_ai_calls,
                 auth_header=auth_header,
+                system_prompt=system_prompt,
             )
             for child_name, child_num in failed_children
         ]
@@ -1588,6 +1602,7 @@ async def _analyze_child_job_inner(
                 peer_analysis_max_rounds=peer_analysis_max_rounds,
                 max_concurrent_ai_calls=max_concurrent_ai_calls,
                 auth_header=auth_header,
+                system_prompt=system_prompt,
             )
 
         # Propagate all-failed-groups note
@@ -1658,6 +1673,7 @@ async def _analyze_child_job_inner(
             peer_ai_configs=peer_ai_configs,
             peer_analysis_max_rounds=peer_analysis_max_rounds,
             max_concurrent_ai_calls=max_concurrent_ai_calls,
+            system_prompt=system_prompt,
         )
 
     if not success:
