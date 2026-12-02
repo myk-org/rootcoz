@@ -5,10 +5,13 @@ existing failed gating testcase for a build/artifact.
 
 Push flow:
 
-1. Resolve omitted (``None``) per-push fields via ``GREENWAVE_DEFAULT_*``
-   templates and job-data fallbacks, then validate all 4 required fields
-   (``subject_identifier``, ``testcase``, ``product_version``,
-   ``waiver_comment``) before any HTTP call.
+1. Resolve omitted (``None``) per-push fields: gating-identity fields
+   (``subject_identifier``, ``testcase``, ``product_version``) resolve
+   strictly from configured ``GREENWAVE_DEFAULT_*`` templates (failing
+   closed with HTTP 422 when unset or unresolved), while omitted
+   ``waiver_comment`` resolves from ``GREENWAVE_DEFAULT_WAIVER_COMMENT``
+   or its automatic fallback chain. Validate all 4 required fields before
+   any HTTP call.
 2. Verify the scope has failures and that reviewer data is available.
 3. Verify whole-push eligibility across every failure in scope: zero malformed
    entries, every failure reviewed by a human (never
@@ -23,6 +26,7 @@ Push flow:
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -31,7 +35,13 @@ import httpx
 from pydantic import ValidationError
 
 from rootcoz import get_child_logger
-from rootcoz.config import Settings
+from rootcoz.config import (
+    GREENWAVE_RESERVED_TAG_GROUPS,
+    GREENWAVE_TAG_PATTERN_MAX_LENGTH,
+    GREENWAVE_TEMPLATE_VARS,  # noqa: F401
+    Settings,
+    validate_greenwave_tag_pattern,
+)
 from rootcoz.exporters.base import (
     ExportContext,
     Exporter,
@@ -64,16 +74,59 @@ _DEFAULT_TIMEOUT = 30.0
 #: WaiverDB REST API version suffix.
 _WAIVERDB_API_SUFFIX = "/api/v1.0"
 
-#: Supported placeholder names for Greenwave default templates.
-GREENWAVE_TEMPLATE_VARS: tuple[str, ...] = (
-    "job_name",
-    "build_number",
-    "team",
-    "tier",
-    "version",
-)
-_GREENWAVE_TEMPLATE_VAR_SET: frozenset[str] = frozenset(GREENWAVE_TEMPLATE_VARS)
-_GREENWAVE_TEMPLATE_RE = re.compile(r"\{([a-z_]+)\}")
+_GREENWAVE_TEMPLATE_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+
+
+@functools.lru_cache(maxsize=32)
+def _compile_greenwave_tag_pattern(pattern: str) -> re.Pattern[str] | None:
+    """Validate and compile ``GREENWAVE_TAG_PATTERN`` once per distinct pattern."""
+    try:
+        cleaned = validate_greenwave_tag_pattern(pattern)
+        if not cleaned:
+            return None
+        return re.compile(cleaned)
+    except (ValueError, re.error) as exc:
+        logger.warning("Ignoring invalid GREENWAVE_TAG_PATTERN: %s", exc)
+        return None
+
+
+def extract_greenwave_tag_vars(
+    tags: Sequence[str] | None,
+    pattern: str | None,
+) -> dict[str, str]:
+    """Extract ``tag`` and named capture groups from the first matching job tag.
+
+    Returns ``{}`` when *pattern* or *tags* is empty/invalid or no tag matches.
+    Uses ``re.search`` so anchored ``^...$`` patterns match whole tags while
+    unanchored patterns match substrings. Reserved built-in names are skipped.
+    """
+    if not pattern or not tags:
+        return {}
+    cleaned_pattern = pattern.strip()
+    if not cleaned_pattern:
+        return {}
+    compiled = _compile_greenwave_tag_pattern(cleaned_pattern)
+    if compiled is None:
+        return {}
+
+    for raw_tag in tags:
+        if not isinstance(raw_tag, str):
+            continue
+        sanitized_tag = sanitize_gating_identifier(raw_tag)
+        if not sanitized_tag or len(sanitized_tag) > GREENWAVE_TAG_PATTERN_MAX_LENGTH:
+            continue
+        match = compiled.search(sanitized_tag)
+        if match is None:
+            continue
+        extracted: dict[str, str] = {"tag": sanitized_tag}
+        for group_name, group_val in match.groupdict().items():
+            if group_name in GREENWAVE_RESERVED_TAG_GROUPS or not group_val:
+                continue
+            sanitized_val = sanitize_gating_identifier(group_val)
+            if sanitized_val:
+                extracted[group_name] = sanitized_val
+        return extracted
+    return {}
 
 
 def render_greenwave_template(
@@ -82,10 +135,11 @@ def render_greenwave_template(
 ) -> str | None:
     """Render a Greenwave default template using safe regex substitution.
 
-    Never uses ``str.format()``. Unknown ``{placeholders}`` stay literal.
-    Returns ``None`` if *template* is empty/whitespace or if any referenced
-    known placeholder resolves to an empty string so half-rendered values are
-    never emitted.
+    Never uses ``str.format()``. Non-identifier syntax such as ``{0}``,
+    ``{foo.bar}``, or ``{__class__}`` is left literal and harmless.
+    Returns ``None`` if *template* is empty/whitespace or if ANY ``{name}``
+    placeholder is missing or resolves to an empty string so half-rendered
+    identifiers are never emitted.
     """
     if not template or not template.strip():
         return None
@@ -94,8 +148,6 @@ def render_greenwave_template(
     def _replace(match: re.Match[str]) -> str:
         nonlocal missing
         name = match.group(1)
-        if name not in _GREENWAVE_TEMPLATE_VAR_SET:
-            return match.group(0)
         value = variables.get(name, "").strip()
         if not value:
             missing = True
@@ -154,7 +206,13 @@ def resolve_greenwave_defaults(
     team = strip_gating_text(str(metadata.get("team") or "")).strip()
     tier = strip_gating_text(str(metadata.get("tier") or "")).strip()
     version = strip_gating_text(str(metadata.get("version") or "")).strip()
-    variables = {
+    tag_vars = extract_greenwave_tag_vars(
+        context.tags,
+        settings.greenwave_tag_pattern if settings is not None else None,
+    )
+    # Built-ins always take precedence over tag-extracted variables.
+    variables: dict[str, str] = {
+        **tag_vars,
         "job_name": job_name,
         "build_number": build_number,
         "team": team,
@@ -175,23 +233,16 @@ def resolve_greenwave_defaults(
         settings.greenwave_default_waiver_comment if settings is not None else None
     )
 
-    subject_fallback = (
-        f"{job_name}-{build_number}" if (job_name and build_number) else job_name
-    )
+    # Gating identifiers fail closed: resolve ONLY from configured templates
+    # (never fall back to raw job_name/build_number/metadata.version).
     subject_identifier = sanitize_gating_identifier(
         render_greenwave_template(subject_template, variables)
-    ) or sanitize_gating_identifier(subject_fallback)
-
+    )
     testcase = sanitize_gating_identifier(
         render_greenwave_template(testcase_template, variables)
-    ) or sanitize_gating_identifier(job_name)
-
-    product_version = (
-        sanitize_gating_identifier(
-            render_greenwave_template(product_version_template, variables)
-        )
-        or sanitize_gating_identifier(version)
-        or sanitize_gating_identifier(job_name)
+    )
+    product_version = sanitize_gating_identifier(
+        render_greenwave_template(product_version_template, variables)
     )
 
     waiver_comment = sanitize_gating_free_text(

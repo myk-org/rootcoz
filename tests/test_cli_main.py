@@ -5411,22 +5411,27 @@ class TestPushCommand:
         command = get_command(app).commands["push"]
         help_by_option = {param.name: param.help or "" for param in command.params}
 
-        for opt in (
-            "subject_identifier",
-            "waiver_comment",
-            "product_version",
-            "testcase",
+        for opt, env_var in (
+            ("subject_identifier", "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER"),
+            ("product_version", "GREENWAVE_DEFAULT_PRODUCT_VERSION"),
+            ("testcase", "GREENWAVE_DEFAULT_TESTCASE"),
         ):
             opt_help = " ".join(help_by_option[opt].split())
-            assert "Defaults to server template" in opt_help
+            assert f"resolves from {env_var}" in opt_help
+            assert "never falls back to job_name" in opt_help
             assert "Greenwave pushes" in opt_help
+
+        comment_help = " ".join(help_by_option["waiver_comment"].split())
+        assert "Defaults to GREENWAVE_DEFAULT_WAIVER_COMMENT" in comment_help
+        assert "Greenwave pushes" in comment_help
 
         plugin_help = help_by_option["plugin"]
         for plugin in ("reportportal", "datadog", "greenwave"):
             assert plugin in plugin_help
 
         client_doc = " ".join((RootCozClient.push_to_exporter.__doc__ or "").split())
-        assert "falls back to server template" in client_doc
+        assert "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER" in client_doc
+        assert "never falls back to ``job_name``" in client_doc
 
     def test_push(self, mock_client):
         mock_client.push_to_exporter.return_value = {

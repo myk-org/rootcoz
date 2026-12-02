@@ -13,11 +13,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from rootcoz.config import (
     Settings,
     greenwave_scheme_error,
     parse_greenwave_waivable_classifications,
+    validate_greenwave_tag_pattern,
     validate_greenwave_url_structure,
 )
 from rootcoz.exporters.base import (
@@ -32,6 +34,7 @@ from rootcoz.exporters.greenwave_exporter import (
     GreenwaveExporter,
     _positive_integer_response_id,
     _sanitize_error,
+    extract_greenwave_tag_vars,
     normalize_waiverdb_api_base,
     render_greenwave_template,
     resolve_greenwave_defaults,
@@ -100,6 +103,7 @@ def _make_context(
     child_job_name: str | None = None,
     child_build_number: int | None = None,
     job_metadata: dict[str, Any] | None = None,
+    tags: list[str] | None = None,
     tracked_in_links: dict[str, list[dict[str, Any]]] | None = None,
 ) -> ExportContext:
     return ExportContext(
@@ -120,6 +124,7 @@ def _make_context(
         child_job_name=child_job_name,
         child_build_number=child_build_number,
         job_metadata=job_metadata or {},
+        tags=list(tags or []),
         tracked_in_links=tracked_in_links or {},
     )
 
@@ -402,6 +407,7 @@ class TestGreenwaveSettings:
         assert settings.greenwave_subject_type == "product-build"
         assert settings.greenwave_waivable_classifications == ""
         assert settings.greenwave_waivable_set == frozenset()
+        assert settings.greenwave_tag_pattern == ""
         assert settings.greenwave_default_subject_identifier == ""
         assert settings.greenwave_default_testcase == ""
         assert settings.greenwave_default_product_version == ""
@@ -409,10 +415,15 @@ class TestGreenwaveSettings:
 
     def test_default_template_settings_strip_whitespace_and_document_placeholders(self):
         settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=r"  ^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$  ",
             GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="  pkg-{version}-{build_number}  ",
             GREENWAVE_DEFAULT_TESTCASE="  {team}.{tier}.{job_name}  ",
             GREENWAVE_DEFAULT_PRODUCT_VERSION="  product-{version}  ",
             GREENWAVE_DEFAULT_WAIVER_COMMENT="   ",
+        )
+        assert (
+            settings.greenwave_tag_pattern
+            == r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$"
         )
         assert (
             settings.greenwave_default_subject_identifier
@@ -430,7 +441,122 @@ class TestGreenwaveSettings:
             desc = Settings.model_fields[field_name].description or ""
             for var in GREENWAVE_TEMPLATE_VARS:
                 assert f"{{{var}}}" in desc
-            assert "falls back" in desc
+            if field_name == "greenwave_default_waiver_comment":
+                assert "falls back" in desc
+            else:
+                assert "never falls back to job_name" in desc
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            "",
+            "   ",
+            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
+            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.[a-z]+\d+)?-\d+$",
+            r"^(?P<distro>[a-z]+)(?P<major>\d+)$",
+            r"^v(?P<release>\d+\.\d+)[a-z]+\d+$",
+            r"^[A-Z]+[0-9]+$",
+            r"^release-(?P<release>\d+\.\d+\.\d+)(?:-\d+)?$",
+            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.(?:rhel|el)\d+)?-\d+$",
+            r".*-v(?P<release>\d+\.\d+\.\d+)$",
+            r"(?:foo|bar)",
+            r"(?:foo|bar)?",
+            r"(?:.*foo|.*bar)",
+            r"(?P<ver>[0-9]{1,2}\.[0-9]{1,2})",
+            r"a" * 256,
+        ],
+    )
+    def test_greenwave_tag_pattern_accepts_valid_patterns(self, pattern: str):
+        assert validate_greenwave_tag_pattern(pattern) == pattern.strip()
+        settings = _make_settings(GREENWAVE_TAG_PATTERN=pattern)
+        assert settings.greenwave_tag_pattern == pattern.strip()
+
+    def test_greenwave_template_vars_single_source_and_generic_description(self):
+        from rootcoz.config import GREENWAVE_RESERVED_TAG_GROUPS
+        from rootcoz.config import GREENWAVE_TEMPLATE_VARS as CONFIG_TEMPLATE_VARS
+
+        assert GREENWAVE_TEMPLATE_VARS is CONFIG_TEMPLATE_VARS
+        assert GREENWAVE_RESERVED_TAG_GROUPS == frozenset(CONFIG_TEMPLATE_VARS)
+        desc = Settings.model_fields["greenwave_tag_pattern"].description or ""
+        assert "release-" in desc
+        assert "rhel" not in desc.lower()
+
+    @pytest.mark.parametrize(
+        ("pattern", "expected_error"),
+        [
+            ("a" * 257, "at most 256"),
+            ("[unclosed", "not a valid regex"),
+            ("(?P<bad", "not a valid regex"),
+            ("(a+)+", "nested quantifiers"),
+            ("(.+)*", "nested quantifiers"),
+            ("(a*)+", "nested quantifiers"),
+            (r"(\w+){2,}", "nested quantifiers"),
+            ("((a+)b)*", "nested quantifiers"),
+            ("([a-z]+)+", "nested quantifiers"),
+            ("(a+?)+?", "nested quantifiers"),
+            ("(a++)++", "nested quantifiers"),
+            ("(a?){25}a{25}", "nested quantifiers"),
+            ("(a|a)+$", "alternation inside a repeating quantifier"),
+            ("(a|aa)+$", "alternation inside a repeating quantifier"),
+            ("([a-z]|[a-z])+$", "alternation inside a repeating quantifier"),
+            ("(?:foo|bar)+", "alternation inside a repeating quantifier"),
+            (".*-.*-.*-.*-.*-.*-end$", "multiple unbounded wildcard quantifiers"),
+            (".*-.*$", "multiple unbounded wildcard quantifiers"),
+            (".*.*$", "multiple unbounded wildcard quantifiers"),
+            (r".{2,}-.{2,}$", "multiple unbounded wildcard quantifiers"),
+            (r"(?:.*foo|bar)-.*$", "multiple unbounded wildcard quantifiers"),
+            ("a+a+a+a+a+a+a+b", "adjacent unbounded quantifiers"),
+            ("(a+)(a+)", "adjacent unbounded quantifiers"),
+            (r"(?P<a>\w+)(?P<b>\w+)", "adjacent unbounded quantifiers"),
+            (r"\d+\d+", "adjacent unbounded quantifiers"),
+            (r"[a-z0-9]+\d+", "adjacent unbounded quantifiers"),
+            (r"\w+\d+", "adjacent unbounded quantifiers"),
+            (r"[^0-9]+\d+", "adjacent unbounded quantifiers"),
+            (r"[\da-z]+\d+", "adjacent unbounded quantifiers"),
+            (r"[\da-z]+[a-z]+", "adjacent unbounded quantifiers"),
+            ("a+b*a+", "adjacent unbounded quantifiers"),
+            ("[\u0660-\u0669]+\\d+", "adjacent unbounded quantifiers"),
+            (r".*(?P<release>\d+\.\d+\.\d+)$", "adjacent unbounded quantifiers"),
+            ("(?:a+)?a+", "adjacent unbounded quantifiers"),
+            ("(a+){1}a+", "adjacent unbounded quantifiers"),
+            ("(a+)?(a+)?", "adjacent unbounded quantifiers"),
+            ("a+b?a+", "adjacent unbounded quantifiers"),
+            ("a+b{0,3}a+", "adjacent unbounded quantifiers"),
+            ("a+(?:|b)a+", "adjacent unbounded quantifiers"),
+            ("(?:a+|b)a+", "adjacent unbounded quantifiers"),
+            ("(?P<x>ca+)(?P<y>a+d)", "adjacent unbounded quantifiers"),
+            (r"a+\Ba+", "adjacent unbounded quantifiers"),
+            (r"(?#[)(a+)+$", "only allows"),
+            ("(?x)#[\n(a+)+$", "only allows"),
+            (r"(?x)( a+ ) +$", "only allows"),
+            (r"(?#comment)v1", "only allows"),
+            (r"(?i)v1", "only allows"),
+            (r"(?i:v1)", "only allows"),
+            (r"(?=\d+)v1", "only allows"),
+            (r"(?!foo)v1", "only allows"),
+            (r"(?<=v)\d+", "only allows"),
+            (r"(?<!v)\d+", "only allows"),
+            (r"(?>a+)+", "only allows"),
+            (r"(a)(?(1)b|c)", "only allows"),
+            (r"(?P<x>a+)(?P=x)+", "only allows"),
+            (r"(a+)\1+", "backreferences"),
+            ("(?P<job_name>.*)", "reserved built-in"),
+            ("(?P<build_number>\\d+)", "reserved built-in"),
+            ("(?P<team>\\w+)", "reserved built-in"),
+            ("(?P<tier>\\w+)", "reserved built-in"),
+            ("(?P<version>\\w+)", "reserved built-in"),
+            ("(?P<tag>\\w+)", "reserved built-in"),
+            ("(?P<Release>\\d+)", r"\^\[a-z\]"),
+            ("(?P<_priv>\\d+)", r"\^\[a-z\]"),
+        ],
+    )
+    def test_greenwave_tag_pattern_rejects_invalid_patterns(
+        self, pattern: str, expected_error: str
+    ):
+        with pytest.raises(ValueError, match=expected_error):
+            validate_greenwave_tag_pattern(pattern)
+        with pytest.raises(ValidationError, match=expected_error):
+            _make_settings(GREENWAVE_TAG_PATTERN=pattern)
 
 
 class TestGreenwaveSchemeError:
@@ -2246,26 +2372,27 @@ class TestGreenwaveExporterEndpoints:
             assert "waiver_comment" not in details_503
             assert "secret waiver note" not in json.dumps(details_503)
 
-    def test_push_endpoint_missing_product_version_metadata_falls_back_to_job_name(
+    def test_push_endpoint_unset_identifier_templates_fail_closed_422(
         self, _init_db, temp_db_path
     ):
-        """Omitting all 4 fields without metadata.version falls back product_version to job_name."""
+        """Omitting gating identifiers without templates fails closed (422) — never falls back to job_name."""
         from tests.conftest import admin_login, make_app_client
 
         for client in make_app_client(temp_db_path):
             admin_login(client)
             with self._patch_live_greenwave_endpoint(
                 _make_settings(),
-                status_code=201,
-                response_json={"id": 404},
                 job_name="cnv-net-gating",
                 build_number="146",
+                job_metadata={"version": "4.23.0", "team": "cnv", "tier": "1"},
             ) as env:
                 response = client.post("/results/job-1/push/greenwave")
-            assert response.status_code == 200
-            assert len(env.recorded_calls) == 1
-            _, payload = env.recorded_calls[0]
-            assert payload["product_version"] == "cnv-net-gating"
+            assert response.status_code == 422
+            detail = response.json()["detail"]
+            assert "subject_identifier" in detail
+            assert "testcase" in detail
+            assert "product_version" in detail
+            assert env.recorded_calls == []
 
     def test_push_endpoint_empty_job_name_and_version_returns_422(
         self, _init_db, temp_db_path
@@ -2882,21 +3009,25 @@ class TestGreenwaveTemplateAndDefaults:
             is None
         )
 
-    def test_render_greenwave_template_leaves_unknown_and_format_injection_literal(
+    def test_render_greenwave_template_aborts_on_unknown_and_leaves_format_injection_literal(
         self,
     ):
         variables = {"job_name": "my-job", "version": "4.23"}
-        # Unknown lowercase placeholder stays literal
-        assert (
-            render_greenwave_template("{unknown}-{job_name}", variables)
-            == "{unknown}-my-job"
-        )
-        # Python str.format attribute/index traversal syntax stays literal
+        # Missing/unknown identifier placeholder aborts and returns None
+        assert render_greenwave_template("{unknown}-{job_name}", variables) is None
         assert (
             render_greenwave_template(
-                "{0.__class__.__mro__} {job_name.__class__} {version}", variables
+                "hco-bundle-registry-container-v{release}", variables
             )
-            == "{0.__class__.__mro__} {job_name.__class__} 4.23"
+            is None
+        )
+        # Python str.format attribute/index/dunder syntax stays literal and harmless
+        assert (
+            render_greenwave_template(
+                "{0.__class__.__mro__} {job_name.__class__} {__class__} {0} {version}",
+                variables,
+            )
+            == "{0.__class__.__mro__} {job_name.__class__} {__class__} {0} 4.23"
         )
         # Values containing placeholder-like tokens are not expanded recursively
         assert (
@@ -2906,7 +3037,7 @@ class TestGreenwaveTemplateAndDefaults:
             == "literal-{version}"
         )
 
-    def test_resolve_defaults_prefers_templates_and_falls_back_on_missing_var(self):
+    def test_resolve_defaults_prefers_templates_and_fails_closed_on_missing_var(self):
         settings = _make_settings(
             GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="nvr-{version}-{build_number}",
             GREENWAVE_DEFAULT_TESTCASE="{team}.{job_name}",
@@ -2927,12 +3058,16 @@ class TestGreenwaveTemplateAndDefaults:
         assert defaults == {
             "subject_identifier": "nvr-4.23-88",
             "testcase": "cnv.net-gating",
-            # Template needed {tier} (missing) -> falls back to job_metadata.version
-            "product_version": "4.23",
+            # Template needed {tier} (missing) -> fails closed (None, no fallback)
+            "product_version": None,
             "waiver_comment": "Auto-waived net-gating #88",
         }
+        with pytest.raises(ExporterPrerequisiteError, match="product_version"):
+            GreenwaveExporter.validate_push_fields(ctx, settings=settings)
 
-    def test_resolve_defaults_job_data_fallbacks_and_child_scope(self):
+    def test_resolve_defaults_unset_templates_return_none_while_comment_falls_back(
+        self,
+    ):
         ctx = _make_context(
             [_failure("test_a", "INFRASTRUCTURE")],
             job_name="parent-pipeline",
@@ -2948,23 +3083,21 @@ class TestGreenwaveTemplateAndDefaults:
         )
         defaults = resolve_greenwave_defaults(ctx, settings=_make_settings())
         assert defaults == {
-            "subject_identifier": "child-gating-job-55",
-            "testcase": "child-gating-job",
-            "product_version": "cnv-4.23",
+            "subject_identifier": None,
+            "testcase": None,
+            "product_version": None,
             "waiver_comment": (
                 "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child"
             ),
         }
 
-    def test_resolve_defaults_product_version_falls_back_to_job_name_and_child_job_name(
-        self,
-    ):
-        """Without template or metadata.version, product_version falls back to job_name."""
+    def test_resolve_defaults_product_version_fails_closed_without_template(self):
+        """Without a template, product_version never falls back to metadata.version or job_name."""
         root_ctx = _make_context(
             [_failure("test_a", "INFRASTRUCTURE")],
             job_name="net-gating",
             build_number="88",
-            job_metadata={},
+            job_metadata={"version": "4.23"},
             subject_identifier=None,
             testcase=None,
             product_version=None,
@@ -2974,7 +3107,7 @@ class TestGreenwaveTemplateAndDefaults:
             resolve_greenwave_defaults(root_ctx, settings=_make_settings())[
                 "product_version"
             ]
-            == "net-gating"
+            is None
         )
 
         child_ctx = _make_context(
@@ -2983,7 +3116,7 @@ class TestGreenwaveTemplateAndDefaults:
             build_number="10",
             child_job_name="child-storage",
             child_build_number=55,
-            job_metadata={},
+            job_metadata={"version": "4.23"},
             subject_identifier=None,
             testcase=None,
             product_version=None,
@@ -2993,11 +3126,11 @@ class TestGreenwaveTemplateAndDefaults:
             resolve_greenwave_defaults(child_ctx, settings=_make_settings())[
                 "product_version"
             ]
-            == "child-storage"
+            is None
         )
 
-    def test_resolve_defaults_incomplete_version_template_falls_back_to_job_name(self):
-        """Incomplete {version} template skips half-rendered output and falls back to job_name."""
+    def test_resolve_defaults_incomplete_version_template_fails_closed(self):
+        """Incomplete {version} template returns None instead of half-rendered or job_name."""
         settings = _make_settings(
             GREENWAVE_DEFAULT_PRODUCT_VERSION="hco-bundle-registry-container-v{version}",
         )
@@ -3012,8 +3145,153 @@ class TestGreenwaveTemplateAndDefaults:
             waiver_comment=None,
         )
         defaults = resolve_greenwave_defaults(ctx, settings=settings)
-        assert defaults["product_version"] == "net-gating"
-        assert defaults["product_version"] != "hco-bundle-registry-container-v"
+        assert defaults["product_version"] is None
+
+    def test_resolve_defaults_cnv_tag_pattern_extraction(self):
+        """Real CNV tag regex extracts {tag} and {release} for all three gating identifiers."""
+        settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
+            GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="hco-bundle-registry-container-{tag}",
+            GREENWAVE_DEFAULT_PRODUCT_VERSION=(
+                "hco-bundle-registry-container-v{release}"
+            ),
+            GREENWAVE_DEFAULT_TESTCASE="cnv-qe.product-build.tier-{tier}.{team}",
+        )
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating-pipeline",
+            build_number="146",
+            child_job_name="child-storage-tier1",
+            child_build_number=22,
+            tags=["maya", "v4.22.14.rhel9-1"],
+            job_metadata={"tier": "1", "team": "storage-platform"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        defaults = resolve_greenwave_defaults(ctx, settings=settings)
+        assert defaults["subject_identifier"] == (
+            "hco-bundle-registry-container-v4.22.14.rhel9-1"
+        )
+        assert defaults["product_version"] == "hco-bundle-registry-container-v4.22.14"
+        assert defaults["testcase"] == "cnv-qe.product-build.tier-1.storage-platform"
+
+        # When no tag matches the pattern, {tag}/{release} templates abort cleanly (None -> 422)
+        no_match_ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating-pipeline",
+            tags=["maya", "nightly"],
+            job_metadata={"tier": "1", "team": "storage-platform"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        no_match_defaults = resolve_greenwave_defaults(no_match_ctx, settings=settings)
+        assert no_match_defaults["subject_identifier"] is None
+        assert no_match_defaults["product_version"] is None
+        assert (
+            no_match_defaults["testcase"]
+            == "cnv-qe.product-build.tier-1.storage-platform"
+        )
+        with pytest.raises(
+            ExporterPrerequisiteError, match="subject_identifier, product_version"
+        ):
+            GreenwaveExporter.validate_push_fields(no_match_ctx, settings=settings)
+
+    def test_extract_greenwave_tag_vars_edge_cases(self):
+        """Extractor handles empty inputs, non-strings, invalid/ReDoS regex, and unanchored patterns."""
+        assert extract_greenwave_tag_vars([], r"^v(?P<release>\d+)$") == {}
+        assert extract_greenwave_tag_vars(None, r"^v(?P<release>\d+)$") == {}
+        assert extract_greenwave_tag_vars(["v1"], "") == {}
+        assert extract_greenwave_tag_vars(["v1"], None) == {}
+        assert extract_greenwave_tag_vars(["v1"], "[invalid") == {}
+        assert extract_greenwave_tag_vars(["aaaaa"], "(a+)+") == {}
+        # Skips non-strings and invisible/blank entries, takes first matching tag
+        extracted = extract_greenwave_tag_vars(
+            [123, "", "   ", "\u200b", "maya", "v4.22.14.rhel9-1", "v4.23.0.rhel9-2"],  # type: ignore[list-item]
+            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
+        )
+        assert extracted == {"tag": "v4.22.14.rhel9-1", "release": "4.22.14"}
+        # Unanchored pattern uses search()
+        assert extract_greenwave_tag_vars(
+            ["build-v4.22.14-rc1"],
+            r"v(?P<release>\d+\.\d+\.\d+)",
+        ) == {"tag": "build-v4.22.14-rc1", "release": "4.22.14"}
+
+    def test_extract_greenwave_tag_vars_strips_url_userinfo_before_capture(self):
+        """Embedded URL credentials are stripped BEFORE regex matching so capture groups never leak secrets."""
+        cred_tag = "https://user:secret@host/v1.2.3"  # pragma: allowlist secret
+
+        # A pattern capturing everything before '@' must NOT match or leak userinfo.
+        assert extract_greenwave_tag_vars([cred_tag], r"(?P<before_at>[^@]+)@") == {}
+
+        # A pattern capturing the authority before /v... sees the sanitized host only.
+        extracted = extract_greenwave_tag_vars(
+            [cred_tag],
+            r"^https://(?P<origin>[^/]+)/v(?P<release>\d+\.\d+\.\d+)$",
+        )
+        assert extracted == {
+            "tag": "https://host/v1.2.3",
+            "origin": "host",
+            "release": "1.2.3",
+        }
+        assert "secret" not in str(extracted)
+        assert "user" not in str(extracted)
+
+        # End-to-end WaiverDB defaults resolution never leaks credentials into fields.
+        settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=r"^https://(?P<origin>[^/]+)/v(?P<release>\d+\.\d+\.\d+)$",
+            GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="{origin}-{release}",
+            GREENWAVE_DEFAULT_TESTCASE="gate.{origin}",
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="product-{release}",
+        )
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            tags=[cred_tag],
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment="Reviewed",
+        )
+        resolved = resolve_greenwave_defaults(ctx, settings=settings)
+        assert resolved["subject_identifier"] == "host-1.2.3"
+        assert resolved["testcase"] == "gate.host"
+        assert resolved["product_version"] == "product-1.2.3"
+        assert "secret" not in str(resolved)
+        assert "user" not in str(resolved)
+
+    def test_extract_greenwave_tag_vars_skips_overlong_tags_and_logs_invalid_pattern(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """Tags > 256 chars are skipped safely; invalid patterns log a warning and return {}."""
+        from rootcoz.exporters.greenwave_exporter import _compile_greenwave_tag_pattern
+
+        overlong = "v1.2.3-" + ("x" * 260)
+        assert len(overlong) > 256
+        assert (
+            extract_greenwave_tag_vars([overlong], r"^v(?P<release>\d+\.\d+\.\d+)")
+            == {}
+        )
+        # Subsequent tag within 256 chars still matches cleanly.
+        assert extract_greenwave_tag_vars(
+            [overlong, "v4.5.6-ok"],
+            r"^v(?P<release>\d+\.\d+\.\d+)",
+        ) == {"tag": "v4.5.6-ok", "release": "4.5.6"}
+
+        _compile_greenwave_tag_pattern.cache_clear()
+        with capture_main_logs(
+            caplog,
+            logging.WARNING,
+            logger="rootcoz.exporters.greenwave_exporter",
+        ):
+            assert extract_greenwave_tag_vars(["v1"], "(a|a)+$") == {}
+        assert any(
+            "Ignoring invalid GREENWAVE_TAG_PATTERN" in rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING
+        )
 
     def test_validate_push_fields_empty_job_name_version_and_template_fails_422(self):
         """Empty job_name + empty metadata.version + empty template still fails 422."""
@@ -3088,7 +3366,7 @@ class TestGreenwaveTemplateAndDefaults:
             == "Reviewed in RootCoz (nightly-job #77)"
         )
 
-        # 4. Job-only summary (and subject fallback) when build_number is empty
+        # 4. Job-only comment summary when build_number is empty; subject stays None (fail closed)
         ctx_job_only = _make_context(
             [_failure("t1", "INFRASTRUCTURE")],
             job_name="nightly-job",
@@ -3100,7 +3378,7 @@ class TestGreenwaveTemplateAndDefaults:
             waiver_comment=None,
         )
         defaults_job_only = resolve_greenwave_defaults(ctx_job_only)
-        assert defaults_job_only["subject_identifier"] == "nightly-job"
+        assert defaults_job_only["subject_identifier"] is None
         assert (
             defaults_job_only["waiver_comment"] == "Reviewed in RootCoz (nightly-job)"
         )
@@ -3139,8 +3417,9 @@ class TestGreenwaveTemplateAndDefaults:
             waiver_comment=None,
         )
         defaults = resolve_greenwave_defaults(ctx, settings=settings)
-        # Templates referencing {build_number} must be skipped cleanly; fallbacks must omit -0 / #0
-        assert defaults["subject_identifier"] == expected_job
+        # Templates referencing {build_number} must be skipped cleanly; subject fails closed (None),
+        # while waiver_comment fallback omits #0.
+        assert defaults["subject_identifier"] is None
         assert defaults["waiver_comment"] == f"Reviewed in RootCoz ({expected_job})"
 
     def test_resolve_defaults_child_job_without_child_build_does_not_inherit_root_build(
@@ -3164,8 +3443,8 @@ class TestGreenwaveTemplateAndDefaults:
             waiver_comment=None,
         )
         defaults = resolve_greenwave_defaults(ctx, settings=settings)
-        assert defaults["subject_identifier"] == "child-a"
-        assert defaults["testcase"] == "child-a"
+        assert defaults["subject_identifier"] is None
+        assert defaults["testcase"] is None
         assert defaults["waiver_comment"] == "Reviewed in RootCoz (child-a)"
 
     def test_resolve_defaults_root_scope_preserves_root_build_when_child_build_is_zero(
@@ -3189,7 +3468,7 @@ class TestGreenwaveTemplateAndDefaults:
         )
         defaults = resolve_greenwave_defaults(ctx, settings=settings)
         assert defaults["subject_identifier"] == "pkg-nightly-job-99"
-        assert defaults["testcase"] == "nightly-job"
+        assert defaults["testcase"] is None
         assert defaults["waiver_comment"] == "Waived nightly-job #99"
 
     def test_resolve_defaults_strips_url_credentials_in_comment_template(self):

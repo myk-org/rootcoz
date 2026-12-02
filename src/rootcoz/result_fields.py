@@ -27,6 +27,7 @@ RESULT_FIELD_PATHS: frozenset[str] = frozenset(
         "tracked_in",
         "metadata",
         "child_metadata",
+        "greenwave_tag_vars",
         "base_url",
         "result_url",
         "reanalyzed_from_job_id",

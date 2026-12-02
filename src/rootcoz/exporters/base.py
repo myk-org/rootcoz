@@ -73,18 +73,23 @@ class ExportContext:
         job_metadata: Declared ``team``/``tier``/``version`` (plus labels) of
             the pushed job; empty when the job has no metadata row. Exporters
             never touch storage, so this is resolved by the push pipeline.
+        tags: Job-level tags from the root analysis result (preserved for child
+            pushes) used by exporters such as Greenwave for tag-regex
+            extraction.
         subject_identifier: Artifact identifier (e.g. build NVR) for gating
-            waivers. ``None`` resolves via server defaults/job fallbacks;
-            explicit ``""`` fails validation (HTTP 422).
+            waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER``
+            (HTTP 422 if unset/unresolved); explicit ``""`` fails validation
+            (HTTP 422).
         waiver_comment: Human justification comment recorded with WaiverDB
             waivers. ``None`` resolves via server defaults/job fallbacks;
             explicit ``""`` fails validation (HTTP 422).
         product_version: Product version (e.g. ``product-1.0``) for WaiverDB
-            waivers. ``None`` resolves via server defaults/job fallbacks;
-            explicit ``""`` fails validation (HTTP 422).
+            waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION``
+            (HTTP 422 if unset/unresolved); explicit ``""`` fails validation
+            (HTTP 422).
         testcase: Existing failed gating testcase name to waive in WaiverDB.
-            ``None`` resolves via server defaults/job fallbacks; explicit
-            ``""`` fails validation (HTTP 422).
+            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` (HTTP 422 if
+            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
         effective_classifications: Human classification overrides keyed by
             ``(test_name, child_job_name, child_build_number)`` — the scope
             keys ``storage.get_all_effective_classifications`` returns
@@ -107,6 +112,7 @@ class ExportContext:
     reviewed_by: dict[str, str] = field(default_factory=dict)
     analysis_timestamp: int | None = None
     job_metadata: dict[str, Any] = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
     subject_identifier: str | None = None
     waiver_comment: str | None = None
     product_version: str | None = None

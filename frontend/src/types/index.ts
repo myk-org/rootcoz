@@ -570,6 +570,8 @@ export interface ResultResponse {
   metadata?: JobMetadata | null
   /** Child job metadata keyed by child job_name. */
   child_metadata?: Record<string, JobMetadata>
+  /** Extracted tag variables for Greenwave default templates (e.g. tag, release). */
+  greenwave_tag_vars?: Record<string, string>
   capabilities?: {
     github_issues_enabled: boolean
     jira_issues_enabled: boolean

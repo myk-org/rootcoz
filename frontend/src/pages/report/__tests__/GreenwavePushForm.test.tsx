@@ -11,6 +11,25 @@ import type { AnalysisResult, Capabilities, ExporterPushResult, FailureAnalysis,
 
 const postSpy = vi.spyOn(api, 'post')
 
+let mockUsername = 'alice'
+
+vi.mock('@/lib/auth', () => ({
+  useAuth: () => ({
+    username: mockUsername,
+    isAdmin: false,
+    isOperator: true,
+    canViewReports: true,
+    canUseServerProviders: false,
+    canUseFreeProviders: false,
+    role: 'operator',
+    loading: false,
+    authenticated: true,
+    login: vi.fn(),
+    logout: vi.fn(),
+    refreshAuth: vi.fn(),
+  }),
+}))
+
 function renderForm(opts: { onPushed?: (res: ExporterPushResult | null) => void } = {}) {
   return render(<GreenwavePushForm jobId="job-1" onPushed={opts.onPushed} />)
 }
@@ -82,6 +101,7 @@ function readyToPush(overrides?: Parameters<typeof fillAllFields>[0]) {
 }
 
 beforeEach(() => {
+  mockUsername = 'alice'
   postSpy.mockReset()
   postSpy.mockResolvedValue({
     success: true,
@@ -92,7 +112,7 @@ beforeEach(() => {
 })
 
 describe('GreenwavePushForm', () => {
-  it('renders all 4 required fields empty outside ReportProvider with no redundant echo box', () => {
+  it('renders all 4 required fields empty outside ReportProvider with live comment preview and no redundant echo box', () => {
     renderForm()
 
     expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('')
@@ -104,18 +124,74 @@ describe('GreenwavePushForm', () => {
     expect(screen.queryByText(/server default/i)).toBeNull()
     expect(screen.queryByText(/ResultsDB/i)).toBeNull()
 
-    // Redundant monospace echo box is removed
+    // Redundant monospace echo box for the other 3 fields is NOT rendered
     expect(screen.queryByText(/^Subject identifier:/i)).toBeNull()
     expect(screen.queryByText(/^Testcase:/i)).toBeNull()
     expect(screen.queryByText(/^Product version:/i)).toBeNull()
     expect(screen.queryByText(/^Comment:/i)).toBeNull()
 
-    expect(
-      screen.getByText(
-        'Submitted to WaiverDB as: <username>: <comment> — rootcoz: <classification>, reviewed by <reviewer>.',
-      ),
-    ).toBeDefined()
+    expect(screen.getByText('WaiverDB comment preview')).toBeDefined()
+    expect(screen.getByTestId('greenwave-comment-preview')).toHaveTextContent(
+      'alice: <comment> — rootcoz: UNCLASSIFIED, reviewed by <reviewer>',
+    )
     expect(screen.getByText('I approve the waiver details above.')).toBeDefined()
+  })
+
+  it('renders live composed WaiverDB comment preview with username, classifications, reviewers, and updates while typing', () => {
+    mockUsername = 'rnetser'
+    const state = makeReportState({
+      result: makeResult({
+        failures: [makeFailure('test-a'), makeFailure('test-b')],
+      }),
+      classifications: {
+        'test-b': 'INFRASTRUCTURE',
+      },
+      reviews: {
+        'test-a': { reviewed: true, username: 'dana', updated_at: '2025-01-01T00:00:00Z' },
+        'test-b': { reviewed: true, username: 'rootcoz-ai', updated_at: '2025-01-01T00:00:00Z' },
+      },
+      greenwaveTagVars: {
+        tag: 'v4.23.0.rhel9-146',
+        release: '4.23',
+      },
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: 'cnv-qe.test',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    // greenwaveTagVars populated subject_identifier & product_version
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue(
+      'hco-bundle-registry-container-v4.23.0.rhel9-146',
+    )
+    expect(screen.getByLabelText('Product version (required)')).toHaveValue('cnv-4.23')
+
+    const preview = screen.getByTestId('greenwave-comment-preview')
+    expect(preview).toHaveTextContent(
+      'rnetser: Reviewed in RootCoz (cnv-e2e-tier2 #42) — rootcoz: PRODUCT BUG, INFRASTRUCTURE, reviewed by dana',
+    )
+    // Preview must not echo subject_identifier, testcase, or product_version
+    expect(preview.textContent).not.toContain('hco-bundle-registry-container-v4.23.0.rhel9-146')
+    expect(preview.textContent).not.toContain('cnv-qe.test')
+    expect(preview.textContent).not.toContain('cnv-4.23')
+
+    // Typing in Waiver comment updates preview live
+    fireEvent.change(screen.getByLabelText(/waiver comment/i), {
+      target: { value: 'Known flake\nin CNV-999' },
+    })
+    expect(preview).toHaveTextContent(
+      'rnetser: Known flake in CNV-999 — rootcoz: PRODUCT BUG, INFRASTRUCTURE, reviewed by dana',
+    )
   })
 
   it('pre-fills editable defaults from report context and server templates on mount', () => {
@@ -166,7 +242,14 @@ describe('GreenwavePushForm', () => {
     const initial = makeReportState({
       result: makeResult(),
       metadata: null,
-      capabilities: null,
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'initial-{build_number}',
+          testcase: 'initial.testcase',
+          product_version: 'ocp-{version}',
+          waiver_comment: '',
+        },
+      }),
     })
 
     const { rerender } = render(
@@ -175,8 +258,10 @@ describe('GreenwavePushForm', () => {
       </StateCtx.Provider>,
     )
 
-    expect(screen.getByLabelText(/subject identifier/i)).toHaveValue('cnv-e2e-tier2-42')
-    expect(screen.getByLabelText(/product version/i)).toHaveValue('cnv-e2e-tier2')
+    // Unresolved {version} fails closed to '', while resolved templates & comment auto-fill
+    expect(screen.getByLabelText(/subject identifier/i)).toHaveValue('initial-42')
+    expect(screen.getByLabelText(/testcase/i)).toHaveValue('initial.testcase')
+    expect(screen.getByLabelText(/product version/i)).toHaveValue('')
     expect(screen.getByLabelText(/waiver comment/i)).toHaveValue(
       'Reviewed in RootCoz (cnv-e2e-tier2 #42)',
     )
@@ -244,6 +329,14 @@ describe('GreenwavePushForm', () => {
         version: '4.18',
         labels: [],
       },
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'hco-{version}-{build_number}',
+          testcase: 'ci.{job_name}',
+          product_version: 'ocp-{version}',
+          waiver_comment: '',
+        },
+      }),
     })
 
     render(
@@ -351,14 +444,14 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.20')
     unmount()
 
-    // Version-only child wins over parent (team/tier stay empty -> {team} templates fall back)
+    // Version-only child wins over parent (team/tier stay empty -> {team} templates fail closed)
     render(
       <StateCtx.Provider value={state}>
         <GreenwavePushForm jobId="job-1" childJobName="child-version-only" childBuildNumber={8} />
       </StateCtx.Provider>,
     )
-    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('child-version-only-8')
-    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('child-version-only')
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.21')
   })
 
@@ -422,6 +515,73 @@ describe('GreenwavePushForm', () => {
       approve()
       expect(pushButton).toHaveProperty('disabled', false)
     }
+  })
+
+  it('voids approval and updates preview when live report classifications or reviews change', () => {
+    const baseState = makeReportState({
+      result: makeResult({ failures: [makeFailure('test-a')] }),
+      classifications: {},
+      reviews: {
+        'test-a': { reviewed: true, username: 'dana', updated_at: '2025-01-01T00:00:00Z' },
+      },
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{build_number}',
+          testcase: 'ci.{job_name}',
+          product_version: 'rhel-9',
+          waiver_comment: 'Known flake',
+        },
+      }),
+    })
+
+    const { rerender } = render(
+      <StateCtx.Provider value={baseState}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+    const checkbox = screen.getByRole('checkbox')
+    const preview = screen.getByTestId('greenwave-comment-preview')
+
+    expect(preview).toHaveTextContent('alice: Known flake — rootcoz: PRODUCT BUG, reviewed by dana')
+    approve()
+    expect(checkbox).toHaveAttribute('data-state', 'checked')
+    expect(pushButton).toHaveProperty('disabled', false)
+
+    // Live SSE classification change updates preview and voids approval
+    const updatedClassification = makeReportState({
+      ...baseState,
+      classifications: { 'test-a': 'INFRASTRUCTURE' },
+    })
+    rerender(
+      <StateCtx.Provider value={updatedClassification}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+    expect(preview).toHaveTextContent('alice: Known flake — rootcoz: INFRASTRUCTURE, reviewed by dana')
+    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
+    expect(pushButton).toHaveProperty('disabled', true)
+
+    // Re-approving enables Push again, then a live review change voids it
+    approve()
+    expect(checkbox).toHaveAttribute('data-state', 'checked')
+    expect(pushButton).toHaveProperty('disabled', false)
+
+    const updatedReviews = makeReportState({
+      ...updatedClassification,
+      reviews: {
+        'test-a': { reviewed: true, username: 'erin', updated_at: '2025-01-01T00:01:00Z' },
+      },
+    })
+    rerender(
+      <StateCtx.Provider value={updatedReviews}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+    expect(preview).toHaveTextContent('alice: Known flake — rootcoz: INFRASTRUCTURE, reviewed by erin')
+    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
+    expect(pushButton).toHaveProperty('disabled', true)
   })
 
   it('sends all 4 trimmed fields on push', async () => {
