@@ -200,6 +200,8 @@ This clones the tests repository plus both extra repositories into the analysis 
 
    The prompt body is never inlined into the analysis prompt. RootCoz tells the AI that the file exists and requires it to read the file with its `read` tool, which keeps prompts small and lets you iterate on instructions without touching RootCoz.
 
+   The default `test-analyzer` agent prompt ships a built-in Classification Decision Rubric (covering primary trigger over test hardening, CI runner setup & version skew, and product vs coupled platform/dependent component boundaries & regression checks), with classification boundary precedence: per-request `Raw Prompt` (`ADDITIONAL INSTRUCTIONS`) > `.rootcoz/ROOTCOZ_PROMPT.md` > built-in rubric.
+
    > **Note:** `ROOTCOZ_ISSUE_PROMPT.md` is only consulted when the job does not already carry an issue prompt from the request.
 
 10. **Ship project pi resources.**

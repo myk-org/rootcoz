@@ -1183,10 +1183,9 @@ JSON_RESPONSE_SCHEMA = (
     "TWO-AXIS CLASSIFICATION SYSTEM:\n"
     "Every failure must be classified along TWO independent axes:\n"
     "\n"
-    'Axis 1 — "classification" (Root Cause — what is broken):\n'
-    '  - "CODE ISSUE" — test code is wrong\n'
-    '  - "PRODUCT BUG" — product under test has a defect\n'
-    '  - "INFRASTRUCTURE" — environment/cluster/resource problem\n'
+    'Axis 1 — "classification" (Root Cause — one of "CODE ISSUE", "PRODUCT BUG", "INFRASTRUCTURE";\n'
+    "  apply the Classification Decision Rubric in your system prompt — refined by per-request\n"
+    "  ADDITIONAL INSTRUCTIONS first, then repository .rootcoz/ROOTCOZ_PROMPT.md when present)\n"
     "\n"
     'Axis 2 — "pattern" (how the failure manifests — set to "NEW" for initial analysis;\n'
     "  history analysis may refine it later):\n"

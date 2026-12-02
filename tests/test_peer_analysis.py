@@ -4857,3 +4857,123 @@ class TestIssue696PeerConsensusPromptsAndBlindRound1:
         )
         assert gemini_r2_entry.agrees_with_orchestrator is None
         assert gemini_r2_entry.error is not None
+
+
+@pytest.mark.asyncio
+async def test_peer_analysis_passes_rubric_in_system_prompt_without_duplicating_in_user_prompts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Primary, Round 1 peer, and revision receive the rubric via system_prompt without duplicating it in user prompts (#697)."""
+    from unittest.mock import AsyncMock
+
+    from rootcoz.peer_analysis import analyze_failure_group_with_peers
+
+    primary_calls: list[tuple[str, dict]] = []
+    peer_calls: list[tuple[str, dict]] = []
+    revision_calls: list[tuple[str, dict]] = []
+
+    async def mock_primary_ai_once(prompt: str, **kwargs):
+        primary_calls.append((prompt, kwargs))
+        return AIResult(
+            success=True,
+            text=json.dumps(
+                {"classification": "CODE ISSUE", "details": "Initial primary analysis"}
+            ),
+        )
+
+    async def mock_revision_ai_once(prompt: str, **kwargs):
+        revision_calls.append((prompt, kwargs))
+        return AIResult(
+            success=True,
+            text=json.dumps(
+                {
+                    "classification": "INFRASTRUCTURE",
+                    "details": "Revised after peer debate",
+                }
+            ),
+        )
+
+    async def mock_peer_call_ai(prompt: str, **kwargs):
+        peer_calls.append((prompt, kwargs))
+        if len(peer_calls) == 1:
+            return AIResult(
+                success=True,
+                text=json.dumps(
+                    {
+                        "classification": "INFRASTRUCTURE",
+                        "reasoning": "Transient registry blip",
+                    }
+                ),
+                session_id="peer-sess-697",
+            )
+        return AIResult(
+            success=True,
+            text=_make_peer_json_response(
+                agrees=True,
+                classification="INFRASTRUCTURE",
+                reasoning="Agree with revised classification",
+            ),
+            session_id="peer-sess-697",
+        )
+
+    monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_primary_ai_once)
+    monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_revision_ai_once)
+    monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_peer_call_ai)
+    monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
+
+    await analyze_failure_group_with_peers(
+        failures=[_make_failure()],
+        console_context="registry timeout during image pull",
+        repo_path=tmp_path,
+        main_ai_provider="claude",
+        main_ai_model="opus",
+        peer_ai_configs=[AiConfigEntry(ai_provider="gemini", ai_model="pro")],
+        max_rounds=2,
+        job_id="job-697-peer",
+    )
+
+    assert len(primary_calls) == 1
+    assert len(peer_calls) == 2
+    assert len(revision_calls) == 1
+
+    primary_prompt, primary_kwargs = primary_calls[0]
+    r1_peer_prompt, r1_peer_kwargs = peer_calls[0]
+    r2_peer_prompt, r2_peer_kwargs = peer_calls[1]
+    rev_prompt, rev_kwargs = revision_calls[0]
+
+    # Primary, Round 1 peer (session creation), and orchestrator revision get system_prompt with rubric
+    for role_name, kwargs in (
+        ("primary", primary_kwargs),
+        ("round1_peer", r1_peer_kwargs),
+        ("revision", rev_kwargs),
+    ):
+        sys_prompt = kwargs.get("system_prompt", "")
+        assert "Classification Decision Rubric" in sys_prompt, (
+            f"{role_name} system_prompt missing Classification Decision Rubric"
+        )
+
+    # Round 2 peer reuses Round 1 session_id and omits system_prompt
+    assert r2_peer_kwargs.get("session_id") == "peer-sess-697"
+    assert "system_prompt" not in r2_peer_kwargs
+
+    # Neither peer user prompts nor revision user prompt duplicate rubric body
+    rubric_phrases = (
+        "Primary trigger over test hardening",
+        "CI runner setup & version skew",
+        "coupled platform/dependent",
+    )
+    for role_name, prompt_text in (
+        ("primary", primary_prompt),
+        ("round1_peer", r1_peer_prompt),
+        ("round2_peer", r2_peer_prompt),
+        ("revision", rev_prompt),
+    ):
+        for phrase in rubric_phrases:
+            assert phrase not in prompt_text, (
+                f"{role_name} user prompt duplicated rubric phrase {phrase!r}"
+            )
+
+    # Revision user prompt carries JSON_RESPONSE_SCHEMA pointer
+    assert "Classification Decision Rubric" in rev_prompt
+    assert "ADDITIONAL INSTRUCTIONS" in rev_prompt
+    assert ".rootcoz/ROOTCOZ_PROMPT.md" in rev_prompt
