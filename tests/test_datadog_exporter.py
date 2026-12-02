@@ -1935,15 +1935,21 @@ class TestSettings:
             FIELD_TO_CATEGORY as _FIELD_TO_CATEGORY,
         )
         from rootcoz.settings_registry import (
+            REGISTRY as _REGISTRY,
+        )
+        from rootcoz.settings_registry import (
             RESTART_REQUIRED_SETTINGS as _RESTART_REQUIRED_SETTINGS,
         )
         from rootcoz.settings_registry import (
             SENSITIVE_SETTINGS as _SENSITIVE_SETTINGS,
         )
 
-        assert "Datadog" == _FIELD_TO_CATEGORY["datadog_api_key"]
-        assert "Datadog" == _FIELD_TO_CATEGORY["datadog_app_key"]
-        assert _FIELD_TO_CATEGORY["enable_datadog"] == "Datadog"
+        assert "Results exporters" == _FIELD_TO_CATEGORY["datadog_api_key"]
+        assert "Results exporters" == _FIELD_TO_CATEGORY["datadog_app_key"]
+        assert _FIELD_TO_CATEGORY["enable_datadog"] == "Results exporters"
+        assert "datadog" == _REGISTRY["datadog_api_key"].section
+        assert "datadog" == _REGISTRY["datadog_app_key"].section
+        assert _REGISTRY["enable_datadog"].section == "datadog"
         assert "datadog_api_key" in _SENSITIVE_SETTINGS
         assert "datadog_app_key" in _SENSITIVE_SETTINGS
         for field in (
@@ -1952,14 +1958,16 @@ class TestSettings:
             "dd_push_tracker_links",
             "dd_allow_unreviewed_push",
         ):
-            assert _FIELD_TO_CATEGORY[field] == "Datadog", field
+            assert _FIELD_TO_CATEGORY[field] == "Results exporters", field
+            assert _REGISTRY[field].section == "datadog", field
             # Same registries as the rp_push_* trio: hidden from the
             # any-role defaults payload, not sensitive.
             assert field in _DEFAULTS_HIDDEN_SETTINGS, field
             assert field not in _SENSITIVE_SETTINGS, field
             # Runtime-tunable: no restart needed.
             assert field not in _RESTART_REQUIRED_SETTINGS, field
-        assert _FIELD_TO_CATEGORY["rp_allow_unreviewed_push"] == "Report Portal"
+        assert _FIELD_TO_CATEGORY["rp_allow_unreviewed_push"] == "Results exporters"
+        assert _REGISTRY["rp_allow_unreviewed_push"].section == "reportportal"
         assert "rp_allow_unreviewed_push" in _DEFAULTS_HIDDEN_SETTINGS
         assert "rp_allow_unreviewed_push" not in _SENSITIVE_SETTINGS
         assert "rp_allow_unreviewed_push" not in _RESTART_REQUIRED_SETTINGS

@@ -1,0 +1,704 @@
+"""Greenwave WaiverDB exporter plugin.
+
+Submits a single human-reviewed waiver to `WaiverDB`_ (API v1.0) to lift an
+existing failed gating testcase for a build/artifact.
+
+Push flow:
+
+1. Resolve omitted (``None``) per-push fields via ``GREENWAVE_DEFAULT_*``
+   templates and job-data fallbacks, then validate all 4 required fields
+   (``subject_identifier``, ``testcase``, ``product_version``,
+   ``waiver_comment``) before any HTTP call.
+2. Verify the scope has failures and that reviewer data is available.
+3. Verify whole-push eligibility across every failure in scope: zero malformed
+   entries, every failure reviewed by a human (never
+   ``storage.AI_SYSTEM_USERNAME``), and — when
+   ``GREENWAVE_WAIVABLE_CLASSIFICATIONS`` is non-empty — every failure's
+   effective classification is listed.
+4. Submit one ``POST <waiver_api_base>/waivers/`` request with the user's
+   comment and RootCoz classification/reviewer attribution appended.
+
+.. _WaiverDB: https://waiverdb.fedoraproject.org/
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import httpx
+from pydantic import ValidationError
+
+from rootcoz import get_child_logger
+from rootcoz.config import Settings
+from rootcoz.exporters.base import (
+    ExportContext,
+    Exporter,
+    ExporterPrerequisiteError,
+    ExporterResult,
+    ReviewersUnavailable,
+)
+from rootcoz.exporters.greenwave_auth import (
+    GreenwaveAuth,
+    UserSSOGreenwaveTokens,
+    _greenwave_file_path_placeholders,
+    build_greenwave_auth,
+    scrub_greenwave_paths,
+)
+from rootcoz.models import FailureAnalysis
+from rootcoz.storage import AI_SYSTEM_USERNAME, effective_override
+from rootcoz.url_utils import sanitize_http_href, strip_url_userinfo_in_text
+from rootcoz.utils import (
+    sanitize_gating_free_text,
+    sanitize_gating_identifier,
+    strip_control_chars,
+    strip_gating_text,
+)
+
+logger = get_child_logger(__name__)
+
+#: HTTP timeout for WaiverDB calls, mirroring the Report Portal exporter.
+_DEFAULT_TIMEOUT = 30.0
+
+#: WaiverDB REST API version suffix.
+_WAIVERDB_API_SUFFIX = "/api/v1.0"
+
+#: Supported placeholder names for Greenwave default templates.
+GREENWAVE_TEMPLATE_VARS: tuple[str, ...] = (
+    "job_name",
+    "build_number",
+    "team",
+    "tier",
+    "version",
+)
+_GREENWAVE_TEMPLATE_VAR_SET: frozenset[str] = frozenset(GREENWAVE_TEMPLATE_VARS)
+_GREENWAVE_TEMPLATE_RE = re.compile(r"\{([a-z_]+)\}")
+
+
+def render_greenwave_template(
+    template: str | None,
+    variables: Mapping[str, str],
+) -> str | None:
+    """Render a Greenwave default template using safe regex substitution.
+
+    Never uses ``str.format()``. Unknown ``{placeholders}`` stay literal.
+    Returns ``None`` if *template* is empty/whitespace or if any referenced
+    known placeholder resolves to an empty string so half-rendered values are
+    never emitted.
+    """
+    if not template or not template.strip():
+        return None
+    missing = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal missing
+        name = match.group(1)
+        if name not in _GREENWAVE_TEMPLATE_VAR_SET:
+            return match.group(0)
+        value = variables.get(name, "").strip()
+        if not value:
+            missing = True
+            return ""
+        return value
+
+    rendered = _GREENWAVE_TEMPLATE_RE.sub(_replace, template)
+    if missing or not rendered.strip():
+        return None
+    return rendered.strip()
+
+
+def _collect_tracked_in_urls(context: ExportContext) -> list[str]:
+    """Collect deduplicated sanitized tracked-in URLs for failures in scope."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    if not context.tracked_in_links or not context.failures:
+        return urls
+    for raw_failure in context.failures:
+        if not isinstance(raw_failure, dict):
+            continue
+        test_name = raw_failure.get("test_name")
+        if not isinstance(test_name, str) or not test_name:
+            continue
+        for link in context.tracked_in_links.get(test_name, ()):
+            if not isinstance(link, dict):
+                continue
+            raw_url = link.get("tracked_in_url") or link.get("url") or ""
+            clean_url = sanitize_http_href(str(raw_url)).strip()
+            if clean_url and clean_url not in seen:
+                seen.add(clean_url)
+                urls.append(clean_url)
+    return urls
+
+
+def resolve_greenwave_defaults(
+    context: ExportContext,
+    settings: Settings | None = None,
+) -> dict[str, str | None]:
+    """Resolve default WaiverDB fields from server templates and job context."""
+    scoped_child_job = strip_gating_text(context.child_job_name or "").strip()
+    job_name = scoped_child_job or strip_gating_text(context.job_name or "").strip()
+    if scoped_child_job:
+        build_number = (
+            str(context.child_build_number)
+            if (
+                context.child_build_number is not None
+                and context.child_build_number > 0
+            )
+            else ""
+        )
+    else:
+        raw_build = strip_gating_text(context.build_number or "").strip()
+        build_number = "" if raw_build == "0" else raw_build
+    metadata = context.job_metadata or {}
+    team = strip_gating_text(str(metadata.get("team") or "")).strip()
+    tier = strip_gating_text(str(metadata.get("tier") or "")).strip()
+    version = strip_gating_text(str(metadata.get("version") or "")).strip()
+    variables = {
+        "job_name": job_name,
+        "build_number": build_number,
+        "team": team,
+        "tier": tier,
+        "version": version,
+    }
+
+    subject_template = (
+        settings.greenwave_default_subject_identifier if settings is not None else None
+    )
+    testcase_template = (
+        settings.greenwave_default_testcase if settings is not None else None
+    )
+    product_version_template = (
+        settings.greenwave_default_product_version if settings is not None else None
+    )
+    comment_template = (
+        settings.greenwave_default_waiver_comment if settings is not None else None
+    )
+
+    subject_fallback = (
+        f"{job_name}-{build_number}" if (job_name and build_number) else job_name
+    )
+    subject_identifier = sanitize_gating_identifier(
+        render_greenwave_template(subject_template, variables)
+    ) or sanitize_gating_identifier(subject_fallback)
+
+    testcase = sanitize_gating_identifier(
+        render_greenwave_template(testcase_template, variables)
+    ) or sanitize_gating_identifier(job_name)
+
+    product_version = (
+        sanitize_gating_identifier(
+            render_greenwave_template(product_version_template, variables)
+        )
+        or sanitize_gating_identifier(version)
+        or sanitize_gating_identifier(job_name)
+    )
+
+    waiver_comment = sanitize_gating_free_text(
+        render_greenwave_template(comment_template, variables)
+    )
+    if not waiver_comment:
+        tracked_urls = _collect_tracked_in_urls(context)
+        report_url = sanitize_http_href(context.report_url or "").strip()
+        if tracked_urls:
+            comment_fallback = "Tracked in " + ", ".join(tracked_urls)
+        elif report_url:
+            comment_fallback = f"Reviewed in RootCoz: {report_url}"
+        elif job_name:
+            comment_fallback = (
+                f"Reviewed in RootCoz ({job_name} #{build_number})"
+                if build_number
+                else f"Reviewed in RootCoz ({job_name})"
+            )
+        else:
+            comment_fallback = ""
+        waiver_comment = sanitize_gating_free_text(comment_fallback)
+
+    return {
+        "subject_identifier": subject_identifier,
+        "testcase": testcase,
+        "product_version": product_version,
+        "waiver_comment": waiver_comment,
+    }
+
+
+def normalize_waiverdb_api_base(url: str) -> str:
+    """Normalize a WaiverDB base URL to ``<base>/api/v1.0`` without doubling."""
+    base = url.rstrip("/")
+    if base.endswith(_WAIVERDB_API_SUFFIX):
+        return base
+    return f"{base}{_WAIVERDB_API_SUFFIX}"
+
+
+def _positive_integer_response_id(resp: httpx.Response) -> int | None:
+    """Extract a positive integer top-level ``id`` field from a JSON response."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    identifier = body.get("id")
+    if (
+        isinstance(identifier, int)
+        and not isinstance(identifier, bool)
+        and identifier > 0
+    ):
+        return identifier
+    return None
+
+
+def _build_result_details(
+    *,
+    pushed: int = 0,
+    skipped: int = 0,
+    waived: int = 0,
+    errors: Sequence[str] = (),
+    waiver_ids: Sequence[int] = (),
+    subject_identifier: str | None = None,
+    product_version: str | None = None,
+    testcase: str | None = None,
+    waiver_attempted: bool | None = None,
+) -> dict[str, Any]:
+    """Build the ``ExporterResult.details`` payload shared by every return."""
+    inner: dict[str, Any] = {"waiver_ids": list(waiver_ids)}
+    if subject_identifier is not None:
+        inner["subject_identifier"] = subject_identifier
+    if product_version is not None:
+        inner["product_version"] = product_version
+    if testcase is not None:
+        inner["testcase"] = testcase
+    if waiver_attempted is not None:
+        inner["waiver_attempted"] = waiver_attempted
+    return {
+        "pushed": pushed,
+        "skipped": skipped,
+        "waived": waived,
+        "errors": list(errors),
+        "details": inner,
+    }
+
+
+def _validation_error_summary(exc: ValidationError) -> str:
+    """Human-readable, input-free summary of a pydantic ``ValidationError``."""
+    parts: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        parts.append(f"{loc or '<root>'}: {err.get('msg', 'invalid value')}")
+    return "; ".join(parts) or "schema validation failed"
+
+
+def _coerce_failure(raw: Any) -> tuple[FailureAnalysis | None, str]:
+    """Parse one stored failure entry without echoing rejected input."""
+    if not isinstance(raw, dict):
+        return None, "entry is not an object"
+    try:
+        return FailureAnalysis(**raw), ""
+    except ValidationError as exc:
+        return None, _validation_error_summary(exc)
+
+
+def _effective_classification(failure: FailureAnalysis, context: ExportContext) -> str:
+    """Resolve a failure's authoritative classification for gating writes.
+
+    Human overrides in ``context.effective_classifications`` win over the
+    stored analysis JSON.
+    """
+    override = effective_override(
+        context.effective_classifications,
+        failure.test_name,
+        context.child_job_name or "",
+        context.child_build_number or 0,
+    )
+    return (
+        strip_gating_text(override or failure.analysis.classification).strip().upper()
+    )
+
+
+def _sanitize_error(exc: Exception) -> str:
+    """Reduce an exception to a safe message with control chars/userinfo stripped."""
+    message = str(exc) or exc.__class__.__name__
+    return strip_url_userinfo_in_text(strip_control_chars(message))
+
+
+class GreenwaveExporter(Exporter):
+    """Exporter submitting human-reviewed waivers to WaiverDB.
+
+    Args:
+        settings: Application settings. Construction validates ``GREENWAVE_URL``
+            and the selected ``greenwave_auth_mode`` fields, raising
+            :class:`ExporterPrerequisiteError` (HTTP 422) when incomplete.
+        user_sso_tokens: The calling user's browser Red Hat SSO token for
+            ``sso`` mode; every other mode ignores it.
+    """
+
+    NAME = "greenwave"
+    DISPLAY_NAME = "Greenwave"
+
+    #: Waivers require explicit human review/confirmation, so auto-push skips
+    #: this exporter.
+    requires_subject_identifier = True
+
+    #: Reads ``ExportContext.effective_classifications`` — human overrides are
+    #: authoritative for gating writes.
+    needs_effective_classifications = True
+
+    #: Reads ``ExportContext.tracked_in_links`` for default waiver comment
+    #: fallback when no explicit comment or template is supplied.
+    needs_tracked_in_links = True
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        user_sso_tokens: UserSSOGreenwaveTokens | None = None,
+    ) -> None:
+        if not settings.greenwave_url:
+            raise ExporterPrerequisiteError(
+                "Greenwave requires GREENWAVE_URL (WaiverDB API URL) to be configured"
+            )
+        self._settings = settings
+        self._auth: GreenwaveAuth = build_greenwave_auth(
+            settings, user_sso_tokens=user_sso_tokens
+        )
+        self._path_placeholders = _greenwave_file_path_placeholders(settings)
+        self._waiver_api_base = normalize_waiverdb_api_base(settings.greenwave_url)
+        self._waivable_classifications = settings.greenwave_waivable_set
+        self._subject_type = settings.greenwave_subject_type
+
+    # -- Exporter ABC ---------------------------------------------------------
+
+    @property
+    def name(self) -> str:
+        """Machine-readable exporter identifier."""
+        return self.NAME
+
+    @property
+    def display_name(self) -> str:
+        """Human-readable exporter name."""
+        return self.DISPLAY_NAME
+
+    @property
+    def is_enabled(self) -> bool:
+        """Always ``True`` once constructed (enablement is gated before init)."""
+        return True
+
+    # -- Internals -------------------------------------------------------------
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        """Shared ``httpx.AsyncClient`` constructor arguments."""
+        kwargs = self._auth.client_kwargs()
+        kwargs["timeout"] = _DEFAULT_TIMEOUT
+        return kwargs
+
+    def _safe_error(self, exc: Exception) -> str:
+        """Sanitize an exception message and scrub configured Greenwave paths."""
+        return scrub_greenwave_paths(_sanitize_error(exc), self._path_placeholders)
+
+    # -- Push ------------------------------------------------------------------
+
+    @staticmethod
+    def validate_push_fields(
+        context: ExportContext,
+        settings: Settings | None = None,
+    ) -> tuple[str, str, str, str]:
+        """Validate and resolve the 4 required per-push WaiverDB fields.
+
+        Omitted (``None``) fields resolve via :func:`resolve_greenwave_defaults`.
+        Explicitly supplied fields (non-``None``) are normalized directly
+        without falling back, so an explicit blank/invisible value still raises
+        :class:`ExporterPrerequisiteError` (HTTP 422).
+        """
+        defaults = (
+            resolve_greenwave_defaults(context, settings=settings)
+            if any(
+                getattr(context, field) is None
+                for field in (
+                    "subject_identifier",
+                    "testcase",
+                    "product_version",
+                    "waiver_comment",
+                )
+            )
+            else {}
+        )
+        subject_identifier = (
+            defaults.get("subject_identifier")
+            if context.subject_identifier is None
+            else sanitize_gating_identifier(context.subject_identifier)
+        )
+        testcase = (
+            defaults.get("testcase")
+            if context.testcase is None
+            else sanitize_gating_identifier(context.testcase)
+        )
+        product_version = (
+            defaults.get("product_version")
+            if context.product_version is None
+            else sanitize_gating_identifier(context.product_version)
+        )
+        waiver_comment = (
+            defaults.get("waiver_comment")
+            if context.waiver_comment is None
+            else sanitize_gating_free_text(context.waiver_comment)
+        )
+        missing: list[str] = []
+        if not subject_identifier:
+            missing.append("subject_identifier")
+        if not testcase:
+            missing.append("testcase")
+        if not product_version:
+            missing.append("product_version")
+        if not waiver_comment:
+            missing.append("waiver_comment")
+        if missing:
+            raise ExporterPrerequisiteError(
+                f"Greenwave waiver requires {', '.join(missing)}"
+            )
+        assert (
+            subject_identifier is not None
+            and testcase is not None
+            and product_version is not None
+            and waiver_comment is not None
+        )
+        return subject_identifier, testcase, product_version, waiver_comment
+
+    async def push(self, context: ExportContext) -> ExporterResult:
+        """Validate scope eligibility and submit one WaiverDB waiver."""
+        # 1. Validate all 4 required per-push fields before any HTTP call.
+        (
+            subject_identifier,
+            testcase,
+            product_version,
+            comment,
+        ) = self.validate_push_fields(context, settings=self._settings)
+
+        # 2. Scope must contain at least one failure to waive.
+        if not context.failures:
+            return ExporterResult(
+                success=False,
+                message="No failures to waive",
+                details=_build_result_details(
+                    errors=["No failures in this scope to waive."],
+                    subject_identifier=subject_identifier,
+                    product_version=product_version,
+                    testcase=testcase,
+                ),
+            )
+
+        # 3. Refuse when reviewer lookup failed — cannot verify human reviews.
+        if context.reviews_unavailable:
+            raise ReviewersUnavailable(
+                "Greenwave refused the push: reviewer lookup failed, so "
+                "human-reviewed failures cannot be identified. No waiver was "
+                "submitted; retry once the review data is readable."
+            )
+
+        # 4. Validate whole-push eligibility across ALL failures in scope.
+        malformed_count = 0
+        unreviewed_count = 0
+        ai_reviewed_count = 0
+        non_waivable_count = 0
+        classifications: list[str] = []
+        reviewers: list[str] = []
+
+        for index, raw_failure in enumerate(context.failures):
+            failure, reason = _coerce_failure(raw_failure)
+            if failure is None:
+                malformed_count += 1
+                logger.warning(
+                    "Greenwave push: failure[%d] for job_id=%s is not usable: %s",
+                    index,
+                    context.job_id,
+                    reason,
+                )
+                continue
+
+            classification = _effective_classification(failure, context)
+            classifications.append(classification)
+
+            reviewer = strip_gating_text(
+                context.reviewed_by.get(failure.test_name, "")
+            ).strip()
+            if not reviewer:
+                unreviewed_count += 1
+            elif reviewer == AI_SYSTEM_USERNAME:
+                ai_reviewed_count += 1
+            else:
+                reviewers.append(reviewer)
+
+            if (
+                self._waivable_classifications
+                and classification not in self._waivable_classifications
+            ):
+                non_waivable_count += 1
+
+        block_reasons: list[str] = []
+        if malformed_count:
+            block_reasons.append(f"{malformed_count} malformed/uncoercible failure(s)")
+        if unreviewed_count:
+            block_reasons.append(f"{unreviewed_count} unreviewed failure(s)")
+        if ai_reviewed_count:
+            block_reasons.append(
+                f"{ai_reviewed_count} {AI_SYSTEM_USERNAME}-reviewed failure(s)"
+            )
+        if non_waivable_count:
+            block_reasons.append(f"{non_waivable_count} non-waivable failure(s)")
+
+        if block_reasons:
+            return ExporterResult(
+                success=False,
+                message="Greenwave waiver blocked",
+                details=_build_result_details(
+                    skipped=len(context.failures),
+                    errors=block_reasons,
+                    subject_identifier=subject_identifier,
+                    product_version=product_version,
+                    testcase=testcase,
+                ),
+            )
+
+        # 5. Compose the WaiverDB comment with RootCoz attribution.
+        classifications_str = (
+            ", ".join(dict.fromkeys(cls for cls in classifications if cls))
+            or "UNCLASSIFIED"
+        )
+        reviewers_str = ", ".join(dict.fromkeys(reviewers))
+        actor = strip_gating_text(context.pushed_by or "").strip() or "rootcoz"
+        waiver_comment = (
+            f"{actor}: {comment} — rootcoz: {classifications_str}, "
+            f"reviewed by {reviewers_str}"
+        )
+
+        # 6. Submit 1 POST <waiver_api_base>/waivers/ request.
+        waiver_url = f"{self._waiver_api_base}/waivers/"
+        waiver_payload: dict[str, Any] = {
+            "subject_type": self._subject_type,
+            "subject_identifier": subject_identifier,
+            "testcase": testcase,
+            "waived": True,
+            "product_version": product_version,
+            "comment": waiver_comment,
+        }
+
+        def _waiver_failure(error: str) -> ExporterResult:
+            return ExporterResult(
+                success=False,
+                message="Failed to submit waiver to Greenwave",
+                details=_build_result_details(
+                    errors=[error],
+                    subject_identifier=subject_identifier,
+                    product_version=product_version,
+                    testcase=testcase,
+                    waiver_attempted=True,
+                ),
+            )
+
+        try:
+            client = httpx.AsyncClient(**self._client_kwargs())
+        except Exception as exc:  # noqa: BLE001
+            safe_error = self._safe_error(exc)
+            logger.warning(
+                "Greenwave HTTP client setup failed for job_id=%r: %s",
+                context.job_id,
+                safe_error,
+            )
+            return _waiver_failure(safe_error)
+
+        # Track __aenter__ completion and POST failure separately so partial
+        # __aenter__ errors/cancellations still clean up `client` and scrub
+        # paths, while __aexit__ teardown errors after POST are logged with
+        # scrubbed paths without masking an accepted 200/201 waiver or a
+        # captured POST error.
+        entered = False
+        response: httpx.Response | None = None
+        failure_result: ExporterResult | None = None
+        try:
+            async with client as active_client:
+                entered = True
+                try:
+                    raw_response = await active_client.post(
+                        waiver_url,
+                        json=waiver_payload,
+                        auth=(
+                            self._auth.auth
+                            if self._auth.auth is not None
+                            else httpx.USE_CLIENT_DEFAULT
+                        ),
+                    )
+                    logger.debug(
+                        "Greenwave waiver %s: POST %s -> HTTP %s",
+                        testcase,
+                        waiver_url,
+                        raw_response.status_code,
+                    )
+                    if raw_response.status_code not in (200, 201):
+                        raw_response.raise_for_status()
+                        raise ValueError(
+                            f"WaiverDB returned unexpected HTTP {raw_response.status_code}"
+                        )
+                    response = raw_response
+                except Exception as exc:  # noqa: BLE001
+                    safe_error = self._safe_error(exc)
+                    logger.warning(
+                        "WaiverDB waiver submission failed for job_id=%s testcase=%s: %s",
+                        context.job_id,
+                        testcase,
+                        safe_error,
+                    )
+                    failure_result = _waiver_failure(safe_error)
+        except BaseException as exc:
+            if not entered:
+                try:
+                    await client.aclose()
+                except Exception as close_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Greenwave HTTP client teardown failed for job_id=%s testcase=%s: %s",
+                        context.job_id,
+                        testcase,
+                        self._safe_error(close_exc),
+                    )
+                if isinstance(exc, Exception):
+                    safe_error = self._safe_error(exc)
+                    logger.warning(
+                        "Greenwave HTTP client setup failed for job_id=%r: %s",
+                        context.job_id,
+                        safe_error,
+                    )
+                    return _waiver_failure(safe_error)
+                raise
+            if isinstance(exc, Exception):
+                logger.warning(
+                    "Greenwave HTTP client teardown failed for job_id=%s testcase=%s: %s",
+                    context.job_id,
+                    testcase,
+                    self._safe_error(exc),
+                )
+                if response is None and failure_result is None:
+                    raise
+            else:
+                raise
+
+        if failure_result is not None:
+            return failure_result
+        assert response is not None
+
+        # 7. Extract waiver id and return structured result.
+        waiver_id = _positive_integer_response_id(response)
+        if waiver_id is None:
+            return _waiver_failure(
+                f"WaiverDB returned HTTP {response.status_code} without a "
+                "usable waiver 'id'"
+            )
+        return ExporterResult(
+            success=True,
+            message=f"Submitted waiver to Greenwave (id={waiver_id})",
+            details=_build_result_details(
+                waived=1,
+                waiver_ids=[waiver_id],
+                subject_identifier=subject_identifier,
+                product_version=product_version,
+                testcase=testcase,
+                waiver_attempted=True,
+            ),
+        )

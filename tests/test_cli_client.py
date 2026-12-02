@@ -1900,6 +1900,7 @@ class TestRootCozClientPushReportPortal:
         def handler(request):
             assert request.method == "POST"
             assert "/results/job-123/push-reportportal" in str(request.url)
+            assert "child_job_name" not in request.url.params
             return httpx.Response(200, json=response_data)
 
         client = _make_client(handler)
@@ -1927,6 +1928,26 @@ class TestRootCozClientPushReportPortal:
             "job-123", child_job_name="my-child", child_build_number=42
         )
         assert result["pushed"] == 1
+
+    def test_push_reportportal_preserves_explicit_empty_child_job_name(self):
+        """Explicit empty child_job_name is forwarded so server rejects 400."""
+        response_data = {
+            "pushed": 0,
+            "unmatched": [],
+            "errors": [],
+            "launch_id": None,
+        }
+
+        def handler(request):
+            assert request.method == "POST"
+            assert "/results/job-1/push-reportportal" in str(request.url)
+            assert "child_job_name" in request.url.params
+            assert request.url.params.get("child_job_name") == ""
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_reportportal("job-1", child_job_name="")
+        assert result["pushed"] == 0
 
     def test_push_reportportal_error(self):
         def handler(request):
@@ -1973,6 +1994,139 @@ class TestRootCozClientExporters:
             "reportportal",
             child_job_name="my-child",
             child_build_number=42,
+        )
+        assert result["pushed"] == 1
+
+    def test_push_to_exporter_greenwave_params(self):
+        response_data = {
+            "pushed": 1,
+            "skipped": 0,
+            "waived": 1,
+            "errors": [],
+            "message": "Pushed 1 result(s) to ResultsDB",
+        }
+
+        def handler(request):
+            assert request.method == "POST"
+            assert "/results/job-123/push/greenwave" in str(request.url)
+            assert request.url.params.get("subject_identifier") == "pkg-1.0-1.el10"
+            assert request.url.params.get("waiver_comment") == "known flake"
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_to_exporter(
+            "job-123",
+            "greenwave",
+            subject_identifier="pkg-1.0-1.el10",
+            waiver_comment="known flake",
+        )
+        assert result["pushed"] == 1
+        assert result["waived"] == 1
+
+    def test_push_to_exporter_omits_unset_params(self):
+        response_data = {"pushed": 0, "errors": []}
+
+        def handler(request):
+            assert request.method == "POST"
+            assert "/results/job-123/push/greenwave" in str(request.url)
+            assert "child_job_name" not in request.url.params
+            assert "subject_identifier" not in str(request.url)
+            assert "waiver_comment" not in str(request.url)
+            assert "product_version" not in str(request.url)
+            assert "testcase" not in str(request.url)
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_to_exporter("job-123", "greenwave")
+        assert result["pushed"] == 0
+
+    def test_push_to_exporter_preserves_explicit_empty_child_job_name(self):
+        """Explicit empty child_job_name is forwarded so server rejects 400."""
+        response_data = {"pushed": 0, "errors": []}
+
+        def handler(request):
+            assert request.method == "POST"
+            assert "/results/job-1/push/greenwave" in str(request.url)
+            assert "child_job_name" in request.url.params
+            assert request.url.params.get("child_job_name") == ""
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_to_exporter("job-1", "greenwave", child_job_name="")
+        assert result["pushed"] == 0
+
+    def test_push_to_exporter_greenwave_override_params(self):
+        override_pv = "hco-bundle-registry-container-v4.23.0"
+        override_tc = (
+            "cnv-qe.product-build.fresh-install.tier-2."
+            "test-pytest-cnv-423-network-gating"
+        )
+        response_data = {"pushed": 1, "waived": 1, "errors": []}
+
+        def handler(request):
+            assert request.method == "POST"
+            assert "/results/job-123/push/greenwave" in str(request.url)
+            assert request.url.params.get("product_version") == override_pv
+            assert request.url.params.get("testcase") == override_tc
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_to_exporter(
+            "job-123",
+            "greenwave",
+            subject_identifier="hco-bundle-registry-container-v4.23.0.rhel9-146",
+            product_version=override_pv,
+            testcase=override_tc,
+        )
+        assert result["pushed"] == 1
+
+    @pytest.mark.parametrize(
+        ("product_version", "testcase", "waiver_comment"),
+        [("", "", ""), ("   ", "   ", "   ")],
+    )
+    def test_push_to_exporter_preserves_explicit_blank_override_params(
+        self, product_version: str, testcase: str, waiver_comment: str
+    ):
+        """Explicit blank strings are sent as '' so server rejects 422 instead of defaulting."""
+        response_data = {"pushed": 1, "errors": []}
+
+        def handler(request):
+            assert request.url.params.get("product_version") == ""
+            assert request.url.params.get("testcase") == ""
+            assert request.url.params.get("waiver_comment") == ""
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_to_exporter(
+            "job-123",
+            "greenwave",
+            subject_identifier="pkg-1.0-1.el10",
+            product_version=product_version,
+            testcase=testcase,
+            waiver_comment=waiver_comment,
+        )
+        assert result["pushed"] == 1
+
+    def test_push_to_exporter_trims_override_params(self):
+        override_pv = "hco-bundle-registry-container-v4.23.0"
+        override_tc = (
+            "cnv-qe.product-build.fresh-install.tier-2."
+            "test-pytest-cnv-423-network-gating"
+        )
+        response_data = {"pushed": 1, "errors": []}
+
+        def handler(request):
+            assert request.url.params.get("product_version") == override_pv
+            assert request.url.params.get("testcase") == override_tc
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_to_exporter(
+            "job-123",
+            "greenwave",
+            subject_identifier="pkg-1.0-1.el10",
+            product_version=f"  {override_pv}\t ",
+            testcase=f"\n {override_tc}  ",
         )
         assert result["pushed"] == 1
 
