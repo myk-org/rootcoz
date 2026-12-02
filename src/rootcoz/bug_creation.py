@@ -595,7 +595,12 @@ def parse_github_repo_url(repo_url: str) -> tuple[str, str]:
             f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
         )
     owner, repo = match.group(1), match.group(2)
-    if has_whitespace_or_control(owner) or has_whitespace_or_control(repo):
+    if (
+        has_whitespace_or_control(owner)
+        or has_whitespace_or_control(repo)
+        or "@" in owner
+        or "@" in repo
+    ):
         raise ValueError(
             f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
         )

@@ -195,6 +195,12 @@ _GITHUB_SEARCH_MAX_RETRY_AFTER_SECONDS = 5.0
 _GITHUB_SEARCH_MAX_RUN_RATE_LIMIT_WAIT_SECONDS = 15.0
 
 
+def _format_safe_repo_for_log(owner: str, repo: str) -> str:
+    """Format an ``owner/repo`` pair safely for logs, masking any ``@token`` suffix."""
+    masked = mask_stored_url(f"{owner}/{repo}")
+    return _sanitize_github_diagnostic_text(masked, limit=160) or "<invalid>"
+
+
 def build_github_search_query(keywords: Sequence[str], owner: str, repo: str) -> str:
     """Build a scoped, sanitized, length-bounded GitHub Issues search ``q``.
 
@@ -208,15 +214,16 @@ def build_github_search_query(keywords: Sequence[str], owner: str, repo: str) ->
         or not repo
         or has_whitespace_or_control(owner)
         or has_whitespace_or_control(repo)
+        or "@" in owner
+        or "@" in repo
     ):
         logger.warning(
-            "GitHub search skipped: invalid owner/repo %s/%s",
-            single_line_diagnostic(str(owner)) or "<empty>",
-            single_line_diagnostic(str(repo)) or "<empty>",
+            "GitHub search skipped: invalid owner/repo %s",
+            _format_safe_repo_for_log(str(owner), str(repo)),
         )
         return ""
 
-    safe_repo = f"{single_line_diagnostic(owner)}/{single_line_diagnostic(repo)}"
+    safe_repo = _format_safe_repo_for_log(owner, repo)
     suffix = f" repo:{owner}/{repo} is:issue"
     budget = GITHUB_SEARCH_MAX_QUERY_LENGTH - len(suffix)
     if budget <= 0:
@@ -562,6 +569,36 @@ _ACTIVE_GITHUB_SEARCH_LIMITER: contextvars.ContextVar[_GitHubSearchLimiter | Non
 )
 
 
+@contextmanager
+def github_search_run_scope() -> Iterator[None]:
+    """Share one GitHub search limiter across all enrichment steps in a run.
+
+    Wrapping both ``enrich_with_tests_repo_matches`` and
+    ``enrich_with_github_duplicate_matches`` in this scope preserves serial
+    pacing, the cumulative 15-second rate-limit wait budget, and any tripped
+    short-circuit across the entire analysis run instead of resetting them
+    between phases.
+    """
+    if _ACTIVE_GITHUB_SEARCH_LIMITER.get() is not None:
+        yield
+        return
+    limiter = _GitHubSearchLimiter()
+    with limiter.activate():
+        yield
+
+
+@contextmanager
+def _active_or_new_github_search_limiter() -> Iterator[_GitHubSearchLimiter]:
+    """Reuse an outer run's active limiter if present, else scope a fresh one."""
+    existing = _ACTIVE_GITHUB_SEARCH_LIMITER.get()
+    if existing is not None:
+        yield existing
+        return
+    limiter = _GitHubSearchLimiter()
+    with limiter.activate():
+        yield limiter
+
+
 async def search_github_issues(
     keywords: list[str],
     repo_url: str,
@@ -608,7 +645,7 @@ async def search_github_issues(
     if not search_query:
         return []
 
-    safe_repo = f"{single_line_diagnostic(owner)}/{single_line_diagnostic(repo)}"
+    safe_repo = _format_safe_repo_for_log(owner, repo)
     headers: dict[str, str] = {"Accept": "application/vnd.github.v3+json"}
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
@@ -1014,42 +1051,41 @@ async def enrich_with_tests_repo_matches(
         len(code_fix_pairs),
     )
 
-    limiter = _GitHubSearchLimiter()
-
     def _attach(
         pair: tuple[FailureAnalysis, CodeFix], matches: list[SimilarIssue]
     ) -> None:
         pair[1].tests_repo_matches = matches
 
     repo_url = strip_url_credentials(str(tests_repo_url))
-    spec = TrackerSearchSpec(
-        label="GitHub tests-repo search",
-        search_label="GitHub issue search(es)",
-        filter_label="GitHub relevance filter",
-        scope=[repo_url],
-        search_targets=(repo_url,),
-        search_one=_make_paced_github_search(github_token, limiter),
-        namespace=_namespace_candidates,
-        bug_context=_code_fix_bug_context,
-        filter_matches=(
-            _github_filter(
-                _CODE_FIX_CALL_TYPE,
-                ai_provider,
-                ai_model,
-                settings.ai_call_timeout,
-                job_id,
-            )
-            if ai_provider and ai_model
-            else None
-        ),
-        all_matches=_to_similar_issues,
-        attach=_attach,
+    filter_matches = (
+        _github_filter(
+            _CODE_FIX_CALL_TYPE,
+            ai_provider,
+            ai_model,
+            settings.ai_call_timeout,
+            job_id,
+        )
+        if ai_provider and ai_model
+        else None
     )
 
     try:
         # This search answers the code-fix question, so its record is not one
         # of the two the caller stamps on the result.
-        with limiter.activate():
+        with _active_or_new_github_search_limiter() as limiter:
+            spec = TrackerSearchSpec(
+                label="GitHub tests-repo search",
+                search_label="GitHub issue search(es)",
+                filter_label="GitHub relevance filter",
+                scope=[repo_url],
+                search_targets=(repo_url,),
+                search_one=_make_paced_github_search(github_token, limiter),
+                namespace=_namespace_candidates,
+                bug_context=_code_fix_bug_context,
+                filter_matches=filter_matches,
+                all_matches=_to_similar_issues,
+                attach=_attach,
+            )
             await run_tracker_search(keyword_to_pairs, spec, job_id=job_id)
     except Exception:
         logger.exception("GitHub Issues enrichment failed unexpectedly")
@@ -1109,37 +1145,36 @@ async def enrich_with_github_duplicate_matches(
         job_id,
     )
 
-    limiter = _GitHubSearchLimiter()
-
     def _attach(report: ProductBugReport, matches: list[SimilarIssue]) -> None:
         report.github_matches = matches
 
-    spec = TrackerSearchSpec(
-        label="GitHub duplicate search",
-        search_label="GitHub issue search(es)",
-        filter_label="GitHub relevance filter",
-        scope=scope,
-        search_targets=scope,
-        search_one=_make_paced_github_search(github_token, limiter),
-        namespace=_namespace_candidates,
-        bug_context=lambda report: (report.title, report.description),
-        filter_matches=(
-            _github_filter(
-                _DUPLICATE_CALL_TYPE,
-                ai_provider,
-                ai_model,
-                settings.ai_call_timeout,
-                job_id,
-            )
-            if ai_provider and ai_model
-            else None
-        ),
-        all_matches=_to_similar_issues,
-        attach=_attach,
+    filter_matches = (
+        _github_filter(
+            _DUPLICATE_CALL_TYPE,
+            ai_provider,
+            ai_model,
+            settings.ai_call_timeout,
+            job_id,
+        )
+        if ai_provider and ai_model
+        else None
     )
 
     try:
-        with limiter.activate():
+        with _active_or_new_github_search_limiter() as limiter:
+            spec = TrackerSearchSpec(
+                label="GitHub duplicate search",
+                search_label="GitHub issue search(es)",
+                filter_label="GitHub relevance filter",
+                scope=scope,
+                search_targets=scope,
+                search_one=_make_paced_github_search(github_token, limiter),
+                namespace=_namespace_candidates,
+                bug_context=lambda report: (report.title, report.description),
+                filter_matches=filter_matches,
+                all_matches=_to_similar_issues,
+                attach=_attach,
+            )
             return await run_tracker_search(keyword_to_reports, spec, job_id=job_id)
     except Exception:
         logger.exception("GitHub duplicate enrichment failed unexpectedly")

@@ -221,6 +221,7 @@ from rootcoz.github_issues import (
     enrich_with_github_duplicate_matches,
     enrich_with_tests_repo_matches,
     format_github_response_diagnostic,
+    github_search_run_scope,
     is_github_rate_limited,
     run_repo_urls,
 )
@@ -7103,25 +7104,26 @@ async def _process_ci_source_analysis(
                     requested_enable_jira=body.enable_jira,
                     deployment=deployment,
                 )
-                if merged.tests_repo_url or tests_repo_url:
-                    await _enrich_result_with_tests_repo_matches(
+                with github_search_run_scope():
+                    if merged.tests_repo_url or tests_repo_url:
+                        await _enrich_result_with_tests_repo_matches(
+                            child_job_analyses,
+                            merged,
+                            ai_provider,
+                            ai_model,
+                            job_id=job_id,
+                            tests_repo_url=tests_repo_url,
+                        )
+                    github_record = await _enrich_result_with_github_duplicates(
                         child_job_analyses,
                         merged,
+                        deployment,
                         ai_provider,
                         ai_model,
                         job_id=job_id,
-                        tests_repo_url=tests_repo_url,
+                        tests_repo_url=resolve_tests_repo_url(body, merged),
+                        additional_repos=additional_repos_list,
                     )
-                github_record = await _enrich_result_with_github_duplicates(
-                    child_job_analyses,
-                    merged,
-                    deployment,
-                    ai_provider,
-                    ai_model,
-                    job_id=job_id,
-                    tests_repo_url=resolve_tests_repo_url(body, merged),
-                    additional_repos=additional_repos_list,
-                )
 
                 analysis_result = FailureAnalysisResult(
                     job_id=job_id,
@@ -7274,31 +7276,35 @@ async def _process_ci_source_analysis(
             deployment=deployment,
         )
 
-        # Enrich with tests repo matches
-        logger.debug(
-            f"Enriching with tests repo matches (tests_repo_url={redact_url(str(tests_repo_url or ''))})"
-        )
-        if merged.tests_repo_url or tests_repo_url:
-            await _enrich_result_with_tests_repo_matches(
+        # Share one GitHub search limiter across tests-repo and duplicate
+        # enrichment so pacing, the 15s wait budget, and rate-limit
+        # short-circuiting carry across both phases of the run.
+        with github_search_run_scope():
+            # Enrich with tests repo matches
+            logger.debug(
+                f"Enriching with tests repo matches (tests_repo_url={redact_url(str(tests_repo_url or ''))})"
+            )
+            if merged.tests_repo_url or tests_repo_url:
+                await _enrich_result_with_tests_repo_matches(
+                    enrich_targets,
+                    merged,
+                    ai_provider,
+                    ai_model,
+                    job_id=job_id,
+                    tests_repo_url=tests_repo_url,
+                )
+
+            # Enrich with already-filed GitHub issues over the run's repositories
+            github_record = await _enrich_result_with_github_duplicates(
                 enrich_targets,
                 merged,
+                deployment,
                 ai_provider,
                 ai_model,
                 job_id=job_id,
-                tests_repo_url=tests_repo_url,
+                tests_repo_url=resolve_tests_repo_url(body, merged),
+                additional_repos=additional_repos_list,
             )
-
-        # Enrich with already-filed GitHub issues over the run's repositories
-        github_record = await _enrich_result_with_github_duplicates(
-            enrich_targets,
-            merged,
-            deployment,
-            ai_provider,
-            ai_model,
-            job_id=job_id,
-            tests_repo_url=resolve_tests_repo_url(body, merged),
-            additional_repos=additional_repos_list,
-        )
 
         # Build enriched XML if applicable (FileSource exposes raw_xml)
         enriched_xml = None

@@ -28,6 +28,7 @@ from rootcoz.github_issues import (
     duplicate_search_blocker,
     enrich_with_github_duplicate_matches,
     enrich_with_tests_repo_matches,
+    github_search_run_scope,
     parse_github_repo_url,
     run_repo_urls,
     search_github_issues,
@@ -2325,3 +2326,144 @@ class TestGitHubSearchRateLimitingAndDiagnostics:
         assert "message=<none>" in logged
         assert "echoed-raw-secret-body" not in logged
         assert _TEST_GITHUB_TOKEN not in logged
+
+    async def test_rejects_and_masks_at_token_suffix_in_repo_url_and_query(
+        self, caplog
+    ) -> None:
+        """Repo URLs or slugs carrying ``@<token>`` are rejected and masked in logs (Qodo #710)."""
+        from tests.conftest import capture_main_logs
+
+        token_secret = "tok_repo_suffix_secret_987654"  # pragma: allowlist secret
+        bad_url = f"https://github.com/org/repo@{token_secret}"
+
+        with pytest.raises(ValueError, match="Cannot parse") as exc_info:
+            parse_github_repo_url(bad_url)
+        assert token_secret not in str(exc_info.value)
+        assert "@***" in str(exc_info.value)
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            assert (
+                build_github_search_query(["timeout"], "org", f"repo@{token_secret}")
+                == ""
+            )
+            result = await search_github_issues(
+                ["timeout"], bad_url, _TEST_GITHUB_TOKEN
+            )
+
+        assert result == []
+        mock_cls.assert_not_called()
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        assert token_secret not in logged
+        assert "@***" in logged
+
+    async def test_github_search_run_scope_shares_short_circuit_and_wait_budget_across_phases(
+        self, code_issue_failure, product_bug_with_keywords, settings_with_tests_repo
+    ) -> None:
+        """A rate limit tripped in tests-repo enrichment short-circuits duplicate enrichment in the same run (Qodo #710)."""
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        resp_429_long = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "60"},
+            request=req,
+        )
+
+        with (
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=resp_429_long)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with github_search_run_scope():
+                await enrich_with_tests_repo_matches(
+                    [code_issue_failure], settings_with_tests_repo
+                )
+                record = await enrich_with_github_duplicate_matches(
+                    [product_bug_with_keywords],
+                    settings_with_tests_repo,
+                    _TEST_GITHUB_TOKEN,
+                    repo_urls=[
+                        "https://github.com/org/repo-a",
+                        "https://github.com/org/repo-b",
+                    ],
+                )
+
+        # Only 1 HTTP call happened in tests-repo enrichment; duplicate enrichment made 0 calls.
+        assert mock_client.get.await_count == 1
+        assert record["searched"] is False
+        assert "all 2" in record["reason"]
+
+        # Verify shared 15s cumulative wait budget across BOTH phases (never 30s).
+        resp_429_5s = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "5"},
+            request=req,
+        )
+        resp_200 = httpx.Response(200, json={"items": []}, request=req)
+        code_failures = [
+            FailureAnalysis(
+                test_name=f"code_{i}",
+                error="err",
+                analysis=AnalysisDetail(
+                    classification="CODE ISSUE",
+                    details="issue",
+                    code_fix=CodeFix(
+                        file=f"f{i}.py",
+                        line="1",
+                        change="fix",
+                        tests_repo_search_keywords=[f"code_kw_{i}"],
+                    ),
+                ),
+            )
+            for i in range(2)
+        ]
+        # Phase 1 consumes 10s (2 retries x 5s); Phase 2 can consume at most 5s (1 retry), then trips.
+        seq = [
+            resp_429_5s,
+            resp_200,
+            resp_429_5s,
+            resp_200,
+            resp_429_5s,
+            resp_200,
+            resp_429_5s,
+        ]
+        with (
+            patch("rootcoz.github_issues._GITHUB_SEARCH_MIN_INTERVAL_SECONDS", 0.0),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_cls,
+            patch(
+                "rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep,
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=seq)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            with github_search_run_scope():
+                await enrich_with_tests_repo_matches(
+                    code_failures, settings_with_tests_repo
+                )
+                record2 = await enrich_with_github_duplicate_matches(
+                    [product_bug_with_keywords],
+                    settings_with_tests_repo,
+                    _TEST_GITHUB_TOKEN,
+                    repo_urls=[
+                        "https://github.com/org/repo-a",
+                        "https://github.com/org/repo-b",
+                        "https://github.com/org/repo-c",
+                    ],
+                )
+
+        assert sum(c.args[0] for c in mock_sleep.await_args_list) == 15.0
+        assert mock_client.get.await_count == 7
+        assert record2["searched"] is True
+        assert "2 of 3" in record2["reason"]
