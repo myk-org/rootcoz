@@ -1128,10 +1128,14 @@ def test_head_keyed_budget_marker_backoff_and_resets(tmp_path, monkeypatch):
 
     # 2. Deadline firing during _sources() records HEAD, keeps 300s TTL, resets on C3.
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
-    monkeypatch.setattr(graft, "_deadline_fired", lambda deadline: deadline is not None)
+    fired = {"on": False}
+    monkeypatch.setattr(
+        graft, "_deadline_fired", lambda deadline: fired["on"] and deadline is not None
+    )
     original_sources = graft._sources
 
     def timeout_sources(_path, deadline=None):
+        fired["on"] = True
         raise TimeoutError("source scan timed out")
 
     monkeypatch.setattr(graft, "_sources", timeout_sources)
@@ -1147,12 +1151,42 @@ def test_head_keyed_budget_marker_backoff_and_resets(tmp_path, monkeypatch):
     monkeypatch.setattr(graft, "_sources", original_sources)
     monkeypatch.setattr(graft, "_deadline_fired", lambda deadline: False)
     assert graft.budget_marker_reason(dest, repo=repo) == "deadline"
-    (repo / "main.go").write_text("package main\n// c3\n")
+    (repo / "main.go").write_text("package main\n// c3\n" + "x" * 200)
     _commit(repo, "c3")
     assert graft.budget_marker_reason(dest, repo=repo) is None
     assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
 
-    # 3. Expired marker short-circuits before calling _repo_head.
+    # 3. Temporary sibling/peer budget squeeze (estimate < budget) keeps short 300s TTL.
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
+    monkeypatch.setattr(graft, "_workspace_graph_size", lambda _root: 950)
+    squeeze_out = graft.index_repositories(workspace, {"repo": repo})["repo"]
+    assert squeeze_out == {"status": "skipped", "reason": "workspace graph budget"}
+    squeeze_marker = json.loads((dest / "budget.json").read_text())
+    assert now < squeeze_marker["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
+
+    # 4. Already-expired deadline does not spawn git in _repo_head (timeout=0.0).
+    monkeypatch.setattr(
+        graft,
+        "_bounded",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("git subprocess spawned after deadline expired")
+        ),
+    )
+    assert graft._repo_head(repo, timeout=0.0) is None
+    monkeypatch.setattr(graft, "_deadline_fired", lambda deadline: deadline is not None)
+    monkeypatch.setattr(graft, "_sources", timeout_sources)
+    assert graft.index_repositories(
+        workspace, {"repo": repo}, deadline=time.monotonic() - 1
+    )["repo"] == {"status": "skipped", "reason": "deadline"}
+
+    # 5. Expired marker short-circuits before calling _repo_head.
+    monkeypatch.setattr(
+        graft,
+        "_repo_head",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("_repo_head called for expired marker")
+        ),
+    )
     (dest / "budget.json").write_text(
         json.dumps(
             {
@@ -1163,13 +1197,6 @@ def test_head_keyed_budget_marker_backoff_and_resets(tmp_path, monkeypatch):
             }
         )
     )
-    monkeypatch.setattr(
-        graft,
-        "_repo_head",
-        lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("_repo_head called for expired marker")
-        ),
-    )
     assert graft.budget_marker_reason(dest, repo=repo) is None
 
 
@@ -1177,7 +1204,8 @@ def test_head_keyed_failed_marker_skips_rescan_on_unchanged_head_and_resets_on_n
     tmp_path, monkeypatch
 ):
     """Per-repo timeout failure skips _source_stamp, backs off 24h on unchanged HEAD,
-    avoids rescanning during backoff, and resets immediately on a new commit."""
+    avoids rescanning during backoff, and resets immediately on a new commit;
+    transient build/race errors keep short 300s TTL and retry on uncommitted fixes."""
     workspace = tmp_path / "workspace"
     repo = workspace / "repo"
     repo.mkdir(parents=True)
@@ -1187,6 +1215,7 @@ def test_head_keyed_failed_marker_skips_rescan_on_unchanged_head_and_resets_on_n
 
     now = 1_700_000_000.0
     monkeypatch.setattr(graft.time, "time", lambda: now)
+    original_sources = graft._sources
 
     def timeout_sources(_path, deadline=None):
         raise TimeoutError("source scan timed out")
@@ -1214,6 +1243,33 @@ def test_head_keyed_failed_marker_skips_rescan_on_unchanged_head_and_resets_on_n
     (repo / "a.py").write_text("x = 2\n")
     c2 = _commit(repo, "c2")
     assert c2 != c1
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
+    # Transient build failure (CalledProcessError) keeps 300s TTL and retries immediately
+    # on an uncommitted tracked edit or new untracked file while HEAD stays at C2.
+    monkeypatch.setattr(graft, "_sources", original_sources)
+    monkeypatch.setattr(
+        graft,
+        "_run",
+        lambda argv, **k: (_ for _ in ()).throw(subprocess.CalledProcessError(1, argv)),
+    )
+    build_fail = graft.index_repositories(workspace, {"repo": repo})["repo"]
+    assert build_fail["status"] == "failed"
+    failed_build = json.loads(
+        (graft._root(workspace) / "repo" / "failed.json").read_text()
+    )
+    assert failed_build["head"] == c2
+    assert now < failed_build["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+
+    # Uncommitted edit without advancing HEAD triggers immediate retry.
+    (repo / "a.py").write_text("x = 3\n")
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
+    # New untracked file without advancing HEAD also triggers immediate retry.
+    graft.index_repositories(workspace, {"repo": repo})
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+    (repo / "untracked_fix.py").write_text("y = 1\n")
     assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
 
 

@@ -322,6 +322,11 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _remaining_timeout(deadline: float | None) -> float | None:
+    """Remaining seconds before *deadline*, clamped at zero, or ``None``."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 def _deadline_fired(deadline: float | None) -> bool:
     """Whether the index clock has run out.
 
@@ -450,6 +455,7 @@ def _write_budget_marker(
     *,
     guard_size: bool,
     head: str | None = None,
+    long_backoff: bool | None = None,
 ) -> None:
     """Write the one backoff marker every refusal shares.
 
@@ -464,10 +470,10 @@ def _write_budget_marker(
     previous = destination / "budget.json"
     if previous.is_symlink():
         return
+    use_long = (reason != "deadline") if long_backoff is None else long_backoff
     payload: dict[str, Any] = {
         "budget_used": used,
-        "retry_after": time.time()
-        + _retry_seconds(head, long_backoff=reason != "deadline"),
+        "retry_after": time.time() + _retry_seconds(head, long_backoff=use_long),
         "reason": reason,
     }
     if reason == "workspace graph budget":
@@ -730,6 +736,7 @@ def _index_one(
             return {"status": "failed", "reason": "invalid graph root"}
         if destination.is_symlink():
             return {"status": "failed", "reason": "invalid graph directory"}
+        head = _repo_head(repo, timeout=_remaining_timeout(deadline))
         manifest = _sources(repo, deadline)
         if not manifest:
             if destination.exists():
@@ -745,7 +752,6 @@ def _index_one(
                     "graph indexing: could not remove stale marker in %s", destination
                 )
             return {"status": "unchanged", "files": len(manifest)}
-        head = _repo_head(repo)
         if (
             reserve is not None
             and (
@@ -812,7 +818,9 @@ def _index_one(
         # never be rebuilt.
         with workspace_lock(_root(repo.parent)):
             workspace_used = _workspace_graph_size(_root(repo.parent))
-        if workspace_used > max_workspace_graph_bytes():
+        budget = max_workspace_graph_bytes()
+        if workspace_used > budget:
+            repo_used = _disk_size(destination, limit=0, reject_symlinks=False)
             shutil.rmtree(destination, ignore_errors=True)
             _write_budget_marker(
                 destination,
@@ -820,6 +828,7 @@ def _index_one(
                 "workspace graph budget",
                 guard_size=False,
                 head=head,
+                long_backoff=repo_used > budget,
             )
             return {"status": "skipped", "reason": "workspace graph budget"}
         return {"status": "indexed", "files": len(manifest), "bytes": total}
@@ -840,8 +849,6 @@ def _index_one(
                 # This repository's own tree, not a workspace scan: the clock
                 # is spent, and walking every graph here is what kept the
                 # preparation waiting. The field is informational.
-                if head is None:
-                    head = _repo_head(repo)
                 _write_budget_marker(
                     destination,
                     _disk_size(destination, limit=0, reject_symlinks=False),
@@ -852,8 +859,6 @@ def _index_one(
             return {"status": "skipped", "reason": "deadline"}
         if not destination.is_symlink():
             shutil.rmtree(destination, ignore_errors=True)
-            if head is None:
-                head = _repo_head(repo)
             try:
                 stamp = (
                     _source_stamp(repo) if manifest is None and head is None else None
@@ -866,7 +871,9 @@ def _index_one(
                     "manifest": manifest,
                     "stamp": stamp,
                     "retry_after": time.time()
-                    + _retry_seconds(head, long_backoff=True),
+                    + _retry_seconds(
+                        head, long_backoff=isinstance(exc, (TimeoutError, _Limit))
+                    ),
                 }
                 if head is not None:
                     failed_payload["head"] = head
@@ -939,12 +946,17 @@ def index_repositories(
             )
             if used - old + inflight + estimate >= budget:
                 # Persist a bounded skip, without overwriting an existing graph.
+                # Only a repository that exceeds the workspace budget on its own
+                # gets the long unchanged-HEAD backoff; a squeeze caused by
+                # sibling graphs or in-flight peer reservations keeps the short
+                # retry window so freed space is picked up promptly.
                 _write_budget_marker(
                     destination,
                     used,
                     "workspace graph budget",
                     guard_size=True,
                     head=head,
+                    long_backoff=estimate >= budget,
                 )
                 return "workspace graph budget"
             reservations[destination] = estimate
@@ -1281,9 +1293,7 @@ def roots_needing_index(
                 if root.is_dir() and not root.is_symlink()
                 else None
             )
-            head_timeout = (
-                None if deadline is None else max(0.0, deadline - time.monotonic())
-            )
+            head_timeout = _remaining_timeout(deadline)
             if (
                 budget_marker_reason(root / name, repo=repo, timeout=head_timeout)
                 is not None
@@ -1315,11 +1325,8 @@ def roots_needing_index(
                 not isinstance(failed, dict)
                 or not _is_number(failed.get("retry_after"))
                 or time.time() >= failed["retry_after"]
-            ):
+            ) or _marker_head_changed(failed, repo, timeout=head_timeout):
                 result[name] = repo
-            elif isinstance(failed.get("head"), str) and failed["head"]:
-                if _marker_head_changed(failed, repo, timeout=head_timeout):
-                    result[name] = repo
             else:
                 try:
                     if (
