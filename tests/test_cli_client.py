@@ -612,7 +612,13 @@ class TestRootCozClientClassifications:
     def test_get_classifications(self):
         sample = {
             "classifications": [
-                {"test_name": "tests.TestA.test_one", "classification": "FLAKY"}
+                {
+                    "test_name": "tests.TestA.test_one",
+                    "classification": "PRODUCT BUG",
+                    "error_signature": "sig-v1",
+                    "error_signature_v2": "sig-v2",
+                    "is_carried_forward": False,
+                }
             ]
         }
 
@@ -624,6 +630,10 @@ class TestRootCozClientClassifications:
         client = _make_client(handler)
         result = client.get_classifications()
         assert "classifications" in result
+        row = result["classifications"][0]
+        assert row["error_signature"] == "sig-v1"
+        assert row["error_signature_v2"] == "sig-v2"
+        assert row["is_carried_forward"] is False
 
 
 class TestRootCozClientComments:

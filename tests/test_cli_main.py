@@ -1781,6 +1781,72 @@ class TestClassificationsCommand:
         assert result.exit_code == 0
         assert "FLAKY" in result.output
 
+    def test_classifications_list_provenance_and_signatures_table(self, mock_client):
+        sig_v1 = "a" * 64
+        sig_v2 = "b" * 64
+        mock_client.get_classifications.return_value = {
+            "classifications": [
+                {
+                    "test_name": "tests.TestA.test_direct",
+                    "classification": "PRODUCT BUG",
+                    "reason": "User override",
+                    "created_by": "alice",
+                    "created_at": "2026-12-01",
+                    "error_signature": sig_v1,
+                    "error_signature_v2": sig_v2,
+                    "is_carried_forward": False,
+                },
+                {
+                    "test_name": "tests.TestA.test_cf",
+                    "classification": "PRODUCT BUG",
+                    "reason": "Carried forward from user override by alice",
+                    "created_by": "alice",
+                    "created_at": "2026-12-02",
+                    "error_signature": "legacy-v1-only",
+                    "error_signature_v2": None,
+                    "is_carried_forward": True,
+                },
+            ],
+        }
+        result = runner.invoke(app, ["classifications", "list"])
+        assert result.exit_code == 0
+        assert "CARRIED FORWARD" in result.output
+        assert "SIGNATURE V2" in result.output
+        assert sig_v1 in result.output
+        assert sig_v2 in result.output
+        assert "legacy-v1-only" in result.output
+        assert "None" not in result.output
+        # Verify yes/no provenance labels appear on the respective rows
+        lines = result.output.splitlines()
+        direct_line = next(line for line in lines if "test_direct" in line)
+        cf_line = next(line for line in lines if "test_cf" in line)
+        assert " no " in f" {direct_line} "
+        assert " yes " in f" {cf_line} "
+
+    def test_classifications_list_json_preserves_types(self, mock_client):
+        mock_client.get_classifications.return_value = {
+            "classifications": [
+                {
+                    "test_name": "tests.TestA.test_one",
+                    "classification": "PRODUCT BUG",
+                    "reason": "User override",
+                    "created_by": "alice",
+                    "created_at": "2026-12-02",
+                    "error_signature": "sig-v1",
+                    "error_signature_v2": None,
+                    "is_carried_forward": True,
+                },
+            ],
+        }
+        result = runner.invoke(app, ["classifications", "list", "--json"])
+        assert result.exit_code == 0
+        payload = json.loads(result.output)
+        row = payload["classifications"][0]
+        assert row["error_signature"] == "sig-v1"
+        assert row["error_signature_v2"] is None
+        assert row["is_carried_forward"] is True
+        assert type(row["is_carried_forward"]) is bool
+
 
 class TestCommentsCommands:
     def test_comments_list(self, mock_client):

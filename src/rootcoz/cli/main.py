@@ -2668,16 +2668,40 @@ def classifications_list(
     else:
         items = data.get("classifications", [])
         if items:
+            rows = [
+                {
+                    **item,
+                    "is_carried_forward": (
+                        ""
+                        if item.get("is_carried_forward") is None
+                        else "yes"
+                        if item["is_carried_forward"]
+                        else "no"
+                    ),
+                    "error_signature": item.get("error_signature") or "",
+                    "error_signature_v2": item.get("error_signature_v2") or "",
+                }
+                for item in items
+            ]
             print_output(
-                items,
+                rows,
                 columns=[
                     "test_name",
                     "classification",
                     "reason",
                     "created_by",
+                    "is_carried_forward",
+                    "error_signature",
+                    "error_signature_v2",
                     "created_at",
                 ],
-                labels={"created_by": "BY", "created_at": "DATE"},
+                labels={
+                    "created_by": "BY",
+                    "is_carried_forward": "CARRIED FORWARD",
+                    "error_signature": "SIGNATURE",
+                    "error_signature_v2": "SIGNATURE V2",
+                    "created_at": "DATE",
+                },
                 as_json=False,
             )
         else:

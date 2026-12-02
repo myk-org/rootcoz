@@ -7969,14 +7969,19 @@ async def get_test_classifications(
     async with _connect_db() as db:
         cursor = await db.execute(
             f"SELECT tc.id, tc.test_name, tc.job_name, tc.parent_job_name, tc.classification, "
-            f"tc.reason, tc.references_info, tc.created_by, tc.job_id, tc.child_build_number, tc.created_at "
+            f"tc.reason, tc.references_info, tc.created_by, tc.job_id, tc.child_build_number, "
+            f"tc.created_at, tc.error_signature, tc.error_signature_v2, tc.is_carried_forward "
             f"FROM test_classifications tc "
             f"WHERE {where} "
             f"ORDER BY tc.created_at DESC, tc.id DESC",
             params,
         )
         rows = await cursor.fetchall()
-        result = [dict(row) for row in rows]
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["is_carried_forward"] = bool(item["is_carried_forward"])
+            result.append(item)
         logger.debug(f"get_test_classifications: count={len(result)}")
         return result
 
