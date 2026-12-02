@@ -4,7 +4,8 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Checkbox } from '@/components/ui/checkbox'
-import { resolveGreenwaveDefaults, type GreenwaveDefaults } from '@/lib/greenwaveDefaults'
+import { useAuth } from '@/lib/auth'
+import { composeGreenwaveCommentPreview, resolveGreenwaveDefaults, type GreenwaveDefaults } from '@/lib/greenwaveDefaults'
 import { useReportState } from './reportState'
 import { useExporterPush } from './useExporterPush'
 import { GreenwavePushResultView } from './GreenwavePushResultView'
@@ -43,19 +44,30 @@ export function GreenwavePushForm({
   footerActions,
   scrollable = false,
 }: GreenwavePushFormProps) {
-  const { result: reportResult, metadata, childMetadata, trackedIn, capabilities } = useReportState()
+  const { username } = useAuth()
+  const {
+    result: reportResult,
+    metadata,
+    childMetadata,
+    greenwaveTagVars,
+    trackedIn,
+    capabilities,
+    classifications,
+    reviews,
+  } = useReportState()
   const resolvedDefaults = useMemo(
     () =>
       resolveGreenwaveDefaults({
         result: reportResult,
         metadata,
         childMetadata,
+        greenwaveTagVars,
         trackedIn,
         capabilities,
         childJobName,
         childBuildNumber,
       }),
-    [reportResult, metadata, childMetadata, trackedIn, capabilities, childJobName, childBuildNumber],
+    [reportResult, metadata, childMetadata, greenwaveTagVars, trackedIn, capabilities, childJobName, childBuildNumber],
   )
 
   const { push, pushing, result, error } = useExporterPush({ jobId, plugin: 'greenwave', childJobName, childBuildNumber })
@@ -68,8 +80,22 @@ export function GreenwavePushForm({
   const productVersion = edits.productVersion ?? resolvedDefaults.productVersion
   const comment = edits.waiverComment ?? resolvedDefaults.waiverComment
 
-  // Approval binds to the exact payload snapshot; any edit or default change voids it.
-  const payloadKey = `${subjectIdentifier}\0${testcase}\0${productVersion}\0${comment}`
+  const composedCommentPreview = useMemo(
+    () =>
+      composeGreenwaveCommentPreview({
+        username,
+        comment,
+        result: reportResult,
+        classifications,
+        reviews,
+        childJobName,
+        childBuildNumber,
+      }),
+    [username, comment, reportResult, classifications, reviews, childJobName, childBuildNumber],
+  )
+
+  // Approval binds to the exact payload snapshot (including live comment preview); any edit or context change voids it.
+  const payloadKey = `${subjectIdentifier}\0${testcase}\0${productVersion}\0${comment}\0${composedCommentPreview}`
   const [approvedKey, setApprovedKey] = useState<string | null>(null)
   const approved = approvedKey !== null && approvedKey === payloadKey
   const uid = useId()
@@ -167,9 +193,17 @@ export function GreenwavePushForm({
           />
         </div>
 
-        <p className="text-xs text-text-tertiary">
-          Submitted to WaiverDB as: &lt;username&gt;: &lt;comment&gt; — rootcoz: &lt;classification&gt;, reviewed by &lt;reviewer&gt;.
-        </p>
+        <div className="rounded-md border border-border-default bg-surface-elevated p-2.5">
+          <div className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
+            WaiverDB comment preview
+          </div>
+          <p
+            data-testid="greenwave-comment-preview"
+            className="mt-1 font-mono text-xs text-text-secondary whitespace-pre-wrap break-words"
+          >
+            {composedCommentPreview}
+          </p>
+        </div>
       </div>
 
       <div className={scrollable ? 'shrink-0 space-y-2.5 border-t border-border-default pt-3' : 'space-y-2.5'}>

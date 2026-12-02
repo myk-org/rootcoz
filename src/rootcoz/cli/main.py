@@ -3804,8 +3804,9 @@ def push_cmd(
         None,
         "--subject-identifier",
         help=(
-            "Artifact/build identifier (e.g. build NVR). Defaults to server "
-            "template or <job_name>-<build_number> for Greenwave pushes."
+            "Artifact/build identifier (e.g. build NVR). For Greenwave pushes, "
+            "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER template "
+            "(HTTP 422 if unset/unresolved or blank; never falls back to job_name)."
         ),
     ),
     waiver_comment: str | None = typer.Option(
@@ -3813,25 +3814,28 @@ def push_cmd(
         "--waiver-comment",
         help=(
             "Human justification comment for the WaiverDB waiver. Defaults to "
-            "server template, tracked-in URLs, report URL, or job summary for "
-            "Greenwave pushes."
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT template, tracked-in URLs, "
+            "report URL, or job summary for Greenwave pushes."
         ),
     ),
     product_version: str | None = typer.Option(
         None,
         "--product-version",
         help=(
-            "Product version (e.g. product-1.0) for the WaiverDB waiver. "
-            "Defaults to server template, job metadata version, or <job_name> "
-            "for Greenwave pushes."
+            "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
+            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION "
+            "template (HTTP 422 if unset/unresolved or blank; never falls back "
+            "to job_name)."
         ),
     ),
     testcase: str | None = typer.Option(
         None,
         "--testcase",
         help=(
-            "Existing failed gating testcase name to waive in WaiverDB. "
-            "Defaults to server template or <job_name> for Greenwave pushes."
+            "Existing failed gating testcase name to waive in WaiverDB. For "
+            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_TESTCASE "
+            "template (HTTP 422 if unset/unresolved or blank; never falls back "
+            "to job_name)."
         ),
     ),
     json_output: bool = _JSON_OPTION,

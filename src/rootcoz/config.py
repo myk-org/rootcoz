@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 import time
+from re import _parser as sre_parse  # type: ignore[attr-defined]
 from typing import Any, NamedTuple
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
@@ -103,6 +104,316 @@ DB_ONLY_SETTINGS = frozenset({"jira_auth_mode", "greenwave_auth_mode"})
 GREENWAVE_KNOWN_CLASSIFICATIONS = frozenset(
     {"PRODUCT BUG", "CODE ISSUE", "INFRASTRUCTURE"}
 )
+
+#: Maximum allowed length for ``GREENWAVE_TAG_PATTERN``.
+GREENWAVE_TAG_PATTERN_MAX_LENGTH = 256
+
+#: Built-in placeholder names for Greenwave default templates.
+GREENWAVE_TEMPLATE_VARS: tuple[str, ...] = (
+    "job_name",
+    "build_number",
+    "team",
+    "tier",
+    "version",
+    "tag",
+)
+
+#: Built-in Greenwave template variable names that ``GREENWAVE_TAG_PATTERN``
+#: named capturing groups must not collide with.
+GREENWAVE_RESERVED_TAG_GROUPS: frozenset[str] = frozenset(GREENWAVE_TEMPLATE_VARS)
+_GREENWAVE_TAG_GROUP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_GREENWAVE_REPEAT_OPS = frozenset(
+    op
+    for name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+    if (op := getattr(sre_parse, name, None)) is not None
+)
+_GREENWAVE_FORBIDDEN_OPS = frozenset(
+    op
+    for name in ("GROUPREF", "GROUPREF_EXISTS", "ASSERT", "ASSERT_NOT", "ATOMIC_GROUP")
+    if (op := getattr(sre_parse, name, None)) is not None
+)
+_GREENWAVE_CONSUMING_OPS = frozenset(
+    (
+        sre_parse.LITERAL,
+        sre_parse.NOT_LITERAL,
+        sre_parse.IN,
+        sre_parse.ANY,
+        sre_parse.CATEGORY,
+    )
+)
+
+
+def _reject_disallowed_regex_extensions(pattern: str) -> None:
+    """Reject inline regex comments/flags/extensions other than ``(?:...)`` and ``(?P<name>...)``."""
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            while i < n and pattern[i] != "]":
+                i += 2 if pattern[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "(" and i + 1 < n and pattern[i + 1] == "?":
+            if pattern.startswith("(?:", i):
+                i += 3
+                continue
+            if pattern.startswith("(?P<", i):
+                i += 4
+                continue
+            raise ValueError(
+                "greenwave_tag_pattern only allows (?:...) and (?P<name>...) "
+                "regex extensions (inline comments, flags, lookarounds, "
+                "conditionals, and backreferences are not permitted)"
+            )
+        i += 1
+
+
+class _AtomCharset(NamedTuple):
+    """Positive character set of a single regex atom for disjointness checks."""
+
+    ranges: tuple[tuple[int, int], ...]
+    has_unicode_digit: bool = False
+
+
+def _single_atom_charset(subpattern: Any) -> _AtomCharset | None:
+    """Return the exact positive charset if ``subpattern`` is a single provable atom."""
+    nodes = subpattern
+    while len(nodes) == 1 and nodes[0][0] == sre_parse.SUBPATTERN:
+        nodes = nodes[0][1][3]
+    if len(nodes) != 1:
+        return None
+    op, av = nodes[0]
+    if op == sre_parse.LITERAL:
+        return _AtomCharset(((av, av),))
+    if op == sre_parse.CATEGORY:
+        if av == sre_parse.CATEGORY_DIGIT:
+            return _AtomCharset((), has_unicode_digit=True)
+        return None
+    if op == sre_parse.IN:
+        ranges: list[tuple[int, int]] = []
+        has_unicode_digit = False
+        for item_op, item_av in av:
+            if item_op == sre_parse.LITERAL:
+                ranges.append((item_av, item_av))
+            elif item_op == sre_parse.RANGE:
+                ranges.append((item_av[0], item_av[1]))
+            elif item_op == sre_parse.CATEGORY and item_av == sre_parse.CATEGORY_DIGIT:
+                has_unicode_digit = True
+            else:
+                return None
+        if not ranges and not has_unicode_digit:
+            return None
+        return _AtomCharset(tuple(ranges), has_unicode_digit=has_unicode_digit)
+    return None
+
+
+def _range_overlaps_unicode_digit(lo: int, hi: int) -> bool:
+    """Return True if any code point in ``[lo, hi]`` may match ``\\d`` under ``re.UNICODE``."""
+    if hi <= 0x7F:
+        return lo <= ord("9") and hi >= ord("0")
+    if hi - lo > 256:
+        # Conservatively assume overlap rather than scanning huge Unicode ranges.
+        return True
+    return any(chr(cp).isdigit() for cp in range(lo, hi + 1))
+
+
+def _atoms_provably_disjoint(
+    left: _AtomCharset | None, right: _AtomCharset | None
+) -> bool:
+    """Return True only when two single-atom charsets cannot share any character."""
+    if left is None or right is None:
+        return False
+    if left.has_unicode_digit and right.has_unicode_digit:
+        return False
+    for a_lo, a_hi in left.ranges:
+        for b_lo, b_hi in right.ranges:
+            if a_lo <= b_hi and b_lo <= a_hi:
+                return False
+    if left.has_unicode_digit and any(
+        _range_overlaps_unicode_digit(lo, hi) for lo, hi in right.ranges
+    ):
+        return False
+    return not (
+        right.has_unicode_digit
+        and any(_range_overlaps_unicode_digit(lo, hi) for lo, hi in left.ranges)
+    )
+
+
+def _subpattern_contains_any(nodes: Any) -> bool:
+    """Return True if a parsed AST sequence contains a wildcard ``ANY`` (``.``) op."""
+    for op, av in nodes:
+        if op == sre_parse.ANY:
+            return True
+        if op == sre_parse.SUBPATTERN and _subpattern_contains_any(av[3]):
+            return True
+        if op in _GREENWAVE_REPEAT_OPS and _subpattern_contains_any(av[2]):
+            return True
+        if op == sre_parse.BRANCH and any(
+            _subpattern_contains_any(branch) for branch in av[1]
+        ):
+            return True
+    return False
+
+
+def _validate_greenwave_regex_ast(pattern: str) -> None:
+    """Walk Python's parsed regex AST to reject ReDoS constructs and unsafe ops."""
+    parsed = sre_parse.parse(pattern)
+    if parsed.state.flags != int(re.UNICODE):
+        raise ValueError("greenwave_tag_pattern must not use inline regex flags")
+
+    def _walk(
+        nodes: Any,
+        *,
+        inside_repeater: bool,
+        prev_unbounded: tuple[_AtomCharset | None, ...] = (),
+    ) -> tuple[int, tuple[_AtomCharset | None, ...]]:
+        any_repeaters = 0
+        for op, av in nodes:
+            if op in _GREENWAVE_FORBIDDEN_OPS:
+                raise ValueError(
+                    "greenwave_tag_pattern must not use lookarounds, "
+                    "backreferences, conditionals, or atomic groups"
+                )
+            if op == sre_parse.SUBPATTERN:
+                _, add_flags, del_flags, subpattern = av
+                if add_flags or del_flags:
+                    raise ValueError(
+                        "greenwave_tag_pattern must not use inline regex flags"
+                    )
+                child_any, prev_unbounded = _walk(
+                    subpattern,
+                    inside_repeater=inside_repeater,
+                    prev_unbounded=prev_unbounded,
+                )
+                any_repeaters += child_any
+            elif op in _GREENWAVE_REPEAT_OPS:
+                min_r, max_r, subpattern = av
+                if inside_repeater:
+                    raise ValueError(
+                        "greenwave_tag_pattern must not contain nested "
+                        "quantifiers (potential ReDoS)"
+                    )
+                if max_r == sre_parse.MAXREPEAT:
+                    _walk(subpattern, inside_repeater=True, prev_unbounded=())
+                    if _subpattern_contains_any(subpattern):
+                        any_repeaters += 1
+                    if any_repeaters > 1:
+                        raise ValueError(
+                            "greenwave_tag_pattern must not contain multiple unbounded "
+                            "wildcard quantifiers in the same branch (potential ReDoS)"
+                        )
+                    curr_atom = _single_atom_charset(subpattern)
+                    if any(
+                        not _atoms_provably_disjoint(prev_atom, curr_atom)
+                        for prev_atom in prev_unbounded
+                    ):
+                        raise ValueError(
+                            "greenwave_tag_pattern must not contain adjacent unbounded "
+                            "quantifiers (potential ReDoS)"
+                        )
+                    prev_unbounded = (
+                        tuple(dict.fromkeys((*prev_unbounded, curr_atom)))
+                        if min_r == 0
+                        else (curr_atom,)
+                    )
+                elif max_r == 0:
+                    _walk(
+                        subpattern,
+                        inside_repeater=inside_repeater,
+                        prev_unbounded=(),
+                    )
+                else:
+                    child_any, after_body = _walk(
+                        subpattern,
+                        inside_repeater=(inside_repeater or max_r >= 2),
+                        prev_unbounded=prev_unbounded,
+                    )
+                    any_repeaters += child_any
+                    prev_unbounded = (
+                        tuple(dict.fromkeys((*prev_unbounded, *after_body)))
+                        if min_r == 0
+                        else after_body
+                    )
+            elif op == sre_parse.BRANCH:
+                if inside_repeater:
+                    raise ValueError(
+                        "greenwave_tag_pattern must not contain alternation "
+                        "inside a repeating quantifier (potential ReDoS)"
+                    )
+                _, branches = av
+                max_branch_any = 0
+                branch_outs: list[_AtomCharset | None] = []
+                for branch in branches:
+                    branch_any, branch_out = _walk(
+                        branch,
+                        inside_repeater=False,
+                        prev_unbounded=prev_unbounded,
+                    )
+                    max_branch_any = max(max_branch_any, branch_any)
+                    branch_outs.extend(branch_out)
+                any_repeaters += max_branch_any
+                prev_unbounded = tuple(dict.fromkeys(branch_outs))
+            elif op in _GREENWAVE_CONSUMING_OPS:
+                prev_unbounded = ()
+            elif op == sre_parse.AT:
+                pass
+
+            if any_repeaters > 1:
+                raise ValueError(
+                    "greenwave_tag_pattern must not contain multiple unbounded "
+                    "wildcard quantifiers in the same branch (potential ReDoS)"
+                )
+
+        return any_repeaters, prev_unbounded
+
+    _walk(parsed, inside_repeater=False)
+
+
+def validate_greenwave_tag_pattern(value: str) -> str:
+    """Validate and strip ``GREENWAVE_TAG_PATTERN``.
+
+    Empty string is valid (disables tag extraction). Non-empty values must be
+    at most 256 characters, compile cleanly, avoid disallowed regex extensions
+    and ReDoS constructs (validated against Python's parsed regex AST), and
+    only use named capture groups matching ``^[a-z][a-z0-9_]*$`` that do not
+    collide with reserved built-in variables.
+    """
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > GREENWAVE_TAG_PATTERN_MAX_LENGTH:
+        raise ValueError(
+            "greenwave_tag_pattern must be at most "
+            f"{GREENWAVE_TAG_PATTERN_MAX_LENGTH} characters"
+        )
+    try:
+        compiled = re.compile(cleaned)
+    except re.error as exc:
+        raise ValueError(f"greenwave_tag_pattern is not a valid regex: {exc}") from exc
+    _reject_disallowed_regex_extensions(cleaned)
+    _validate_greenwave_regex_ast(cleaned)
+    for group_name in compiled.groupindex:
+        if group_name in GREENWAVE_RESERVED_TAG_GROUPS:
+            raise ValueError(
+                f"greenwave_tag_pattern capture group '{group_name}' collides "
+                "with a reserved built-in variable "
+                f"({', '.join(sorted(GREENWAVE_RESERVED_TAG_GROUPS))})"
+            )
+        if not _GREENWAVE_TAG_GROUP_NAME_RE.match(group_name):
+            raise ValueError(
+                f"greenwave_tag_pattern capture group '{group_name}' must match "
+                "^[a-z][a-z0-9_]*$"
+            )
+    return cleaned
 
 
 def parse_greenwave_waivable_classifications(
@@ -1217,6 +1528,12 @@ class Settings(BaseSettings):
             )
         return mode or None
 
+    @field_validator("greenwave_tag_pattern")
+    @classmethod
+    def _validate_greenwave_tag_pattern(cls, value: str) -> str:
+        """Validate optional regex for extracting Greenwave template vars from tags."""
+        return validate_greenwave_tag_pattern(value)
+
     @field_validator("default_user_role")
     @classmethod
     def _validate_default_role(cls, v: str) -> str:
@@ -1699,23 +2016,33 @@ class Settings(BaseSettings):
         default="product-build",
         description="WaiverDB subject type for the gated artifact.",
     )
+    greenwave_tag_pattern: str = Field(
+        default="",
+        description=(
+            "Optional regex matched against job tags (first match wins) to "
+            "populate {tag} and any named capture groups (e.g. "
+            "^release-(?P<release>\\d+\\.\\d+\\.\\d+)(?:-\\d+)?$) for "
+            "GREENWAVE_DEFAULT_* templates."
+        ),
+    )
     greenwave_default_subject_identifier: str = Field(
         default="",
         description=(
             "Optional template for the default Greenwave WaiverDB "
             "subject_identifier. Supports {job_name}, {build_number}, "
-            "{team}, {tier}, and {version} placeholders. When empty or any "
-            "referenced placeholder is unavailable, automatically falls back "
-            "to '<job_name>-<build_number>' (or '<job_name>')."
+            "{team}, {tier}, {version}, {tag}, plus any named capture group "
+            "from GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when unset, "
+            "unresolved, or explicitly blank (never falls back to job_name)."
         ),
     )
     greenwave_default_testcase: str = Field(
         default="",
         description=(
             "Optional template for the default Greenwave WaiverDB testcase. "
-            "Supports {job_name}, {build_number}, {team}, {tier}, and "
-            "{version} placeholders. When empty or any referenced placeholder "
-            "is unavailable, automatically falls back to '<job_name>'."
+            "Supports {job_name}, {build_number}, {team}, {tier}, {version}, "
+            "{tag}, plus any named capture group from GREENWAVE_TAG_PATTERN. "
+            "Fails with HTTP 422 when unset, unresolved, or explicitly blank "
+            "(never falls back to job_name)."
         ),
     )
     greenwave_default_product_version: str = Field(
@@ -1723,9 +2050,9 @@ class Settings(BaseSettings):
         description=(
             "Optional template for the default Greenwave WaiverDB "
             "product_version. Supports {job_name}, {build_number}, {team}, "
-            "{tier}, and {version} placeholders. When empty or any referenced "
-            "placeholder is unavailable, automatically falls back to job "
-            "metadata 'version', or '<job_name>'."
+            "{tier}, {version}, {tag}, plus any named capture group from "
+            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when unset, "
+            "unresolved, or explicitly blank (never falls back to job_name)."
         ),
     )
     greenwave_default_waiver_comment: str = Field(
@@ -1733,9 +2060,10 @@ class Settings(BaseSettings):
         description=(
             "Optional template for the default Greenwave WaiverDB "
             "waiver_comment. Supports {job_name}, {build_number}, {team}, "
-            "{tier}, and {version} placeholders. When empty or any referenced "
-            "placeholder is unavailable, automatically falls back to "
-            "tracked-in issue URLs, then the RootCoz report URL, then "
+            "{tier}, {version}, {tag}, plus any named capture group from "
+            "GREENWAVE_TAG_PATTERN. When empty or any referenced placeholder "
+            "is unavailable, automatically falls back to tracked-in issue "
+            "URLs, then the RootCoz report URL, then "
             "'Reviewed in RootCoz (<job_name> #<build_number>)'."
         ),
     )
@@ -2321,6 +2649,7 @@ class Settings(BaseSettings):
             # "not configured", the same rule SSO providers get from
             # settings_registry.validate_and_strip_sso_fields below.
             "greenwave_subject_type",
+            "greenwave_tag_pattern",
             "greenwave_default_subject_identifier",
             "greenwave_default_testcase",
             "greenwave_default_product_version",

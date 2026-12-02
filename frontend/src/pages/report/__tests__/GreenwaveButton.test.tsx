@@ -14,6 +14,23 @@ import type { AnalysisResult, ExporterInfo, FailureAnalysis, ReviewState } from 
 
 const postSpy = vi.spyOn(api, 'post')
 
+vi.mock('@/lib/auth', () => ({
+  useAuth: () => ({
+    username: 'alice',
+    isAdmin: false,
+    isOperator: true,
+    canViewReports: true,
+    canUseServerProviders: false,
+    canUseFreeProviders: false,
+    role: 'operator',
+    loading: false,
+    authenticated: true,
+    login: vi.fn(),
+    logout: vi.fn(),
+    refreshAuth: vi.fn(),
+  }),
+}))
+
 const EXPORTERS: ExporterInfo[] = [
   { name: 'reportportal', display_name: 'Report Portal', enabled: true },
   { name: 'greenwave', display_name: 'Greenwave', enabled: true },

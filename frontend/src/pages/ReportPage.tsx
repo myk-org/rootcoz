@@ -174,6 +174,7 @@ function ReportContent() {
         result: resultRes.result,
         metadata: resultRes.metadata ?? null,
         childMetadata: resultRes.child_metadata ?? {},
+        greenwaveTagVars: resultRes.greenwave_tag_vars ?? {},
         createdAt: resultRes.created_at,
         completedAt: resultRes.completed_at ?? '',
         analysisStartedAt: resultRes.analysis_started_at ?? '',

@@ -779,12 +779,21 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     ),
                     SettingSpec("greenwave_subject_type"),
                     SettingSpec(
+                        "greenwave_tag_pattern",
+                        hint=(
+                            "Optional regex matched against job tags (first match wins) "
+                            "to expose {tag} and named capture groups (e.g. (?P<release>...)) "
+                            "to GREENWAVE_DEFAULT_* templates."
+                        ),
+                    ),
+                    SettingSpec(
                         "greenwave_default_subject_identifier",
                         hint=(
                             "Template for default subject_identifier. "
                             "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}. Fallback: <job_name>-<build_number> "
-                            "(or <job_name>)."
+                            "{tier}, {version}, {tag}, plus named groups from "
+                            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when "
+                            "unset/unresolved or blank (no job_name fallback)."
                         ),
                     ),
                     SettingSpec(
@@ -792,7 +801,9 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         hint=(
                             "Template for default testcase. Placeholders: "
                             "{job_name}, {build_number}, {team}, {tier}, "
-                            "{version}. Fallback: <job_name>."
+                            "{version}, {tag}, plus named groups from "
+                            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when "
+                            "unset/unresolved or blank (no job_name fallback)."
                         ),
                     ),
                     SettingSpec(
@@ -800,8 +811,9 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         hint=(
                             "Template for default product_version. "
                             "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}. Fallback: job metadata version, "
-                            "or <job_name>."
+                            "{tier}, {version}, {tag}, plus named groups from "
+                            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when "
+                            "unset/unresolved or blank (no job_name fallback)."
                         ),
                     ),
                     SettingSpec(
@@ -809,7 +821,8 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         hint=(
                             "Template for default waiver_comment. "
                             "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}. Fallback: tracked-in issue URLs, "
+                            "{tier}, {version}, {tag}, plus named groups from "
+                            "GREENWAVE_TAG_PATTERN. Fallback: tracked-in issue URLs, "
                             "report URL, or job/build summary."
                         ),
                     ),

@@ -2047,17 +2047,21 @@ class RootCozClient:
             child_job_name: Optional child job name for scoped push.
             child_build_number: Optional child build number for scoped push.
             subject_identifier: Artifact/build identifier (e.g. build NVR);
-                falls back to server template or job/build defaults for
-                Greenwave WaiverDB pushes when omitted.
+                for Greenwave WaiverDB pushes, resolves from
+                ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` when omitted (HTTP 422
+                if unset/unresolved or blank; never falls back to ``job_name``).
             waiver_comment: Human justification comment for WaiverDB waivers;
-                falls back to server template, tracked-in URLs, report URL, or
-                job summary for Greenwave pushes when omitted.
+                falls back to ``GREENWAVE_DEFAULT_WAIVER_COMMENT``, tracked-in
+                URLs, report URL, or job summary for Greenwave pushes when
+                omitted.
             product_version: Product version (e.g. product-1.0) for WaiverDB
-                waivers; falls back to server template, job metadata version,
-                or job name for Greenwave pushes when omitted.
+                waivers; for Greenwave pushes, resolves from
+                ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` when omitted (HTTP 422 if
+                unset/unresolved or blank; never falls back to ``job_name``).
             testcase: Existing failed gating testcase name to waive in
-                WaiverDB; falls back to server template or job name for
-                Greenwave pushes when omitted.
+                WaiverDB; for Greenwave pushes, resolves from
+                ``GREENWAVE_DEFAULT_TESTCASE`` when omitted (HTTP 422 if
+                unset/unresolved or blank; never falls back to ``job_name``).
         """
         params: dict[str, str | int] = {}
         if child_job_name is not None:

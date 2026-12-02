@@ -25774,3 +25774,327 @@ class TestGetResultChildMetadata:
         assert names[0] == "child-0"
         assert names[depth - 1] == f"child-{depth - 1}"
         assert names[-1] == "sibling-child"
+
+    def test_get_result_greenwave_tag_vars_and_sparse_fields(
+        self, temp_db_path: Path
+    ) -> None:
+        """GET /results/{job_id} returns greenwave_tag_vars and skips when excluded by ?fields=."""
+
+        async def _seed() -> None:
+            await storage.save_result(
+                job_id="job-tag-vars",
+                jenkins_url="https://jenkins.example.com/job/cnv-pipe/1/",
+                status="completed",
+                result={
+                    "job_name": "cnv-pipe",
+                    "build_number": 1,
+                    "tags": ["maya", "v4.22.14.rhel9-1"],
+                    "failures": [],
+                },
+            )
+
+        env = {
+            "GREENWAVE_TAG_PATTERN": r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
+        }
+        for client in make_app_client(temp_db_path, env):
+            admin_login(client)
+            asyncio.run(_seed())
+
+            resp = client.get("/results/job-tag-vars")
+            assert resp.status_code == 200
+            assert resp.json()["greenwave_tag_vars"] == {
+                "tag": "v4.22.14.rhel9-1",
+                "release": "4.22.14",
+            }
+
+            sparse_inc = client.get(
+                "/results/job-tag-vars",
+                params={"fields": "status,greenwave_tag_vars"},
+            )
+            assert sparse_inc.status_code == 200
+            assert sparse_inc.json() == {
+                "status": "completed",
+                "greenwave_tag_vars": {
+                    "tag": "v4.22.14.rhel9-1",
+                    "release": "4.22.14",
+                },
+            }
+
+            # Sparse request excluding greenwave_tag_vars skips extractor entirely.
+            with patch(
+                "rootcoz.main.extract_greenwave_tag_vars",
+            ) as spy_extract:
+                sparse_exc = client.get(
+                    "/results/job-tag-vars", params={"fields": "status"}
+                )
+            assert sparse_exc.status_code == 200
+            assert sparse_exc.json() == {"status": "completed"}
+            spy_extract.assert_not_called()
+
+    def test_child_metadata_falls_back_to_metadata_rules_in_get_result_and_export_context(
+        self, temp_db_path: Path, tmp_path: Path
+    ) -> None:
+        """Children without a declared DB row fall back to metadata-rules.yaml; DB row still wins."""
+        from rootcoz.main import _build_export_context
+
+        rules_file = tmp_path / "metadata-rules.yaml"
+        rules_file.write_text(
+            "metadata_rules:\n"
+            "  - pattern: '*storage-tier1*'\n"
+            "    team: storage-platform\n"
+            "    tier: '1'\n"
+            "    version: '4.22'\n"
+            "  - pattern: '*db-override*'\n"
+            "    team: rule-team\n"
+            "    tier: '9'\n"
+            "  - pattern: '*labels-only-rule*'\n"
+            "    labels:\n"
+            "      - smoke\n",
+            encoding="utf-8",
+        )
+        result_payload: dict[str, Any] = {
+            "job_name": "parent-cnv-pipeline",
+            "build_number": 42,
+            "tags": ["maya", "v4.22.14.rhel9-1"],
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "child-storage-tier1",
+                    "build_number": 7,
+                    "failures": [],
+                },
+                {
+                    "job_name": "child-db-override",
+                    "build_number": 8,
+                    "failures": [],
+                },
+                {
+                    "job_name": "child-labels-only-rule",
+                    "build_number": 9,
+                    "failures": [],
+                },
+            ],
+        }
+
+        async def _seed() -> None:
+            await storage.set_job_metadata(
+                "parent-cnv-pipeline", team="core-parent", tier="0", version="4.22"
+            )
+            await storage.set_job_metadata(
+                "child-db-override", team="db-team", tier="2", version="4.23"
+            )
+            await storage.save_result(
+                job_id="job-rules-child",
+                jenkins_url="https://jenkins.example.com/job/parent-cnv-pipeline/42/",
+                status="completed",
+                result=result_payload,
+            )
+
+        env = {"METADATA_RULES_FILE": str(rules_file)}
+        for client in make_app_client(temp_db_path, env):
+            admin_login(client)
+            asyncio.run(_seed())
+
+            resp = client.get("/results/job-rules-child")
+            assert resp.status_code == 200
+            cm = resp.json()["child_metadata"]
+            # Rule fallback for child with no DB row
+            assert cm["child-storage-tier1"]["job_name"] == "child-storage-tier1"
+            assert cm["child-storage-tier1"]["team"] == "storage-platform"
+            assert cm["child-storage-tier1"]["tier"] == "1"
+            assert cm["child-storage-tier1"]["version"] == "4.22"
+            # Declared DB row takes precedence over metadata rules
+            assert cm["child-db-override"]["team"] == "db-team"
+            assert cm["child-db-override"]["tier"] == "2"
+            # Labels-only rule (no team/tier/version) is omitted
+            assert "child-labels-only-rule" not in cm
+
+            # _build_export_context resolves rule-backed child metadata AND preserves root tags
+            settings = get_settings()
+            child_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-rules-child",
+                    result_data=result_payload,
+                    settings=settings,
+                    child_job_name="child-storage-tier1",
+                    child_build_number=7,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert child_ctx.job_metadata["team"] == "storage-platform"
+            assert child_ctx.job_metadata["tier"] == "1"
+            assert child_ctx.tags == ["maya", "v4.22.14.rhel9-1"]
+
+            # Declared DB row still wins over rules in _build_export_context
+            override_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-rules-child",
+                    result_data=result_payload,
+                    settings=settings,
+                    child_job_name="child-db-override",
+                    child_build_number=8,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert override_ctx.job_metadata["team"] == "db-team"
+
+            # Unmatched / labels-only child falls back to parent metadata
+            parent_fallback_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-rules-child",
+                    result_data=result_payload,
+                    settings=settings,
+                    child_job_name="child-labels-only-rule",
+                    child_build_number=9,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert parent_fallback_ctx.job_metadata["team"] == "core-parent"
+
+    def test_get_result_child_metadata_falls_back_to_rules_on_db_error_and_parent_stays_db_only(
+        self, temp_db_path: Path, tmp_path: Path
+    ) -> None:
+        """Transient DB error still falls back to metadata-rules.yaml for children; parent uses DB only."""
+        from rootcoz.main import _build_export_context, _resolve_effective_job_metadata
+
+        rules_file = tmp_path / "metadata-rules.yaml"
+        rules_file.write_text(
+            "metadata_rules:\n"
+            "  - pattern: '*storage-tier1*'\n"
+            "    team: storage-platform\n"
+            "    tier: '1'\n"
+            "    version: '4.22'\n"
+            "  - pattern: '*root-only-rule*'\n"
+            "    team: rule-parent-team\n"
+            "    tier: '2'\n"
+            "    version: '4.22'\n",
+            encoding="utf-8",
+        )
+        result_payload: dict[str, Any] = {
+            "job_name": "parent-root-only-rule",
+            "build_number": 10,
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "child-storage-tier1",
+                    "build_number": 3,
+                    "failures": [],
+                }
+            ],
+        }
+
+        async def _seed() -> None:
+            await storage.save_result(
+                job_id="job-db-err-rules",
+                jenkins_url="https://jenkins.example.com/job/parent-root-only-rule/10/",
+                status="completed",
+                result=result_payload,
+            )
+
+        env = {"METADATA_RULES_FILE": str(rules_file)}
+        for client in make_app_client(temp_db_path, env):
+            admin_login(client)
+            asyncio.run(_seed())
+
+            # Transient DB failure during child metadata bulk lookup still resolves via metadata-rules.yaml.
+            with patch(
+                "rootcoz.main.storage.get_job_metadata_bulk",
+                new=AsyncMock(side_effect=RuntimeError("transient db error")),
+            ) as mock_bulk_err:
+                resp = client.get("/results/job-db-err-rules")
+            assert resp.status_code == 200
+            body = resp.json()
+            mock_bulk_err.assert_awaited_once_with(["child-storage-tier1"])
+            assert body["metadata"] is None
+            assert body["child_metadata"]["child-storage-tier1"]["team"] == (
+                "storage-platform"
+            )
+            assert body["child_metadata"]["child-storage-tier1"]["tier"] == "1"
+            assert body["child_metadata"]["child-storage-tier1"]["version"] == "4.22"
+
+            # Parent job stays DB-only in _resolve_effective_job_metadata and _build_export_context
+            # (1:1 aligned with GET /results/{job_id} metadata=None).
+            settings = get_settings()
+            assert (
+                asyncio.run(
+                    _resolve_effective_job_metadata(
+                        None, "parent-root-only-rule", settings=settings
+                    )
+                )
+                == {}
+            )
+            root_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-db-err-rules",
+                    result_data=result_payload,
+                    settings=settings,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert root_ctx.job_metadata == {}
+
+            # Child push still resolves from metadata-rules.yaml when DB lookup raises.
+            with patch(
+                "rootcoz.main.storage.get_job_metadata",
+                new=AsyncMock(side_effect=RuntimeError("transient db error")),
+            ):
+                child_ctx = asyncio.run(
+                    _build_export_context(
+                        job_id="job-db-err-rules",
+                        result_data=result_payload,
+                        settings=settings,
+                        child_job_name="child-storage-tier1",
+                        child_build_number=3,
+                        fetch_history=False,
+                        fetch_tracked_in_links=False,
+                        fetch_effective_classifications=False,
+                    )
+                )
+            assert child_ctx.job_metadata["team"] == "storage-platform"
+            assert child_ctx.job_metadata["tier"] == "1"
+
+    def test_put_settings_validates_greenwave_tag_pattern(
+        self, temp_db_path: Path
+    ) -> None:
+        """PUT /api/admin/settings enforces GREENWAVE_TAG_PATTERN regex/ReDoS/group rules."""
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            valid = client.put(
+                "/api/admin/settings",
+                json={
+                    "settings": {
+                        "greenwave_tag_pattern": (
+                            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$"
+                        )
+                    }
+                },
+            )
+            assert valid.status_code == 200
+            assert "greenwave_tag_pattern" in valid.json()["updated"]
+
+            # Clearing to empty string is valid
+            cleared = client.put(
+                "/api/admin/settings",
+                json={"settings": {"greenwave_tag_pattern": ""}},
+            )
+            assert cleared.status_code == 200
+
+            for bad_pattern, expected in (
+                ("[unclosed", "not a valid regex"),
+                ("(a+)+", "nested quantifiers"),
+                ("(?P<tag>.*)", "reserved built-in"),
+            ):
+                bad = client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"greenwave_tag_pattern": bad_pattern}},
+                )
+                assert bad.status_code == 400
+                assert expected in bad.json()["detail"]

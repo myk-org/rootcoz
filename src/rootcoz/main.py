@@ -219,6 +219,7 @@ from rootcoz.exporters.greenwave_auth import (
 )
 from rootcoz.exporters.greenwave_exporter import (
     GreenwaveExporter,
+    extract_greenwave_tag_vars,
     normalize_waiverdb_api_base,
 )
 from rootcoz.exporters.reportportal import (
@@ -8486,6 +8487,7 @@ async def get_job_result(
         if isinstance(job_name, str) and job_name
         else None
     )
+    settings = get_settings()
     child_metadata: dict[str, dict[str, Any]] = {}
     if isinstance(result.get("result"), dict) and (
         field_list is None or "child_metadata" in field_list
@@ -8498,6 +8500,7 @@ async def get_job_result(
             if n != job_name
         ]
         if child_names:
+            rows_by_name: dict[str, dict[str, Any]] = {}
             try:
                 rows_by_name = await storage.get_job_metadata_bulk(child_names)
             except Exception:
@@ -8506,15 +8509,28 @@ async def get_job_result(
                     job_id,
                     exc_info=True,
                 )
-            else:
-                child_metadata = {
-                    name: row
-                    for name in child_names
-                    if (row := rows_by_name.get(name)) is not None
-                    and _has_declared_metadata_dimensions(row)
-                }
+            rules = _load_configured_metadata_rules(settings)
+            child_metadata = {
+                name: resolved
+                for name in child_names
+                if (
+                    resolved := _resolve_declared_metadata_for_job(
+                        name, rows_by_name.get(name), rules
+                    )
+                )
+                is not None
+            }
     result["child_metadata"] = child_metadata
-    settings = get_settings()
+    if field_list is None or "greenwave_tag_vars" in field_list:
+        raw_root_tags = (
+            result["result"].get("tags")
+            if isinstance(result.get("result"), dict)
+            else None
+        )
+        result["greenwave_tag_vars"] = extract_greenwave_tag_vars(
+            raw_root_tags if isinstance(raw_root_tags, list) else None,
+            settings.greenwave_tag_pattern,
+        )
     result["capabilities"] = _build_capabilities(settings)
     _attach_slot_queue(result, job_id)
     if result.get("status") in IN_PROGRESS_STATUSES:
@@ -9885,6 +9901,44 @@ def _collect_child_job_names(children: Any) -> list[str]:
     return names
 
 
+def _load_configured_metadata_rules(
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    """Return configured metadata rules safely without raising on missing/invalid files."""
+    active_settings = settings if settings is not None else get_settings()
+    try:
+        rules = active_settings.metadata_rules
+    except Exception:
+        logger.debug("Failed to load metadata rules", exc_info=True)
+        return []
+    return rules if isinstance(rules, list) else []
+
+
+def _resolve_declared_metadata_for_job(
+    job_name: str,
+    db_row: dict[str, Any] | None,
+    rules: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Resolve declared metadata for one job: DB row first, then metadata-rules fallback."""
+    if _has_declared_metadata_dimensions(db_row):
+        return db_row
+    if not rules:
+        return None
+    try:
+        matched = match_job_metadata(job_name, rules)
+    except Exception:
+        logger.debug(
+            "Failed to match metadata rules for job '%s'",
+            job_name,
+            exc_info=True,
+        )
+        return None
+    if not _has_declared_metadata_dimensions(matched):
+        return None
+    assert matched is not None
+    return {"job_name": job_name, **matched}
+
+
 async def _fetch_declared_job_metadata(job_name: str) -> dict[str, Any] | None:
     """Fetch a job's metadata row if it declares at least one dimension, else None."""
     try:
@@ -9896,13 +9950,35 @@ async def _fetch_declared_job_metadata(job_name: str) -> dict[str, Any] | None:
 
 
 async def _resolve_effective_job_metadata(
-    *candidate_job_names: str | None,
+    child_job_name: str | None,
+    parent_job_name: str | None,
+    *,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Return the first candidate job's metadata row with declared dimensions, or {}."""
-    for metadata_job in dict.fromkeys(
-        name for name in candidate_job_names if isinstance(name, str) and name
-    ):
-        row = await _fetch_declared_job_metadata(metadata_job)
+    """Return effective declared metadata, 1:1 with ``GET /results/{job_id}``.
+
+    Child candidates check their DB ``job_metadata`` row first and fall back to
+    ``metadata-rules.yaml``; ``parent_job_name`` checks DB ``job_metadata``
+    only (matching ``result["metadata"]`` and dashboard rows).
+    """
+    child = (
+        child_job_name if isinstance(child_job_name, str) and child_job_name else None
+    )
+    parent = (
+        parent_job_name
+        if isinstance(parent_job_name, str) and parent_job_name
+        else None
+    )
+    if child and child != parent:
+        row = await _fetch_declared_job_metadata(child)
+        if row is not None:
+            return row
+        rules = _load_configured_metadata_rules(settings)
+        matched = _resolve_declared_metadata_for_job(child, None, rules)
+        if matched is not None:
+            return matched
+    if parent:
+        row = await _fetch_declared_job_metadata(parent)
         if row is not None:
             return row
     return {}
@@ -14762,38 +14838,44 @@ async def push_to_exporter(
         default=None,
         description=(
             "Artifact/build identifier (e.g. build NVR). For Greenwave "
-            "WaiverDB pushes, falls back to GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER "
-            "or '<job_name>-<build_number>' when omitted (HTTP 422 if unresolved "
-            "or explicitly blank)."
+            "WaiverDB pushes, resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER "
+            "(supporting {job_name}, {build_number}, {team}, {tier}, {version}, "
+            "{tag}, plus named capture groups from GREENWAVE_TAG_PATTERN) when "
+            "omitted; fails with HTTP 422 if unset, unresolved, or explicitly "
+            "blank (never falls back to job_name)."
         ),
     ),
     waiver_comment: str | None = Query(
         default=None,
         description=(
             "Human justification comment for the WaiverDB waiver. For "
-            "Greenwave WaiverDB pushes, falls back to "
-            "GREENWAVE_DEFAULT_WAIVER_COMMENT, tracked-in URLs, report URL, "
-            "or job summary when omitted (HTTP 422 if unresolved or explicitly "
-            "blank)."
+            "Greenwave WaiverDB pushes, resolves from "
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT, then tracked-in URLs, report "
+            "URL, or job summary when omitted (HTTP 422 if unresolved or "
+            "explicitly blank)."
         ),
     ),
     product_version: str | None = Query(
         default=None,
         description=(
             "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
-            "Greenwave WaiverDB pushes, falls back to "
-            "GREENWAVE_DEFAULT_PRODUCT_VERSION, effective job metadata "
-            "version, or '<job_name>' when omitted (HTTP 422 if unresolved or "
-            "explicitly blank)."
+            "Greenwave WaiverDB pushes, resolves from "
+            "GREENWAVE_DEFAULT_PRODUCT_VERSION (supporting {job_name}, "
+            "{build_number}, {team}, {tier}, {version}, {tag}, plus named "
+            "capture groups from GREENWAVE_TAG_PATTERN) when omitted; fails "
+            "with HTTP 422 if unset, unresolved, or explicitly blank (never "
+            "falls back to job_name)."
         ),
     ),
     testcase: str | None = Query(
         default=None,
         description=(
             "Existing failed gating testcase name to waive in WaiverDB. For "
-            "Greenwave WaiverDB pushes, falls back to "
-            "GREENWAVE_DEFAULT_TESTCASE or '<job_name>' when omitted (HTTP "
-            "422 if unresolved or explicitly blank)."
+            "Greenwave WaiverDB pushes, resolves from "
+            "GREENWAVE_DEFAULT_TESTCASE (supporting {job_name}, {build_number}, "
+            "{team}, {tier}, {version}, {tag}, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN) when omitted; fails with HTTP 422 if unset, "
+            "unresolved, or explicitly blank (never falls back to job_name)."
         ),
     ),
     settings: Settings = _SETTINGS_DEP,
@@ -15190,14 +15272,15 @@ async def _build_export_context(
             ``None`` triggers server default/job fallback; explicit ``""``
             fails validation (HTTP 422).
         product_version: Product version for WaiverDB waivers. ``None``
-            triggers server default/job fallback; explicit ``""`` fails
-            validation (HTTP 422).
+            resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` (HTTP 422 if
+            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
         testcase: Existing failed gating testcase name to waive in WaiverDB.
-            ``None`` triggers server default/job fallback; explicit ``""``
-            fails validation (HTTP 422).
+            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` (HTTP 422 if
+            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
         subject_identifier: Artifact/build identifier (e.g. build NVR) for
-            WaiverDB waivers. ``None`` triggers server default/job fallback;
-            explicit ``""`` fails validation (HTTP 422).
+            WaiverDB waivers. ``None`` resolves from
+            ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` (HTTP 422 if
+            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
         fetch_history: When ``False``, skip the per-test history classification
             lookups (they hit the DB once per unique test name).  Set to
             ``False`` when no target exporter reads
@@ -15231,9 +15314,16 @@ async def _build_export_context(
     """
     base_url = sanitize_http_href(_extract_base_url()).rstrip("/")
     report_url = f"{base_url}/results/{job_id}" if base_url else ""
-    # The top-level job name, read before scoping replaces result_data with
-    # the child subtree: it is the fallback key for the job metadata.
+    # The top-level job name and tags, read before scoping replaces result_data
+    # with the child subtree: child pushes inherit parent metadata fallback and
+    # root job tags (e.g. build tags used by GREENWAVE_TAG_PATTERN).
     parent_job_name = result_data.get("job_name", "")
+    raw_root_tags = result_data.get("tags")
+    root_tags = (
+        [t for t in raw_root_tags if isinstance(t, str)]
+        if isinstance(raw_root_tags, list)
+        else []
+    )
 
     # Scope to child job when requested. The same resolver serves the push
     # gate, so a push can never be reviewed against a different subtree
@@ -15253,12 +15343,13 @@ async def _build_export_context(
 
     # Declared job metadata (team/tier/version) travels on the context because
     # exporters never touch storage. A child-scoped push prefers the child's
-    # own declaration and falls back to the parent job's, so a pipeline whose
-    # children have no row of their own still exports its team. A row that
-    # declares only labels is not a declaration — it must not shadow the
-    # parent's team, so the fallback keys on the dimensions themselves.
+    # own declaration (DB row, then metadata-rules.yaml) and falls back to the
+    # parent job's, so a pipeline whose children have no row of their own still
+    # exports its team. A row that declares only labels is not a declaration —
+    # it must not shadow the parent's team, so the fallback keys on the
+    # dimensions themselves.
     job_metadata = await _resolve_effective_job_metadata(
-        child_job_name, parent_job_name
+        child_job_name, parent_job_name, settings=settings
     )
 
     # Build history classifications, tracked-in links, and reviewer data
@@ -15388,6 +15479,7 @@ async def _build_export_context(
         reviews_unavailable=reviews_unavailable,
         analysis_timestamp=analysis_timestamp,
         job_metadata=job_metadata,
+        tags=root_tags,
         subject_identifier=_normalize_preserving_blank(
             subject_identifier, sanitize_gating_identifier
         ),

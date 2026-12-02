@@ -62,8 +62,10 @@ class ServerConfig:
     prow_url: str = ""
     gcs_bucket: str = ""
     # Greenwave exporter push default (optional waiver comment override for
-    # `rootcoz push --plugin greenwave`; omitted waiver flags resolve
-    # server-side via GREENWAVE_DEFAULT_* templates and job-data fallbacks)
+    # `rootcoz push --plugin greenwave`; omitted gating flags resolve strictly
+    # from server GREENWAVE_DEFAULT_* templates (fail-closed), while omitted
+    # `--waiver-comment` checks `greenwave_waiver_comment` ->
+    # `GREENWAVE_DEFAULT_WAIVER_COMMENT` -> automatic fallback chain)
     greenwave_waiver_comment: str = ""
     # Job metadata labels (comma-separated); merged into job_metadata.labels on analyze
     labels: str = ""
