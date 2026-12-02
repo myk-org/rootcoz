@@ -164,7 +164,7 @@ Sparse field paths include `result.summary`, `result.failed_count`, `result.fail
 | Command | Flags | Purpose |
 | --- | --- | --- |
 | `rootcoz classify TEST_NAME` | `--type`/`-t` (required: `FLAKY`, `REGRESSION`, `INFRASTRUCTURE`, `KNOWN_BUG`, `INTERMITTENT`), `--job-id` (required), `--reason`/`-r`, `--job-name`/`-j`, `--references`, `--child-job`, `--child-build` | Record a classification. |
-| `rootcoz classifications list` | `--job-id`, `--test-name`/`-t`, `--type`/`-c`, `--job-name`/`-j`, `--parent-job-name` | Existing classifications. |
+| `rootcoz classifications list` | `--job-id`, `--test-name`/`-t`, `--type`/`-c`, `--job-name`/`-j`, `--parent-job-name` | Existing classifications, including carried-forward provenance (`is_carried_forward`) and v1/v2 error signatures (`error_signature`, `error_signature_v2`) in table and `--json` output. |
 | `rootcoz comments list JOB_ID` | — | Comments on a job. |
 | `rootcoz comments add JOB_ID` | `--test`/`-t`, `--message`/`-m`, `--child-job`, `--child-build` | Add a comment. |
 | `rootcoz comments delete JOB_ID COMMENT_ID` | — | Remove a comment. |

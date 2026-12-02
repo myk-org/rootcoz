@@ -283,7 +283,7 @@ Direct non-chat callers of `POST /api/chat-issue/propose` and `POST /api/chat-is
 | GET | `/history/test/{test_name}` | viewer | `limit`, `job_name`, `exclude_job_id` |
 | GET | `/history/search` | viewer | `signature`, `exclude_job_id` |
 | GET | `/history/stats/{job_name}` | viewer | `exclude_job_id` |
-| GET | `/history/classifications` | viewer | `test_name`, `classification`, `job_name`, `parent_job_name`, `job_id` |
+| GET | `/history/classifications` | viewer | `test_name`, `classification`, `job_name`, `parent_job_name`, `job_id`. Each returned row includes `error_signature`, `error_signature_v2` (nullable on pre-v2/legacy rows), and boolean `is_carried_forward` (`false` for direct human overrides, `true` for carried-forward copies) |
 | POST | `/history/classify` | reviewer | **JSON body** (not query string): `test_name`, `classification`, `reason`, `job_id`, `source`; returns `201` |
 
 Server-minted AI analysis sessions sending `source="ai"` attribute the classification to the reserved `rootcoz-ai` identity (hidden until the analysis completes). Non-AI callers sending `source="ai"` cannot assume `rootcoz-ai`: the classification is attributed to the authenticated caller, made visible immediately, and recorded in the audit log as `classification.override`. The backend blocks AI callers from overriding classifications a human has already set.

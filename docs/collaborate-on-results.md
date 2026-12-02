@@ -46,7 +46,7 @@ This asks the job's assistant for a cross-failure answer and leaves the evidence
    | `get_job_comments` | Comments and review discussion on this job |
    | `get_job_tests` | Paginated test entries (`passed`, `skipped`, `failed`) |
    | `get_failure_history` | Pass/fail history for one test, plus prior classifications |
-   | `get_classification_history` | Who changed a test's classification, when, and from what to what |
+   | `get_classification_history` | Who changed a test's classification, when, and from what to what, plus `error_signature` / `error_signature_v2` and whether each row is a direct override or carried forward (`is_carried_forward`) |
    | `search_jira` / `get_jira_issue` | Jira search and issue lookup — only when your account has Jira credentials |
    | `search_github_issues` / `get_github_issue` | GitHub issue and PR search in the test repository — only when your account has a GitHub token |
 

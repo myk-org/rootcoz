@@ -10,7 +10,7 @@ You do **not** have bash. Do **not** use curl. Call the HTTP tools listed below 
 |------|---------|
 | `get_failure_history` | Pass/fail history for one test (`test_name`) |
 | `search_error_signature` | Other failures sharing this error `signature` |
-| `get_classification_history` | Prior classifications for a test (`test_name`) |
+| `get_classification_history` | Prior classifications for a test (`test_name`), with `error_signature`, `error_signature_v2`, and `is_carried_forward` provenance |
 | `get_job_history_stats` | Job-level stats (`job_name`) — once per job |
 | `classify_test_pattern` | Record pattern for a test after analysis |
 
@@ -35,14 +35,20 @@ If many tests share the same error signature, this likely indicates an INFRASTRU
 
 Call `get_classification_history` with `test_name`.
 
+Each returned row includes `created_by`, `error_signature` (v1 anchor hash), `error_signature_v2` (current-rules hash; may be `null` on legacy rows), and `is_carried_forward` (`false` = direct human override, `true` = carried-forward copy).
+
 If already classified, reference the existing classification and explain if your assessment agrees or differs.
 
 ### Human Root-Cause Classifications
 
-When checking existing classifications, look at the `created_by` field:
-- If `created_by` is a **username** (not `"rootcoz-ai"`), its root-cause classification is a deliberate human decision. Respect it; do not contradict or change it.
+When checking existing classifications, inspect `created_by`, `error_signature` / `error_signature_v2`, and `is_carried_forward`:
+- If `created_by` is a **username** (not `"rootcoz-ai"`):
+  - Compare `error_signature` and `error_signature_v2` against the current failure's error signature hash(es) (from the `ERROR SIGNATURE` / `ERROR SIGNATURES` section). For legacy rows where both signature fields are empty or `null`, compare the historical reason and failure mechanism against the current failure.
+  - **Respect the human root-cause classification ONLY when an error signature (`error_signature` or `error_signature_v2`) matches the current failure, or — when signatures are absent on a legacy row — when the underlying failure mechanism matches.**
+  - If the historical override was recorded for a **different** error signature or an unrelated failure mechanism, do **not** defer to it: classify the current failure from fresh evidence and explicitly note why the prior override does not apply.
+  - **Distinguish direct human overrides (`is_carried_forward: false`) from carried-forward copies (`is_carried_forward: true`):** treat a direct override as the authoritative primary human decision, and recognize carried-forward rows as automated copies of an earlier override rather than fresh independent confirmations.
 - Record the current analysis's pattern with `classify_test_pattern` regardless. Pattern and root cause are independent axes.
-- If you disagree with a user's root-cause classification, note your disagreement in the analysis details only. Do not mark that test as reviewed; leave it for the user to review.
+- If you disagree with a matching human root-cause classification, note your disagreement in the analysis details only. Do not mark that test as reviewed; leave it for the user to review.
 
 ## Step 4: Check Job Statistics (MANDATORY — once per job)
 
