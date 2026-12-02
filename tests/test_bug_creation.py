@@ -251,7 +251,7 @@ class TestSearchGithubDuplicates:
                 ],
             },
         )
-        with patch("rootcoz.bug_creation.httpx.AsyncClient") as MockClient:
+        with patch("rootcoz.github_issues.httpx.AsyncClient") as MockClient:
             mock_client = AsyncMock()
             mock_client.get.return_value = mock_response
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -269,7 +269,7 @@ class TestSearchGithubDuplicates:
     async def test_returns_empty_on_error(self):
         from rootcoz.bug_creation import search_github_duplicates
 
-        with patch("rootcoz.bug_creation.httpx.AsyncClient") as MockClient:
+        with patch("rootcoz.github_issues.httpx.AsyncClient") as MockClient:
             mock_client = AsyncMock()
             mock_client.get.side_effect = httpx.RequestError("Connection refused")
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -298,7 +298,7 @@ class TestSearchGithubDuplicates:
         from rootcoz.bug_creation import search_github_duplicates
 
         mock_response = httpx.Response(200, json={"total_count": 0, "items": []})
-        with patch("rootcoz.bug_creation.httpx.AsyncClient") as MockClient:
+        with patch("rootcoz.github_issues.httpx.AsyncClient") as MockClient:
             mock_client = AsyncMock()
             mock_client.get.return_value = mock_response
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -324,7 +324,7 @@ class TestSearchGithubDuplicates:
         from rootcoz.bug_creation import search_github_duplicates
         from tests.conftest import capture_main_logs
 
-        with capture_main_logs(caplog, logging.WARNING, "rootcoz.bug_creation"):
+        with capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"):
             results = await search_github_duplicates(
                 title="Login fails",
                 repo_url="https://user:gh-secret@gitlab.com/org/repo?token=query-secret",  # pragma: allowlist secret
@@ -336,6 +336,80 @@ class TestSearchGithubDuplicates:
         assert "***" in logged
         assert "gh-secret" not in logged
         assert "query-secret" not in logged
+
+    async def test_enforces_256_char_limit_retries_and_logs_sanitized_error(
+        self, caplog
+    ):
+        """search_github_duplicates caps q<=256, retries short Retry-After, and logs sanitized 403 (#706)."""
+        import logging
+
+        from rootcoz.bug_creation import search_github_duplicates
+        from tests.conftest import capture_main_logs
+
+        req = httpx.Request("GET", "https://api.github.com/search/issues")
+        long_title = " ".join(f"failure_symptom_word_{i:02d}" for i in range(30))
+        resp_429 = httpx.Response(
+            429,
+            json={"message": "secondary rate limit"},
+            headers={"Retry-After": "1"},
+            request=req,
+        )
+        resp_200 = httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "number": 99,
+                        "title": "Matching issue",
+                        "html_url": "https://github.com/org/repo/issues/99",
+                        "state": "open",
+                    }
+                ]
+            },
+            request=req,
+        )
+        resp_403 = httpx.Response(
+            403,
+            json={"message": "secondary rate limit exceeded"},
+            headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},
+            request=req,
+        )
+
+        with (
+            capture_main_logs(caplog, logging.WARNING, "rootcoz.github_issues"),
+            patch("rootcoz.github_issues.httpx.AsyncClient") as MockClient,
+            patch("rootcoz.github_issues.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=[resp_429, resp_200])
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            MockClient.return_value = mock_client
+
+            results = await search_github_duplicates(
+                title=long_title,
+                repo_url="https://github.com/org/repo",
+                github_token=_TEST_GITHUB_TOKEN,
+            )
+
+            assert len(results) == 1
+            assert results[0]["number"] == 99
+            sent_q = mock_client.get.call_args.kwargs["params"]["q"]
+            assert len(sent_q) <= 256
+            assert sent_q.endswith(" repo:org/repo is:issue")
+
+            mock_client.get = AsyncMock(return_value=resp_403)
+            empty = await search_github_duplicates(
+                title="short title",
+                repo_url="https://github.com/org/repo",
+                github_token=_TEST_GITHUB_TOKEN,
+            )
+            assert empty == []
+
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        assert "status=403" in logged
+        assert "retry-after=60" in logged
+        assert _TEST_GITHUB_TOKEN not in logged
 
 
 def _mock_request() -> httpx.Request:
