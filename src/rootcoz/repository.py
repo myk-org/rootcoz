@@ -440,6 +440,14 @@ _FILTER_UNSUPPORTED_PATTERNS: tuple[str, ...] = (
     "uploadpack.allowfilter",
 )
 
+_PROMISOR_POLICY_REFUSAL_PATTERNS: tuple[str, ...] = (
+    "does not allow request for unadvertised object",
+    "not our ref",
+    "remote did not send all necessary objects",
+    "does not support",
+    "filter",
+)
+
 _NON_FILTER_FALLBACK_LABELS = frozenset(
     {
         "Authentication failed",
@@ -464,12 +472,19 @@ def _is_explicit_filter_error(exc: GitCommandError) -> bool:
 
 
 def _is_promisor_fetch_fallback(exc: GitCommandError) -> bool:
-    """True when a promisor lazy-fetch failed for non-transport/non-auth reasons."""
+    """True only when a promisor lazy-fetch failed due to remote policy/capability refusal.
+
+    Uses a positive allowlist of protocol/policy refusal phrases rather than a
+    denylist of transport labels, so transient network blips (connection reset,
+    RPC failed, early EOF, HTTP 5xx) fail fast instead of triggering an
+    expensive unfiltered full-history re-clone against an unhealthy remote.
+    """
     stderr = (exc.stderr or "").lower()
-    return (
-        "promisor remote" in stderr
-        and clone_failure_reason(exc) not in _NON_FILTER_FALLBACK_LABELS
-    )
+    if "promisor remote" not in stderr:
+        return False
+    if clone_failure_reason(exc) in _NON_FILTER_FALLBACK_LABELS:
+        return False
+    return any(pattern in stderr for pattern in _PROMISOR_POLICY_REFUSAL_PATTERNS)
 
 
 def _is_partial_clone_fallback_error(exc: GitCommandError) -> bool:
@@ -478,12 +493,14 @@ def _is_partial_clone_fallback_error(exc: GitCommandError) -> bool:
 
 
 def _should_use_blobless_filter(depth: int | None) -> bool:
-    """Use ``--filter=blob:none`` only when multiple commits or full history are fetched.
+    """Use ``--filter=blob:none`` only for unbounded full-history clones (``depth is None``).
 
-    A ``depth=1`` clone has a single commit whose blobs are all needed immediately
-    for checkout; omitting ``--filter`` there avoids a second network round trip.
+    Bounded shallow clones (``depth >= 1``) intentionally fetch the requested
+    commit depth's blobs so both ``depth=1`` avoids an extra round trip and
+    raised ``analysis_clone_depth`` / ``chat_clone_depth`` values keep
+    ``git show`` / ``git log -p`` working offline after credential scrubbing.
     """
-    return depth is None or depth > 1
+    return depth is None
 
 
 def _git_clone(
@@ -811,8 +828,9 @@ def _clone_by_ref_type(
     impossible the ref is resolved via a blobless ``--no-checkout`` clone plus
     explicit checkout (falling back to an unfiltered clone if the remote rejects
     partial clones) so only the target commit's blobs are transferred. Branch and
-    tag refs use shallow clones, adding ``--filter=blob:none`` whenever
-    ``depth > 1`` or ``depth is None``.
+    tag refs use bounded shallow clones (keeping blobs for the requested depth so
+    offline history inspection works after credential scrubbing), adding
+    ``--filter=blob:none`` only when ``depth is None``.
 
     Args:
         repo_url: URL of the git repository to clone.

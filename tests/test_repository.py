@@ -1098,7 +1098,7 @@ class TestCloneShaFlow:
         mock_fetch.assert_called_once()
         assert mock_fetch.call_args[0] == (manager.temp_dirs[0], sha)
         assert mock_fetch.call_args[1]["depth"] == 50
-        assert mock_fetch.call_args[1]["filter_spec"] == "blob:none"
+        assert "filter_spec" not in mock_fetch.call_args[1]
         assert mock_fetch.call_args[1]["kill_after_timeout"] > 0
         assert mock_checkout.call_args[0] == (
             manager.temp_dirs[0],
@@ -2265,34 +2265,54 @@ class TestPartialCloneAndFallbacks:
         assert (target / "blob_5.txt").is_file()
         assert not (target / "blob_19.txt").exists()
 
-    def test_multi_commit_shallow_clone_uses_blobless_filter_and_fetches_head_blob_only(
+    def test_multi_commit_shallow_clone_keeps_blobs_for_offline_history_after_scrub(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """depth > 1 branch clone keeps commit depth while skipping historical blobs."""
+        """Bounded depth > 1 keeps blobs so git show/log -p work offline on scrubbed private repos."""
         _pin_protocol(monkeypatch, "2")
         fixture = self._make_distinct_blob_repo(tmp_path, count=20)
         target = tmp_path / "clone-depth-10"
 
         _clone_by_ref_type(fixture["url"], target, branch="main", depth=10)
+        # Simulate credential scrubbing removing remote access
+        _run_git(
+            target,
+            "remote",
+            "set-url",
+            "origin",
+            "https://offline.invalid/org/repo.git",
+        )
 
         assert _run_git(target, "rev-list", "--count", "HEAD") == "10"
-        assert self._blob_count(target) == 1
+        assert self._blob_count(target) == 10
         assert (target / "blob_19.txt").is_file()
+        # Historical commit diff/show works completely offline without promisor fetch
+        shown = _run_git(target, "show", "HEAD~5")
+        assert "payload-14-" in shown
 
-    def test_fetch_commit_by_id_depth_gt_1_uses_blobless_filter(
+    def test_fetch_commit_by_id_depth_none_uses_blobless_filter_and_bounded_keeps_blobs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Full-SHA by-id fetch with depth > 1 fetches only the target commit's blobs."""
+        """Full-SHA by-id fetch uses --filter=blob:none when depth=None, and keeps blobs when bounded."""
         _pin_protocol(monkeypatch, "2")
         fixture = self._make_distinct_blob_repo(tmp_path, count=20)
-        target = tmp_path / "fetch-depth-10"
 
-        _clone_by_ref_type(fixture["url"], target, branch=fixture["shas"][15], depth=10)
+        t_unbounded = tmp_path / "fetch-depth-none"
+        _clone_by_ref_type(
+            fixture["url"], t_unbounded, branch=fixture["shas"][15], depth=None
+        )
+        assert _run_git(t_unbounded, "rev-parse", "HEAD") == fixture["shas"][15]
+        assert self._blob_count(t_unbounded) == 1
+        assert (t_unbounded / "blob_15.txt").is_file()
 
-        assert _run_git(target, "rev-parse", "HEAD") == fixture["shas"][15]
-        assert _run_git(target, "rev-list", "--count", "HEAD") == "10"
-        assert self._blob_count(target) == 1
-        assert (target / "blob_15.txt").is_file()
+        t_bounded = tmp_path / "fetch-depth-10"
+        _clone_by_ref_type(
+            fixture["url"], t_bounded, branch=fixture["shas"][15], depth=10
+        )
+        assert _run_git(t_bounded, "rev-parse", "HEAD") == fixture["shas"][15]
+        assert _run_git(t_bounded, "rev-list", "--count", "HEAD") == "10"
+        assert self._blob_count(t_bounded) == 10
+        assert (t_bounded / "blob_15.txt").is_file()
 
     def test_depth_1_branch_and_sha_omit_filter_spec(self, tmp_path: Path) -> None:
         """depth=1 omits --filter=blob:none on both branch clone and full-SHA by-id fetch."""
@@ -2353,7 +2373,7 @@ class TestPartialCloneAndFallbacks:
         _run_git(fixture["bare"], "config", "uploadpack.allowAnySHA1InWant", "false")
 
         t_branch = tmp_path / "promisor-fail-branch"
-        _clone_by_ref_type(fixture["url"], t_branch, branch="main", depth=4)
+        _clone_by_ref_type(fixture["url"], t_branch, branch="main", depth=None)
         assert _run_git(t_branch, "rev-parse", "HEAD") == fixture["shas"][-1]
         assert (t_branch / "blob_7.txt").is_file()
 
@@ -2476,7 +2496,10 @@ class TestPartialCloneAndFallbacks:
                     GitCommandError(
                         "git checkout",
                         128,
-                        stderr="fatal: could not fetch 1234 from promisor remote",
+                        stderr=(
+                            "error: Server does not allow request for unadvertised object 1234\n"
+                            "fatal: could not fetch 1234 from promisor remote"
+                        ),
                     ),
                     None,
                 ],
@@ -2498,6 +2521,44 @@ class TestPartialCloneAndFallbacks:
         assert mock_checkout_ref.call_count == 2
         assert mock_checkout_ref.call_args_list[0][1]["ssl_no_verify"] is True
         assert mock_checkout_ref.call_args_list[1][1]["ssl_no_verify"] is True
+
+    @pytest.mark.parametrize(
+        "transport_stderr",
+        [
+            "error: RPC failed; curl 56 Recv failure: Connection reset by peer\nfatal: could not fetch abc from promisor remote",
+            "fatal: early EOF\nfatal: could not fetch abc from promisor remote",
+            "fatal: unable to access 'https://example.com/repo': Failed to connect to example.com port 443\nfatal: could not fetch abc from promisor remote",
+            "error: The requested URL returned error: 503\nfatal: could not fetch abc from promisor remote",
+        ],
+    )
+    def test_transient_network_error_during_promisor_fetch_fails_fast_without_full_reclone(
+        self, tmp_path: Path, transport_stderr: str
+    ) -> None:
+        """Transient network blips during promisor checkout must NOT trigger an unfiltered full-history re-clone."""
+        target = tmp_path / "repo"
+        target.mkdir()
+        short_sha = "abcdef123456"  # pragma: allowlist secret
+        with (
+            patch(
+                "rootcoz.repository._clone_with_ssl_retry",
+                return_value=False,
+            ) as mock_clone_retry,
+            patch(
+                "rootcoz.repository._checkout_ref",
+                side_effect=GitCommandError(
+                    "git checkout", 128, stderr=transport_stderr
+                ),
+            ),
+            pytest.raises(CloneRefUnavailableError),
+        ):
+            _clone_by_ref_type(
+                "https://example.com/org/repo.git",
+                target,
+                branch=short_sha,
+                depth=1,
+            )
+
+        assert mock_clone_retry.call_count == 1
 
     def test_git_checkout_runs_in_its_own_group_and_kills_grandchildren_on_timeout(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2637,7 +2698,7 @@ class TestPartialCloneAndFallbacks:
                 GitCommandError("git fetch", 128, stderr="fatal: invalid filter-spec"),
                 None,
             ]
-            ok = _fetch_commit_by_id(cred_url, target, sha, depth=10, deadline=None)
+            ok = _fetch_commit_by_id(cred_url, target, sha, depth=None, deadline=None)
 
         assert ok is True
         assert mock_fetch.call_count == 2
