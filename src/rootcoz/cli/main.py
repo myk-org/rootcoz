@@ -1002,7 +1002,12 @@ def dashboard(
     submitted_by: list[str] = _SUBMITTED_BY_OPTION,
     search: str = typer.Option("", "--search", "-s", help="Search job name or ID."),
     review_status: str = typer.Option(
-        "all", "--review-status", help="Filter: all, reviewed, not_reviewed."
+        "all",
+        "--review-status",
+        help=(
+            "Filter: all, reviewed (at least 1 saved review record), not_reviewed "
+            "(jobs with failures and no reviews yet; excludes 0-failure runs)."
+        ),
     ),
     analysis_state: str = typer.Option(
         "",
@@ -6713,7 +6718,10 @@ _REPORT_EXCLUDE_TAGS_OPTION = typer.Option(
 _REPORT_REVIEW_STATUS_OPTION = typer.Option(
     "",
     "--review-status",
-    help="Filter by review status: 'reviewed' or 'not_reviewed'.",
+    help=(
+        "Filter by review status: 'reviewed' (at least 1 saved review record) "
+        "or 'not_reviewed' (jobs with failures and no reviews yet; excludes 0-failure runs)."
+    ),
 )
 _REPORT_SUBMITTED_BY_OPTION = typer.Option(
     [], "--submitted-by", help="Filter by submitter (can repeat, substring match)."

@@ -1,83 +1,17 @@
 import { describe, it, expect } from 'vitest'
-import { parseReviewStatus, type ReviewStatusFilter } from '@/lib/review-status'
-
-/**
- * Tests for the review-status filter logic used in DashboardPage and ReportsPage.
- *
- * The filter works client-side using reviewed_count from the API:
- *   - "all"          → show every job
- *   - "reviewed"     → show only jobs where reviewed_count > 0
- *   - "not_reviewed" → show only jobs where reviewed_count === 0
- */
-
-interface MinimalJob {
-  job_id: string
-  reviewed_count: number
-}
-
-/** Mirrors the filter logic in DashboardPage's `filtered` useMemo. */
-function filterByReviewStatus(
-  jobs: MinimalJob[],
-  reviewStatus: ReviewStatusFilter,
-): MinimalJob[] {
-  return jobs.filter((j) => {
-    if (reviewStatus === 'reviewed' && j.reviewed_count === 0) return false
-    if (reviewStatus === 'not_reviewed' && j.reviewed_count > 0) return false
-    return true
-  })
-}
-
-const JOBS: MinimalJob[] = [
-  { job_id: '1', reviewed_count: 3 },
-  { job_id: '2', reviewed_count: 0 },
-  { job_id: '3', reviewed_count: 0 },
-  { job_id: '4', reviewed_count: 1 },
-  { job_id: '5', reviewed_count: 5 },
-  { job_id: '6', reviewed_count: 0 },
-  { job_id: '7', reviewed_count: 0 },
-]
+import {
+  parseReviewStatus,
+  REVIEW_STATUS_DESCRIPTIONS,
+  REVIEW_STATUS_OPTIONS,
+} from '@/lib/review-status'
 
 describe('DashboardReviewStatusFilter', () => {
-  describe('filterByReviewStatus', () => {
-    it('"all" returns every job', () => {
-      const result = filterByReviewStatus(JOBS, 'all')
-      expect(result).toHaveLength(JOBS.length)
-      expect(result.map((j) => j.job_id)).toEqual(['1', '2', '3', '4', '5', '6', '7'])
-    })
-
-    it('"reviewed" returns only jobs with reviewed_count > 0', () => {
-      const result = filterByReviewStatus(JOBS, 'reviewed')
-      expect(result).toHaveLength(3)
-      expect(result.every((j) => j.reviewed_count > 0)).toBe(true)
-      expect(result.map((j) => j.job_id)).toEqual(['1', '4', '5'])
-    })
-
-    it('"not_reviewed" returns only jobs with reviewed_count === 0', () => {
-      const result = filterByReviewStatus(JOBS, 'not_reviewed')
-      expect(result).toHaveLength(4)
-      expect(result.every((j) => j.reviewed_count === 0)).toBe(true)
-      expect(result.map((j) => j.job_id)).toEqual(['2', '3', '6', '7'])
-    })
-
-    it('"reviewed" returns empty when no jobs have reviews', () => {
-      const noReviews = JOBS.filter((j) => j.reviewed_count === 0)
-      const result = filterByReviewStatus(noReviews, 'reviewed')
-      expect(result).toHaveLength(0)
-    })
-
-    it('"not_reviewed" returns empty when all jobs have reviews', () => {
-      const allReviewed = [
-        { job_id: 'a', reviewed_count: 2 },
-        { job_id: 'b', reviewed_count: 1 },
-      ]
-      const result = filterByReviewStatus(allReviewed, 'not_reviewed')
-      expect(result).toHaveLength(0)
-    })
-
-    it('handles empty job list', () => {
-      expect(filterByReviewStatus([], 'all')).toHaveLength(0)
-      expect(filterByReviewStatus([], 'reviewed')).toHaveLength(0)
-      expect(filterByReviewStatus([], 'not_reviewed')).toHaveLength(0)
+  describe('REVIEW_STATUS_DESCRIPTIONS', () => {
+    it('defines a non-empty description for every review status option', () => {
+      for (const opt of REVIEW_STATUS_OPTIONS) {
+        expect(REVIEW_STATUS_DESCRIPTIONS[opt]).toBeTruthy()
+      }
+      expect(REVIEW_STATUS_DESCRIPTIONS.not_reviewed).toMatch(/0-failure/i)
     })
   })
 

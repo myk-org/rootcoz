@@ -432,6 +432,145 @@ class TestSQLPredicateCompilation:
             job_filters.build_test_result_predicate("passed", results_alias="r")
         ]
 
+    def test_review_status_predicate_join_promotion_dedup_and_validation(self) -> None:
+        assert job_filters.build_review_status_predicate("") == ""
+        assert job_filters.build_review_status_predicate("all") == ""
+
+        reviewed_pred = job_filters.build_review_status_predicate(
+            "reviewed", job_id_col="tc.job_id", results_alias="r_filter"
+        )
+        assert reviewed_pred == (
+            "EXISTS (SELECT 1 FROM failure_reviews fr_rs "
+            "WHERE fr_rs.job_id = tc.job_id AND fr_rs.reviewed = 1)"
+        )
+
+        not_reviewed_pred = job_filters.build_review_status_predicate(
+            "not_reviewed", job_id_col="tc.job_id", results_alias="r_filter"
+        )
+        expected_hf = job_filters.build_test_result_predicate(
+            "has_failures", results_alias="r_filter"
+        )
+        assert not_reviewed_pred == (
+            f"({expected_hf} AND NOT EXISTS (SELECT 1 FROM failure_reviews fr_rs "
+            "WHERE fr_rs.job_id = tc.job_id AND fr_rs.reviewed = 1))"
+        )
+
+        # Identifier validation runs BEFORE early return on empty/"all"
+        for bad_jid in ("", "1col", "r; DROP TABLE results", "r.a.b", "r.job_id\n"):
+            for status in ("", "all", "reviewed", "not_reviewed"):
+                with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                    job_filters.build_review_status_predicate(
+                        status, job_id_col=bad_jid
+                    )
+        for bad_alias in ("", "1r", "r.sub", "r; DROP TABLE results", "r\n"):
+            for status in ("", "all", "reviewed", "not_reviewed"):
+                with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                    job_filters.build_review_status_predicate(
+                        status, results_alias=bad_alias
+                    )
+
+        # optional_inner: not_reviewed joins results, reviewed does NOT
+        opt_not_rev = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(review_status="not_reviewed"),
+            job_name_col="tc.job_name",
+            job_id_col="tc.job_id",
+            results_alias="r_filter",
+            results_join_col="tc.job_id",
+            results_join_mode="optional_inner",
+        )
+        assert (
+            "JOIN results r_filter ON r_filter.job_id = tc.job_id"
+            in opt_not_rev.results_join
+        )
+        assert opt_not_rev.conditions == [not_reviewed_pred]
+
+        opt_rev = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(review_status="reviewed"),
+            job_name_col="tc.job_name",
+            job_id_col="tc.job_id",
+            results_alias="r_filter",
+            results_join_col="tc.job_id",
+            results_join_mode="optional_inner",
+        )
+        assert opt_rev.results_join == ""
+        assert opt_rev.conditions == [reviewed_pred]
+
+        # left_or_inner: not_reviewed promotes LEFT JOIN -> inner JOIN; reviewed keeps LEFT JOIN
+        issues_not_rev = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(review_status="not_reviewed"),
+            job_name_col="r.job_name",
+            job_id_col="c.job_id",
+            results_alias="r",
+            results_join_col="c.job_id",
+            results_join_mode="left_or_inner",
+        )
+        assert issues_not_rev.results_join.strip().startswith("JOIN results r")
+
+        issues_rev = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(review_status="reviewed"),
+            job_name_col="r.job_name",
+            job_id_col="c.job_id",
+            results_alias="r",
+            results_join_col="c.job_id",
+            results_join_mode="left_or_inner",
+        )
+        assert issues_rev.results_join.strip().startswith("LEFT JOIN results r")
+
+        # Deduplication: not_reviewed + has_failures emits ONLY review_clause (no duplicate)
+        deduped = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(
+                review_status="not_reviewed", test_result="has_failures"
+            ),
+            results_alias="r",
+        )
+        assert deduped.conditions == [
+            job_filters.build_review_status_predicate(
+                "not_reviewed", job_id_col="r.job_id", results_alias="r"
+            )
+        ]
+
+        # NOT deduplicated when combined with passed / no_failures
+        for tr in ("passed", "no_failures"):
+            combined = job_filters.compile_job_filter_sql(
+                job_filters.JobFilters(review_status="not_reviewed", test_result=tr),
+                results_alias="r",
+            )
+            assert len(combined.conditions) == 2
+            assert combined.conditions == [
+                job_filters.build_review_status_predicate(
+                    "not_reviewed", job_id_col="r.job_id", results_alias="r"
+                ),
+                job_filters.build_test_result_predicate(tr, results_alias="r"),
+            ]
+
+        # Direct JobFilters whitespace & "all" normalization without from_values()
+        ws_compiled = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(
+                review_status="  not_reviewed  ", test_result="  has_failures  "
+            ),
+            job_name_col="tc.job_name",
+            job_id_col="tc.job_id",
+            results_alias="r_filter",
+            results_join_col="tc.job_id",
+            results_join_mode="optional_inner",
+        )
+        assert (
+            "JOIN results r_filter ON r_filter.job_id = tc.job_id"
+            in ws_compiled.results_join
+        )
+        assert ws_compiled.conditions == [not_reviewed_pred]
+
+        all_compiled = job_filters.compile_job_filter_sql(
+            job_filters.JobFilters(review_status=" all ", test_result=" all "),
+            job_name_col="tc.job_name",
+            job_id_col="tc.job_id",
+            results_alias="r_filter",
+            results_join_col="tc.job_id",
+            results_join_mode="optional_inner",
+        )
+        assert all_compiled.results_join == ""
+        assert all_compiled.conditions == []
+
 
 # ─── HTTP + DB Parity Tests across Dashboard, Reports, and Presets ──────────
 
@@ -1966,3 +2105,399 @@ class TestTestResultFilterHTTPParity:
 
         clear_settings_cache()
         clear_db_settings_cache()
+
+
+class TestReviewStatusNotReviewed:
+    """Issue #695: review_status=not_reviewed excludes zero-failure runs and keeps index plans."""
+
+    def test_review_status_not_reviewed_excludes_zero_failure_jobs(
+        self, temp_db_path: Path
+    ) -> None:
+        from rootcoz.config import clear_db_settings_cache, clear_settings_cache
+
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "ADMIN_KEY": _ADMIN_KEY,
+            "ROOTCOZ_ENCRYPTION_KEY": "test-encryption-key-for-hmac",  # pragma: allowlist secret
+            "SECURE_COOKIES": "false",
+            "DB_PATH": str(temp_db_path),
+            "REQUIRE_APPROVAL": "false",
+        }
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                # 1-3: Completed zero-failure runs
+                await storage.save_result(
+                    "all-passed-skipped",
+                    status="completed",
+                    result={
+                        "job_name": "job-all-passed-skipped",
+                        "build_number": 1,
+                        "passed_count": 5,
+                        "skipped_count": 2,
+                        "failures": [],
+                    },
+                )
+                await storage.save_result(
+                    "skipped-only",
+                    status="completed",
+                    result={
+                        "job_name": "job-skipped-only",
+                        "build_number": 2,
+                        "passed_count": 0,
+                        "skipped_count": 4,
+                        "failures": [],
+                    },
+                )
+                await storage.save_result(
+                    "zero-tests",
+                    status="completed",
+                    result={
+                        "job_name": "job-zero-tests",
+                        "build_number": 3,
+                        "passed_count": 0,
+                        "skipped_count": 0,
+                        "failures": [],
+                    },
+                )
+                # 7-12: Failing runs across shapes and review states
+                await storage.save_result(
+                    "unreviewed-top-fail",
+                    status="completed",
+                    result={
+                        "job_name": "job-unreviewed-top-fail",
+                        "build_number": 7,
+                        "passed_count": 3,
+                        "failures": [{"test_name": "test_top"}],
+                    },
+                )
+                await storage.save_result(
+                    "unreviewed-child-fail",
+                    status="completed",
+                    result={
+                        "job_name": "job-unreviewed-child-fail",
+                        "build_number": 8,
+                        "passed_count": 0,
+                        "failures": [],
+                        "child_job_analyses": [
+                            {
+                                "job_name": "child-1",
+                                "failures": [],
+                                "failed_children": [
+                                    {
+                                        "job_name": "grandchild-1",
+                                        "failures": [{"test_name": "test_nested"}],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+                await storage.save_result(
+                    "failed-with-fail",
+                    status="failed",
+                    result={
+                        "job_name": "job-failed-with-fail",
+                        "build_number": 9,
+                        "failures": [{"test_name": "test_failed_run"}],
+                    },
+                )
+                await storage.save_result(
+                    "submitted-with-fail",
+                    status="completed",
+                    result={
+                        "job_name": "job-submitted-with-fail",
+                        "build_number": 10,
+                        "analysis_state": "submitted",
+                        "failures": [{"test_name": "test_submitted"}],
+                    },
+                )
+                await storage.save_result(
+                    "reviewed-fail",
+                    status="completed",
+                    result={
+                        "job_name": "job-reviewed-fail",
+                        "build_number": 11,
+                        "failures": [{"test_name": "test_reviewed"}],
+                    },
+                )
+                await storage.save_result(
+                    "unmarked-fail",
+                    status="completed",
+                    result={
+                        "job_name": "job-unmarked-fail",
+                        "build_number": 12,
+                        "failures": [{"test_name": "test_unmarked"}],
+                    },
+                )
+
+                pending_blob_fail = storage._encode_result_text(
+                    json.dumps(
+                        {
+                            "job_name": "job-v2-blob-fail",
+                            "build_number": 14,
+                            "failures": [{"test_name": "test_v2_fail"}],
+                            "pad": "x" * 2048,
+                        }
+                    )
+                )
+                pending_blob_pass = storage._encode_result_text(
+                    json.dumps(
+                        {
+                            "job_name": "job-v2-blob-pass",
+                            "build_number": 15,
+                            "passed_count": 4,
+                            "failures": [],
+                            "pad": "y" * 2048,
+                        }
+                    )
+                )
+                assert isinstance(pending_blob_fail, bytes)
+                assert isinstance(pending_blob_pass, bytes)
+
+                async with storage._connect_db() as db:
+                    # 4-6: NULL payload pending/running/failed rows
+                    for jid, st in (
+                        ("null-pending", "pending"),
+                        ("null-running", "running"),
+                        ("null-failed", "failed"),
+                    ):
+                        await db.execute(
+                            "INSERT INTO results (job_id, job_name, status, result_json,"
+                            " failure_count, passed_count, denorm_version)"
+                            " VALUES (?, ?, ?, NULL, 0, 0, ?)",
+                            (jid, f"job-{jid}", st, storage._RESULTS_DENORM_VERSION),
+                        )
+
+                    # Review rows: reviewed=1 for reviewed-fail, reviewed=0 for unmarked-fail
+                    await db.execute(
+                        "INSERT INTO failure_reviews (job_id, test_name, reviewed, username)"
+                        " VALUES ('reviewed-fail', 'test_reviewed', 1, 'reviewer')"
+                    )
+                    await db.execute(
+                        "INSERT INTO failure_reviews (job_id, test_name, reviewed, username)"
+                        " VALUES ('unmarked-fail', 'test_unmarked', 0, 'reviewer')"
+                    )
+
+                    # 13: Inline TEXT 0-failure row with stale failure_history
+                    await db.execute(
+                        "INSERT INTO results (job_id, job_name, status, result_json,"
+                        " failure_count, passed_count, denorm_version)"
+                        " VALUES ('text-zero-stale-fh', 'job-text-zero', 'completed', ?, 0, 0, 2)",
+                        (
+                            json.dumps(
+                                {
+                                    "job_name": "job-text-zero",
+                                    "failures": [],
+                                    "child_job_analyses": [],
+                                    "passed_count": 3,
+                                }
+                            ),
+                        ),
+                    )
+                    await db.execute(
+                        "INSERT INTO failure_history (job_id, job_name, build_number, test_name)"
+                        " VALUES ('text-zero-stale-fh', 'job-text-zero', 13, 'stale_old_test')"
+                    )
+
+                    # 14-15: Legacy v2 BLOB failing vs passing
+                    await db.execute(
+                        "INSERT INTO results (job_id, job_name, status, result_json,"
+                        " failure_count, passed_count, denorm_version)"
+                        " VALUES ('pending-v2-blob-fail', 'job-v2-blob-fail', 'completed', ?, 0, 0, 2)",
+                        (pending_blob_fail,),
+                    )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('pending-v2-blob-fail', 'test_v2_fail', 'failed')"
+                    )
+                    await db.execute(
+                        "INSERT INTO results (job_id, job_name, status, result_json,"
+                        " failure_count, passed_count, denorm_version)"
+                        " VALUES ('pending-v2-blob-pass', 'job-v2-blob-pass', 'completed', ?, 0, 0, 2)",
+                        (pending_blob_pass,),
+                    )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('pending-v2-blob-pass', 'test_v2_pass', 'passed')"
+                    )
+                    await db.commit()
+
+        with (
+            patch.object(storage, "DB_PATH", temp_db_path),
+            patch.dict(os.environ, env, clear=True),
+        ):
+            clear_settings_cache()
+            clear_db_settings_cache()
+            from rootcoz.main import app
+
+            with TestClient(app, headers=_ADMIN_HEADERS) as client:
+                # Seed after lifespan startup so pending/running rows stay intact
+                asyncio.run(_seed())
+
+                expected_not_reviewed = {
+                    "unreviewed-top-fail",
+                    "unreviewed-child-fail",
+                    "failed-with-fail",
+                    "submitted-with-fail",
+                    "unmarked-fail",
+                    "pending-v2-blob-fail",
+                }
+
+                # not_reviewed excludes all 0-failure runs (and reviewed runs)
+                resp_nr = client.get(
+                    "/api/dashboard/filtered",
+                    params={"review_status": "not_reviewed"},
+                )
+                assert resp_nr.status_code == 200, resp_nr.text
+                assert resp_nr.json()["total"] == len(expected_not_reviewed)
+                assert {
+                    j["job_id"] for j in resp_nr.json()["jobs"]
+                } == expected_not_reviewed
+
+                # Combined with passed / no_failures -> empty set
+                for tr in ("passed", "no_failures"):
+                    resp_empty = client.get(
+                        "/api/dashboard/filtered",
+                        params={"review_status": "not_reviewed", "test_result": tr},
+                    )
+                    assert resp_empty.status_code == 200, resp_empty.text
+                    assert resp_empty.json()["total"] == 0
+                    assert resp_empty.json()["jobs"] == []
+
+                # Combined with has_failures -> same unreviewed failing jobs
+                resp_hf = client.get(
+                    "/api/dashboard/filtered",
+                    params={
+                        "review_status": "not_reviewed",
+                        "test_result": "has_failures",
+                    },
+                )
+                assert resp_hf.status_code == 200, resp_hf.text
+                assert resp_hf.json()["total"] == len(expected_not_reviewed)
+                assert {
+                    j["job_id"] for j in resp_hf.json()["jobs"]
+                } == expected_not_reviewed
+
+                # reviewed still returns only reviewed-fail
+                resp_rev = client.get(
+                    "/api/dashboard/filtered",
+                    params={"review_status": "reviewed"},
+                )
+                assert resp_rev.status_code == 200, resp_rev.text
+                assert resp_rev.json()["total"] == 1
+                assert [j["job_id"] for j in resp_rev.json()["jobs"]] == [
+                    "reviewed-fail"
+                ]
+
+                # all returns all 15 rows
+                resp_all = client.get(
+                    "/api/dashboard/filtered",
+                    params={"review_status": "all"},
+                )
+                assert resp_all.status_code == 200, resp_all.text
+                assert resp_all.json()["total"] == 15
+
+                # invalid value returns 400
+                resp_bad = client.get(
+                    "/api/dashboard/filtered",
+                    params={"review_status": "bogus"},
+                )
+                assert resp_bad.status_code == 400
+
+        clear_settings_cache()
+        clear_db_settings_cache()
+
+    def test_review_status_not_reviewed_query_plans(self, temp_db_path: Path) -> None:
+        """EXPLAIN QUERY PLAN for not_reviewed avoids bare SCAN r pre- and post-ANALYZE."""
+
+        async def _check_plans() -> dict[tuple[str, str], list[str]]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                blob_payload = storage._encode_result_text(
+                    json.dumps({"job_name": "j", "failures": [], "pad": "x" * 2048})
+                )
+                assert isinstance(blob_payload, bytes)
+                async with storage._connect_db() as db:
+                    for idx in range(500):
+                        fc = 1 if idx % 10 == 0 else 0
+                        pc = 0 if fc else 5
+                        await db.execute(
+                            "INSERT INTO results"
+                            " (job_id, status, result_json, failure_count,"
+                            " passed_count, denorm_version)"
+                            " VALUES (?, 'completed', ?, ?, ?, ?)",
+                            (
+                                f"nr-plan-job-{idx}",
+                                blob_payload,
+                                fc,
+                                pc,
+                                storage._RESULTS_DENORM_VERSION,
+                            ),
+                        )
+                        if fc and idx % 20 == 0:
+                            await db.execute(
+                                "INSERT INTO failure_reviews"
+                                " (job_id, test_name, reviewed, username)"
+                                " VALUES (?, 'test_f', 1, 'rev')",
+                                (f"nr-plan-job-{idx}",),
+                            )
+                    # Add inline TEXT and pending v2 BLOB rows for realistic ANALYZE stats
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('nr-plan-text-0', 'completed', '{\"failures\": [{\"test_name\": \"t\"}]}', 1, 0, ?)",
+                        (storage._RESULTS_DENORM_VERSION,),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('nr-plan-pending-blob-0', 'completed', ?, 0, 0, 2)",
+                        (blob_payload,),
+                    )
+                    await db.commit()
+
+                    pred = job_filters.build_review_status_predicate("not_reviewed")
+                    plans: dict[tuple[str, str], list[str]] = {}
+                    for stage in ("pre_analyze", "post_analyze"):
+                        if stage == "post_analyze":
+                            await db.execute("ANALYZE")
+                        for qkind, sql in (
+                            (
+                                "count",
+                                f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM results r WHERE {pred}",
+                            ),
+                            (
+                                "page",
+                                f"EXPLAIN QUERY PLAN SELECT r.job_id FROM results r WHERE {pred} ORDER BY r.created_at DESC LIMIT 50",
+                            ),
+                        ):
+                            rows = await (await db.execute(sql)).fetchall()
+                            plans[(stage, qkind)] = [row["detail"] for row in rows]
+                    return plans
+
+        plans = asyncio.run(_check_plans())
+        for stage in ("pre_analyze", "post_analyze"):
+            count_lines = plans[(stage, "count")]
+            count_joined = "\n".join(count_lines)
+            ctx_count = (stage, "count", count_joined)
+            assert not any(line.strip() == "SCAN r" for line in count_lines), ctx_count
+            assert "MULTI-INDEX OR" in count_joined, ctx_count
+            assert "idx_results_test_counts" in count_joined, ctx_count
+            assert "idx_results_denorm_pending_v3" in count_joined, ctx_count
+            assert "idx_results_text_payload" in count_joined, ctx_count
+            assert "sqlite_autoindex_failure_reviews_1" in count_joined, ctx_count
+
+            page_lines = plans[(stage, "page")]
+            page_joined = "\n".join(page_lines)
+            ctx_page = (stage, "page", page_joined)
+            assert not any(line.strip() == "SCAN r" for line in page_lines), ctx_page
+            assert "sqlite_autoindex_failure_reviews_1" in page_joined, ctx_page
+            assert (
+                "MULTI-INDEX OR" in page_joined
+                or "SCAN r USING INDEX idx_results_created_at" in page_joined
+            ), ctx_page

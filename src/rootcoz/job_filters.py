@@ -541,19 +541,30 @@ def build_status_predicate(
 
 
 def build_review_status_predicate(
-    review_status: str, *, job_id_col: str = "r.job_id"
+    review_status: str,
+    *,
+    job_id_col: str = "r.job_id",
+    results_alias: str = "r",
 ) -> str:
-    """Compile review_status into an EXISTS / NOT EXISTS clause (or empty string)."""
+    """Compile review_status into an EXISTS / NOT EXISTS clause (or empty string).
+
+    ``not_reviewed`` requires at least one failure (via
+    :func:`build_test_result_predicate`) and zero reviewed failures so
+    zero-failure runs are excluded from the unreviewed queue.
+    """
+    jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+    alias = _validate_sql_identifier(results_alias, allow_qualified=False)
     normalized = normalize_review_status(review_status)
     if normalized == "reviewed":
         return (
             "EXISTS (SELECT 1 FROM failure_reviews fr_rs "
-            f"WHERE fr_rs.job_id = {job_id_col} AND fr_rs.reviewed = 1)"
+            f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1)"
         )
     if normalized == "not_reviewed":
+        has_failures = build_test_result_predicate("has_failures", results_alias=alias)
         return (
-            "NOT EXISTS (SELECT 1 FROM failure_reviews fr_rs "
-            f"WHERE fr_rs.job_id = {job_id_col} AND fr_rs.reviewed = 1)"
+            f"({has_failures} AND NOT EXISTS (SELECT 1 FROM failure_reviews fr_rs "
+            f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1))"
         )
     return ""
 
@@ -764,6 +775,8 @@ def compile_job_filter_sql(
     params: list[Any] = []
 
     effective_statuses: Sequence[str] = filters.status or default_statuses
+    normalized_review_status = normalize_review_status(filters.review_status)
+    normalized_test_result = normalize_test_result(filters.test_result)
 
     # Determine whether any predicate requires reading columns from `results`.
     job_name_uses_results = job_name_col.startswith(f"{results_alias}.")
@@ -778,7 +791,8 @@ def compile_job_filter_sql(
         effective_statuses
         or filters.submitters
         or filters.analysis_state
-        or filters.test_result
+        or normalized_test_result
+        or normalized_review_status == "not_reviewed"
         or filters.search
     )
     needs_results_join = has_results_only_filters or (
@@ -856,7 +870,9 @@ def compile_job_filter_sql(
     )
 
     review_clause = build_review_status_predicate(
-        filters.review_status, job_id_col=job_id_col
+        normalized_review_status,
+        job_id_col=job_id_col,
+        results_alias=results_alias,
     )
     if review_clause:
         conditions.append(review_clause)
@@ -868,11 +884,16 @@ def compile_job_filter_sql(
         conditions.append(analysis_clause)
         params.extend(analysis_params)
 
-    test_result_clause = build_test_result_predicate(
-        filters.test_result, results_alias=results_alias
-    )
-    if test_result_clause:
-        conditions.append(test_result_clause)
+    # review_clause for not_reviewed already embeds has_failures verbatim; skip the duplicate.
+    if not (
+        normalized_review_status == "not_reviewed"
+        and normalized_test_result == "has_failures"
+    ):
+        test_result_clause = build_test_result_predicate(
+            normalized_test_result, results_alias=results_alias
+        )
+        if test_result_clause:
+            conditions.append(test_result_clause)
 
     if filters.submitters:
         sub_clause, sub_params = build_submitted_by_predicate(
