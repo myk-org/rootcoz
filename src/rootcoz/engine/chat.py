@@ -347,6 +347,13 @@ def _tool_get_failure_history(
     }
 
 
+_CLASSIFICATION_HISTORY_FIELDS_DOC = (
+    "Rows include created_by, error_signature (v1), error_signature_v2 "
+    "(nullable v2), and is_carried_forward (false = direct human override, "
+    "true = carried-forward copy)."
+)
+
+
 def _tool_get_classification_history(
     *,
     server_url: str,
@@ -454,8 +461,12 @@ def build_analysis_history_tools(
             auth_headers=auth_headers,
             description=(
                 "MANDATORY for every failed test. Prior classifications and "
-                f"created_by (user vs {AI_SYSTEM_USERNAME}). Never override "
-                "user classifications."
+                f"created_by (user vs {AI_SYSTEM_USERNAME}). "
+                f"{_CLASSIFICATION_HISTORY_FIELDS_DOC} "
+                "Respect a human root-cause override only when its error_signature "
+                "or error_signature_v2 (or failure mechanism on legacy rows) "
+                "matches the current failure; distinguish direct overrides from "
+                "carried-forward copies."
             ),
             query_params={"test_name": "{test_name}"},
         ),
@@ -894,7 +905,10 @@ def build_chat_custom_tools(
             auth_headers=auth_headers,
             description=(
                 "Get classification history for a test — who changed it, "
-                "when, from what to what"
+                "when, from what to what. "
+                f"{_CLASSIFICATION_HISTORY_FIELDS_DOC} "
+                "Use error_signature / error_signature_v2 to match overrides "
+                "against failure signatures."
             ),
             # test_name is required; omit optional {job_id} placeholder.
             query_params={"test_name": "{test_name}"},

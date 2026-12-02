@@ -178,6 +178,11 @@ class TestBuildAnalysisHistoryTools:
         from rootcoz.storage import AI_SYSTEM_USERNAME
 
         assert AI_SYSTEM_USERNAME in a_cls["description"]
+        for desc in (a_cls["description"], c_cls["description"]):
+            assert "error_signature" in desc
+            assert "error_signature_v2" in desc
+            assert "is_carried_forward" in desc
+        assert "Never override user classifications." not in a_cls["description"]
 
 
 class TestBuildChatCustomTools:
