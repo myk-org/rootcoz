@@ -1272,6 +1272,29 @@ def test_head_keyed_failed_marker_skips_rescan_on_unchanged_head_and_resets_on_n
     (repo / "untracked_fix.py").write_text("y = 1\n")
     assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
 
+    # Build-time _Limit failure records budget_limit, backs off 24h on unchanged
+    # budget/HEAD, and resets immediately when max_workspace_graph_bytes() rises.
+    c3 = _commit(repo, "c3")
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
+    monkeypatch.setattr(
+        graft,
+        "_run",
+        lambda argv, **k: (_ for _ in ()).throw(graft._Limit("workspace graph budget")),
+    )
+    limit_fail = graft.index_repositories(workspace, {"repo": repo})["repo"]
+    assert limit_fail["status"] == "failed"
+    assert limit_fail["truncated"] is True
+    failed_limit = json.loads(
+        (graft._root(workspace) / "repo" / "failed.json").read_text()
+    )
+    assert failed_limit["head"] == c3
+    assert failed_limit["budget_limit"] == 1000
+    assert failed_limit["retry_after"] > now + graft.FAILED_RETRY_SECONDS
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
 
 def test_repo_head_ignores_inherited_git_dir_and_symlinks_and_budget_withheld_validates(
     tmp_path, monkeypatch

@@ -410,6 +410,12 @@ def _marker_head_changed(
     return isinstance(current_head, str) and current_head != marker_head
 
 
+def _budget_limit_increased(payload: dict[str, Any]) -> bool:
+    """Whether the active workspace graph budget exceeds the marker's recorded limit."""
+    limit = payload.get("budget_limit")
+    return _is_number(limit) and max_workspace_graph_bytes() > limit
+
+
 def budget_marker_reason(
     destination: Path,
     *,
@@ -437,11 +443,7 @@ def budget_marker_reason(
     # A marker written before ``reason`` existed means the budget: that was
     # its only writer.
     reason = str(payload.get("reason") or "workspace graph budget")
-    if (
-        reason == "workspace graph budget"
-        and _is_number(payload.get("budget_limit"))
-        and max_workspace_graph_bytes() > payload["budget_limit"]
-    ):
+    if reason == "workspace graph budget" and _budget_limit_increased(payload):
         return None
     if _marker_head_changed(payload, repo, current_head=current_head, timeout=timeout):
         return None
@@ -860,8 +862,15 @@ def _index_one(
         if not destination.is_symlink():
             shutil.rmtree(destination, ignore_errors=True)
             try:
+                # Skip _source_stamp only when _sources() itself timed out on a
+                # known HEAD (avoids spending another MAX_SECONDS rescanning);
+                # other pre-manifest failures keep a stamp so uncommitted fixes
+                # still trigger immediate retry.
                 stamp = (
-                    _source_stamp(repo) if manifest is None and head is None else None
+                    _source_stamp(repo)
+                    if manifest is None
+                    and not (head is not None and isinstance(exc, TimeoutError))
+                    else None
                 )
             except OSError, ValueError, TimeoutError, subprocess.SubprocessError:
                 stamp = None  # Oversized listings still get a bounded retry.
@@ -877,6 +886,8 @@ def _index_one(
                 }
                 if head is not None:
                     failed_payload["head"] = head
+                if isinstance(exc, _Limit):
+                    failed_payload["budget_limit"] = max_workspace_graph_bytes()
                 (destination / "failed.json").write_text(json.dumps(failed_payload))
             except OSError:
                 pass  # Failure must not mask the original indexing outcome.
@@ -1325,7 +1336,9 @@ def roots_needing_index(
                 not isinstance(failed, dict)
                 or not _is_number(failed.get("retry_after"))
                 or time.time() >= failed["retry_after"]
-            ) or _marker_head_changed(failed, repo, timeout=head_timeout):
+                or _budget_limit_increased(failed)
+                or _marker_head_changed(failed, repo, timeout=head_timeout)
+            ):
                 result[name] = repo
             else:
                 try:
