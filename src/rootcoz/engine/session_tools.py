@@ -294,12 +294,16 @@ def graph_prompt_hint(tools: SessionTools) -> str:
 
 def _budget_withheld(workspace: Path, roots: dict[str, Path]) -> dict[str, str]:
     """Repos whose graph is withheld, mapped to the reason their marker names."""
-    from rootcoz.engine.graft import _root, budget_marker_reason
+    from rootcoz.engine.graft import _root, _valid_repo, budget_marker_reason
 
-    graph_root = _root(Path(workspace))
+    resolved_workspace = Path(workspace).resolve()
+    graph_root = _root(resolved_workspace)
     withheld: dict[str, str] = {}
-    for name in roots:
-        reason = budget_marker_reason(graph_root / name)
+    for name, repo in roots.items():
+        repo_path = Path(repo)
+        if not _valid_repo(resolved_workspace, name, repo_path):
+            continue
+        reason = budget_marker_reason(graph_root / name, repo=repo_path)
         if reason is not None:
             withheld[name] = reason
     return withheld

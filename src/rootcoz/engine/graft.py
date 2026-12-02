@@ -13,10 +13,10 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, TypeGuard
 
 from rootcoz import get_child_logger
 from rootcoz.temp_paths import (
@@ -39,8 +39,67 @@ BUILD_SECONDS = 120
 #: the build has outrun its bound, and the startup reclaim picks the graph up.
 GRAPH_LOCK_SECONDS = BUILD_SECONDS * 2
 FAILED_RETRY_SECONDS = 300
+#: Longer backoff for deterministic per-repo refusals (failed builds/scans and
+#: workspace-budget skips) while ``HEAD`` has not changed: avoids retrying an
+#: oversized or timing-out commit every 5 minutes while still recovering on a
+#: new commit, a raised workspace budget, or eventual expiry.
+UNCHANGED_HEAD_RETRY_SECONDS = 24 * 3600
+#: Tight bound for ``git rev-parse --verify HEAD`` and aggregate post-deadline
+#: head resolution across unreached repositories.
+HEAD_TIMEOUT_SECONDS = 2.0
 QUERY_SECONDS = 45
 MAX_OUTPUT = 1024 * 1024
+
+#: Vendored, dependency, cache, and build-output directories skipped before
+#: hashing and snapshotting. Aligns with ``@trailhq/trail-code``'s own
+#: ``SKIP_DIRS`` plus common virtualenv/cache directories so first-party source
+#: is indexed without spending scan time or disk budget on third-party trees.
+_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        "vendor",
+        "node_modules",
+        "bower_components",
+        "dist",
+        "build",
+        "_build",
+        "out",
+        "target",
+        "coverage",
+        "__pycache__",
+        "venv",
+        ".venv",
+        ".tox",
+        ".nox",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".trail",
+        ".graft",
+    }
+)
+_GIT_LS_FILES_ARGV: tuple[str, ...] = (
+    "git",
+    "ls-files",
+    "-co",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ".",
+    *(f":(glob,exclude)**/{directory}/**" for directory in sorted(_EXCLUDED_DIRS)),
+)
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_GIT_ENV_STRIP: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+)
+_UNSET = object()
 
 
 def max_workspace_graph_bytes() -> int:
@@ -123,13 +182,19 @@ def _bounded(
     disk: Path | None = None,
     max_output: int | None = -1,
     discard_output: bool = False,
+    env_extra: dict[str, str] | None = None,
+    env_strip: Sequence[str] = (),
 ) -> bytes:
     if max_output == -1:
         max_output = MAX_OUTPUT
+    env = {k: v for k, v in os.environ.items() if k not in env_strip}
+    env["DO_NOT_TRACK"] = "1"
+    if env_extra:
+        env.update(env_extra)
     process = subprocess.Popen(
         argv,
         cwd=cwd,
-        env={**os.environ, "DO_NOT_TRACK": "1"},
+        env=env,
         # A build narrates one line per file; nobody reads it, so it is discarded
         # rather than buffered (27k lines for a large clone).
         stdout=subprocess.DEVNULL if discard_output else subprocess.PIPE,
@@ -257,6 +322,11 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _remaining_timeout(deadline: float | None) -> float | None:
+    """Remaining seconds before *deadline*, clamped at zero, or ``None``."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 def _deadline_fired(deadline: float | None) -> bool:
     """Whether the index clock has run out.
 
@@ -268,10 +338,98 @@ def _deadline_fired(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
-def budget_marker_reason(destination: Path) -> str | None:
+def _is_excluded_path(relative: Path) -> bool:
+    """Whether any parent directory of *relative* is an excluded tree."""
+    return any(part in _EXCLUDED_DIRS for part in relative.parts[:-1])
+
+
+def _open_nofollow(path: str, flags: int) -> int:
+    """Open *path* without following symlinks or blocking on FIFOs."""
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def _is_number(value: Any) -> TypeGuard[int | float]:
+    """True for int/float marker values, explicitly rejecting JSON booleans."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _retry_seconds(head: str | None, *, long_backoff: bool) -> int:
+    return (
+        UNCHANGED_HEAD_RETRY_SECONDS
+        if (long_backoff and head is not None)
+        else FAILED_RETRY_SECONDS
+    )
+
+
+def _repo_head(repo: Path, *, timeout: float | None = None) -> str | None:
+    """Resolve *repo*'s ``HEAD`` commit SHA without walking outside *repo*."""
+    try:
+        if (
+            repo.is_symlink()
+            or not repo.is_dir()
+            or (repo / ".git").is_symlink()
+            or not (repo / ".git").exists()
+        ):
+            return None
+        effective = (
+            HEAD_TIMEOUT_SECONDS
+            if timeout is None
+            else min(HEAD_TIMEOUT_SECONDS, timeout)
+        )
+        if effective <= 0:
+            return None
+        raw = _bounded(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=repo,
+            timeout=effective,
+            max_output=256,
+            env_extra={"GIT_CEILING_DIRECTORIES": str(repo.resolve().parent)},
+            env_strip=_GIT_ENV_STRIP,
+        )
+        head = raw.decode("utf-8").strip()
+    except OSError, ValueError, TimeoutError, subprocess.SubprocessError:
+        return None
+    return head if _COMMIT_SHA_RE.fullmatch(head) else None
+
+
+def _marker_head_changed(
+    payload: dict[str, Any],
+    repo: Path | None,
+    *,
+    current_head: Any = _UNSET,
+    timeout: float | None = None,
+) -> bool:
+    """Whether *repo* has advanced to a different commit than *payload*'s ``head``."""
+    marker_head = payload.get("head")
+    if not isinstance(marker_head, str) or not marker_head:
+        return False
+    if current_head is _UNSET:
+        if repo is None:
+            return False
+        current_head = _repo_head(repo, timeout=timeout)
+    return isinstance(current_head, str) and current_head != marker_head
+
+
+def _budget_limit_increased(payload: dict[str, Any]) -> bool:
+    """Whether the active workspace graph budget exceeds the marker's recorded limit."""
+    limit = payload.get("budget_limit")
+    return _is_number(limit) and max_workspace_graph_bytes() > limit
+
+
+def budget_marker_reason(
+    destination: Path,
+    *,
+    repo: Path | None = None,
+    current_head: Any = _UNSET,
+    timeout: float | None = None,
+) -> str | None:
     """The reason of a live backoff marker under ``destination``, if any."""
     marker = destination / "budget.json"
-    if marker.is_symlink() or destination.is_symlink():
+    if (
+        marker.is_symlink()
+        or destination.is_symlink()
+        or destination.parent.is_symlink()
+    ):
         return None
     try:
         payload = json.loads(marker.read_text())
@@ -280,15 +438,26 @@ def budget_marker_reason(destination: Path) -> str | None:
     if not isinstance(payload, dict):
         return None
     retry_after = payload.get("retry_after")
-    if isinstance(retry_after, (int, float)) and time.time() < retry_after:
-        # A marker written before ``reason`` existed means the budget: that was
-        # its only writer.
-        return str(payload.get("reason") or "workspace graph budget")
-    return None
+    if not _is_number(retry_after) or time.time() >= retry_after:
+        return None
+    # A marker written before ``reason`` existed means the budget: that was
+    # its only writer.
+    reason = str(payload.get("reason") or "workspace graph budget")
+    if reason == "workspace graph budget" and _budget_limit_increased(payload):
+        return None
+    if _marker_head_changed(payload, repo, current_head=current_head, timeout=timeout):
+        return None
+    return reason
 
 
 def _write_budget_marker(
-    destination: Path, used: int, reason: str, *, guard_size: bool
+    destination: Path,
+    used: int,
+    reason: str,
+    *,
+    guard_size: bool,
+    head: str | None = None,
+    long_backoff: bool | None = None,
 ) -> None:
     """Write the one backoff marker every refusal shares.
 
@@ -303,13 +472,17 @@ def _write_budget_marker(
     previous = destination / "budget.json"
     if previous.is_symlink():
         return
-    marker = json.dumps(
-        {
-            "budget_used": used,
-            "retry_after": time.time() + FAILED_RETRY_SECONDS,
-            "reason": reason,
-        }
-    )
+    use_long = (reason != "deadline") if long_backoff is None else long_backoff
+    payload: dict[str, Any] = {
+        "budget_used": used,
+        "retry_after": time.time() + _retry_seconds(head, long_backoff=use_long),
+        "reason": reason,
+    }
+    if reason == "workspace graph budget":
+        payload["budget_limit"] = max_workspace_graph_bytes()
+    if head is not None:
+        payload["head"] = head
+    marker = json.dumps(payload)
     if guard_size:
         previous_size = (
             previous.stat().st_size
@@ -334,25 +507,22 @@ _HASH_CACHE: dict[tuple[str, int, int], str] = {}
 _HASH_CACHE_LIMIT = 200_000
 
 
-def _file_digest(source: Path, info: os.stat_result, deadline: float | None) -> str:
-    """Hash one file in chunks, never loading it whole into memory."""
+def _file_digest(
+    source: Path, info: os.stat_result, deadline: float | None, src: BinaryIO
+) -> str:
+    """Hash one already-opened regular file in chunks, never loading it whole."""
     key = (str(source), info.st_mtime_ns, info.st_size)
     cached = _HASH_CACHE.get(key)
     if cached is not None:
         return cached
     digest = hashlib.sha256()
-    with open(
-        source,
-        "rb",
-        opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
-    ) as src:
-        while True:
-            if deadline is not None:
-                _remaining(deadline)
-            chunk = src.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
+    while True:
+        if deadline is not None:
+            _remaining(deadline)
+        chunk = src.read(1024 * 1024)
+        if not chunk:
+            break
+        digest.update(chunk)
     value = digest.hexdigest()
     if len(_HASH_CACHE) >= _HASH_CACHE_LIMIT:
         _HASH_CACHE.clear()
@@ -406,7 +576,7 @@ def _iter_listed_paths(repo: Path, deadline: float | None) -> Iterator[Path]:
     """
     timeout = min(MAX_SECONDS, _remaining(deadline)) if deadline else MAX_SECONDS
     process = subprocess.Popen(
-        ["git", "ls-files", "-co", "--exclude-standard", "-z"],
+        list(_GIT_LS_FILES_ARGV),
         cwd=repo,
         env={**os.environ, "DO_NOT_TRACK": "1"},
         stdout=subprocess.PIPE,
@@ -421,9 +591,12 @@ def _iter_listed_paths(repo: Path, deadline: float | None) -> Iterator[Path]:
             deadline=deadline,
         ):
             try:
-                yield _relative(os.fsdecode(raw))
+                relative = _relative(os.fsdecode(raw))
             except ValueError:
                 continue
+            if _is_excluded_path(relative):
+                continue
+            yield relative
         if process.wait() != 0:
             raise subprocess.CalledProcessError(process.returncode, "git ls-files")
     finally:
@@ -445,15 +618,11 @@ def _sources(repo: Path, deadline: float | None = None) -> dict[str, str]:
         source = _safe_file(repo, relative)
         if source is None:
             continue
-        with open(
-            source,
-            "rb",
-            opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
-        ) as src:
+        with open(source, "rb", opener=_open_nofollow) as src:
             info = os.fstat(src.fileno())
             if not stat.S_ISREG(info.st_mode):
                 continue
-        result[str(relative)] = _file_digest(source, info, deadline)
+            result[str(relative)] = _file_digest(source, info, deadline, src)
     if deadline is not None:
         _remaining(deadline)
     return result
@@ -485,7 +654,7 @@ def _estimated_graph_bytes(
 def _source_stamp(repo: Path) -> str:
     """Cheap bounded change signal for sources too large to hash normally."""
     listing = _bounded(
-        ["git", "ls-files", "-co", "--exclude-standard", "-z"],
+        list(_GIT_LS_FILES_ARGV),
         cwd=repo,
         timeout=MAX_SECONDS,
     )
@@ -494,7 +663,10 @@ def _source_stamp(repo: Path) -> str:
         if not raw:
             continue
         try:
-            source = _safe_file(repo, _relative(os.fsdecode(raw)))
+            relative = _relative(os.fsdecode(raw))
+            if _is_excluded_path(relative):
+                continue
+            source = _safe_file(repo, relative)
             if source is not None:
                 info = source.stat()
                 digest.update(f"{info.st_size}:{info.st_mtime_ns}".encode())
@@ -547,7 +719,7 @@ def _index_one(
     root: Path,
     name: str,
     repo_value: Path,
-    reserve: Callable[[Path, int], str | None] | None = None,
+    reserve: Callable[..., str | None] | None = None,
     release: Callable[[Path], None] | None = None,
     deadline: float | None = None,
 ) -> dict[str, Any]:
@@ -556,6 +728,7 @@ def _index_one(
         return {"status": "skipped", "reason": "invalid repository"}
     destination = root / name
     manifest = None
+    head: str | None = None
     #: Whether this run began writing ``destination``. Only a partial build of
     #: our own may be dropped when the clock fires: the graph that was there
     #: before this run is not this run's to destroy.
@@ -565,18 +738,27 @@ def _index_one(
             return {"status": "failed", "reason": "invalid graph root"}
         if destination.is_symlink():
             return {"status": "failed", "reason": "invalid graph directory"}
+        head = _repo_head(repo, timeout=_remaining_timeout(deadline))
         manifest = _sources(repo, deadline)
         if not manifest:
             if destination.exists():
                 shutil.rmtree(destination)
             return {"status": "skipped", "reason": "no eligible files"}
         if manifest == _manifest(destination):
+            stale_marker = destination / "budget.json"
+            try:
+                if not stale_marker.is_symlink():
+                    stale_marker.unlink(missing_ok=True)
+            except OSError:
+                logger.warning(
+                    "graph indexing: could not remove stale marker in %s", destination
+                )
             return {"status": "unchanged", "files": len(manifest)}
         if (
             reserve is not None
             and (
                 refusal := reserve(
-                    destination, _estimated_graph_bytes(repo, manifest, deadline)
+                    destination, _estimated_graph_bytes(repo, manifest, deadline), head
                 )
             )
             is not None
@@ -599,13 +781,7 @@ def _index_one(
             target.parent.mkdir(parents=True, exist_ok=True)
             digest_hasher = hashlib.sha256()
             with (
-                open(
-                    source,
-                    "rb",
-                    opener=lambda p, flags: os.open(
-                        p, flags | os.O_NOFOLLOW | os.O_NONBLOCK
-                    ),
-                ) as src,
+                open(source, "rb", opener=_open_nofollow) as src,
                 open(target, "wb") as dst,
             ):
                 # Streamed, not read whole: a single large tracked binary used to
@@ -644,13 +820,17 @@ def _index_one(
         # never be rebuilt.
         with workspace_lock(_root(repo.parent)):
             workspace_used = _workspace_graph_size(_root(repo.parent))
-        if workspace_used > max_workspace_graph_bytes():
+        budget = max_workspace_graph_bytes()
+        if workspace_used > budget:
+            repo_used = _disk_size(destination, limit=0, reject_symlinks=False)
             shutil.rmtree(destination, ignore_errors=True)
             _write_budget_marker(
                 destination,
                 workspace_used,
                 "workspace graph budget",
                 guard_size=False,
+                head=head,
+                long_backoff=repo_used > budget,
             )
             return {"status": "skipped", "reason": "workspace graph budget"}
         return {"status": "indexed", "files": len(manifest), "bytes": total}
@@ -676,25 +856,39 @@ def _index_one(
                     _disk_size(destination, limit=0, reject_symlinks=False),
                     "deadline",
                     guard_size=True,
+                    head=head,
                 )
             return {"status": "skipped", "reason": "deadline"}
         if not destination.is_symlink():
             shutil.rmtree(destination, ignore_errors=True)
             try:
-                stamp = _source_stamp(repo) if manifest is None else None
+                # Skip _source_stamp only when _sources() itself timed out on a
+                # known HEAD (avoids spending another MAX_SECONDS rescanning);
+                # other pre-manifest failures keep a stamp so uncommitted fixes
+                # still trigger immediate retry.
+                stamp = (
+                    _source_stamp(repo)
+                    if manifest is None
+                    and not (head is not None and isinstance(exc, TimeoutError))
+                    else None
+                )
             except OSError, ValueError, TimeoutError, subprocess.SubprocessError:
                 stamp = None  # Oversized listings still get a bounded retry.
             try:
                 destination.mkdir(parents=True, exist_ok=True)
-                (destination / "failed.json").write_text(
-                    json.dumps(
-                        {
-                            "manifest": manifest,
-                            "stamp": stamp,
-                            "retry_after": time.time() + FAILED_RETRY_SECONDS,
-                        }
-                    )
-                )
+                failed_payload: dict[str, Any] = {
+                    "manifest": manifest,
+                    "stamp": stamp,
+                    "retry_after": time.time()
+                    + _retry_seconds(
+                        head, long_backoff=isinstance(exc, (TimeoutError, _Limit))
+                    ),
+                }
+                if head is not None:
+                    failed_payload["head"] = head
+                if isinstance(exc, _Limit) and str(exc) == "workspace graph budget":
+                    failed_payload["budget_limit"] = max_workspace_graph_bytes()
+                (destination / "failed.json").write_text(json.dumps(failed_payload))
             except OSError:
                 pass  # Failure must not mask the original indexing outcome.
         return {
@@ -728,7 +922,9 @@ def index_repositories(
     #: Destination -> the bytes it was admitted for, held until its build ends.
     reservations: dict[Path, int] = {}
 
-    def reserve(destination: Path, estimate: int) -> str | None:
+    def reserve(
+        destination: Path, estimate: int, head: str | None = None
+    ) -> str | None:
         """Admit a graph, or refuse it and name why (first reason wins).
 
         The reason is returned rather than re-derived: this is where both the
@@ -742,7 +938,9 @@ def index_repositories(
         with gate:
             used = _workspace_graph_size(root)
             if _deadline_fired(deadline):
-                _write_budget_marker(destination, used, "deadline", guard_size=True)
+                _write_budget_marker(
+                    destination, used, "deadline", guard_size=True, head=head
+                )
                 return "deadline"
             old = _disk_size(destination, limit=0) if destination.exists() else 0
             budget = max_workspace_graph_bytes()
@@ -759,8 +957,17 @@ def index_repositories(
             )
             if used - old + inflight + estimate >= budget:
                 # Persist a bounded skip, without overwriting an existing graph.
+                # Only a repository that exceeds the workspace budget on its own
+                # gets the long unchanged-HEAD backoff; a squeeze caused by
+                # sibling graphs or in-flight peer reservations keeps the short
+                # retry window so freed space is picked up promptly.
                 _write_budget_marker(
-                    destination, used, "workspace graph budget", guard_size=True
+                    destination,
+                    used,
+                    "workspace graph budget",
+                    guard_size=True,
+                    head=head,
+                    long_backoff=estimate >= budget,
                 )
                 return "workspace graph budget"
             reservations[destination] = estimate
@@ -1097,7 +1304,11 @@ def roots_needing_index(
                 if root.is_dir() and not root.is_symlink()
                 else None
             )
-            if budget_marker_reason(root / name) is not None:
+            head_timeout = _remaining_timeout(deadline)
+            if (
+                budget_marker_reason(root / name, repo=repo, timeout=head_timeout)
+                is not None
+            ):
                 # Respect the marker while it is live. It used to apply only when
                 # the *other* graphs already exceeded the budget, so a repo that
                 # itself pushed the workspace over was re-queued on every pass and
@@ -1123,8 +1334,10 @@ def roots_needing_index(
                     result[name] = repo  # Never expose a stale graph.
             elif (
                 not isinstance(failed, dict)
-                or not isinstance(failed.get("retry_after"), (int, float))
+                or not _is_number(failed.get("retry_after"))
                 or time.time() >= failed["retry_after"]
+                or _budget_limit_increased(failed)
+                or _marker_head_changed(failed, repo, timeout=head_timeout)
             ):
                 result[name] = repo
             else:
@@ -1151,15 +1364,25 @@ def _withhold_unreached(workspace: Path, pending: list[tuple[str, Path]]) -> Non
     """
     root = _root(workspace)
     used = _workspace_graph_size(root)
+    post_deadline = time.monotonic() + HEAD_TIMEOUT_SECONDS
     for name, repo in pending:
         destination = root / name
-        if not _valid_repo(workspace, name, Path(repo)):
+        repo_path = Path(repo)
+        if not _valid_repo(workspace, name, repo_path):
             continue
         if _manifest(destination) is not None:
             continue
-        if budget_marker_reason(destination) is not None:
+        current_head = _repo_head(
+            repo_path, timeout=max(0.0, post_deadline - time.monotonic())
+        )
+        if (
+            budget_marker_reason(destination, repo=repo_path, current_head=current_head)
+            is not None
+        ):
             continue
-        _write_budget_marker(destination, used, "deadline", guard_size=True)
+        _write_budget_marker(
+            destination, used, "deadline", guard_size=True, head=current_head
+        )
 
 
 def indexed_roots(workspace: Path, *, deadline: float | None = None) -> dict[str, Path]:
