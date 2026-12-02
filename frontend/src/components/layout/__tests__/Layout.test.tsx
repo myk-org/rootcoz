@@ -44,6 +44,10 @@ vi.mock('@/lib/useSSE', () => ({
 beforeEach(() => {
   localStorage.clear()
   mockAuth.isAdmin = false
+  mockAuth.isOperator = false
+  mockAuth.role = 'reviewer'
+  mockAuth.authenticated = true
+  mockAuth.loading = false
   mockUseSSE.mockClear()
 })
 
@@ -54,6 +58,7 @@ function renderLayout(pathname = '/') {
         <Route element={<Layout />}>
           <Route index element={<div data-testid="page-content">Dashboard Content</div>} />
           <Route path="/history" element={<div data-testid="page-content">History Content</div>} />
+          <Route path="/new-analysis" element={<div data-testid="new-analysis-page">New Analysis Content</div>} />
         </Route>
       </Routes>
     </MemoryRouter>,
@@ -127,5 +132,44 @@ describe('Layout', () => {
     // would keep the admin nav items mounted for every later test.
     renderLayout()
     expect(screen.queryByText('Users')).toBeNull()
+  })
+
+  it('navigates operator to /new-analysis when pasting a job URL in the layout', () => {
+    mockAuth.isOperator = true
+    mockAuth.role = 'operator'
+    renderLayout('/')
+
+    const event = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent
+    Object.defineProperty(event, 'clipboardData', {
+      value: {
+        getData: (type: string) =>
+          type === 'text/plain' ? 'https://jenkins.example.com/job/my-job/42/' : '',
+      },
+    })
+    act(() => {
+      window.dispatchEvent(event)
+    })
+
+    expect(screen.getByTestId('new-analysis-page')).toBeDefined()
+  })
+
+  it('ignores global job URL paste for a reviewer', () => {
+    mockAuth.isOperator = false
+    mockAuth.role = 'reviewer'
+    renderLayout('/')
+
+    const event = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent
+    Object.defineProperty(event, 'clipboardData', {
+      value: {
+        getData: (type: string) =>
+          type === 'text/plain' ? 'https://jenkins.example.com/job/my-job/42/' : '',
+      },
+    })
+    act(() => {
+      window.dispatchEvent(event)
+    })
+
+    expect(screen.queryByTestId('new-analysis-page')).toBeNull()
+    expect(screen.getByText('Dashboard Content')).toBeDefined()
   })
 })

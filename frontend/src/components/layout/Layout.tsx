@@ -3,10 +3,12 @@ import { Outlet, useLocation } from 'react-router-dom'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
 import { useAuth } from '@/lib/auth'
+import { useJobUrlPaste } from '@/lib/useJobUrlPaste'
 import { useSSE } from '@/lib/useSSE'
 import { useHasMoreBelow } from './useHasMoreBelow'
 
 export function Layout() {
+  useJobUrlPaste()
   const { username } = useAuth()
   const location = useLocation()
   const { ref: mainRef, hasMore } = useHasMoreBelow<HTMLElement>()
