@@ -14028,11 +14028,13 @@ async def _accumulate_breakdown_batch(
     """
     placeholders = ",".join("?" for _ in batch_job_ids)
 
-    # Stream all distinct canonical signatures per exact (job, test, child, build)
-    # and wildcard (job, test, child). Empty string "" is stored so an exact
-    # unsigned failure is distinguished from a missing failure_history row.
-    sigs_exact: dict[tuple[str, str, str, int], set[str]] = {}
-    sigs_wildcard: dict[tuple[str, str, str], set[str]] = {}
+    # Stream all distinct error-group keys per exact (job, test, child, build)
+    # and wildcard (job, test, child). Unsigned failures carry their own
+    # failure_history child_build_number so wildcard build-0 reviews keep
+    # distinct unsigned child builds as separate groups instead of collapsing
+    # them onto the review's build number.
+    groups_exact: dict[tuple[str, str, str, int], set[tuple[Any, ...]]] = {}
+    groups_wildcard: dict[tuple[str, str, str], set[tuple[Any, ...]]] = {}
     sig_hash_to_groups: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
     fh_cursor = await db.execute(
         f"""
@@ -14052,23 +14054,34 @@ async def _accumulate_breakdown_batch(
         async for fh_row in fh_cursor:
             sig = resolve_signature(fh_row)
             fh_job_id = fh_row["job_id"]
+            fh_test_name = fh_row["test_name"]
+            fh_child_job = fh_row["child_job_name"]
+            fh_child_build = fh_row["child_build_number"]
             if sig:
-                sig_gk: tuple[Any, ...] = ("sig", fh_job_id, sig)
+                fh_gk: tuple[Any, ...] = ("sig", fh_job_id, sig)
                 for h in signature_hashes(fh_row):
-                    sig_hash_to_groups.setdefault((fh_job_id, h), set()).add(sig_gk)
+                    sig_hash_to_groups.setdefault((fh_job_id, h), set()).add(fh_gk)
+            else:
+                fh_gk = (
+                    "test",
+                    fh_job_id,
+                    fh_child_job,
+                    fh_child_build,
+                    fh_test_name,
+                )
             exact_k = (
                 fh_job_id,
-                fh_row["test_name"],
-                fh_row["child_job_name"],
-                fh_row["child_build_number"],
+                fh_test_name,
+                fh_child_job,
+                fh_child_build,
             )
             wild_k = (
                 fh_job_id,
-                fh_row["test_name"],
-                fh_row["child_job_name"],
+                fh_test_name,
+                fh_child_job,
             )
-            sigs_exact.setdefault(exact_k, set()).add(sig)
-            sigs_wildcard.setdefault(wild_k, set()).add(sig)
+            groups_exact.setdefault(exact_k, set()).add(fh_gk)
+            groups_wildcard.setdefault(wild_k, set()).add(fh_gk)
     finally:
         await fh_cursor.close()
 
@@ -14076,21 +14089,17 @@ async def _accumulate_breakdown_batch(
     batch_reviewed_groups: set[tuple[Any, ...]] = set()
     for hr_key in batch_human_rows:
         job_id, test_name, child_job_name, child_build_number = hr_key
-        if hr_key in sigs_exact:
-            sigs = sigs_exact[hr_key]
+        if hr_key in groups_exact:
+            group_keys: set[tuple[Any, ...]] = set(groups_exact[hr_key])
         elif (
             child_build_number == 0
-            and (job_id, test_name, child_job_name) in sigs_wildcard
+            and (job_id, test_name, child_job_name) in groups_wildcard
         ):
-            sigs = sigs_wildcard[(job_id, test_name, child_job_name)]
+            group_keys = set(groups_wildcard[(job_id, test_name, child_job_name)])
         else:
-            sigs = {""}
-        group_keys: set[tuple[Any, ...]] = {
-            ("sig", job_id, s)
-            if s
-            else ("test", job_id, child_job_name, child_build_number, test_name)
-            for s in sigs
-        }
+            group_keys = {
+                ("test", job_id, child_job_name, child_build_number, test_name)
+            }
         human_groups_by_key[hr_key] = group_keys
         batch_reviewed_groups.update(group_keys)
 
@@ -14169,7 +14178,17 @@ async def _accumulate_breakdown_batch(
                 else:
                     target_groups = tuple(sorted(hr_groups))
             else:
-                target_groups = tuple(sorted(hr_groups))
+                tc_fallback_gk: tuple[Any, ...] = (
+                    "test",
+                    job_id,
+                    tc_row["job_name"],
+                    tc_row["child_build_number"],
+                    tc_row["test_name"],
+                )
+                if tc_fallback_gk in hr_groups:
+                    target_groups = (tc_fallback_gk,)
+                else:
+                    target_groups = tuple(sorted(hr_groups))
 
             orig_cls = tc_row["original_classification"]
             new_cls = tc_row["classification"]

@@ -1468,6 +1468,57 @@ class TestReportOverrides:
             assert not any("failure_history" in s for s in traced_sql)
             assert not any("test_classifications" in s for s in traced_sql)
 
+    @pytest.mark.asyncio
+    async def test_wildcard_review_preserves_distinct_unsigned_child_builds(
+        self, setup_test_db: Path
+    ):
+        """A build-0 wildcard review covering two unsigned child builds counts two groups.
+
+        Overriding only one unsigned child build must mark only that build's
+        fallback group as overridden without collapsing both builds together.
+        """
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-wild-unsigned",
+                jenkins_url="https://jenkins.example.com/job/pipe/1/",
+                status="completed",
+                result={"job_name": "pipe-job", "build_number": 1, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                for child_build in (7, 8):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, classification,
+                            child_job_name, child_build_number)
+                           VALUES ('job-wild-unsigned', 'pipe-job', 1, 'test_dup',
+                                   'err', '', 'CODE ISSUE', 'child-a', ?)""",
+                        (child_build,),
+                    )
+                # Wildcard build-0 human review covering both child builds 7 and 8
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-wild-unsigned', 'test_dup', 'child-a', 0, 1, 'alice')"""
+                )
+                # Override only child build 7 (unsigned)
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, parent_job_name, classification,
+                        original_classification, created_by, job_id,
+                        child_build_number, visible, is_carried_forward)
+                       VALUES ('test_dup', 'child-a', 'pipe-job', 'PRODUCT BUG',
+                               'CODE ISSUE', 'alice', 'job-wild-unsigned', 7, 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 1
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 50.0
+
 
 class TestReportIssues:
     @pytest.mark.asyncio
