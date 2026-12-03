@@ -38,7 +38,7 @@ Choose `Total Failures` when you want summary counts, `Classification Overrides`
 > **Note:** If you leave the status filter empty, report summaries start with completed jobs only.
 
 5. Read the report detail that matches your question.
-In `Total Failures`, expand `Job Details` to compare jobs in the current slice. In `Classification Overrides`, expand a transition group such as `CODE ISSUE → PRODUCT BUG` to see which tests changed, on which axis (`Root Cause` or `Pattern`), and who changed them; in `Issues Created`, open the external issue link or the linked result to inspect the original analysis.
+In `Total Failures`, expand `Job Details` to compare jobs in the current slice. In `Classification Overrides`, check the summary cards above the transition groups for separate human-reviewed accuracy, error-group accuracy, and auto-reviewed counts, then expand a transition group such as `CODE ISSUE → PRODUCT BUG` to see which tests changed, on which axis (`Root Cause` or `Pattern`), and who changed them; in `Issues Created`, open the external issue link or the linked result to inspect the original analysis.
 
 When you find a specific result you want to confirm or correct, see [Reviewing and Classifying Failures](review-and-classify-failures.html) for details.
 

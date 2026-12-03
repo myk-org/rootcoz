@@ -3571,6 +3571,30 @@ class TestReports:
         result = client.report_classification_overrides()
         assert result["total"] == 3
 
+    def test_report_classification_overrides_returns_breakdown_fields(self):
+        expected = {
+            "total": 4,
+            "total_reviewed": 12,
+            "ai_correct": 8,
+            "ai_accuracy_pct": 66.7,
+            "human_reviewed": 7,
+            "auto_reviewed": 3,
+            "human_ai_accuracy_pct": 42.9,
+            "reviewed_groups": 4,
+            "overridden_groups": 1,
+            "group_accuracy_pct": 75.0,
+            "groups": [],
+            "details": [],
+        }
+
+        def handler(request):
+            assert "/api/reports/classification-overrides" in str(request.url)
+            return httpx.Response(200, json=expected)
+
+        client = _make_client(handler)
+        result = client.report_classification_overrides()
+        assert result == expected
+
     def test_report_issues_created(self):
         def handler(request):
             assert "/api/reports/issues-created" in str(request.url)

@@ -6891,6 +6891,26 @@ def reports_overrides(
         print_output(data, columns=[], as_json=True)
     else:
         typer.echo(f"Total overrides: {data['total']}")
+        if "human_reviewed" in data:
+            human_reviewed = data["human_reviewed"]
+            auto_reviewed = data.get("auto_reviewed", 0)
+            total_reviewed = data.get("total_reviewed", human_reviewed + auto_reviewed)
+            human_acc = data.get("human_ai_accuracy_pct", 0)
+            typer.echo(
+                f"Human reviewed: {human_reviewed} "
+                f"(auto-reviewed: {auto_reviewed}, total reviewed: {total_reviewed})"
+            )
+            typer.echo(f"Human AI accuracy: {human_acc}%")
+        if "reviewed_groups" in data:
+            reviewed_groups = data["reviewed_groups"]
+            overridden_groups = data.get("overridden_groups", 0)
+            group_correct = max(reviewed_groups - overridden_groups, 0)
+            group_acc = data.get("group_accuracy_pct", 0)
+            typer.echo(
+                f"Error-group accuracy: {group_acc}% "
+                f"({group_correct}/{reviewed_groups} groups correct, "
+                f"{overridden_groups} overridden)"
+            )
         for g in data.get("groups", []):
             typer.echo(f"  {g['from']} \u2192 {g['to']}: {g['count']}")
         if data.get("details"):

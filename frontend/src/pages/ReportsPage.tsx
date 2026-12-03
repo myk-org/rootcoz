@@ -69,6 +69,12 @@ interface OverridesData {
   total_reviewed: number
   ai_correct: number
   ai_accuracy_pct: number
+  human_reviewed?: number
+  auto_reviewed?: number
+  human_ai_accuracy_pct?: number
+  reviewed_groups?: number
+  overridden_groups?: number
+  group_accuracy_pct?: number
   groups: Array<{ from: string; to: string; count: number }>
   details: Array<{
     test_name: string
@@ -492,17 +498,58 @@ function OverridesReport({ data, search, expandedGroups, onToggleGroup, onExpand
 
   const allGroupKeys = useMemo(() => filteredGroups.map(g => `${g.from} → ${g.to}`), [filteredGroups])
 
+  const humanReviewed = data.human_reviewed ?? 0
+  const autoReviewed = data.auto_reviewed ?? 0
+  const humanAccuracyPct = data.human_ai_accuracy_pct ?? 0
+  const reviewedGroups = data.reviewed_groups ?? 0
+  const overriddenGroups = data.overridden_groups ?? 0
+  const groupAccuracyPct = data.group_accuracy_pct ?? 0
+  const groupCorrect = Math.max(reviewedGroups - overriddenGroups, 0)
+
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-4 gap-4">
-        <StatCard label="Total Reviewed" value={data.total_reviewed} />
-        <StatCard label="AI Correct" value={data.ai_correct} tone="text-signal-green" />
-        <StatCard label="Total Overrides" value={data.total} tone="text-signal-orange" />
+      <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
         <StatCard
-          label="AI Accuracy"
-          value={data.ai_accuracy_pct}
+          testId="stat-human-ai-accuracy"
+          label="Human AI Accuracy"
+          value={humanAccuracyPct}
           suffix="%"
-          tone={data.ai_accuracy_pct >= 80 ? 'text-signal-green' : data.ai_accuracy_pct >= 60 ? 'text-signal-orange' : 'text-signal-red'}
+          sublabel={`${humanReviewed} human-reviewed`}
+          tone={accuracyTone(humanAccuracyPct, humanReviewed)}
+        />
+        <StatCard
+          testId="stat-group-accuracy"
+          label="Error-Group Accuracy"
+          value={groupAccuracyPct}
+          suffix="%"
+          sublabel={`${groupCorrect}/${reviewedGroups} groups correct`}
+          tone={accuracyTone(groupAccuracyPct, reviewedGroups)}
+        />
+        <StatCard
+          testId="stat-total-overrides"
+          label="Total Overrides"
+          value={data.total}
+          sublabel={`${overriddenGroups} groups overridden`}
+          tone="text-signal-orange"
+        />
+        <StatCard
+          testId="stat-human-reviewed"
+          label="Human Reviewed"
+          value={humanReviewed}
+          sublabel={`${reviewedGroups} unique error groups`}
+        />
+        <StatCard
+          testId="stat-auto-reviewed"
+          label="Auto-Reviewed"
+          value={autoReviewed}
+          sublabel="Excluded from accuracy"
+          tone="text-text-secondary"
+        />
+        <StatCard
+          testId="stat-total-reviewed"
+          label="Total Reviewed"
+          value={data.total_reviewed}
+          sublabel="All reviews (incl. auto & submitted)"
         />
       </div>
 
@@ -672,11 +719,26 @@ function IssuesReport({ data, search }: { data: IssuesData; search: string }) {
   )
 }
 
-function StatCard({ label, value, suffix, tone }: { label: string; value: number; suffix?: string; tone?: string }) {
+function accuracyTone(pct: number, denominator: number): string {
+  if (denominator <= 0) return 'text-text-tertiary'
+  if (pct >= 80) return 'text-signal-green'
+  if (pct >= 60) return 'text-signal-orange'
+  return 'text-signal-red'
+}
+
+function StatCard({ label, value, suffix, sublabel, tone, testId }: {
+  label: string
+  value: number
+  suffix?: string
+  sublabel?: string
+  tone?: string
+  testId?: string
+}) {
   return (
-    <div className="rounded-lg border border-border-muted bg-surface-card p-4 text-center">
+    <div data-testid={testId} className="rounded-lg border border-border-muted bg-surface-card p-4 text-center">
       <p className="text-sm font-medium text-text-secondary">{label}</p>
       <p className={cn('mt-1 text-2xl font-bold font-mono', tone || 'text-text-primary')}>{value}{suffix}</p>
+      {sublabel && <p className="mt-1 text-xs text-text-tertiary">{sublabel}</p>}
     </div>
   )
 }
