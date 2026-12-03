@@ -37,6 +37,17 @@ def _sanitize_tracked_in_links(
     return sanitized
 
 
+class ReviewersUnavailable(RuntimeError):
+    """The reviewer table could not be read, so a gating write cannot be judged.
+
+    Distinct from :class:`ExporterPrerequisiteError` on purpose: the request
+    and the configuration are fine, the SERVER could not read what it needs.
+    Callers map this to HTTP 503 (retryable), never 422 (client's fault) —
+    the same split :class:`rootcoz.main.EffectiveClassificationsUnavailable`
+    makes for the classification-override table.
+    """
+
+
 @dataclass
 class ExportContext:
     """Shared metadata that any exporter needs to push results.
@@ -62,6 +73,29 @@ class ExportContext:
         job_metadata: Declared ``team``/``tier``/``version`` (plus labels) of
             the pushed job; empty when the job has no metadata row. Exporters
             never touch storage, so this is resolved by the push pipeline.
+        tags: Job-level tags from the root analysis result (preserved for child
+            pushes) used by exporters such as Greenwave for tag-regex
+            extraction.
+        subject_identifier: Artifact identifier (e.g. build NVR) for gating
+            waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER``
+            (HTTP 422 if unset/unresolved); explicit ``""`` fails validation
+            (HTTP 422).
+        waiver_comment: Human justification comment recorded with WaiverDB
+            waivers. ``None`` resolves via server defaults/job fallbacks;
+            explicit ``""`` fails validation (HTTP 422).
+        product_version: Product version (e.g. ``product-1.0``) for WaiverDB
+            waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION``
+            (HTTP 422 if unset/unresolved); explicit ``""`` fails validation
+            (HTTP 422).
+        testcase: Existing failed gating testcase name to waive in WaiverDB.
+            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` (HTTP 422 if
+            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
+        effective_classifications: Human classification overrides keyed by
+            ``(test_name, child_job_name, child_build_number)`` — the scope
+            keys ``storage.get_all_effective_classifications`` returns
+            (root scope uses ``("", 0)``).  Human overrides win over the
+            stored analysis; exporters that write gating records MUST
+            prefer these.
     """
 
     job_id: str
@@ -78,6 +112,19 @@ class ExportContext:
     reviewed_by: dict[str, str] = field(default_factory=dict)
     analysis_timestamp: int | None = None
     job_metadata: dict[str, Any] = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
+    subject_identifier: str | None = None
+    waiver_comment: str | None = None
+    product_version: str | None = None
+    testcase: str | None = None
+    effective_classifications: dict[tuple[str, str, int], str] = field(
+        default_factory=dict
+    )
+    #: True when the reviewer lookup FAILED (as opposed to finding nothing).
+    #: A reader that needs reviewer identity to decide a gating write must
+    #: refuse rather than read "unknown" as "no human review": the two are
+    #: indistinguishable in ``reviewed_by`` and only one is safe to act on.
+    reviews_unavailable: bool = False
 
     def __post_init__(self) -> None:
         """Strip embedded URL credentials from every exported URL field."""
@@ -102,6 +149,16 @@ class ExporterResult:
     details: dict[str, Any] = field(default_factory=dict)
 
 
+class ExporterPrerequisiteError(ValueError):
+    """A prerequisite for a gating write is missing.
+
+    Raised by exporters before performing writes to external gating
+    systems (e.g. Greenwave waivers) when a required identifier was not
+    supplied.  The push endpoint maps this to HTTP 422 so callers can
+    distinguish "missing input" from "bad input" (400).
+    """
+
+
 class Exporter(ABC):
     """Abstract base class for exporter plugins.
 
@@ -123,6 +180,21 @@ class Exporter(ABC):
     #: :class:`ExportContext`.  Subclasses that read
     #: :attr:`ExportContext.tracked_in_links` must set this to ``True``.
     needs_tracked_in_links: bool = False
+
+    #: Whether this exporter consumes human classification overrides
+    #: (``storage.get_all_effective_classifications``) when building the
+    #: :class:`ExportContext`.  Exporters that write gating records (e.g.
+    #: Greenwave) must set this to ``True`` so the overrides are fetched.
+    needs_effective_classifications: bool = False
+
+    #: Whether this exporter writes gating-relevant records whose subject
+    #: must identify a build/artifact (e.g. WaiverDB waivers under
+    #: ``subject_type=product-build``).  When ``True``, the exporter must not
+    #: be pushed from a context lacking an explicit
+    #: :attr:`ExportContext.subject_identifier`: the automatic push path
+    #: supplies none, and letting the exporter fall back to the CI
+    #: ``job_name`` would write a job name as the gating subject.
+    requires_subject_identifier: bool = False
 
     @property
     @abstractmethod

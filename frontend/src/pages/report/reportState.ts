@@ -3,11 +3,13 @@ import { reviewKey } from '@/lib/reviewKey'
 import { collectProviderIds, extractOriginalProviderIds, useProviderLabels } from '@/lib/providerCatalog'
 import type { SelectedGroup } from './failureUpdates'
 import { reconcileSelection, scopeKey } from './failureUpdates'
-import type { AnalysisResult, Capabilities, ChildJobAnalysis, FailureAnalysis, Comment, ReviewState, CommentsAndReviews, CommentEnrichment, AiModel, TrackedInEntry, PreviousAnalysis, JobMetadata } from '@/types'
+import type { AnalysisResult, Capabilities, ChildJobAnalysis, ExporterInfo, FailureAnalysis, Comment, ReviewState, CommentsAndReviews, CommentEnrichment, AiModel, TrackedInEntry, PreviousAnalysis, JobMetadata } from '@/types'
 
 export interface ReportState {
   result: AnalysisResult | null
   metadata: JobMetadata | null
+  childMetadata: Record<string, JobMetadata>
+  greenwaveTagVars: Record<string, string>
   graftEstimatedTokensSaved: number
   createdAt: string
   completedAt: string
@@ -25,13 +27,15 @@ export interface ReportState {
   capabilitiesLoaded: boolean
   githubIssuesEnabled: boolean
   jiraIssuesEnabled: boolean
-  reportportalAvailable: boolean
   reportportalProject: string
+  reportportalAvailable: boolean
   datadogAvailable: boolean
   /** Escape hatches allowing pushes of jobs with unreviewed failures
    *  (RP_ALLOW_UNREVIEWED_PUSH / DD_ALLOW_UNREVIEWED_PUSH server settings). */
   rpAllowUnreviewedPush: boolean
   ddAllowUnreviewedPush: boolean
+  /** Exporters advertised by the result's capabilities (e.g. greenwave). */
+  exporters: ExporterInfo[]
   serverJiraProjectKey: string
   aiModels: Record<string, AiModel[]>
   loading: boolean
@@ -51,7 +55,7 @@ export interface ReportState {
 }
 
 export type ReportAction =
-  | { type: 'SET_RESULT'; payload: { result: AnalysisResult; metadata?: JobMetadata | null; createdAt: string; completedAt: string; analysisStartedAt: string; graftEstimatedTokensSaved?: number; reanalyzedFromJobId?: string; originJobName?: string; reanalyzedToJobIds?: string[] } }
+  | { type: 'SET_RESULT'; payload: { result: AnalysisResult; metadata?: JobMetadata | null; childMetadata?: Record<string, JobMetadata>; greenwaveTagVars?: Record<string, string>; createdAt: string; completedAt: string; analysisStartedAt: string; graftEstimatedTokensSaved?: number; reanalyzedFromJobId?: string; originJobName?: string; reanalyzedToJobIds?: string[] } }
   | { type: 'SET_COMMENTS_AND_REVIEWS'; payload: CommentsAndReviews }
   | { type: 'ADD_COMMENT'; payload: Comment }
   | { type: 'REMOVE_COMMENT'; payload: number }
@@ -59,10 +63,11 @@ export type ReportAction =
   | { type: 'SET_CAPABILITIES'; payload: Capabilities | null }
   | { type: 'SET_GITHUB_ISSUES_ENABLED'; payload: boolean }
   | { type: 'SET_JIRA_ISSUES_ENABLED'; payload: boolean }
-  | { type: 'SET_REPORTPORTAL_AVAILABLE'; payload: boolean }
   | { type: 'SET_REPORTPORTAL_PROJECT'; payload: string }
+  | { type: 'SET_REPORTPORTAL_AVAILABLE'; payload: boolean }
   | { type: 'SET_DATADOG_AVAILABLE'; payload: boolean }
   | { type: 'SET_EXPORTER_ALLOW_UNREVIEWED'; payload: { reportportal: boolean; datadog: boolean } }
+  | { type: 'SET_EXPORTERS'; payload: ExporterInfo[] }
   | { type: 'SET_SERVER_JIRA_PROJECT_KEY'; payload: string }
   | { type: 'SET_AI_MODELS'; payload: Record<string, AiModel[]> }
   | { type: 'SET_ENRICHMENTS'; payload: Record<string, CommentEnrichment[]> }
@@ -102,6 +107,8 @@ export type ReportAction =
 export const initialState: ReportState = {
   result: null,
   metadata: null,
+  childMetadata: {},
+  greenwaveTagVars: {},
   graftEstimatedTokensSaved: 0,
   createdAt: '',
   completedAt: '',
@@ -116,11 +123,12 @@ export const initialState: ReportState = {
   capabilitiesLoaded: false,
   githubIssuesEnabled: false,
   jiraIssuesEnabled: false,
-  reportportalAvailable: false,
   reportportalProject: '',
+  reportportalAvailable: false,
   datadogAvailable: false,
   rpAllowUnreviewedPush: false,
   ddAllowUnreviewedPush: false,
+  exporters: [],
   serverJiraProjectKey: '',
   aiModels: {},
   loading: true,
@@ -169,7 +177,7 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       // The selection survives background SSE refreshes (progress, usage, abort),
       // reconciled against the refreshed result so removed or regrouped failures
       // cannot linger in the bulk bar or feed dead test names to a mutation.
-      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, selection: reconcileSelection(action.payload.result, state.selection), graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
+      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, childMetadata: action.payload.childMetadata ?? {}, greenwaveTagVars: action.payload.greenwaveTagVars ?? {}, selection: reconcileSelection(action.payload.result, state.selection), graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
     case 'SET_COMMENTS_AND_REVIEWS':
       return { ...state, comments: action.payload.comments, reviews: action.payload.reviews }
     case 'ADD_COMMENT':
@@ -184,14 +192,16 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       return { ...state, githubIssuesEnabled: action.payload }
     case 'SET_JIRA_ISSUES_ENABLED':
       return { ...state, jiraIssuesEnabled: action.payload }
-    case 'SET_REPORTPORTAL_AVAILABLE':
-      return { ...state, reportportalAvailable: action.payload }
     case 'SET_REPORTPORTAL_PROJECT':
       return { ...state, reportportalProject: action.payload }
+    case 'SET_REPORTPORTAL_AVAILABLE':
+      return { ...state, reportportalAvailable: action.payload }
     case 'SET_DATADOG_AVAILABLE':
       return { ...state, datadogAvailable: action.payload }
     case 'SET_EXPORTER_ALLOW_UNREVIEWED':
       return { ...state, rpAllowUnreviewedPush: action.payload.reportportal, ddAllowUnreviewedPush: action.payload.datadog }
+    case 'SET_EXPORTERS':
+      return { ...state, exporters: action.payload }
     case 'SET_SERVER_JIRA_PROJECT_KEY':
       return { ...state, serverJiraProjectKey: action.payload }
     case 'SET_AI_MODELS':
@@ -304,6 +314,14 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
   }
 }
 
+
+/** Whether a named exporter is present and enabled in the capabilities list.
+ *  `exporters[].enabled` mirrors the server's `_available_exporters()` (which
+ *  folds in PUBLIC_BASE_URL and push-content readiness), so a gate on it shows
+ *  the control only when a push can actually succeed. */
+export function exporterEnabled(exporters: ExporterInfo[], name: string): boolean {
+  return exporters.some((e) => e.name === name && e.enabled)
+}
 
 export const StateCtx = createContext<ReportState>(initialState)
 export const DispatchCtx = createContext<Dispatch<ReportAction>>(() => {})

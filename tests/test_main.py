@@ -1,11 +1,13 @@
 """Tests for FastAPI main application."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import os
 import socket
+import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext, suppress
@@ -25,6 +27,11 @@ from rootcoz import storage, temp_paths
 from rootcoz.auth.approval import (
     default_eligibility_check as _default_eligibility_check,
 )
+from rootcoz.auth.sso.base import (
+    OAuthTokenBundle,
+    decrypt_oauth_tokens,
+    encrypt_oauth_tokens,
+)
 from rootcoz.config import Settings, clear_settings_cache, get_settings
 from rootcoz.encryption import encrypt_sensitive_fields
 from rootcoz.engine.core import AnalysisIncompleteError
@@ -42,6 +49,8 @@ from tests.conftest import (
     admin_login,
     build_test_env,
     capture_main_logs,
+    fake_spnego_module,
+    fresh_spnego_record,
     make_app_client,
     make_test_client,
     principal_state,
@@ -17066,6 +17075,309 @@ class TestAdminSettingsEndpoints:
             assert db_setting_is_set("sso_device_poll_interval_seconds") is False
             assert db_setting_is_set("sso_device_code_ttl_seconds") is False
 
+    def test_put_settings_invalid_greenwave_url(self, test_client) -> None:
+        """PUT rejects an http ResultsDB URL once a credential mode is set.
+
+        http is tolerated only while the exporter is inert (no mode selected
+        — the mode is DB-only, so a startup with env config cannot have one)
+        or in the credential-less 'none' mode. Asserted here with a mode
+        selected, which is the case that would leak a token in clear text.
+        """
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "bearer",
+                    "greenwave_api_token": "a-token",  # pragma: allowlist secret
+                    "greenwave_url": "http://resultsdb.example.com",
+                }
+            },
+        )
+        assert response.status_code == 400
+        assert "GREENWAVE_URL" in response.json()["detail"]
+
+    def test_put_settings_rejects_http_oidc_token_url(self, test_client) -> None:
+        """The OIDC token endpoint carries the client secret — HTTPS only."""
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "oidc",
+                    "greenwave_oidc_token_url": "http://sso.example.com/token",
+                }
+            },
+        )
+        assert response.status_code == 400
+        assert "GREENWAVE_OIDC_TOKEN_URL" in response.json()["detail"]
+
+    def test_put_settings_greenwave_url_with_credentials_rejected(
+        self, test_client
+    ) -> None:
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_url": "https://user:pass@resultsdb.example.com",  # pragma: allowlist secret
+                }
+            },
+        )
+        assert response.status_code == 400
+        assert "GREENWAVE_URL" in response.json()["detail"]
+
+    def test_put_settings_malformed_greenwave_url(self, test_client) -> None:
+        response = test_client.put(
+            "/api/admin/settings",
+            json={"settings": {"greenwave_url": "not-a-url"}},
+        )
+        assert response.status_code == 400
+        assert "GREENWAVE_URL" in response.json()["detail"]
+
+    def test_put_settings_valid_greenwave_url_accepted(self, test_client) -> None:
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {"greenwave_url": "https://waiverdb.example.com/api/v1.0"}
+            },
+        )
+        assert response.status_code == 200
+        assert "greenwave_url" in response.json()["updated"]
+
+    def test_put_settings_invalid_greenwave_auth_mode(self, test_client) -> None:
+        """An unknown mode value is rejected with the accepted list."""
+        response = test_client.put(
+            "/api/admin/settings",
+            json={"settings": {"greenwave_auth_mode": "oauth"}},
+        )
+        assert response.status_code == 400
+        assert "greenwave_auth_mode" in response.json()["detail"]
+        assert "bearer" in response.json()["detail"]
+
+    def test_put_settings_mode_with_missing_fields_is_accepted(
+        self, test_client
+    ) -> None:
+        """An incomplete mode must be storable, or its fields are unreachable.
+
+        The Server Settings UI renders a mode's fields only once that mode is
+        persisted, so rejecting the switch dead-ends the admin: every mode
+        but the current one would be unselectable. Jira behaves the same way —
+        an incomplete method is allowed and the gap is reported by the
+        connection test and by the exporter availability instead.
+        """
+        response = test_client.put(
+            "/api/admin/settings",
+            json={"settings": {"greenwave_auth_mode": "bearer"}},
+        )
+        assert response.status_code == 200, response.text
+        # The exporter is disabled by the incomplete mode, never half-enabled.
+        with patch(
+            "rootcoz.main.get_settings",
+            return_value=Settings(
+                _env_file=None,
+                greenwave_auth_mode="bearer",
+                greenwave_url=None,
+            ),
+        ):
+            listing = test_client.get("/api/exporters")
+        assert listing.status_code == 200
+        greenwave = next(item for item in listing.json() if item["name"] == "greenwave")
+        assert greenwave["enabled"] is False
+
+    def test_greenwave_test_connection_names_missing_mode_fields(
+        self, test_client
+    ) -> None:
+        """The gap is reported where the admin can act on it: the test button."""
+        settings = Settings(
+            _env_file=None,
+            greenwave_auth_mode="bearer",
+            greenwave_url=None,
+        )
+        with patch("rootcoz.main.get_settings", return_value=settings):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is False
+        assert "greenwave_url" in data["message"]
+        assert "greenwave_api_token" in data["message"]
+
+    def test_put_settings_complete_mode_accepted(self, test_client) -> None:
+        """A mode saved together with all its fields is storable."""
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "bearer",
+                    "greenwave_url": "https://resultsdb.example.com",
+                    "greenwave_api_token": "rdb-token",  # pragma: allowlist secret
+                }
+            },
+        )
+        assert response.status_code == 200
+        assert "greenwave_auth_mode" in response.json()["updated"]
+
+    def test_put_settings_http_url_rejected_outside_none_mode(
+        self, test_client
+    ) -> None:
+        """Plain HTTP is storable only together with the none mode."""
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "bearer",
+                    "greenwave_url": "http://resultsdb.example.com",
+                }
+            },
+        )
+        assert response.status_code == 400
+        assert "GREENWAVE_URL" in response.json()["detail"]
+
+    def test_put_settings_http_url_accepted_with_none_mode(self, test_client) -> None:
+        """Plain HTTP is accepted in none mode only for loopback hosts."""
+        for loopback in ("http://127.0.0.1:8899", "http://localhost:8080"):
+            response = test_client.put(
+                "/api/admin/settings",
+                json={
+                    "settings": {
+                        "greenwave_auth_mode": "none",
+                        "greenwave_url": loopback,
+                    }
+                },
+            )
+            assert response.status_code == 200, loopback
+            assert "greenwave_auth_mode" in response.json()["updated"]
+
+            for mode in ("bearer", "sso"):
+                refused = test_client.put(
+                    "/api/admin/settings",
+                    json={
+                        "settings": {
+                            "greenwave_auth_mode": mode,
+                            "greenwave_url": loopback,
+                        }
+                    },
+                )
+                assert refused.status_code == 400, (mode, loopback)
+                assert "GREENWAVE_URL" in refused.json()["detail"]
+
+        remote = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "none",
+                    "greenwave_url": "http://waiverdb.example.com",
+                }
+            },
+        )
+        assert remote.status_code == 400
+        assert "GREENWAVE_URL" in remote.json()["detail"]
+
+    def test_put_settings_clearing_mode_accepts_inert_http_url(
+        self, test_client
+    ) -> None:
+        """An explicit CLEAR of the mode is judged on the cleared value.
+
+        Regression (Qodo 18): clearing ``greenwave_auth_mode`` in the same
+        batch as an http URL was validated against the OLD mode — so an
+        admin disabling the exporter and pointing it at a public plain-HTTP
+        ResultsDB in one save was wrongly rejected. The batch must be
+        judged on the effective PROPOSED values, not ``or``-fallbacks to
+        the pre-batch state.
+        """
+        put = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "bearer",
+                    "greenwave_url": "https://resultsdb.example.com",
+                    "greenwave_api_token": "rdb-token",  # pragma: allowlist secret
+                }
+            },
+        )
+        assert put.status_code == 200
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "",
+                    "greenwave_url": "http://127.0.0.1:8899",
+                }
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert "greenwave_auth_mode" in response.json()["updated"]
+
+    def test_put_settings_clearing_url_with_mode_pick_accepted(
+        self, test_client
+    ) -> None:
+        """A batch clearing the URL while picking a mode uses the new values.
+
+        Regression (Qodo 49): the cleared URL fell back to the pre-batch DB
+        value, so an admin replacing an old http URL (empty → reset) in the
+        same batch as the mode pick was refused over a URL the batch had
+        just removed. The genuinely-bad combination (credentials + http)
+        is still rejected — see test_put_settings_http_url_rejected_outside_none_mode.
+        """
+        put = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "none",
+                    "greenwave_url": "http://127.0.0.1:8899",
+                }
+            },
+        )
+        assert put.status_code == 200
+        response = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "bearer",
+                    "greenwave_url": "",
+                    "greenwave_api_token": "rdb-token",  # pragma: allowlist secret
+                }
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert "greenwave_auth_mode" in response.json()["updated"]
+
+    def test_put_settings_clearing_mode_field_disables_the_exporter(
+        self, test_client
+    ) -> None:
+        """Resetting a required field is allowed and leaves the exporter off.
+
+        Clearing a credential must be storable — an admin needs to be able to
+        remove one, and a save is never blocked on completeness (Jira behaves
+        the same way). The exporter goes disabled, so the incomplete state can
+        never be used by a push.
+        """
+        put = test_client.put(
+            "/api/admin/settings",
+            json={
+                "settings": {
+                    "greenwave_auth_mode": "bearer",
+                    "greenwave_url": "https://resultsdb.example.com",
+                    "greenwave_api_token": "rdb-token",  # pragma: allowlist secret
+                }
+            },
+        )
+        assert put.status_code == 200
+        response = test_client.put(
+            "/api/admin/settings",
+            json={"settings": {"greenwave_api_token": ""}},
+        )
+        assert response.status_code == 200, response.text
+
+        with patch(
+            "rootcoz.main.get_settings",
+            return_value=Settings(
+                _env_file=None,
+                greenwave_auth_mode="bearer",
+                greenwave_url="https://resultsdb.example.com",
+            ),
+        ):
+            listing = test_client.get("/api/exporters")
+        greenwave = next(item for item in listing.json() if item["name"] == "greenwave")
+        assert greenwave["enabled"] is False
+
     def test_put_settings_prow_url_with_credentials_rejected(self, test_client) -> None:
         response = test_client.put(
             "/api/admin/settings",
@@ -17689,6 +18001,103 @@ class TestEnumeratedSettings:
         assert key.upper() in response.json()["detail"].upper()
         # Nothing was written — the import is validated before any DB write
         assert _settings_item(test_client, key)["source"] != "db"
+
+
+class TestAutoPushAutoReviewSettingValidation:
+    """Auto-push requires auto-review — enforced on the write path (#183).
+
+    The Settings model only warns about the inert combination (raising
+    there would wipe DB overrides via the get_settings() fallback), so
+    _validate_settings_updates — shared by PUT and settings import —
+    rejects it against the EFFECTIVE proposed values.
+    """
+
+    @staticmethod
+    async def _validate(env: dict[str, str], updates: dict[str, Any]) -> list[str]:
+        from rootcoz.settings_registry import (
+            validate_settings_updates as _validate_settings_updates,
+        )
+
+        with patch.dict(os.environ, env, clear=True):
+            return await _validate_settings_updates(updates)
+
+    async def test_rejects_turning_auto_review_off_while_auto_push_configured(
+        self,
+    ) -> None:
+        """Disabling auto-review while auto-push is configured is rejected."""
+        errors = await self._validate(
+            build_test_env(AUTO_PUSH_EXPORTERS="reportportal"),
+            {"enable_auto_review": "false"},
+        )
+        assert any(
+            "auto_push_exporters requires enable_auto_review" in e for e in errors
+        )
+
+    async def test_rejects_saving_auto_push_while_auto_review_off(self) -> None:
+        """Configuring auto-push while auto-review is off is rejected."""
+        errors = await self._validate(
+            build_test_env(ENABLE_AUTO_REVIEW="false"),
+            {"auto_push_exporters": "reportportal"},
+        )
+        assert any(
+            "auto_push_exporters requires enable_auto_review" in e for e in errors
+        )
+
+    async def test_uses_effective_settings_not_raw_env(self) -> None:
+        """A DB-configured auto-push is caught even when env has neither key."""
+        from rootcoz.config import update_db_settings_cache
+
+        update_db_settings_cache({"auto_push_exporters": "reportportal"})
+        try:
+            errors = await self._validate(
+                build_test_env(), {"enable_auto_review": "false"}
+            )
+        finally:
+            from rootcoz.config import remove_from_db_settings_cache
+
+            remove_from_db_settings_cache(["auto_push_exporters"])
+        assert any(
+            "auto_push_exporters requires enable_auto_review" in e for e in errors
+        )
+
+    async def test_unrelated_update_passes_on_invalid_preexisting_combination(
+        self,
+    ) -> None:
+        """A server already carrying the inert combination can still save.
+
+        The cross-field rule is scoped to updates that touch one of the
+        two keys — otherwise every unrelated batch (a Jenkins URL, a
+        token) would be rejected for a combination the admin is not
+        touching.
+        """
+        errors = await self._validate(
+            build_test_env(
+                AUTO_PUSH_EXPORTERS="reportportal", ENABLE_AUTO_REVIEW="false"
+            ),
+            {"jenkins_url": "https://jenkins.example.com"},
+        )
+        assert not errors
+
+    async def test_accepts_valid_combinations(self) -> None:
+        """Enabling auto-review, clearing auto-push, or neither — all fine."""
+        # Turning auto-review ON while auto-push is configured
+        errors = await self._validate(
+            build_test_env(AUTO_PUSH_EXPORTERS="reportportal"),
+            {"enable_auto_review": "true"},
+        )
+        assert not errors
+        # Clearing auto-push while auto-review is off
+        errors = await self._validate(
+            build_test_env(ENABLE_AUTO_REVIEW="false"),
+            {"auto_push_exporters": ""},
+        )
+        assert not errors
+        # Both keys in one update, resolving to a valid combination
+        errors = await self._validate(
+            build_test_env(),
+            {"auto_push_exporters": "reportportal", "enable_auto_review": "true"},
+        )
+        assert not errors
 
 
 class TestAdminSettingsExportImport:
@@ -19302,6 +19711,410 @@ class TestIntegrationConnectionEndpoints:
         assert data["ok"] is False
         assert "not listable" in data["message"]
 
+    @staticmethod
+    def _greenwave_transport_client(handler) -> Any:
+        """Patch target: real httpx.AsyncClient backed by a MockTransport.
+
+        Running the real client (instead of an AsyncMock) is the point —
+        the selected auth mode's ``httpx.Auth`` flow executes against the
+        transport, so the test proves the exact code path a push uses.
+        """
+        real_client = httpx.AsyncClient
+
+        def factory(**kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(handler)
+            return real_client(**kwargs)
+
+        return patch("rootcoz.main.httpx.AsyncClient", factory)
+
+    def test_greenwave_success(self, test_client) -> None:
+        """Greenwave test probes WaiverDB end-to-end with bearer auth."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_api_token=SecretStr("not-a-real-token"),
+            greenwave_auth_mode="bearer",
+        )
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(
+                (
+                    str(request.url),
+                    request.headers.get("Authorization", ""),
+                )
+            )
+            return httpx.Response(200, json={"data": []})
+
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            self._greenwave_transport_client(handler),
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is True
+        assert "waiverdb.example.com" in data["message"]
+        assert data["details"]["auth_mode"] == "bearer"
+        assert data["details"]["subject_type"] == "product-build"
+        assert seen == [
+            (
+                "https://waiverdb.example.com/api/v1.0/waivers/?limit=1",
+                "Bearer not-a-real-token",
+            ),
+        ]
+        assert "not-a-real-token" not in json.dumps(data)
+
+    def test_greenwave_basic_mode_authenticated_request(self, test_client) -> None:
+        """A non-bearer mode: the basic strategy authenticates the probe."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_auth_mode="basic",
+            greenwave_basic_user="svc-rootcoz",
+            greenwave_basic_password=SecretStr("not-a-real-password"),
+        )
+        seen: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["authorization"] = request.headers.get("Authorization", "")
+            return httpx.Response(200, json={"data": []})
+
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            self._greenwave_transport_client(handler),
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is True
+        assert data["details"]["auth_mode"] == "basic"
+        expected = base64.b64encode(b"svc-rootcoz:not-a-real-password").decode()
+        assert seen["authorization"] == f"Basic {expected}"
+        assert "not-a-real-password" not in json.dumps(data)
+
+    def test_greenwave_no_mode_makes_no_http_call(self, test_client) -> None:
+        """An unselected mode fails fast without any HTTP request."""
+        settings = Settings(greenwave_url="https://waiverdb.example.com")
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is False
+        assert "No Greenwave auth method selected" in data["message"]
+        MockClient.assert_not_called()
+
+    def test_greenwave_missing_mode_fields_makes_no_http_call(
+        self, test_client
+    ) -> None:
+        """A selected mode with missing fields fails fast, naming the gaps."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_auth_mode="bearer",
+        )
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is False
+        assert "greenwave_api_token" in data["message"]
+        MockClient.assert_not_called()
+
+    def test_greenwave_kerberos_spnego_completed_message(self, test_client) -> None:
+        """A completed Negotiate exchange is reported as authenticated.
+
+        Regression: the success message always claimed the keytab was not
+        exercised, even when the SPNEGO dance completed — misleading for an
+        admin verifying kerberos setup.
+        """
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_auth_mode="kerberos",
+            greenwave_keytab_path="/secrets/rootcoz.keytab",
+            greenwave_keytab_principal="rootcoz@EXAMPLE.COM",
+        )
+        server_token = base64.b64encode(b"server-challenge").decode()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if not request.headers.get("Authorization"):
+                return httpx.Response(
+                    401, headers={"WWW-Authenticate": f"Negotiate {server_token}"}
+                )
+            return httpx.Response(200, json={"data": []})
+
+        fake = fake_spnego_module(fresh_spnego_record())
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patch.dict(sys.modules, {"spnego": fake}),
+            self._greenwave_transport_client(handler),
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is True
+        assert data["details"]["auth_mode"] == "kerberos"
+        assert "SPNEGO exchange completed" in data["message"]
+        assert "not exercised" not in data["message"]
+
+    def test_greenwave_kerberos_no_negotiate_message(self, test_client) -> None:
+        """No 401 challenge: reachable, but the keytab was never exercised."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_auth_mode="kerberos",
+            greenwave_keytab_path="/secrets/rootcoz.keytab",
+            greenwave_keytab_principal="rootcoz@EXAMPLE.COM",
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"data": []})
+
+        fake = fake_spnego_module(fresh_spnego_record())
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patch.dict(sys.modules, {"spnego": fake}),
+            self._greenwave_transport_client(handler),
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is True
+        assert data["details"]["auth_mode"] == "kerberos"
+        assert "did not request Negotiate" in data["message"]
+        assert "keytab was not exercised" in data["message"]
+
+    @pytest.mark.parametrize(
+        ("failure", "message_fragment"),
+        [
+            # An HTTP refusal from WaiverDB itself.
+            ("http-403", "WaiverDB connection failed: HTTP 403"),
+            # A transport outage: the shared transport turns every
+            # httpx.HTTPError into _IntegrationTestError, which is the branch
+            # that used to be unreachable and let the failure read as a crash.
+            ("connect-error", "ConnectError"),
+        ],
+    )
+    def test_greenwave_connection_failure(
+        self, test_client, failure: str, message_fragment: str
+    ) -> None:
+        """A failed WaiverDB exchange yields ok:false with the mode reported."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_api_token=SecretStr("not-a-real-token"),
+            greenwave_auth_mode="bearer",
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if failure == "connect-error":
+                raise httpx.ConnectError("nodename nor servname provided")
+            return httpx.Response(403, json={"error": "forbidden"})
+
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            self._greenwave_transport_client(handler),
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is False
+        assert data["message"].startswith("WaiverDB connection failed: ")
+        assert message_fragment in data["message"]
+        assert data["details"]["auth_mode"] == "bearer"
+        # Neither shape is reported as an unexpected crash.
+        assert "unexpected" not in data["message"]
+
+    @pytest.mark.parametrize("error_cls", [FileNotFoundError, OSError])
+    def test_greenwave_unreadable_mtls_file_is_reported_and_scrubbed(
+        self, test_client, tmp_path, error_cls
+    ) -> None:
+        """An unreadable mTLS cert/key is a failed test, with the path scrubbed.
+
+        The strategy loads the configured cert/key/CA files into an
+        ``ssl.SSLContext`` while the connection test configures its client, so
+        a missing file surfaces as an ``OSError`` raised by
+        ``auth.client_kwargs()`` inside the connection test's ``try``. It must
+        not read as an unexpected crash: the admin needs the selected auth
+        mode and an actionable message — and the raw credential path must not
+        reach the API response.
+        """
+        cert = str(tmp_path / "client.crt")
+        key = str(tmp_path / "client.key")
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_auth_mode="mtls",
+            greenwave_client_cert=cert,
+            greenwave_client_key=key,
+            greenwave_ca_bundle=str(tmp_path / "ca.pem"),
+        )
+
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patch(
+                "rootcoz.exporters.greenwave_auth._build_greenwave_ssl_context",
+                side_effect=error_cls(2, "No such file or directory", cert),
+            ),
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is False
+        assert data["details"]["auth_mode"] == "mtls"
+        assert "WaiverDB connection failed" in data["message"]
+        rendered = json.dumps(data)
+        assert cert not in rendered
+        assert key not in rendered
+        assert "<client-cert>" in rendered
+        assert "unexpected" not in data["message"]
+
+    def test_greenwave_malformed_api_token_is_refused(self, test_client) -> None:
+        """A bearer token the transport would refuse fails before any HTTP call."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_api_token=SecretStr("bad\ntoken"),
+            greenwave_auth_mode="bearer",
+        )
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is False
+        assert "GREENWAVE_API_TOKEN" in data["message"]
+        MockClient.assert_not_called()
+
+    def test_capabilities_exclude_removed_greenwave_flags(self) -> None:
+        """Removed ResultsDB/default-product-version flags are absent from caps."""
+        from rootcoz import main as main_module
+
+        caps = main_module._build_capabilities(Settings(_env_file=None))
+        assert "exporters" in caps
+        assert "greenwave_waivers" not in caps
+        assert "greenwave_has_default_product_version" not in caps
+
+
+class TestGreenwaveConnectionWaiverProbe:
+    """Greenwave connection test probes WaiverDB read-only (``/api/v1.0/waivers/?limit=1``)."""
+
+    @staticmethod
+    def _settings() -> Settings:
+        return Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_api_token=SecretStr("wdb-token"),  # pragma: allowlist secret
+            greenwave_auth_mode="bearer",
+        )
+
+    def _post(self, test_client, handler, settings: Settings | None = None) -> Any:
+        with (
+            patch(
+                "rootcoz.main.get_settings",
+                return_value=settings if settings is not None else self._settings(),
+            ),
+            TestIntegrationConnectionEndpoints._greenwave_transport_client(handler),
+        ):
+            return test_client.post("/api/admin/settings/test/greenwave")
+
+    def test_probes_waiverdb_with_configured_credential(self, test_client) -> None:
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Authorization", "")))
+            return httpx.Response(200, json={"data": []})
+
+        response = self._post(test_client, handler)
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is True
+        assert seen == [
+            (
+                "https://waiverdb.example.com/api/v1.0/waivers/?limit=1",
+                "Bearer wdb-token",
+            ),
+        ]
+        assert "WaiverDB at https://waiverdb.example.com/api/v1.0" in data["message"]
+        assert "authenticated via bearer" in data["message"]
+        assert "wdb-token" not in json.dumps(data)
+
+    def test_none_mode_waiver_probe_does_not_claim_credentials(
+        self, test_client
+    ) -> None:
+        """'none' sends no credential, so the message must not say one was."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_auth_mode="none",
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={})
+
+        response = self._post(test_client, handler, settings)
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is True
+        assert "no authentication configured" in data["message"]
+        assert "authenticated via" not in data["message"]
+
+    def test_kerberos_waiver_probe_without_negotiate_does_not_claim_credentials(
+        self, test_client
+    ) -> None:
+        """A 200 with no 401 challenge never exercised the keytab."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_auth_mode="kerberos",
+            greenwave_keytab_path="/secrets/rootcoz.keytab",
+            greenwave_keytab_principal="rootcoz@EXAMPLE.COM",
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={})
+
+        fake = fake_spnego_module(fresh_spnego_record())
+        with patch.dict(sys.modules, {"spnego": fake}):
+            response = self._post(test_client, handler, settings)
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is True
+        assert "did not request Negotiate" in data["message"]
+        assert "keytab was not exercised" in data["message"]
+
+    @pytest.mark.parametrize(
+        ("failure", "fragment"),
+        [
+            ("http-401", "HTTP 401"),
+            ("http-500", "HTTP 500"),
+            # httpx.HTTPError → the shared transport's _IntegrationTestError.
+            ("connect-error", "ConnectError"),
+            # An unreadable CA/cert file escapes the transport as an OSError.
+            ("oserror", "PermissionError"),
+        ],
+    )
+    def test_a_failing_waiverdb_probe_is_never_success(
+        self, test_client, failure: str, fragment: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if failure == "connect-error":
+                raise httpx.ConnectError("nodename nor servname provided")
+            if failure == "oserror":
+                raise PermissionError(13, "Permission denied")
+            return httpx.Response(int(failure.removeprefix("http-")), json={})
+
+        response = self._post(test_client, handler)
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is False
+        assert data["details"]["auth_mode"] == "bearer"
+        assert "WaiverDB connection failed" in data["message"]
+        assert fragment in data["message"]
+        assert "unexpected" not in data["message"]
+
 
 class TestUserTokenTestEndpoint:
     """Tests for POST /api/user/tokens/test/{integration} (#537).
@@ -19777,8 +20590,8 @@ class TestSubmitterAutoTag:
         assert "re-analyze" in new_result["tags"]  # system tag preserved
 
 
-class TestSanitizeControlChars:
-    """Tests for _sanitize_control_chars."""
+class TestStripControlChars:
+    """Tests for rootcoz.utils.strip_control_chars and main's local helper."""
 
     @pytest.mark.parametrize(
         "input_val, expected",
@@ -19803,9 +20616,11 @@ class TestSanitizeControlChars:
             "mixed_control",
         ],
     )
-    def test_sanitize_control_chars(self, input_val: str, expected: str) -> None:
+    def test_strip_control_chars(self, input_val: str, expected: str) -> None:
         from rootcoz.main import _sanitize_control_chars
+        from rootcoz.utils import strip_control_chars
 
+        assert strip_control_chars(input_val) == expected
         assert _sanitize_control_chars(input_val) == expected
 
 
@@ -24191,3 +25006,1095 @@ async def test_link_start_refuses_an_http_page_on_the_same_host(
 
         assert response.status_code == 303
         assert response.headers["location"] == "/settings?sso_error=link_cross_site"
+
+
+# ---------------------------------------------------------------------------
+# Greenwave 'sso' mode: the caller's browser Red Hat SSO session (#183)
+# ---------------------------------------------------------------------------
+
+_SSO_GREENWAVE_ENV = {
+    "SSO_REDHAT_ISSUER": "https://sso.redhat.com/auth/realms/redhat-external",
+    "SSO_REDHAT_CLIENT_ID": "redhat-client",
+    "SSO_REDHAT_CLIENT_SECRET": "redhat-secret",  # pragma: allowlist secret
+    "GREENWAVE_URL": "https://waiverdb.example.com",
+}
+
+
+def _greenwave_sso_settings(**overrides: Any) -> Settings:
+    base: dict[str, Any] = {
+        "greenwave_url": "https://waiverdb.example.com",
+        "greenwave_auth_mode": "sso",
+        "sso_redhat_issuer": _SSO_GREENWAVE_ENV["SSO_REDHAT_ISSUER"],
+        "sso_redhat_client_id": "redhat-client",
+        "sso_redhat_client_secret": SecretStr(
+            "redhat-secret"
+        ),  # pragma: allowlist secret
+    }
+    base.update(overrides)
+    return Settings(_env_file=None, **base)
+
+
+#: Default-argument sentinel: a computed default (``time.time() + 300``) in the
+#: signature would be frozen at import, so a long full-suite run could hand this
+#: "live" fixture something that expired mid-session. Evaluated per call instead.
+_UNSET: Any = object()
+
+
+def _session_token_bundle(
+    access_token: str = "redhat-session-access",
+    *,
+    refresh_token: str | None = "redhat-session-refresh",
+    # A genuinely LIVE expiry: a bundle with ``expires_at=None`` AND a refresh
+    # token is now refreshed before use (Qodo #15), so the default here must
+    # model a session that does not need one. ``None`` stays an explicit
+    # unknown expiry.
+    expires_at: float | None = _UNSET,
+) -> OAuthTokenBundle:
+    if expires_at is _UNSET:
+        expires_at = time.time() + 300
+    return OAuthTokenBundle(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=expires_at,
+        provider="redhat",
+    )
+
+
+class TestGreenwaveSsoModePush:
+    """POST /push/greenwave authenticates as the calling human, never the server."""
+
+    @pytest.fixture(autouse=True)
+    def _init_db(self, temp_db_path: Path):
+        with patch.object(storage, "DB_PATH", temp_db_path):
+            asyncio.run(storage.init_db())
+            yield
+
+    @staticmethod
+    def _set_sso_mode(client) -> None:
+        response = client.put(
+            "/api/admin/settings",
+            headers=_ADMIN_AUTH_HEADERS,
+            json={"settings": {"greenwave_auth_mode": "sso"}},
+        )
+        assert response.status_code == 200, response.text
+
+    @staticmethod
+    def _operator_session(bundle: OAuthTokenBundle | None) -> str:
+        """Create an operator account and a browser Red Hat SSO session."""
+
+        async def _create() -> str:
+            await storage.create_user("operator", role="operator")
+            return await storage.create_session(
+                "operator",
+                role="operator",
+                auth_provider="redhat",
+                sso_tokens_enc=(
+                    encrypt_oauth_tokens(bundle) if bundle is not None else None
+                ),
+            )
+
+        return asyncio.run(_create())
+
+    @staticmethod
+    def _export_context() -> Any:
+        from rootcoz.exporters.base import ExportContext
+
+        return ExportContext(
+            job_id="job-1",
+            job_name="test-job",
+            build_number="1",
+            jenkins_url="https://jenkins.example.com/job/test-job/1/",
+            failures=[
+                {
+                    "test_name": "t",
+                    "error": "boom",
+                    "analysis": {"classification": "PRODUCT BUG", "details": ""},
+                }
+            ],
+            report_url="https://rootcoz.example.com/results/job-1",
+            pushed_by="operator",
+            subject_identifier="pkg-1.0-1.el10",
+            testcase="cnv-qe.product-build.tier-2.gating",
+            product_version="cnv-4.18",
+            waiver_comment="Known flake tracked in CNV-12345",
+            reviewed_by={"t": "alice"},
+        )
+
+    @staticmethod
+    def _exporter() -> Any:
+        from rootcoz.exporters.base import ExporterResult
+
+        exporter = MagicMock()
+        exporter.push = AsyncMock(
+            return_value=ExporterResult(
+                success=True,
+                message="Submitted waiver to Greenwave (id=101)",
+                details={
+                    "pushed": 0,
+                    "skipped": 0,
+                    "waived": 1,
+                    "errors": [],
+                    "details": {
+                        "waiver_ids": [101],
+                        "product_version": "cnv-4.18",
+                        "testcase": "cnv-qe.product-build.tier-2.gating",
+                        "waiver_attempted": True,
+                    },
+                },
+            )
+        )
+        exporter.__enter__ = MagicMock(return_value=exporter)
+        exporter.__exit__ = MagicMock(return_value=False)
+        return exporter
+
+    @staticmethod
+    def _audit_rows() -> list[dict[str, Any]]:
+        async def _read() -> list[dict[str, Any]]:
+            page = await storage.list_audit_events(limit=50)
+            return page["events"] if isinstance(page, dict) else page
+
+        return asyncio.run(_read())
+
+    def _push(self, client, headers: dict[str, str] | None = None):
+        with (
+            patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+            patch(
+                "rootcoz.main._unreviewed_failure_count",
+                new_callable=AsyncMock,
+                return_value=0,
+            ),
+            patch(
+                "rootcoz.main._build_export_context",
+                new_callable=AsyncMock,
+                return_value=self._export_context(),
+            ),
+            patch("rootcoz.main._create_exporter") as create,
+        ):
+            mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+            exporter = self._exporter()
+            create.return_value = exporter
+            response = client.post(
+                "/results/job-1/push/greenwave", headers=headers or {}
+            )
+        return response, create
+
+    def test_a_browser_session_pushes_with_the_callers_token(
+        self, temp_db_path: Path
+    ) -> None:
+        import rootcoz.main as main_module
+
+        real_create = main_module._create_exporter
+        real_client = httpx.AsyncClient
+        created: dict[str, Any] = {}
+        seen_requests: list[tuple[str, str, dict[str, Any]]] = []
+
+        def capture(plugin_name: str, settings: Settings, **kwargs: Any) -> Any:
+            created["tokens"] = kwargs.get("user_sso_tokens")
+            return real_create(plugin_name, settings, **kwargs)
+
+        def waiverdb_handler(request: httpx.Request) -> httpx.Response:
+            seen_requests.append(
+                (
+                    str(request.url),
+                    request.headers.get("Authorization", ""),
+                    json.loads(request.content.decode()),
+                )
+            )
+            return httpx.Response(201, json={"id": 101})
+
+        def client_factory(**kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(waiverdb_handler)
+            return real_client(**kwargs)
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch(
+                    "rootcoz.main._build_export_context",
+                    new_callable=AsyncMock,
+                    return_value=self._export_context(),
+                ),
+                patch("rootcoz.main._create_exporter", side_effect=capture),
+                patch(
+                    "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient",
+                    client_factory,
+                ),
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post("/results/job-1/push/greenwave")
+
+            assert response.status_code == 200, response.text
+            tokens = created["tokens"]
+            assert tokens is not None
+            assert tokens.access_token == "redhat-session-access"
+            # The real exporter sent the caller's Bearer on the single WaiverDB write.
+            assert len(seen_requests) == 1
+            url, auth_header, payload = seen_requests[0]
+            assert url == "https://waiverdb.example.com/api/v1.0/waivers/"
+            assert auth_header == "Bearer redhat-session-access"
+            assert payload["waived"] is True
+            assert payload["subject_identifier"] == "pkg-1.0-1.el10"
+            # The push is audited under the human, with gating identifiers and
+            # never the free-text waiver_comment.
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows
+            assert rows[0]["actor"] == "operator"
+            assert rows[0]["outcome"] == "success"
+            details = rows[0]["details"]
+            assert details["subject_identifier"] == "pkg-1.0-1.el10"
+            assert details["testcase"] == "cnv-qe.product-build.tier-2.gating"
+            assert details["product_version"] == "cnv-4.18"
+            assert details["waived"] == 1
+            assert details["waiver_ids"] == [101]
+            assert "waiver_comment" not in details
+            assert "CNV-12345" not in json.dumps(rows[0])
+
+    @pytest.mark.parametrize("caller", ["admin_key", "user_api_key"])
+    def test_an_api_key_caller_is_refused_with_no_server_fallback(
+        self, temp_db_path: Path, caller: str
+    ) -> None:
+        """An API key has no delegated Red Hat token, so the push fails closed."""
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            if caller == "admin_key":
+                headers = _ADMIN_AUTH_HEADERS
+            else:
+
+                async def _operator_key() -> str:
+                    _, key = await storage.create_user("apiuser", role="operator")
+                    return key
+
+                headers = {"Authorization": f"Bearer {asyncio.run(_operator_key())}"}
+
+            response, create = self._push(client, headers)
+
+            assert response.status_code == 400, response.text
+            assert "Red Hat SSO browser session" in response.json()["detail"]
+            create.assert_not_called()
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows
+            assert rows[0]["outcome"] == "failure"
+            assert rows[0]["details"]["reason"] == "invalid_request"
+
+    def test_a_disabled_integration_refuses_before_resolving_sso(
+        self, temp_db_path: Path
+    ) -> None:
+        """Greenwave off is a configuration refusal, not an SSO-session one.
+
+        With the integration disabled the push must not touch the caller's
+        Red Hat SSO session at all: an expired session used to answer 401 (or
+        a wrong "sign in via SSO" 400) for a deployment that simply turned
+        Greenwave off.
+        """
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            response = client.put(
+                "/api/admin/settings",
+                headers=_ADMIN_AUTH_HEADERS,
+                json={
+                    "settings": {
+                        "greenwave_auth_mode": "sso",
+                        "enable_greenwave": False,
+                    }
+                },
+            )
+            assert response.status_code == 200, response.text
+            session = self._operator_session(
+                _session_token_bundle(refresh_token=None, expires_at=time.time() - 3600)
+            )
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch(
+                    "rootcoz.main._build_export_context",
+                    new_callable=AsyncMock,
+                    return_value=self._export_context(),
+                ),
+                patch(
+                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
+                    new_callable=AsyncMock,
+                ) as resolve,
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post("/results/job-1/push/greenwave")
+
+            assert response.status_code == 400, response.text
+            assert "Greenwave integration is disabled" in response.json()["detail"]
+            resolve.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "missing_field",
+        ["subject_identifier", "testcase", "product_version", "waiver_comment"],
+    )
+    def test_missing_required_field_returns_422_before_resolving_sso(
+        self, temp_db_path: Path, missing_field: str
+    ) -> None:
+        """Explicitly blank per-push fields return 422 without resolving SSO tokens."""
+        from dataclasses import replace
+
+        params = {
+            "subject_identifier": "pkg-1.0-1.el10",
+            "testcase": "cnv-qe.product-build.tier-2.gating",
+            "product_version": "cnv-4.18",
+            "waiver_comment": "Known flake tracked in CNV-12345",
+        }
+        params[missing_field] = ""
+        ctx = replace(self._export_context(), **{missing_field: ""})
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch(
+                    "rootcoz.main._build_export_context",
+                    new_callable=AsyncMock,
+                    return_value=ctx,
+                ),
+                patch(
+                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
+                    new_callable=AsyncMock,
+                ) as mock_resolve,
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params=params,
+                )
+
+            assert response.status_code == 422, response.text
+            assert missing_field in response.json()["detail"]
+            mock_resolve.assert_not_awaited()
+
+    def test_an_expired_unrefreshable_session_is_refused_with_401(
+        self, temp_db_path: Path
+    ) -> None:
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            expired = _session_token_bundle(
+                refresh_token=None, expires_at=time.time() - 3600
+            )
+            session = self._operator_session(expired)
+            client.cookies.set("rootcoz_session", session)
+
+            response, create = self._push(client)
+
+            assert response.status_code == 401, response.text
+            assert "expired" in response.json()["detail"]
+            create.assert_not_called()
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows
+            assert rows[0]["outcome"] == "denied"
+            assert rows[0]["details"]["reason"] == "unauthenticated"
+
+    def test_a_refreshed_session_token_is_recorded_in_the_push_audit(
+        self, temp_db_path: Path
+    ) -> None:
+        """An expired bundle is refreshed once and the audit says so.
+
+        Only the fact of the rotation is recorded — never the tokens.
+        """
+        provider = MagicMock()
+        provider.refresh_access_token = AsyncMock(
+            return_value=_session_token_bundle(
+                access_token="refreshed-access", expires_at=time.time() + 3600
+            )
+        )
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(
+                _session_token_bundle(expires_at=time.time() - 3600)
+            )
+            client.cookies.set("rootcoz_session", session)
+
+            with patch(
+                "rootcoz.auth.sso.tokens.RedHatSSOProvider.from_settings",
+                return_value=provider,
+            ):
+                response, _ = self._push(client)
+
+            assert response.status_code == 200, response.text
+            provider.refresh_access_token.assert_awaited_once_with(
+                "redhat-session-refresh"
+            )
+            # The rotated bundle replaces the session's, so the browser session
+            # (and the next push) keeps working.
+            stored = decrypt_oauth_tokens(
+                asyncio.run(storage.get_session_sso_tokens(session))
+            )
+            assert stored is not None
+            assert stored.access_token == "refreshed-access"
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows
+            assert rows[0]["details"]["sso_token_refreshed"] is True
+            assert "refreshed-access" not in json.dumps(rows[0])
+
+
+class TestGreenwaveSsoModeConnectionTest:
+    """The admin test button probes as the calling admin in sso mode."""
+
+    def test_admin_key_gets_a_clear_sso_refusal(self, test_client) -> None:
+        settings = _greenwave_sso_settings()
+        with patch("rootcoz.main.get_settings", return_value=settings):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is False
+        assert data["details"]["auth_mode"] == "sso"
+        assert "Red Hat SSO browser session" in data["message"]
+
+    def test_configured_audience_exercises_waiverdb_token_exchange(
+        self, temp_db_path: Path
+    ) -> None:
+        """With GREENWAVE_SSO_AUDIENCE set, the probe exercises the exchange."""
+        from rootcoz.auth.sso import AuthError
+
+        exchange = AsyncMock(side_effect=AuthError("token_exchange_failed"))
+        settings = _greenwave_sso_settings(greenwave_sso_audience="waiverdb")
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+
+            async def _create_admin_session() -> str:
+                await storage.create_admin_user("boss")
+                return await storage.create_session(
+                    "boss",
+                    is_admin=True,
+                    role="admin",
+                    auth_provider="redhat",
+                    sso_tokens_enc=encrypt_oauth_tokens(_session_token_bundle()),
+                )
+
+            session = asyncio.run(_create_admin_session())
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch("rootcoz.main.get_settings", return_value=settings),
+                patch(
+                    "rootcoz.auth.sso.tokens.RedHatSSOProvider"
+                    ".exchange_token_for_audience",
+                    exchange,
+                ),
+                TestIntegrationConnectionEndpoints._greenwave_transport_client(
+                    lambda request: httpx.Response(200, json={"data": []})
+                ),
+            ):
+                response = client.post("/api/admin/settings/test/greenwave")
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is False
+        assert data["details"]["auth_mode"] == "sso"
+        assert "WaiverDB" in data["message"]
+        assert [call.kwargs["audience"] for call in exchange.await_args_list] == [
+            "waiverdb"
+        ]
+
+    def test_a_redhat_browser_session_probes_with_the_admins_token(
+        self, temp_db_path: Path
+    ) -> None:
+        seen: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["url"] = str(request.url)
+            seen["authorization"] = request.headers.get("Authorization", "")
+            return httpx.Response(200, json={"data": []})
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+
+            async def _create_admin_session() -> str:
+                await storage.create_admin_user("boss")
+                return await storage.create_session(
+                    "boss",
+                    is_admin=True,
+                    role="admin",
+                    auth_provider="redhat",
+                    sso_tokens_enc=encrypt_oauth_tokens(_session_token_bundle()),
+                )
+
+            session = asyncio.run(_create_admin_session())
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch(
+                    "rootcoz.main.get_settings",
+                    return_value=_greenwave_sso_settings(),
+                ),
+                TestIntegrationConnectionEndpoints._greenwave_transport_client(handler),
+            ):
+                response = client.post("/api/admin/settings/test/greenwave")
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is True
+        assert data["details"]["auth_mode"] == "sso"
+        assert seen["url"] == "https://waiverdb.example.com/api/v1.0/waivers/?limit=1"
+        assert seen["authorization"] == "Bearer redhat-session-access"
+        assert "redhat-session-access" not in json.dumps(data)
+
+
+class TestGetResultChildMetadata:
+    """Tests for child_metadata attachment on GET /results/{job_id}."""
+
+    def test_get_result_child_metadata_declared_nested_and_omits_labels_only(
+        self, temp_db_path: Path
+    ) -> None:
+        async def _seed() -> None:
+            await storage.set_job_metadata(
+                "parent-pipeline", version="4.20", team="core"
+            )
+            await storage.set_job_metadata(
+                "child-storage", version="4.21", team="storage"
+            )
+            await storage.set_job_metadata("child-labels-only", labels=["smoke"])
+            await storage.set_job_metadata(
+                "child-whitespace", team="   ", tier=None, version=None
+            )
+            await storage.set_job_metadata(
+                "child-invisible", team="\u200b\t", tier=None, version=None
+            )
+            await storage.set_job_metadata("nested-net", version="4.22", team="net")
+            await storage.save_result(
+                job_id="job-child-meta",
+                jenkins_url="https://jenkins.example.com/job/parent-pipeline/10/",
+                status="completed",
+                result={
+                    "job_name": "parent-pipeline",
+                    "build_number": 10,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-storage",
+                            "build_number": 5,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "nested-net",
+                                    "build_number": 8,
+                                    "failures": [],
+                                }
+                            ],
+                        },
+                        {
+                            "job_name": "child-labels-only",
+                            "build_number": 6,
+                            "failures": [],
+                        },
+                        {
+                            "job_name": "child-whitespace",
+                            "build_number": 7,
+                            "failures": [],
+                        },
+                        {
+                            "job_name": "child-invisible",
+                            "build_number": 9,
+                            "failures": [],
+                        },
+                        {
+                            "job_name": "parent-pipeline",
+                            "build_number": 11,
+                            "failures": [],
+                        },
+                    ],
+                },
+            )
+
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            asyncio.run(_seed())
+            with (
+                patch(
+                    "rootcoz.main.storage.get_job_metadata_bulk",
+                    wraps=storage.get_job_metadata_bulk,
+                ) as spy_bulk,
+                patch(
+                    "rootcoz.main.storage.get_job_metadata",
+                    wraps=storage.get_job_metadata,
+                ) as spy_single,
+            ):
+                resp = client.get("/results/job-child-meta")
+            assert resp.status_code == 200
+            spy_bulk.assert_awaited_once_with(
+                [
+                    "child-storage",
+                    "nested-net",
+                    "child-labels-only",
+                    "child-whitespace",
+                    "child-invisible",
+                ]
+            )
+            # Single-row lookup is only used for the parent job, never N+1 for children.
+            spy_single.assert_awaited_once_with("parent-pipeline")
+
+            body = resp.json()
+            assert body["metadata"]["version"] == "4.20"
+            assert body["metadata"]["team"] == "core"
+            assert set(body["child_metadata"].keys()) == {"child-storage", "nested-net"}
+            assert body["child_metadata"]["child-storage"]["version"] == "4.21"
+            assert body["child_metadata"]["child-storage"]["team"] == "storage"
+            assert body["child_metadata"]["nested-net"]["version"] == "4.22"
+            assert body["child_metadata"]["nested-net"]["team"] == "net"
+            assert "child-labels-only" not in body["child_metadata"]
+            assert "child-whitespace" not in body["child_metadata"]
+            assert "child-invisible" not in body["child_metadata"]
+            assert "parent-pipeline" not in body["child_metadata"]
+
+            with patch(
+                "rootcoz.main.storage.get_job_metadata_bulk",
+                wraps=storage.get_job_metadata_bulk,
+            ) as spy_sparse_include:
+                sparse = client.get(
+                    "/results/job-child-meta",
+                    params={"fields": "metadata,child_metadata"},
+                )
+            assert sparse.status_code == 200
+            spy_sparse_include.assert_awaited_once()
+            sparse_body = sparse.json()
+            assert set(sparse_body.keys()) == {"metadata", "child_metadata"}
+            assert sparse_body["child_metadata"] == body["child_metadata"]
+
+            # Sparse request excluding child_metadata skips the bulk query entirely.
+            with patch(
+                "rootcoz.main.storage.get_job_metadata_bulk",
+                wraps=storage.get_job_metadata_bulk,
+            ) as spy_sparse_exclude:
+                sparse_status = client.get(
+                    "/results/job-child-meta",
+                    params={"fields": "status"},
+                )
+            assert sparse_status.status_code == 200
+            assert sparse_status.json() == {"status": "completed"}
+            spy_sparse_exclude.assert_not_awaited()
+
+    def test_get_result_child_metadata_handles_storage_error_and_no_children(
+        self, temp_db_path: Path
+    ) -> None:
+        async def _seed() -> None:
+            await storage.save_result(
+                job_id="job-no-children",
+                jenkins_url="https://jenkins.example.com/job/solo/1/",
+                status="completed",
+                result={"job_name": "solo", "build_number": 1, "failures": []},
+            )
+            await storage.save_result(
+                job_id="job-child-err",
+                jenkins_url="https://jenkins.example.com/job/pipe/2/",
+                status="completed",
+                result={
+                    "job_name": "pipe",
+                    "build_number": 2,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {"job_name": "child-boom", "build_number": 1, "failures": []},
+                        {"job_name": "child-ok", "build_number": 2, "failures": []},
+                    ],
+                },
+            )
+
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            asyncio.run(_seed())
+
+            with patch(
+                "rootcoz.main.storage.get_job_metadata_bulk",
+                wraps=storage.get_job_metadata_bulk,
+            ) as spy_no_children:
+                solo_resp = client.get("/results/job-no-children")
+            assert solo_resp.status_code == 200
+            assert solo_resp.json()["child_metadata"] == {}
+            spy_no_children.assert_not_awaited()
+
+            with patch(
+                "rootcoz.main.storage.get_job_metadata_bulk",
+                new=AsyncMock(side_effect=RuntimeError("transient db error")),
+            ) as mock_bulk_err:
+                err_resp = client.get("/results/job-child-err")
+            assert err_resp.status_code == 200
+            assert err_resp.json()["child_metadata"] == {}
+            mock_bulk_err.assert_awaited_once_with(["child-boom", "child-ok"])
+
+    def test_whitespace_child_metadata_falls_back_to_parent(
+        self, temp_db_path: Path
+    ) -> None:
+        from rootcoz.main import _resolve_effective_job_metadata
+
+        async def _run() -> dict[str, Any]:
+            await storage.set_job_metadata(
+                "parent-pipeline", team="core", version="4.20"
+            )
+            await storage.set_job_metadata(
+                "child-whitespace", team="   ", tier=None, version=None
+            )
+            return await _resolve_effective_job_metadata(
+                "child-whitespace", "parent-pipeline"
+            )
+
+        for _client in make_app_client(temp_db_path):
+            effective = asyncio.run(_run())
+            assert effective["job_name"] == "parent-pipeline"
+            assert effective["team"] == "core"
+            assert effective["version"] == "4.20"
+
+    def test_collect_child_job_names_iterative_deep_and_cyclic(self) -> None:
+        from rootcoz.main import _collect_child_job_names
+
+        depth = sys.getrecursionlimit() + 200
+        root: dict[str, Any] = {"job_name": "child-0", "failed_children": []}
+        curr = root
+        for idx in range(1, depth):
+            nxt: dict[str, Any] = {"job_name": f"child-{idx}", "failed_children": []}
+            curr["failed_children"].append(nxt)
+            curr = nxt
+        # Close a cycle back to the root node and add a sibling branch.
+        curr["failed_children"].append(root)
+        sibling = {"job_name": "sibling-child", "failed_children": []}
+
+        names = _collect_child_job_names([root, sibling])
+        assert len(names) == depth + 1
+        assert names[0] == "child-0"
+        assert names[depth - 1] == f"child-{depth - 1}"
+        assert names[-1] == "sibling-child"
+
+    def test_get_result_greenwave_tag_vars_and_sparse_fields(
+        self, temp_db_path: Path
+    ) -> None:
+        """GET /results/{job_id} returns greenwave_tag_vars and skips when excluded by ?fields=."""
+
+        async def _seed() -> None:
+            await storage.save_result(
+                job_id="job-tag-vars",
+                jenkins_url="https://jenkins.example.com/job/cnv-pipe/1/",
+                status="completed",
+                result={
+                    "job_name": "cnv-pipe",
+                    "build_number": 1,
+                    "tags": ["maya", "v4.22.14.rhel9-1"],
+                    "failures": [],
+                },
+            )
+
+        env = {
+            "GREENWAVE_TAG_PATTERN": r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
+        }
+        for client in make_app_client(temp_db_path, env):
+            admin_login(client)
+            asyncio.run(_seed())
+
+            resp = client.get("/results/job-tag-vars")
+            assert resp.status_code == 200
+            assert resp.json()["greenwave_tag_vars"] == {
+                "tag": "v4.22.14.rhel9-1",
+                "release": "4.22.14",
+            }
+
+            sparse_inc = client.get(
+                "/results/job-tag-vars",
+                params={"fields": "status,greenwave_tag_vars"},
+            )
+            assert sparse_inc.status_code == 200
+            assert sparse_inc.json() == {
+                "status": "completed",
+                "greenwave_tag_vars": {
+                    "tag": "v4.22.14.rhel9-1",
+                    "release": "4.22.14",
+                },
+            }
+
+            # Sparse request excluding greenwave_tag_vars skips extractor entirely.
+            with patch(
+                "rootcoz.main.extract_greenwave_tag_vars",
+            ) as spy_extract:
+                sparse_exc = client.get(
+                    "/results/job-tag-vars", params={"fields": "status"}
+                )
+            assert sparse_exc.status_code == 200
+            assert sparse_exc.json() == {"status": "completed"}
+            spy_extract.assert_not_called()
+
+    def test_child_metadata_falls_back_to_metadata_rules_in_get_result_and_export_context(
+        self, temp_db_path: Path, tmp_path: Path
+    ) -> None:
+        """Children without a declared DB row fall back to metadata-rules.yaml; DB row still wins."""
+        from rootcoz.main import _build_export_context
+
+        rules_file = tmp_path / "metadata-rules.yaml"
+        rules_file.write_text(
+            "metadata_rules:\n"
+            "  - pattern: '*storage-tier1*'\n"
+            "    team: storage-platform\n"
+            "    tier: '1'\n"
+            "    version: '4.22'\n"
+            "  - pattern: '*db-override*'\n"
+            "    team: rule-team\n"
+            "    tier: '9'\n"
+            "  - pattern: '*labels-only-rule*'\n"
+            "    labels:\n"
+            "      - smoke\n",
+            encoding="utf-8",
+        )
+        result_payload: dict[str, Any] = {
+            "job_name": "parent-cnv-pipeline",
+            "build_number": 42,
+            "tags": ["maya", "v4.22.14.rhel9-1"],
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "child-storage-tier1",
+                    "build_number": 7,
+                    "failures": [],
+                },
+                {
+                    "job_name": "child-db-override",
+                    "build_number": 8,
+                    "failures": [],
+                },
+                {
+                    "job_name": "child-labels-only-rule",
+                    "build_number": 9,
+                    "failures": [],
+                },
+            ],
+        }
+
+        async def _seed() -> None:
+            await storage.set_job_metadata(
+                "parent-cnv-pipeline", team="core-parent", tier="0", version="4.22"
+            )
+            await storage.set_job_metadata(
+                "child-db-override", team="db-team", tier="2", version="4.23"
+            )
+            await storage.save_result(
+                job_id="job-rules-child",
+                jenkins_url="https://jenkins.example.com/job/parent-cnv-pipeline/42/",
+                status="completed",
+                result=result_payload,
+            )
+
+        env = {"METADATA_RULES_FILE": str(rules_file)}
+        for client in make_app_client(temp_db_path, env):
+            admin_login(client)
+            asyncio.run(_seed())
+
+            resp = client.get("/results/job-rules-child")
+            assert resp.status_code == 200
+            cm = resp.json()["child_metadata"]
+            # Rule fallback for child with no DB row
+            assert cm["child-storage-tier1"]["job_name"] == "child-storage-tier1"
+            assert cm["child-storage-tier1"]["team"] == "storage-platform"
+            assert cm["child-storage-tier1"]["tier"] == "1"
+            assert cm["child-storage-tier1"]["version"] == "4.22"
+            # Declared DB row takes precedence over metadata rules
+            assert cm["child-db-override"]["team"] == "db-team"
+            assert cm["child-db-override"]["tier"] == "2"
+            # Labels-only rule (no team/tier/version) is omitted
+            assert "child-labels-only-rule" not in cm
+
+            # _build_export_context resolves rule-backed child metadata AND preserves root tags
+            settings = get_settings()
+            child_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-rules-child",
+                    result_data=result_payload,
+                    settings=settings,
+                    child_job_name="child-storage-tier1",
+                    child_build_number=7,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert child_ctx.job_metadata["team"] == "storage-platform"
+            assert child_ctx.job_metadata["tier"] == "1"
+            assert child_ctx.tags == ["maya", "v4.22.14.rhel9-1"]
+
+            # Declared DB row still wins over rules in _build_export_context
+            override_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-rules-child",
+                    result_data=result_payload,
+                    settings=settings,
+                    child_job_name="child-db-override",
+                    child_build_number=8,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert override_ctx.job_metadata["team"] == "db-team"
+
+            # Unmatched / labels-only child falls back to parent metadata
+            parent_fallback_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-rules-child",
+                    result_data=result_payload,
+                    settings=settings,
+                    child_job_name="child-labels-only-rule",
+                    child_build_number=9,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert parent_fallback_ctx.job_metadata["team"] == "core-parent"
+
+    def test_get_result_child_metadata_falls_back_to_rules_on_db_error_and_parent_stays_db_only(
+        self, temp_db_path: Path, tmp_path: Path
+    ) -> None:
+        """Transient DB error still falls back to metadata-rules.yaml for children; parent uses DB only."""
+        from rootcoz.main import _build_export_context, _resolve_effective_job_metadata
+
+        rules_file = tmp_path / "metadata-rules.yaml"
+        rules_file.write_text(
+            "metadata_rules:\n"
+            "  - pattern: '*storage-tier1*'\n"
+            "    team: storage-platform\n"
+            "    tier: '1'\n"
+            "    version: '4.22'\n"
+            "  - pattern: '*root-only-rule*'\n"
+            "    team: rule-parent-team\n"
+            "    tier: '2'\n"
+            "    version: '4.22'\n",
+            encoding="utf-8",
+        )
+        result_payload: dict[str, Any] = {
+            "job_name": "parent-root-only-rule",
+            "build_number": 10,
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "child-storage-tier1",
+                    "build_number": 3,
+                    "failures": [],
+                }
+            ],
+        }
+
+        async def _seed() -> None:
+            await storage.save_result(
+                job_id="job-db-err-rules",
+                jenkins_url="https://jenkins.example.com/job/parent-root-only-rule/10/",
+                status="completed",
+                result=result_payload,
+            )
+
+        env = {"METADATA_RULES_FILE": str(rules_file)}
+        for client in make_app_client(temp_db_path, env):
+            admin_login(client)
+            asyncio.run(_seed())
+
+            # Transient DB failure during child metadata bulk lookup still resolves via metadata-rules.yaml.
+            with patch(
+                "rootcoz.main.storage.get_job_metadata_bulk",
+                new=AsyncMock(side_effect=RuntimeError("transient db error")),
+            ) as mock_bulk_err:
+                resp = client.get("/results/job-db-err-rules")
+            assert resp.status_code == 200
+            body = resp.json()
+            mock_bulk_err.assert_awaited_once_with(["child-storage-tier1"])
+            assert body["metadata"] is None
+            assert body["child_metadata"]["child-storage-tier1"]["team"] == (
+                "storage-platform"
+            )
+            assert body["child_metadata"]["child-storage-tier1"]["tier"] == "1"
+            assert body["child_metadata"]["child-storage-tier1"]["version"] == "4.22"
+
+            # Parent job stays DB-only in _resolve_effective_job_metadata and _build_export_context
+            # (1:1 aligned with GET /results/{job_id} metadata=None).
+            settings = get_settings()
+            assert (
+                asyncio.run(
+                    _resolve_effective_job_metadata(
+                        None, "parent-root-only-rule", settings=settings
+                    )
+                )
+                == {}
+            )
+            root_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-db-err-rules",
+                    result_data=result_payload,
+                    settings=settings,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                    fetch_effective_classifications=False,
+                )
+            )
+            assert root_ctx.job_metadata == {}
+
+            # Child push still resolves from metadata-rules.yaml when DB lookup raises.
+            with patch(
+                "rootcoz.main.storage.get_job_metadata",
+                new=AsyncMock(side_effect=RuntimeError("transient db error")),
+            ):
+                child_ctx = asyncio.run(
+                    _build_export_context(
+                        job_id="job-db-err-rules",
+                        result_data=result_payload,
+                        settings=settings,
+                        child_job_name="child-storage-tier1",
+                        child_build_number=3,
+                        fetch_history=False,
+                        fetch_tracked_in_links=False,
+                        fetch_effective_classifications=False,
+                    )
+                )
+            assert child_ctx.job_metadata["team"] == "storage-platform"
+            assert child_ctx.job_metadata["tier"] == "1"
+
+    def test_put_settings_validates_greenwave_tag_pattern(
+        self, temp_db_path: Path
+    ) -> None:
+        """PUT /api/admin/settings enforces GREENWAVE_TAG_PATTERN regex/ReDoS/group rules."""
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            valid = client.put(
+                "/api/admin/settings",
+                json={
+                    "settings": {
+                        "greenwave_tag_pattern": (
+                            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$"
+                        )
+                    }
+                },
+            )
+            assert valid.status_code == 200
+            assert "greenwave_tag_pattern" in valid.json()["updated"]
+
+            # Clearing to empty string is valid
+            cleared = client.put(
+                "/api/admin/settings",
+                json={"settings": {"greenwave_tag_pattern": ""}},
+            )
+            assert cleared.status_code == 200
+
+            for bad_pattern, expected in (
+                ("[unclosed", "not a valid regex"),
+                ("(a+)+", "nested quantifiers"),
+                ("(?P<tag>.*)", "reserved built-in"),
+            ):
+                bad = client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"greenwave_tag_pattern": bad_pattern}},
+                )
+                assert bad.status_code == 400
+                assert expected in bad.json()["detail"]

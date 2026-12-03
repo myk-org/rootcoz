@@ -3787,7 +3787,10 @@ def push_rp_cmd(
 def push_cmd(
     job_id: str = typer.Argument(help="Job ID to push results for."),
     plugin: str = typer.Option(
-        ..., "--plugin", "-p", help="Exporter plugin name (e.g. 'reportportal')."
+        ...,
+        "--plugin",
+        "-p",
+        help="Exporter plugin name: 'reportportal', 'datadog' or 'greenwave'.",
     ),
     child_job_name: str | None = typer.Option(
         None, "--child-job-name", help="Child job name (for pipeline child push)."
@@ -3797,9 +3800,60 @@ def push_cmd(
         "--child-build-number",
         help="Child build number (for pipeline child push).",
     ),
+    subject_identifier: str | None = typer.Option(
+        None,
+        "--subject-identifier",
+        help=(
+            "Artifact/build identifier (e.g. build NVR). For Greenwave pushes, "
+            "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER template "
+            "(HTTP 422 if unset/unresolved or blank; never falls back to job_name)."
+        ),
+    ),
+    waiver_comment: str | None = typer.Option(
+        None,
+        "--waiver-comment",
+        help=(
+            "Human justification comment for the WaiverDB waiver. Defaults to "
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT template, tracked-in URLs, "
+            "report URL, or job summary for Greenwave pushes."
+        ),
+    ),
+    product_version: str | None = typer.Option(
+        None,
+        "--product-version",
+        help=(
+            "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
+            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION "
+            "template (HTTP 422 if unset/unresolved or blank; never falls back "
+            "to job_name)."
+        ),
+    ),
+    testcase: str | None = typer.Option(
+        None,
+        "--testcase",
+        help=(
+            "Existing failed gating testcase name to waive in WaiverDB. For "
+            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_TESTCASE "
+            "template (HTTP 422 if unset/unresolved or blank; never falls back "
+            "to job_name)."
+        ),
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Push analysis results to an exporter plugin."""
+    # Config-file fallback for the Greenwave waiver comment (CLI flag wins).
+    # Explicit blank (--waiver-comment "") stays "" instead of None so the
+    # server rejects it with 422 rather than silently falling back to server
+    # defaults; omitting the flag (None) lets the server resolve defaults.
+    cfg = _state.get("server_config")
+    if waiver_comment is not None:
+        effective_waiver_comment: str | None = waiver_comment.strip()
+    elif plugin == "greenwave":
+        effective_waiver_comment = (
+            (cfg.greenwave_waiver_comment or "").strip() if cfg else ""
+        ) or None
+    else:
+        effective_waiver_comment = None
     data = _run_client_command(
         json_output,
         lambda c: c.push_to_exporter(
@@ -3807,6 +3861,10 @@ def push_cmd(
             plugin,
             child_job_name=child_job_name,
             child_build_number=child_build_number,
+            subject_identifier=subject_identifier,
+            waiver_comment=effective_waiver_comment,
+            product_version=product_version,
+            testcase=testcase,
         ),
         emit_output=False,
     )
@@ -4997,7 +5055,7 @@ def admin_settings_import(
 @admin_settings_app.command("test")
 def admin_settings_test(
     integration: str = typer.Argument(
-        help="Integration to test (jenkins, jira, github, reportportal, datadog, prow)."
+        help="Integration to test (jenkins, jira, github, reportportal, datadog, greenwave, prow)."
     ),
     json_output: bool = _JSON_OPTION,
 ) -> None:

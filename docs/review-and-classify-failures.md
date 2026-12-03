@@ -107,7 +107,10 @@ The `AI Spend` section of the report page attributes what the job spent: a break
   That is expected. Switching to `CODE ISSUE` removes old bug-report content, switching to `PRODUCT BUG` removes old suggested-fix content, and switching to `INFRASTRUCTURE` removes both.
 
 - `I never see the Report Portal prompt.`  
-  The `All failures reviewed. Update Report Portal?` prompt only appears when every failure in the job is reviewed and Report Portal is enabled for the server.
+  The `All failures reviewed` prompt only appears when every failure in the job is reviewed and at least one exporter is enabled for the server — Report Portal, Datadog, or Greenwave. It then offers each enabled exporter's push.
+
+- `What is the text I have to approve before a Greenwave push?`  
+  The Greenwave exporter is WaiverDB-only — it never writes to ResultsDB. In the push dialog, `Subject identifier`, `Testcase`, and `Product version` are fail-closed: each pre-fills **only** from its configured `GREENWAVE_DEFAULT_*` server template (supporting job context plus tag placeholders extracted by `GREENWAVE_TAG_PATTERN`) and opens empty as a required input when unset or when any referenced placeholder is empty for the job. `Waiver comment` pre-fills from `GREENWAVE_DEFAULT_WAIVER_COMMENT` or its automatic fallback chain (`Tracked in <urls>` → `Reviewed in RootCoz: <report_url>` → `Reviewed in RootCoz (<job_name> …)`). You can edit any field before submitting, and the dialog displays a live **WaiverDB comment preview** rendering the exact composed comment — `<actual user>: <live comment> — rootcoz: <effective classifications>, reviewed by <human reviewers>` — before you tick `I approve the waiver details above.` Nothing is sent until all four fields are filled and approved; editing any field voids the approval, and submission posts `waived: true` with that exact composed comment to WaiverDB. For a pipeline job the prompt pushes the root result only — child jobs carry their own push button and their own waiver form.
 
 ## Related Pages
 

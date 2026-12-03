@@ -128,6 +128,31 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     }
     assert "value_traps" not in by_key["jenkins_timeout"]
 
+    assert by_key["greenwave_tag_pattern"]["section"] == "greenwave"
+    assert by_key["greenwave_tag_pattern"]["sensitive"] is False
+    assert by_key["greenwave_tag_pattern"]["restart_required"] is False
+    assert "{tag}" in by_key["greenwave_tag_pattern"]["hint"]
+
+    for key in (
+        "greenwave_default_subject_identifier",
+        "greenwave_default_testcase",
+        "greenwave_default_product_version",
+        "greenwave_default_waiver_comment",
+    ):
+        assert by_key[key]["section"] == "greenwave"
+        assert by_key[key]["sensitive"] is False
+        assert by_key[key]["restart_required"] is False
+        hint = by_key[key]["hint"]
+        for var in (
+            "{job_name}",
+            "{build_number}",
+            "{team}",
+            "{tier}",
+            "{version}",
+            "{tag}",
+        ):
+            assert var in hint
+
 
 # ---------------------------------------------------------------------------
 # Single-source SSO provider derivation (no hardcoded tuples)

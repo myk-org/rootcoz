@@ -50,6 +50,9 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         "reportportal_api_token",
         "datadog_api_key",
         "datadog_app_key",
+        "greenwave_api_token",
+        "greenwave_oidc_client_secret",
+        "greenwave_basic_password",
     }
 )
 

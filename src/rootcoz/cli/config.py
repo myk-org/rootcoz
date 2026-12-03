@@ -61,6 +61,12 @@ class ServerConfig:
     # Prow
     prow_url: str = ""
     gcs_bucket: str = ""
+    # Greenwave exporter push default (optional waiver comment override for
+    # `rootcoz push --plugin greenwave`; omitted gating flags resolve strictly
+    # from server GREENWAVE_DEFAULT_* templates (fail-closed), while omitted
+    # `--waiver-comment` checks `greenwave_waiver_comment` ->
+    # `GREENWAVE_DEFAULT_WAIVER_COMMENT` -> automatic fallback chain)
+    greenwave_waiver_comment: str = ""
     # Job metadata labels (comma-separated); merged into job_metadata.labels on analyze
     labels: str = ""
     # Authentication
@@ -252,6 +258,8 @@ def _server_config_from_dict(data: dict[str, Any]) -> ServerConfig:
         # Prow
         prow_url=data.get("prow_url", ""),
         gcs_bucket=data.get("gcs_bucket", ""),
+        # Greenwave push default (used by `rootcoz push --plugin greenwave`)
+        greenwave_waiver_comment=_validated_str(data, "greenwave_waiver_comment"),
         # Job metadata labels (fall back to legacy metadata_labels key)
         labels=_validated_str(data, "labels")
         if "labels" in data
