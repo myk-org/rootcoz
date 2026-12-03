@@ -264,6 +264,100 @@ class TestClassificationOverrideFilters:
         )
         assert rows["details"] == []
 
+    def test_classification_overrides_api_exposes_accuracy_breakdown(
+        self, _init_db, temp_db_path: Path, client: TestClient
+    ) -> None:
+        """GET /api/reports/classification-overrides exposes human/auto/group accuracy breakdown."""
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.save_result(
+                    "api-ov-1",
+                    "https://jenkins.example.com/job/api-ov-job/1",
+                    "completed",
+                    {
+                        "job_name": "api-ov-job",
+                        "build_number": 1,
+                        "analysis_state": "analyzed",
+                        "failures": [],
+                    },
+                )
+                async with storage._connect_db() as db:
+                    for tname, sig in (
+                        ("t_ov_1", "sig_shared"),
+                        ("t_ov_2", "sig_shared"),
+                        ("t_ok", "sig_ok"),
+                        ("t_auto", "sig_auto"),
+                    ):
+                        await db.execute(
+                            "INSERT INTO failure_history"
+                            " (job_id, job_name, build_number, test_name,"
+                            "  error_signature, classification)"
+                            " VALUES ('api-ov-1', 'api-ov-job', 1, ?, ?, 'CODE ISSUE')",
+                            (tname, sig),
+                        )
+                    for tname, user in (
+                        ("t_ov_1", "alice"),
+                        ("t_ov_2", "alice"),
+                        ("t_ok", "alice"),
+                        ("t_auto", storage.AI_SYSTEM_USERNAME),
+                    ):
+                        await db.execute(
+                            "INSERT INTO failure_reviews"
+                            " (job_id, test_name, reviewed, username)"
+                            " VALUES ('api-ov-1', ?, 1, ?)",
+                            (tname, user),
+                        )
+                    for tname in ("t_ov_1", "t_ov_2"):
+                        await db.execute(
+                            "INSERT INTO test_classifications"
+                            " (job_id, job_name, test_name, child_build_number,"
+                            "  classification, original_classification,"
+                            "  created_by, visible, is_carried_forward)"
+                            " VALUES ('api-ov-1', '', ?, 0, 'PRODUCT BUG',"
+                            "  'CODE ISSUE', 'alice', 1, 0)",
+                            (tname,),
+                        )
+                    await db.commit()
+
+        asyncio.run(_seed())
+
+        # Admin sees all 6 breakdown fields with accurate values
+        admin_resp = client.get("/api/reports/classification-overrides")
+        assert admin_resp.status_code == 200, admin_resp.text
+        body = admin_resp.json()
+        assert body["human_reviewed"] == 3
+        assert body["auto_reviewed"] == 1
+        assert body["human_ai_accuracy_pct"] == round(1 / 3 * 100, 1)
+        assert body["reviewed_groups"] == 2
+        assert body["overridden_groups"] == 1
+        assert body["group_accuracy_pct"] == 50.0
+
+        # User with can_view_reports=True gets the same 200 payload
+        reporter_cookies = _register_and_login(client, "reports_viewer")
+        grant_resp = client.put(
+            "/api/admin/users/reports_viewer/can-view-reports",
+            json={"can_view_reports": True},
+        )
+        assert grant_resp.status_code == 200, grant_resp.text
+        with TestClient(client.app) as reporter_client:
+            rep_resp = reporter_client.get(
+                "/api/reports/classification-overrides", cookies=reporter_cookies
+            )
+            assert rep_resp.status_code == 200, rep_resp.text
+            rep_body = rep_resp.json()
+            assert rep_body["human_reviewed"] == 3
+            assert rep_body["auto_reviewed"] == 1
+            assert rep_body["group_accuracy_pct"] == 50.0
+
+        # User without can_view_reports is still refused with 403
+        plain_cookies = _register_and_login(client, "no_reports_viewer")
+        with TestClient(client.app) as plain_client:
+            denied = plain_client.get(
+                "/api/reports/classification-overrides", cookies=plain_cookies
+            )
+            assert denied.status_code == 403
+
 
 class TestReportsTotalsPassedCountApi:
     def test_reports_totals_returns_passed_count_for_all_row_shapes(

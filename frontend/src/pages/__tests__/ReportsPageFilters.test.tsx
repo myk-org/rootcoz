@@ -475,4 +475,154 @@ describe('ReportsPage filters', () => {
     expect(within(emptyRow).getByText('suite-empty')).toBeInTheDocument()
     expect(within(emptyRow).getByText('—')).toBeInTheDocument()
   })
+
+  it('renders human AI accuracy, error-group accuracy, and auto-reviewed breakdown cards on Classification Overrides tab', async () => {
+    const fallback = apiGet.getMockImplementation()!
+    apiGet.mockImplementation((path: string) => {
+      if (path.startsWith('/api/reports/classification-overrides')) {
+        return Promise.resolve({
+          total: 4,
+          total_reviewed: 12,
+          ai_correct: 8,
+          ai_accuracy_pct: 66.7,
+          human_reviewed: 7,
+          auto_reviewed: 3,
+          human_ai_accuracy_pct: 42.9,
+          reviewed_groups: 4,
+          overridden_groups: 1,
+          group_accuracy_pct: 75,
+          groups: [],
+          details: [],
+        })
+      }
+      return fallback(path)
+    })
+
+    renderReports('/reports?report=classification-overrides')
+
+    const humanAccCard = await screen.findByTestId('stat-human-ai-accuracy')
+    expect(within(humanAccCard).getByText('Human AI Accuracy')).toBeInTheDocument()
+    expect(within(humanAccCard).getByText('42.9%')).toHaveClass('text-signal-red')
+    expect(within(humanAccCard).getByText('7 human-reviewed (by review date)')).toBeInTheDocument()
+
+    const groupAccCard = screen.getByTestId('stat-group-accuracy')
+    expect(within(groupAccCard).getByText('Error-Group Accuracy')).toBeInTheDocument()
+    expect(within(groupAccCard).getByText('75%')).toHaveClass('text-signal-orange')
+    expect(within(groupAccCard).getByText('3/4 groups correct · 1 overridden (by review date)')).toBeInTheDocument()
+
+    const totalOverridesCard = screen.getByTestId('stat-total-overrides')
+    expect(within(totalOverridesCard).getByText('Total Overrides')).toBeInTheDocument()
+    expect(within(totalOverridesCard).getByText('4')).toHaveClass('text-signal-orange')
+    expect(within(totalOverridesCard).getByText('By override date (all axes)')).toBeInTheDocument()
+
+    const humanReviewedCard = screen.getByTestId('stat-human-reviewed')
+    expect(within(humanReviewedCard).getByText('Human Reviewed')).toBeInTheDocument()
+    expect(within(humanReviewedCard).getByText('7')).toHaveClass('text-text-primary')
+    expect(within(humanReviewedCard).getByText('4 unique error groups')).toBeInTheDocument()
+
+    const autoReviewedCard = screen.getByTestId('stat-auto-reviewed')
+    expect(within(autoReviewedCard).getByText('Auto-Reviewed')).toBeInTheDocument()
+    expect(within(autoReviewedCard).getByText('3')).toHaveClass('text-text-secondary')
+    expect(within(autoReviewedCard).getByText('Excluded from accuracy')).toBeInTheDocument()
+
+    const totalReviewedCard = screen.getByTestId('stat-total-reviewed')
+    expect(within(totalReviewedCard).getByText('Total Reviewed')).toBeInTheDocument()
+    expect(within(totalReviewedCard).getByText('12')).toHaveClass('text-text-primary')
+    expect(within(totalReviewedCard).getByText('All reviews (incl. auto & submitted)')).toBeInTheDocument()
+  })
+
+  it('applies accuracy tone thresholds (>=80 green, >=60 orange, <60 red) and muted tone when denominator is 0', async () => {
+    const fallback = apiGet.getMockImplementation()!
+    apiGet.mockImplementation((path: string) => {
+      if (path.startsWith('/api/reports/classification-overrides')) {
+        return Promise.resolve({
+          total: 1,
+          total_reviewed: 5,
+          ai_correct: 4,
+          ai_accuracy_pct: 80,
+          human_reviewed: 5,
+          auto_reviewed: 0,
+          human_ai_accuracy_pct: 80,
+          reviewed_groups: 5,
+          overridden_groups: 2,
+          group_accuracy_pct: 60,
+          groups: [],
+          details: [],
+        })
+      }
+      return fallback(path)
+    })
+
+    const { unmount } = renderReports('/reports?report=classification-overrides')
+
+    const humanGreen = await screen.findByTestId('stat-human-ai-accuracy')
+    expect(within(humanGreen).getByText('80%')).toHaveClass('text-signal-green')
+    const groupOrange = screen.getByTestId('stat-group-accuracy')
+    expect(within(groupOrange).getByText('60%')).toHaveClass('text-signal-orange')
+    expect(within(groupOrange).getByText('3/5 groups correct · 2 overridden (by review date)')).toBeInTheDocument()
+    unmount()
+
+    // Zero denominator (e.g. submitted-only filter or legacy payload missing optional fields) uses muted text-text-tertiary
+    apiGet.mockImplementation((path: string) => {
+      if (path.startsWith('/api/reports/classification-overrides')) {
+        return Promise.resolve({
+          total: 2,
+          total_reviewed: 2,
+          ai_correct: 0,
+          ai_accuracy_pct: 0,
+          groups: [],
+          details: [],
+        })
+      }
+      return fallback(path)
+    })
+
+    renderReports('/reports?report=classification-overrides')
+
+    const zeroHumanCard = await screen.findByTestId('stat-human-ai-accuracy')
+    const zeroHumanVal = within(zeroHumanCard).getByText('0%')
+    expect(zeroHumanVal).toHaveClass('text-text-tertiary')
+    expect(zeroHumanVal).not.toHaveClass('text-signal-red')
+    expect(within(zeroHumanCard).getByText('0 human-reviewed (by review date)')).toBeInTheDocument()
+
+    const zeroGroupCard = screen.getByTestId('stat-group-accuracy')
+    const zeroGroupVal = within(zeroGroupCard).getByText('0%')
+    expect(zeroGroupVal).toHaveClass('text-text-tertiary')
+    expect(zeroGroupVal).not.toHaveClass('text-signal-red')
+    expect(within(zeroGroupCard).getByText('0/0 groups correct · 0 overridden (by review date)')).toBeInTheDocument()
+  })
+
+  it('keeps override-date total separate from review-date group accuracy on cross-day date filters', async () => {
+    const fallback = apiGet.getMockImplementation()!
+    apiGet.mockImplementation((path: string) => {
+      if (path.startsWith('/api/reports/classification-overrides')) {
+        return Promise.resolve({
+          total: 0,
+          total_reviewed: 2,
+          ai_correct: 1,
+          ai_accuracy_pct: 50,
+          human_reviewed: 2,
+          auto_reviewed: 0,
+          human_ai_accuracy_pct: 50,
+          reviewed_groups: 2,
+          overridden_groups: 1,
+          group_accuracy_pct: 50,
+          groups: [],
+          details: [],
+        })
+      }
+      return fallback(path)
+    })
+
+    renderReports('/reports?report=classification-overrides&date_from=2026-03-02&date_to=2026-03-02')
+
+    const totalOverridesCard = await screen.findByTestId('stat-total-overrides')
+    expect(within(totalOverridesCard).getByText('0')).toBeInTheDocument()
+    expect(within(totalOverridesCard).getByText('By override date (all axes)')).toBeInTheDocument()
+    expect(within(totalOverridesCard).queryByText(/groups overridden/)).toBeNull()
+
+    const groupAccCard = screen.getByTestId('stat-group-accuracy')
+    expect(within(groupAccCard).getByText('50%')).toBeInTheDocument()
+    expect(within(groupAccCard).getByText('1/2 groups correct · 1 overridden (by review date)')).toBeInTheDocument()
+  })
 })

@@ -340,6 +340,8 @@ The two chat streams carry the answer itself. `event: chat-delta` with `data: {"
 
 Date bounds use the `date_from` and `date_to` query names. The legacy `from` and `to` names are still accepted and mean the same thing, so links and saved views written before the unified filter contract keep working; they are not advertised in the schema. `submitted_by` is repeatable with the same trimmed, case-insensitive substring match and the same 50-value / 64-char caps as the dashboard, and `analysis_state` takes `submitted` or `analyzed` (empty means both; anything else is a `400`). Without report access you get `403 Reports access required`.
 
+`GET /api/reports/classification-overrides` keeps its backward-compatible fields (`total`, `total_reviewed`, `ai_correct`, `ai_accuracy_pct`, `groups`, and `details`) and adds six accuracy breakdown fields: `human_reviewed`, `auto_reviewed`, `human_ai_accuracy_pct`, `reviewed_groups`, `overridden_groups`, and `group_accuracy_pct`. `human_reviewed` counts human-reviewed failures on analyzed runs and excludes both `rootcoz-ai` auto-reviews and unanalyzed (`analysis_state=submitted`) runs; `auto_reviewed` counts `rootcoz-ai` auto-reviews on analyzed runs. `human_ai_accuracy_pct` measures root-cause (`override_axis=classification`) accuracy across `human_reviewed` failures, keeping `override_axis=pattern` overrides separate. `reviewed_groups`, `overridden_groups`, and `group_accuracy_pct` deduplicate human-reviewed analyzed failures by `(job_id, resolved_error_signature)` (using `error_signature_v2` when present, otherwise `error_signature`, with a per-failure fallback when no signature is recorded) and count only `classification`-axis overrides.
+
 ### Metadata assignment
 
 | Method | Path | Min role |

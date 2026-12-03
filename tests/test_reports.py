@@ -312,6 +312,12 @@ class TestReportOverrides:
             assert result["total"] == 0
             assert result["groups"] == []
             assert result["details"] == []
+            assert result["human_reviewed"] == 0
+            assert result["auto_reviewed"] == 0
+            assert result["human_ai_accuracy_pct"] == 0
+            assert result["reviewed_groups"] == 0
+            assert result["overridden_groups"] == 0
+            assert result["group_accuracy_pct"] == 0
 
     @pytest.mark.asyncio
     async def test_with_data(self, populated_db: Path):
@@ -440,6 +446,1135 @@ class TestReportOverrides:
             assert len(test_foo) >= 1, (
                 "Top-level override (empty job_name) was dropped by exclude_tags"
             )
+
+    @pytest.mark.asyncio
+    async def test_auto_review_excluded_from_human_accuracy(self, setup_test_db: Path):
+        """Auto-reviewed rows (rootcoz-ai) are excluded from human accuracy and group counts."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-auto-1",
+                jenkins_url="https://jenkins.example.com/job/auto-job/1/",
+                status="completed",
+                result={
+                    "job_name": "auto-job",
+                    "build_number": 1,
+                    "failures": [
+                        {"test_name": "test_auto", "error": "err1"},
+                        {"test_name": "test_human", "error": "err2"},
+                    ],
+                },
+            )
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        "job-auto-1",
+                        "auto-job",
+                        1,
+                        "test_auto",
+                        "err1",
+                        "sig_auto",
+                        "CODE ISSUE",
+                    ),
+                )
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        "job-auto-1",
+                        "auto-job",
+                        1,
+                        "test_human",
+                        "err2",
+                        "sig_human",
+                        "CODE ISSUE",
+                    ),
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username)
+                       VALUES (?, ?, 1, ?)""",
+                    ("job-auto-1", "test_auto", storage.AI_SYSTEM_USERNAME),
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username)
+                       VALUES (?, ?, 1, ?)""",
+                    ("job-auto-1", "test_human", "alice"),
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        created_by, job_id, visible, is_carried_forward)
+                       VALUES (?, '', ?, ?, ?, ?, 1, 0)""",
+                    (
+                        "test_human",
+                        "PRODUCT BUG",
+                        "CODE ISSUE",
+                        "alice",
+                        "job-auto-1",
+                    ),
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["total_reviewed"] == 2
+            assert result["ai_accuracy_pct"] == 50.0
+            assert result["human_reviewed"] == 1
+            assert result["auto_reviewed"] == 1
+            assert result["human_ai_accuracy_pct"] == 0.0
+            assert result["reviewed_groups"] == 1
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_submitted_runs_excluded_from_human_and_group_accuracy(
+        self, setup_test_db: Path
+    ):
+        """Unanalyzed submitted jobs do not inflate human or error-group accuracy."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-analyzed",
+                jenkins_url="https://jenkins.example.com/job/an-job/1/",
+                status="completed",
+                result={
+                    "job_name": "an-job",
+                    "build_number": 1,
+                    "analysis_state": "analyzed",
+                    "failures": [{"test_name": "test_a1", "error": "err"}],
+                },
+            )
+            await storage.save_result(
+                job_id="job-submitted",
+                jenkins_url="https://jenkins.example.com/job/sub-job/1/",
+                status="completed",
+                result={
+                    "job_name": "sub-job",
+                    "build_number": 1,
+                    "analysis_state": "submitted",
+                    "failures": [
+                        {"test_name": "test_s1", "error": "err1"},
+                        {"test_name": "test_s2", "error": "err2"},
+                    ],
+                },
+            )
+            async with storage._connect_db() as conn:
+                for job_id, jname, tname, sig in (
+                    ("job-analyzed", "an-job", "test_a1", "sig_a1"),
+                    ("job-submitted", "sub-job", "test_s1", "sig_s1"),
+                    ("job-submitted", "sub-job", "test_s2", "sig_s2"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, classification)
+                           VALUES (?, ?, 1, ?, 'err', ?, 'CODE ISSUE')""",
+                        (job_id, jname, tname, sig),
+                    )
+                    await conn.execute(
+                        """INSERT INTO failure_reviews
+                           (job_id, test_name, reviewed, username)
+                           VALUES (?, ?, 1, 'alice')""",
+                        (job_id, tname),
+                    )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_s1', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'alice', 'job-submitted', 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["total_reviewed"] == 3
+            assert result["human_reviewed"] == 1
+            assert result["auto_reviewed"] == 0
+            assert result["human_ai_accuracy_pct"] == 100.0
+            assert result["reviewed_groups"] == 1
+            assert result["overridden_groups"] == 0
+            assert result["group_accuracy_pct"] == 100.0
+
+            sub_only = await storage.get_report_classification_overrides(
+                analysis_state="submitted"
+            )
+            assert sub_only["human_reviewed"] == 0
+            assert sub_only["auto_reviewed"] == 0
+            assert sub_only["human_ai_accuracy_pct"] == 0
+            assert sub_only["reviewed_groups"] == 0
+            assert sub_only["overridden_groups"] == 0
+            assert sub_only["group_accuracy_pct"] == 0
+            assert [d["job_id"] for d in sub_only["details"]] == ["job-submitted"]
+
+    @pytest.mark.asyncio
+    async def test_pattern_override_separated_from_classification_accuracy(
+        self, setup_test_db: Path
+    ):
+        """Pattern-only overrides (e.g. NEW -> FLAKY) do not penalise root-cause accuracy."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-pat",
+                jenkins_url="https://jenkins.example.com/job/pat-job/1/",
+                status="completed",
+                result={
+                    "job_name": "pat-job",
+                    "build_number": 1,
+                    "failures": [
+                        {"test_name": "test_1", "error": "err1"},
+                        {"test_name": "test_2", "error": "err2"},
+                    ],
+                },
+            )
+            async with storage._connect_db() as conn:
+                for tname, sig in (("test_1", "sig_1"), ("test_2", "sig_2")):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, classification, pattern)
+                           VALUES ('job-pat', 'pat-job', 1, ?, 'err', ?, 'CODE ISSUE', 'NEW')""",
+                        (tname, sig),
+                    )
+                    await conn.execute(
+                        """INSERT INTO failure_reviews
+                           (job_id, test_name, reviewed, username)
+                           VALUES ('job-pat', ?, 1, 'alice')""",
+                        (tname,),
+                    )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, pattern,
+                        original_classification, original_pattern,
+                        created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_1', '', '', 'FLAKY', '', 'NEW',
+                               'alice', 'job-pat', 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["total"] == 1
+            assert result["ai_accuracy_pct"] == 50.0
+            assert result["human_reviewed"] == 2
+            assert result["human_ai_accuracy_pct"] == 100.0
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 0
+            assert result["group_accuracy_pct"] == 100.0
+
+    @pytest.mark.asyncio
+    async def test_error_group_deduplication_and_v2_signature_resolution(
+        self, setup_test_db: Path
+    ):
+        """Error groups deduplicate via resolve_signature (v2 > v1) and fall back per-test when empty."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-grp",
+                jenkins_url="https://jenkins.example.com/job/grp-job/1/",
+                status="completed",
+                result={
+                    "job_name": "grp-job",
+                    "build_number": 1,
+                    "failures": [],
+                },
+            )
+            async with storage._connect_db() as conn:
+                # 4 tests sharing error_signature_v2='v2_shared' with distinct v1 anchors
+                for idx, v1 in enumerate(("v1_a", "v1_b", "v1_c", "v1_d"), start=1):
+                    tname = f"test_v2_{idx}"
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, error_signature_v2, classification)
+                           VALUES ('job-grp', 'grp-job', 1, ?, 'err', ?, 'v2_shared', 'CODE ISSUE')""",
+                        (tname, v1),
+                    )
+                    await conn.execute(
+                        """INSERT INTO failure_reviews
+                           (job_id, test_name, reviewed, username)
+                           VALUES ('job-grp', ?, 1, 'alice')""",
+                        (tname,),
+                    )
+                    await conn.execute(
+                        """INSERT INTO test_classifications
+                           (test_name, job_name, classification, original_classification,
+                            created_by, job_id, visible, is_carried_forward)
+                           VALUES (?, '', 'PRODUCT BUG', 'CODE ISSUE',
+                                   'alice', 'job-grp', 1, 0)""",
+                        (tname,),
+                    )
+
+                # 1 legacy v1-only test (not overridden; blank-username legacy review)
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, error_signature_v2, classification)
+                       VALUES ('job-grp', 'grp-job', 1, 'test_v1_only', 'err', 'v1_other', NULL, 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username)
+                       VALUES ('job-grp', 'test_v1_only', 1, '')"""
+                )
+                # Carried-forward row on test_v1_only must NOT count as human override
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_v1_only', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'alice', 'job-grp', 1, 1)"""
+                )
+
+                # 2 signatureless tests (neither overridden) — must stay 2 distinct groups
+                for tname in ("test_nosig_1", "test_nosig_2"):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, error_signature_v2, classification)
+                           VALUES ('job-grp', 'grp-job', 1, ?, 'err', '', NULL, 'CODE ISSUE')""",
+                        (tname,),
+                    )
+                    await conn.execute(
+                        """INSERT INTO failure_reviews
+                           (job_id, test_name, reviewed, username)
+                           VALUES ('job-grp', ?, 1, 'bob')""",
+                        (tname,),
+                    )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 7
+            assert result["human_ai_accuracy_pct"] == round(3 / 7 * 100, 1)
+            assert result["reviewed_groups"] == 4
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 75.0
+
+    @pytest.mark.asyncio
+    async def test_same_signature_across_different_jobs_counts_as_separate_groups(
+        self, setup_test_db: Path
+    ):
+        """Identical signatures across different jobs are distinct error groups."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            for job_id, jname in (
+                ("job-s1", "same-sig-job"),
+                ("job-s2", "same-sig-job"),
+            ):
+                await storage.save_result(
+                    job_id=job_id,
+                    jenkins_url=f"https://jenkins.example.com/job/{jname}/{job_id}/",
+                    status="completed",
+                    result={"job_name": jname, "build_number": 1, "failures": []},
+                )
+            async with storage._connect_db() as conn:
+                for job_id in ("job-s1", "job-s2"):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, classification)
+                           VALUES (?, 'same-sig-job', 1, 'test_x', 'err', 'sig_same', 'CODE ISSUE')""",
+                        (job_id,),
+                    )
+                    await conn.execute(
+                        """INSERT INTO failure_reviews
+                           (job_id, test_name, reviewed, username)
+                           VALUES (?, 'test_x', 1, 'alice')""",
+                        (job_id,),
+                    )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_x', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'alice', 'job-s1', 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 50.0
+
+    @pytest.mark.asyncio
+    async def test_filters_narrow_human_and_group_breakdown(self, setup_test_db: Path):
+        """Filters (team, tags, cross-day dates, submitters, test_name) preserve true overrides."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.set_job_metadata(
+                "my-top-level-job", team="platform", labels=["nightly", "critical"]
+            )
+            await storage.set_job_metadata(
+                "other-team-job", team="storage", labels=["smoke"]
+            )
+            await storage.save_result(
+                job_id="job-filt-1",
+                jenkins_url="https://jenkins.example.com/job/my-top-level-job/1/",
+                status="completed",
+                result={
+                    "job_name": "my-top-level-job",
+                    "build_number": 1,
+                    "request_params": {"submitted_by": "alice"},
+                    "failures": [],
+                },
+            )
+            await storage.save_result(
+                job_id="job-filt-2",
+                jenkins_url="https://jenkins.example.com/job/other-team-job/1/",
+                status="completed",
+                result={
+                    "job_name": "other-team-job",
+                    "build_number": 1,
+                    "request_params": {"submitted_by": "bob"},
+                    "failures": [],
+                },
+            )
+            async with storage._connect_db() as conn:
+                # job-filt-1: 2 human-reviewed (test_alpha overridden on 2025-05-01, reviewed 2025-06-10;
+                # test_beta unoverridden) + 1 auto-reviewed (test_gamma)
+                for tname, sig in (
+                    ("test_alpha", "sig_alpha"),
+                    ("test_beta", "sig_beta"),
+                    ("test_gamma", "sig_gamma"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, classification)
+                           VALUES ('job-filt-1', 'my-top-level-job', 1, ?, 'err', ?, 'CODE ISSUE')""",
+                        (tname, sig),
+                    )
+                    await conn.execute(
+                        """INSERT INTO test_entries (job_id, test_name, status)
+                           VALUES ('job-filt-1', ?, 'failed')""",
+                        (tname,),
+                    )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username, updated_at)
+                       VALUES ('job-filt-1', 'test_alpha', 1, 'alice', '2025-06-10T12:00:00')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username, updated_at)
+                       VALUES ('job-filt-1', 'test_beta', 1, 'alice', '2025-06-10T12:00:00')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username, updated_at)
+                       VALUES ('job-filt-1', 'test_gamma', 1, ?, '2025-06-10T12:00:00')""",
+                    (storage.AI_SYSTEM_USERNAME,),
+                )
+                # Top-level override: tc.job_name == '' and created_at BEFORE date_from
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        created_by, job_id, visible, is_carried_forward, created_at)
+                       VALUES ('test_alpha', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'alice', 'job-filt-1', 1, 0, '2025-05-01T08:00:00')"""
+                )
+
+                # job-filt-2: 1 human-reviewed unoverridden on other team/submitter
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification)
+                       VALUES ('job-filt-2', 'other-team-job', 1, 'test_other', 'err', 'sig_other', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_entries (job_id, test_name, status)
+                       VALUES ('job-filt-2', 'test_other', 'failed')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username, updated_at)
+                       VALUES ('job-filt-2', 'test_other', 1, 'bob', '2025-06-10T12:00:00')"""
+                )
+                await conn.commit()
+
+            # (a) team and tags filter on top-level job where tc.job_name == ""
+            by_team = await storage.get_report_classification_overrides(team="platform")
+            assert by_team["human_reviewed"] == 2
+            assert by_team["auto_reviewed"] == 1
+            assert by_team["reviewed_groups"] == 2
+            assert by_team["overridden_groups"] == 1
+            assert by_team["human_ai_accuracy_pct"] == 50.0
+            assert by_team["group_accuracy_pct"] == 50.0
+
+            by_tags = await storage.get_report_classification_overrides(
+                tags=["nightly"]
+            )
+            assert by_tags["human_reviewed"] == 2
+            assert by_tags["auto_reviewed"] == 1
+            assert by_tags["overridden_groups"] == 1
+            assert by_tags["human_ai_accuracy_pct"] == 50.0
+            assert by_tags["group_accuracy_pct"] == 50.0
+
+            # (b) cross-day override-before-review timestamps: tc.created_at < date_from <= fr.updated_at
+            by_date = await storage.get_report_classification_overrides(
+                team="platform", date_from="2025-06-01", date_to="2025-06-30"
+            )
+            assert by_date["human_reviewed"] == 2
+            assert by_date["overridden_groups"] == 1
+            assert by_date["human_ai_accuracy_pct"] == 50.0
+            assert by_date["group_accuracy_pct"] == 50.0
+
+            # (c) submitters and test_name filtering
+            by_sub = await storage.get_report_classification_overrides(
+                submitters={"bob"}
+            )
+            assert by_sub["human_reviewed"] == 1
+            assert by_sub["auto_reviewed"] == 0
+            assert by_sub["reviewed_groups"] == 1
+            assert by_sub["overridden_groups"] == 0
+            assert by_sub["human_ai_accuracy_pct"] == 100.0
+
+            by_test = await storage.get_report_classification_overrides(
+                test_name="test_alpha"
+            )
+            assert by_test["human_reviewed"] == 2
+            assert by_test["auto_reviewed"] == 1
+            assert by_test["reviewed_groups"] == 2
+            assert by_test["overridden_groups"] == 1
+            assert by_test["overridden_groups"] <= by_test["reviewed_groups"]
+
+            by_missing_test = await storage.get_report_classification_overrides(
+                test_name="no_such_test"
+            )
+            assert by_missing_test["human_reviewed"] == 0
+            assert by_missing_test["auto_reviewed"] == 0
+            assert by_missing_test["reviewed_groups"] == 0
+            assert by_missing_test["overridden_groups"] == 0
+
+    @pytest.mark.asyncio
+    async def test_child_job_wildcard_review_matching(self, setup_test_db: Path):
+        """Wildcard failure_reviews (child_build_number=0) matches child build history and overrides."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-pipe-1",
+                jenkins_url="https://jenkins.example.com/job/parent-pipe/1/",
+                status="completed",
+                result={"job_name": "parent-pipe", "build_number": 1, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        child_job_name, child_build_number,
+                        error_message, error_signature, classification)
+                       VALUES ('job-pipe-1', 'parent-pipe', 1, 'test_child_1',
+                               'child-suite', 7, 'err', 'sig_child', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        child_job_name, child_build_number,
+                        error_message, error_signature, classification)
+                       VALUES ('job-pipe-1', 'parent-pipe', 1, 'test_child_2',
+                               'child-suite', 7, 'err', 'sig_child', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-pipe-1', 'test_child_1', 'child-suite', 0, 1, 'alice')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-pipe-1', 'test_child_2', 'child-suite', 0, 1, 'alice')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, child_build_number,
+                        classification, original_classification,
+                        created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_child_1', 'child-suite', 7,
+                               'PRODUCT BUG', 'CODE ISSUE',
+                               'alice', 'job-pipe-1', 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 2
+            assert result["auto_reviewed"] == 0
+            assert result["human_ai_accuracy_pct"] == 50.0
+            assert result["reviewed_groups"] == 1
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_unsigned_exact_failure_does_not_inherit_other_child_build_signature(
+        self, setup_test_db: Path
+    ):
+        """Exact unsigned build-0 failure never borrows another child build's signature,
+        while a true wildcard build-0 review keeps both signed and unsigned child groups."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # Case 1: exact unsigned build-0 row + signed build-7 row in same job
+            await storage.save_result(
+                job_id="job-unsig-1",
+                jenkins_url="https://jenkins.example.com/job/parent-u1/1/",
+                status="completed",
+                result={"job_name": "parent-u1", "build_number": 1, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                # Exact unsigned build-0 history row for test_dup
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        child_job_name, child_build_number,
+                        error_message, error_signature, classification)
+                       VALUES ('job-unsig-1', 'parent-u1', 1, 'test_dup',
+                               'child-suite', 0, 'err0', '', 'CODE ISSUE')"""
+                )
+                # Signed build-7 history row for same test_dup and a peer test
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        child_job_name, child_build_number,
+                        error_message, error_signature, classification)
+                       VALUES ('job-unsig-1', 'parent-u1', 1, 'test_dup',
+                               'child-suite', 7, 'err7', 'sig_b7', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        child_job_name, child_build_number,
+                        error_message, error_signature, classification)
+                       VALUES ('job-unsig-1', 'parent-u1', 1, 'test_b7_peer',
+                               'child-suite', 7, 'err7', 'sig_b7', 'CODE ISSUE')"""
+                )
+                # Review exact build-0 test_dup (unsigned) and build-7 test_b7_peer (signed)
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-unsig-1', 'test_dup', 'child-suite', 0, 1, 'alice')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-unsig-1', 'test_b7_peer', 'child-suite', 7, 1, 'alice')"""
+                )
+                # Override only test_b7_peer on build 7 with sig_b7
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, child_build_number,
+                        classification, original_classification,
+                        error_signature, created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_b7_peer', 'child-suite', 7,
+                               'PRODUCT BUG', 'CODE ISSUE',
+                               'sig_b7', 'alice', 'job-unsig-1', 1, 0)"""
+                )
+                await conn.commit()
+
+            exact_res = await storage.get_report_classification_overrides()
+            assert exact_res["human_reviewed"] == 2
+            assert exact_res["reviewed_groups"] == 2
+            assert exact_res["overridden_groups"] == 1
+            assert exact_res["human_ai_accuracy_pct"] == 50.0
+            assert exact_res["group_accuracy_pct"] == 50.0
+
+            # Case 2: wildcard build-0 review (NO build-0 failure_history row) with
+            # both signed build-7 and unsigned build-8 history rows keeps both groups.
+            await storage.save_result(
+                job_id="job-unsig-2",
+                jenkins_url="https://jenkins.example.com/job/parent-u2/1/",
+                status="completed",
+                result={"job_name": "parent-u2", "build_number": 1, "failures": []},
+            )
+            await storage.set_job_metadata("parent-u2", team="wildcard-team")
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        child_job_name, child_build_number,
+                        error_message, error_signature, classification)
+                       VALUES ('job-unsig-2', 'parent-u2', 1, 'test_wild',
+                               'child-suite', 7, 'err7', 'sig_w7', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        child_job_name, child_build_number,
+                        error_message, error_signature, classification)
+                       VALUES ('job-unsig-2', 'parent-u2', 1, 'test_wild',
+                               'child-suite', 8, 'err8', '', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-unsig-2', 'test_wild', 'child-suite', 0, 1, 'alice')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, child_build_number,
+                        classification, original_classification,
+                        error_signature, created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_wild', 'child-suite', 7,
+                               'PRODUCT BUG', 'CODE ISSUE',
+                               'sig_w7', 'alice', 'job-unsig-2', 1, 0)"""
+                )
+                await conn.commit()
+
+            wild_res = await storage.get_report_classification_overrides(
+                team="wildcard-team"
+            )
+            assert wild_res["human_reviewed"] == 1
+            assert wild_res["reviewed_groups"] == 2
+            assert wild_res["overridden_groups"] == 1
+            assert wild_res["group_accuracy_pct"] == 50.0
+
+    @pytest.mark.asyncio
+    async def test_repeated_test_with_multiple_signatures_matches_override_by_signature(
+        self, setup_test_db: Path
+    ):
+        """A repeated test with multiple distinct signatures registers all groups and
+        attributes overrides only to the matching signature."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-multi-sig",
+                jenkins_url="https://jenkins.example.com/job/multi-sig/1/",
+                status="completed",
+                result={"job_name": "multi-sig", "build_number": 1, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                for sig in ("sig_a", "sig_b"):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, classification)
+                           VALUES ('job-multi-sig', 'multi-sig', 1, 'test_repeat',
+                                   'err', ?, 'CODE ISSUE')""",
+                        (sig,),
+                    )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username)
+                       VALUES ('job-multi-sig', 'test_repeat', 1, 'alice')"""
+                )
+                # Override only sig_a (and add an unrelated signature that must not match sig_b)
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        error_signature, created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_repeat', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'sig_a', 'alice', 'job-multi-sig', 1, 0)"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        error_signature, created_by, job_id, visible, is_carried_forward)
+                       VALUES ('test_repeat', '', 'INFRASTRUCTURE', 'CODE ISSUE',
+                               'sig_unrelated', 'alice', 'job-multi-sig', 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 1
+            assert result["human_ai_accuracy_pct"] == 0.0
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 50.0
+
+    @pytest.mark.asyncio
+    async def test_legacy_v1_override_matches_dual_written_failure_history(
+        self, setup_test_db: Path
+    ):
+        """Legacy v1-only test_classifications row matches dual-written failure_history
+        via shared v1 anchor without affecting a sibling signature group."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-dual-hash",
+                jenkins_url="https://jenkins.example.com/job/dual-hash/1/",
+                status="completed",
+                result={"job_name": "dual-hash", "build_number": 1, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                for v1, v2 in (("v1_a", "v2_a"), ("v1_b", "v2_b")):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, error_signature_v2,
+                            classification)
+                           VALUES ('job-dual-hash', 'dual-hash', 1, 'test_dual',
+                                   'err', ?, ?, 'CODE ISSUE')""",
+                        (v1, v2),
+                    )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username)
+                       VALUES ('job-dual-hash', 'test_dual', 1, 'alice')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        error_signature, error_signature_v2, created_by, job_id,
+                        visible, is_carried_forward)
+                       VALUES ('test_dual', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'v1_a', NULL, 'alice', 'job-dual-hash', 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 1
+            assert result["human_ai_accuracy_pct"] == 0.0
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 50.0
+
+    @pytest.mark.asyncio
+    async def test_reverted_override_restores_human_and_group_accuracy(
+        self, setup_test_db: Path
+    ):
+        """Reverting an override back to the initial AI classification clears the AI miss,
+        while changing to a third classification keeps it counted as overridden."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.set_job_metadata("revert-job", team="revert-team")
+            await storage.set_job_metadata("double-job", team="double-team")
+            await storage.save_result(
+                job_id="job-revert",
+                jenkins_url="https://jenkins.example.com/job/revert-job/1/",
+                status="completed",
+                result={"job_name": "revert-job", "build_number": 1, "failures": []},
+            )
+            await storage.save_result(
+                job_id="job-double",
+                jenkins_url="https://jenkins.example.com/job/double-job/1/",
+                status="completed",
+                result={"job_name": "double-job", "build_number": 1, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                # Reverted override: CODE ISSUE -> PRODUCT BUG -> CODE ISSUE
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification)
+                       VALUES ('job-revert', 'revert-job', 1, 'test_rev',
+                               'err', 'sig_rev', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username)
+                       VALUES ('job-revert', 'test_rev', 1, 'alice')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        error_signature, created_by, job_id, visible,
+                        is_carried_forward, created_at)
+                       VALUES ('test_rev', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'sig_rev', 'alice', 'job-revert', 1, 0,
+                               '2025-06-01T10:00:00')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        error_signature, created_by, job_id, visible,
+                        is_carried_forward, created_at)
+                       VALUES ('test_rev', '', 'CODE ISSUE', 'PRODUCT BUG',
+                               'sig_rev', 'alice', 'job-revert', 1, 0,
+                               '2025-06-01T11:00:00')"""
+                )
+
+                # Double-change: CODE ISSUE -> PRODUCT BUG -> INFRASTRUCTURE
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification)
+                       VALUES ('job-double', 'double-job', 1, 'test_dbl',
+                               'err', 'sig_dbl', 'CODE ISSUE')"""
+                )
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, reviewed, username)
+                       VALUES ('job-double', 'test_dbl', 1, 'alice')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        error_signature, created_by, job_id, visible,
+                        is_carried_forward, created_at)
+                       VALUES ('test_dbl', '', 'PRODUCT BUG', 'CODE ISSUE',
+                               'sig_dbl', 'alice', 'job-double', 1, 0,
+                               '2025-06-01T10:00:00')"""
+                )
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, classification, original_classification,
+                        error_signature, created_by, job_id, visible,
+                        is_carried_forward, created_at)
+                       VALUES ('test_dbl', '', 'INFRASTRUCTURE', 'PRODUCT BUG',
+                               'sig_dbl', 'alice', 'job-double', 1, 0,
+                               '2025-06-01T11:00:00')"""
+                )
+                await conn.commit()
+
+            rev_res = await storage.get_report_classification_overrides(
+                team="revert-team"
+            )
+            assert rev_res["human_reviewed"] == 1
+            assert rev_res["human_ai_accuracy_pct"] == 100.0
+            assert rev_res["reviewed_groups"] == 1
+            assert rev_res["overridden_groups"] == 0
+            assert rev_res["group_accuracy_pct"] == 100.0
+
+            dbl_res = await storage.get_report_classification_overrides(
+                team="double-team"
+            )
+            assert dbl_res["human_reviewed"] == 1
+            assert dbl_res["human_ai_accuracy_pct"] == 0.0
+            assert dbl_res["reviewed_groups"] == 1
+            assert dbl_res["overridden_groups"] == 1
+            assert dbl_res["group_accuracy_pct"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_large_multi_batch_breakdown_aggregates_accurately(
+        self, setup_test_db: Path
+    ):
+        """Multi-batch streaming aggregates exact counts across disjoint job_id batches
+        and skips follow-up queries completely when human_reviewed == 0."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.set_job_metadata("auto-only-job", team="auto-only")
+            # Seed 7 jobs with human reviews (spanning 4 batches when batch size = 2):
+            # - Even jobs (0, 2, 4, 6): 2 human-reviewed tests sharing 1 sig (1 overridden)
+            #   + 1 auto-reviewed test -> per job: 2 human (1 overridden), 1 auto, 1 group (1 overridden)
+            # - Odd jobs (1, 3, 5): 2 human-reviewed tests with distinct sigs (0 overridden)
+            #   -> per job: 2 human (0 overridden), 0 auto, 2 groups (0 overridden)
+            # Totals across the 7 human jobs:
+            #   human_reviewed = 4*2 + 3*2 = 14
+            #   human_overridden = 4*1 = 4 -> human_correct = 10 -> 71.4%
+            #   auto_reviewed = 4*1 = 4 (+ 2 from auto-only-job = 6 overall)
+            #   reviewed_groups = 4*1 + 3*2 = 10
+            #   overridden_groups = 4*1 = 4 -> group_correct = 6 -> 60.0%
+            for idx in range(7):
+                job_id = f"job-batch-{idx}"
+                jname = f"batch-job-{idx}"
+                await storage.save_result(
+                    job_id=job_id,
+                    jenkins_url=f"https://jenkins.example.com/job/{jname}/1/",
+                    status="completed",
+                    result={"job_name": jname, "build_number": 1, "failures": []},
+                )
+            await storage.save_result(
+                job_id="job-auto-only",
+                jenkins_url="https://jenkins.example.com/job/auto-only-job/1/",
+                status="completed",
+                result={"job_name": "auto-only-job", "build_number": 1, "failures": []},
+            )
+
+            async with storage._connect_db() as conn:
+                for idx in range(7):
+                    job_id = f"job-batch-{idx}"
+                    jname = f"batch-job-{idx}"
+                    if idx % 2 == 0:
+                        for tname in ("t_shared_1", "t_shared_2"):
+                            await conn.execute(
+                                """INSERT INTO failure_history
+                                   (job_id, job_name, build_number, test_name,
+                                    error_message, error_signature, classification)
+                                   VALUES (?, ?, 1, ?, 'err', 'sig_shared', 'CODE ISSUE')""",
+                                (job_id, jname, tname),
+                            )
+                            await conn.execute(
+                                """INSERT INTO failure_reviews
+                                   (job_id, test_name, reviewed, username)
+                                   VALUES (?, ?, 1, 'alice')""",
+                                (job_id, tname),
+                            )
+                        await conn.execute(
+                            """INSERT INTO test_classifications
+                               (test_name, job_name, classification, original_classification,
+                                error_signature, created_by, job_id, visible, is_carried_forward)
+                               VALUES ('t_shared_1', '', 'PRODUCT BUG', 'CODE ISSUE',
+                                       'sig_shared', 'alice', ?, 1, 0)""",
+                            (job_id,),
+                        )
+                        await conn.execute(
+                            """INSERT INTO failure_reviews
+                               (job_id, test_name, reviewed, username)
+                               VALUES (?, 't_auto', 1, ?)""",
+                            (job_id, storage.AI_SYSTEM_USERNAME),
+                        )
+                    else:
+                        for tname, sig in (("t_a", "sig_1"), ("t_b", "sig_2")):
+                            await conn.execute(
+                                """INSERT INTO failure_history
+                                   (job_id, job_name, build_number, test_name,
+                                    error_message, error_signature, classification)
+                                   VALUES (?, ?, 1, ?, 'err', ?, 'CODE ISSUE')""",
+                                (job_id, jname, tname, sig),
+                            )
+                            await conn.execute(
+                                """INSERT INTO failure_reviews
+                                   (job_id, test_name, reviewed, username)
+                                   VALUES (?, ?, 1, 'bob')""",
+                                (job_id, tname),
+                            )
+
+                for tname in ("t_auto_1", "t_auto_2"):
+                    await conn.execute(
+                        """INSERT INTO failure_reviews
+                           (job_id, test_name, reviewed, username)
+                           VALUES ('job-auto-only', ?, 1, ?)""",
+                        (tname, storage.AI_SYSTEM_USERNAME),
+                    )
+                await conn.commit()
+
+            batch_sizes: list[int] = []
+            orig_batch_fn = storage._accumulate_breakdown_batch
+
+            async def _spy_batch(db, batch_job_ids, batch_human_rows):
+                batch_sizes.append(len(batch_job_ids))
+                return await orig_batch_fn(db, batch_job_ids, batch_human_rows)
+
+            with (
+                patch.object(storage, "_REPORT_BREAKDOWN_JOB_BATCH_SIZE", 2),
+                patch.object(storage, "_accumulate_breakdown_batch", _spy_batch),
+            ):
+                result = await storage.get_report_classification_overrides()
+
+            assert batch_sizes == [2, 2, 2, 1]
+            assert result["human_reviewed"] == 14
+            assert result["auto_reviewed"] == 6
+            assert result["human_ai_accuracy_pct"] == round(10 / 14 * 100, 1)
+            assert result["reviewed_groups"] == 10
+            assert result["overridden_groups"] == 4
+            assert result["group_accuracy_pct"] == 60.0
+
+            # When human_reviewed == 0, _get_analyzed_reviewed_breakdown returns
+            # immediately after the 1-row aggregate query with zero follow-up queries.
+            batch_sizes.clear()
+            traced_sql: list[str] = []
+            async with storage._connect_db() as db:
+                await db.set_trace_callback(traced_sql.append)
+                with patch.object(storage, "_accumulate_breakdown_batch", _spy_batch):
+                    zero_res = await storage._get_analyzed_reviewed_breakdown(
+                        db, filters=storage.JobFilters(team=["auto-only"])
+                    )
+
+            assert zero_res == {
+                "human_reviewed": 0,
+                "auto_reviewed": 2,
+                "human_ai_accuracy_pct": 0,
+                "reviewed_groups": 0,
+                "overridden_groups": 0,
+                "group_accuracy_pct": 0,
+            }
+            assert batch_sizes == []
+            assert len(traced_sql) == 1
+            assert not any("failure_history" in s for s in traced_sql)
+            assert not any("test_classifications" in s for s in traced_sql)
+
+    @pytest.mark.asyncio
+    async def test_wildcard_review_preserves_distinct_unsigned_child_builds(
+        self, setup_test_db: Path
+    ):
+        """A build-0 wildcard review covering two unsigned child builds counts two groups.
+
+        Overriding only one unsigned child build must mark only that build's
+        fallback group as overridden without collapsing both builds together.
+        """
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-wild-unsigned",
+                jenkins_url="https://jenkins.example.com/job/pipe/1/",
+                status="completed",
+                result={"job_name": "pipe-job", "build_number": 1, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                for child_build in (7, 8):
+                    await conn.execute(
+                        """INSERT INTO failure_history
+                           (job_id, job_name, build_number, test_name,
+                            error_message, error_signature, classification,
+                            child_job_name, child_build_number)
+                           VALUES ('job-wild-unsigned', 'pipe-job', 1, 'test_dup',
+                                   'err', '', 'CODE ISSUE', 'child-a', ?)""",
+                        (child_build,),
+                    )
+                # Wildcard build-0 human review covering both child builds 7 and 8
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-wild-unsigned', 'test_dup', 'child-a', 0, 1, 'alice')"""
+                )
+                # Override only child build 7 (unsigned)
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, parent_job_name, classification,
+                        original_classification, created_by, job_id,
+                        child_build_number, visible, is_carried_forward)
+                       VALUES ('test_dup', 'child-a', 'pipe-job', 'PRODUCT BUG',
+                               'CODE ISSUE', 'alice', 'job-wild-unsigned', 7, 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 1
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 50.0
+
+    @pytest.mark.asyncio
+    async def test_wildcard_review_counts_both_build_zero_and_nonzero_child_builds(
+        self, setup_test_db: Path
+    ):
+        """A build-0 wildcard review covers both a build-0 unsigned history row and
+        a nonzero child-build history row for the same test, counting both groups."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-wild-overlap",
+                jenkins_url="https://jenkins.example.com/job/pipe/2/",
+                status="completed",
+                result={"job_name": "pipe-overlap", "build_number": 2, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                # Unsigned build-0 history row
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification,
+                        child_job_name, child_build_number)
+                       VALUES ('job-wild-overlap', 'pipe-overlap', 2, 'test_ov',
+                               'err0', '', 'CODE ISSUE', 'child-a', 0)"""
+                )
+                # Signed build-9 history row for the same test
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification,
+                        child_job_name, child_build_number)
+                       VALUES ('job-wild-overlap', 'pipe-overlap', 2, 'test_ov',
+                               'err9', 'sig_b9', 'CODE ISSUE', 'child-a', 9)"""
+                )
+                # Single build-0 wildcard human review
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-wild-overlap', 'test_ov', 'child-a', 0, 1, 'alice')"""
+                )
+                # Override only the nonzero build-9 failure
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, parent_job_name, classification,
+                        original_classification, error_signature, created_by,
+                        job_id, child_build_number, visible, is_carried_forward)
+                       VALUES ('test_ov', 'child-a', 'pipe-overlap', 'PRODUCT BUG',
+                               'CODE ISSUE', 'sig_b9', 'alice',
+                               'job-wild-overlap', 9, 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 1
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 50.0
 
 
 class TestReportIssues:

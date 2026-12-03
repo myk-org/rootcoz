@@ -264,6 +264,8 @@ See [Use Server Chat for Cross-Job Analysis](use-server-chat-for-cross-job-analy
 
 `rootcoz reports totals` prints each job's passed count in the `PASSED` column alongside `FAILURES` (and includes `passed_count` per job in `--json` output).
 
+`rootcoz reports overrides` prints human-reviewed counts, auto-reviewed counts, human AI accuracy, and error-group accuracy alongside transition groups (and includes `human_reviewed`, `auto_reviewed`, `human_ai_accuracy_pct`, `reviewed_groups`, `overridden_groups`, and `group_accuracy_pct` in `--json` output).
+
 15. **Administer the server.** `rootcoz admin ...`
 
 | Command | Flags | Purpose |

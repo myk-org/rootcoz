@@ -1183,8 +1183,13 @@ def build_admin_custom_tools(
             "name": "get_classification_overrides",
             "description": (
                 "Get classification overrides — where users changed the AI's "
-                "classification. Grouped by from→to transition. Includes AI "
-                "accuracy percentage."
+                "classification. Grouped by from→to transition. Includes legacy "
+                "AI accuracy plus analyzed human-only and error-group accuracy "
+                "breakdown fields: human_reviewed, auto_reviewed (rootcoz-ai, "
+                "excluded from accuracy), human_ai_accuracy_pct (root-cause "
+                "classification accuracy excluding auto-reviews, submitted runs, "
+                "and pattern-only overrides), reviewed_groups, overridden_groups, "
+                "and group_accuracy_pct (deduplicated per job and error signature)."
             ),
             "parameters": {
                 "type": "object",

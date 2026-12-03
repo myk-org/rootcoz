@@ -9360,7 +9360,67 @@ class TestReportsCommands:
         result = runner.invoke(app, ["reports", "overrides"])
         assert result.exit_code == 0
         assert "Total overrides: 3" in result.output
+        assert "(by override date)" not in result.output
         assert "CODE ISSUE" in result.output
+        assert "Human reviewed" not in result.output
+        assert "Error-group accuracy" not in result.output
+
+    def test_reports_overrides_prints_accuracy_breakdown(self, mock_client):
+        mock_client.report_classification_overrides.return_value = {
+            "total": 4,
+            "total_reviewed": 12,
+            "ai_correct": 8,
+            "ai_accuracy_pct": 66.7,
+            "human_reviewed": 7,
+            "auto_reviewed": 3,
+            "human_ai_accuracy_pct": 42.9,
+            "reviewed_groups": 4,
+            "overridden_groups": 1,
+            "group_accuracy_pct": 75.0,
+            "groups": [{"from": "CODE ISSUE", "to": "PRODUCT BUG", "count": 4}],
+            "details": [],
+        }
+        result = runner.invoke(app, ["reports", "overrides"])
+        assert result.exit_code == 0, result.output
+        assert "Total overrides: 4 (by override date)" in result.output
+        assert (
+            "Human reviewed (by review date): 7 (auto-reviewed: 3, total reviewed: 12)"
+            in result.output
+        )
+        assert "Human AI accuracy: 42.9%" in result.output
+        assert (
+            "Error-group accuracy (by review date): 75.0% "
+            "(3/4 groups correct, 1 overridden)" in result.output
+        )
+
+    def test_reports_overrides_cross_day_date_basis_labels(self, mock_client):
+        """Cross-day override vs review date ranges label their date basis explicitly."""
+        mock_client.report_classification_overrides.return_value = {
+            "total": 0,
+            "total_reviewed": 2,
+            "ai_correct": 2,
+            "ai_accuracy_pct": 100.0,
+            "human_reviewed": 2,
+            "auto_reviewed": 0,
+            "human_ai_accuracy_pct": 50.0,
+            "reviewed_groups": 2,
+            "overridden_groups": 1,
+            "group_accuracy_pct": 50.0,
+            "groups": [],
+            "details": [],
+        }
+        result = runner.invoke(app, ["reports", "overrides"])
+        assert result.exit_code == 0, result.output
+        assert "Total overrides: 0 (by override date)" in result.output
+        assert (
+            "Human reviewed (by review date): 2 (auto-reviewed: 0, total reviewed: 2)"
+            in result.output
+        )
+        assert "Human AI accuracy: 50.0%" in result.output
+        assert (
+            "Error-group accuracy (by review date): 50.0% "
+            "(1/2 groups correct, 1 overridden)" in result.output
+        )
 
     def test_reports_overrides_json(self, mock_client):
         mock_client.report_classification_overrides.return_value = {
@@ -9372,6 +9432,32 @@ class TestReportsCommands:
         assert result.exit_code == 0
         parsed = json.loads(result.output)
         assert parsed["total"] == 1
+
+    def test_reports_overrides_json_includes_breakdown(self, mock_client):
+        payload = {
+            "total": 4,
+            "total_reviewed": 12,
+            "ai_correct": 8,
+            "ai_accuracy_pct": 66.7,
+            "human_reviewed": 7,
+            "auto_reviewed": 3,
+            "human_ai_accuracy_pct": 42.9,
+            "reviewed_groups": 4,
+            "overridden_groups": 1,
+            "group_accuracy_pct": 75.0,
+            "groups": [],
+            "details": [],
+        }
+        mock_client.report_classification_overrides.return_value = payload
+        result = runner.invoke(app, ["--json", "reports", "overrides"])
+        assert result.exit_code == 0, result.output
+        parsed = json.loads(result.output)
+        assert parsed["human_reviewed"] == 7
+        assert parsed["auto_reviewed"] == 3
+        assert parsed["human_ai_accuracy_pct"] == 42.9
+        assert parsed["reviewed_groups"] == 4
+        assert parsed["overridden_groups"] == 1
+        assert parsed["group_accuracy_pct"] == 75.0
 
     def test_reports_issues(self, mock_client):
         mock_client.report_issues_created.return_value = {

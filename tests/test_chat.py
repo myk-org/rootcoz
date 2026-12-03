@@ -701,6 +701,9 @@ class TestBuildAdminCustomTools:
             tools_by_name["get_classification_overrides"]["http"]["url"]
             == "http://localhost:8000/api/reports/classification-overrides"
         )
+        ov_desc = tools_by_name["get_classification_overrides"]["description"]
+        assert "human_reviewed" in ov_desc
+        assert "group_accuracy_pct" in ov_desc
         assert (
             tools_by_name["get_issues_created"]["http"]["url"]
             == "http://localhost:8000/api/reports/issues-created"
