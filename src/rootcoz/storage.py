@@ -14012,6 +14012,191 @@ async def _count_reviewed_tests(
     return (await cursor.fetchone())["cnt"]
 
 
+_REPORT_BREAKDOWN_JOB_BATCH_SIZE = 500
+
+
+async def _accumulate_breakdown_batch(
+    db: aiosqlite.Connection,
+    batch_job_ids: list[str],
+    batch_human_rows: list[tuple[str, str, str, int]],
+) -> tuple[int, int, int]:
+    """Compute ``(human_overridden, reviewed_groups, overridden_groups)`` for one batch.
+
+    Every review key and error-group key is scoped by ``job_id``, so disjoint
+    ``job_id`` batches produce disjoint key spaces whose counts sum exactly
+    while keeping peak memory bounded to a single batch.
+    """
+    placeholders = ",".join("?" for _ in batch_job_ids)
+
+    # Stream all distinct canonical signatures per exact (job, test, child, build)
+    # and wildcard (job, test, child). Empty string "" is stored so an exact
+    # unsigned failure is distinguished from a missing failure_history row.
+    sigs_exact: dict[tuple[str, str, str, int], set[str]] = {}
+    sigs_wildcard: dict[tuple[str, str, str], set[str]] = {}
+    sig_hash_to_groups: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
+    fh_cursor = await db.execute(
+        f"""
+        SELECT
+            job_id,
+            test_name,
+            child_job_name,
+            child_build_number,
+            error_signature,
+            error_signature_v2
+        FROM failure_history
+        WHERE job_id IN ({placeholders})
+        """,
+        batch_job_ids,
+    )
+    try:
+        async for fh_row in fh_cursor:
+            sig = resolve_signature(fh_row)
+            fh_job_id = fh_row["job_id"]
+            if sig:
+                sig_gk: tuple[Any, ...] = ("sig", fh_job_id, sig)
+                for h in signature_hashes(fh_row):
+                    sig_hash_to_groups.setdefault((fh_job_id, h), set()).add(sig_gk)
+            exact_k = (
+                fh_job_id,
+                fh_row["test_name"],
+                fh_row["child_job_name"],
+                fh_row["child_build_number"],
+            )
+            wild_k = (
+                fh_job_id,
+                fh_row["test_name"],
+                fh_row["child_job_name"],
+            )
+            sigs_exact.setdefault(exact_k, set()).add(sig)
+            sigs_wildcard.setdefault(wild_k, set()).add(sig)
+    finally:
+        await fh_cursor.close()
+
+    human_groups_by_key: dict[tuple[str, str, str, int], set[tuple[Any, ...]]] = {}
+    batch_reviewed_groups: set[tuple[Any, ...]] = set()
+    for hr_key in batch_human_rows:
+        job_id, test_name, child_job_name, child_build_number = hr_key
+        if hr_key in sigs_exact:
+            sigs = sigs_exact[hr_key]
+        elif (
+            child_build_number == 0
+            and (job_id, test_name, child_job_name) in sigs_wildcard
+        ):
+            sigs = sigs_wildcard[(job_id, test_name, child_job_name)]
+        else:
+            sigs = {""}
+        group_keys: set[tuple[Any, ...]] = {
+            ("sig", job_id, s)
+            if s
+            else ("test", job_id, child_job_name, child_build_number, test_name)
+            for s in sigs
+        }
+        human_groups_by_key[hr_key] = group_keys
+        batch_reviewed_groups.update(group_keys)
+
+    # Stream classification history chronologically (including rows where
+    # original_classification == classification) so a revert back to the
+    # initial AI classification restores accuracy instead of remaining an AI miss.
+    override_history: dict[
+        tuple[tuple[str, str, str, int], tuple[Any, ...]], list[str]
+    ] = {}
+    tc_cursor = await db.execute(
+        f"""
+        SELECT
+            id,
+            job_id,
+            test_name,
+            job_name,
+            child_build_number,
+            classification,
+            original_classification,
+            error_signature,
+            error_signature_v2
+        FROM test_classifications
+        WHERE job_id IN ({placeholders})
+          AND visible = 1
+          AND is_carried_forward = 0
+          AND created_by != ''
+          AND created_by != ?
+          AND classification != ''
+          AND original_classification != ''
+        ORDER BY created_at ASC, id ASC
+        """,
+        [*batch_job_ids, AI_SYSTEM_USERNAME],
+    )
+    try:
+        async for tc_row in tc_cursor:
+            job_id = tc_row["job_id"]
+            exact_key = (
+                job_id,
+                tc_row["test_name"],
+                tc_row["job_name"],
+                tc_row["child_build_number"],
+            )
+            matched_hr_key: tuple[str, str, str, int] | None = None
+            if exact_key in human_groups_by_key:
+                matched_hr_key = exact_key
+            elif tc_row["child_build_number"] != 0:
+                wildcard_key = (
+                    job_id,
+                    tc_row["test_name"],
+                    tc_row["job_name"],
+                    0,
+                )
+                if wildcard_key in human_groups_by_key:
+                    matched_hr_key = wildcard_key
+
+            if matched_hr_key is None:
+                continue
+
+            hr_groups = human_groups_by_key[matched_hr_key]
+            tc_hashes = signature_hashes(tc_row)
+            if tc_hashes:
+                matched_groups = {
+                    gk
+                    for h in tc_hashes
+                    for gk in sig_hash_to_groups.get((job_id, h), ())
+                    if gk in hr_groups
+                }
+                if matched_groups:
+                    target_groups: tuple[tuple[Any, ...], ...] = tuple(
+                        sorted(matched_groups)
+                    )
+                elif any(gk[0] == "sig" for gk in hr_groups):
+                    # Reviewed failure has distinct signature(s); do not attribute
+                    # an override for one signature to a different signature.
+                    continue
+                else:
+                    target_groups = tuple(sorted(hr_groups))
+            else:
+                target_groups = tuple(sorted(hr_groups))
+
+            orig_cls = tc_row["original_classification"]
+            new_cls = tc_row["classification"]
+            for gk in target_groups:
+                hist_key = (matched_hr_key, gk)
+                entry = override_history.get(hist_key)
+                if entry is None:
+                    override_history[hist_key] = [orig_cls, new_cls]
+                else:
+                    entry[1] = new_cls
+    finally:
+        await tc_cursor.close()
+
+    batch_human_overridden: set[tuple[str, str, str, int]] = set()
+    batch_overridden_groups: set[tuple[Any, ...]] = set()
+    for (matched_hr_key, gk), (first_orig, latest_cls) in override_history.items():
+        if latest_cls != first_orig:
+            batch_human_overridden.add(matched_hr_key)
+            batch_overridden_groups.add(gk)
+
+    return (
+        len(batch_human_overridden),
+        len(batch_reviewed_groups),
+        len(batch_overridden_groups),
+    )
+
+
 async def _get_analyzed_reviewed_breakdown(
     db: aiosqlite.Connection,
     *,
@@ -14027,11 +14212,10 @@ async def _get_analyzed_reviewed_breakdown(
     - Error groups deduplicate human-reviewed failures by
       ``(job_id, resolve_signature(fh_row))`` with a per-failure fallback when
       a failure has no error signature.
-    - Classification overrides are queried directly from ``test_classifications``
-      for the ``job_id``s present in human-reviewed rows (excluding pattern-only
-      overrides, carried-forward rows, and system users), so metadata/tag filters
-      on parent ``results.job_name`` and cross-day override-vs-review timestamps
-      never drop overrides for reviewed failures.
+    - Classification overrides are streamed chronologically from
+      ``test_classifications`` per bounded ``job_id`` batch (excluding
+      pattern-only overrides, carried-forward rows, and system users), so
+      reverted overrides restore accuracy and peak memory stays bounded.
     """
     compiled = compile_job_filter_sql(
         filters,
@@ -14048,34 +14232,36 @@ async def _get_analyzed_reviewed_breakdown(
     extra_where = (
         (" AND " + " AND ".join(compiled.conditions)) if compiled.conditions else ""
     )
-    cursor = await db.execute(
+    counts_cursor = await db.execute(
         f"""
         SELECT
-            fr.job_id,
-            fr.test_name,
-            fr.child_job_name,
-            fr.child_build_number,
-            fr.username
+            COALESCE(SUM(CASE WHEN fr.username = ? THEN 1 ELSE 0 END), 0) AS auto_reviewed,
+            COALESCE(SUM(CASE WHEN fr.username != ? THEN 1 ELSE 0 END), 0) AS human_reviewed
         FROM failure_reviews fr
         {compiled.results_join}
         {compiled.meta_join}
         WHERE fr.reviewed = 1
           AND COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
         """,
-        [ANALYSIS_STATE_ANALYZED, *compiled.params],
+        [
+            AI_SYSTEM_USERNAME,
+            AI_SYSTEM_USERNAME,
+            ANALYSIS_STATE_ANALYZED,
+            *compiled.params,
+        ],
     )
-    reviewed_rows = await cursor.fetchall()
+    try:
+        counts_row = await counts_cursor.fetchone()
+    finally:
+        await counts_cursor.close()
 
-    auto_reviewed = 0
-    human_rows = []
-    for row in reviewed_rows:
-        if row["username"] == AI_SYSTEM_USERNAME:
-            auto_reviewed += 1
-        else:
-            human_rows.append(row)
-
-    human_reviewed = len(human_rows)
-    if not human_rows:
+    auto_reviewed = int(counts_row["auto_reviewed"]) if counts_row else 0
+    human_reviewed = int(counts_row["human_reviewed"]) if counts_row else 0
+    if human_reviewed == 0:
+        logger.debug(
+            "Analyzed reviewed breakdown: human=0 auto=%d (skipping batch queries)",
+            auto_reviewed,
+        )
         return {
             "human_reviewed": 0,
             "auto_reviewed": auto_reviewed,
@@ -14085,124 +14271,80 @@ async def _get_analyzed_reviewed_breakdown(
             "group_accuracy_pct": 0,
         }
 
-    human_job_ids = list(dict.fromkeys(row["job_id"] for row in human_rows))
-    chunk_size = 500
+    batch_size = max(1, _REPORT_BREAKDOWN_JOB_BATCH_SIZE)
+    human_overridden_total = 0
+    reviewed_groups = 0
+    overridden_groups = 0
 
-    # Resolve canonical signatures (v2 when present, else v1) for human-reviewed rows.
-    sig_exact: dict[tuple[str, str, str, int], str] = {}
-    sig_wildcard: dict[tuple[str, str, str], str] = {}
-    for start in range(0, len(human_job_ids), chunk_size):
-        chunk = human_job_ids[start : start + chunk_size]
-        placeholders = ",".join("?" for _ in chunk)
-        fh_cursor = await db.execute(
-            f"""
-            SELECT
-                job_id,
-                test_name,
-                child_job_name,
-                child_build_number,
-                error_signature,
-                error_signature_v2
-            FROM failure_history
-            WHERE job_id IN ({placeholders})
-            ORDER BY analyzed_at DESC, id DESC
-            """,
-            chunk,
-        )
-        for fh_row in await fh_cursor.fetchall():
-            sig = resolve_signature(fh_row)
-            exact_k = (
-                fh_row["job_id"],
-                fh_row["test_name"],
-                fh_row["child_job_name"],
-                fh_row["child_build_number"],
-            )
-            wild_k = (
-                fh_row["job_id"],
-                fh_row["test_name"],
-                fh_row["child_job_name"],
-            )
-            sig_exact.setdefault(exact_k, sig)
-            sig_wildcard.setdefault(wild_k, sig)
+    batch_job_ids: list[str] = []
+    batch_job_set: set[str] = set()
+    batch_human_rows: list[tuple[str, str, str, int]] = []
 
-    human_group_by_key: dict[tuple[str, str, str, int], tuple[Any, ...]] = {}
-    for row in human_rows:
-        job_id = row["job_id"]
-        test_name = row["test_name"]
-        child_job_name = row["child_job_name"]
-        child_build_number = row["child_build_number"]
-        hr_key = (job_id, test_name, child_job_name, child_build_number)
-        sig = sig_exact.get(hr_key) or (
-            sig_wildcard.get((job_id, test_name, child_job_name), "")
-            if child_build_number == 0
-            else ""
-        )
-        if sig:
-            group_key: tuple[Any, ...] = ("sig", job_id, sig)
-        else:
-            group_key = (
-                "test",
-                job_id,
-                child_job_name,
-                child_build_number,
-                test_name,
-            )
-        human_group_by_key[hr_key] = group_key
-
-    reviewed_group_keys = set(human_group_by_key.values())
-
-    # Match direct human classification-axis overrides against human-reviewed rows.
-    human_cls_overridden_keys: set[tuple[str, str, str, int]] = set()
-    overridden_group_keys: set[tuple[Any, ...]] = set()
-    for start in range(0, len(human_job_ids), chunk_size):
-        chunk = human_job_ids[start : start + chunk_size]
-        placeholders = ",".join("?" for _ in chunk)
-        tc_cursor = await db.execute(
-            f"""
-            SELECT job_id, test_name, job_name, child_build_number
-            FROM test_classifications
-            WHERE job_id IN ({placeholders})
-              AND visible = 1
-              AND is_carried_forward = 0
-              AND created_by != ''
-              AND created_by != ?
-              AND classification != ''
-              AND original_classification != ''
-              AND original_classification != classification
-            """,
-            [*chunk, AI_SYSTEM_USERNAME],
-        )
-        for tc_row in await tc_cursor.fetchall():
-            exact_key = (
-                tc_row["job_id"],
-                tc_row["test_name"],
-                tc_row["job_name"],
-                tc_row["child_build_number"],
-            )
-            matched_hr_key: tuple[str, str, str, int] | None = None
-            if exact_key in human_group_by_key:
-                matched_hr_key = exact_key
-            elif tc_row["child_build_number"] != 0:
-                wildcard_key = (
-                    tc_row["job_id"],
-                    tc_row["test_name"],
-                    tc_row["job_name"],
-                    0,
+    human_cursor = await db.execute(
+        f"""
+        SELECT
+            fr.job_id,
+            fr.test_name,
+            fr.child_job_name,
+            fr.child_build_number
+        FROM failure_reviews fr
+        {compiled.results_join}
+        {compiled.meta_join}
+        WHERE fr.reviewed = 1
+          AND fr.username != ?
+          AND COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
+        ORDER BY fr.job_id
+        """,
+        [AI_SYSTEM_USERNAME, ANALYSIS_STATE_ANALYZED, *compiled.params],
+    )
+    try:
+        while True:
+            chunk = await human_cursor.fetchmany(batch_size)
+            if not chunk:
+                break
+            for row in chunk:
+                job_id = row["job_id"]
+                if job_id not in batch_job_set:
+                    if len(batch_job_ids) >= batch_size:
+                        (
+                            b_over,
+                            b_rev_grp,
+                            b_over_grp,
+                        ) = await _accumulate_breakdown_batch(
+                            db, batch_job_ids, batch_human_rows
+                        )
+                        human_overridden_total += b_over
+                        reviewed_groups += b_rev_grp
+                        overridden_groups += b_over_grp
+                        batch_job_ids = []
+                        batch_job_set = set()
+                        batch_human_rows = []
+                    batch_job_ids.append(job_id)
+                    batch_job_set.add(job_id)
+                batch_human_rows.append(
+                    (
+                        job_id,
+                        row["test_name"],
+                        row["child_job_name"],
+                        row["child_build_number"],
+                    )
                 )
-                if wildcard_key in human_group_by_key:
-                    matched_hr_key = wildcard_key
+    finally:
+        await human_cursor.close()
 
-            if matched_hr_key is not None:
-                human_cls_overridden_keys.add(matched_hr_key)
-                overridden_group_keys.add(human_group_by_key[matched_hr_key])
+    if batch_job_ids:
+        b_over, b_rev_grp, b_over_grp = await _accumulate_breakdown_batch(
+            db, batch_job_ids, batch_human_rows
+        )
+        human_overridden_total += b_over
+        reviewed_groups += b_rev_grp
+        overridden_groups += b_over_grp
 
-    human_correct = human_reviewed - len(human_cls_overridden_keys)
+    human_correct = max(human_reviewed - human_overridden_total, 0)
     human_ai_accuracy_pct = (
         round((human_correct / human_reviewed) * 100, 1) if human_reviewed > 0 else 0
     )
-    reviewed_groups = len(reviewed_group_keys)
-    overridden_groups = len(overridden_group_keys)
-    group_correct = reviewed_groups - overridden_groups
+    group_correct = max(reviewed_groups - overridden_groups, 0)
     group_accuracy_pct = (
         round((group_correct / reviewed_groups) * 100, 1) if reviewed_groups > 0 else 0
     )

@@ -514,7 +514,7 @@ function OverridesReport({ data, search, expandedGroups, onToggleGroup, onExpand
           label="Human AI Accuracy"
           value={humanAccuracyPct}
           suffix="%"
-          sublabel={`${humanReviewed} human-reviewed`}
+          sublabel={`${humanReviewed} human-reviewed (by review date)`}
           tone={accuracyTone(humanAccuracyPct, humanReviewed)}
         />
         <StatCard
@@ -522,14 +522,14 @@ function OverridesReport({ data, search, expandedGroups, onToggleGroup, onExpand
           label="Error-Group Accuracy"
           value={groupAccuracyPct}
           suffix="%"
-          sublabel={`${groupCorrect}/${reviewedGroups} groups correct`}
+          sublabel={`${groupCorrect}/${reviewedGroups} groups correct · ${overriddenGroups} overridden (by review date)`}
           tone={accuracyTone(groupAccuracyPct, reviewedGroups)}
         />
         <StatCard
           testId="stat-total-overrides"
           label="Total Overrides"
           value={data.total}
-          sublabel={`${overriddenGroups} groups overridden`}
+          sublabel="By override date (all axes)"
           tone="text-signal-orange"
         />
         <StatCard
