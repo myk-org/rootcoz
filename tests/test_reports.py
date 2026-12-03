@@ -1519,6 +1519,63 @@ class TestReportOverrides:
             assert result["overridden_groups"] == 1
             assert result["group_accuracy_pct"] == 50.0
 
+    @pytest.mark.asyncio
+    async def test_wildcard_review_counts_both_build_zero_and_nonzero_child_builds(
+        self, setup_test_db: Path
+    ):
+        """A build-0 wildcard review covers both a build-0 unsigned history row and
+        a nonzero child-build history row for the same test, counting both groups."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.save_result(
+                job_id="job-wild-overlap",
+                jenkins_url="https://jenkins.example.com/job/pipe/2/",
+                status="completed",
+                result={"job_name": "pipe-overlap", "build_number": 2, "failures": []},
+            )
+            async with storage._connect_db() as conn:
+                # Unsigned build-0 history row
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification,
+                        child_job_name, child_build_number)
+                       VALUES ('job-wild-overlap', 'pipe-overlap', 2, 'test_ov',
+                               'err0', '', 'CODE ISSUE', 'child-a', 0)"""
+                )
+                # Signed build-9 history row for the same test
+                await conn.execute(
+                    """INSERT INTO failure_history
+                       (job_id, job_name, build_number, test_name,
+                        error_message, error_signature, classification,
+                        child_job_name, child_build_number)
+                       VALUES ('job-wild-overlap', 'pipe-overlap', 2, 'test_ov',
+                               'err9', 'sig_b9', 'CODE ISSUE', 'child-a', 9)"""
+                )
+                # Single build-0 wildcard human review
+                await conn.execute(
+                    """INSERT INTO failure_reviews
+                       (job_id, test_name, child_job_name, child_build_number,
+                        reviewed, username)
+                       VALUES ('job-wild-overlap', 'test_ov', 'child-a', 0, 1, 'alice')"""
+                )
+                # Override only the nonzero build-9 failure
+                await conn.execute(
+                    """INSERT INTO test_classifications
+                       (test_name, job_name, parent_job_name, classification,
+                        original_classification, error_signature, created_by,
+                        job_id, child_build_number, visible, is_carried_forward)
+                       VALUES ('test_ov', 'child-a', 'pipe-overlap', 'PRODUCT BUG',
+                               'CODE ISSUE', 'sig_b9', 'alice',
+                               'job-wild-overlap', 9, 1, 0)"""
+                )
+                await conn.commit()
+
+            result = await storage.get_report_classification_overrides()
+            assert result["human_reviewed"] == 1
+            assert result["reviewed_groups"] == 2
+            assert result["overridden_groups"] == 1
+            assert result["group_accuracy_pct"] == 50.0
+
 
 class TestReportIssues:
     @pytest.mark.asyncio

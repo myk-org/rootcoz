@@ -14089,13 +14089,15 @@ async def _accumulate_breakdown_batch(
     batch_reviewed_groups: set[tuple[Any, ...]] = set()
     for hr_key in batch_human_rows:
         job_id, test_name, child_job_name, child_build_number = hr_key
-        if hr_key in groups_exact:
-            group_keys: set[tuple[Any, ...]] = set(groups_exact[hr_key])
-        elif (
+        if (
             child_build_number == 0
             and (job_id, test_name, child_job_name) in groups_wildcard
         ):
-            group_keys = set(groups_wildcard[(job_id, test_name, child_job_name)])
+            group_keys: set[tuple[Any, ...]] = set(
+                groups_wildcard[(job_id, test_name, child_job_name)]
+            )
+        elif hr_key in groups_exact:
+            group_keys = set(groups_exact[hr_key])
         else:
             group_keys = {
                 ("test", job_id, child_job_name, child_build_number, test_name)
