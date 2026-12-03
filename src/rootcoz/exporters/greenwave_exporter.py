@@ -40,6 +40,7 @@ from rootcoz.config import (
     GREENWAVE_TAG_PATTERN_MAX_LENGTH,
     GREENWAVE_TEMPLATE_VARS,  # noqa: F401
     Settings,
+    normalize_greenwave_subject_type,
     validate_greenwave_tag_pattern,
 )
 from rootcoz.exporters.base import (
@@ -415,7 +416,9 @@ class GreenwaveExporter(Exporter):
         self._path_placeholders = _greenwave_file_path_placeholders(settings)
         self._waiver_api_base = normalize_waiverdb_api_base(settings.greenwave_url)
         self._waivable_classifications = settings.greenwave_waivable_set
-        self._subject_type = settings.greenwave_subject_type
+        self._subject_type = normalize_greenwave_subject_type(
+            settings.greenwave_subject_type
+        )
 
     # -- Exporter ABC ---------------------------------------------------------
 

@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from re import _parser as sre_parse  # type: ignore[attr-defined]
 from typing import Any, NamedTuple
 from urllib.parse import urlparse, urlsplit, urlunsplit
@@ -29,6 +30,7 @@ from rootcoz.url_utils import (
     mask_stored_url,
     validate_http_url,
 )
+from rootcoz.utils import normalize_identifier
 from rootcoz.vapid import get_vapid_config
 
 logger = get_child_logger(__name__)
@@ -109,8 +111,20 @@ GREENWAVE_KNOWN_CLASSIFICATIONS = frozenset(
     {"PRODUCT BUG", "CODE ISSUE", "INFRASTRUCTURE"}
 )
 
+#: Default WaiverDB subject type when ``GREENWAVE_SUBJECT_TYPE`` is unset/blank.
+DEFAULT_GREENWAVE_SUBJECT_TYPE = "product-build"
+
+
+def normalize_greenwave_subject_type(value: str | None) -> str:
+    """Normalize ``greenwave_subject_type``; blank/invisible values restore the default."""
+    return normalize_identifier(value) or DEFAULT_GREENWAVE_SUBJECT_TYPE
+
+
 #: Maximum allowed length for ``GREENWAVE_TAG_PATTERN``.
 GREENWAVE_TAG_PATTERN_MAX_LENGTH = 256
+
+#: Cap on multiplicative backtracking paths (branches and bounded variable repeats).
+_GREENWAVE_MAX_CHOICE_BUDGET = 64
 
 #: Built-in placeholder names for Greenwave default templates.
 GREENWAVE_TEMPLATE_VARS: tuple[str, ...] = (
@@ -188,6 +202,42 @@ class _AtomCharset(NamedTuple):
     has_unicode_digit: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _BroadPrev:
+    """An active broad/unprovable variable-length repeat and concrete separators seen since."""
+
+    separators: tuple[_AtomCharset, ...] = ()
+
+
+type _PrevVarEntry = _AtomCharset | _BroadPrev
+
+
+def _to_prev_entry(atom: _AtomCharset | None) -> _PrevVarEntry:
+    """Convert an optional charset into a tracked ``prev_variable`` entry."""
+    return atom if atom is not None else _BroadPrev()
+
+
+def _union_atom_charsets(left: _AtomCharset, right: _AtomCharset) -> _AtomCharset:
+    """Return the deduplicated union of two positive atom charsets."""
+    return _AtomCharset(
+        tuple(dict.fromkeys((*left.ranges, *right.ranges))),
+        has_unicode_digit=(left.has_unicode_digit or right.has_unicode_digit),
+    )
+
+
+def _prev_entry_disjoint(
+    prev_entry: _PrevVarEntry, target_atom: _AtomCharset | None
+) -> bool:
+    """Return True only when ``prev_entry`` is provably separated from ``target_atom``."""
+    if target_atom is None:
+        return False
+    if isinstance(prev_entry, _BroadPrev):
+        return any(
+            _atoms_provably_disjoint(sep, target_atom) for sep in prev_entry.separators
+        )
+    return _atoms_provably_disjoint(prev_entry, target_atom)
+
+
 def _single_atom_charset(subpattern: Any) -> _AtomCharset | None:
     """Return the exact positive charset if ``subpattern`` is a single provable atom."""
     nodes = subpattern
@@ -218,6 +268,50 @@ def _single_atom_charset(subpattern: Any) -> _AtomCharset | None:
             return None
         return _AtomCharset(tuple(ranges), has_unicode_digit=has_unicode_digit)
     return None
+
+
+def _edge_atom_charset(subpattern: Any, *, trailing: bool) -> _AtomCharset | None:
+    """Return the positive charset of the leading or trailing atom, or None if unprovable."""
+    nodes = reversed(subpattern) if trailing else subpattern
+    edge: tuple[Any, Any] | None = None
+    for op, av in nodes:
+        if op == sre_parse.AT:
+            continue
+        edge = (op, av)
+        break
+    if edge is None:
+        return None
+    edge_op, edge_av = edge
+    if edge_op == sre_parse.SUBPATTERN:
+        return _edge_atom_charset(edge_av[3], trailing=trailing)
+    if edge_op == sre_parse.BRANCH:
+        branch_atoms: list[_AtomCharset] = []
+        for branch in edge_av[1]:
+            atom = _edge_atom_charset(branch, trailing=trailing)
+            if atom is None:
+                return None
+            branch_atoms.append(atom)
+        if not branch_atoms:
+            return None
+        ranges = tuple(dict.fromkeys(r for atom in branch_atoms for r in atom.ranges))
+        has_unicode_digit = any(atom.has_unicode_digit for atom in branch_atoms)
+        return _AtomCharset(ranges, has_unicode_digit=has_unicode_digit)
+    if edge_op in _GREENWAVE_REPEAT_OPS:
+        min_r, _max_r, inner = edge_av
+        if min_r == 0:
+            return None
+        return _edge_atom_charset(inner, trailing=trailing)
+    return _single_atom_charset([(edge_op, edge_av)])
+
+
+def _leading_atom_charset(subpattern: Any) -> _AtomCharset | None:
+    """Return the positive charset of the first matching atom, or None if unprovable."""
+    return _edge_atom_charset(subpattern, trailing=False)
+
+
+def _trailing_atom_charset(subpattern: Any) -> _AtomCharset | None:
+    """Return the positive charset of the last matching atom, or None if unprovable."""
+    return _edge_atom_charset(subpattern, trailing=True)
 
 
 def _range_overlaps_unicode_digit(lo: int, hi: int) -> bool:
@@ -252,20 +346,36 @@ def _atoms_provably_disjoint(
     )
 
 
-def _subpattern_contains_any(nodes: Any) -> bool:
-    """Return True if a parsed AST sequence contains a wildcard ``ANY`` (``.``) op."""
-    for op, av in nodes:
-        if op == sre_parse.ANY:
-            return True
-        if op == sre_parse.SUBPATTERN and _subpattern_contains_any(av[3]):
-            return True
-        if op in _GREENWAVE_REPEAT_OPS and _subpattern_contains_any(av[2]):
-            return True
-        if op == sre_parse.BRANCH and any(
-            _subpattern_contains_any(branch) for branch in av[1]
-        ):
-            return True
-    return False
+def _body_atom_charset(subpattern: Any) -> _AtomCharset | None:
+    """Return the union positive charset of all consuming atoms, or None if broad/empty."""
+    atoms: list[_AtomCharset] = []
+
+    def _collect(nodes: Any) -> bool:
+        for op, av in nodes:
+            if op == sre_parse.AT:
+                continue
+            if op == sre_parse.SUBPATTERN:
+                if not _collect(av[3]):
+                    return False
+            elif op == sre_parse.BRANCH:
+                for branch in av[1]:
+                    if not _collect(branch):
+                        return False
+            elif op in _GREENWAVE_REPEAT_OPS:
+                if not _collect(av[2]):
+                    return False
+            else:
+                atom = _single_atom_charset([(op, av)])
+                if atom is None:
+                    return False
+                atoms.append(atom)
+        return True
+
+    if not _collect(subpattern) or not atoms:
+        return None
+    ranges = tuple(dict.fromkeys(r for atom in atoms for r in atom.ranges))
+    has_unicode_digit = any(atom.has_unicode_digit for atom in atoms)
+    return _AtomCharset(ranges, has_unicode_digit=has_unicode_digit)
 
 
 def _validate_greenwave_regex_ast(pattern: str) -> None:
@@ -278,9 +388,18 @@ def _validate_greenwave_regex_ast(pattern: str) -> None:
         nodes: Any,
         *,
         inside_repeater: bool,
-        prev_unbounded: tuple[_AtomCharset | None, ...] = (),
-    ) -> tuple[int, tuple[_AtomCharset | None, ...]]:
-        any_repeaters = 0
+        prev_variable: tuple[_PrevVarEntry, ...] = (),
+    ) -> tuple[int, int, tuple[_PrevVarEntry, ...]]:
+        """Return (unbounded broad repeater count, choice budget, trailing variable atoms).
+
+        ``prev_variable`` carries the atoms a variable-length quantifier may
+        still be backtracking over, so an overlapping adjacent quantifier is
+        refused before it can blow up. ``choice_budget`` multiplies branching
+        and bounded-variable choices across sequence items to block exponential
+        alternation/optional chains.
+        """
+        broad_repeaters = 0
+        choice_budget = 1
         for op, av in nodes:
             if op in _GREENWAVE_FORBIDDEN_OPS:
                 raise ValueError(
@@ -293,12 +412,18 @@ def _validate_greenwave_regex_ast(pattern: str) -> None:
                     raise ValueError(
                         "greenwave_tag_pattern must not use inline regex flags"
                     )
-                child_any, prev_unbounded = _walk(
+                child_broad, child_choices, prev_variable = _walk(
                     subpattern,
                     inside_repeater=inside_repeater,
-                    prev_unbounded=prev_unbounded,
+                    prev_variable=prev_variable,
                 )
-                any_repeaters += child_any
+                broad_repeaters += child_broad
+                choice_budget *= child_choices
+                if choice_budget > _GREENWAVE_MAX_CHOICE_BUDGET:
+                    raise ValueError(
+                        "greenwave_tag_pattern exceeds maximum backtracking "
+                        "choice complexity (potential ReDoS)"
+                    )
             elif op in _GREENWAVE_REPEAT_OPS:
                 min_r, max_r, subpattern = av
                 if inside_repeater:
@@ -307,46 +432,136 @@ def _validate_greenwave_regex_ast(pattern: str) -> None:
                         "quantifiers (potential ReDoS)"
                     )
                 if max_r == sre_parse.MAXREPEAT:
-                    _walk(subpattern, inside_repeater=True, prev_unbounded=())
-                    if _subpattern_contains_any(subpattern):
-                        any_repeaters += 1
-                    if any_repeaters > 1:
+                    _walk(subpattern, inside_repeater=True, prev_variable=())
+                    body_atom = _body_atom_charset(subpattern)
+                    if body_atom is None:
+                        broad_repeaters += 1
+                    if broad_repeaters > 1:
                         raise ValueError(
                             "greenwave_tag_pattern must not contain multiple unbounded "
-                            "wildcard quantifiers in the same branch (potential ReDoS)"
+                            "wildcard/broad quantifiers in the same branch (potential ReDoS)"
                         )
-                    curr_atom = _single_atom_charset(subpattern)
+                    lead_atom = _leading_atom_charset(subpattern)
                     if any(
-                        not _atoms_provably_disjoint(prev_atom, curr_atom)
-                        for prev_atom in prev_unbounded
+                        not _prev_entry_disjoint(
+                            prev_entry,
+                            body_atom
+                            if isinstance(prev_entry, _BroadPrev)
+                            else lead_atom,
+                        )
+                        for prev_entry in prev_variable
                     ):
                         raise ValueError(
-                            "greenwave_tag_pattern must not contain adjacent unbounded "
-                            "quantifiers (potential ReDoS)"
+                            "greenwave_tag_pattern must not contain adjacent "
+                            "variable-length quantifiers (potential ReDoS)"
                         )
-                    prev_unbounded = (
-                        tuple(dict.fromkeys((*prev_unbounded, curr_atom)))
+                    prev_entry = _to_prev_entry(body_atom)
+                    prev_variable = (
+                        tuple(dict.fromkeys((*prev_variable, prev_entry)))
                         if min_r == 0
-                        else (curr_atom,)
+                        else (prev_entry,)
                     )
                 elif max_r == 0:
                     _walk(
                         subpattern,
                         inside_repeater=inside_repeater,
-                        prev_unbounded=(),
+                        prev_variable=(),
                     )
-                else:
-                    child_any, after_body = _walk(
+                elif min_r != max_r:
+                    # A bounded but variable-length repeat (``a?``, ``a{0,3}``,
+                    # ``a{2,5}``) backtracks like an unbounded one, so an
+                    # overlapping or unprovable neighbour is rejected fail-closed.
+                    lead_atom = _leading_atom_charset(subpattern)
+                    body_atom = _body_atom_charset(subpattern) if max_r >= 2 else None
+                    if any(
+                        not _prev_entry_disjoint(
+                            prev_entry,
+                            body_atom
+                            if max_r >= 2 and isinstance(prev_entry, _BroadPrev)
+                            else lead_atom,
+                        )
+                        for prev_entry in prev_variable
+                    ):
+                        raise ValueError(
+                            "greenwave_tag_pattern must not contain adjacent "
+                            "variable-length quantifiers (potential ReDoS)"
+                        )
+                    span = max_r - min_r + 1
+                    if span > _GREENWAVE_MAX_CHOICE_BUDGET:
+                        raise ValueError(
+                            "greenwave_tag_pattern exceeds maximum backtracking "
+                            "choice complexity (potential ReDoS)"
+                        )
+                    child_broad, child_choices, after_body = _walk(
                         subpattern,
                         inside_repeater=(inside_repeater or max_r >= 2),
-                        prev_unbounded=prev_unbounded,
+                        prev_variable=prev_variable,
                     )
-                    any_repeaters += child_any
-                    prev_unbounded = (
-                        tuple(dict.fromkeys((*prev_unbounded, *after_body)))
-                        if min_r == 0
-                        else after_body
+                    if child_choices == 1:
+                        repeat_choices = span
+                    else:
+                        repeat_choices = 0
+                        for count in range(min_r, max_r + 1):
+                            repeat_choices += child_choices**count
+                            if repeat_choices > _GREENWAVE_MAX_CHOICE_BUDGET:
+                                raise ValueError(
+                                    "greenwave_tag_pattern exceeds maximum backtracking "
+                                    "choice complexity (potential ReDoS)"
+                                )
+                    choice_budget *= repeat_choices
+                    if choice_budget > _GREENWAVE_MAX_CHOICE_BUDGET:
+                        raise ValueError(
+                            "greenwave_tag_pattern exceeds maximum backtracking "
+                            "choice complexity (potential ReDoS)"
+                        )
+                    broad_repeaters += child_broad
+                    # Single-pass optional ``?`` only exposes its trailing edge;
+                    # multi-pass bounded repeats (``max_r >= 2``) can loop back
+                    # across their full body charset.
+                    repeat_atom = (
+                        _trailing_atom_charset(subpattern) if max_r == 1 else body_atom
                     )
+                    prev_variable = tuple(
+                        dict.fromkeys(
+                            (
+                                *(prev_variable if min_r == 0 else ()),
+                                *after_body,
+                                _to_prev_entry(repeat_atom),
+                            )
+                        )
+                    )
+                else:
+                    # A fixed count consumes a determinate amount, so it is not
+                    # an adjacency candidate itself, but the body's trailing
+                    # variable atom still is. Fixed counts >= 2 iterate to a
+                    # fixed point (capped) so transitive separator widening
+                    # propagates across repeated atoms.
+                    for step in range(min(min_r, 32)):
+                        child_broad, child_choices, next_prev = _walk(
+                            subpattern,
+                            inside_repeater=(inside_repeater or max_r >= 2),
+                            prev_variable=prev_variable,
+                        )
+                        if step == 0:
+                            if child_broad > 0:
+                                broad_repeaters += child_broad * min_r
+                            choice_budget *= child_choices
+                            if choice_budget > _GREENWAVE_MAX_CHOICE_BUDGET:
+                                raise ValueError(
+                                    "greenwave_tag_pattern exceeds maximum backtracking "
+                                    "choice complexity (potential ReDoS)"
+                                )
+                        elif child_broad > 0:
+                            broad_repeaters += child_broad * (min_r - step)
+                        if broad_repeaters > 1:
+                            raise ValueError(
+                                "greenwave_tag_pattern must not contain multiple unbounded "
+                                "wildcard/broad quantifiers in the same branch (potential ReDoS)"
+                            )
+                        if next_prev == prev_variable or not next_prev:
+                            prev_variable = next_prev
+                            break
+                        prev_variable = next_prev
             elif op == sre_parse.BRANCH:
                 if inside_repeater:
                     raise ValueError(
@@ -354,30 +569,69 @@ def _validate_greenwave_regex_ast(pattern: str) -> None:
                         "inside a repeating quantifier (potential ReDoS)"
                     )
                 _, branches = av
-                max_branch_any = 0
-                branch_outs: list[_AtomCharset | None] = []
+                max_branch_broad = 0
+                branch_choices = 0
+                branch_outs: list[_PrevVarEntry] = []
                 for branch in branches:
-                    branch_any, branch_out = _walk(
+                    branch_broad, child_choices, branch_out = _walk(
                         branch,
                         inside_repeater=False,
-                        prev_unbounded=prev_unbounded,
+                        prev_variable=prev_variable,
                     )
-                    max_branch_any = max(max_branch_any, branch_any)
+                    max_branch_broad = max(max_branch_broad, branch_broad)
+                    branch_choices += child_choices
+                    if branch_choices > _GREENWAVE_MAX_CHOICE_BUDGET:
+                        raise ValueError(
+                            "greenwave_tag_pattern exceeds maximum backtracking "
+                            "choice complexity (potential ReDoS)"
+                        )
                     branch_outs.extend(branch_out)
-                any_repeaters += max_branch_any
-                prev_unbounded = tuple(dict.fromkeys(branch_outs))
+                broad_repeaters += max_branch_broad
+                choice_budget *= branch_choices
+                if choice_budget > _GREENWAVE_MAX_CHOICE_BUDGET:
+                    raise ValueError(
+                        "greenwave_tag_pattern exceeds maximum backtracking "
+                        "choice complexity (potential ReDoS)"
+                    )
+                prev_variable = tuple(dict.fromkeys(branch_outs))
             elif op in _GREENWAVE_CONSUMING_OPS:
-                prev_unbounded = ()
+                if prev_variable:
+                    op_atom = _single_atom_charset([(op, av)])
+                    if op_atom is None:
+                        broad_repeaters += 1
+                        prev_variable = (_BroadPrev(),)
+                    else:
+                        next_entries: list[_PrevVarEntry] = []
+                        for p in prev_variable:
+                            if isinstance(p, _BroadPrev):
+                                widened: list[_AtomCharset] = []
+                                overlapped = False
+                                for sep in p.separators:
+                                    if _atoms_provably_disjoint(sep, op_atom):
+                                        widened.append(sep)
+                                    else:
+                                        overlapped = True
+                                        widened.append(
+                                            _union_atom_charsets(sep, op_atom)
+                                        )
+                                if not overlapped:
+                                    widened.append(op_atom)
+                                next_entries.append(
+                                    _BroadPrev(tuple(dict.fromkeys(widened)))
+                                )
+                            elif not _atoms_provably_disjoint(p, op_atom):
+                                next_entries.append(_union_atom_charsets(p, op_atom))
+                        prev_variable = tuple(dict.fromkeys(next_entries))
             elif op == sre_parse.AT:
                 pass
 
-            if any_repeaters > 1:
+            if broad_repeaters > 1:
                 raise ValueError(
                     "greenwave_tag_pattern must not contain multiple unbounded "
-                    "wildcard quantifiers in the same branch (potential ReDoS)"
+                    "wildcard/broad quantifiers in the same branch (potential ReDoS)"
                 )
 
-        return any_repeaters, prev_unbounded
+        return broad_repeaters, choice_budget, prev_variable
 
     _walk(parsed, inside_repeater=False)
 
@@ -2035,7 +2289,7 @@ class Settings(BaseSettings):
         ),
     )
     greenwave_subject_type: str = Field(
-        default="product-build",
+        default=DEFAULT_GREENWAVE_SUBJECT_TYPE,
         description="WaiverDB subject type for the gated artifact.",
     )
     greenwave_tag_pattern: str = Field(
@@ -2611,8 +2865,11 @@ class Settings(BaseSettings):
     def _normalize_optional_strings(self) -> Settings:
         """Strip whitespace from string and secret fields; a blank one is not set.
 
-        A ``str | None`` field becomes ``None`` and a ``str`` field becomes
-        ``""`` — the shape each field already uses for "not configured".
+        A ``str | None`` field becomes ``None`` and an empty-default ``str``
+        field becomes ``""`` — the shape each field already uses for "not
+        configured". Non-empty-default ``str`` fields
+        (``greenwave_subject_type``, ``feedback_repo_url``) restore their
+        default rather than becoming ``""``.
         """
         for field_name in (
             "tests_repo_url",
@@ -2670,7 +2927,6 @@ class Settings(BaseSettings):
             # Greenwave text fields that are optional: whitespace-only means
             # "not configured", the same rule SSO providers get from
             # settings_registry.validate_and_strip_sso_fields below.
-            "greenwave_subject_type",
             "greenwave_tag_pattern",
             "greenwave_default_subject_identifier",
             "greenwave_default_testcase",
@@ -2681,6 +2937,11 @@ class Settings(BaseSettings):
             value = getattr(self, field_name)
             if isinstance(value, str):
                 object.__setattr__(self, field_name, value.strip())
+        object.__setattr__(
+            self,
+            "greenwave_subject_type",
+            normalize_greenwave_subject_type(self.greenwave_subject_type),
+        )
         object.__setattr__(
             self,
             "feedback_repo_url",

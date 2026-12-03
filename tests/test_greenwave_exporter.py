@@ -455,14 +455,25 @@ class TestGreenwaveSettings:
             r"^v(?P<release>\d+\.\d+\.\d+)(?:\.[a-z]+\d+)?-\d+$",
             r"^(?P<distro>[a-z]+)(?P<major>\d+)$",
             r"^v(?P<release>\d+\.\d+)[a-z]+\d+$",
+            r"^v(?P<release>\d+\.\d+)\.[a-z]?\d+$",
+            r"^v(?P<release>\d+\.\d+\.\d+)\.[a-z]?\d+$",
             r"^[A-Z]+[0-9]+$",
             r"^release-(?P<release>\d+\.\d+\.\d+)(?:-\d+)?$",
+            r"^(?:release-)?[a-z]+$",
+            r"^(?:v-|rel-)?[a-z]+$",
+            r"^(?:release-)?(?P<release>\d+\.\d+\.\d+)$",
+            r"^(?:foo|bar)?\d+$",
+            r"^(?:rhel|el)?\d+$",
+            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?[a-z]+$",
             r"^v(?P<release>\d+\.\d+\.\d+)(?:\.(?:rhel|el)\d+)?-\d+$",
             r".*-v(?P<release>\d+\.\d+\.\d+)$",
+            r".*-(?P<release>\d+)$",
+            r".*-[a-z]+$",
             r"(?:foo|bar)",
             r"(?:foo|bar)?",
             r"(?:.*foo|.*bar)",
             r"(?P<ver>[0-9]{1,2}\.[0-9]{1,2})",
+            r"a{999999999}",
             r"a" * 256,
         ],
     )
@@ -500,32 +511,112 @@ class TestGreenwaveSettings:
             ("(a|aa)+$", "alternation inside a repeating quantifier"),
             ("([a-z]|[a-z])+$", "alternation inside a repeating quantifier"),
             ("(?:foo|bar)+", "alternation inside a repeating quantifier"),
-            (".*-.*-.*-.*-.*-.*-end$", "multiple unbounded wildcard quantifiers"),
-            (".*-.*$", "multiple unbounded wildcard quantifiers"),
-            (".*.*$", "multiple unbounded wildcard quantifiers"),
-            (r".{2,}-.{2,}$", "multiple unbounded wildcard quantifiers"),
-            (r"(?:.*foo|bar)-.*$", "multiple unbounded wildcard quantifiers"),
-            ("a+a+a+a+a+a+a+b", "adjacent unbounded quantifiers"),
-            ("(a+)(a+)", "adjacent unbounded quantifiers"),
-            (r"(?P<a>\w+)(?P<b>\w+)", "adjacent unbounded quantifiers"),
-            (r"\d+\d+", "adjacent unbounded quantifiers"),
-            (r"[a-z0-9]+\d+", "adjacent unbounded quantifiers"),
-            (r"\w+\d+", "adjacent unbounded quantifiers"),
-            (r"[^0-9]+\d+", "adjacent unbounded quantifiers"),
-            (r"[\da-z]+\d+", "adjacent unbounded quantifiers"),
-            (r"[\da-z]+[a-z]+", "adjacent unbounded quantifiers"),
-            ("a+b*a+", "adjacent unbounded quantifiers"),
-            ("[\u0660-\u0669]+\\d+", "adjacent unbounded quantifiers"),
-            (r".*(?P<release>\d+\.\d+\.\d+)$", "adjacent unbounded quantifiers"),
-            ("(?:a+)?a+", "adjacent unbounded quantifiers"),
-            ("(a+){1}a+", "adjacent unbounded quantifiers"),
-            ("(a+)?(a+)?", "adjacent unbounded quantifiers"),
-            ("a+b?a+", "adjacent unbounded quantifiers"),
-            ("a+b{0,3}a+", "adjacent unbounded quantifiers"),
-            ("a+(?:|b)a+", "adjacent unbounded quantifiers"),
-            ("(?:a+|b)a+", "adjacent unbounded quantifiers"),
-            ("(?P<x>ca+)(?P<y>a+d)", "adjacent unbounded quantifiers"),
-            (r"a+\Ba+", "adjacent unbounded quantifiers"),
+            (".*-.*-.*-.*-.*-.*-end$", "multiple unbounded wildcard/broad quantifiers"),
+            (".*-.*$", "multiple unbounded wildcard/broad quantifiers"),
+            (".*.*$", "multiple unbounded wildcard/broad quantifiers"),
+            (r".{2,}-.{2,}$", "multiple unbounded wildcard/broad quantifiers"),
+            (r"(?:.*foo|bar)-.*$", "multiple unbounded wildcard/broad quantifiers"),
+            (r"[^\n]*-" * 10 + "end$", "multiple unbounded wildcard/broad quantifiers"),
+            (
+                r"[\s\S]*-" * 10 + "end$",
+                "multiple unbounded wildcard/broad quantifiers",
+            ),
+            (
+                r"[\w\W]*-" * 10 + "end$",
+                "multiple unbounded wildcard/broad quantifiers",
+            ),
+            (r"[^!]+-" * 10 + "end$", "multiple unbounded wildcard/broad quantifiers"),
+            (r"\S+-" * 10 + "end$", "multiple unbounded wildcard/broad quantifiers"),
+            (r"\D+-" * 10 + "end$", "multiple unbounded wildcard/broad quantifiers"),
+            (r"\w+a" * 10 + "b", "multiple unbounded wildcard/broad quantifiers"),
+            (r"[\s\S]+a[\s\S]+b", "multiple unbounded wildcard/broad quantifiers"),
+            (
+                r"^0+..ab(?:ab)+..cd(?:cd)+",
+                "multiple unbounded wildcard/broad quantifiers",
+            ),
+            (r".*..a+", "multiple unbounded wildcard/broad quantifiers"),
+            (r".*\wa+", "multiple unbounded wildcard/broad quantifiers"),
+            (r"^a+.{2}ba+", "multiple unbounded wildcard/broad quantifiers"),
+            (r"^a+.{50}ba+", "multiple unbounded wildcard/broad quantifiers"),
+            (r"^a+(?:.b){2}c+", "multiple unbounded wildcard/broad quantifiers"),
+            ("a+a+a+a+a+a+a+b", "adjacent variable-length quantifiers"),
+            (r".*-[a-]{64}a+", "adjacent variable-length quantifiers"),
+            (r".*-[a-][a-]a+", "adjacent variable-length quantifiers"),
+            (r"\S+-[a-]{64}a+", "adjacent variable-length quantifiers"),
+            (r".*-[a-][ab]b+", "adjacent variable-length quantifiers"),
+            (r".*-(?:[cd][bc][ab][a-]){10}d+", "adjacent variable-length quantifiers"),
+            (r".*a(?:ba){0,2}", "adjacent variable-length quantifiers"),
+            (r".*a(?:ba){1,3}", "adjacent variable-length quantifiers"),
+            (r"^a+[ab]b+", "adjacent variable-length quantifiers"),
+            (r"^a+[ab][bc]c+", "adjacent variable-length quantifiers"),
+            (r"^a+[a-z]{4}b+", "adjacent variable-length quantifiers"),
+            (r"^a+.b+", "adjacent variable-length quantifiers"),
+            (r"^a+.bb+.cc+", "adjacent variable-length quantifiers"),
+            (
+                r".*aa+(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)b",
+                "adjacent variable-length quantifiers",
+            ),
+            (
+                r".*0(?P<release>\d+)(?:0|00){6}x",
+                "adjacent variable-length quantifiers",
+            ),
+            (
+                r".*[a-z][a-z]+(?:a|aa){6}b",
+                "adjacent variable-length quantifiers",
+            ),
+            (r"\S+aa+", "adjacent variable-length quantifiers"),
+            (r"\w+aa+", "adjacent variable-length quantifiers"),
+            (r"[^!]+aa+", "adjacent variable-length quantifiers"),
+            (r".*a(?:ba)+", "adjacent variable-length quantifiers"),
+            (r".*ab(?:ab)+", "adjacent variable-length quantifiers"),
+            ("a+a" * 10 + "b", "adjacent variable-length quantifiers"),
+            ("a+?a" * 10 + "b", "adjacent variable-length quantifiers"),
+            ("a+a{2}" * 10 + "!", "adjacent variable-length quantifiers"),
+            (r"\d+0" * 10 + "!", "adjacent variable-length quantifiers"),
+            ("[a-z]+b" * 10 + "!", "adjacent variable-length quantifiers"),
+            ("(?:ab)+ab" * 10 + "!", "adjacent variable-length quantifiers"),
+            ("(?:abc)+abc" * 8 + "!", "adjacent variable-length quantifiers"),
+            ("(a+)(a+)", "adjacent variable-length quantifiers"),
+            (r"(?P<a>\w+)(?P<b>\w+)", "adjacent variable-length quantifiers"),
+            (r"\d+\d+", "adjacent variable-length quantifiers"),
+            (r"[a-z0-9]+\d+", "adjacent variable-length quantifiers"),
+            (r"\w+\d+", "adjacent variable-length quantifiers"),
+            (r"[^0-9]+\d+", "adjacent variable-length quantifiers"),
+            (r"[\da-z]+\d+", "adjacent variable-length quantifiers"),
+            (r"[\da-z]+[a-z]+", "adjacent variable-length quantifiers"),
+            ("a+b*a+", "adjacent variable-length quantifiers"),
+            ("[\u0660-\u0669]+\\d+", "adjacent variable-length quantifiers"),
+            (r".*(?P<release>\d+\.\d+\.\d+)$", "adjacent variable-length quantifiers"),
+            ("(?:a+)?a+", "adjacent variable-length quantifiers"),
+            ("(a+){1}a+", "adjacent variable-length quantifiers"),
+            ("(a+)?(a+)?", "adjacent variable-length quantifiers"),
+            ("a+b?a+", "adjacent variable-length quantifiers"),
+            ("a+b{0,3}a+", "adjacent variable-length quantifiers"),
+            ("a{0,3}a+", "adjacent variable-length quantifiers"),
+            ("a+(?:|b)a+", "adjacent variable-length quantifiers"),
+            ("(?:a+|b)a+", "adjacent variable-length quantifiers"),
+            ("(?P<x>ca+)(?P<y>a+d)", "adjacent variable-length quantifiers"),
+            (r"a+\Ba+", "adjacent variable-length quantifiers"),
+            ("a?a?b", "adjacent variable-length quantifiers"),
+            ("a{0,3}a{0,3}b", "adjacent variable-length quantifiers"),
+            ("[a-z]?[a-z]?[a-z]?x", "adjacent variable-length quantifiers"),
+            ("(?:a?){1}a?b", "adjacent variable-length quantifiers"),
+            ("a?" * 100 + "b", "adjacent variable-length quantifiers"),
+            ("a?" * 30 + "b", "adjacent variable-length quantifiers"),
+            (".?" * 24 + "b", "adjacent variable-length quantifiers"),
+            (r"\w?" * 24 + "b", "adjacent variable-length quantifiers"),
+            ("[^x]?" * 24 + "b", "adjacent variable-length quantifiers"),
+            (".{0,3}" * 12 + "b", "adjacent variable-length quantifiers"),
+            ("(?:aa)?" * 22 + "b", "adjacent variable-length quantifiers"),
+            ("(?:ba+)?" * 22 + "c", "maximum backtracking choice complexity"),
+            ("(?:a|aa)?" * 16 + "b", "adjacent variable-length quantifiers"),
+            (r"(?:\.a)?" * 22 + "b", "maximum backtracking choice complexity"),
+            (r"(?:\.rhel\d+)?" * 18, "maximum backtracking choice complexity"),
+            (r"(?:\.rhel\d+)?" * 20, "at most 256"),
+            ("(?:a|aa)" * 28 + "b", "maximum backtracking choice complexity"),
+            ("(?:a|)" * 30 + "b", "maximum backtracking choice complexity"),
+            (r"(?:\.a)?x" * 7, "maximum backtracking choice complexity"),
+            ("a{0,64}", "maximum backtracking choice complexity"),
             (r"(?#[)(a+)+$", "only allows"),
             ("(?x)#[\n(a+)+$", "only allows"),
             (r"(?x)( a+ ) +$", "only allows"),
@@ -556,6 +647,19 @@ class TestGreenwaveSettings:
         with pytest.raises(ValueError, match=expected_error):
             validate_greenwave_tag_pattern(pattern)
         with pytest.raises(ValidationError, match=expected_error):
+            _make_settings(GREENWAVE_TAG_PATTERN=pattern)
+
+    def test_variable_length_chain_refused_before_any_tag_is_matched(self):
+        """No compiled pattern survives to be searched with an a-only tag.
+
+        ``a?``x100+b backtracks exponentially on a tag of 80 ``a``s, but the
+        pattern is refused at validation time (by the standalone validator and
+        by Settings construction), so ``compiled.search`` never sees that tag.
+        """
+        pattern = "a?" * 100 + "b"
+        with pytest.raises(ValueError, match="variable-length"):
+            validate_greenwave_tag_pattern(pattern)
+        with pytest.raises(ValidationError, match="variable-length"):
             _make_settings(GREENWAVE_TAG_PATTERN=pattern)
 
 
@@ -1094,6 +1198,26 @@ class TestGreenwaveExporterPush:
             )
         assert result.success is True
         assert calls[0][1]["subject_type"] == "koji_build"
+
+    @pytest.mark.parametrize("blank", ["", "   ", "\u200b", " \u200b\t "])
+    def test_push_blank_subject_type_override_sends_the_default(self, blank: str):
+        """Blank/whitespace/invisible subject_type reaches WaiverDB as the default."""
+        settings = _make_settings(GREENWAVE_SUBJECT_TYPE=blank)
+        assert settings.greenwave_subject_type == "product-build"
+        # Also verify GreenwaveExporter.__init__ defends against unvalidated
+        # Settings copies carrying blank/invisible values.
+        raw_settings = settings.model_copy(update={"greenwave_subject_type": blank})
+        exporter = GreenwaveExporter(raw_settings)
+        with _mock_waiver_http() as calls:
+            result = _run_push(
+                exporter,
+                _make_context(
+                    [_failure("test_a", "INFRASTRUCTURE")],
+                    reviewed_by={"test_a": "alice"},
+                ),
+            )
+        assert result.success is True
+        assert calls[0][1]["subject_type"] == "product-build"
 
     def test_push_default_empty_waivable_allows_non_blocking_product_bug(self):
         """Empty GREENWAVE_WAIVABLE_CLASSIFICATIONS allows waiving PRODUCT BUG."""

@@ -92,7 +92,11 @@ from rootcoz.url_utils import (
 from rootcoz.url_utils import (
     strip_url_credentials as _strip_url_credentials,
 )
-from rootcoz.utils import sanitize_gating_free_text, sanitize_gating_identifier
+from rootcoz.utils import (
+    normalize_identifier,
+    sanitize_gating_free_text,
+    sanitize_gating_identifier,
+)
 
 logger = get_child_logger(__name__)
 
@@ -779,7 +783,10 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         multiple=True,
                         allow_custom=True,
                     ),
-                    SettingSpec("greenwave_subject_type"),
+                    SettingSpec(
+                        "greenwave_subject_type",
+                        empty_override_forbidden=True,
+                    ),
                     SettingSpec(
                         "greenwave_tag_pattern",
                         hint=(
@@ -1979,9 +1986,15 @@ def empty_override_error(key: str) -> str | None:
     if key not in Settings.model_fields:
         return None
     if key in EMPTY_OVERRIDE_FORBIDDEN:
+        spec = REGISTRY.get(key)
+        if spec is not None and spec.sidecar_bridge:
+            return (
+                f"Setting '{key}' cannot be empty — the sidecar bridge would "
+                "export a blank value. Use Reset to fall back to the "
+                "env/default value."
+            )
         return (
-            f"Setting '{key}' cannot be empty — the sidecar bridge would "
-            "export a blank value. Use Reset to fall back to the "
+            f"Setting '{key}' cannot be empty — use Reset to fall back to the "
             "env/default value."
         )
     annotation = Settings.model_fields[key].annotation
@@ -2189,6 +2202,12 @@ async def validate_settings_updates(
                     "127.0.0.1, 0.0.0.0, or leave it empty"
                 )
             settings_updates[key] = host
+        if key == "greenwave_subject_type":
+            normalized_subject_type = normalize_identifier(str(value)) or ""
+            settings_updates[key] = normalized_subject_type
+            if not normalized_subject_type:
+                continue
+            value = normalized_subject_type
         is_int = setting_is_int(key)
         int_error = False
         if is_int:

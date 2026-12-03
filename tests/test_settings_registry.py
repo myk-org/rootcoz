@@ -865,3 +865,45 @@ async def test_validate_settings_updates_uses_shared_bounds_including_lt(
         {"analysis_clone_depth": 9}, hooks=hooks
     )
     assert ok_errs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", "   ", "\u200b"])
+async def test_greenwave_subject_type_rejects_blank_and_invisible_writes(
+    registry_db, monkeypatch: pytest.MonkeyPatch, blank: str
+) -> None:
+    """Blank/whitespace/invisible writes are rejected on PUT and import without shadowing env."""
+    assert "greenwave_subject_type" in settings_registry.EMPTY_OVERRIDE_FORBIDDEN
+    err = settings_registry.empty_override_error("greenwave_subject_type")
+    assert err is not None
+    assert "cannot be empty" in err
+    assert "Reset" in err
+    assert "sidecar bridge" not in err
+
+    monkeypatch.setenv("GREENWAVE_SUBJECT_TYPE", "koji_build")
+    clear_settings_cache()
+    hooks, _ = _recording_hooks()
+
+    with pytest.raises(HTTPException) as put_exc:
+        await settings_registry.update_settings(
+            {"greenwave_subject_type": blank}, "alice", hooks=hooks
+        )
+    assert put_exc.value.status_code == 400
+    assert "cannot be empty" in str(put_exc.value.detail)
+    assert get_settings().greenwave_subject_type == "koji_build"
+
+    with pytest.raises(HTTPException) as import_exc:
+        await settings_registry.import_settings(
+            {"version": 1, "settings": {"greenwave_subject_type": blank}},
+            "alice",
+            hooks=hooks,
+        )
+    assert import_exc.value.status_code == 422
+    assert "cannot be empty" in str(import_exc.value.detail)
+    assert get_settings().greenwave_subject_type == "koji_build"
+
+    # Valid non-empty values are normalized cleanly on write.
+    await settings_registry.update_settings(
+        {"greenwave_subject_type": "  compose\u200b "}, "alice", hooks=hooks
+    )
+    assert get_settings().greenwave_subject_type == "compose"

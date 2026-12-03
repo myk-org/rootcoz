@@ -992,6 +992,40 @@ class TestGreenwaveAuthMode:
         assert defaults.greenwave_waivable_classifications == ""
         assert defaults.greenwave_waivable_set == frozenset()
 
+    @pytest.mark.parametrize("blank", ["", "   ", "\u200b", " \u200b\t "])
+    def test_blank_subject_type_db_override_restores_default(
+        self, mock_env_vars: dict[str, str], monkeypatch: pytest.MonkeyPatch, blank: str
+    ) -> None:
+        """Blank/whitespace/invisible env or legacy DB override restores the default."""
+        from rootcoz import config
+
+        assert (
+            config.normalize_greenwave_subject_type(blank)
+            == config.DEFAULT_GREENWAVE_SUBJECT_TYPE
+        )
+        assert (
+            config.normalize_greenwave_subject_type("  koji_build\u200b ")
+            == "koji_build"
+        )
+
+        # Env var with blank/invisible value
+        monkeypatch.setenv("GREENWAVE_SUBJECT_TYPE", blank)
+        clear_settings_cache()
+        assert (
+            get_settings().greenwave_subject_type
+            == config.DEFAULT_GREENWAVE_SUBJECT_TYPE
+        )
+
+        # Legacy DB override with blank/invisible value
+        monkeypatch.setattr(
+            config, "_db_settings_cache", {"greenwave_subject_type": blank}
+        )
+        clear_settings_cache()
+        assert (
+            get_settings().greenwave_subject_type
+            == config.DEFAULT_GREENWAVE_SUBJECT_TYPE
+        )
+
 
 class TestGitHubIssuesSettings:
     """Tests for GitHub issue creation configuration."""
