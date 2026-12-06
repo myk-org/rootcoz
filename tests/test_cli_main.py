@@ -8033,6 +8033,19 @@ class TestTokenUsageCommand:
         assert "Job: job-u1" in job_res.output
         mock_client.get_user_token_usage_for_job.assert_called_once_with("job-u1")
 
+    def test_user_token_usage_error_hints_do_not_demand_admin(self, mock_client):
+        """Viewer/user token-usage 401/403 hints must not demand admin access."""
+        mock_client.get_user_token_usage.side_effect = RootCozError(401, "Unauthorized")
+        res_401 = runner.invoke(app, ["user", "token-usage"])
+        assert res_401.exit_code == 1
+        assert "as admin" not in res_401.output
+        assert "ROOTCOZ_API_KEY" in res_401.output
+
+        mock_client.get_user_token_usage.side_effect = RootCozError(403, "Forbidden")
+        res_403 = runner.invoke(app, ["user", "token-usage"])
+        assert res_403.exit_code == 1
+        assert "requires admin access" not in res_403.output
+
     def test_token_usage_period_today(self, mock_client):
         """--period today sets start_date and uses filtered mode."""
         mock_client.get_token_usage.return_value = {

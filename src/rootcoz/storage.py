@@ -2766,6 +2766,7 @@ async def init_db() -> None:
                 response_chars INTEGER NOT NULL DEFAULT 0,
                 credential_source TEXT NOT NULL DEFAULT 'unknown',
                 username TEXT NOT NULL DEFAULT '',
+                user_id INTEGER,
                 error_signature TEXT NOT NULL DEFAULT '',
                 child_job_name TEXT NOT NULL DEFAULT '',
                 child_build_number INTEGER NOT NULL DEFAULT 0,
@@ -2778,6 +2779,7 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "ai_token_usage", "username", "TEXT NOT NULL DEFAULT ''"
         )
+        await _migrate_add_column(db, "ai_token_usage", "user_id", "INTEGER")
         # Same anchor/v2 pair as the tables that drive matching; analytics-only
         # here, but the resolution helper must work on every signature column.
         await _migrate_add_column(db, "ai_token_usage", "error_signature_v2", "TEXT")
@@ -2853,6 +2855,11 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_token_usage_user_source "
             "ON ai_token_usage (username, credential_source, created_at) "
             "WHERE username != ''"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_token_usage_user_id_source "
+            "ON ai_token_usage (user_id, credential_source, created_at) "
+            "WHERE user_id IS NOT NULL"
         )
 
         # Push notification subscriptions
@@ -9480,6 +9487,7 @@ async def delete_user(username: str) -> bool:
             "SELECT id FROM users WHERE username = ?", (username,)
         )
         row = await cursor.fetchone()
+        deleted_user_id = int(row["id"]) if row is not None else None
         if row is not None:
             await _delete_user_dependants(db, row["id"])
         cursor = await db.execute("DELETE FROM users WHERE username = ?", (username,))
@@ -9499,9 +9507,10 @@ async def delete_user(username: str) -> bool:
                 "DELETE FROM mention_reads WHERE username = ?", (username,)
             )
             await db.execute(
-                "UPDATE ai_token_usage SET username = '' "
-                "WHERE username != '' AND username = ?",
-                (username,),
+                "UPDATE ai_token_usage SET username = '', user_id = NULL "
+                "WHERE (username != '' AND username = ?) "
+                "OR (user_id IS NOT NULL AND user_id = ?)",
+                (username, deleted_user_id),
             )
         await db.commit()
         if cursor.rowcount > 0:
@@ -12428,6 +12437,7 @@ async def record_token_usage(
     cost_partial: bool = False,
     session_id: str = "",
     username: str = "",
+    user_id: int | None = None,
 ) -> str:
     """Record a single AI call's token usage. Returns the record ID.
 
@@ -12442,14 +12452,34 @@ async def record_token_usage(
     total_tokens = input_tokens + output_tokens
     normalized_username = _normalize_username(username) if username else ""
     async with _connect_db() as db:
+        stored_username = normalized_username
+        stored_user_id: int | None = user_id
+        if stored_user_id is not None:
+            user_cur = await db.execute(
+                "SELECT 1 FROM users WHERE id = ?", (stored_user_id,)
+            )
+            if await user_cur.fetchone() is None:
+                # The initiating account was deleted while this AI call was in
+                # flight: keep aggregate spend history, drop user attribution so
+                # a later account reusing the username can never inherit it.
+                stored_username = ""
+                stored_user_id = None
+        elif stored_username:
+            user_cur = await db.execute(
+                "SELECT id FROM users WHERE username = ?", (stored_username,)
+            )
+            user_row = await user_cur.fetchone()
+            if user_row is not None:
+                stored_user_id = int(user_row["id"])
+
         await db.execute(
             "INSERT INTO ai_token_usage "
             "(id, job_id, ai_provider, ai_model, call_type, input_tokens, output_tokens, "
             "cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, duration_ms, "
-            "prompt_chars, response_chars, credential_source, username, error_signature, "
-            "child_job_name, child_build_number, failure_id, usage_attempt, "
-            "success, error_signature_v2, cost_partial, session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "prompt_chars, response_chars, credential_source, username, user_id, "
+            "error_signature, child_job_name, child_build_number, failure_id, "
+            "usage_attempt, success, error_signature_v2, cost_partial, session_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record_id,
                 job_id,
@@ -12466,7 +12496,8 @@ async def record_token_usage(
                 prompt_chars,
                 response_chars,
                 credential_source,
-                normalized_username,
+                stored_username,
+                stored_user_id,
                 error_signature if call_type in ("primary", "reanalysis") else "",
                 child_job_name if call_type in ("primary", "reanalysis") else "",
                 child_build_number if call_type in ("primary", "reanalysis") else 0,
@@ -12482,25 +12513,94 @@ async def record_token_usage(
     return record_id
 
 
+def _build_token_usage_where(
+    *,
+    job_id: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
+    call_type: str | None = None,
+    credential_source: str | None = None,
+    username: str | None = None,
+    user_id: int | None = None,
+    search: str | None = None,
+) -> tuple[str, list[Any], bool]:
+    """Build shared WHERE clause, bound params, and results-join flag for ai_token_usage u."""
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    if job_id is not None:
+        conditions.append("u.job_id = ?")
+        params.append(job_id)
+    if start_date:
+        conditions.append("u.created_at >= ?")
+        params.append(start_date)
+    if end_date:
+        # Normalize date-only to end of day so records from that day are included
+        if len(end_date) == 10:  # YYYY-MM-DD
+            end_date = f"{end_date} 23:59:59"
+        conditions.append("u.created_at <= ?")
+        params.append(end_date)
+    if ai_provider:
+        conditions.append("u.ai_provider = ?")
+        params.append(ai_provider)
+    if ai_model:
+        conditions.append("u.ai_model = ?")
+        params.append(ai_model)
+    if call_type:
+        conditions.append("u.call_type = ?")
+        params.append(call_type)
+    if credential_source is not None:
+        conditions.append("u.credential_source = ?")
+        params.append(credential_source)
+    if user_id is not None:
+        conditions.append("u.user_id IS NOT NULL AND u.user_id = ?")
+        params.append(user_id)
+    if username is not None:
+        conditions.append("u.username != '' AND u.username = ?")
+        params.append(_normalize_username(username))
+
+    search_stripped = search.strip() if search else ""
+    if search_stripped:
+        pattern = f"%{_like_escape(search_stripped)}%"
+        conditions.append(
+            "(lower(u.ai_provider) LIKE lower(?) ESCAPE '\\' "
+            "OR lower(u.ai_model) LIKE lower(?) ESCAPE '\\' "
+            "OR lower(u.job_id) LIKE lower(?) ESCAPE '\\' "
+            "OR lower(COALESCE(r.job_name, '')) LIKE lower(?) ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern, pattern, pattern])
+
+    where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    return where_clause, params, bool(search_stripped)
+
+
 async def get_token_usage_for_job(
     job_id: str,
     *,
     username: str | None = None,
+    user_id: int | None = None,
     credential_source: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    search: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Get token usage records for a specific job, optionally scoped."""
-    conditions = ["job_id = ?"]
-    params: list[Any] = [job_id]
-    if username is not None:
-        conditions.append("username != '' AND username = ?")
-        params.append(_normalize_username(username))
-    if credential_source is not None:
-        conditions.append("credential_source = ?")
-        params.append(credential_source)
-    where_clause = " AND ".join(conditions)
+    """Get token usage records for a specific job, optionally scoped and filtered."""
+    where_clause, params, needs_join = _build_token_usage_where(
+        job_id=job_id,
+        start_date=start_date,
+        end_date=end_date,
+        credential_source=credential_source,
+        username=username,
+        user_id=user_id,
+        search=search,
+    )
+    join_clause = " LEFT JOIN results r ON r.job_id = u.job_id" if needs_join else ""
     async with _connect_db() as db:
         cursor = await db.execute(
-            f"SELECT * FROM ai_token_usage WHERE {where_clause} ORDER BY created_at ASC",
+            f"SELECT u.* FROM ai_token_usage u{join_clause}{where_clause} "
+            "ORDER BY u.created_at ASC",
             params,
         )
         return [dict(row) for row in await cursor.fetchall()]
@@ -12712,6 +12812,7 @@ async def get_token_usage_summary(
     group_by: str | None = None,
     credential_source: str | None = None,
     username: str | None = None,
+    user_id: int | None = None,
     search: str | None = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
@@ -12719,52 +12820,21 @@ async def get_token_usage_summary(
 
     group_by can be: provider, model, call_type, credential_source, user, day, week, month, job
     """
-    conditions: list[str] = []
-    params: list[Any] = []
-
-    if start_date:
-        conditions.append("u.created_at >= ?")
-        params.append(start_date)
-    if end_date:
-        # Normalize date-only to end of day so records from that day are included
-        if len(end_date) == 10:  # YYYY-MM-DD
-            end_date = f"{end_date} 23:59:59"
-        conditions.append("u.created_at <= ?")
-        params.append(end_date)
-    if ai_provider:
-        conditions.append("u.ai_provider = ?")
-        params.append(ai_provider)
-    if ai_model:
-        conditions.append("u.ai_model = ?")
-        params.append(ai_model)
-    if call_type:
-        conditions.append("u.call_type = ?")
-        params.append(call_type)
-    if credential_source is not None:
-        conditions.append("u.credential_source = ?")
-        params.append(credential_source)
-    if username is not None:
-        conditions.append("u.username != '' AND u.username = ?")
-        params.append(_normalize_username(username))
-
-    search_stripped = search.strip() if search else ""
-    if search_stripped:
-        pattern = f"%{_like_escape(search_stripped)}%"
-        conditions.append(
-            "(lower(u.ai_provider) LIKE lower(?) ESCAPE '\\' "
-            "OR lower(u.ai_model) LIKE lower(?) ESCAPE '\\' "
-            "OR lower(u.job_id) LIKE lower(?) ESCAPE '\\' "
-            "OR lower(COALESCE(r.job_name, '')) LIKE lower(?) ESCAPE '\\')"
-        )
-        params.extend([pattern, pattern, pattern, pattern])
-
-    where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-    totals_join = (
-        " LEFT JOIN results r ON r.job_id = u.job_id" if search_stripped else ""
+    where_clause, params, search_active = _build_token_usage_where(
+        start_date=start_date,
+        end_date=end_date,
+        ai_provider=ai_provider,
+        ai_model=ai_model,
+        call_type=call_type,
+        credential_source=credential_source,
+        username=username,
+        user_id=user_id,
+        search=search,
     )
+    totals_join = " LEFT JOIN results r ON r.job_id = u.job_id" if search_active else ""
     breakdown_join = (
         " LEFT JOIN results r ON r.job_id = u.job_id"
-        if (search_stripped or group_by == "job")
+        if (search_active or group_by == "job")
         else ""
     )
     u_total_cost = _total_cost_sql("u.")
@@ -12836,9 +12906,10 @@ async def get_token_usage_summary(
                     f"{job_meta_select} "
                     f"FROM ai_token_usage u{breakdown_join}{where_clause} "
                     f"GROUP BY {group_column} "
-                    # Complete totals first, then groups with unknown pricing, so a
-                    # NULL cost never sorts as if the group were cheap.
-                    "ORDER BY (COUNT(u.cost_usd) < COUNT(*)) ASC, SUM(u.cost_usd) DESC"
+                    # Groups with recorded spend rank by spend (even if partially priced
+                    # so high-spend jobs stay in Top N); completely unpriced groups sort last.
+                    "ORDER BY (COUNT(u.cost_usd) = 0) ASC, "
+                    "COALESCE(SUM(u.cost_usd), 0) DESC, COUNT(*) DESC"
                     f"{limit_clause}"
                 )
                 cursor = await db.execute(breakdown_query, breakdown_params)
@@ -12920,17 +12991,23 @@ async def get_token_usage_dashboard_summary(
             f"{u_partial_cost} as cost_partial "
             "FROM ai_token_usage u "
             f"WHERE u.created_at >= datetime('now', '-30 days'){source_clause} "
-            "GROUP BY u.ai_provider, u.ai_model ORDER BY cost_usd DESC LIMIT 5",
+            "GROUP BY u.ai_provider, u.ai_model "
+            "ORDER BY (COUNT(u.cost_usd) = 0) ASC, "
+            "COALESCE(SUM(u.cost_usd), 0) DESC, COUNT(*) DESC LIMIT 5",
             source_params,
         )
         result["top_models"] = [dict(row) for row in await cursor.fetchall()]
 
-        # Top jobs by cost
+        # Top jobs by cost (30-day window, consistent cache_hit_pct & share_pct)
         cursor = await db.execute(
             "SELECT u.job_id, "
             "COALESCE(MAX(r.job_name), '') as job_name, "
             "COALESCE(MAX(r.build_number), 0) as build_number, "
             "COALESCE(MAX(r.build_id), '') as build_id, "
+            "COALESCE(SUM(u.input_tokens), 0) as input_tokens, "
+            "COALESCE(SUM(u.output_tokens), 0) as output_tokens, "
+            "COALESCE(SUM(u.cache_read_tokens), 0) as cache_read_tokens, "
+            "COALESCE(SUM(u.cache_write_tokens), 0) as cache_write_tokens, "
             "COUNT(*) as calls, "
             "COUNT(u.cost_usd) as priced_calls, "
             f"{u_total_cost} as cost_usd, "
@@ -12938,10 +13015,29 @@ async def get_token_usage_dashboard_summary(
             "FROM ai_token_usage u "
             "LEFT JOIN results r ON r.job_id = u.job_id "
             f"WHERE u.created_at >= datetime('now', '-30 days'){source_clause} "
-            "GROUP BY u.job_id ORDER BY cost_usd DESC LIMIT 5",
+            "GROUP BY u.job_id "
+            "ORDER BY (COUNT(u.cost_usd) = 0) ASC, "
+            "COALESCE(SUM(u.cost_usd), 0) DESC, COUNT(*) DESC LIMIT 5",
             source_params,
         )
-        result["top_jobs"] = [dict(row) for row in await cursor.fetchall()]
+        top_jobs = [dict(row) for row in await cursor.fetchall()]
+        for row in top_jobs:
+            row["cache_hit_pct"] = _compute_cache_hit_pct(
+                row["input_tokens"], row["cache_read_tokens"]
+            )
+        month_row = result["this_month"]
+        month_total_tokens = (
+            (month_row["input_tokens"] or 0)
+            + (month_row["output_tokens"] or 0)
+            + (month_row["cache_read_tokens"] or 0)
+            + (month_row["cache_write_tokens"] or 0)
+        )
+        _attach_share_pct(
+            top_jobs,
+            total_cost_usd=month_row["cost_usd"],
+            total_tokens=month_total_tokens,
+        )
+        result["top_jobs"] = top_jobs
 
         return result
 

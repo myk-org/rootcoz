@@ -53,6 +53,14 @@ describe('DateRangePresetFilter', () => {
     expect(screen.getByText('Today')).toBeDefined()
   })
 
+  it('uses UTC calendar day for Today preset near day boundary', () => {
+    vi.setSystemTime(new Date('2025-06-15T23:30:00Z'))
+    const { props } = renderFilter()
+    fireEvent.click(screen.getByRole('button', { name: 'Date range filter' }))
+    fireEvent.click(screen.getByText('Today'))
+    expect(props.onChange).toHaveBeenCalledWith('2025-06-15', '2025-06-15')
+  })
+
   it('applies "Last 7 days" preset with single onChange call', () => {
     const { props } = renderFilter()
     fireEvent.click(screen.getByRole('button', { name: 'Date range filter' }))

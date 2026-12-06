@@ -82,6 +82,7 @@ from rootcoz.ai_client import (
     SESSION_REFUSAL_MARKER,
     RejectedUserKeyError,
     _setup_usage_recorder,
+    ai_user_id,
     ai_username,
     bounded_model_catalog,
     build_friendly_catalog,
@@ -100,6 +101,7 @@ from rootcoz.auth import password as auth_password
 from rootcoz.auth import principal as auth_principal
 from rootcoz.auth import proxy as auth_proxy
 from rootcoz.auth.base import (
+    RESERVED_ADMIN_USERNAME,
     SESSION_COOKIE,
     USERNAME_COOKIE,
     AuthContext,
@@ -2595,6 +2597,12 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
             or ""
         )
 
+        resumed_user_id_raw = result_data.get("request_params", {}).get(
+            "submitted_by_user_id"
+        )
+        resumed_user_id = (
+            resumed_user_id_raw if isinstance(resumed_user_id_raw, int) else None
+        )
         task = _spawn_background(
             _process_ci_source_analysis(
                 job_id=job["job_id"],
@@ -2610,6 +2618,7 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
                 additional_repos_list=additional_repos_list,
                 base_url=_build_internal_server_url(),
                 username=resumed_username,
+                user_id=resumed_user_id,
                 ingest_only=ingest_only,
             )
         )
@@ -3892,6 +3901,18 @@ def _unauthenticated_response(request: Request, path: str) -> Response:
     )
 
 
+async def _resolve_user_id_safe(username: str) -> int | None:
+    """Resolve users.id for a username without failing on uninitialized DBs or partial mocks."""
+    if not username or storage._normalize_username(username) == RESERVED_ADMIN_USERNAME:
+        return None
+    try:
+        user_row = await storage.get_user_by_username(username)
+    except sqlite3.OperationalError:
+        return None
+    raw_id = user_row.get("id") if isinstance(user_row, dict) else None
+    return int(raw_id) if isinstance(raw_id, int) else None
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """Require an authenticated identity on every request.
 
@@ -4007,10 +4028,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     )
                     return blocked
 
+            resolved_uid = await _resolve_user_id_safe(username)
             username_token = ai_username.set(username)
+            user_id_token = ai_user_id.set(resolved_uid)
             try:
                 response = await call_next(request)
             finally:
+                ai_user_id.reset(user_id_token)
                 ai_username.reset(username_token)
 
             auth_principal.apply_auth_response_cookies(
@@ -6127,7 +6151,14 @@ async def _enqueue_ci_source_analysis(
             (prior.get("request_params") or {}).get("submitted_by") or ""
         ).strip()
     submitter = prior_submitted or username
+    resolved_enqueue_user_id = ai_user_id.get()
+    if resolved_enqueue_user_id is None:
+        resolved_enqueue_user_id = await _resolve_user_id_safe(username)
     initial_result["request_params"]["submitted_by"] = submitter
+    if resolved_enqueue_user_id is not None:
+        initial_result["request_params"]["submitted_by_user_id"] = (
+            resolved_enqueue_user_id
+        )
     _stamp_reanalysis_metadata(
         initial_result["request_params"],
         reanalyzed_from_job_id,
@@ -6179,6 +6210,7 @@ async def _enqueue_ci_source_analysis(
             additional_repos_list=additional_repos_list,
             base_url=base_url,
             username=username,
+            user_id=resolved_enqueue_user_id,
             is_admin=is_admin,
             ingest_only=ingest_only,
         )
@@ -6783,12 +6815,14 @@ async def _process_ci_source_analysis(
     additional_repos_list: list[Any],
     base_url: str,
     username: str = "",
+    user_id: int | None = None,
     is_admin: bool = False,
     ingest_only: bool = False,
 ) -> None:
     """Background task for CISource plugin analysis (file/raw/prow/jenkins)."""
     job_id_var.set(job_id)
     ai_username.set(username)
+    ai_user_id.set(user_id)
 
     auth_header = ""
     repo_manager: RepositoryManager | None = None
@@ -8708,11 +8742,13 @@ async def _reanalyze_failure_background(
     child_job_name: str = "",
     child_build_number: int = 0,
     *,
+    user_id: int | None = None,
     is_admin: bool = False,
 ) -> None:
     """Background task: re-analyze a single failure in-place."""
     job_id_var.set(job_id)
     ai_username.set(username)
+    ai_user_id.set(user_id)
     auth_header = ""
     repo_manager: RepositoryManager | None = None
     repo_path: Path | None = None
@@ -9392,6 +9428,7 @@ async def re_analyze_failure(
                 settings=get_settings(),
                 child_job_name=match.get("child_job_name", ""),
                 child_build_number=match.get("child_build_number", 0),
+                user_id=ai_user_id.get(),
                 is_admin=bool(auth_principal.get_principal(request).is_admin),
             )
         )
@@ -19281,6 +19318,9 @@ async def get_token_usage_for_job(
     job_id: str,
     credential_source: str | None = None,
     username: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    search: str | None = None,
 ) -> dict[str, Any]:
     """Get token usage breakdown for a specific job. Admin only."""
     _require_admin(request)
@@ -19289,12 +19329,31 @@ async def get_token_usage_for_job(
         job_id,
         username=_normalize_optional_param(username),
         credential_source=normalized_source,
+        start_date=_normalize_optional_param(start_date),
+        end_date=_normalize_optional_param(end_date),
+        search=_normalize_optional_param(search),
     )
     if not records:
         raise HTTPException(
             status_code=404, detail="No token usage records found for this job"
         )
     return {"job_id": job_id, "records": records}
+
+
+async def _resolve_caller_usage_scope(caller: str) -> tuple[str | None, int | None]:
+    """Resolve personal usage scope to immutable user_id (or bootstrap admin username).
+
+    Fail-closed: an empty caller or a deleted user row maps to ``user_id=-1``
+    so no rows can ever match.
+    """
+    if not caller:
+        return None, -1
+    user_row = await storage.get_user_by_username(caller)
+    if user_row is not None:
+        return None, int(user_row["id"])
+    if storage._normalize_username(caller) == RESERVED_ADMIN_USERNAME:
+        return caller, None
+    return None, -1
 
 
 @app.get("/api/user/token-usage", operation_id="getUserTokenUsage")
@@ -19312,6 +19371,7 @@ async def get_user_token_usage(
     """Get caller's own non-server AI token usage. Viewer+ authenticated."""
     _require_authenticated(request)
     caller = auth_principal.get_principal(request).username
+    scope_username, scope_user_id = await _resolve_caller_usage_scope(caller)
     normalized_group_by = _validate_group_by_param(group_by, _USER_VALID_GROUP_BY)
     return await storage.get_token_usage_summary(
         start_date=_normalize_optional_param(start_date),
@@ -19321,19 +19381,33 @@ async def get_user_token_usage(
         call_type=_normalize_optional_param(call_type),
         group_by=normalized_group_by,
         credential_source="user",
-        username=caller,
+        username=scope_username,
+        user_id=scope_user_id,
         search=_normalize_optional_param(search),
         limit=limit,
     )
 
 
 @app.get("/api/user/token-usage/{job_id}", operation_id="getUserTokenUsageForJob")
-async def get_user_token_usage_for_job(request: Request, job_id: str) -> dict[str, Any]:
+async def get_user_token_usage_for_job(
+    request: Request,
+    job_id: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    search: str | None = None,
+) -> dict[str, Any]:
     """Get caller's own non-server token usage for a specific job. Viewer+ authenticated."""
     _require_authenticated(request)
     caller = auth_principal.get_principal(request).username
+    scope_username, scope_user_id = await _resolve_caller_usage_scope(caller)
     records = await storage.get_token_usage_for_job(
-        job_id, username=caller, credential_source="user"
+        job_id,
+        username=scope_username,
+        user_id=scope_user_id,
+        credential_source="user",
+        start_date=_normalize_optional_param(start_date),
+        end_date=_normalize_optional_param(end_date),
+        search=_normalize_optional_param(search),
     )
     if not records:
         raise HTTPException(

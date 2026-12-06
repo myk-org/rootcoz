@@ -376,6 +376,112 @@ describe('TokenUsagePage (admin mode)', () => {
       expect(screen.getByRole('button', { name: 'Show Combined' })).toBeDefined()
     })
   })
+
+  it('does not show stale expanded job rows when scope changes while fetch is in flight', async () => {
+    let resolveDetail!: (value: unknown) => void
+    mockApiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/admin/token-usage/job-uuid-1')) {
+        return new Promise((resolve) => {
+          resolveDetail = resolve
+        })
+      }
+      return defaultMockRouter(url)
+    })
+
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Job' }))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('mtv-e2e #42')).toBeDefined())
+
+    // Start expanding job-uuid-1 under Server scope
+    fireEvent.click(within(screen.getByRole('table')).getByText('mtv-e2e #42'))
+    // Switch scope to Users BEFORE the detail request resolves
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Users' }))
+    await waitFor(() => expect(screen.getByText('Usage by User')).toBeDefined())
+
+    // Resolve stale detail response — must be discarded
+    await act(async () => {
+      resolveDetail({
+        job_id: 'job-uuid-1',
+        records: [
+          {
+            call_type: 'peer',
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 0.99,
+            duration_ms: 500,
+          },
+        ],
+      })
+    })
+    expect(within(screen.getByRole('table')).queryByText('Peer Debate')).toBeNull()
+  })
+
+  it('forwards active search to per-job expansion and clears stale panels on fetch failure', async () => {
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('By Call Type')).toBeDefined())
+
+    // Type search query and wait for debounce
+    const searchInput = screen.getByLabelText('Search provider, model, or job')
+    fireEvent.change(searchInput, { target: { value: 'claude' } })
+    await waitFor(() => {
+      expect(mockApiGet.mock.calls.some(([u]) => String(u).includes('search=claude'))).toBe(true)
+    })
+
+    // Switch to group_by=job and expand -> URL must carry search=claude
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Job' }))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('mtv-e2e #42')).toBeDefined())
+    fireEvent.click(within(screen.getByRole('table')).getByText('mtv-e2e #42'))
+    await waitFor(() => {
+      const detailUrl = mockApiGet.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.startsWith('/api/admin/token-usage/job-uuid-1'))
+      expect(detailUrl).toContain('search=claude')
+    })
+
+    // Now fail panel fetches on next scope change -> old Top Jobs / By Call Type must clear
+    mockApiGet.mockImplementation(() => Promise.reject(new Error('network error')))
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Combined' }))
+    await waitFor(() => {
+      expect(screen.queryByText('By Call Type')).toBeNull()
+      expect(screen.queryByText('Top Jobs')).toBeNull()
+    })
+  })
+
+  it('does not show Copied when clipboard API is unavailable', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    })
+
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('By Call Type')).toBeDefined())
+    const copyBtn = screen.getByRole('button', { name: 'Copy By Call Type' })
+    fireEvent.click(copyBtn)
+    expect(copyBtn.textContent).toContain('Copy')
+    expect(copyBtn.textContent).not.toContain('Copied')
+  })
 })
 
 describe('UserTokenUsagePage (user mode)', () => {

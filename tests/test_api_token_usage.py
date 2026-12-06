@@ -448,12 +448,113 @@ class TestTokenUsageEnhancements:
         assert by_job["job-deleted"]["build_number"] == 0
         assert by_job["job-deleted"]["build_id"] == ""
 
-        # dashboard summary top_jobs also carries joined metadata
+        # dashboard summary top_jobs also carries joined metadata, cache_hit_pct, share_pct
         summary_resp = client.get("/api/admin/token-usage/summary", cookies=cookies)
         assert summary_resp.status_code == 200
         top_by_id = {j["job_id"]: j for j in summary_resp.json()["top_jobs"]}
         assert top_by_id["job-alpha"]["job_name"] == "team_alpha_e2e"
         assert top_by_id["job-alpha"]["build_number"] == 42
+        assert "cache_hit_pct" in top_by_id["job-alpha"]
+        assert "share_pct" in top_by_id["job-alpha"]
+        assert top_by_id["job-other"]["share_pct"] == pytest.approx(57.1)
+
+    def test_high_spend_partially_priced_job_ranks_in_top_5(self, client) -> None:
+        """Partially priced jobs with high recorded spend stay in Top 5 Jobs."""
+        cookies = _admin_login(client)
+
+        async def _seed():
+            for i in range(5):
+                await storage.record_token_usage(
+                    job_id=f"cheap-{i}",
+                    ai_provider="claude",
+                    ai_model="sonnet",
+                    call_type="primary",
+                    input_tokens=100,
+                    output_tokens=50,
+                    cost_usd=0.10,
+                    credential_source="server",
+                )
+            # High-spend job with 1 priced ($5.00) + 1 unpriced (None) call
+            await storage.record_token_usage(
+                job_id="expensive-partial",
+                ai_provider="claude",
+                ai_model="opus",
+                call_type="primary",
+                input_tokens=500,
+                output_tokens=200,
+                cost_usd=5.00,
+                credential_source="server",
+            )
+            await storage.record_token_usage(
+                job_id="expensive-partial",
+                ai_provider="custom",
+                ai_model="unpriced",
+                call_type="peer",
+                input_tokens=100,
+                output_tokens=50,
+                cost_usd=None,
+                credential_source="server",
+            )
+
+        asyncio.run(_seed())
+
+        resp = client.get(
+            "/api/admin/token-usage",
+            params={"group_by": "job", "limit": 5, "credential_source": "server"},
+            cookies=cookies,
+        )
+        assert resp.status_code == 200
+        top_ids = [r["group_key"] for r in resp.json()["breakdown"]]
+        assert top_ids[0] == "expensive-partial"
+
+    def test_job_detail_endpoints_honor_search_and_date_filters(self, client) -> None:
+        """Per-job admin and user endpoints filter records by search and date window."""
+        admin_cookies = _admin_login(client)
+        alice_cookies = _register_and_login(client, "alice", role="viewer")
+
+        async def _seed():
+            await storage.record_token_usage(
+                job_id="job-multi",
+                ai_provider="claude",
+                ai_model="sonnet",
+                call_type="primary",
+                input_tokens=100,
+                output_tokens=50,
+                cost_usd=0.10,
+                credential_source="user",
+                username="alice",
+            )
+            await storage.record_token_usage(
+                job_id="job-multi",
+                ai_provider="gemini",
+                ai_model="2.5-pro",
+                call_type="peer",
+                input_tokens=200,
+                output_tokens=80,
+                cost_usd=0.20,
+                credential_source="user",
+                username="alice",
+            )
+
+        asyncio.run(_seed())
+
+        admin_res = client.get(
+            "/api/admin/token-usage/job-multi",
+            params={"search": "claude", "start_date": "2000-01-01"},
+            cookies=admin_cookies,
+        )
+        assert admin_res.status_code == 200
+        assert len(admin_res.json()["records"]) == 1
+        assert admin_res.json()["records"][0]["ai_provider"] == "claude"
+
+        user_res = client.get(
+            "/api/user/token-usage/job-multi",
+            params={"search": "gemini", "end_date": "2099-12-31"},
+            cookies=alice_cookies,
+        )
+        assert user_res.status_code == 200
+        assert len(user_res.json()["records"]) == 1
+        assert user_res.json()["records"][0]["ai_provider"] == "gemini"
 
     def test_limit_caps_breakdown_while_totals_and_share_reflect_full_window(
         self, client
@@ -740,7 +841,10 @@ class TestTokenUsageEnhancements:
             asyncio.run(storage.get_token_usage_for_job("job-mixed", username="")) == []
         )
 
-        # Delete alice -> scrubs username on ai_token_usage while keeping admin totals
+        # Delete alice -> scrubs username & user_id while keeping admin totals
+        old_alice_row = asyncio.run(storage.get_user_by_username("alice"))
+        assert old_alice_row is not None
+        old_alice_id = int(old_alice_row["id"])
         assert asyncio.run(storage.delete_user("alice")) is True
 
         admin_totals = client.get(
@@ -749,9 +853,34 @@ class TestTokenUsageEnhancements:
         assert admin_totals["total_calls"] == 2
         assert admin_totals["total_cost_usd"] == pytest.approx(0.75)
 
-        # Re-registered alice does NOT inherit deleted alice's usage
+        # Re-registered alice does NOT inherit deleted alice's usage — even when an
+        # in-flight AI task from deleted alice finishes and writes AFTER re-registration!
         new_alice_cookies = _register_and_login(client, "alice", role="viewer")
+        asyncio.run(
+            storage.record_token_usage(
+                job_id="job-late-inflight",
+                ai_provider="claude",
+                ai_model="sonnet",
+                call_type="primary",
+                input_tokens=150,
+                output_tokens=50,
+                cost_usd=0.35,
+                credential_source="user",
+                username="alice",
+                user_id=old_alice_id,
+            )
+        )
         user_totals = client.get(
             "/api/user/token-usage", cookies=new_alice_cookies
         ).json()
         assert user_totals["total_calls"] == 0
+        assert (
+            client.get(
+                "/api/user/token-usage/job-late-inflight", cookies=new_alice_cookies
+            ).status_code
+            == 404
+        )
+        # Admin totals retain the late row (as unattributed, never attributed to new alice)
+        admin_after = client.get("/api/admin/token-usage", cookies=admin_cookies).json()
+        assert admin_after["total_calls"] == 3
+        assert admin_after["total_cost_usd"] == pytest.approx(1.10)

@@ -2149,13 +2149,18 @@ class RootCozClient:
         job_id: str,
         credential_source: str | None = None,
         username: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        search: str | None = None,
     ) -> dict[str, Any]:
         """Get token usage for a specific job. GET /api/admin/token-usage/{job_id}"""
-        params: dict[str, Any] = {}
-        if credential_source:
-            params["credential_source"] = credential_source
-        if username:
-            params["username"] = username
+        params = self._build_token_usage_params(
+            start_date=start_date,
+            end_date=end_date,
+            credential_source=credential_source,
+            username=username,
+            search=search,
+        )
         return self._request(
             "GET", f"/api/admin/token-usage/{job_id}", params=params or None
         )
@@ -2184,9 +2189,22 @@ class RootCozClient:
         )
         return self._request("GET", "/api/user/token-usage", params=params)
 
-    def get_user_token_usage_for_job(self, job_id: str) -> dict[str, Any]:
+    def get_user_token_usage_for_job(
+        self,
+        job_id: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
         """Get caller's own non-server token usage for a job. GET /api/user/token-usage/{job_id}"""
-        return self._request("GET", f"/api/user/token-usage/{job_id}")
+        params = self._build_token_usage_params(
+            start_date=start_date,
+            end_date=end_date,
+            search=search,
+        )
+        return self._request(
+            "GET", f"/api/user/token-usage/{job_id}", params=params or None
+        )
 
     # -- Users ----------------------------------------------------------------
 

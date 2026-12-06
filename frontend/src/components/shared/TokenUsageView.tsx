@@ -244,16 +244,15 @@ function CollapsibleBreakdownPanel({
   }, [])
 
   async function handleCopy() {
+    if (!navigator.clipboard?.writeText) return
     const text = formatBreakdownCopyText(title, rows, labelFn)
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text)
-      }
+      await navigator.clipboard.writeText(text)
       setCopied(true)
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500)
     } catch {
-      // Clipboard API may be unavailable in restricted contexts
+      // Clipboard API may be unavailable or denied
     }
   }
 
@@ -382,11 +381,14 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
     setExpandedJobs(new Set())
   }, [groupBy])
 
-  // Clear job details cache & expansion when scope changes
+  // Clear job details cache & expansion when any active filter or scope changes
+  const scopeGenRef = useRef(0)
   useEffect(() => {
+    scopeGenRef.current += 1
     setExpandedJobs(new Set())
     setJobDetails({})
-  }, [credentialSource, selectedUser])
+    setJobDetailsLoading(new Set())
+  }, [credentialSource, selectedUser, dateFrom, dateTo, debouncedSearch])
 
   const buildQueryParams = useCallback(
     (targetGroupBy: GroupByValue, limit?: number): string => {
@@ -446,6 +448,13 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
       })
       .catch((err) => {
         if (reqId !== latestBreakdownReqRef.current) return
+        setTotals(null)
+        setBreakdown([])
+        if (groupBy === 'call_type') setCallTypeRows([])
+        if (isAdmin && groupBy === 'credential_source') setCredentialSourceRows([])
+        if (isAdmin && credentialSource === 'user' && !selectedUser && groupBy === 'user') {
+          setByUserRows([])
+        }
         setBreakdownError(err instanceof Error ? err.message : 'Failed to load token usage')
       })
       .finally(() => {
@@ -462,6 +471,17 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
     const currentGroupBy = groupByRef.current
     const tasks: Array<Promise<void>> = []
 
+    // Clear stale panel arrays before fetching so a failed panel fetch never
+    // leaves the previous filter or scope's numbers on screen.
+    setTopJobs([])
+    if (currentGroupBy !== 'call_type') setCallTypeRows([])
+    if (isAdmin && currentGroupBy !== 'credential_source') setCredentialSourceRows([])
+    if (!(isAdmin && credentialSource === 'user' && !selectedUser)) {
+      setByUserRows([])
+    } else if (currentGroupBy !== 'user') {
+      setByUserRows([])
+    }
+
     // Top 5 jobs bounded via limit=5
     tasks.push(
       api
@@ -469,6 +489,10 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
         .then((data) => {
           if (reqId !== latestPanelsReqRef.current) return
           setTopJobs(mapBreakdownRows(data.breakdown))
+        })
+        .catch(() => {
+          if (reqId !== latestPanelsReqRef.current) return
+          setTopJobs([])
         }),
     )
 
@@ -480,6 +504,10 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
           .then((data) => {
             if (reqId !== latestPanelsReqRef.current) return
             setCallTypeRows(mapBreakdownRows(data.breakdown))
+          })
+          .catch(() => {
+            if (reqId !== latestPanelsReqRef.current) return
+            setCallTypeRows([])
           }),
       )
     }
@@ -494,24 +522,28 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
           .then((data) => {
             if (reqId !== latestPanelsReqRef.current) return
             setCredentialSourceRows(mapBreakdownRows(data.breakdown))
+          })
+          .catch(() => {
+            if (reqId !== latestPanelsReqRef.current) return
+            setCredentialSourceRows([])
           }),
       )
     }
 
     // Clickable Users breakdown (admin Users view without selected user)
-    if (isAdmin && credentialSource === 'user' && !selectedUser) {
-      if (currentGroupBy !== 'user') {
-        tasks.push(
-          api
-            .get<TokenUsageBreakdownResponse>(`${baseUrl}?${buildQueryParams('user')}`)
-            .then((data) => {
-              if (reqId !== latestPanelsReqRef.current) return
-              setByUserRows(mapBreakdownRows(data.breakdown))
-            }),
-        )
-      }
-    } else {
-      setByUserRows([])
+    if (isAdmin && credentialSource === 'user' && !selectedUser && currentGroupBy !== 'user') {
+      tasks.push(
+        api
+          .get<TokenUsageBreakdownResponse>(`${baseUrl}?${buildQueryParams('user')}`)
+          .then((data) => {
+            if (reqId !== latestPanelsReqRef.current) return
+            setByUserRows(mapBreakdownRows(data.breakdown))
+          })
+          .catch(() => {
+            if (reqId !== latestPanelsReqRef.current) return
+            setByUserRows([])
+          }),
+      )
     }
 
     Promise.allSettled(tasks).finally(() => {
@@ -530,8 +562,10 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
   }, [fetchPanels])
 
   const handleSSEChanged = useCallback(() => {
+    scopeGenRef.current += 1
     setExpandedJobs(new Set())
     setJobDetails({})
+    setJobDetailsLoading(new Set())
     fetchBreakdown()
     fetchPanels()
   }, [fetchBreakdown, fetchPanels])
@@ -556,40 +590,55 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
   }
 
   async function toggleJobExpand(jobId: string) {
-    const next = new Set(expandedJobs)
-    if (next.has(jobId)) {
-      next.delete(jobId)
-    } else {
-      next.add(jobId)
-      if (!jobDetails[jobId]) {
-        setJobDetailsLoading((prev) => new Set(prev).add(jobId))
-        try {
-          const scopeParams = new URLSearchParams()
-          if (isAdmin) {
-            if (credentialSource !== 'all') {
-              scopeParams.set('credential_source', credentialSource)
-            }
-            if (selectedUser) {
-              scopeParams.set('username', selectedUser)
-            }
-          }
-          const qs = scopeParams.toString()
-          const url = `${baseUrl}/${encodeURIComponent(jobId)}${qs ? `?${qs}` : ''}`
-          const payload = await api.get<{ job_id: string; records: JobUsageRecord[] }>(url)
-          const records = payload.records ?? []
-          setJobDetails((prev) => ({ ...prev, [jobId]: aggregateJobCallTypes(records) }))
-        } catch {
-          // Silently ignore expansion fetch errors
-        } finally {
-          setJobDetailsLoading((prev) => {
-            const copy = new Set(prev)
-            copy.delete(jobId)
-            return copy
-          })
+    if (expandedJobs.has(jobId)) {
+      setExpandedJobs((prev) => {
+        const next = new Set(prev)
+        next.delete(jobId)
+        return next
+      })
+      return
+    }
+
+    const gen = scopeGenRef.current
+    setExpandedJobs((prev) => new Set(prev).add(jobId))
+    if (jobDetails[jobId]) return
+
+    setJobDetailsLoading((prev) => new Set(prev).add(jobId))
+    try {
+      const scopeParams = new URLSearchParams()
+      if (dateFrom) scopeParams.set('start_date', dateFrom)
+      if (dateTo) scopeParams.set('end_date', dateTo)
+      if (debouncedSearch.trim()) scopeParams.set('search', debouncedSearch.trim())
+      if (isAdmin) {
+        if (credentialSource !== 'all') {
+          scopeParams.set('credential_source', credentialSource)
+        }
+        if (selectedUser) {
+          scopeParams.set('username', selectedUser)
         }
       }
+      const qs = scopeParams.toString()
+      const url = `${baseUrl}/${encodeURIComponent(jobId)}${qs ? `?${qs}` : ''}`
+      const payload = await api.get<{ job_id: string; records: JobUsageRecord[] }>(url)
+      if (gen !== scopeGenRef.current) return
+      const records = payload.records ?? []
+      setJobDetails((prev) => ({ ...prev, [jobId]: aggregateJobCallTypes(records) }))
+    } catch {
+      if (gen !== scopeGenRef.current) return
+      setExpandedJobs((prev) => {
+        const next = new Set(prev)
+        next.delete(jobId)
+        return next
+      })
+    } finally {
+      if (gen === scopeGenRef.current) {
+        setJobDetailsLoading((prev) => {
+          const copy = new Set(prev)
+          copy.delete(jobId)
+          return copy
+        })
+      }
     }
-    setExpandedJobs(next)
   }
 
   const sorted = useMemo(() => {

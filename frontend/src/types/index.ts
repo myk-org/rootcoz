@@ -700,6 +700,8 @@ export interface TokenUsageDashboard {
     priced_calls: number
     cost_partial: boolean
     cost_usd: number | null
+    cache_hit_pct?: number
+    share_pct?: number
   }[]
 }
 

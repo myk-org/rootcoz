@@ -196,7 +196,7 @@ async def record_ai_usage(
         resolved_provider = (usage.provider if usage else "") or ai_provider
         resolved_model = (usage.model if usage else "") or ai_model
 
-        from rootcoz.ai_client import ai_username
+        from rootcoz.ai_client import ai_user_id, ai_username
 
         reanalysis = _reanalysis_context.get() if call_type == "primary" else None
         group = _group_context.get() if call_type == "primary" else None
@@ -216,6 +216,7 @@ async def record_ai_usage(
             response_chars=len(result.text),
             credential_source=getattr(result, "credential_source", "unknown"),
             username=ai_username.get() or "",
+            user_id=ai_user_id.get(),
             error_signature=group[1] if group and group[0] == job_id else "",
             error_signature_v2=group[2] if group and group[0] == job_id else "",
             child_job_name=child[0] if child else "",

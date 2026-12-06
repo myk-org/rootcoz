@@ -21,10 +21,11 @@ const PRESETS: Preset[] = [
   { label: 'All time', days: null },
 ]
 
+/** Format a Date as a UTC YYYY-MM-DD string matching backend CURRENT_TIMESTAMP storage. */
 function toDateString(d: Date): string {
-  const year = d.getFullYear()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
+  const year = d.getUTCFullYear()
+  const month = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(d.getUTCDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
 }
 
@@ -34,15 +35,15 @@ function todayString(): string {
 
 function daysAgoString(days: number): string {
   const d = new Date()
-  d.setDate(d.getDate() - days)
+  d.setUTCDate(d.getUTCDate() - days)
   return toDateString(d)
 }
 
-/** Format custom date range for button label: "May 1 – May 28" */
+/** Format custom date range for button label: "May 1 – May 28" (UTC calendar day). */
 function formatDateLabel(from: string, to: string): string {
   const fmt = (s: string) => {
-    const d = new Date(s + 'T00:00:00')
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+    const d = new Date(s + 'T00:00:00Z')
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
   }
   if (from && to) return `${fmt(from)} – ${fmt(to)}`
   if (from) return `From ${fmt(from)}`

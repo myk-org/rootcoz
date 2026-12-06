@@ -336,14 +336,16 @@ def _get_client(server_url: str = "", username: str = "") -> RootCozClient:
     )
 
 
-def _handle_error(err: RootCozError) -> None:
+def _handle_error(err: RootCozError, *, admin_only: bool = True) -> None:
     """Print a RootCozError and exit with code 1."""
     typer.echo(f"Error: {err}", err=True)
     if err.status_code == 401:
-        typer.echo(
-            "Hint: Use --api-key or set ROOTCOZ_API_KEY to authenticate as admin.",
-            err=True,
+        hint = (
+            "Hint: Use --api-key or set ROOTCOZ_API_KEY to authenticate as admin."
+            if admin_only
+            else "Hint: Use --api-key or set ROOTCOZ_API_KEY to authenticate."
         )
+        typer.echo(hint, err=True)
     elif err.status_code == 403:
         detail = err.detail.lower() if err.detail else ""
         if "allow list" in detail:
@@ -366,9 +368,14 @@ def _handle_error(err: RootCozError) -> None:
                 "Hint: This action requires a higher role. Contact an administrator to upgrade your role.",
                 err=True,
             )
-        else:
+        elif admin_only:
             typer.echo(
                 "Hint: This action requires admin access. Use --api-key or set ROOTCOZ_API_KEY.",
+                err=True,
+            )
+        else:
+            typer.echo(
+                "Hint: Check your account credentials or permissions with an administrator.",
                 err=True,
             )
     raise typer.Exit(code=1)
@@ -6037,17 +6044,34 @@ def _execute_token_usage(
         client = _get_client()
 
         if job_id:
+            if period == "today":
+                start_date = start_date or _date_offset(0)
+            elif period == "week":
+                start_date = start_date or _date_offset(7)
+            elif period == "month":
+                start_date = start_date or _date_offset(30)
             if mode == "admin":
-                if credential_source or username:
+                if credential_source or username or start_date or end_date or search:
                     data = client.get_token_usage_for_job(
                         job_id,
                         credential_source=credential_source,
                         username=username,
+                        start_date=start_date,
+                        end_date=end_date,
+                        search=search,
                     )
                 else:
                     data = client.get_token_usage_for_job(job_id)
             else:
-                data = client.get_user_token_usage_for_job(job_id)
+                if start_date or end_date or search:
+                    data = client.get_user_token_usage_for_job(
+                        job_id,
+                        start_date=start_date,
+                        end_date=end_date,
+                        search=search,
+                    )
+                else:
+                    data = client.get_user_token_usage_for_job(job_id)
             if effective_format == "json":
                 print_output(data, columns=[], as_json=True)
             elif effective_format == "csv":
@@ -6132,7 +6156,7 @@ def _execute_token_usage(
         else:
             _print_token_usage_table(data)
     except RootCozError as err:
-        _handle_error(err)
+        _handle_error(err, admin_only=(mode == "admin"))
 
 
 @admin_app.command("token-usage")
