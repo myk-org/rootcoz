@@ -2929,6 +2929,8 @@ async def init_db() -> None:
                 prompt_chars INTEGER NOT NULL DEFAULT 0,
                 response_chars INTEGER NOT NULL DEFAULT 0,
                 credential_source TEXT NOT NULL DEFAULT 'unknown',
+                username TEXT NOT NULL DEFAULT '',
+                user_id INTEGER,
                 error_signature TEXT NOT NULL DEFAULT '',
                 child_job_name TEXT NOT NULL DEFAULT '',
                 child_build_number INTEGER NOT NULL DEFAULT 0,
@@ -2938,6 +2940,10 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "ai_token_usage", "credential_source", "TEXT NOT NULL DEFAULT 'unknown'"
         )
+        await _migrate_add_column(
+            db, "ai_token_usage", "username", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _migrate_add_column(db, "ai_token_usage", "user_id", "INTEGER")
         # Same anchor/v2 pair as the tables that drive matching; analytics-only
         # here, but the resolution helper must work on every signature column.
         await _migrate_add_column(db, "ai_token_usage", "error_signature_v2", "TEXT")
@@ -3008,6 +3014,16 @@ async def init_db() -> None:
         )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_token_usage_call_type ON ai_token_usage (call_type)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_token_usage_user_source "
+            "ON ai_token_usage (username, credential_source, created_at) "
+            "WHERE username != ''"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_token_usage_user_id_source "
+            "ON ai_token_usage (user_id, credential_source, created_at) "
+            "WHERE user_id IS NOT NULL"
         )
 
         # Push notification subscriptions
@@ -9757,6 +9773,7 @@ async def delete_user(username: str) -> bool:
             "SELECT id FROM users WHERE username = ?", (username,)
         )
         row = await cursor.fetchone()
+        deleted_user_id = int(row["id"]) if row is not None else None
         if row is not None:
             await _delete_user_dependants(db, row["id"])
         cursor = await db.execute("DELETE FROM users WHERE username = ?", (username,))
@@ -9774,6 +9791,12 @@ async def delete_user(username: str) -> bool:
             )
             await db.execute(
                 "DELETE FROM mention_reads WHERE username = ?", (username,)
+            )
+            await db.execute(
+                "UPDATE ai_token_usage SET username = '', user_id = NULL "
+                "WHERE (username != '' AND username = ?) "
+                "OR (user_id IS NOT NULL AND user_id = ?)",
+                (username, deleted_user_id),
             )
         await db.commit()
         if cursor.rowcount > 0:
@@ -12673,6 +12696,9 @@ async def auto_assign_job_metadata(
     return result
 
 
+VALID_CREDENTIAL_SOURCES: frozenset[str] = frozenset({"server", "user", "unknown"})
+
+
 async def record_token_usage(
     job_id: str,
     ai_provider: str,
@@ -12696,6 +12722,8 @@ async def record_token_usage(
     error_signature_v2: str = "",
     cost_partial: bool = False,
     session_id: str = "",
+    username: str = "",
+    user_id: int | None = None,
 ) -> str:
     """Record a single AI call's token usage. Returns the record ID.
 
@@ -12708,15 +12736,39 @@ async def record_token_usage(
     """
     record_id = str(uuid.uuid4())
     total_tokens = input_tokens + output_tokens
+    normalized_username = _normalize_username(username) if username else ""
     async with _connect_db() as db:
+        stored_username = normalized_username
+        stored_user_id: int | None = user_id
+        if stored_user_id is not None:
+            user_cur = await db.execute(
+                "SELECT username FROM users WHERE id = ?", (stored_user_id,)
+            )
+            matched_row = await user_cur.fetchone()
+            if matched_row is None or (
+                stored_username and matched_row["username"] != stored_username
+            ):
+                # The initiating account was deleted while this AI call was in
+                # flight (or username/user_id disagree): keep aggregate spend
+                # history, drop user attribution so no other account can claim it.
+                stored_username = ""
+                stored_user_id = None
+        elif stored_username:
+            user_cur = await db.execute(
+                "SELECT id FROM users WHERE username = ?", (stored_username,)
+            )
+            user_row = await user_cur.fetchone()
+            if user_row is not None:
+                stored_user_id = int(user_row["id"])
+
         await db.execute(
             "INSERT INTO ai_token_usage "
             "(id, job_id, ai_provider, ai_model, call_type, input_tokens, output_tokens, "
             "cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, duration_ms, "
-            "prompt_chars, response_chars, credential_source, error_signature, "
-            "child_job_name, child_build_number, failure_id, usage_attempt, "
-            "success, error_signature_v2, cost_partial, session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "prompt_chars, response_chars, credential_source, username, user_id, "
+            "error_signature, child_job_name, child_build_number, failure_id, "
+            "usage_attempt, success, error_signature_v2, cost_partial, session_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record_id,
                 job_id,
@@ -12733,6 +12785,8 @@ async def record_token_usage(
                 prompt_chars,
                 response_chars,
                 credential_source,
+                stored_username,
+                stored_user_id,
                 error_signature if call_type in ("primary", "reanalysis") else "",
                 child_job_name if call_type in ("primary", "reanalysis") else "",
                 child_build_number if call_type in ("primary", "reanalysis") else 0,
@@ -12748,12 +12802,95 @@ async def record_token_usage(
     return record_id
 
 
-async def get_token_usage_for_job(job_id: str) -> list[dict[str, Any]]:
-    """Get all token usage records for a specific job."""
+def _build_token_usage_where(
+    *,
+    job_id: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
+    call_type: str | None = None,
+    credential_source: str | None = None,
+    username: str | None = None,
+    user_id: int | None = None,
+    search: str | None = None,
+) -> tuple[str, list[Any], bool]:
+    """Build shared WHERE clause, bound params, and results-join flag for ai_token_usage u."""
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    if job_id is not None:
+        conditions.append("u.job_id = ?")
+        params.append(job_id)
+    if start_date:
+        conditions.append("u.created_at >= ?")
+        params.append(start_date)
+    if end_date:
+        # Normalize date-only to end of day so records from that day are included
+        if len(end_date) == 10:  # YYYY-MM-DD
+            end_date = f"{end_date} 23:59:59"
+        conditions.append("u.created_at <= ?")
+        params.append(end_date)
+    if ai_provider:
+        conditions.append("u.ai_provider = ?")
+        params.append(ai_provider)
+    if ai_model:
+        conditions.append("u.ai_model = ?")
+        params.append(ai_model)
+    if call_type:
+        conditions.append("u.call_type = ?")
+        params.append(call_type)
+    if credential_source is not None:
+        conditions.append("u.credential_source = ?")
+        params.append(credential_source)
+    if user_id is not None:
+        conditions.append("u.user_id IS NOT NULL AND u.user_id = ?")
+        params.append(user_id)
+    if username is not None:
+        conditions.append("u.username != '' AND u.username = ?")
+        params.append(_normalize_username(username))
+
+    search_stripped = search.strip() if search else ""
+    if search_stripped:
+        pattern = f"%{_like_escape(search_stripped)}%"
+        conditions.append(
+            "(lower(u.ai_provider) LIKE lower(?) ESCAPE '\\' "
+            "OR lower(u.ai_model) LIKE lower(?) ESCAPE '\\' "
+            "OR lower(u.job_id) LIKE lower(?) ESCAPE '\\' "
+            "OR lower(COALESCE(r.job_name, '')) LIKE lower(?) ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern, pattern, pattern])
+
+    where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    return where_clause, params, bool(search_stripped)
+
+
+async def get_token_usage_for_job(
+    job_id: str,
+    *,
+    username: str | None = None,
+    user_id: int | None = None,
+    credential_source: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    """Get token usage records for a specific job, optionally scoped and filtered."""
+    where_clause, params, needs_join = _build_token_usage_where(
+        job_id=job_id,
+        start_date=start_date,
+        end_date=end_date,
+        credential_source=credential_source,
+        username=username,
+        user_id=user_id,
+        search=search,
+    )
+    join_clause = " LEFT JOIN results r ON r.job_id = u.job_id" if needs_join else ""
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT * FROM ai_token_usage WHERE job_id = ? ORDER BY created_at ASC",
-            (job_id,),
+            f"SELECT u.* FROM ai_token_usage u{join_clause}{where_clause} "
+            "ORDER BY u.created_at ASC",
+            params,
         )
         return [dict(row) for row in await cursor.fetchall()]
 
@@ -12856,15 +12993,51 @@ async def get_chat_context_for_sessions(
 # its own expression, and label any total that includes unknown spend as
 # incomplete. SUM(COALESCE(cost_usd, 0)) equals a plain SUM(cost_usd) and adds
 # the empty-set guard, which would otherwise be NULL rather than 0.
-_TOTAL_COST_SQL = "CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(COALESCE(cost_usd, 0)) END"
+def _total_cost_sql(prefix: str = "") -> str:
+    return f"CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(COALESCE({prefix}cost_usd, 0)) END"
+
+
+def _partial_cost_sql(prefix: str = "") -> str:
+    return (
+        f"CASE WHEN MAX(COALESCE({prefix}cost_partial, 0)) = 1 "
+        f"OR COUNT({prefix}cost_usd) < COUNT(*) THEN 1 ELSE 0 END"
+    )
+
+
+_TOTAL_COST_SQL = _total_cost_sql()
 # A total is a lower bound when a row was flagged partial OR when at least one
 # row had no recorded price and was therefore counted as zero. The second clause
 # is the aggregate's own responsibility: a row with no price may predate
 # cost_partial, and MAX() over the stored flag alone would miss it.
-_PARTIAL_COST_SQL = (
-    "CASE WHEN MAX(COALESCE(cost_partial, 0)) = 1 OR COUNT(cost_usd) < COUNT(*) "
-    "THEN 1 ELSE 0 END"
-)
+_PARTIAL_COST_SQL = _partial_cost_sql()
+
+
+def _compute_cache_hit_pct(input_tokens: int, cache_read_tokens: int) -> float:
+    """Compute cache hit percentage as cache_read / (input + cache_read) * 100."""
+    read = cache_read_tokens or 0
+    denom = (input_tokens or 0) + read
+    return round((read / denom) * 100.0, 1) if denom > 0 else 0.0
+
+
+def _attach_share_pct(
+    rows: list[dict[str, Any]], *, total_cost_usd: float | None, total_tokens: int
+) -> None:
+    """Attach share_pct to each breakdown row (cost-based, or 4-component token fallback)."""
+    for row in rows:
+        if total_cost_usd is not None and total_cost_usd > 0:
+            row["share_pct"] = round(
+                ((row.get("cost_usd") or 0.0) / total_cost_usd) * 100.0, 1
+            )
+        elif total_tokens > 0:
+            row_tokens = (
+                (row.get("input_tokens") or 0)
+                + (row.get("output_tokens") or 0)
+                + (row.get("cache_read_tokens") or 0)
+                + (row.get("cache_write_tokens") or 0)
+            )
+            row["share_pct"] = round((row_tokens / total_tokens) * 100.0, 1)
+        else:
+            row["share_pct"] = 0.0
 
 
 async def _get_job_token_usage_totals(
@@ -12926,89 +13099,125 @@ async def get_token_usage_summary(
     ai_model: str | None = None,
     call_type: str | None = None,
     group_by: str | None = None,
+    credential_source: str | None = None,
+    username: str | None = None,
+    user_id: int | None = None,
+    search: str | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Get aggregated token usage with optional filters and grouping.
 
-    group_by can be: provider, model, call_type, day, week, month, job
+    group_by can be: provider, model, call_type, credential_source, user, day, week, month, job
     """
-    conditions: list[str] = []
-    params: list[Any] = []
-
-    if start_date:
-        conditions.append("created_at >= ?")
-        params.append(start_date)
-    if end_date:
-        # Normalize date-only to end of day so records from that day are included
-        if len(end_date) == 10:  # YYYY-MM-DD
-            end_date = f"{end_date} 23:59:59"
-        conditions.append("created_at <= ?")
-        params.append(end_date)
-    if ai_provider:
-        conditions.append("ai_provider = ?")
-        params.append(ai_provider)
-    if ai_model:
-        conditions.append("ai_model = ?")
-        params.append(ai_model)
-    if call_type:
-        conditions.append("call_type = ?")
-        params.append(call_type)
-
-    where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    where_clause, params, search_active = _build_token_usage_where(
+        start_date=start_date,
+        end_date=end_date,
+        ai_provider=ai_provider,
+        ai_model=ai_model,
+        call_type=call_type,
+        credential_source=credential_source,
+        username=username,
+        user_id=user_id,
+        search=search,
+    )
+    totals_join = " LEFT JOIN results r ON r.job_id = u.job_id" if search_active else ""
+    breakdown_join = (
+        " LEFT JOIN results r ON r.job_id = u.job_id"
+        if (search_active or group_by == "job")
+        else ""
+    )
+    u_total_cost = _total_cost_sql("u.")
+    u_partial_cost = _partial_cost_sql("u.")
 
     async with _connect_db() as db:
         # Totals
         totals_query = (
             "SELECT "
-            "COALESCE(SUM(input_tokens), 0) as total_input_tokens, "
-            "COALESCE(SUM(output_tokens), 0) as total_output_tokens, "
-            "COALESCE(SUM(cache_read_tokens), 0) as total_cache_read_tokens, "
-            "COALESCE(SUM(cache_write_tokens), 0) as total_cache_write_tokens, "
-            f"{_TOTAL_COST_SQL} as total_cost_usd, "
-            "COUNT(cost_usd) as priced_calls, "
+            "COALESCE(SUM(u.input_tokens), 0) as total_input_tokens, "
+            "COALESCE(SUM(u.output_tokens), 0) as total_output_tokens, "
+            "COALESCE(SUM(u.cache_read_tokens), 0) as total_cache_read_tokens, "
+            "COALESCE(SUM(u.cache_write_tokens), 0) as total_cache_write_tokens, "
+            f"{u_total_cost} as total_cost_usd, "
+            "COUNT(u.cost_usd) as priced_calls, "
             "COUNT(*) as total_calls, "
-            f"{_PARTIAL_COST_SQL} as cost_partial, "
-            "COALESCE(SUM(duration_ms), 0) as total_duration_ms "
-            f"FROM ai_token_usage{where_clause}"
+            f"{u_partial_cost} as cost_partial, "
+            "COALESCE(SUM(u.duration_ms), 0) as total_duration_ms "
+            f"FROM ai_token_usage u{totals_join}{where_clause}"
         )
         cursor = await db.execute(totals_query, params)
         totals = dict(await cursor.fetchone())
+        totals["total_cache_hit_pct"] = _compute_cache_hit_pct(
+            totals["total_input_tokens"], totals["total_cache_read_tokens"]
+        )
 
         # Breakdown by group
         breakdown: list[dict[str, Any]] = []
         if group_by:
             group_column = {
-                "provider": "ai_provider",
-                "model": "ai_provider || ' / ' || ai_model",
-                "call_type": "call_type",
-                "day": "date(created_at)",
-                "week": "strftime('%Y-W%W', created_at)",
-                "month": "strftime('%Y-%m', created_at)",
-                "job": "job_id",
+                "provider": "u.ai_provider",
+                "model": "u.ai_provider || ' / ' || u.ai_model",
+                "call_type": "u.call_type",
+                "credential_source": "u.credential_source",
+                "user": "CASE WHEN u.username != '' THEN u.username ELSE '(unattributed)' END",
+                "day": "date(u.created_at)",
+                "week": "strftime('%Y-W%W', u.created_at)",
+                "month": "strftime('%Y-%m', u.created_at)",
+                "job": "u.job_id",
             }.get(group_by)
 
             if group_column:
+                job_meta_select = (
+                    ", COALESCE(MAX(r.job_name), '') as job_name, "
+                    "COALESCE(MAX(r.build_number), 0) as build_number, "
+                    "COALESCE(MAX(r.build_id), '') as build_id"
+                    if group_by == "job"
+                    else ""
+                )
+                breakdown_params = list(params)
+                limit_clause = ""
+                if limit is not None:
+                    limit_clause = " LIMIT ?"
+                    breakdown_params.append(limit)
                 breakdown_query = (
                     f"SELECT {group_column} as group_key, "
-                    "COALESCE(SUM(input_tokens), 0) as input_tokens, "
-                    "COALESCE(SUM(output_tokens), 0) as output_tokens, "
-                    "COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, "
-                    "COALESCE(SUM(cache_write_tokens), 0) as cache_write_tokens, "
-                    f"{_TOTAL_COST_SQL} as cost_usd, "
-                    "COUNT(cost_usd) as priced_calls, "
+                    "COALESCE(SUM(u.input_tokens), 0) as input_tokens, "
+                    "COALESCE(SUM(u.output_tokens), 0) as output_tokens, "
+                    "COALESCE(SUM(u.cache_read_tokens), 0) as cache_read_tokens, "
+                    "COALESCE(SUM(u.cache_write_tokens), 0) as cache_write_tokens, "
+                    f"{u_total_cost} as cost_usd, "
+                    "COUNT(u.cost_usd) as priced_calls, "
                     "COUNT(*) as call_count, "
-                    f"{_PARTIAL_COST_SQL} as cost_partial, "
-                    "CASE WHEN COUNT(duration_ms) > 0"
-                    " THEN COALESCE(SUM(duration_ms), 0)"
-                    " / COUNT(duration_ms)"
-                    " ELSE 0 END as avg_duration_ms "
-                    f"FROM ai_token_usage{where_clause} "
+                    f"{u_partial_cost} as cost_partial, "
+                    "CASE WHEN COUNT(u.duration_ms) > 0"
+                    " THEN COALESCE(SUM(u.duration_ms), 0)"
+                    " / COUNT(u.duration_ms)"
+                    " ELSE 0 END as avg_duration_ms"
+                    f"{job_meta_select} "
+                    f"FROM ai_token_usage u{breakdown_join}{where_clause} "
                     f"GROUP BY {group_column} "
-                    # Complete totals first, then groups with unknown pricing, so a
-                    # NULL cost never sorts as if the group were cheap.
-                    "ORDER BY (COUNT(cost_usd) < COUNT(*)) ASC, SUM(cost_usd) DESC"
+                    # Groups with recorded spend rank by spend (even if partially priced
+                    # so high-spend jobs stay in Top N); completely unpriced groups sort last.
+                    "ORDER BY (COUNT(u.cost_usd) = 0) ASC, "
+                    "COALESCE(SUM(u.cost_usd), 0) DESC, COUNT(*) DESC"
+                    f"{limit_clause}"
                 )
-                cursor = await db.execute(breakdown_query, params)
+                cursor = await db.execute(breakdown_query, breakdown_params)
                 breakdown = [dict(row) for row in await cursor.fetchall()]
+                for row in breakdown:
+                    row["cache_hit_pct"] = _compute_cache_hit_pct(
+                        row["input_tokens"], row["cache_read_tokens"]
+                    )
+                full_total_tokens = (
+                    (totals["total_input_tokens"] or 0)
+                    + (totals["total_output_tokens"] or 0)
+                    + (totals["total_cache_read_tokens"] or 0)
+                    + (totals["total_cache_write_tokens"] or 0)
+                )
+                _attach_share_pct(
+                    breakdown,
+                    total_cost_usd=totals["total_cost_usd"],
+                    total_tokens=full_total_tokens,
+                )
 
         return {
             **totals,
@@ -13016,7 +13225,9 @@ async def get_token_usage_summary(
         }
 
 
-async def get_token_usage_dashboard_summary() -> dict[str, Any]:
+async def get_token_usage_dashboard_summary(
+    credential_source: str | None = None,
+) -> dict[str, Any]:
     """Get high-level summary for dashboard cards.
 
     Period keys use rolling windows:
@@ -13024,51 +13235,98 @@ async def get_token_usage_dashboard_summary() -> dict[str, Any]:
     - ``this_week``: last 7 rolling days (not calendar week)
     - ``this_month``: last 30 rolling days (not calendar month)
     """
+    source_clause = (
+        " AND u.credential_source = ?" if credential_source is not None else ""
+    )
+    source_params: tuple[Any, ...] = (
+        (credential_source,) if credential_source is not None else ()
+    )
+    u_total_cost = _total_cost_sql("u.")
+    u_partial_cost = _partial_cost_sql("u.")
+
     async with _connect_db() as db:
         periods = {
-            "today": "date(created_at) = date('now')",
-            "this_week": "created_at >= datetime('now', '-7 days')",
-            "this_month": "created_at >= datetime('now', '-30 days')",
+            "today": "date(u.created_at) = date('now')",
+            "this_week": "u.created_at >= datetime('now', '-7 days')",
+            "this_month": "u.created_at >= datetime('now', '-30 days')",
         }
 
         result: dict[str, Any] = {}
         for period_name, condition in periods.items():
             cursor = await db.execute(
                 f"SELECT COUNT(*) as calls, "
-                f"COALESCE(SUM(total_tokens), 0) as tokens, "
-                f"COALESCE(SUM(input_tokens), 0) as input_tokens, "
-                f"COALESCE(SUM(output_tokens), 0) as output_tokens, "
-                f"{_TOTAL_COST_SQL} as cost_usd, "
-                f"COUNT(cost_usd) as priced_calls, "
-                f"COUNT(*) as calls, "
-                f"{_PARTIAL_COST_SQL} as cost_partial "
-                f"FROM ai_token_usage WHERE {condition}"
+                f"COALESCE(SUM(u.total_tokens), 0) as tokens, "
+                f"COALESCE(SUM(u.input_tokens), 0) as input_tokens, "
+                f"COALESCE(SUM(u.output_tokens), 0) as output_tokens, "
+                f"COALESCE(SUM(u.cache_read_tokens), 0) as cache_read_tokens, "
+                f"COALESCE(SUM(u.cache_write_tokens), 0) as cache_write_tokens, "
+                f"{u_total_cost} as cost_usd, "
+                f"COUNT(u.cost_usd) as priced_calls, "
+                f"{u_partial_cost} as cost_partial "
+                f"FROM ai_token_usage u WHERE {condition}{source_clause}",
+                source_params,
             )
-            result[period_name] = dict(await cursor.fetchone())
+            period_row = dict(await cursor.fetchone())
+            period_row["cache_hit_pct"] = _compute_cache_hit_pct(
+                period_row["input_tokens"], period_row["cache_read_tokens"]
+            )
+            result[period_name] = period_row
 
         # Top models by cost
         cursor = await db.execute(
-            "SELECT ai_provider || ' / ' || ai_model as model, COUNT(*) as calls, "
-            "COUNT(cost_usd) as priced_calls, "
-            f"{_TOTAL_COST_SQL} as cost_usd, "
-            f"{_PARTIAL_COST_SQL} as cost_partial "
-            "FROM ai_token_usage "
-            "WHERE created_at >= datetime('now', '-30 days') "
-            "GROUP BY ai_provider, ai_model ORDER BY cost_usd DESC LIMIT 5"
+            "SELECT u.ai_provider || ' / ' || u.ai_model as model, COUNT(*) as calls, "
+            "COUNT(u.cost_usd) as priced_calls, "
+            f"{u_total_cost} as cost_usd, "
+            f"{u_partial_cost} as cost_partial "
+            "FROM ai_token_usage u "
+            f"WHERE u.created_at >= datetime('now', '-30 days'){source_clause} "
+            "GROUP BY u.ai_provider, u.ai_model "
+            "ORDER BY (COUNT(u.cost_usd) = 0) ASC, "
+            "COALESCE(SUM(u.cost_usd), 0) DESC, COUNT(*) DESC LIMIT 5",
+            source_params,
         )
         result["top_models"] = [dict(row) for row in await cursor.fetchall()]
 
-        # Top jobs by cost
+        # Top jobs by cost (30-day window, consistent cache_hit_pct & share_pct)
         cursor = await db.execute(
-            "SELECT job_id, COUNT(*) as calls, "
-            "COUNT(cost_usd) as priced_calls, "
-            f"{_TOTAL_COST_SQL} as cost_usd, "
-            f"{_PARTIAL_COST_SQL} as cost_partial "
-            "FROM ai_token_usage "
-            "WHERE created_at >= datetime('now', '-30 days') "
-            "GROUP BY job_id ORDER BY cost_usd DESC LIMIT 5"
+            "SELECT u.job_id, "
+            "COALESCE(MAX(r.job_name), '') as job_name, "
+            "COALESCE(MAX(r.build_number), 0) as build_number, "
+            "COALESCE(MAX(r.build_id), '') as build_id, "
+            "COALESCE(SUM(u.input_tokens), 0) as input_tokens, "
+            "COALESCE(SUM(u.output_tokens), 0) as output_tokens, "
+            "COALESCE(SUM(u.cache_read_tokens), 0) as cache_read_tokens, "
+            "COALESCE(SUM(u.cache_write_tokens), 0) as cache_write_tokens, "
+            "COUNT(*) as calls, "
+            "COUNT(u.cost_usd) as priced_calls, "
+            f"{u_total_cost} as cost_usd, "
+            f"{u_partial_cost} as cost_partial "
+            "FROM ai_token_usage u "
+            "LEFT JOIN results r ON r.job_id = u.job_id "
+            f"WHERE u.created_at >= datetime('now', '-30 days'){source_clause} "
+            "GROUP BY u.job_id "
+            "ORDER BY (COUNT(u.cost_usd) = 0) ASC, "
+            "COALESCE(SUM(u.cost_usd), 0) DESC, COUNT(*) DESC LIMIT 5",
+            source_params,
         )
-        result["top_jobs"] = [dict(row) for row in await cursor.fetchall()]
+        top_jobs = [dict(row) for row in await cursor.fetchall()]
+        for row in top_jobs:
+            row["cache_hit_pct"] = _compute_cache_hit_pct(
+                row["input_tokens"], row["cache_read_tokens"]
+            )
+        month_row = result["this_month"]
+        month_total_tokens = (
+            (month_row["input_tokens"] or 0)
+            + (month_row["output_tokens"] or 0)
+            + (month_row["cache_read_tokens"] or 0)
+            + (month_row["cache_write_tokens"] or 0)
+        )
+        _attach_share_pct(
+            top_jobs,
+            total_cost_usd=month_row["cost_usd"],
+            total_tokens=month_total_tokens,
+        )
+        result["top_jobs"] = top_jobs
 
         return result
 

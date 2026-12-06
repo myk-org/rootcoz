@@ -37,7 +37,11 @@ from rootcoz.config import (
     parse_peer_configs,
 )
 from rootcoz.job_filters import FILTER_PRESET_PAGES, TEST_NAME_MODES
-from rootcoz.storage import MAX_INCOMPLETE_LIST_LIMIT, VALID_ROLES
+from rootcoz.storage import (
+    MAX_INCOMPLETE_LIST_LIMIT,
+    VALID_CREDENTIAL_SOURCES,
+    VALID_ROLES,
+)
 from rootcoz.utils import single_line_diagnostic
 
 # -- App and sub-command groups -----------------------------------------------
@@ -332,14 +336,16 @@ def _get_client(server_url: str = "", username: str = "") -> RootCozClient:
     )
 
 
-def _handle_error(err: RootCozError) -> None:
+def _handle_error(err: RootCozError, *, admin_only: bool = True) -> None:
     """Print a RootCozError and exit with code 1."""
     typer.echo(f"Error: {err}", err=True)
     if err.status_code == 401:
-        typer.echo(
-            "Hint: Use --api-key or set ROOTCOZ_API_KEY to authenticate as admin.",
-            err=True,
+        hint = (
+            "Hint: Use --api-key or set ROOTCOZ_API_KEY to authenticate as admin."
+            if admin_only
+            else "Hint: Use --api-key or set ROOTCOZ_API_KEY to authenticate."
         )
+        typer.echo(hint, err=True)
     elif err.status_code == 403:
         detail = err.detail.lower() if err.detail else ""
         if "allow list" in detail:
@@ -362,9 +368,14 @@ def _handle_error(err: RootCozError) -> None:
                 "Hint: This action requires a higher role. Contact an administrator to upgrade your role.",
                 err=True,
             )
-        else:
+        elif admin_only:
             typer.echo(
                 "Hint: This action requires admin access. Use --api-key or set ROOTCOZ_API_KEY.",
+                err=True,
+            )
+        else:
+            typer.echo(
+                "Hint: Check your account credentials or permissions with an administrator.",
                 err=True,
             )
     raise typer.Exit(code=1)
@@ -5559,6 +5570,17 @@ def _print_token_summary(data: dict[str, Any]) -> None:
             )
 
 
+def _format_usage_group_label(row: dict[str, Any]) -> str:
+    """Render readable job name + build id when job metadata is present."""
+    job_name = row.get("job_name") or ""
+    if job_name:
+        build_display = row.get("build_id") or (
+            str(row["build_number"]) if row.get("build_number") else ""
+        )
+        return f"{job_name} #{build_display}" if build_display else job_name
+    return str(row.get("group_key", "N/A"))
+
+
 def _print_token_usage_table(data: dict[str, Any]) -> None:
     """Print aggregated token usage."""
     typer.echo(f"Total calls: {data.get('total_calls', 0)}")
@@ -5566,6 +5588,8 @@ def _print_token_usage_table(data: dict[str, Any]) -> None:
     typer.echo(f"Output tokens: {data.get('total_output_tokens', 0):,}")
     typer.echo(f"Cache read: {data.get('total_cache_read_tokens', 0):,}")
     typer.echo(f"Cache write: {data.get('total_cache_write_tokens', 0):,}")
+    if data.get("total_cache_hit_pct") is not None:
+        typer.echo(f"Cache hit: {data['total_cache_hit_pct']:.1f}%")
     typer.echo(f"Cost: {_format_cost(data.get('total_cost_usd'))}{_priced_note(data)}")
     typer.echo(_partial_note(data))
     typer.echo(f"Duration: {data.get('total_duration_ms', 0):,}ms")
@@ -5574,11 +5598,22 @@ def _print_token_usage_table(data: dict[str, Any]) -> None:
     if breakdown:
         typer.echo("\nBreakdown:")
         for row in breakdown:
+            cache_part = (
+                f", cache {row['cache_hit_pct']:.1f}%"
+                if row.get("cache_hit_pct") is not None
+                else ""
+            )
+            share_part = (
+                f", share {row['share_pct']:.1f}%"
+                if row.get("share_pct") is not None
+                else ""
+            )
             typer.echo(
-                f"  {row.get('group_key', 'N/A')}: "
+                f"  {_format_usage_group_label(row)}: "
                 f"{row.get('call_count', 0)} calls, "
                 f"{_format_cost(row.get('cost_usd'))}, "
                 f"avg {row.get('avg_duration_ms', 0)}ms"
+                f"{cache_part}{share_part}"
                 + (
                     f" ({row.get('priced_calls', 0)}/{row.get('call_count', 0)} priced)"
                     if row.get("priced_calls") is not None
@@ -5966,29 +6001,24 @@ def transcripts_show_cmd(
     typer.echo(content, nl=not content.endswith("\n"))
 
 
-@admin_app.command("token-usage")
-def token_usage_cmd(
-    period: str | None = typer.Option(None, help="Period: today, week, month, all"),
-    start_date: str | None = typer.Option(
-        None, "--start-date", help="Start date (YYYY-MM-DD)"
-    ),
-    end_date: str | None = typer.Option(
-        None, "--end-date", help="End date (YYYY-MM-DD)"
-    ),
-    provider: str | None = typer.Option(None, help="Filter by AI provider"),
-    model: str | None = typer.Option(None, help="Filter by AI model"),
-    call_type: str | None = typer.Option(None, help="Filter by call type"),
-    group_by: str | None = typer.Option(
-        None,
-        help="Group by: provider, model, call_type, day, week, month, job",
-    ),
-    job_id: str | None = typer.Option(None, help="Get usage for specific job"),
-    output_format: str = typer.Option(
-        "table", "--format", help="Output format: table, json, csv"
-    ),
-    json_output: bool = _JSON_OPTION,
+def _execute_token_usage(
+    *,
+    mode: str,
+    period: str | None,
+    start_date: str | None,
+    end_date: str | None,
+    provider: str | None,
+    model: str | None,
+    call_type: str | None,
+    group_by: str | None,
+    job_id: str | None,
+    output_format: str,
+    json_output: bool,
+    credential_source: str | None = None,
+    username: str | None = None,
+    search: str | None = None,
 ) -> None:
-    """View AI token usage and costs. Admin only."""
+    """Shared implementation for `admin token-usage` and `user token-usage`."""
     _set_json(json_output)
     # --json flag overrides --format
     effective_format = "json" if _state.get("json", False) else output_format
@@ -6007,12 +6037,46 @@ def token_usage_cmd(
             err=True,
         )
         raise typer.Exit(1)
+    if credential_source and credential_source not in VALID_CREDENTIAL_SOURCES:
+        typer.echo(
+            f"Invalid --credential-source: {credential_source}. "
+            f"Valid: {', '.join(sorted(VALID_CREDENTIAL_SOURCES))}",
+            err=True,
+        )
+        raise typer.Exit(1)
 
     try:
         client = _get_client()
 
         if job_id:
-            data = client.get_token_usage_for_job(job_id)
+            if period == "today":
+                start_date = start_date or _date_offset(0)
+            elif period == "week":
+                start_date = start_date or _date_offset(7)
+            elif period == "month":
+                start_date = start_date or _date_offset(30)
+            if mode == "admin":
+                if credential_source or username or start_date or end_date or search:
+                    data = client.get_token_usage_for_job(
+                        job_id,
+                        credential_source=credential_source,
+                        username=username,
+                        start_date=start_date,
+                        end_date=end_date,
+                        search=search,
+                    )
+                else:
+                    data = client.get_token_usage_for_job(job_id)
+            else:
+                if start_date or end_date or search:
+                    data = client.get_user_token_usage_for_job(
+                        job_id,
+                        start_date=start_date,
+                        end_date=end_date,
+                        search=search,
+                    )
+                else:
+                    data = client.get_user_token_usage_for_job(job_id)
             if effective_format == "json":
                 print_output(data, columns=[], as_json=True)
             elif effective_format == "csv":
@@ -6030,16 +6094,24 @@ def token_usage_cmd(
         # period == "all" — no date filter, falls through to main query
 
         if (
-            period is None
+            mode == "admin"
+            and period is None
             and not start_date
             and not end_date
             and not provider
             and not model
             and not call_type
             and not group_by
+            and not username
+            and not search
         ):
             # Summary dashboard mode — only when no period or filters specified
-            data = client.get_token_usage_summary()
+            if credential_source:
+                data = client.get_token_usage_summary(
+                    credential_source=credential_source
+                )
+            else:
+                data = client.get_token_usage_summary()
             if effective_format == "json":
                 print_output(data, columns=[], as_json=True)
             elif effective_format == "csv":
@@ -6054,14 +6126,28 @@ def token_usage_cmd(
                 _print_token_summary(data)
             return
 
-        data = client.get_token_usage(
-            start_date=start_date,
-            end_date=end_date,
-            ai_provider=provider,
-            ai_model=model,
-            call_type=call_type,
-            group_by=group_by,
-        )
+        if mode == "admin":
+            data = client.get_token_usage(
+                start_date=start_date,
+                end_date=end_date,
+                ai_provider=provider,
+                ai_model=model,
+                call_type=call_type,
+                group_by=group_by,
+                credential_source=credential_source,
+                username=username,
+                search=search,
+            )
+        else:
+            data = client.get_user_token_usage(
+                start_date=start_date,
+                end_date=end_date,
+                ai_provider=provider,
+                ai_model=model,
+                call_type=call_type,
+                search=search,
+                group_by=group_by,
+            )
         if effective_format == "json":
             print_output(data, columns=[], as_json=True)
         elif effective_format == "csv":
@@ -6075,7 +6161,101 @@ def token_usage_cmd(
         else:
             _print_token_usage_table(data)
     except RootCozError as err:
-        _handle_error(err)
+        _handle_error(err, admin_only=(mode == "admin"))
+
+
+@admin_app.command("token-usage")
+def token_usage_cmd(
+    period: str | None = typer.Option(None, help="Period: today, week, month, all"),
+    start_date: str | None = typer.Option(
+        None, "--start-date", help="Start date (YYYY-MM-DD)"
+    ),
+    end_date: str | None = typer.Option(
+        None, "--end-date", help="End date (YYYY-MM-DD)"
+    ),
+    provider: str | None = typer.Option(None, help="Filter by AI provider"),
+    model: str | None = typer.Option(None, help="Filter by AI model"),
+    call_type: str | None = typer.Option(None, help="Filter by call type"),
+    credential_source: str | None = typer.Option(
+        None,
+        "--credential-source",
+        help="Filter by credential source: server, user, unknown",
+    ),
+    username: str | None = typer.Option(
+        None, "--username", help="Filter by attributed username"
+    ),
+    search: str | None = typer.Option(
+        None, "--search", help="Search provider, model, job ID, or job name"
+    ),
+    group_by: str | None = typer.Option(
+        None,
+        help="Group by: provider, model, call_type, credential_source, user, day, week, month, job",
+    ),
+    job_id: str | None = typer.Option(None, help="Get usage for specific job"),
+    output_format: str = typer.Option(
+        "table", "--format", help="Output format: table, json, csv"
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """View AI token usage and costs. Admin only."""
+    _execute_token_usage(
+        mode="admin",
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+        provider=provider,
+        model=model,
+        call_type=call_type,
+        credential_source=credential_source,
+        username=username,
+        search=search,
+        group_by=group_by,
+        job_id=job_id,
+        output_format=output_format,
+        json_output=json_output,
+    )
+
+
+@user_app.command("token-usage")
+def user_token_usage_cmd(
+    period: str | None = typer.Option(None, help="Period: today, week, month, all"),
+    start_date: str | None = typer.Option(
+        None, "--start-date", help="Start date (YYYY-MM-DD)"
+    ),
+    end_date: str | None = typer.Option(
+        None, "--end-date", help="End date (YYYY-MM-DD)"
+    ),
+    provider: str | None = typer.Option(None, help="Filter by AI provider"),
+    model: str | None = typer.Option(None, help="Filter by AI model"),
+    call_type: str | None = typer.Option(None, help="Filter by call type"),
+    search: str | None = typer.Option(
+        None, "--search", help="Search provider, model, job ID, or job name"
+    ),
+    group_by: str | None = typer.Option(
+        None,
+        help="Group by: provider, model, call_type, day, week, month, job",
+    ),
+    job_id: str | None = typer.Option(None, help="Get usage for specific job"),
+    output_format: str = typer.Option(
+        "table", "--format", help="Output format: table, json, csv"
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """View your own non-server AI token usage and costs."""
+    _execute_token_usage(
+        mode="user",
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+        provider=provider,
+        model=model,
+        call_type=call_type,
+        search=search,
+        group_by=group_by,
+        job_id=job_id,
+        output_format=output_format,
+        json_output=json_output,
+    )
 
 
 # -- Metadata -----------------------------------------------------------------

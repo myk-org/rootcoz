@@ -32,11 +32,33 @@ describe('DateRangePresetFilter', () => {
   it('shows preset options when opened', () => {
     renderFilter()
     fireEvent.click(screen.getByRole('button', { name: 'Date range filter' }))
+    expect(screen.getByText('Today')).toBeDefined()
     expect(screen.getByText('Last 7 days')).toBeDefined()
     expect(screen.getByText('Last 14 days')).toBeDefined()
     expect(screen.getByText('Last 30 days')).toBeDefined()
     expect(screen.getByText('Last year')).toBeDefined()
     expect(screen.getByText('Custom range…')).toBeDefined()
+  })
+
+  it('applies "Today" preset with from === to === today', () => {
+    const { props } = renderFilter()
+    fireEvent.click(screen.getByRole('button', { name: 'Date range filter' }))
+    fireEvent.click(screen.getByText('Today'))
+    expect(props.onChange).toHaveBeenCalledOnce()
+    expect(props.onChange).toHaveBeenCalledWith('2025-06-15', '2025-06-15')
+  })
+
+  it('shows "Today" label when from and to both equal today', () => {
+    renderFilter({ from: '2025-06-15', to: '2025-06-15' })
+    expect(screen.getByText('Today')).toBeDefined()
+  })
+
+  it('uses UTC calendar day for Today preset near day boundary', () => {
+    vi.setSystemTime(new Date('2025-06-15T23:30:00Z'))
+    const { props } = renderFilter()
+    fireEvent.click(screen.getByRole('button', { name: 'Date range filter' }))
+    fireEvent.click(screen.getByText('Today'))
+    expect(props.onChange).toHaveBeenCalledWith('2025-06-15', '2025-06-15')
   })
 
   it('applies "Last 7 days" preset with single onChange call', () => {

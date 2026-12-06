@@ -1,4 +1,5 @@
-import { isPartial } from '@/lib/usageCost'
+import { formatCostCell, isPartial } from '@/lib/usageCost'
+import { resolveBuildDisplayId } from '@/lib/utils'
 
 export interface BreakdownRow {
   group: string
@@ -7,6 +8,8 @@ export interface BreakdownRow {
   output_tokens: number
   cache_read_tokens: number
   cache_write_tokens: number
+  cache_hit_pct: number
+  share_pct: number
   /** Floor of the group's spend: unpriced calls count as $0, so a total is
    *  always shown. `priced_calls` below `calls` means it is incomplete. */
   cost_usd: number | null
@@ -15,6 +18,9 @@ export interface BreakdownRow {
   /** True when any call's recorded cost covers only some turns. */
   cost_partial: boolean
   avg_duration_ms: number
+  job_name?: string
+  build_number?: number
+  build_id?: string
 }
 
 export interface JobUsageRecord {
@@ -29,6 +35,59 @@ export interface JobUsageRecord {
   duration_ms: number
 }
 
+/** Cache hit percentage: cache_read / (input + cache_read) * 100, rounded to 1 decimal. */
+export function computeCacheHitPct(inputTokens: number, cacheReadTokens: number): number {
+  const read = cacheReadTokens || 0
+  const denom = (inputTokens || 0) + read
+  if (denom <= 0) return 0
+  return Math.round((read / denom) * 1000) / 10
+}
+
+/** Share percentage: cost-based when totalCost > 0, else 4-component token fallback. */
+export function computeSharePct(
+  rowCost: number | null,
+  totalCost: number | null,
+  rowTokens: number,
+  totalTokens: number,
+): number {
+  if (totalCost != null && totalCost > 0) {
+    return Math.round((((rowCost ?? 0) / totalCost) * 1000)) / 10
+  }
+  if (totalTokens > 0) {
+    return Math.round(((rowTokens / totalTokens) * 1000)) / 10
+  }
+  return 0
+}
+
+/** Format a job breakdown row with CI-agnostic build display id, falling back to job UUID. */
+export function formatJobUsageLabel(row: {
+  group: string
+  job_name?: string
+  build_number?: number
+  build_id?: string
+}): string {
+  if (row.job_name) {
+    const displayId = resolveBuildDisplayId(row)
+    return displayId ? `${row.job_name} #${displayId}` : row.job_name
+  }
+  return row.group
+}
+
+/** Format a breakdown list into plain-text lines for clipboard copy. */
+export function formatBreakdownCopyText(
+  title: string,
+  rows: BreakdownRow[],
+  labelFn: (row: BreakdownRow) => string = (r) => r.group,
+): string {
+  const lines = [title]
+  for (const row of rows) {
+    lines.push(
+      `${labelFn(row)}: ${row.calls.toLocaleString()} calls · ${formatCostCell(row.cost_usd)} · ${row.share_pct.toFixed(1)}% share · ${row.cache_hit_pct.toFixed(1)}% cache hit`,
+    )
+  }
+  return lines.join('\n')
+}
+
 /** Aggregate a job's per-call records by call type for the expanded job row.
  *
  *  An unpriced call counts as $0 and is tracked in the row's `priced_calls`, so
@@ -39,9 +98,18 @@ export function aggregateJobCallTypes(records: JobUsageRecord[]): BreakdownRow[]
   for (const r of records) {
     const key = r.call_type || 'unknown'
     const existing = byType.get(key) || {
-      group: key, calls: 0, input_tokens: 0, output_tokens: 0,
-      cache_read_tokens: 0, cache_write_tokens: 0,
-      cost_usd: 0 as number | null, priced_calls: 0, cost_partial: false, avg_duration_ms: 0,
+      group: key,
+      calls: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      cache_hit_pct: 0,
+      share_pct: 0,
+      cost_usd: 0 as number | null,
+      priced_calls: 0,
+      cost_partial: false,
+      avg_duration_ms: 0,
     }
     existing.calls += 1
     existing.input_tokens += r.input_tokens
@@ -56,10 +124,25 @@ export function aggregateJobCallTypes(records: JobUsageRecord[]): BreakdownRow[]
     existing.avg_duration_ms += r.duration_ms || 0
     byType.set(key, existing)
   }
-  return [...byType.values()].map(row => ({
-    ...row,
-    avg_duration_ms: row.calls > 0 ? row.avg_duration_ms / row.calls : 0,
-  }))
+
+  const rows = [...byType.values()]
+  const totalCost = rows.reduce((sum, row) => sum + (row.cost_usd ?? 0), 0)
+  const totalTokens = rows.reduce(
+    (sum, row) =>
+      sum + row.input_tokens + row.output_tokens + row.cache_read_tokens + row.cache_write_tokens,
+    0,
+  )
+
+  return rows.map((row) => {
+    const rowTokens =
+      row.input_tokens + row.output_tokens + row.cache_read_tokens + row.cache_write_tokens
+    return {
+      ...row,
+      cache_hit_pct: computeCacheHitPct(row.input_tokens, row.cache_read_tokens),
+      share_pct: computeSharePct(row.cost_usd, totalCost, rowTokens, totalTokens),
+      avg_duration_ms: row.calls > 0 ? row.avg_duration_ms / row.calls : 0,
+    }
+  })
 }
 
 /** Sort breakdown rows. Unknown-cost rows always sort last: an unavailable cost
@@ -84,6 +167,8 @@ function compareNumbers(a: BreakdownRow, b: BreakdownRow, key: string): number |
     case 'output_tokens': return a.output_tokens - b.output_tokens
     case 'cache_read_tokens': return a.cache_read_tokens - b.cache_read_tokens
     case 'cache_write_tokens': return a.cache_write_tokens - b.cache_write_tokens
+    case 'cache_hit_pct': return a.cache_hit_pct - b.cache_hit_pct
+    case 'share_pct': return a.share_pct - b.share_pct
     case 'avg_duration_ms': return a.avg_duration_ms - b.avg_duration_ms
     // both costs are numbers here — the null case is handled by the caller
     case 'cost_usd': return (a.cost_usd ?? 0) - (b.cost_usd ?? 0)

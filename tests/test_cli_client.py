@@ -2855,6 +2855,10 @@ class TestTokenUsage:
             assert request.url.params["start_date"] == "2026-01-01"
             assert request.url.params["ai_provider"] == "claude"
             assert request.url.params["group_by"] == "model"
+            assert request.url.params["credential_source"] == "server"
+            assert request.url.params["username"] == "alice"
+            assert request.url.params["search"] == "opus"
+            assert request.url.params["limit"] == "5"
             # Params not provided should be stripped (None-filtering)
             assert "end_date" not in request.url.params
             return httpx.Response(
@@ -2864,7 +2868,13 @@ class TestTokenUsage:
 
         client = _make_client(handler)
         result = client.get_token_usage(
-            start_date="2026-01-01", ai_provider="claude", group_by="model"
+            start_date="2026-01-01",
+            ai_provider="claude",
+            group_by="model",
+            credential_source="server",
+            username="alice",
+            search="opus",
+            limit=5,
         )
         assert result["total_calls"] == 3
         assert len(result["breakdown"]) == 1
@@ -2873,19 +2883,22 @@ class TestTokenUsage:
         def handler(request):
             assert request.method == "GET"
             assert request.url.path == "/api/admin/token-usage/summary"
+            assert request.url.params.get("credential_source") == "server"
             return httpx.Response(
                 200,
                 json={"today": {"calls": 10}, "this_week": {"calls": 50}},
             )
 
         client = _make_client(handler)
-        result = client.get_token_usage_summary()
+        result = client.get_token_usage_summary(credential_source="server")
         assert result["today"]["calls"] == 10
 
     def test_get_token_usage_for_job(self):
         def handler(request):
             assert request.method == "GET"
             assert "/api/admin/token-usage/job-123" in str(request.url)
+            assert request.url.params.get("credential_source") == "user"
+            assert request.url.params.get("username") == "alice"
             return httpx.Response(
                 200,
                 json={
@@ -2895,9 +2908,42 @@ class TestTokenUsage:
             )
 
         client = _make_client(handler)
-        result = client.get_token_usage_for_job("job-123")
+        result = client.get_token_usage_for_job(
+            "job-123", credential_source="user", username="alice"
+        )
         assert result["job_id"] == "job-123"
         assert len(result["records"]) == 1
+
+    def test_get_user_token_usage(self):
+        def handler(request):
+            assert request.method == "GET"
+            assert request.url.path == "/api/user/token-usage"
+            assert request.url.params["search"] == "sonnet"
+            assert request.url.params["group_by"] == "model"
+            return httpx.Response(
+                200,
+                json={
+                    "total_calls": 2,
+                    "breakdown": [{"group_key": "claude / sonnet"}],
+                },
+            )
+
+        client = _make_client(handler)
+        result = client.get_user_token_usage(search="sonnet", group_by="model")
+        assert result["total_calls"] == 2
+
+    def test_get_user_token_usage_for_job(self):
+        def handler(request):
+            assert request.method == "GET"
+            assert request.url.path == "/api/user/token-usage/job-456"
+            return httpx.Response(
+                200,
+                json={"job_id": "job-456", "records": [{"call_type": "chat"}]},
+            )
+
+        client = _make_client(handler)
+        result = client.get_user_token_usage_for_job("job-456")
+        assert result["job_id"] == "job-456"
 
     def test_get_token_usage_forbidden(self):
         client = _make_client(

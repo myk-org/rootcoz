@@ -679,6 +679,9 @@ export interface TokenUsagePeriod {
   tokens: number
   input_tokens: number
   output_tokens: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  cache_hit_pct?: number
   /** Null when any call has an unknown price — unavailable, never zero. */
   cost_usd: number | null
 }
@@ -688,7 +691,18 @@ export interface TokenUsageDashboard {
   this_week: TokenUsagePeriod
   this_month: TokenUsagePeriod
   top_models: { model: string; calls: number; priced_calls: number; cost_partial: boolean; cost_usd: number | null }[]
-  top_jobs: { job_id: string; calls: number; priced_calls: number; cost_partial: boolean; cost_usd: number | null }[]
+  top_jobs: {
+    job_id: string
+    job_name?: string
+    build_number?: number
+    build_id?: string
+    calls: number
+    priced_calls: number
+    cost_partial: boolean
+    cost_usd: number | null
+    cache_hit_pct?: number
+    share_pct?: number
+  }[]
 }
 
 export interface TokenUsageRecord {

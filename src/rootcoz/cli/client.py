@@ -2072,16 +2072,20 @@ class RootCozClient:
 
     # -- Token Usage ----------------------------------------------------------
 
-    def get_token_usage(
-        self,
+    @staticmethod
+    def _build_token_usage_params(
+        *,
         start_date: str | None = None,
         end_date: str | None = None,
         ai_provider: str | None = None,
         ai_model: str | None = None,
         call_type: str | None = None,
         group_by: str | None = None,
+        credential_source: str | None = None,
+        username: str | None = None,
+        search: str | None = None,
+        limit: int | None = None,
     ) -> dict[str, Any]:
-        """Get aggregated token usage with filters. GET /api/admin/token-usage"""
         params: dict[str, Any] = {}
         if start_date:
             params["start_date"] = start_date
@@ -2095,15 +2099,112 @@ class RootCozClient:
             params["call_type"] = call_type
         if group_by:
             params["group_by"] = group_by
+        if credential_source:
+            params["credential_source"] = credential_source
+        if username:
+            params["username"] = username
+        if search:
+            params["search"] = search
+        if limit is not None:
+            params["limit"] = limit
+        return params
+
+    def get_token_usage(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        ai_provider: str | None = None,
+        ai_model: str | None = None,
+        call_type: str | None = None,
+        group_by: str | None = None,
+        credential_source: str | None = None,
+        username: str | None = None,
+        search: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Get aggregated token usage with filters. GET /api/admin/token-usage"""
+        params = self._build_token_usage_params(
+            start_date=start_date,
+            end_date=end_date,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            call_type=call_type,
+            group_by=group_by,
+            credential_source=credential_source,
+            username=username,
+            search=search,
+            limit=limit,
+        )
         return self._request("GET", "/api/admin/token-usage", params=params)
 
-    def get_token_usage_summary(self) -> dict[str, Any]:
+    def get_token_usage_summary(
+        self, credential_source: str | None = None
+    ) -> dict[str, Any]:
         """Get token usage dashboard summary. GET /api/admin/token-usage/summary"""
-        return self._request("GET", "/api/admin/token-usage/summary")
+        params = {"credential_source": credential_source} if credential_source else None
+        return self._request("GET", "/api/admin/token-usage/summary", params=params)
 
-    def get_token_usage_for_job(self, job_id: str) -> dict[str, Any]:
+    def get_token_usage_for_job(
+        self,
+        job_id: str,
+        credential_source: str | None = None,
+        username: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
         """Get token usage for a specific job. GET /api/admin/token-usage/{job_id}"""
-        return self._request("GET", f"/api/admin/token-usage/{job_id}")
+        params = self._build_token_usage_params(
+            start_date=start_date,
+            end_date=end_date,
+            credential_source=credential_source,
+            username=username,
+            search=search,
+        )
+        return self._request(
+            "GET", f"/api/admin/token-usage/{job_id}", params=params or None
+        )
+
+    def get_user_token_usage(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        ai_provider: str | None = None,
+        ai_model: str | None = None,
+        call_type: str | None = None,
+        search: str | None = None,
+        group_by: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Get caller's own non-server token usage. GET /api/user/token-usage"""
+        params = self._build_token_usage_params(
+            start_date=start_date,
+            end_date=end_date,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            call_type=call_type,
+            search=search,
+            group_by=group_by,
+            limit=limit,
+        )
+        return self._request("GET", "/api/user/token-usage", params=params)
+
+    def get_user_token_usage_for_job(
+        self,
+        job_id: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        """Get caller's own non-server token usage for a job. GET /api/user/token-usage/{job_id}"""
+        params = self._build_token_usage_params(
+            start_date=start_date,
+            end_date=end_date,
+            search=search,
+        )
+        return self._request(
+            "GET", f"/api/user/token-usage/{job_id}", params=params or None
+        )
 
     # -- Users ----------------------------------------------------------------
 

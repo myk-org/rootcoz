@@ -1,0 +1,512 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { TokenUsagePage } from '../TokenUsagePage'
+import { UserTokenUsagePage } from '../UserTokenUsagePage'
+
+const mockApiGet = vi.fn()
+const mockUseSSE = vi.fn()
+let capturedSseHandlers: Record<string, () => void> = {}
+
+vi.mock('@/lib/api', () => ({
+  api: {
+    get: (...args: unknown[]) => mockApiGet(...args),
+  },
+}))
+
+vi.mock('@/lib/useSSE', () => ({
+  useSSE: (topic: string, handlers: Record<string, () => void>) => {
+    mockUseSSE(topic, handlers)
+    capturedSseHandlers = handlers
+  },
+}))
+
+function makeUsageResponse(overrides: Record<string, unknown> = {}) {
+  return {
+    total_input_tokens: 200,
+    total_output_tokens: 100,
+    total_cache_read_tokens: 800,
+    total_cache_write_tokens: 50,
+    total_cache_hit_pct: 80.0,
+    total_cost_usd: 0.75,
+    total_calls: 3,
+    priced_calls: 3,
+    cost_partial: false,
+    total_duration_ms: 3000,
+    breakdown: [
+      {
+        group_key: 'claude / sonnet',
+        call_count: 3,
+        priced_calls: 3,
+        cost_partial: false,
+        input_tokens: 200,
+        output_tokens: 100,
+        cache_read_tokens: 800,
+        cache_write_tokens: 50,
+        cache_hit_pct: 80.0,
+        share_pct: 100.0,
+        cost_usd: 0.75,
+        avg_duration_ms: 1000,
+      },
+    ],
+    ...overrides,
+  }
+}
+
+function defaultMockRouter(url: string) {
+  const parsed = new URL(url, 'http://localhost')
+  const groupBy = parsed.searchParams.get('group_by')
+  if (parsed.pathname.startsWith('/api/admin/token-usage/') || parsed.pathname.startsWith('/api/user/token-usage/')) {
+    return Promise.resolve({
+      job_id: 'job-uuid-1',
+      records: [
+        {
+          call_type: 'primary',
+          input_tokens: 200,
+          output_tokens: 100,
+          cache_read_tokens: 800,
+          cache_write_tokens: 50,
+          cost_usd: 0.75,
+          cost_partial: false,
+          duration_ms: 1000,
+        },
+      ],
+    })
+  }
+  if (groupBy === 'job') {
+    return Promise.resolve(
+      makeUsageResponse({
+        breakdown: [
+          {
+            group_key: 'job-uuid-1',
+            job_name: 'mtv-e2e',
+            build_number: 42,
+            build_id: '',
+            call_count: 3,
+            priced_calls: 3,
+            cost_partial: false,
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: 800,
+            cache_write_tokens: 50,
+            cache_hit_pct: 80.0,
+            share_pct: 100.0,
+            cost_usd: 0.75,
+            avg_duration_ms: 1000,
+          },
+        ],
+      }),
+    )
+  }
+  if (groupBy === 'call_type') {
+    return Promise.resolve(
+      makeUsageResponse({
+        breakdown: [
+          {
+            group_key: 'primary',
+            call_count: 3,
+            priced_calls: 3,
+            cost_partial: false,
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: 800,
+            cache_write_tokens: 50,
+            cache_hit_pct: 80.0,
+            share_pct: 100.0,
+            cost_usd: 0.75,
+            avg_duration_ms: 1000,
+          },
+        ],
+      }),
+    )
+  }
+  if (groupBy === 'credential_source') {
+    return Promise.resolve(
+      makeUsageResponse({
+        breakdown: [
+          {
+            group_key: 'server',
+            call_count: 3,
+            priced_calls: 3,
+            cost_partial: false,
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: 800,
+            cache_write_tokens: 50,
+            cache_hit_pct: 80.0,
+            share_pct: 100.0,
+            cost_usd: 0.75,
+            avg_duration_ms: 1000,
+          },
+        ],
+      }),
+    )
+  }
+  if (groupBy === 'user') {
+    return Promise.resolve(
+      makeUsageResponse({
+        breakdown: [
+          {
+            group_key: 'alice',
+            call_count: 2,
+            priced_calls: 2,
+            cost_partial: false,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 400,
+            cache_write_tokens: 20,
+            cache_hit_pct: 80.0,
+            share_pct: 66.7,
+            cost_usd: 0.50,
+            avg_duration_ms: 800,
+          },
+          {
+            group_key: '(unattributed)',
+            call_count: 1,
+            priced_calls: 1,
+            cost_partial: false,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 400,
+            cache_write_tokens: 30,
+            cache_hit_pct: 80.0,
+            share_pct: 33.3,
+            cost_usd: 0.25,
+            avg_duration_ms: 1200,
+          },
+        ],
+      }),
+    )
+  }
+  return Promise.resolve(makeUsageResponse())
+}
+
+describe('TokenUsagePage (admin mode)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    sessionStorage.clear()
+    capturedSseHandlers = {}
+    mockApiGet.mockImplementation(defaultMockRouter)
+  })
+
+  it('defaults to Server credential scope, fetches limit=5 Top Jobs, and renders 9-column table + KPIs', async () => {
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('claude / sonnet')).toBeDefined()
+    })
+
+    const urls = mockApiGet.mock.calls.map(([u]) => String(u))
+    expect(urls.some((u) => u.includes('/api/admin/token-usage?') && u.includes('credential_source=server') && u.includes('group_by=model'))).toBe(true)
+    expect(urls.some((u) => u.includes('group_by=job') && u.includes('limit=5') && u.includes('credential_source=server'))).toBe(true)
+    expect(urls.some((u) => u.includes('group_by=call_type'))).toBe(true)
+    expect(urls.some((u) => u.includes('group_by=credential_source'))).toBe(true)
+
+    // Readable Top Job label + KPI cards + 9 columns
+    expect(screen.getByText('mtv-e2e #42')).toBeDefined()
+    expect(screen.getAllByText('Cache Hit %').length).toBeGreaterThanOrEqual(2)
+    const table = screen.getByRole('table')
+    expect(within(table).getByText('Cache Hit %')).toBeDefined()
+    expect(within(table).getByText('Share %')).toBeDefined()
+    expect(within(table).getByText('Cache R/W')).toBeDefined()
+    expect(screen.getByText('By Call Type')).toBeDefined()
+    expect(screen.getByText('By Credential Source')).toBeDefined()
+    expect(mockUseSSE).toHaveBeenCalledWith('token-usage', expect.any(Object))
+  })
+
+  it('supports Users scope clickable per-user drill-down with breadcrumb and non-clickable (unattributed)', async () => {
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
+
+    // Open Scope select and pick Users
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Users' }))
+
+    await waitFor(() => expect(screen.getByText('Usage by User')).toBeDefined())
+
+    // alice is a clickable button; (unattributed) is NOT a button
+    const aliceBtn = screen.getByRole('button', { name: /alice/ })
+    expect(aliceBtn).toBeDefined()
+    expect(screen.queryByRole('button', { name: /\(unattributed\)/ })).toBeNull()
+    expect(screen.getByText('(unattributed)')).toBeDefined()
+
+    // Set groupBy to User before drilling down — clicking a user must auto-reset groupBy to Model
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'User' }))
+
+    // Click alice -> drills down with username=alice, breadcrumb, and group_by=model
+    fireEvent.click(aliceBtn)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /All Users/ })).toBeDefined()
+    })
+    const drillUrls = mockApiGet.mock.calls.map(([u]) => String(u))
+    expect(
+      drillUrls.some(
+        (u) =>
+          u.includes('credential_source=user') &&
+          u.includes('username=alice') &&
+          u.includes('group_by=model'),
+      ),
+    ).toBe(true)
+
+    // Click All Users to return
+    fireEvent.click(screen.getByRole('button', { name: /All Users/ }))
+    await waitFor(() => expect(screen.getByText('Usage by User')).toBeDefined())
+  })
+
+  it('omits credential_source when switched to Combined', async () => {
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
+    mockApiGet.mockClear()
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Combined' }))
+
+    await waitFor(() => {
+      const urls = mockApiGet.mock.calls.map(([u]) => String(u))
+      expect(urls.length).toBeGreaterThan(0)
+      expect(urls.every((u) => !u.includes('credential_source='))).toBe(true)
+    })
+  })
+
+  it('expands job row with scoped params, colSpan=9 loading, and 9 sub-row cells', async () => {
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Job' }))
+
+    await waitFor(() => {
+      const table = screen.getByRole('table')
+      expect(within(table).getByText('mtv-e2e #42')).toBeDefined()
+    })
+
+    const table = screen.getByRole('table')
+    fireEvent.click(within(table).getByText('mtv-e2e #42'))
+
+    await waitFor(() => {
+      const detailCall = mockApiGet.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.startsWith('/api/admin/token-usage/job-uuid-1'))
+      expect(detailCall).toContain('credential_source=server')
+      expect(within(table).getByText('Analysis')).toBeDefined()
+    })
+
+    // Sub-row has 9 cells matching the 9-column header
+    const rows = within(table).getAllByRole('row')
+    const subRow = rows.find((r) => within(r).queryByText('Analysis'))
+    expect(subRow).toBeDefined()
+    expect(within(subRow!).getAllByRole('cell')).toHaveLength(9)
+  })
+
+  it('copies formatted breakdown text and refreshes all panels on SSE usage-changed', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('By Call Type')).toBeDefined())
+    fireEvent.click(screen.getByRole('button', { name: 'Copy By Call Type' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledOnce())
+    expect(writeText.mock.calls[0][0]).toContain('By Call Type')
+    expect(writeText.mock.calls[0][0]).toContain('Analysis')
+
+    mockApiGet.mockClear()
+    act(() => {
+      capturedSseHandlers['usage-changed']?.()
+    })
+    await waitFor(() => {
+      const urls = mockApiGet.mock.calls.map(([u]) => String(u))
+      expect(urls.some((u) => u.includes('group_by=model'))).toBe(true)
+      expect(urls.some((u) => u.includes('group_by=call_type'))).toBe(true)
+      expect(urls.some((u) => u.includes('group_by=credential_source'))).toBe(true)
+    })
+  })
+
+  it('shows empty-period recovery actions when filtered result has 0 calls', async () => {
+    mockApiGet.mockImplementation(() =>
+      Promise.resolve(
+        makeUsageResponse({
+          total_calls: 0,
+          total_cost_usd: 0,
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          total_cache_read_tokens: 0,
+          total_cache_write_tokens: 0,
+          total_cache_hit_pct: 0,
+          breakdown: [],
+        }),
+      ),
+    )
+
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('No token usage recorded for the current filters.')).toBeDefined()
+      expect(screen.getByRole('button', { name: 'Show Combined' })).toBeDefined()
+    })
+  })
+
+  it('does not show stale expanded job rows when scope changes while fetch is in flight', async () => {
+    let resolveDetail!: (value: unknown) => void
+    mockApiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/admin/token-usage/job-uuid-1')) {
+        return new Promise((resolve) => {
+          resolveDetail = resolve
+        })
+      }
+      return defaultMockRouter(url)
+    })
+
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Job' }))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('mtv-e2e #42')).toBeDefined())
+
+    // Start expanding job-uuid-1 under Server scope
+    fireEvent.click(within(screen.getByRole('table')).getByText('mtv-e2e #42'))
+    // Switch scope to Users BEFORE the detail request resolves
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Users' }))
+    await waitFor(() => expect(screen.getByText('Usage by User')).toBeDefined())
+
+    // Resolve stale detail response — must be discarded
+    await act(async () => {
+      resolveDetail({
+        job_id: 'job-uuid-1',
+        records: [
+          {
+            call_type: 'peer',
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 0.99,
+            duration_ms: 500,
+          },
+        ],
+      })
+    })
+    expect(within(screen.getByRole('table')).queryByText('Peer Debate')).toBeNull()
+  })
+
+  it('forwards active search to per-job expansion and clears stale panels on fetch failure', async () => {
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('By Call Type')).toBeDefined())
+
+    // Type search query and wait for debounce
+    const searchInput = screen.getByLabelText('Search provider, model, or job')
+    fireEvent.change(searchInput, { target: { value: 'claude' } })
+    await waitFor(() => {
+      expect(mockApiGet.mock.calls.some(([u]) => String(u).includes('search=claude'))).toBe(true)
+    })
+
+    // Switch to group_by=job and expand -> URL must carry search=claude
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Job' }))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('mtv-e2e #42')).toBeDefined())
+    fireEvent.click(within(screen.getByRole('table')).getByText('mtv-e2e #42'))
+    await waitFor(() => {
+      const detailUrl = mockApiGet.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.startsWith('/api/admin/token-usage/job-uuid-1'))
+      expect(detailUrl).toContain('search=claude')
+    })
+
+    // Now fail panel fetches on next scope change -> old Top Jobs / By Call Type must clear
+    mockApiGet.mockImplementation(() => Promise.reject(new Error('network error')))
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Combined' }))
+    await waitFor(() => {
+      expect(screen.queryByText('By Call Type')).toBeNull()
+      expect(screen.queryByText('Top Jobs')).toBeNull()
+    })
+  })
+
+  it('does not show Copied when clipboard API is unavailable', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    })
+
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('By Call Type')).toBeDefined())
+    const copyBtn = screen.getByRole('button', { name: 'Copy By Call Type' })
+    fireEvent.click(copyBtn)
+    expect(copyBtn.textContent).toContain('Copy')
+    expect(copyBtn.textContent).not.toContain('Copied')
+  })
+})
+
+describe('UserTokenUsagePage (user mode)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    sessionStorage.clear()
+    mockApiGet.mockImplementation(defaultMockRouter)
+  })
+
+  it('queries /api/user/token-usage without scope switcher or admin SSE', async () => {
+    render(
+      <MemoryRouter>
+        <UserTokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('My Usage')).toBeDefined()
+      expect(screen.getByText('claude / sonnet')).toBeDefined()
+    })
+
+    const urls = mockApiGet.mock.calls.map(([u]) => String(u))
+    expect(urls.every((u) => u.startsWith('/api/user/token-usage'))).toBe(true)
+    expect(screen.queryByRole('combobox', { name: 'Credential source scope' })).toBeNull()
+    expect(screen.queryByText('By Credential Source')).toBeNull()
+    expect(mockUseSSE).not.toHaveBeenCalled()
+  })
+})

@@ -151,10 +151,17 @@ describe('Sidebar', () => {
     expect(screen.getByTestId('app-sidebar')).toBeDefined()
   })
 
-  it('renders Dashboard and History links for all users', () => {
-    renderSidebar()
-    expect(screen.getByText('Dashboard')).toBeDefined()
-    expect(screen.getByText('History')).toBeDefined()
+  it('renders Dashboard, History, and Usage links for all users', () => {
+    for (const role of ['viewer', 'reviewer', 'operator', 'admin']) {
+      mockAuth.role = role
+      mockAuth.isAdmin = role === 'admin'
+      const { unmount } = renderSidebar()
+      expect(screen.getByText('Dashboard')).toBeDefined()
+      expect(screen.getByText('History')).toBeDefined()
+      const usageLink = screen.getByText('Usage').closest('a')
+      expect(usageLink?.getAttribute('href')).toBe('/usage')
+      unmount()
+    }
   })
 
   it('renders Mentions link for non-viewer users', () => {

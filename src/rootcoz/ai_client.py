@@ -78,6 +78,10 @@ _cold_catalog_attempt: asyncio.Task[list[dict[str, Any]] | None] | None = None
 
 # Only explicitly initiated AI tasks set this; unrelated request tasks never inherit credentials.
 ai_username: ContextVar[str] = ContextVar("ai_username", default="")
+# Immutable users.id bound alongside ai_username so a late-finishing background
+# AI task can never attribute usage to a new account that later reuses the same
+# username after deletion. None for bootstrap admin or unattributed calls.
+ai_user_id: ContextVar[int | None] = ContextVar("ai_user_id", default=None)
 _selected_key_generation: ContextVar[tuple[str, str, str, int] | None] = ContextVar(
     "selected_key_generation", default=None
 )

@@ -6,24 +6,26 @@ import { CONTROL_CLASS } from '@/lib/controlStyles'
 import { cn } from '@/lib/utils'
 import { Calendar, Check } from 'lucide-react'
 
-/** Preset definition — label + days-back (0 = all time). */
+/** Preset definition — label + days-back (`null` = all time, `0` = today). */
 interface Preset {
   label: string
-  days: number
+  days: number | null
 }
 
 const PRESETS: Preset[] = [
+  { label: 'Today', days: 0 },
   { label: 'Last 7 days', days: 7 },
   { label: 'Last 14 days', days: 14 },
   { label: 'Last 30 days', days: 30 },
   { label: 'Last year', days: 365 },
-  { label: 'All time', days: 0 },
+  { label: 'All time', days: null },
 ]
 
+/** Format a Date as a UTC YYYY-MM-DD string matching backend CURRENT_TIMESTAMP storage. */
 function toDateString(d: Date): string {
-  const year = d.getFullYear()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
+  const year = d.getUTCFullYear()
+  const month = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(d.getUTCDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
 }
 
@@ -33,15 +35,15 @@ function todayString(): string {
 
 function daysAgoString(days: number): string {
   const d = new Date()
-  d.setDate(d.getDate() - days)
+  d.setUTCDate(d.getUTCDate() - days)
   return toDateString(d)
 }
 
-/** Format custom date range for button label: "May 1 – May 28" */
+/** Format custom date range for button label: "May 1 – May 28" (UTC calendar day). */
 function formatDateLabel(from: string, to: string): string {
   const fmt = (s: string) => {
-    const d = new Date(s + 'T00:00:00')
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+    const d = new Date(s + 'T00:00:00Z')
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
   }
   if (from && to) return `${fmt(from)} – ${fmt(to)}`
   if (from) return `From ${fmt(from)}`
@@ -61,11 +63,11 @@ export function DateRangePresetFilter({ from, to, onChange }: DateRangePresetFil
 
   /** Determine active preset (if any). */
   const activePreset = useMemo(() => {
-    if (!from && !to) return PRESETS.find(p => p.days === 0) ?? null
+    if (!from && !to) return PRESETS.find(p => p.days === null) ?? null
     const today = todayString()
     if (to && to !== today) return null // Custom end date
     for (const p of PRESETS) {
-      if (p.days === 0) continue
+      if (p.days === null) continue
       if (from === daysAgoString(p.days)) return p
     }
     return null
@@ -76,7 +78,7 @@ export function DateRangePresetFilter({ from, to, onChange }: DateRangePresetFil
     : formatDateLabel(from, to)
 
   function applyPreset(preset: Preset) {
-    if (preset.days === 0) {
+    if (preset.days === null) {
       onChange('', '')
     } else {
       onChange(daysAgoString(preset.days), todayString())

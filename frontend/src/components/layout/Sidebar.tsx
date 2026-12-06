@@ -44,6 +44,7 @@ interface NavItem {
 const USER_NAV_ITEMS: NavItem[] = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/history', label: 'History', icon: Clock },
+  { to: '/usage', label: 'Usage', icon: Coins },
 ]
 
 const MENTIONS_ITEM: NavItem = { to: '/mentions', label: 'Mentions', icon: AtSign }

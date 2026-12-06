@@ -88,6 +88,7 @@ def test_the_device_approval_surfaces_stay_authenticated() -> None:
         "/api/auth/sso/device/approve",
         "/api/auth/sso/device/approve/lookup",
         "/api/user/identities",
+        "/api/user/token-usage",
     ):
         assert not _public(path), f"{path} must require a session"
 
