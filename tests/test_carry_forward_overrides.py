@@ -889,3 +889,422 @@ async def test_startup_migration_backfills_legacy_provenance_and_signatures(
             )
             == 1
         )
+
+
+async def test_carry_forward_is_idempotent_on_same_job_id(
+    setup_test_db: Path,
+) -> None:
+    """Calling carry_forward_user_overrides twice on the same job inserts once."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+    payload = _result_payload(
+        [
+            {
+                "test_name": "t1",
+                "error_signature": "v1_a",
+                "error_signature_v2": "v2_a",
+            }
+        ]
+    )
+
+    first = await storage.carry_forward_user_overrides("job-2", payload)
+    with patch.object(storage.logger, "debug") as mock_debug:
+        second = await storage.carry_forward_user_overrides("job-2", payload)
+
+    assert first == 1
+    assert second == 0
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 1
+    assert rows[0]["classification"] == "PRODUCT BUG"
+    assert rows[0]["is_carried_forward"] == 1
+    assert any(
+        "Skipped %d already-classified failure(s) during carry-forward"
+        in str(call.args[0])
+        and call.args[1] == 1
+        and call.args[2] == "job-2"
+        for call in mock_debug.call_args_list
+    )
+
+
+async def test_carry_forward_preserves_existing_human_primary_override(
+    setup_test_db: Path,
+) -> None:
+    """An existing visible human primary classification on job_id is not overwritten."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+    # Human classifies job-2 directly before a later carry-forward pass (e.g. submit -> analyze).
+    await _seed_direct_override(
+        setup_test_db,
+        "job-2",
+        "t1",
+        classification="INFRASTRUCTURE",
+        username="bob",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+
+    carried = await storage.carry_forward_user_overrides(
+        "job-2",
+        _result_payload(
+            [
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_a",
+                    "error_signature_v2": "v2_a",
+                }
+            ]
+        ),
+    )
+
+    assert carried == 0
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 1
+    assert rows[0]["classification"] == "INFRASTRUCTURE"
+    assert rows[0]["created_by"] == "bob"
+    assert rows[0]["is_carried_forward"] == 0
+
+
+async def test_carry_forward_not_blocked_by_pattern_only_row(
+    setup_test_db: Path,
+) -> None:
+    """A visible pattern-only row (classification='') must not suppress root-cause carry-forward."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+    async with aiosqlite.connect(setup_test_db) as db:
+        await db.execute(
+            "INSERT INTO test_classifications "
+            "(test_name, job_name, parent_job_name, job_id, classification, "
+            "pattern, reason, created_by, visible, child_build_number) "
+            "VALUES ('t1', '', ?, 'job-2', '', 'FLAKY', 'User pattern', 'bob', 1, 0)",
+            (_PARENT_JOB,),
+        )
+        await db.commit()
+
+    carried = await storage.carry_forward_user_overrides(
+        "job-2",
+        _result_payload(
+            [
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_a",
+                    "error_signature_v2": "v2_a",
+                }
+            ]
+        ),
+    )
+
+    assert carried == 1
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 2
+    primary_rows = [r for r in rows if r["classification"]]
+    pattern_rows = [r for r in rows if r["pattern"] == "FLAKY"]
+    assert len(primary_rows) == 1
+    assert primary_rows[0]["classification"] == "PRODUCT BUG"
+    assert primary_rows[0]["is_carried_forward"] == 1
+    assert len(pattern_rows) == 1
+    assert pattern_rows[0]["classification"] == ""
+
+
+async def test_carry_forward_deduplicates_duplicate_failure_entries_in_payload(
+    setup_test_db: Path,
+) -> None:
+    """Duplicate failure entries for the same test key in one payload insert only one row."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+
+    carried = await storage.carry_forward_user_overrides(
+        "job-2",
+        _result_payload(
+            [
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_a",
+                    "error_signature_v2": "v2_a",
+                },
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_a",
+                    "error_signature_v2": "v2_a",
+                },
+            ]
+        ),
+    )
+
+    assert carried == 1
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 1
+    assert rows[0]["classification"] == "PRODUCT BUG"
+    assert rows[0]["is_carried_forward"] == 1
+
+
+async def test_submitted_carried_forward_rows_do_not_skew_reports(
+    setup_test_db: Path,
+) -> None:
+    """Carried-forward rows on a submitted run do not skew report accuracy or overrides."""
+    # Baseline: one analyzed job with two human-reviewed failures (1 overridden, 1 confirmed).
+    await storage.save_result(
+        "job-analyzed",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "analyzed",
+            "failures": [
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_a",
+                    "error_signature_v2": "v2_a",
+                },
+                {
+                    "test_name": "t2",
+                    "error_signature": "v1_b",
+                    "error_signature_v2": "v2_b",
+                },
+            ],
+        },
+    )
+    await _seed_direct_override(
+        setup_test_db,
+        "job-analyzed",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+    await _add_failure_history(
+        setup_test_db,
+        "job-analyzed",
+        "t2",
+        error_signature="v1_b",
+        error_signature_v2="v2_b",
+        classification="CODE ISSUE",
+    )
+    await storage.set_reviewed("job-analyzed", "t1", True, username="alice")
+    await storage.set_reviewed("job-analyzed", "t2", True, username="alice")
+
+    baseline = await storage.get_report_classification_overrides()
+    assert baseline["human_reviewed"] == 2
+    assert baseline["human_ai_accuracy_pct"] == 50.0
+    assert baseline["total"] == 1
+
+    # Add a submitted (ingest-only) run with a matching failure and carry forward.
+    submitted_payload = {
+        "job_name": _PARENT_JOB,
+        "analysis_state": "submitted",
+        "failures": [
+            {
+                "test_name": "t1",
+                "error_signature": "v1_a",
+                "error_signature_v2": "v2_a",
+            }
+        ],
+    }
+    await storage.save_result("job-submitted", "", "completed", submitted_payload)
+    assert (
+        await storage.carry_forward_user_overrides("job-submitted", submitted_payload)
+        == 1
+    )
+    # Even if a human marks the submitted failure reviewed, reports stay unchanged.
+    await storage.set_reviewed("job-submitted", "t1", True, username="alice")
+
+    after = await storage.get_report_classification_overrides()
+    assert after["total"] == baseline["total"]
+    assert after["human_reviewed"] == baseline["human_reviewed"]
+    assert after["auto_reviewed"] == baseline["auto_reviewed"]
+    assert after["human_ai_accuracy_pct"] == baseline["human_ai_accuracy_pct"]
+    assert after["reviewed_groups"] == baseline["reviewed_groups"]
+    assert after["overridden_groups"] == baseline["overridden_groups"]
+    assert after["group_accuracy_pct"] == baseline["group_accuracy_pct"]
+    assert after["details"] == baseline["details"]
+
+
+async def test_carry_forward_fails_closed_on_ambiguous_multi_signature_same_context(
+    setup_test_db: Path,
+) -> None:
+    """Conflicting signatures for the same test context in one run fail closed."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1a",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="sig_A",
+        error_signature_v2="v2_A",
+    )
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1b",
+        "t1",
+        classification="INFRASTRUCTURE",
+        username="bob",
+        error_signature="sig_B",
+        error_signature_v2="v2_B",
+    )
+
+    with patch.object(storage.logger, "debug") as mock_debug:
+        carried = await storage.carry_forward_user_overrides(
+            "job-ambiguous",
+            _result_payload(
+                [
+                    {
+                        "test_name": "t1",
+                        "error_signature": "sig_A",
+                        "error_signature_v2": "v2_A",
+                    },
+                    {
+                        "test_name": "t1",
+                        "error_signature": "sig_B",
+                        "error_signature_v2": "v2_B",
+                    },
+                ]
+            ),
+        )
+
+    assert carried == 0
+    assert await _fetch_tc_rows(setup_test_db, "job-ambiguous", columns="id") == []
+    assert any(
+        "Skipped %d ambiguous multi-signature failure key(s)" in str(call.args[0])
+        and call.args[1] == 1
+        and call.args[2] == "job-ambiguous"
+        for call in mock_debug.call_args_list
+    )
+
+
+async def test_carry_forward_atomic_guard_preserves_concurrent_human_override(
+    setup_test_db: Path,
+) -> None:
+    """A human override committed after the initial snapshot is never shadowed."""
+    from contextlib import asynccontextmanager
+
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+
+    real_connect_db = storage._connect_db
+    injected = False
+
+    @asynccontextmanager
+    async def _racing_connect_db(*args: Any, **kwargs: Any):
+        async with real_connect_db(*args, **kwargs) as db:
+            real_execute = db.execute
+
+            async def _intercepted_execute(sql: str, parameters: Any = ()):
+                nonlocal injected
+                if not injected and sql == "BEGIN IMMEDIATE":
+                    injected = True
+                    # Commit a concurrent human override on a separate connection
+                    # right after the initial snapshot and before the write lock.
+                    async with aiosqlite.connect(setup_test_db) as rival:
+                        await rival.execute(
+                            "INSERT INTO test_classifications "
+                            "(test_name, job_name, parent_job_name, job_id, classification, "
+                            "reason, created_by, visible, child_build_number, "
+                            "error_signature, error_signature_v2, is_carried_forward) "
+                            "VALUES ('t1', '', ?, 'job-2', 'INFRASTRUCTURE', 'User override', "
+                            "'bob', 1, 0, 'v1_a', 'v2_a', 0)",
+                            (_PARENT_JOB,),
+                        )
+                        await rival.commit()
+                return await real_execute(sql, parameters)
+
+            with patch.object(db, "execute", side_effect=_intercepted_execute):
+                yield db
+
+    with patch.object(storage, "_connect_db", side_effect=_racing_connect_db):
+        carried = await storage.carry_forward_user_overrides(
+            "job-2",
+            _result_payload(
+                [
+                    {
+                        "test_name": "t1",
+                        "error_signature": "v1_a",
+                        "error_signature_v2": "v2_a",
+                    }
+                ]
+            ),
+        )
+
+    assert injected is True
+    assert carried == 0
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 1
+    assert rows[0]["classification"] == "INFRASTRUCTURE"
+    assert rows[0]["created_by"] == "bob"
+    assert rows[0]["is_carried_forward"] == 0
+
+
+async def test_carry_forward_matches_second_group_member_legacy_anchor(
+    setup_test_db: Path,
+) -> None:
+    """An older v1-only override matching a non-first v2 group member still carries forward."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_second",
+        error_signature_v2=None,
+    )
+
+    carried = await storage.carry_forward_user_overrides(
+        "job-2",
+        _result_payload(
+            [
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_first",
+                    "error_signature_v2": "v2_shared",
+                },
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_second",
+                    "error_signature_v2": "v2_shared",
+                },
+            ]
+        ),
+    )
+
+    assert carried == 1
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 1
+    assert rows[0]["classification"] == "PRODUCT BUG"
+    assert rows[0]["created_by"] == "alice"
+    assert rows[0]["is_carried_forward"] == 1
+    assert rows[0]["error_signature"] == "v1_second"
+    assert rows[0]["error_signature_v2"] == "v2_shared"
