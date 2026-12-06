@@ -1617,8 +1617,23 @@ def test_process_wide_graft_build_concurrency_cap_across_jobs(tmp_path, monkeypa
     lock = threading.Lock()
     active = 0
     peak = 0
+    active_scans = 0
+    peak_scans = 0
     both_entered = threading.Event()
     calls = 0
+    real_sources = graft._sources
+
+    def counting_sources(repo, deadline=None):
+        nonlocal active_scans, peak_scans
+        with lock:
+            active_scans += 1
+            peak_scans = max(peak_scans, active_scans)
+        try:
+            time.sleep(0.03)
+            return real_sources(repo, deadline)
+        finally:
+            with lock:
+                active_scans -= 1
 
     def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
         nonlocal active, peak, calls
@@ -1636,6 +1651,7 @@ def test_process_wide_graft_build_concurrency_cap_across_jobs(tmp_path, monkeypa
             with lock:
                 active -= 1
 
+    monkeypatch.setattr(graft, "_sources", counting_sources)
     monkeypatch.setattr(graft, "_run", fake_run)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1647,9 +1663,11 @@ def test_process_wide_graft_build_concurrency_cap_across_jobs(tmp_path, monkeypa
     assert both_entered.is_set()
     assert calls == 6
     assert peak == 2
+    assert peak_scans <= 2
     assert all(v["status"] == "indexed" for v in out1.values())
     assert all(v["status"] == "indexed" for v in out2.values())
     assert graft._active_builds == 0
+    assert graft._build_waiters == []
 
 
 def test_post_slot_timeout_is_not_consumed_by_queue_wait(tmp_path, monkeypatch):

@@ -855,64 +855,70 @@ def _index_one(
             return {"status": "failed", "reason": "invalid graph root"}
         if destination.is_symlink():
             return {"status": "failed", "reason": "invalid graph directory"}
-        head = _repo_head(repo, timeout=_remaining_timeout(deadline))
-        manifest = _sources(repo, deadline)
-        if not manifest:
+        # Acquire the process-wide slot before scanning, hashing, or copying
+        # snapshots so concurrent multi-repo jobs cannot contend on disk/CPU
+        # ahead of the gate and trip ``_sources()``'s 30s timeout.
+        with _build_slot(deadline):
+            head = _repo_head(repo, timeout=_remaining_timeout(deadline))
+            manifest = _sources(repo, deadline)
+            if not manifest:
+                if destination.exists():
+                    shutil.rmtree(destination)
+                return {"status": "skipped", "reason": "no eligible files"}
+            if manifest == _manifest(destination):
+                stale_marker = destination / "budget.json"
+                try:
+                    if not stale_marker.is_symlink():
+                        stale_marker.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning(
+                        "graph indexing: could not remove stale marker in %s",
+                        destination,
+                    )
+                return {"status": "unchanged", "files": len(manifest)}
+            if (
+                reserve is not None
+                and (
+                    refusal := reserve(
+                        destination,
+                        _estimated_graph_bytes(repo, manifest, deadline),
+                        head,
+                    )
+                )
+                is not None
+            ):
+                return {"status": "skipped", "reason": refusal}
             if destination.exists():
                 shutil.rmtree(destination)
-            return {"status": "skipped", "reason": "no eligible files"}
-        if manifest == _manifest(destination):
-            stale_marker = destination / "budget.json"
-            try:
-                if not stale_marker.is_symlink():
-                    stale_marker.unlink(missing_ok=True)
-            except OSError:
-                logger.warning(
-                    "graph indexing: could not remove stale marker in %s", destination
-                )
-            return {"status": "unchanged", "files": len(manifest)}
-        if (
-            reserve is not None
-            and (
-                refusal := reserve(
-                    destination, _estimated_graph_bytes(repo, manifest, deadline), head
-                )
-            )
-            is not None
-        ):
-            return {"status": "skipped", "reason": refusal}
-        if destination.exists():
-            shutil.rmtree(destination)
-        building = True
-        snapshot = destination / "snapshot"
-        graph = destination / "graph"
-        snapshot.mkdir(parents=True, mode=0o700)
-        total = 0
-        for path, digest in manifest.items():
-            if deadline is not None:
-                _remaining(deadline)
-            source = _safe_file(repo, _relative(path))
-            if source is None:
-                raise ValueError("source changed")
-            target = snapshot / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            digest_hasher = hashlib.sha256()
-            with (
-                open(source, "rb", opener=_open_nofollow) as src,
-                open(target, "wb") as dst,
-            ):
-                # Streamed, not read whole: a single large tracked binary used to
-                # be loaded into memory here, four repositories at a time.
-                while True:
-                    chunk = src.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    digest_hasher.update(chunk)
-                    dst.write(chunk)
-                    total += len(chunk)
-            if digest_hasher.hexdigest() != digest:
-                raise ValueError("source changed")
-        with _build_slot(deadline):
+            building = True
+            snapshot = destination / "snapshot"
+            graph = destination / "graph"
+            snapshot.mkdir(parents=True, mode=0o700)
+            total = 0
+            for path, digest in manifest.items():
+                if deadline is not None:
+                    _remaining(deadline)
+                source = _safe_file(repo, _relative(path))
+                if source is None:
+                    raise ValueError("source changed")
+                target = snapshot / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                digest_hasher = hashlib.sha256()
+                with (
+                    open(source, "rb", opener=_open_nofollow) as src,
+                    open(target, "wb") as dst,
+                ):
+                    # Streamed, not read whole: a single large tracked binary used to
+                    # be loaded into memory here, four repositories at a time.
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest_hasher.update(chunk)
+                        dst.write(chunk)
+                        total += len(chunk)
+                if digest_hasher.hexdigest() != digest:
+                    raise ValueError("source changed")
             active_build_timeout = graph_build_timeout_seconds()
             try:
                 _run(
@@ -929,34 +935,34 @@ def _index_one(
             except TimeoutError:
                 build_timeout = active_build_timeout
                 raise
-        if not graph.is_dir() or graph.is_symlink():
-            raise _Limit("graph disk limit")
-        if _sources(repo, deadline) != manifest:
-            raise ValueError("source changed")
-        (destination / "manifest.json").write_text(json.dumps(manifest))
-        # The budget is a hard bound, not an admission hint: a build admitted
-        # while under budget can finish over it. Drop this graph rather than
-        # leave the workspace above the limit, and record why so the next run
-        # retries only after the backoff. The check runs even when the clock
-        # fired during the build: an over-budget graph left in place is rejected
-        # by every query and its manifest still reads as current, so it would
-        # never be rebuilt.
-        with workspace_lock(_root(repo.parent)):
-            workspace_used = _workspace_graph_size(_root(repo.parent))
-        budget = max_workspace_graph_bytes()
-        if workspace_used > budget:
-            repo_used = _disk_size(destination, limit=0, reject_symlinks=False)
-            shutil.rmtree(destination, ignore_errors=True)
-            _write_budget_marker(
-                destination,
-                workspace_used,
-                "workspace graph budget",
-                guard_size=False,
-                head=head,
-                long_backoff=repo_used > budget,
-            )
-            return {"status": "skipped", "reason": "workspace graph budget"}
-        return {"status": "indexed", "files": len(manifest), "bytes": total}
+            if not graph.is_dir() or graph.is_symlink():
+                raise _Limit("graph disk limit")
+            if _sources(repo, deadline) != manifest:
+                raise ValueError("source changed")
+            (destination / "manifest.json").write_text(json.dumps(manifest))
+            # The budget is a hard bound, not an admission hint: a build admitted
+            # while under budget can finish over it. Drop this graph rather than
+            # leave the workspace above the limit, and record why so the next run
+            # retries only after the backoff. The check runs even when the clock
+            # fired during the build: an over-budget graph left in place is rejected
+            # by every query and its manifest still reads as current, so it would
+            # never be rebuilt.
+            with workspace_lock(_root(repo.parent)):
+                workspace_used = _workspace_graph_size(_root(repo.parent))
+            budget = max_workspace_graph_bytes()
+            if workspace_used > budget:
+                repo_used = _disk_size(destination, limit=0, reject_symlinks=False)
+                shutil.rmtree(destination, ignore_errors=True)
+                _write_budget_marker(
+                    destination,
+                    workspace_used,
+                    "workspace graph budget",
+                    guard_size=False,
+                    head=head,
+                    long_backoff=repo_used > budget,
+                )
+                return {"status": "skipped", "reason": "workspace graph budget"}
+            return {"status": "indexed", "files": len(manifest), "bytes": total}
     except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
         if _deadline_fired(deadline):
             # The clock ran out, not the repository: a deadline skip is not a
