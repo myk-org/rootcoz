@@ -280,7 +280,7 @@ Direct non-chat callers of `POST /api/chat-issue/propose` and `POST /api/chat-is
 | Method | Path | Min role | Query parameters |
 | --- | --- | --- | --- |
 | GET | `/history/failures` | viewer | `search`, `job_name`, `classification`, `from`, `to`, `limit`, `offset`. `job_name` matches both top-level and child job names, and `search` matches `test_name`, `error_message`, `job_name`, and `child_job_name` (with literal LIKE escaping). The date bounds are named `from` and `to` on the wire, not `date_from`/`date_to` |
-| GET | `/history/test/{test_name}` | viewer | `limit`, `job_name`, `exclude_job_id`. `job_name` matches both top-level and child job names |
+| GET | `/history/test/{test_name}` | viewer | `limit`, `job_name`, `exclude_job_id`. `job_name` matches both top-level and child job names. Incorporates recorded `test_entries` pass and skip runs across completed analyses so `total_runs`, `passes`, `skipped`, `failure_rate`, `first_seen`, `last_seen`, and true `consecutive_failures` streaks are accurate even when `failures == 0`, with legacy build-count fallback for older runs recorded without `test_entries` |
 | GET | `/history/search` | viewer | `signature`, `exclude_job_id` |
 | GET | `/history/stats/{job_name}` | viewer | `exclude_job_id`. `job_name` matches both top-level and child job names |
 | GET | `/history/classifications` | viewer | `test_name`, `classification`, `job_name`, `parent_job_name`, `job_id`. Each returned row includes `error_signature`, `error_signature_v2` (nullable on pre-v2/legacy rows), and boolean `is_carried_forward` (`false` for direct human overrides, `true` for carried-forward copies) |

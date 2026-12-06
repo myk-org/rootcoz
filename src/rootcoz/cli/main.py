@@ -2461,9 +2461,17 @@ def history_test(
         failure_rate = data.get("failure_rate")
         rate_str = f"{failure_rate:.1%}" if failure_rate is not None else "N/A"
         typer.echo(f"Test: {data.get('test_name', '')}")
+        if "total_runs" in data:
+            typer.echo(f"Total runs: {data['total_runs']}")
+        if data.get("passes") is not None:
+            typer.echo(f"Passes: {data['passes']}")
         typer.echo(f"Failures: {data.get('failures', 0)}")
+        if data.get("skipped", 0) > 0:
+            typer.echo(f"Skipped: {data['skipped']}")
         typer.echo(f"Failure rate: {rate_str}")
-        typer.echo(f"Last classification: {data.get('last_classification', 'N/A')}")
+        if "consecutive_failures" in data:
+            typer.echo(f"Consecutive failures: {data['consecutive_failures']}")
+        typer.echo(f"Last classification: {data.get('last_classification') or 'N/A'}")
         runs = data.get("recent_runs", [])
         if runs:
             typer.echo("\nRecent runs:")

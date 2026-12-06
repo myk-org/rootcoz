@@ -19,8 +19,9 @@ You do **not** have bash. Do **not** use curl. Call the HTTP tools listed below 
 For EVERY failed test, call `get_failure_history` with `test_name` BEFORE making any classification.
 
 Examine:
+- `passes`, `skipped`, and `total_runs` — returned from recorded test runs even when `failures == 0`, so you can distinguish a `REGRESSION` (previously passing test that just started failing) from a `NEW` test with no prior runs, and spot `FLAKY` tests with mixed pass/fail runs.
 - `failure_rate` — how often does this test fail?
-- `consecutive_failures` — is this an ongoing issue?
+- `consecutive_failures` — true consecutive failing-build streak (broken by passing builds; skipped runs neither break nor increment the streak).
 - `classifications` — how was it classified before?
 - `comments` — did humans leave notes about this test?
 - `recent_runs` — what happened in recent builds?

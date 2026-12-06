@@ -9363,11 +9363,46 @@ class TestHistoryEndpoints:
         assert data["total_runs"] == 0
         assert data["failures"] == 0
         assert data["passes"] == 0
+        assert data["skipped"] == 0
         assert data["failure_rate"] == 0.0
         assert data["consecutive_failures"] == 0
         assert isinstance(data["recent_runs"], list)
         assert isinstance(data["comments"], list)
         assert isinstance(data["classifications"], dict)
+
+    @pytest.mark.asyncio
+    async def test_get_test_history_pass_only_from_test_entries(
+        self, test_client
+    ) -> None:
+        """GET /history/test/{test_name} surfaces test_entries passes/skips even with 0 failures."""
+        import aiosqlite
+
+        test_name = "tests.api.TestPassOnly.test_green"
+        async with aiosqlite.connect(storage.DB_PATH) as db:
+            for i, status in enumerate(["passed", "passed", "skipped"]):
+                jid = f"api-hist-{i}"
+                await db.execute(
+                    "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                    " VALUES (?, '', 'completed', ?, 'api-job')",
+                    (jid, json.dumps({"job_name": "api-job", "failures": []})),
+                )
+                await db.execute(
+                    "INSERT INTO test_entries"
+                    " (job_id, child_job_name, child_build_number, test_name, duration, status)"
+                    " VALUES (?, '', 0, ?, 1.0, ?)",
+                    (jid, test_name, status),
+                )
+            await db.commit()
+
+        response = test_client.get(f"/history/test/{test_name}")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total_runs"] == 2
+        assert data["passes"] == 2
+        assert data["failures"] == 0
+        assert data["skipped"] == 1
+        assert data["failure_rate"] == 0.0
+        assert data["consecutive_failures"] == 0
 
     def test_history_and_ai_models_require_auth(
         self, mock_settings, temp_db_path: Path
