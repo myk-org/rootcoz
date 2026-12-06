@@ -39,7 +39,7 @@ export function MultiSelectFilter({ label, options, selected, onToggle, onClear,
           )}
         >
           <span>{triggerText}</span>
-          <ChevronDown className="h-3.5 w-3.5 opacity-30" />
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-30" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="p-1">

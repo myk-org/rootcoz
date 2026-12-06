@@ -8,10 +8,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from annotated_types import Ge, Gt, Le, Lt
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
+from pydantic.fields import FieldInfo
 
-from rootcoz import settings_registry, storage
+from rootcoz import main, settings_registry, storage
 from rootcoz import transcripts as sidecar_transcripts
 from rootcoz.auth.sso import PROVIDER_CLASSES
 from rootcoz.auth.sso.base import SSOProvider
@@ -677,3 +680,163 @@ def test_graft_build_settings_specs_and_bounds() -> None:
     for bad_concurrency in (0, -1, 17):
         with pytest.raises(ValidationError):
             Settings(max_concurrent_graft_builds=bad_concurrency)
+
+
+# ---------------------------------------------------------------------------
+# Numeric min/max bounds extraction & validation (#723)
+# ---------------------------------------------------------------------------
+
+
+def test_extract_numeric_bounds_handles_all_operators_and_tightest_precedence() -> None:
+    # Real Settings fields: ge-only, ge+le, gt=0
+    clone_bounds = settings_registry._extract_numeric_bounds(
+        Settings.model_fields["analysis_clone_depth"]
+    )
+    assert clone_bounds.min_val == 1
+    assert clone_bounds.max_val is None
+    assert (clone_bounds.lower_op, clone_bounds.lower_raw) == (">=", 1)
+
+    graph_bounds = settings_registry._extract_numeric_bounds(
+        Settings.model_fields["max_workspace_graph_mb"]
+    )
+    assert graph_bounds.min_val == 16
+    assert graph_bounds.max_val == 1_048_576
+    assert (graph_bounds.lower_op, graph_bounds.lower_raw) == (">=", 16)
+    assert (graph_bounds.upper_op, graph_bounds.upper_raw) == ("<=", 1_048_576)
+
+    clones_bounds = settings_registry._extract_numeric_bounds(
+        Settings.model_fields["max_concurrent_repo_clones"]
+    )
+    assert clones_bounds.min_val == 1
+    assert clones_bounds.max_val is None
+    assert (clones_bounds.lower_op, clones_bounds.lower_raw) == (">", 0)
+
+    # Synthetic Lt and multi-constraint tightest bound resolution
+    lt_field = FieldInfo.from_annotation(int)
+    lt_field.metadata = [Lt(lt=10)]
+    lt_bounds = settings_registry._extract_numeric_bounds(lt_field)
+    assert lt_bounds.min_val is None
+    assert lt_bounds.max_val == 9
+    assert (lt_bounds.upper_op, lt_bounds.upper_raw) == ("<", 10)
+
+    multi_field = FieldInfo.from_annotation(int)
+    multi_field.metadata = [Ge(ge=1), Gt(gt=5), Le(le=20), Lt(lt=10)]
+    multi_bounds = settings_registry._extract_numeric_bounds(multi_field)
+    assert multi_bounds.min_val == 6
+    assert (multi_bounds.lower_op, multi_bounds.lower_raw) == (">", 5)
+    assert multi_bounds.max_val == 9
+    assert (multi_bounds.upper_op, multi_bounds.upper_raw) == ("<", 10)
+
+    # Unbounded field returns all-None bounds
+    unbounded = FieldInfo.from_annotation(int)
+    assert settings_registry._extract_numeric_bounds(unbounded) == (
+        settings_registry._NumericBounds()
+    )
+
+
+def test_get_settings_metadata_emits_integer_bounds_and_omits_when_absent() -> None:
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+
+    assert by_key["analysis_clone_depth"]["min"] == 1
+    assert "max" not in by_key["analysis_clone_depth"]
+
+    assert by_key["max_workspace_graph_mb"]["min"] == 16
+    assert by_key["max_workspace_graph_mb"]["max"] == 1_048_576
+
+    # gt=0 converts to inclusive min=1
+    assert by_key["max_concurrent_repo_clones"]["min"] == 1
+    assert "max" not in by_key["max_concurrent_repo_clones"]
+
+    assert by_key["results_max_rows"]["min"] == 0
+    assert by_key["results_max_rows"]["max"] == 9_223_372_036_854_775_807
+
+    # Non-integer settings never carry min/max
+    for key in ("public_base_url", "wait_for_completion", "ai_provider"):
+        assert "min" not in by_key[key]
+        assert "max" not in by_key[key]
+
+
+def test_get_settings_metadata_omits_bounds_for_unbounded_integer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orig_field = Settings.model_fields["analysis_clone_depth"]
+    unbounded_field = FieldInfo.from_field(
+        orig_field.default, description=orig_field.description
+    )
+    unbounded_field.annotation = orig_field.annotation
+    monkeypatch.setitem(Settings.model_fields, "analysis_clone_depth", unbounded_field)
+
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+    assert by_key["analysis_clone_depth"]["type"] == "integer"
+    assert "min" not in by_key["analysis_clone_depth"]
+    assert "max" not in by_key["analysis_clone_depth"]
+
+
+def test_admin_settings_endpoint_exposes_numeric_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "bounds_admin.db"
+    admin_key = "test-bounds-admin-key"
+    monkeypatch.setattr(storage, "DB_PATH", db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setenv("ADMIN_KEY", admin_key)
+    monkeypatch.setenv("SECURE_COOKIES", "false")
+    clear_db_settings_cache()
+    clear_settings_cache()
+    try:
+        with TestClient(main.app) as client:
+            resp = client.get(
+                "/api/admin/settings",
+                headers={"Authorization": f"Bearer {admin_key}"},
+            )
+    finally:
+        clear_db_settings_cache()
+        clear_settings_cache()
+    assert resp.status_code == 200
+    by_key = {item["key"]: item for item in resp.json()}
+    assert by_key["analysis_clone_depth"]["min"] == 1
+    assert "max" not in by_key["analysis_clone_depth"]
+    assert by_key["max_workspace_graph_mb"]["min"] == 16
+    assert by_key["max_workspace_graph_mb"]["max"] == 1_048_576
+    assert by_key["max_concurrent_repo_clones"]["min"] == 1
+    assert "min" not in by_key["public_base_url"]
+    assert "max" not in by_key["public_base_url"]
+
+
+async def test_validate_settings_updates_uses_shared_bounds_including_lt(
+    registry_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hooks, _ = _recording_hooks()
+
+    # Preserves exact '> 0' wording for Gt(0)
+    gt_errs = await settings_registry.validate_settings_updates(
+        {"max_concurrent_analyses": 0}, hooks=hooks
+    )
+    assert gt_errs == ["max_concurrent_analyses: must be > 0"]
+
+    # Ge and Le bounds
+    ge_errs = await settings_registry.validate_settings_updates(
+        {"analysis_clone_depth": 0}, hooks=hooks
+    )
+    assert ge_errs == ["analysis_clone_depth: must be >= 1"]
+
+    le_errs = await settings_registry.validate_settings_updates(
+        {"max_workspace_graph_mb": 1_048_577}, hooks=hooks
+    )
+    assert le_errs == ["max_workspace_graph_mb: must be <= 1048576"]
+
+    # Synthetic Lt constraint
+    orig_field = Settings.model_fields["analysis_clone_depth"]
+    lt_info = FieldInfo.from_field(orig_field.default, ge=1, lt=10)
+    lt_info.annotation = orig_field.annotation
+    monkeypatch.setitem(Settings.model_fields, "analysis_clone_depth", lt_info)
+
+    lt_errs = await settings_registry.validate_settings_updates(
+        {"analysis_clone_depth": 10}, hooks=hooks
+    )
+    assert lt_errs == ["analysis_clone_depth: must be < 10"]
+
+    ok_errs = await settings_registry.validate_settings_updates(
+        {"analysis_clone_depth": 9}, hooks=hooks
+    )
+    assert ok_errs == []

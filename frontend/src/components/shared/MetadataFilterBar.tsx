@@ -55,7 +55,7 @@ export function MetadataDropdowns({
             selected={selectedMap[f.key]}
             onToggle={toggleHandlers[f.key]}
             onClear={clearHandlers[f.key]}
-            className="w-full sm:w-32"
+            className="w-full sm:w-auto sm:min-w-36 sm:max-w-52"
           />
         ))}
     </>

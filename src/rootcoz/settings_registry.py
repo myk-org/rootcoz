@@ -24,8 +24,10 @@ from types import MappingProxyType
 from typing import Any, get_args
 
 import httpx
+from annotated_types import Ge, Gt, Le, Lt
 from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
+from pydantic.fields import FieldInfo
 from pydantic_core import InitErrorDetails
 
 from rootcoz import ai_client, get_child_logger, storage
@@ -1261,6 +1263,77 @@ def settings_dotenv_values() -> dict[str, str]:
         return {}
 
 
+@dataclass(frozen=True, slots=True)
+class _NumericBounds:
+    """Inclusive integer bounds plus tightest constraint wording from Pydantic metadata."""
+
+    min_val: int | None = None
+    max_val: int | None = None
+    lower_op: str | None = None
+    lower_raw: int | None = None
+    upper_op: str | None = None
+    upper_raw: int | None = None
+
+
+def _extract_numeric_bounds(field_info: FieldInfo) -> _NumericBounds:
+    """Extract tightest inclusive integer bounds from a Pydantic FieldInfo."""
+    min_val: int | None = None
+    max_val: int | None = None
+    lower_op: str | None = None
+    lower_raw: int | None = None
+    upper_op: str | None = None
+    upper_raw: int | None = None
+
+    for meta in field_info.metadata:
+        if (
+            isinstance(meta, Ge)
+            and isinstance(meta.ge, int)
+            and not isinstance(meta.ge, bool)
+        ):
+            if min_val is None or meta.ge > min_val:
+                min_val = meta.ge
+                lower_op = ">="
+                lower_raw = meta.ge
+        elif (
+            isinstance(meta, Gt)
+            and isinstance(meta.gt, int)
+            and not isinstance(meta.gt, bool)
+        ):
+            inc = meta.gt + 1
+            if min_val is None or inc > min_val:
+                min_val = inc
+                lower_op = ">"
+                lower_raw = meta.gt
+        elif (
+            isinstance(meta, Le)
+            and isinstance(meta.le, int)
+            and not isinstance(meta.le, bool)
+        ):
+            if max_val is None or meta.le < max_val:
+                max_val = meta.le
+                upper_op = "<="
+                upper_raw = meta.le
+        elif (
+            isinstance(meta, Lt)
+            and isinstance(meta.lt, int)
+            and not isinstance(meta.lt, bool)
+        ):
+            inc = meta.lt - 1
+            if max_val is None or inc < max_val:
+                max_val = inc
+                upper_op = "<"
+                upper_raw = meta.lt
+
+    return _NumericBounds(
+        min_val=min_val,
+        max_val=max_val,
+        lower_op=lower_op,
+        lower_raw=lower_raw,
+        upper_op=upper_op,
+        upper_raw=upper_raw,
+    )
+
+
 def setting_is_int(key: str) -> bool:
     """True when the Settings field behind ``key`` is integer-typed."""
     annotation = Settings.model_fields[key].annotation
@@ -1376,6 +1449,12 @@ def get_settings_metadata() -> list[dict[str, Any]]:
                 entry["hint"] = spec.hint
             if spec.value_traps is not None:
                 entry["value_traps"] = spec.value_traps
+        if field_type == "integer":
+            bounds = _extract_numeric_bounds(field_info)
+            if bounds.min_val is not None:
+                entry["min"] = bounds.min_val
+            if bounds.max_val is not None:
+                entry["max"] = bounds.max_val
         result.append(entry)
 
     return result
@@ -1852,28 +1931,17 @@ async def validate_settings_updates(
                 if isinstance(value, float) and value.is_integer():
                     value = settings_updates[key] = int(value)
                 int_val = int(value)
-                for meta in field_info.metadata:
-                    if (
-                        hasattr(meta, "gt")
-                        and meta.gt is not None
-                        and int_val <= meta.gt
-                    ):
-                        errors.append(f"{key}: must be > {meta.gt}")
-                        int_error = True
-                    if (
-                        hasattr(meta, "ge")
-                        and meta.ge is not None
-                        and int_val < meta.ge
-                    ):
-                        errors.append(f"{key}: must be >= {meta.ge}")
-                        int_error = True
-                    if (
-                        hasattr(meta, "le")
-                        and meta.le is not None
-                        and int_val > meta.le
-                    ):
-                        errors.append(f"{key}: must be <= {meta.le}")
-                        int_error = True
+                bounds = _extract_numeric_bounds(field_info)
+                if bounds.min_val is not None and int_val < bounds.min_val:
+                    errors.append(
+                        f"{key}: must be {bounds.lower_op} {bounds.lower_raw}"
+                    )
+                    int_error = True
+                if bounds.max_val is not None and int_val > bounds.max_val:
+                    errors.append(
+                        f"{key}: must be {bounds.upper_op} {bounds.upper_raw}"
+                    )
+                    int_error = True
             except ValueError, TypeError:
                 errors.append(f"{key}: must be an integer")
                 int_error = True
