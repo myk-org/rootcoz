@@ -127,6 +127,10 @@ def _seed_children(db_path: Path, job_id: str) -> None:
             (job_id, "t1", "failed"),
         )
         conn.execute(
+            "INSERT INTO result_child_jobs (job_id, child_job_name) VALUES (?, ?)",
+            (job_id, "child-job"),
+        )
+        conn.execute(
             "INSERT INTO tracked_in_links (job_id, test_name, url) VALUES (?, ?, ?)",
             (job_id, "t1", "https://tracker.example.com/1"),
         )
