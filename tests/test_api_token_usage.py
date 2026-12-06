@@ -884,3 +884,113 @@ class TestTokenUsageEnhancements:
         admin_after = client.get("/api/admin/token-usage", cookies=admin_cookies).json()
         assert admin_after["total_calls"] == 3
         assert admin_after["total_cost_usd"] == pytest.approx(1.10)
+
+    def test_mismatched_username_and_user_id_drops_attribution(self, client) -> None:
+        """record_token_usage never attributes a row when username and user_id disagree."""
+        alice_cookies = _register_and_login(client, "alice", role="viewer")
+        bob_cookies = _register_and_login(client, "bob", role="viewer")
+        bob_row = asyncio.run(storage.get_user_by_username("bob"))
+        assert bob_row is not None
+        bob_id = int(bob_row["id"])
+
+        asyncio.run(
+            storage.record_token_usage(
+                job_id="job-mismatch",
+                ai_provider="claude",
+                ai_model="sonnet",
+                call_type="primary",
+                input_tokens=100,
+                output_tokens=50,
+                cost_usd=0.20,
+                credential_source="user",
+                username="alice",
+                user_id=bob_id,
+            )
+        )
+
+        assert (
+            client.get("/api/user/token-usage", cookies=alice_cookies).json()[
+                "total_calls"
+            ]
+            == 0
+        )
+        assert (
+            client.get("/api/user/token-usage", cookies=bob_cookies).json()[
+                "total_calls"
+            ]
+            == 0
+        )
+
+    def test_claiming_submitted_job_preserves_submitter_id_and_records_analyzer_id(
+        self, client
+    ) -> None:
+        """Claiming another user's submitted job never overwrites submitted_by_user_id."""
+        _register_and_login(client, "alice", role="operator")
+        _register_and_login(client, "bob", role="operator")
+        alice_row = asyncio.run(storage.get_user_by_username("alice"))
+        bob_row = asyncio.run(storage.get_user_by_username("bob"))
+        assert alice_row is not None and bob_row is not None
+        alice_id = int(alice_row["id"])
+        bob_id = int(bob_row["id"])
+
+        async def _run():
+            from unittest.mock import AsyncMock
+
+            from rootcoz import main as main_mod
+            from rootcoz.config import get_settings
+            from rootcoz.models import UnifiedAnalyzeRequest
+
+            body = UnifiedAnalyzeRequest(
+                type="raw",
+                name="claim-job",
+                failures=[{"test_name": "t1", "error": "boom"}],
+            )
+            merged = get_settings()
+            # Alice ingests (submit only)
+            with patch.object(
+                main_mod, "_process_ci_source_analysis", new_callable=AsyncMock
+            ):
+                submitted = await main_mod._enqueue_ci_source_analysis(
+                    body=body,
+                    merged=merged,
+                    resolved_peers=None,
+                    display_name="claim-job",
+                    analysis_type="raw",
+                    base_url="http://test",
+                    username="alice",
+                    ingest_only=True,
+                )
+            job_id = submitted["job_id"]
+            # Bob claims the submitted job for analysis
+            with (
+                patch.object(
+                    main_mod,
+                    "_resolve_ai_config_allow_defer",
+                    new_callable=AsyncMock,
+                    return_value=("claude", "sonnet"),
+                ),
+                patch.object(
+                    main_mod, "_process_ci_source_analysis", new_callable=AsyncMock
+                ),
+            ):
+                await main_mod._enqueue_ci_source_analysis(
+                    body=body,
+                    merged=merged,
+                    resolved_peers=None,
+                    display_name="claim-job",
+                    analysis_type="raw",
+                    base_url="http://test",
+                    username="bob",
+                    existing_job_id=job_id,
+                    ingest_only=False,
+                )
+            stored = await storage.get_result(job_id, strip_sensitive=False)
+            assert stored is not None
+            result = stored["result"]
+            params = result["request_params"]
+            assert params["submitted_by"] == "alice"
+            assert params["submitted_by_user_id"] == alice_id
+            assert result["analyzed_by"] == "bob"
+            assert params["analyzed_by_user_id"] == bob_id
+
+        asyncio.run(_run())

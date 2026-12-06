@@ -12456,12 +12456,15 @@ async def record_token_usage(
         stored_user_id: int | None = user_id
         if stored_user_id is not None:
             user_cur = await db.execute(
-                "SELECT 1 FROM users WHERE id = ?", (stored_user_id,)
+                "SELECT username FROM users WHERE id = ?", (stored_user_id,)
             )
-            if await user_cur.fetchone() is None:
+            matched_row = await user_cur.fetchone()
+            if matched_row is None or (
+                stored_username and matched_row["username"] != stored_username
+            ):
                 # The initiating account was deleted while this AI call was in
-                # flight: keep aggregate spend history, drop user attribution so
-                # a later account reusing the username can never inherit it.
+                # flight (or username/user_id disagree): keep aggregate spend
+                # history, drop user attribution so no other account can claim it.
                 stored_username = ""
                 stored_user_id = None
         elif stored_username:

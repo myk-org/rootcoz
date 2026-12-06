@@ -2532,7 +2532,17 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
             )
             continue
 
-        resumed_username = result_data.get("request_params", {}).get("submitted_by", "")
+        analyzed_by = str(result_data.get("analyzed_by") or "").strip()
+        stored_params = result_data.get("request_params", {})
+        if analyzed_by:
+            resumed_username = analyzed_by
+            resumed_user_id_raw = stored_params.get("analyzed_by_user_id")
+        else:
+            resumed_username = stored_params.get("submitted_by", "")
+            resumed_user_id_raw = stored_params.get("submitted_by_user_id")
+        resumed_user_id = (
+            resumed_user_id_raw if isinstance(resumed_user_id_raw, int) else None
+        )
         if not resumed_username:
             logger.warning(
                 "Resumed job %s has no submitted_by in stored params "
@@ -2553,6 +2563,7 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
             ai_provider, ai_model = "", ""
         else:
             token = ai_username.set(resumed_username)
+            uid_token = ai_user_id.set(resumed_user_id)
             try:
                 ai_provider, ai_model = await _resolve_ai_config_allow_defer(
                     body, merged
@@ -2574,6 +2585,7 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
                 )
                 continue
             finally:
+                ai_user_id.reset(uid_token)
                 ai_username.reset(token)
         tests_repo_url_raw = resolve_tests_repo_url(body, merged)
         tests_repo_url, tests_repo_ref = safe_parse_repo_ref(tests_repo_url_raw)
@@ -2597,12 +2609,6 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
             or ""
         )
 
-        resumed_user_id_raw = result_data.get("request_params", {}).get(
-            "submitted_by_user_id"
-        )
-        resumed_user_id = (
-            resumed_user_id_raw if isinstance(resumed_user_id_raw, int) else None
-        )
         task = _spawn_background(
             _process_ci_source_analysis(
                 job_id=job["job_id"],
@@ -6146,19 +6152,23 @@ async def _enqueue_ci_source_analysis(
         if isinstance(prior_raw, dict):
             prior = prior_raw
     prior_submitted = ""
+    prior_submitted_user_id: int | None = None
     if prior:
-        prior_submitted = str(
-            (prior.get("request_params") or {}).get("submitted_by") or ""
-        ).strip()
+        prior_params = prior.get("request_params") or {}
+        prior_submitted = str(prior_params.get("submitted_by") or "").strip()
+        raw_prior_uid = prior_params.get("submitted_by_user_id")
+        if isinstance(raw_prior_uid, int):
+            prior_submitted_user_id = raw_prior_uid
     submitter = prior_submitted or username
     resolved_enqueue_user_id = ai_user_id.get()
     if resolved_enqueue_user_id is None:
         resolved_enqueue_user_id = await _resolve_user_id_safe(username)
+    submitter_user_id = (
+        prior_submitted_user_id if prior_submitted else resolved_enqueue_user_id
+    )
     initial_result["request_params"]["submitted_by"] = submitter
-    if resolved_enqueue_user_id is not None:
-        initial_result["request_params"]["submitted_by_user_id"] = (
-            resolved_enqueue_user_id
-        )
+    if submitter_user_id is not None:
+        initial_result["request_params"]["submitted_by_user_id"] = submitter_user_id
     _stamp_reanalysis_metadata(
         initial_result["request_params"],
         reanalyzed_from_job_id,
@@ -6173,6 +6183,10 @@ async def _enqueue_ci_source_analysis(
     elif existing_job_id:
         initial_result["analyzed_by"] = username
         initial_result["analyzed_at"] = datetime.now(UTC).isoformat()
+        if resolved_enqueue_user_id is not None:
+            initial_result["request_params"]["analyzed_by_user_id"] = (
+                resolved_enqueue_user_id
+            )
     initial_status = source_cls.initial_status(body, persist_merged)
     # Prefer a known build URL at enqueue time (e.g. Jenkins waiting jobs).
     initial_build_url = source_cls.pre_enqueue_build_url(body, persist_merged)
