@@ -1349,11 +1349,17 @@ class TestChildJobHistory:
             indexes = {row[0] for row in await cursor.fetchall()}
             assert "idx_fh_child_job_name" in indexes
             assert "idx_test_entries_child_job" in indexes
+            assert "idx_result_child_jobs_name" in indexes
 
             # Seed realistic rows so SQLite's planner uses indexes after ANALYZE
             for i in range(50):
                 jid = f"plan-{i}"
                 await self._insert_build(db, jid, f"parent-{i % 5}", build_number=i + 1)
+                await db.execute(
+                    "INSERT INTO result_child_jobs (job_id, child_job_name)"
+                    " VALUES (?, ?)",
+                    (jid, f"child-{i % 10}"),
+                )
                 await self._insert_test_entry(
                     db,
                     jid,
@@ -1385,6 +1391,9 @@ class TestChildJobHistory:
         assert union_plans, f"Expected 3-branch UNION query in plans: {plans}"
         union_plan = union_plans[0]
         assert any("idx_results_job_name" in step for step in union_plan), union_plan
+        assert any("idx_result_child_jobs_name" in step for step in union_plan), (
+            union_plan
+        )
         assert any("idx_test_entries_child_job" in step for step in union_plan), (
             union_plan
         )
@@ -1398,6 +1407,193 @@ class TestChildJobHistory:
             f"Expected get_test_history failure count query in plans: {plans}"
         )
         assert not any("SCAN fh" in step for step in fh_plans[0]), fh_plans[0]
+
+    async def test_child_job_indexes_deferred_on_non_empty_upgrade(self, setup_test_db):
+        """Non-empty upgraded DBs defer child-job index builds to backfill_results_denorm()."""
+        import aiosqlite
+
+        expected = {
+            "idx_fh_child_job_name",
+            "idx_test_entries_child_job",
+            "idx_test_entries_name_job_status",
+        }
+
+        async def _present() -> set[str]:
+            async with aiosqlite.connect(setup_test_db) as db:
+                placeholders = ", ".join("?" * len(expected))
+                rows = await (
+                    await db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                        f" AND name IN ({placeholders})",
+                        tuple(expected),
+                    )
+                ).fetchall()
+                return {row[0] for row in rows}
+
+        # Fresh empty DB created them eagerly in init_db().
+        assert await _present() == expected
+
+        # Seed rows into both tables and drop both indexes to simulate an upgraded DB.
+        async with aiosqlite.connect(setup_test_db) as db:
+            await self._insert_build(db, "upg-1", "parent-upg", build_number=1)
+            await self._insert_test_entry(
+                db,
+                "upg-1",
+                "tests.t",
+                "passed",
+                child_job_name="child-upg",
+                child_build_number=1,
+            )
+            await self._insert_failure(
+                db,
+                "upg-1",
+                "parent-upg",
+                "tests.t",
+                child_job_name="child-upg",
+                child_build_number=1,
+            )
+            for idx in expected:
+                await db.execute(f"DROP INDEX {idx}")
+            await db.commit()
+        assert await _present() == set()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # init_db() must NOT synchronously build indexes on non-empty tables.
+            await storage.init_db()
+            assert await _present() == set()
+
+            # Background backfill creates them.
+            await storage.backfill_results_denorm()
+            assert await _present() == expected
+
+    async def test_child_build_without_test_entries_or_failures_is_counted(
+        self, setup_test_db
+    ):
+        """Completed child analyses with 0 test_entries and 0 failures still count."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # Build 1: failing child with failure_history row
+            await storage.save_result(
+                "rcj-1",
+                status="completed",
+                result={
+                    "job_name": "parent-rcj",
+                    "build_number": 1,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "mid-pipeline",
+                            "build_number": 10,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-child",
+                                    "build_number": 100,
+                                    "failures": [
+                                        {
+                                            "test_name": "tests.leaf.test_one",
+                                            "error": "boom",
+                                            "error_signature": "sig-leaf",
+                                            "analysis": {
+                                                "classification": "PRODUCT BUG"
+                                            },
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            saved_build_1 = await storage.get_result("rcj-1")
+            assert saved_build_1 is not None
+            await storage.populate_failure_history("rcj-1", saved_build_1["result"])
+
+            # Build 2: passing/empty child analysis (0 test_entries, 0 failures)
+            await storage.save_result(
+                "rcj-2",
+                status="completed",
+                result={
+                    "job_name": "parent-rcj",
+                    "build_number": 2,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "mid-pipeline",
+                            "build_number": 11,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-child",
+                                    "build_number": 101,
+                                    "failures": [],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+
+            # Intermediate pipeline child (no direct failures, no own test_entries)
+            mid_stats = await storage.get_job_stats("mid-pipeline")
+            assert mid_stats["total_builds_analyzed"] == 2
+            assert mid_stats["builds_with_failures"] == 0
+
+            # Leaf child (1 failing build + 1 zero-entry zero-failure build)
+            leaf_stats = await storage.get_job_stats("leaf-child")
+            assert leaf_stats["total_builds_analyzed"] == 2
+            assert leaf_stats["builds_with_failures"] == 1
+            assert leaf_stats["overall_failure_rate"] == 0.5
+
+            leaf_hist = await storage.get_test_history(
+                "tests.leaf.test_one", job_name="leaf-child"
+            )
+            assert leaf_hist["total_runs"] == 2
+            assert leaf_hist["failures"] == 1
+            assert leaf_hist["passes"] == 1
+
+    async def test_backfill_result_child_jobs_on_upgrade(self, setup_test_db):
+        """Upgraded completed results with child_job_analyses are backfilled in background."""
+        import aiosqlite
+
+        async with aiosqlite.connect(setup_test_db) as db:
+            # Simulate pre-upgrade row inserted directly (not in result_child_jobs,
+            # no test_entries, no failure_history) and remove migration marker.
+            await db.execute(
+                "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                " VALUES ('pre-upg-1', '', 'completed', ?, 'parent-pre')",
+                (
+                    json.dumps(
+                        {
+                            "job_name": "parent-pre",
+                            "build_number": 1,
+                            "failures": [],
+                            "child_job_analyses": [
+                                {
+                                    "job_name": "pre-upg-child",
+                                    "build_number": 7,
+                                    "failures": [],
+                                }
+                            ],
+                        }
+                    ),
+                ),
+            )
+            await db.execute(
+                "DELETE FROM _migrations_applied WHERE key = ?",
+                (storage._RESULT_CHILD_JOBS_BACKFILL_KEY,),
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # Before background backfill: not yet in result_child_jobs
+            before = await storage.get_job_stats("pre-upg-child")
+            assert before["total_builds_analyzed"] == 0
+
+            await storage.backfill_results_denorm()
+
+            after = await storage.get_job_stats("pre-upg-child")
+            assert after["total_builds_analyzed"] == 1
+            assert after["builds_with_failures"] == 0
 
 
 class TestTestEntriesHistory:
