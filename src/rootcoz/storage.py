@@ -1409,6 +1409,11 @@ def _extract_child_job_rows(
             # readable rows converge and are never rescanned.
             _note_unreadable_result(job_id, exc)
             continue
+        if payload is None:
+            # Malformed or non-dict JSON must stay pending so a later repair
+            # (even by an older writer) is still synced and existing mappings
+            # are not cleared.
+            continue
         parsed.append(
             (row["rid"], job_id, raw_payload, _extract_child_job_names(payload))
         )
@@ -1457,15 +1462,7 @@ async def _backfill_result_child_jobs(
             )
             if cas.rowcount != 1:
                 continue
-            await db.execute(
-                "DELETE FROM result_child_jobs WHERE job_id = ?", (job_id,)
-            )
-            if child_names:
-                await db.executemany(
-                    "INSERT OR IGNORE INTO result_child_jobs (job_id, child_job_name)"
-                    " VALUES (?, ?)",
-                    [(job_id, name) for name in child_names],
-                )
+            await _replace_result_child_jobs(db, job_id, child_names)
             page_synced += 1
         if not _sweep_path_still_pinned(sweep):
             await db.rollback()
@@ -5885,6 +5882,21 @@ def _extract_child_job_names(result_data: dict[str, Any] | None) -> list[str]:
     )
 
 
+async def _replace_result_child_jobs(
+    db: aiosqlite.Connection,
+    job_id: str,
+    child_names: Sequence[str],
+) -> None:
+    """Replace the ``result_child_jobs`` mapping rows for *job_id*."""
+    await db.execute("DELETE FROM result_child_jobs WHERE job_id = ?", (job_id,))
+    if child_names:
+        await db.executemany(
+            "INSERT OR IGNORE INTO result_child_jobs (job_id, child_job_name)"
+            " VALUES (?, ?)",
+            [(job_id, name) for name in child_names],
+        )
+
+
 async def _sync_result_child_jobs(
     db: aiosqlite.Connection,
     job_id: str,
@@ -5909,14 +5921,7 @@ async def _sync_result_child_jobs(
                 (job_id,),
             )
         return
-    child_names = _extract_child_job_names(result)
-    await db.execute("DELETE FROM result_child_jobs WHERE job_id = ?", (job_id,))
-    if child_names:
-        await db.executemany(
-            "INSERT OR IGNORE INTO result_child_jobs (job_id, child_job_name)"
-            " VALUES (?, ?)",
-            [(job_id, name) for name in child_names],
-        )
+    await _replace_result_child_jobs(db, job_id, _extract_child_job_names(result))
     if mark_synced is None:
         await db.execute(
             "UPDATE results"

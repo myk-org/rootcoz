@@ -1761,6 +1761,58 @@ class TestChildJobHistory:
             assert stats["total_builds_analyzed"] == 2
             assert stats["builds_with_failures"] == 0
 
+    async def test_backfill_result_child_jobs_malformed_json_stays_pending_until_repaired(
+        self, setup_test_db
+    ):
+        """Malformed/non-dict JSON stays pending so later repair still restores child history."""
+        import aiosqlite
+
+        async with aiosqlite.connect(setup_test_db) as db:
+            await db.execute(
+                "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                " VALUES ('malformed-1', '', 'completed', '{broken json', 'parent-m')"
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.backfill_results_denorm()
+
+            async with aiosqlite.connect(setup_test_db) as db:
+                row = await (
+                    await db.execute(
+                        "SELECT child_jobs_synced FROM results WHERE job_id = 'malformed-1'"
+                    )
+                ).fetchone()
+                assert row is not None and row[0] == 0
+
+                # Older writer repairs result_json without touching child_jobs_synced.
+                await db.execute(
+                    "UPDATE results SET result_json = ? WHERE job_id = 'malformed-1'",
+                    (
+                        json.dumps(
+                            {
+                                "job_name": "parent-m",
+                                "build_number": 1,
+                                "failures": [],
+                                "child_job_analyses": [
+                                    {
+                                        "job_name": "repaired-child",
+                                        "build_number": 1,
+                                        "failures": [],
+                                    }
+                                ],
+                            }
+                        ),
+                    ),
+                )
+                await db.commit()
+
+            await storage.backfill_results_denorm()
+
+            stats = await storage.get_job_stats("repaired-child")
+            assert stats["total_builds_analyzed"] == 1
+            assert stats["builds_with_failures"] == 0
+
 
 class TestClassifySourceSpoofing:
     """Regression tests for POST /history/classify source='ai' spoofing (#618)."""
