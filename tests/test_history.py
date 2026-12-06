@@ -1416,6 +1416,7 @@ class TestChildJobHistory:
             "idx_fh_child_job_name",
             "idx_test_entries_child_job",
             "idx_test_entries_name_job_status",
+            "idx_results_child_jobs_pending",
         }
 
         async def _present() -> set[str]:
@@ -1556,8 +1557,8 @@ class TestChildJobHistory:
         import aiosqlite
 
         async with aiosqlite.connect(setup_test_db) as db:
-            # Simulate pre-upgrade row inserted directly (not in result_child_jobs,
-            # no test_entries, no failure_history) and remove migration marker.
+            # Simulate pre-upgrade row inserted directly (child_jobs_synced=0,
+            # not in result_child_jobs, no test_entries, no failure_history).
             await db.execute(
                 "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
                 " VALUES ('pre-upg-1', '', 'completed', ?, 'parent-pre')",
@@ -1578,10 +1579,6 @@ class TestChildJobHistory:
                     ),
                 ),
             )
-            await db.execute(
-                "DELETE FROM _migrations_applied WHERE key = ?",
-                (storage._RESULT_CHILD_JOBS_BACKFILL_KEY,),
-            )
             await db.commit()
 
         with patch.object(storage, "DB_PATH", setup_test_db):
@@ -1594,6 +1591,249 @@ class TestChildJobHistory:
             after = await storage.get_job_stats("pre-upg-child")
             assert after["total_builds_analyzed"] == 1
             assert after["builds_with_failures"] == 0
+
+    async def test_backfill_result_child_jobs_unreadable_row_does_not_rescan_readable_rows(
+        self, setup_test_db
+    ):
+        """One unreadable payload must not force subsequent sweeps to rescan readable rows."""
+        import aiosqlite
+
+        async with aiosqlite.connect(setup_test_db) as db:
+            await db.execute(
+                "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                " VALUES ('bad-row', '', 'completed', ?, 'parent-bad')",
+                (b"\x28\xb5\x2f\xfd" + b"garbage",),
+            )
+            for idx in (1, 2):
+                await db.execute(
+                    "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                    " VALUES (?, '', 'completed', ?, 'parent-good')",
+                    (
+                        f"good-row-{idx}",
+                        json.dumps(
+                            {
+                                "job_name": "parent-good",
+                                "build_number": idx,
+                                "failures": [],
+                                "child_job_analyses": [
+                                    {
+                                        "job_name": "good-child",
+                                        "build_number": idx,
+                                        "failures": [],
+                                    }
+                                ],
+                            }
+                        ),
+                    ),
+                )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.backfill_results_denorm()
+
+            stats = await storage.get_job_stats("good-child")
+            assert stats["total_builds_analyzed"] == 2
+
+            # Second sweep must visit ONLY the unreadable row, not the 2 synced rows.
+            seen_job_ids: list[str] = []
+            orig_extract = storage._extract_child_job_rows
+
+            def _spy_extract(rows):
+                seen_job_ids.extend(r["job_id"] for r in rows)
+                return orig_extract(rows)
+
+            with patch.object(storage, "_extract_child_job_rows", _spy_extract):
+                await storage.backfill_results_denorm()
+
+            assert seen_job_ids == ["bad-row"]
+
+    async def test_backfill_result_child_jobs_concurrent_edit_does_not_write_stale_child(
+        self, setup_test_db
+    ):
+        """A live writer beating the backfill CAS prevents stale child names from landing."""
+        import aiosqlite
+
+        async with aiosqlite.connect(setup_test_db) as db:
+            await db.execute(
+                "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                " VALUES ('race-1', '', 'completed', ?, 'parent-race')",
+                (
+                    json.dumps(
+                        {
+                            "job_name": "parent-race",
+                            "build_number": 1,
+                            "failures": [],
+                            "child_job_analyses": [
+                                {
+                                    "job_name": "stale-child",
+                                    "build_number": 1,
+                                    "failures": [],
+                                }
+                            ],
+                        }
+                    ),
+                ),
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            orig_to_thread = storage.asyncio.to_thread
+            raced = False
+
+            async def _racy_to_thread(fn, *args, **kwargs):
+                nonlocal raced
+                res = await orig_to_thread(fn, *args, **kwargs)
+                if fn is storage._extract_child_job_rows and not raced:
+                    raced = True
+                    # Simulate a live writer replacing the child analysis while
+                    # the backfill was parsing the page off the event loop.
+                    await storage.save_result(
+                        "race-1",
+                        status="completed",
+                        result={
+                            "job_name": "parent-race",
+                            "build_number": 1,
+                            "failures": [],
+                            "child_job_analyses": [
+                                {
+                                    "job_name": "live-child",
+                                    "build_number": 2,
+                                    "failures": [],
+                                }
+                            ],
+                        },
+                    )
+                return res
+
+            with patch.object(storage.asyncio, "to_thread", _racy_to_thread):
+                await storage.backfill_results_denorm()
+
+            assert raced
+            assert (await storage.get_job_stats("live-child"))[
+                "total_builds_analyzed"
+            ] == 1
+            assert (await storage.get_job_stats("stale-child"))[
+                "total_builds_analyzed"
+            ] == 0
+
+    async def test_backfill_result_child_jobs_picks_up_older_mixed_version_writer(
+        self, setup_test_db
+    ):
+        """Mixed-version older writers inserting/completing rows are still backfilled."""
+        import aiosqlite
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # Initial boot sweep on empty DB must NOT permanently disable future sweeps.
+            await storage.backfill_results_denorm()
+
+            # 1) New writer saves a running row; older writer completes it without
+            #    updating result_child_jobs or child_jobs_synced.
+            await storage.save_result(
+                "mixed-run",
+                status="running",
+                result={"job_name": "parent-mixed", "failures": []},
+            )
+            async with aiosqlite.connect(setup_test_db) as db:
+                await db.execute(
+                    "UPDATE results SET status = 'completed', result_json = ?"
+                    " WHERE job_id = 'mixed-run'",
+                    (
+                        json.dumps(
+                            {
+                                "job_name": "parent-mixed",
+                                "build_number": 1,
+                                "failures": [],
+                                "child_job_analyses": [
+                                    {
+                                        "job_name": "mixed-child",
+                                        "build_number": 1,
+                                        "failures": [],
+                                    }
+                                ],
+                            }
+                        ),
+                    ),
+                )
+                # 2) Older writer inserts a brand-new completed row directly.
+                await db.execute(
+                    "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                    " VALUES ('mixed-ins', '', 'completed', ?, 'parent-mixed')",
+                    (
+                        json.dumps(
+                            {
+                                "job_name": "parent-mixed",
+                                "build_number": 2,
+                                "failures": [],
+                                "child_job_analyses": [
+                                    {
+                                        "job_name": "mixed-child",
+                                        "build_number": 2,
+                                        "failures": [],
+                                    }
+                                ],
+                            }
+                        ),
+                    ),
+                )
+                await db.commit()
+
+            await storage.backfill_results_denorm()
+
+            stats = await storage.get_job_stats("mixed-child")
+            assert stats["total_builds_analyzed"] == 2
+            assert stats["builds_with_failures"] == 0
+
+    async def test_backfill_result_child_jobs_malformed_json_stays_pending_until_repaired(
+        self, setup_test_db
+    ):
+        """Malformed/non-dict JSON stays pending so later repair still restores child history."""
+        import aiosqlite
+
+        async with aiosqlite.connect(setup_test_db) as db:
+            await db.execute(
+                "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                " VALUES ('malformed-1', '', 'completed', '{broken json', 'parent-m')"
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await storage.backfill_results_denorm()
+
+            async with aiosqlite.connect(setup_test_db) as db:
+                row = await (
+                    await db.execute(
+                        "SELECT child_jobs_synced FROM results WHERE job_id = 'malformed-1'"
+                    )
+                ).fetchone()
+                assert row is not None and row[0] == 0
+
+                # Older writer repairs result_json without touching child_jobs_synced.
+                await db.execute(
+                    "UPDATE results SET result_json = ? WHERE job_id = 'malformed-1'",
+                    (
+                        json.dumps(
+                            {
+                                "job_name": "parent-m",
+                                "build_number": 1,
+                                "failures": [],
+                                "child_job_analyses": [
+                                    {
+                                        "job_name": "repaired-child",
+                                        "build_number": 1,
+                                        "failures": [],
+                                    }
+                                ],
+                            }
+                        ),
+                    ),
+                )
+                await db.commit()
+
+            await storage.backfill_results_denorm()
+
+            stats = await storage.get_job_stats("repaired-child")
+            assert stats["total_builds_analyzed"] == 1
+            assert stats["builds_with_failures"] == 0
 
 
 class TestTestEntriesHistory:

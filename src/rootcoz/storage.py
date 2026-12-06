@@ -1335,12 +1335,21 @@ _TEST_ENTRIES_NAME_JOB_STATUS_INDEX: tuple[str, str] = (
         " ON test_entries (test_name, job_id, status, child_job_name)"
     ),
 )
+_RESULTS_CHILD_JOBS_PENDING_INDEX: tuple[str, str] = (
+    "idx_results_child_jobs_pending",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_results_child_jobs_pending"
+        " ON results (child_jobs_synced)"
+        " WHERE status = 'completed' AND result_json IS NOT NULL"
+        " AND child_jobs_synced = 0"
+    ),
+)
 _CHILD_JOB_INDEXES: tuple[tuple[str, str], ...] = (
     _FH_CHILD_JOB_INDEX,
     _TEST_ENTRIES_CHILD_JOB_INDEX,
     _TEST_ENTRIES_NAME_JOB_STATUS_INDEX,
+    _RESULTS_CHILD_JOBS_PENDING_INDEX,
 )
-_RESULT_CHILD_JOBS_BACKFILL_KEY = "backfill_result_child_jobs_v1"
 
 
 async def _ensure_deferred_indexes(
@@ -1395,41 +1404,54 @@ async def _ensure_child_job_indexes(
 
 def _extract_child_job_rows(
     rows: Sequence[aiosqlite.Row],
-) -> tuple[list[tuple[str, str]], list[str]]:
-    """Parse stored payloads off the event loop and collect ``result_child_jobs`` pairs."""
-    pairs: list[tuple[str, str]] = []
-    unreadable: list[str] = []
+) -> list[tuple[int, str, Any, list[str]]]:
+    """Parse stored payloads off the event loop for ``result_child_jobs`` sync."""
+    parsed: list[tuple[int, str, Any, list[str]]] = []
     for row in rows:
         job_id = row["job_id"]
+        raw_payload = row["result_json"]
         try:
-            payload = parse_result_json(row["result_json"], job_id=job_id)
-        except UnreadableResultJson:
-            unreadable.append(job_id)
+            payload = parse_result_json(raw_payload, job_id=job_id)
+        except UnreadableResultJson as exc:
+            # Leave only this row pending (child_jobs_synced = 0) so other
+            # readable rows converge and are never rescanned.
+            _note_unreadable_result(job_id, exc)
             continue
-        for child_name in _extract_child_job_names(payload):
-            pairs.append((job_id, child_name))
-    return pairs, unreadable
+        if payload is None:
+            # Malformed or non-dict JSON must stay pending so a later repair
+            # (even by an older writer) is still synced and existing mappings
+            # are not cleared.
+            continue
+        parsed.append(
+            (row["rid"], job_id, raw_payload, _extract_child_job_names(payload))
+        )
+    return parsed
 
 
 async def _backfill_result_child_jobs(
     sweep: _SweepDb,
     batch_size: int = 200,
 ) -> int:
-    """One-time background backfill of ``result_child_jobs`` from completed results.
+    """Background per-row backfill of ``result_child_jobs`` from completed results.
 
-    Reads ``results`` keyset-paged without modifying any ``results`` row and
-    parses payloads off the event loop so startup and ``/health`` never stall.
+    Gated per row via ``results.child_jobs_synced = 0`` (indexed by
+    ``idx_results_child_jobs_pending``) with a ``result_json`` compare-and-swap:
+    - Readable rows are marked ``child_jobs_synced = 1`` per page, so one
+      unreadable payload never forces repeat scans of readable rows.
+    - Concurrent live writes that replace ``result_json`` win the CAS, so
+      backfill never inserts stale child names over newer edits.
+    - No global completion marker is set, so rows written by older
+      mixed-version writers (default ``child_jobs_synced = 0``) are picked up
+      on subsequent sweeps.
     """
     db = sweep.db
-    if await _migration_applied(db, _RESULT_CHILD_JOBS_BACKFILL_KEY):
-        return 0
     rowid = 0
-    inserted = 0
-    had_unreadable = False
+    synced = 0
     while True:
         cursor = await db.execute(
             "SELECT rowid AS rid, job_id, result_json FROM results"
-            " WHERE rowid > ? AND status = 'completed' AND result_json IS NOT NULL"
+            " WHERE rowid > ? AND status = 'completed'"
+            " AND result_json IS NOT NULL AND child_jobs_synced = 0"
             " ORDER BY rowid LIMIT ?",
             (rowid, batch_size),
         )
@@ -1437,34 +1459,31 @@ async def _backfill_result_child_jobs(
         if not rows:
             break
         rowid = rows[-1]["rid"]
-        pairs, unreadable = await asyncio.to_thread(_extract_child_job_rows, rows)
-        if unreadable:
-            had_unreadable = True
-        if pairs:
-            await db.executemany(
-                "INSERT OR IGNORE INTO result_child_jobs (job_id, child_job_name)"
-                " VALUES (?, ?)",
-                pairs,
+        parsed = await asyncio.to_thread(_extract_child_job_rows, rows)
+        page_synced = 0
+        for rid, job_id, raw_payload, child_names in parsed:
+            cas = await db.execute(
+                "UPDATE results SET child_jobs_synced = 1"
+                " WHERE rowid = ? AND status = 'completed'"
+                " AND child_jobs_synced = 0 AND result_json = ?",
+                (rid, raw_payload),
             )
+            if cas.rowcount != 1:
+                continue
+            await _replace_result_child_jobs(db, job_id, child_names)
+            page_synced += 1
         if not _sweep_path_still_pinned(sweep):
             await db.rollback()
             sweep.moved = True
-            return inserted
+            return synced
         await db.commit()
-        inserted += len(pairs)
-    if not sweep.moved and not had_unreadable:
-        await _mark_migration_applied(db, _RESULT_CHILD_JOBS_BACKFILL_KEY)
-        if not _sweep_path_still_pinned(sweep):
-            await db.rollback()
-            sweep.moved = True
-            return inserted
-        await db.commit()
-    if inserted:
+        synced += page_synced
+    if synced:
         logger.info(
-            "Migration: backfilled %d result_child_jobs row(s) from completed results",
-            inserted,
+            "Migration: synced result_child_jobs for %d completed result(s)",
+            synced,
         )
-    return inserted
+    return synced
 
 
 # One-shot: the plain-column index replaced an expression index of the same
@@ -2196,7 +2215,8 @@ async def init_db() -> None:
                 graft_estimated_tokens_saved INTEGER NOT NULL DEFAULT 0,
                 failure_count INTEGER NOT NULL DEFAULT 0,
                 passed_count INTEGER NOT NULL DEFAULT 0,
-                denorm_version INTEGER NOT NULL DEFAULT 0
+                denorm_version INTEGER NOT NULL DEFAULT 0,
+                child_jobs_synced INTEGER NOT NULL DEFAULT 0
             )
         """)
         await db.execute("""
@@ -2404,6 +2424,9 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "results", "denorm_version", "INTEGER NOT NULL DEFAULT 0"
         )
+        await _migrate_add_column(
+            db, "results", "child_jobs_synced", "INTEGER NOT NULL DEFAULT 0"
+        )
 
         # Schema only, never a row rewrite: init_db must stay fast enough for the
         # startup probe. The columns are derived by backfill_results_denorm in the
@@ -2432,7 +2455,7 @@ async def init_db() -> None:
             await (await db.execute("SELECT 1 FROM results LIMIT 1")).fetchone()
         ) is None:
             await _ensure_test_count_indexes(db)
-            await _mark_migration_applied(db, _RESULT_CHILD_JOBS_BACKFILL_KEY)
+            await _ensure_deferred_indexes(db, (_RESULTS_CHILD_JOBS_PENDING_INDEX,))
 
         # Denormalized mapping from parent job_id -> nested child job names so
         # completed child analyses with zero test_entries and zero failures are
@@ -4595,7 +4618,9 @@ async def _write_saved_result(
     payload_params.append(job_id)
     sql = f"UPDATE results SET {', '.join(payload_parts)} WHERE job_id = ?"
     await db.execute(sql, payload_params)
-    await _sync_result_child_jobs(db, job_id, result)
+    await _sync_result_child_jobs(
+        db, job_id, result, mark_synced=(status == "completed")
+    )
 
 
 async def _write_status(
@@ -4764,7 +4789,9 @@ async def update_status(
                     f"UPDATE results SET {', '.join(payload_parts)} WHERE job_id = ?",
                     payload_params,
                 )
-            await _sync_result_child_jobs(db, job_id, payload)
+            await _sync_result_child_jobs(
+                db, job_id, payload, mark_synced=(status == "completed")
+            )
             await db.commit()
         await _audit_enriched_xml_omission(job_id, omitted)
         written = payload
@@ -5867,21 +5894,57 @@ def _extract_child_job_names(result_data: dict[str, Any] | None) -> list[str]:
     )
 
 
-async def _sync_result_child_jobs(
+async def _replace_result_child_jobs(
     db: aiosqlite.Connection,
     job_id: str,
-    result: dict[str, Any] | None,
+    child_names: Sequence[str],
 ) -> None:
-    """Keep ``result_child_jobs`` in sync with *result*'s ``child_job_analyses``."""
-    if result is None:
-        return
-    child_names = _extract_child_job_names(result)
+    """Replace the ``result_child_jobs`` mapping rows for *job_id*."""
     await db.execute("DELETE FROM result_child_jobs WHERE job_id = ?", (job_id,))
     if child_names:
         await db.executemany(
             "INSERT OR IGNORE INTO result_child_jobs (job_id, child_job_name)"
             " VALUES (?, ?)",
             [(job_id, name) for name in child_names],
+        )
+
+
+async def _sync_result_child_jobs(
+    db: aiosqlite.Connection,
+    job_id: str,
+    result: dict[str, Any] | None,
+    *,
+    mark_synced: bool | None = None,
+) -> None:
+    """Keep ``result_child_jobs`` in sync with *result*'s ``child_job_analyses``.
+
+    When *result* is provided, replaces ``result_child_jobs`` for *job_id* and
+    updates ``results.child_jobs_synced`` (``1`` when *mark_synced* is ``True``,
+    ``0`` when ``False``, or derived from ``status = 'completed'`` when
+    ``None``). When *result* is ``None`` and *mark_synced* is ``False``
+    (transitioning out of ``completed`` without a payload), resets
+    ``child_jobs_synced = 0`` so an older mixed-version writer that later
+    completes the row will still be picked up by the background sweep.
+    """
+    if result is None:
+        if mark_synced is False:
+            await db.execute(
+                "UPDATE results SET child_jobs_synced = 0 WHERE job_id = ?",
+                (job_id,),
+            )
+        return
+    await _replace_result_child_jobs(db, job_id, _extract_child_job_names(result))
+    if mark_synced is None:
+        await db.execute(
+            "UPDATE results"
+            " SET child_jobs_synced = CASE WHEN status = 'completed' THEN 1 ELSE 0 END"
+            " WHERE job_id = ?",
+            (job_id,),
+        )
+    else:
+        await db.execute(
+            "UPDATE results SET child_jobs_synced = ? WHERE job_id = ?",
+            (1 if mark_synced else 0, job_id),
         )
 
 
