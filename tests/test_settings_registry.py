@@ -649,6 +649,39 @@ def test_frontend_server_settings_page_has_no_mirrored_backend_constants() -> No
         assert mirrored not in page_text, f"{mirrored} still mirrored in frontend"
 
 
+def test_graft_build_settings_specs_and_bounds() -> None:
+    """Both graft build settings live in Repos & workspace with strict bounds (#718)."""
+    by_key = {spec.key: spec for spec in settings_registry.SETTINGS_SPECS}
+    timeout_spec = by_key["graft_build_timeout_seconds"]
+    concurrency_spec = by_key["max_concurrent_graft_builds"]
+
+    assert timeout_spec.category == "Repos & workspace"
+    assert timeout_spec.label == "Code-graph build timeout (seconds)"
+    assert not timeout_spec.restart_required
+    assert not timeout_spec.sensitive
+
+    assert concurrency_spec.category == "Repos & workspace"
+    assert concurrency_spec.label == "Max concurrent code-graph builds"
+    assert not concurrency_spec.restart_required
+    assert not concurrency_spec.sensitive
+
+    assert Settings().graft_build_timeout_seconds == 120
+    assert Settings().max_concurrent_graft_builds == 4
+    assert Settings(graft_build_timeout_seconds=30).graft_build_timeout_seconds == 30
+    assert (
+        Settings(graft_build_timeout_seconds=1800).graft_build_timeout_seconds == 1800
+    )
+    assert Settings(max_concurrent_graft_builds=1).max_concurrent_graft_builds == 1
+    assert Settings(max_concurrent_graft_builds=16).max_concurrent_graft_builds == 16
+
+    for bad_timeout in (29, 0, -1, 1801):
+        with pytest.raises(ValidationError):
+            Settings(graft_build_timeout_seconds=bad_timeout)
+    for bad_concurrency in (0, -1, 17):
+        with pytest.raises(ValidationError):
+            Settings(max_concurrent_graft_builds=bad_concurrency)
+
+
 # ---------------------------------------------------------------------------
 # Numeric min/max bounds extraction & validation (#723)
 # ---------------------------------------------------------------------------

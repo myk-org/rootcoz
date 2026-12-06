@@ -650,19 +650,18 @@ def reap_reusable_path(what: str, path: Path) -> DeleteResult | _Abandoned:
     marker for the next create's recovery, because the builder still owns them.
     """
     # Local import: ``graft`` imports this module at import time.
-    from rootcoz.engine.graft import GRAPH_LOCK_SECONDS
+    from rootcoz.engine.graft import graph_lock_seconds
 
+    lock_seconds = graph_lock_seconds()
     try:
-        with workspace_lock(
-            path.resolve(), deadline=time.monotonic() + GRAPH_LOCK_SECONDS
-        ):
+        with workspace_lock(path.resolve(), deadline=time.monotonic() + lock_seconds):
             return delete_tree(path)
     except TimeoutError:
         logger.warning(
             "cleanup: %s still owned by a live builder after %ss; leaving the "
             "interrupted delete's tree and marker for the next create to recover",
             what,
-            GRAPH_LOCK_SECONDS,
+            lock_seconds,
         )
         return ABANDON
 

@@ -745,7 +745,7 @@ def test_reap_graph_abandons_the_delete_while_a_builder_holds_the_lock(
 ):
     """A live build owns the tree: the reaper logs, deletes nothing, returns None."""
     workspace, root = graft_tree
-    monkeypatch.setattr(graft, "GRAPH_LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
     deleted: list[Path] = []
 
     def record_delete(path: Path) -> tuple[int, int]:
@@ -769,7 +769,7 @@ def test_reap_graph_deletes_after_the_builder_releases_the_lock(
     graft_tree, monkeypatch
 ):
     workspace, root = graft_tree
-    monkeypatch.setattr(graft, "GRAPH_LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
 
     with _builder_holding(workspace):
         assert graft.reap_graph("job-2", workspace) is temp_paths.ABANDON
@@ -1588,3 +1588,449 @@ def test_check_freshness_large_payload_and_output_limits(
         "truncated": True,
     }
     assert seen_limits[-1] == ("ask", graft.MAX_OUTPUT)
+
+
+def test_process_wide_graft_build_concurrency_cap_across_jobs(tmp_path, monkeypatch):
+    """Concurrent index_repositories() calls share one process-wide build slot limit."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    repos1 = {}
+    repos2 = {}
+    for idx in range(3):
+        r1 = ws1 / f"repo{idx}"
+        r1.mkdir(parents=True)
+        git(r1, "init")
+        (r1 / "a.py").write_text(f"x = {idx}\n")
+        _commit(r1, "init")
+        repos1[f"repo{idx}"] = r1
+
+        r2 = ws2 / f"repo{idx}"
+        r2.mkdir(parents=True)
+        git(r2, "init")
+        (r2 / "b.py").write_text(f"y = {idx}\n")
+        _commit(r2, "init")
+        repos2[f"repo{idx}"] = r2
+
+    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 2)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    active_scans = 0
+    peak_scans = 0
+    both_entered = threading.Event()
+    calls = 0
+    real_sources = graft._sources
+
+    def counting_sources(repo, deadline=None):
+        nonlocal active_scans, peak_scans
+        with lock:
+            active_scans += 1
+            peak_scans = max(peak_scans, active_scans)
+        try:
+            time.sleep(0.03)
+            return real_sources(repo, deadline)
+        finally:
+            with lock:
+                active_scans -= 1
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        nonlocal active, peak, calls
+        with lock:
+            active += 1
+            calls += 1
+            peak = max(peak, active)
+            if active == 2:
+                both_entered.set()
+        try:
+            time.sleep(0.08)
+            Path(argv[2]).mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(graft, "_sources", counting_sources)
+    monkeypatch.setattr(graft, "_run", fake_run)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(graft.index_repositories, ws1, repos1)
+        f2 = pool.submit(graft.index_repositories, ws2, repos2)
+        out1 = f1.result(timeout=10)
+        out2 = f2.result(timeout=10)
+
+    assert both_entered.is_set()
+    assert calls == 6
+    assert peak == 2
+    assert peak_scans <= 2
+    assert all(v["status"] == "indexed" for v in out1.values())
+    assert all(v["status"] == "indexed" for v in out2.values())
+    assert graft._active_builds == 0
+    assert graft._build_waiters == []
+
+
+def test_post_slot_timeout_is_not_consumed_by_queue_wait(tmp_path, monkeypatch):
+    """A queued build reads graft_build_timeout_seconds AFTER slot acquisition
+    and receives its full timeout without subtracting queue wait time."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    r1 = ws1 / "first"
+    r2 = ws2 / "second"
+    for repo in (r1, r2):
+        repo.mkdir(parents=True)
+        git(repo, "init")
+        (repo / "a.py").write_text("x = 1\n")
+        _commit(repo, "init")
+
+    timeout_setting = {"value": 42}
+    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 1)
+    monkeypatch.setattr(
+        graft, "graph_build_timeout_seconds", lambda: timeout_setting["value"]
+    )
+    first_started = threading.Event()
+    release_first = threading.Event()
+    observed_timeouts: dict[str, float] = {}
+    second_started_at: list[float] = []
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        name = Path(argv[2]).parent.name
+        observed_timeouts[name] = timeout
+        if name == "first":
+            first_started.set()
+            assert release_first.wait(timeout=5)
+        else:
+            second_started_at.append(time.monotonic())
+        Path(argv[2]).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(graft.index_repositories, ws1, {"first": r1})
+        assert first_started.wait(timeout=5)
+        submitted_at = time.monotonic()
+        f2 = pool.submit(graft.index_repositories, ws2, {"second": r2})
+        # Wait until "second" is genuinely queued in _acquire_build_slot while timeout is still 42.
+        wait_deadline = time.monotonic() + 5.0
+        while not graft._build_waiters and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
+        assert graft._build_waiters, "second build never entered the build-slot queue"
+        time.sleep(0.15)
+        # Mutate the timeout setting while "second" is queued, BEFORE releasing "first".
+        # If the timeout were read pre-slot, "second" would see 42 instead of 99.
+        timeout_setting["value"] = 99
+        release_first.set()
+        assert f1.result(timeout=5)["first"]["status"] == "indexed"
+        assert f2.result(timeout=5)["second"]["status"] == "indexed"
+
+    assert second_started_at and second_started_at[0] - submitted_at >= 0.15
+    assert observed_timeouts == {"first": 42, "second": 99}
+    assert graft._active_builds == 0
+    assert graft._build_waiters == []
+
+
+def test_deadline_expiry_while_waiting_for_build_slot_skips_without_running_trail(
+    tmp_path, monkeypatch, caplog
+):
+    """A caller deadline expiring in the build-slot queue skips without launching trail."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    r1 = ws1 / "holder"
+    r2 = ws2 / "waiter"
+    for repo in (r1, r2):
+        repo.mkdir(parents=True)
+        git(repo, "init")
+        (repo / "a.py").write_text("x = 1\n")
+        _commit(repo, "init")
+
+    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 1)
+    holder_started = threading.Event()
+    release_holder = threading.Event()
+    launched: list[str] = []
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        name = Path(argv[2]).parent.name
+        launched.append(name)
+        if name == "holder":
+            holder_started.set()
+            assert release_holder.wait(timeout=5)
+        Path(argv[2]).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+
+    with (
+        ThreadPoolExecutor(max_workers=2) as pool,
+        capture_main_logs(caplog, logging.INFO, logger=graft.logger),
+    ):
+        f1 = pool.submit(graft.index_repositories, ws1, {"holder": r1})
+        assert holder_started.wait(timeout=5)
+        try:
+            waiter_out = graft.index_repositories(
+                ws2, {"waiter": r2}, deadline=time.monotonic() + 0.15
+            )
+        finally:
+            release_holder.set()
+        assert f1.result(timeout=5)["holder"]["status"] == "indexed"
+
+    assert waiter_out["waiter"] == {"status": "skipped", "reason": "deadline"}
+    assert launched == ["holder"]
+    assert "trail build not started" in caplog.text
+    assert graft._active_builds == 0
+
+
+def test_runtime_increase_of_max_concurrent_graft_builds_wakes_queued_build(
+    tmp_path, monkeypatch
+):
+    """Raising max_concurrent_graft_builds wakes a waiting deadline=None build promptly."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    r1 = ws1 / "holder"
+    r2 = ws2 / "waiter"
+    for repo in (r1, r2):
+        repo.mkdir(parents=True)
+        git(repo, "init")
+        (repo / "a.py").write_text("x = 1\n")
+        _commit(repo, "init")
+
+    limit = {"value": 1}
+    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: limit["value"])
+    holder_started = threading.Event()
+    waiter_started = threading.Event()
+    release_holder = threading.Event()
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        name = Path(argv[2]).parent.name
+        if name == "holder":
+            holder_started.set()
+            assert release_holder.wait(timeout=5)
+        else:
+            waiter_started.set()
+        Path(argv[2]).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(graft.index_repositories, ws1, {"holder": r1})
+        assert holder_started.wait(timeout=5)
+        f2 = pool.submit(graft.index_repositories, ws2, {"waiter": r2})
+        # Let waiter enter the condition wait while limit is still 1.
+        time.sleep(0.15)
+        assert not waiter_started.is_set()
+
+        raised_at = time.monotonic()
+        limit["value"] = 2
+        try:
+            assert waiter_started.wait(timeout=1.5), (
+                "queued build did not wake promptly after raising max_concurrent_graft_builds"
+            )
+            elapsed = time.monotonic() - raised_at
+            assert elapsed <= 1.5
+            assert f2.result(timeout=5)["waiter"]["status"] == "indexed"
+        finally:
+            release_holder.set()
+        assert f1.result(timeout=5)["holder"]["status"] == "indexed"
+
+    assert graft._active_builds == 0
+    assert graft._build_waiters == []
+
+
+def test_runtime_increase_speeds_up_already_running_single_job(tmp_path, monkeypatch):
+    """Raising max_concurrent_graft_builds wakes queued repos within the SAME job."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace = tmp_path / "ws"
+    repos = {}
+    for name in ("repo_a", "repo_b"):
+        repo = workspace / name
+        repo.mkdir(parents=True)
+        git(repo, "init")
+        (repo / "a.py").write_text(f"name = {name!r}\n")
+        _commit(repo, "init")
+        repos[name] = repo
+
+    limit = {"value": 1}
+    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: limit["value"])
+    first_started = threading.Event()
+    second_started = threading.Event()
+    release_first = threading.Event()
+    order_lock = threading.Lock()
+    started_names: list[str] = []
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        name = Path(argv[2]).parent.name
+        with order_lock:
+            is_first = len(started_names) == 0
+            started_names.append(name)
+        if is_first:
+            first_started.set()
+            assert release_first.wait(timeout=5)
+        else:
+            second_started.set()
+        Path(argv[2]).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(graft.index_repositories, workspace, repos)
+        assert first_started.wait(timeout=5)
+        wait_deadline = time.monotonic() + 5.0
+        while not graft._build_waiters and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
+        assert graft._build_waiters, "second repo in same job did not reach _build_slot"
+        assert not second_started.is_set()
+
+        limit["value"] = 2
+        try:
+            assert second_started.wait(timeout=1.5), (
+                "second repo in already-running job did not wake after raising limit"
+            )
+        finally:
+            release_first.set()
+        outcomes = fut.result(timeout=5)
+
+    assert all(v["status"] == "indexed" for v in outcomes.values())
+    assert graft._active_builds == 0
+    assert graft._build_waiters == []
+
+
+def test_bounded_deadline_build_prioritized_over_queued_unbounded_analysis(
+    tmp_path, monkeypatch
+):
+    """Interactive bounded-deadline builds (chat) are admitted ahead of queued
+    unbounded analysis builds when a slot frees, and same-class waiters run FIFO."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspaces = {}
+    for label in ("holder", "analysis_1", "analysis_2", "chat"):
+        ws = tmp_path / f"ws_{label}"
+        repo = ws / label
+        repo.mkdir(parents=True)
+        git(repo, "init")
+        (repo / "a.py").write_text(f"label = {label!r}\n")
+        _commit(repo, "init")
+        workspaces[label] = (ws, {label: repo})
+
+    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 1)
+    holder_started = threading.Event()
+    release_holder = threading.Event()
+    admission_order: list[str] = []
+    order_lock = threading.Lock()
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        name = Path(argv[2]).parent.name
+        with order_lock:
+            admission_order.append(name)
+        if name == "holder":
+            holder_started.set()
+            assert release_holder.wait(timeout=5)
+        Path(argv[2]).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+
+    def wait_for_waiters(count: int) -> None:
+        deadline = time.monotonic() + 5.0
+        while len(graft._build_waiters) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(graft._build_waiters) >= count
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_holder = pool.submit(graft.index_repositories, *workspaces["holder"])
+        assert holder_started.wait(timeout=5)
+
+        f_a1 = pool.submit(graft.index_repositories, *workspaces["analysis_1"])
+        wait_for_waiters(1)
+
+        f_a2 = pool.submit(graft.index_repositories, *workspaces["analysis_2"])
+        wait_for_waiters(2)
+
+        f_chat = pool.submit(
+            graft.index_repositories,
+            *workspaces["chat"],
+            deadline=time.monotonic() + 30.0,
+        )
+        wait_for_waiters(3)
+
+        release_holder.set()
+        for fut in (f_holder, f_a1, f_a2, f_chat):
+            out = fut.result(timeout=5)
+            assert all(v["status"] == "indexed" for v in out.values())
+
+    assert admission_order == ["holder", "chat", "analysis_1", "analysis_2"]
+    assert graft._active_builds == 0
+    assert graft._build_waiters == []
+
+
+def test_graph_lock_seconds_scales_and_caps_at_max(monkeypatch):
+    """graph_lock_seconds() tracks 2 * graft_build_timeout_seconds, capped at 600s."""
+    monkeypatch.setattr(graft, "graph_build_timeout_seconds", lambda: 120)
+    assert graft.graph_lock_seconds() == 240
+
+    monkeypatch.setattr(graft, "graph_build_timeout_seconds", lambda: 250)
+    assert graft.graph_lock_seconds() == 500
+
+    monkeypatch.setattr(graft, "graph_build_timeout_seconds", lambda: 1800)
+    assert graft.graph_lock_seconds() == graft.MAX_GRAPH_LOCK_SECONDS == 600
+
+
+def test_raising_graft_build_timeout_retries_timed_out_build_immediately(
+    tmp_path, monkeypatch
+):
+    """Build TimeoutError stamps build_timeout; raising timeout bypasses 24h backoff."""
+    workspace = tmp_path / "workspace"
+    repo = workspace / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    (repo / "a.py").write_text("x = 1\n")
+    head = _commit(repo, "init")
+
+    timeout_val = {"value": 120}
+    monkeypatch.setattr(
+        graft, "graph_build_timeout_seconds", lambda: timeout_val["value"]
+    )
+    monkeypatch.setattr(
+        graft,
+        "_run",
+        lambda argv, **k: (_ for _ in ()).throw(TimeoutError("trail build timed out")),
+    )
+
+    outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
+    assert outcome["status"] == "failed"
+    assert outcome["reason"] == "TimeoutError"
+
+    failed = json.loads((graft._root(workspace) / "repo" / "failed.json").read_text())
+    assert failed["head"] == head
+    assert failed["build_timeout"] == 120
+    # Same timeout -> still backed off.
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+
+    # Lowering or keeping timeout equal -> still backed off.
+    timeout_val["value"] = 60
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+
+    # Raising timeout -> immediately eligible for retry on the same HEAD.
+    timeout_val["value"] = 300
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+
+    # Non-build TimeoutError (e.g. _sources timeout) must NOT stamp build_timeout.
+    def timeout_sources(_path, deadline=None):
+        raise TimeoutError("source scan timed out")
+
+    monkeypatch.setattr(graft, "_sources", timeout_sources)
+    graft.index_repositories(workspace, {"repo": repo})
+    failed_sources = json.loads(
+        (graft._root(workspace) / "repo" / "failed.json").read_text()
+    )
+    assert "build_timeout" not in failed_sources
+    timeout_val["value"] = 600
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}

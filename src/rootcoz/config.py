@@ -73,6 +73,10 @@ RESULTS_RETENTION_DAYS_MAX = 36500
 SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = 999_999
 SIDECAR_TRANSCRIPTS_MAX_SIZE_MB = 999_999_999
 
+# Upper bound for ``max_concurrent_graft_builds`` (shared with ``engine/graft.py``
+# so per-job worker pools can wake queued repos when the limit is raised live).
+MAX_CONCURRENT_GRAFT_BUILDS_CEILING = 16
+
 
 def _split_outside_brackets(raw: str) -> list[str]:
     """Split string on commas that are not inside square brackets."""
@@ -663,6 +667,24 @@ class Settings(BaseSettings):
             "Disk budget, in MB, for the code-graph indexes of one analysis"
             " workspace (all cloned repositories together). The only graph size"
             " cap: raise it for very large repositories."
+        ),
+    )
+    graft_build_timeout_seconds: int = Field(
+        default=120,
+        ge=30,
+        le=1800,
+        description=(
+            "Per-repository timeout in seconds for building a code graph "
+            "(starts after acquiring a build slot)."
+        ),
+    )
+    max_concurrent_graft_builds: int = Field(
+        default=4,
+        ge=1,
+        le=MAX_CONCURRENT_GRAFT_BUILDS_CEILING,
+        description=(
+            "Maximum number of code-graph builds running at once across "
+            "the whole server."
         ),
     )
     max_concurrent_repo_clones: int = Field(
