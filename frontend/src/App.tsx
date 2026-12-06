@@ -16,6 +16,7 @@ import { ChatPage } from '@/pages/ChatPage'
 import { TestHistoryPage } from '@/pages/TestHistoryPage'
 import { UsersPage } from '@/pages/UsersPage'
 import { TokenUsagePage } from '@/pages/TokenUsagePage'
+import { UserTokenUsagePage } from '@/pages/UserTokenUsagePage'
 import { MentionsPage } from '@/pages/MentionsPage'
 import { NewAnalysisPage } from '@/pages/NewAnalysisPage'
 import { PendingApprovalPage } from '@/pages/PendingApprovalPage'
@@ -48,6 +49,7 @@ export default function App() {
             <Route path="/dashboard" element={<Navigate to="/" replace />} />
             <Route path="/new-analysis" element={<ProtectedRoute operatorOnly><NewAnalysisPage /></ProtectedRoute>} />
             <Route path="/history" element={<ProtectedRoute><HistoryPage /></ProtectedRoute>} />
+            <Route path="/usage" element={<ProtectedRoute><UserTokenUsagePage /></ProtectedRoute>} />
             <Route path="/reports" element={<ProtectedRoute reportsAccess><ReportsPage /></ProtectedRoute>} />
             <Route path="/history/test/:testName" element={<ProtectedRoute><TestHistoryPage /></ProtectedRoute>} />
             <Route path="/mentions" element={<ProtectedRoute reviewerOnly><MentionsPage /></ProtectedRoute>} />

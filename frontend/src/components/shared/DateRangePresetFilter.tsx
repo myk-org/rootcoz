@@ -6,18 +6,19 @@ import { CONTROL_CLASS } from '@/lib/controlStyles'
 import { cn } from '@/lib/utils'
 import { Calendar, Check } from 'lucide-react'
 
-/** Preset definition — label + days-back (0 = all time). */
+/** Preset definition — label + days-back (`null` = all time, `0` = today). */
 interface Preset {
   label: string
-  days: number
+  days: number | null
 }
 
 const PRESETS: Preset[] = [
+  { label: 'Today', days: 0 },
   { label: 'Last 7 days', days: 7 },
   { label: 'Last 14 days', days: 14 },
   { label: 'Last 30 days', days: 30 },
   { label: 'Last year', days: 365 },
-  { label: 'All time', days: 0 },
+  { label: 'All time', days: null },
 ]
 
 function toDateString(d: Date): string {
@@ -61,11 +62,11 @@ export function DateRangePresetFilter({ from, to, onChange }: DateRangePresetFil
 
   /** Determine active preset (if any). */
   const activePreset = useMemo(() => {
-    if (!from && !to) return PRESETS.find(p => p.days === 0) ?? null
+    if (!from && !to) return PRESETS.find(p => p.days === null) ?? null
     const today = todayString()
     if (to && to !== today) return null // Custom end date
     for (const p of PRESETS) {
-      if (p.days === 0) continue
+      if (p.days === null) continue
       if (from === daysAgoString(p.days)) return p
     }
     return null
@@ -76,7 +77,7 @@ export function DateRangePresetFilter({ from, to, onChange }: DateRangePresetFil
     : formatDateLabel(from, to)
 
   function applyPreset(preset: Preset) {
-    if (preset.days === 0) {
+    if (preset.days === null) {
       onChange('', '')
     } else {
       onChange(daysAgoString(preset.days), todayString())

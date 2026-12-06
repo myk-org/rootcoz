@@ -1776,8 +1776,51 @@ async def prune_results_periodically() -> int:
 
 
 _VALID_GROUP_BY = frozenset(
-    {"provider", "model", "call_type", "day", "week", "month", "job"}
+    {
+        "provider",
+        "model",
+        "call_type",
+        "credential_source",
+        "user",
+        "day",
+        "week",
+        "month",
+        "job",
+    }
 )
+_USER_VALID_GROUP_BY = _VALID_GROUP_BY - {"credential_source", "user"}
+
+
+def _normalize_optional_param(value: str | None) -> str | None:
+    """Normalize blank query parameters to None at the FastAPI boundary."""
+    if value is None:
+        return None
+    return value.strip() or None
+
+
+def _validate_group_by_param(
+    group_by: str | None, valid_values: frozenset[str]
+) -> str | None:
+    normalized = _normalize_optional_param(group_by)
+    if normalized and normalized not in valid_values:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid group_by value. Valid: {', '.join(sorted(valid_values))}",
+        )
+    return normalized
+
+
+def _validate_credential_source_param(credential_source: str | None) -> str | None:
+    normalized = _normalize_optional_param(credential_source)
+    if normalized and normalized not in storage.VALID_CREDENTIAL_SOURCES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Invalid credential_source value. Valid: "
+                f"{', '.join(sorted(storage.VALID_CREDENTIAL_SOURCES))}"
+            ),
+        )
+    return normalized
 
 
 def _read_app_port() -> int:
@@ -19196,36 +19239,102 @@ async def get_token_usage(
     ai_model: str | None = None,
     call_type: str | None = None,
     group_by: str | None = None,
+    credential_source: str | None = None,
+    username: str | None = None,
+    search: str | None = None,
+    limit: int | None = Query(default=None, ge=1, le=1000),
 ) -> dict[str, Any]:
     """Get aggregated token usage with optional filters and grouping. Admin only."""
     _require_admin(request)
-    if group_by and group_by not in _VALID_GROUP_BY:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid group_by value. Valid: {', '.join(sorted(_VALID_GROUP_BY))}",
-        )
+    normalized_group_by = _validate_group_by_param(group_by, _VALID_GROUP_BY)
+    normalized_source = _validate_credential_source_param(credential_source)
     return await storage.get_token_usage_summary(
-        start_date=start_date,
-        end_date=end_date,
-        ai_provider=ai_provider,
-        ai_model=ai_model,
-        call_type=call_type,
-        group_by=group_by,
+        start_date=_normalize_optional_param(start_date),
+        end_date=_normalize_optional_param(end_date),
+        ai_provider=_normalize_optional_param(ai_provider),
+        ai_model=_normalize_optional_param(ai_model),
+        call_type=_normalize_optional_param(call_type),
+        group_by=normalized_group_by,
+        credential_source=normalized_source,
+        username=_normalize_optional_param(username),
+        search=_normalize_optional_param(search),
+        limit=limit,
     )
 
 
 @app.get("/api/admin/token-usage/summary", operation_id="getTokenUsageDashboard")
-async def get_token_usage_dashboard(request: Request) -> dict[str, Any]:
+async def get_token_usage_dashboard(
+    request: Request,
+    credential_source: str | None = None,
+) -> dict[str, Any]:
     """Get high-level token usage summary for dashboard. Admin only."""
     _require_admin(request)
-    return await storage.get_token_usage_dashboard_summary()
+    normalized_source = _validate_credential_source_param(credential_source)
+    return await storage.get_token_usage_dashboard_summary(
+        credential_source=normalized_source
+    )
 
 
 @app.get("/api/admin/token-usage/{job_id}", operation_id="getTokenUsageForJob")
-async def get_token_usage_for_job(request: Request, job_id: str) -> dict[str, Any]:
+async def get_token_usage_for_job(
+    request: Request,
+    job_id: str,
+    credential_source: str | None = None,
+    username: str | None = None,
+) -> dict[str, Any]:
     """Get token usage breakdown for a specific job. Admin only."""
     _require_admin(request)
-    records = await storage.get_token_usage_for_job(job_id)
+    normalized_source = _validate_credential_source_param(credential_source)
+    records = await storage.get_token_usage_for_job(
+        job_id,
+        username=_normalize_optional_param(username),
+        credential_source=normalized_source,
+    )
+    if not records:
+        raise HTTPException(
+            status_code=404, detail="No token usage records found for this job"
+        )
+    return {"job_id": job_id, "records": records}
+
+
+@app.get("/api/user/token-usage", operation_id="getUserTokenUsage")
+async def get_user_token_usage(
+    request: Request,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
+    call_type: str | None = None,
+    search: str | None = None,
+    group_by: str | None = None,
+    limit: int | None = Query(default=None, ge=1, le=1000),
+) -> dict[str, Any]:
+    """Get caller's own non-server AI token usage. Viewer+ authenticated."""
+    _require_authenticated(request)
+    caller = auth_principal.get_principal(request).username
+    normalized_group_by = _validate_group_by_param(group_by, _USER_VALID_GROUP_BY)
+    return await storage.get_token_usage_summary(
+        start_date=_normalize_optional_param(start_date),
+        end_date=_normalize_optional_param(end_date),
+        ai_provider=_normalize_optional_param(ai_provider),
+        ai_model=_normalize_optional_param(ai_model),
+        call_type=_normalize_optional_param(call_type),
+        group_by=normalized_group_by,
+        credential_source="user",
+        username=caller,
+        search=_normalize_optional_param(search),
+        limit=limit,
+    )
+
+
+@app.get("/api/user/token-usage/{job_id}", operation_id="getUserTokenUsageForJob")
+async def get_user_token_usage_for_job(request: Request, job_id: str) -> dict[str, Any]:
+    """Get caller's own non-server token usage for a specific job. Viewer+ authenticated."""
+    _require_authenticated(request)
+    caller = auth_principal.get_principal(request).username
+    records = await storage.get_token_usage_for_job(
+        job_id, username=caller, credential_source="user"
+    )
     if not records:
         raise HTTPException(
             status_code=404, detail="No token usage records found for this job"

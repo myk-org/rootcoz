@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   aggregateJobCallTypes,
   compareBreakdownRows,
+  computeCacheHitPct,
+  computeSharePct,
+  formatBreakdownCopyText,
+  formatJobUsageLabel,
   type JobUsageRecord,
 } from '../tokenUsageBreakdown'
 import {
@@ -22,6 +26,8 @@ const row = (over: Partial<Parameters<typeof compareBreakdownRows>[0]> = {}) => 
   output_tokens: 0,
   cache_read_tokens: 0,
   cache_write_tokens: 0,
+  cache_hit_pct: 0,
+  share_pct: 0,
   cost_usd: null as number | null,
   priced_calls: 0,
   cost_partial: false,
@@ -98,6 +104,58 @@ describe('aggregateJobCallTypes', () => {
   it('treats an integer 0 flag as complete', () => {
     const [group] = aggregateJobCallTypes([rec({ cost_partial: 0 })])
     expect(group.cost_partial).toBe(false)
+  })
+
+  it('computes cache_hit_pct and per-job share_pct for expanded call types', () => {
+    const groups = aggregateJobCallTypes([
+      rec({ call_type: 'primary', input_tokens: 200, cache_read_tokens: 800, cost_usd: 0.75 }),
+      rec({ call_type: 'peer', input_tokens: 100, cache_read_tokens: 0, cost_usd: 0.25 }),
+    ])
+    const primary = groups.find(g => g.group === 'primary')!
+    const peer = groups.find(g => g.group === 'peer')!
+    expect(primary.cache_hit_pct).toBe(80)
+    expect(primary.share_pct).toBe(75)
+    expect(peer.cache_hit_pct).toBe(0)
+    expect(peer.share_pct).toBe(25)
+  })
+})
+
+describe('cache hit %, share %, readable job labels, and copy formatter', () => {
+  it('computes cache hit percentage safely', () => {
+    expect(computeCacheHitPct(200, 800)).toBe(80)
+    expect(computeCacheHitPct(0, 0)).toBe(0)
+  })
+
+  it('computes share percentage from cost or 4-component token fallback', () => {
+    expect(computeSharePct(0.25, 1.0, 100, 1000)).toBe(25)
+    expect(computeSharePct(0, 0, 750, 1000)).toBe(75)
+    expect(computeSharePct(null, null, 250, 1000)).toBe(25)
+    expect(computeSharePct(0, 0, 0, 0)).toBe(0)
+  })
+
+  it('formats job usage labels for Jenkins, Prow, job-name-only, and UUID fallback', () => {
+    expect(formatJobUsageLabel({ group: 'u1', job_name: 'mtv-e2e', build_number: 42 })).toBe('mtv-e2e #42')
+    expect(formatJobUsageLabel({ group: 'u2', job_name: 'prow-job', build_id: '1987654321' })).toBe('prow-job #1987654321')
+    expect(formatJobUsageLabel({ group: 'u3', job_name: 'file-job', build_number: 0, build_id: '' })).toBe('file-job')
+    expect(formatJobUsageLabel({ group: 'uuid-raw' })).toBe('uuid-raw')
+  })
+
+  it('formats copyable breakdown text', () => {
+    const text = formatBreakdownCopyText('By Call Type', [
+      row({ group: 'primary', calls: 3, cost_usd: 0.12, share_pct: 60, cache_hit_pct: 45.5 }),
+    ])
+    expect(text).toContain('By Call Type')
+    expect(text).toContain('primary: 3 calls')
+    expect(text).toContain('$0.12')
+    expect(text).toContain('60.0% share')
+    expect(text).toContain('45.5% cache hit')
+  })
+
+  it('sorts by cache_hit_pct and share_pct', () => {
+    const low = row({ cache_hit_pct: 10, share_pct: 20 })
+    const high = row({ cache_hit_pct: 90, share_pct: 80 })
+    expect(compareBreakdownRows(high, low, 'cache_hit_pct', -1)).toBeLessThan(0)
+    expect(compareBreakdownRows(high, low, 'share_pct', -1)).toBeLessThan(0)
   })
 })
 

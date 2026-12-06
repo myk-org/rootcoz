@@ -57,6 +57,7 @@ class TestRecordAiUsage:
                 prompt_chars=500,
                 response_chars=len("analysis output"),
                 credential_source="unknown",
+                username="",
                 error_signature="",
                 error_signature_v2="",
                 child_job_name="",
@@ -67,6 +68,24 @@ class TestRecordAiUsage:
                 cost_partial=False,
                 session_id="",
             )
+
+    @pytest.mark.asyncio
+    async def test_records_username_from_contextvar(self) -> None:
+        """Records attributed username from ai_username ContextVar."""
+        from rootcoz.ai_client import ai_username
+
+        usage = AITokenUsage(input_tokens=10, output_tokens=5, cost_usd=0.01)
+        result = AIResult(success=True, text="ok", usage=usage)
+        token = ai_username.set("Alice")
+        try:
+            with patch(
+                "rootcoz.token_tracking.storage.record_token_usage",
+                new_callable=AsyncMock,
+            ) as mock_record:
+                await record_ai_usage(job_id="job-u", result=result, call_type="chat")
+                assert mock_record.call_args.kwargs["username"] == "Alice"
+        finally:
+            ai_username.reset(token)
 
     @pytest.mark.asyncio
     async def test_records_failed_call_outcome(self) -> None:

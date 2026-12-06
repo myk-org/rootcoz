@@ -86,3 +86,10 @@ def test_the_exemption_list_is_not_stale() -> None:
     """An exemption for a route that no longer exists hides a real gap."""
     stale = sorted(path for path in CLI_EXEMPT if path not in _api_paths())
     assert not stale, f"CLI_EXEMPT names routes that do not exist: {stale}"
+
+
+def test_user_token_usage_routes_have_cli_methods() -> None:
+    """Personal user token usage endpoints must have CLI client methods."""
+    wanted = _client_paths()
+    assert "/api/user/token-usage" in wanted
+    assert any(c.startswith("/api/user/token-usage/") for c in wanted)

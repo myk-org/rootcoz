@@ -7907,7 +7907,131 @@ class TestTokenUsageCommand:
             ai_model=None,
             call_type=None,
             group_by="provider",
+            credential_source=None,
+            username=None,
+            search=None,
         )
+
+    def test_token_usage_admin_new_flags_and_metrics(self, mock_client):
+        """--credential-source, --username, --search, cache hit %, share %, and readable job labels."""
+        mock_client.get_token_usage.return_value = {
+            "total_calls": 3,
+            "total_input_tokens": 200,
+            "total_output_tokens": 100,
+            "total_cache_read_tokens": 800,
+            "total_cache_write_tokens": 50,
+            "total_cache_hit_pct": 80.0,
+            "total_cost_usd": 0.50,
+            "total_duration_ms": 3000,
+            "breakdown": [
+                {
+                    "group_key": "uuid-1",
+                    "job_name": "mtv-e2e",
+                    "build_number": 99,
+                    "call_count": 3,
+                    "cost_usd": 0.50,
+                    "avg_duration_ms": 1000,
+                    "cache_hit_pct": 80.0,
+                    "share_pct": 100.0,
+                },
+            ],
+        }
+        result = runner.invoke(
+            app,
+            [
+                "admin",
+                "token-usage",
+                "--credential-source",
+                "user",
+                "--username",
+                "alice",
+                "--search",
+                "mtv",
+                "--group-by",
+                "job",
+            ],
+        )
+        assert result.exit_code == 0
+        assert "Cache hit: 80.0%" in result.output
+        assert "mtv-e2e #99" in result.output
+        assert "cache 80.0%" in result.output
+        assert "share 100.0%" in result.output
+        mock_client.get_token_usage.assert_called_once_with(
+            start_date=None,
+            end_date=None,
+            ai_provider=None,
+            ai_model=None,
+            call_type=None,
+            group_by="job",
+            credential_source="user",
+            username="alice",
+            search="mtv",
+        )
+
+    def test_token_usage_invalid_credential_source(self, mock_client):
+        result = runner.invoke(
+            app, ["admin", "token-usage", "--credential-source", "bogus"]
+        )
+        assert result.exit_code == 1
+        assert "Invalid --credential-source" in result.output
+
+    def test_user_token_usage_default_and_job(self, mock_client):
+        """`rootcoz user token-usage` calls personal user endpoints."""
+        mock_client.get_user_token_usage.return_value = {
+            "total_calls": 2,
+            "total_input_tokens": 100,
+            "total_output_tokens": 50,
+            "total_cache_read_tokens": 100,
+            "total_cache_write_tokens": 0,
+            "total_cache_hit_pct": 50.0,
+            "total_cost_usd": 0.12,
+            "total_duration_ms": 1000,
+            "breakdown": [
+                {
+                    "group_key": "claude / sonnet",
+                    "call_count": 2,
+                    "cost_usd": 0.12,
+                    "avg_duration_ms": 500,
+                    "cache_hit_pct": 50.0,
+                    "share_pct": 100.0,
+                }
+            ],
+        }
+        result = runner.invoke(
+            app, ["user", "token-usage", "--group-by", "model", "--search", "sonnet"]
+        )
+        assert result.exit_code == 0
+        assert "Cache hit: 50.0%" in result.output
+        assert "claude / sonnet" in result.output
+        mock_client.get_user_token_usage.assert_called_once_with(
+            start_date=None,
+            end_date=None,
+            ai_provider=None,
+            ai_model=None,
+            call_type=None,
+            search="sonnet",
+            group_by="model",
+        )
+
+        mock_client.get_user_token_usage_for_job.return_value = {
+            "job_id": "job-u1",
+            "records": [
+                {
+                    "call_type": "chat",
+                    "ai_provider": "claude",
+                    "ai_model": "sonnet",
+                    "credential_source": "user",
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "cost_usd": 0.05,
+                    "duration_ms": 500,
+                }
+            ],
+        }
+        job_res = runner.invoke(app, ["user", "token-usage", "--job-id", "job-u1"])
+        assert job_res.exit_code == 0
+        assert "Job: job-u1" in job_res.output
+        mock_client.get_user_token_usage_for_job.assert_called_once_with("job-u1")
 
     def test_token_usage_period_today(self, mock_client):
         """--period today sets start_date and uses filtered mode."""
