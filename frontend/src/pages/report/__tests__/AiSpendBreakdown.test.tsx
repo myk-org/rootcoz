@@ -57,17 +57,37 @@ describe('AiSpendBreakdown', () => {
     expect(container.querySelectorAll('button button')).toHaveLength(0)
   })
 
-  it('spaces the formatted cost and lower-bound trigger so they never render flush', () => {
+  it('spaces the formatted cost and lower-bound trigger as direct flex children', () => {
     renderSection(result({
       token_usage: summary([call({ cost_usd: null })], {
         total_cost_usd: 0, cost_partial: true,
       }),
     }))
     const trigger = screen.getByRole('button', { name: /why this cost is a lower bound/i })
-    const costWrapper = trigger.parentElement
-    expect(costWrapper).not.toBeNull()
-    expect(costWrapper).toHaveTextContent(/\$0\.00/)
-    expect(costWrapper).toHaveClass('inline-flex', 'items-baseline', 'gap-1.5')
+    const costWrapper = trigger.parentElement!
+    expect(costWrapper.tagName).toBe('SPAN')
+    // Exact class check catches overriding tokens (e.g. gap-0); direct child-node check
+    // guarantees flex gap applies between the cost text node and trigger button.
+    expect(costWrapper).toHaveAttribute('class', 'inline-flex items-baseline gap-1.5')
+    expect(Array.from(costWrapper.childNodes)).toEqual([
+      expect.objectContaining({ nodeType: Node.TEXT_NODE, textContent: '$0.00' }),
+      trigger,
+    ])
+  })
+
+  it('renders only the formatted cost inside the Cost wrapper when pricing is complete', () => {
+    renderSection(result({
+      token_usage: summary([call({ cost_usd: 0.02 })], {
+        total_cost_usd: 0.02, cost_partial: false,
+      }),
+    }))
+    expect(screen.queryByRole('button', { name: /why this cost is a lower bound/i })).toBeNull()
+    const costWrapper = screen.getByText('$0.02')
+    expect(costWrapper.tagName).toBe('SPAN')
+    expect(costWrapper).toHaveAttribute('class', 'inline-flex items-baseline gap-1.5')
+    expect(Array.from(costWrapper.childNodes)).toEqual([
+      expect.objectContaining({ nodeType: Node.TEXT_NODE, textContent: '$0.02' }),
+    ])
   })
 
   it('breaks usage down by stage and reports failed-call waste', () => {
