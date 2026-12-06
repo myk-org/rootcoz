@@ -6900,15 +6900,39 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
     carried = 0
     skipped_existing = 0
 
-    failures_to_check: list[tuple[dict[str, Any], str, str, int]] = []
+    grouped_failures: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     for failure, child_job_name, raw_child_build in _iter_all_failures(result_data):
         if not isinstance(failure, dict):
             continue
         tn = failure.get("test_name", "")
-        if not isinstance(tn, str) or not tn or not signature_hashes(failure):
+        if not isinstance(tn, str) or not tn:
             continue
-        failures_to_check.append(
-            (failure, tn, child_job_name, _coerce_sqlite_build_number(raw_child_build))
+        key = (tn, child_job_name, _coerce_sqlite_build_number(raw_child_build))
+        grouped_failures.setdefault(key, []).append(failure)
+
+    # Effective classifications are scoped by (job_id, test_name, child_job_name,
+    # child_build_number). Deduplicate identical-signature entries, and fail closed
+    # when one context carries conflicting or missing signatures so one failure
+    # never inherits another failure's cause.
+    failures_to_check: list[tuple[dict[str, Any], str, str, int]] = []
+    skipped_ambiguous = 0
+    for (tn, child_job_name, child_build_number), group in grouped_failures.items():
+        if any(not signature_hashes(f) for f in group):
+            continue
+        if len(group) > 1 and any(
+            not signatures_match(a, b)
+            for idx, a in enumerate(group)
+            for b in group[idx + 1 :]
+        ):
+            skipped_ambiguous += 1
+            continue
+        failures_to_check.append((group[0], tn, child_job_name, child_build_number))
+
+    if skipped_ambiguous:
+        logger.debug(
+            "Skipped %d ambiguous multi-signature failure key(s) during carry-forward for job_id=%s",
+            skipped_ambiguous,
+            job_id,
         )
 
     if not failures_to_check:
@@ -6925,6 +6949,10 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
             (r["test_name"], r["job_name"] or "", r["child_build_number"] or 0)
             for r in await existing_cursor.fetchall()
         }
+
+        pending_inserts: list[
+            tuple[str, str, str, str, str, str, str, int, str, str | None]
+        ] = []
 
         for failure, test_name, child_job_name, child_build_number in failures_to_check:
             key = (test_name, child_job_name, child_build_number)
@@ -6976,40 +7004,85 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
 
             sig_v1 = _signature_field(failure, "error_signature")
             sig_v2 = _signature_field(failure, "error_signature_v2") or None
-
-            # Copy the user's override to the new job with explicit provenance
-            await db.execute(
-                "INSERT INTO test_classifications "
-                "(test_name, job_name, parent_job_name, job_id, classification, "
-                "reason, references_info, created_by, visible, child_build_number, "
-                "error_signature, error_signature_v2, is_carried_forward) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 1)",
+            created_by = matched_row["created_by"] or ""
+            pending_inserts.append(
                 (
                     test_name,
                     child_job_name,
                     matched_row["parent_job_name"] or job_name,
-                    job_id,
                     matched_row["classification"],
-                    f"Carried forward from user override{' by ' + matched_row['created_by'] if matched_row['created_by'] else ''}",
+                    f"Carried forward from user override{' by ' + created_by if created_by else ''}",
                     matched_row["references_info"] or "",
-                    matched_row["created_by"] or "",
+                    created_by,
                     child_build_number,
                     sig_v1,
                     sig_v2,
-                ),
-            )
-            existing_keys.add(key)
-            carried += 1
-            logger.info(
-                "Carried forward user override for %s: %s (by %s) to job %s",
-                test_name,
-                matched_row["classification"],
-                matched_row["created_by"] or "<unattributed>",
-                job_id,
+                )
             )
 
-        if carried:
-            await db.commit()
+        if pending_inserts:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                for (
+                    test_name,
+                    child_job_name,
+                    parent_job_name,
+                    classification,
+                    reason,
+                    references_info,
+                    created_by,
+                    child_build_number,
+                    sig_v1,
+                    sig_v2,
+                ) in pending_inserts:
+                    # Re-check atomically under SQLite's write lock so a manual
+                    # override committed after the initial snapshot is never
+                    # shadowed by a carried-forward row.
+                    insert_cursor = await db.execute(
+                        "INSERT INTO test_classifications "
+                        "(test_name, job_name, parent_job_name, job_id, classification, "
+                        "reason, references_info, created_by, visible, child_build_number, "
+                        "error_signature, error_signature_v2, is_carried_forward) "
+                        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 1 "
+                        "WHERE NOT EXISTS ("
+                        "SELECT 1 FROM test_classifications "
+                        "WHERE job_id = ? AND test_name = ? AND job_name = ? "
+                        "AND child_build_number = ? AND visible = 1 "
+                        f"AND classification IN {_PRIMARY_CLASSIFICATIONS_SQL}"
+                        ")",
+                        (
+                            test_name,
+                            child_job_name,
+                            parent_job_name,
+                            job_id,
+                            classification,
+                            reason,
+                            references_info,
+                            created_by,
+                            child_build_number,
+                            sig_v1,
+                            sig_v2,
+                            job_id,
+                            test_name,
+                            child_job_name,
+                            child_build_number,
+                        ),
+                    )
+                    if insert_cursor.rowcount == 0:
+                        skipped_existing += 1
+                        continue
+                    carried += 1
+                    logger.info(
+                        "Carried forward user override for %s: %s (by %s) to job %s",
+                        test_name,
+                        classification,
+                        created_by or "<unattributed>",
+                        job_id,
+                    )
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
 
     if skipped_existing:
         logger.debug(

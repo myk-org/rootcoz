@@ -1145,3 +1145,124 @@ async def test_submitted_carried_forward_rows_do_not_skew_reports(
     assert after["overridden_groups"] == baseline["overridden_groups"]
     assert after["group_accuracy_pct"] == baseline["group_accuracy_pct"]
     assert after["details"] == baseline["details"]
+
+
+async def test_carry_forward_fails_closed_on_ambiguous_multi_signature_same_context(
+    setup_test_db: Path,
+) -> None:
+    """Conflicting signatures for the same test context in one run fail closed."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1a",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="sig_A",
+        error_signature_v2="v2_A",
+    )
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1b",
+        "t1",
+        classification="INFRASTRUCTURE",
+        username="bob",
+        error_signature="sig_B",
+        error_signature_v2="v2_B",
+    )
+
+    with patch.object(storage.logger, "debug") as mock_debug:
+        carried = await storage.carry_forward_user_overrides(
+            "job-ambiguous",
+            _result_payload(
+                [
+                    {
+                        "test_name": "t1",
+                        "error_signature": "sig_A",
+                        "error_signature_v2": "v2_A",
+                    },
+                    {
+                        "test_name": "t1",
+                        "error_signature": "sig_B",
+                        "error_signature_v2": "v2_B",
+                    },
+                ]
+            ),
+        )
+
+    assert carried == 0
+    assert await _fetch_tc_rows(setup_test_db, "job-ambiguous", columns="id") == []
+    assert any(
+        "Skipped %d ambiguous multi-signature failure key(s)" in str(call.args[0])
+        and call.args[1] == 1
+        and call.args[2] == "job-ambiguous"
+        for call in mock_debug.call_args_list
+    )
+
+
+async def test_carry_forward_atomic_guard_preserves_concurrent_human_override(
+    setup_test_db: Path,
+) -> None:
+    """A human override committed after the initial snapshot is never shadowed."""
+    from contextlib import asynccontextmanager
+
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_a",
+        error_signature_v2="v2_a",
+    )
+
+    real_connect_db = storage._connect_db
+    injected = False
+
+    @asynccontextmanager
+    async def _racing_connect_db(*args: Any, **kwargs: Any):
+        async with real_connect_db(*args, **kwargs) as db:
+            real_execute = db.execute
+
+            async def _intercepted_execute(sql: str, parameters: Any = ()):
+                nonlocal injected
+                if not injected and sql == "BEGIN IMMEDIATE":
+                    injected = True
+                    # Commit a concurrent human override on a separate connection
+                    # right after the initial snapshot and before the write lock.
+                    async with aiosqlite.connect(setup_test_db) as rival:
+                        await rival.execute(
+                            "INSERT INTO test_classifications "
+                            "(test_name, job_name, parent_job_name, job_id, classification, "
+                            "reason, created_by, visible, child_build_number, "
+                            "error_signature, error_signature_v2, is_carried_forward) "
+                            "VALUES ('t1', '', ?, 'job-2', 'INFRASTRUCTURE', 'User override', "
+                            "'bob', 1, 0, 'v1_a', 'v2_a', 0)",
+                            (_PARENT_JOB,),
+                        )
+                        await rival.commit()
+                return await real_execute(sql, parameters)
+
+            with patch.object(db, "execute", side_effect=_intercepted_execute):
+                yield db
+
+    with patch.object(storage, "_connect_db", side_effect=_racing_connect_db):
+        carried = await storage.carry_forward_user_overrides(
+            "job-2",
+            _result_payload(
+                [
+                    {
+                        "test_name": "t1",
+                        "error_signature": "v1_a",
+                        "error_signature_v2": "v2_a",
+                    }
+                ]
+            ),
+        )
+
+    assert injected is True
+    assert carried == 0
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 1
+    assert rows[0]["classification"] == "INFRASTRUCTURE"
+    assert rows[0]["created_by"] == "bob"
+    assert rows[0]["is_carried_forward"] == 0
