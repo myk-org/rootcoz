@@ -9428,6 +9428,86 @@ class TestHistoryEndpoints:
         assert isinstance(data["most_common_failures"], list)
         assert data["recent_trend"] in ("stable", "improving", "worsening")
 
+    @pytest.mark.asyncio
+    async def test_history_endpoints_match_child_job_name(
+        self, test_client, temp_db_path: Path
+    ) -> None:
+        """API endpoints match child_job_name and guard empty /history/stats/ (#715)."""
+        import aiosqlite
+
+        test_name = "tests.suite.TestChild.test_api"
+        async with aiosqlite.connect(temp_db_path) as db:
+            # 2 completed parent builds with child-api (1 failed, 1 passed)
+            for idx, failed in enumerate([True, False]):
+                jid = f"api-child-{idx}"
+                await db.execute(
+                    "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                    " VALUES (?, '', 'completed', ?, 'parent-api')",
+                    (jid, json.dumps({"job_name": "parent-api", "failures": []})),
+                )
+                await db.execute(
+                    "INSERT INTO test_entries"
+                    " (job_id, child_job_name, child_build_number, test_name, duration, status)"
+                    " VALUES (?, 'child-api', ?, ?, 1.0, ?)",
+                    (jid, idx + 1, test_name, "failed" if failed else "passed"),
+                )
+                if failed:
+                    await db.execute(
+                        "INSERT INTO failure_history"
+                        " (job_id, job_name, build_number, test_name, error_message,"
+                        "  error_signature, classification, child_job_name, child_build_number)"
+                        " VALUES (?, 'parent-api', ?, ?, 'boom', 'sig-api', 'PRODUCT BUG', 'child-api', ?)",
+                        (jid, idx + 1, test_name, idx + 1),
+                    )
+            # Standalone build (child_job_name='') to verify /history/stats/ does not match it
+            await db.execute(
+                "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                " VALUES ('api-standalone', '', 'completed', ?, 'standalone-api')",
+                (json.dumps({"job_name": "standalone-api", "failures": []}),),
+            )
+            await db.execute(
+                "INSERT INTO failure_history"
+                " (job_id, job_name, build_number, test_name, error_message,"
+                "  error_signature, classification, child_job_name, child_build_number)"
+                " VALUES ('api-standalone', 'standalone-api', 1, 'tests.other', 'err', 'sig-2', 'CODE ISSUE', '', 0)"
+            )
+            await db.commit()
+
+        # GET /history/test/{test_name}?job_name=<child>
+        resp_test = test_client.get(f"/history/test/{test_name}?job_name=child-api")
+        assert resp_test.status_code == 200
+        test_data = resp_test.json()
+        assert test_data["failures"] == 1
+        assert test_data["total_runs"] == 2
+        assert test_data["passes"] == 1
+        assert test_data["failure_rate"] == 0.5
+
+        # GET /history/stats/<child>
+        resp_stats = test_client.get("/history/stats/child-api")
+        assert resp_stats.status_code == 200
+        stats_data = resp_stats.json()
+        assert stats_data["total_builds_analyzed"] == 2
+        assert stats_data["builds_with_failures"] == 1
+        assert stats_data["overall_failure_rate"] == 0.5
+
+        # GET /history/stats/ (empty job_name must return 0, never match standalone rows)
+        resp_empty = test_client.get("/history/stats/")
+        assert resp_empty.status_code == 200
+        empty_data = resp_empty.json()
+        assert empty_data["total_builds_analyzed"] == 0
+        assert empty_data["builds_with_failures"] == 0
+
+        # GET /history/failures?job_name=<child> and ?search=<child>
+        resp_fail_job = test_client.get("/history/failures?job_name=child-api")
+        assert resp_fail_job.status_code == 200
+        assert resp_fail_job.json()["total"] == 1
+        assert resp_fail_job.json()["failures"][0]["child_job_name"] == "child-api"
+
+        resp_fail_search = test_client.get("/history/failures?search=child-api")
+        assert resp_fail_search.status_code == 200
+        assert resp_fail_search.json()["total"] == 1
+        assert resp_fail_search.json()["failures"][0]["child_job_name"] == "child-api"
+
 
 class TestClassifyEndpoint:
     """Regression tests for POST /history/classify."""

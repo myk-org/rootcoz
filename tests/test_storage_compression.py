@@ -876,12 +876,13 @@ async def test_the_file_report_describes_the_connection_not_the_path(
     db_path = _storage
     await _insert_legacy("job-report", _payload(failure_count=20))
     bigger = tmp_path / "bigger.db"
-    filler_rows = max(400, (db_path.stat().st_size // 1024) + 256)
+    # Guarantee bigger.db is strictly larger than db_path regardless of schema growth.
+    rows_needed = max(400, (db_path.stat().st_size // 1024) + 200)
     conn = sqlite3.connect(bigger)
     try:
         conn.execute("CREATE TABLE filler (b BLOB)")
         conn.executemany(
-            "INSERT INTO filler VALUES (?)", [(b"x" * 1024,)] * filler_rows
+            "INSERT INTO filler VALUES (?)", [(b"x" * 1024,)] * rows_needed
         )
         conn.commit()
     finally:

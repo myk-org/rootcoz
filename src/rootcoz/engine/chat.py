@@ -353,6 +353,10 @@ _CLASSIFICATION_HISTORY_FIELDS_DOC = (
     "true = carried-forward copy)."
 )
 
+_HISTORY_JOB_NAME_DESC = (
+    "CI job name (top-level or child job name; required for pass/fail rates)"
+)
+
 
 def _tool_get_classification_history(
     *,
@@ -419,7 +423,7 @@ def build_analysis_history_tools(
             properties={
                 "job_name": {
                     "type": "string",
-                    "description": "CI job name (required for pass/fail rates)",
+                    "description": _HISTORY_JOB_NAME_DESC,
                 },
             },
             required=["test_name", "job_name"],
@@ -480,7 +484,7 @@ def build_analysis_history_tools(
                 "properties": {
                     "job_name": {
                         "type": "string",
-                        "description": "Jenkins / CI job name",
+                        "description": _HISTORY_JOB_NAME_DESC,
                     },
                 },
                 "required": ["job_name"],
@@ -892,7 +896,7 @@ def build_chat_custom_tools(
             properties={
                 "job_name": {
                     "type": "string",
-                    "description": "CI job name (required for pass/fail rates)",
+                    "description": _HISTORY_JOB_NAME_DESC,
                 },
             },
             required=["test_name", "job_name"],
