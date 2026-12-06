@@ -155,7 +155,7 @@ Sparse field paths include `result.summary`, `result.failed_count`, `result.fail
 
 | Command | Flags | Purpose |
 | --- | --- | --- |
-| `test TEST_NAME` | `--limit`/`-l` (20), `--job-name`/`-j`, `--exclude-job-id` | Failure rate, last classification, recent runs, and comments for one test. `--job-name` matches both top-level and child job names. |
+| `test TEST_NAME` | `--limit`/`-l` (20), `--job-name`/`-j`, `--exclude-job-id` | Total runs, passes, skipped count (when non-zero), failures, failure rate, consecutive failure streak, last classification, recent runs, and comments for one test. `--job-name` matches both top-level and child job names. |
 | `search` | `--signature`/`-s` (required), `--exclude-job-id` | Other tests that failed with the same error signature. |
 | `stats JOB_NAME` | `--exclude-job-id` | Aggregate failure rate and most common failures for a top-level or child job name. |
 | `failures` | `--limit`/`-l` (50), `--offset`/`-o` (0), `--search`/`-s`, `--classification`/`-c`, `--job-name`/`-j` | Paginated failure list. `--job-name` and `--search` match both top-level and child job names. |

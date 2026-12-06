@@ -41,6 +41,7 @@ export function TestHistoryPage() {
   if (!data) return null
 
   const rate = data.failure_rate !== null ? Math.round(data.failure_rate * 100) : null
+  const skipped = data.skipped ?? 0
 
   return (
     <div className="space-y-6">
@@ -50,10 +51,12 @@ export function TestHistoryPage() {
       </div>
 
       {/* Stats */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className={`grid grid-cols-2 ${skipped > 0 ? 'sm:grid-cols-6' : 'sm:grid-cols-5'} gap-3`}>
         <StatCard label="Failure Rate" value={rate !== null ? `${rate}%` : 'N/A'} color={rate === null ? 'text-text-tertiary' : rate > 50 ? 'text-signal-red' : rate > 20 ? 'text-signal-orange' : 'text-signal-green'} />
         <StatCard label="Total Runs" value={String(data.total_runs)} />
+        <StatCard label="Passes" value={data.passes !== null ? String(data.passes) : 'N/A'} color={data.passes !== null ? 'text-signal-green' : 'text-text-tertiary'} />
         <StatCard label="Failures" value={String(data.failures)} color="text-signal-red" />
+        {skipped > 0 && <StatCard label="Skipped" value={String(skipped)} color="text-text-secondary" />}
         <StatCard label="Consecutive" value={String(data.consecutive_failures)} color={data.consecutive_failures > 2 ? 'text-signal-red' : 'text-text-primary'} />
       </div>
 
