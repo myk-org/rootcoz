@@ -7011,6 +7011,26 @@ _TC_LATEST_JOIN = """
 
 _FH_COMPLETED_JOIN = "LEFT JOIN results r ON r.job_id = fh.job_id"
 _FH_COMPLETED_PRED = "(r.job_id IS NULL OR r.status = 'completed')"
+# Exclude stale failure_history rows for a build where test_entries already
+# holds a non-failing outcome for the same (test_name, job_id, child_job_name)
+# and no failing entry (e.g. failure_history repopulation failed after a
+# re-analysis where the test now passes/skips).
+_FH_NOT_SUPERSEDED_BY_TE_PRED = (
+    "NOT EXISTS ("
+    " SELECT 1 FROM test_entries te_cur"
+    " WHERE te_cur.test_name = fh.test_name"
+    " AND te_cur.job_id = fh.job_id"
+    " AND te_cur.child_job_name = fh.child_job_name"
+    " AND te_cur.status != 'failed'"
+    " AND NOT EXISTS ("
+    "  SELECT 1 FROM test_entries te_fail"
+    "  WHERE te_fail.test_name = fh.test_name"
+    "  AND te_fail.job_id = fh.job_id"
+    "  AND te_fail.child_job_name = fh.child_job_name"
+    "  AND te_fail.status = 'failed'"
+    " )"
+    ")"
+)
 
 
 async def _get_last_classification(
@@ -7024,7 +7044,8 @@ async def _get_last_classification(
         f" FROM failure_history fh"
         f" {_FH_COMPLETED_JOIN}"
         f" {_TC_LATEST_JOIN}"
-        f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{job_filter}"
+        f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}"
+        f" AND {_FH_NOT_SUPERSEDED_BY_TE_PRED}{job_filter}"
         f" ORDER BY COALESCE(r.created_at, fh.analyzed_at) DESC, fh.id DESC LIMIT 1",
         params,
     )
@@ -7053,7 +7074,8 @@ async def _get_classification_breakdown(
         f" FROM failure_history fh"
         f" {_FH_COMPLETED_JOIN}"
         f" {_TC_LATEST_JOIN}"
-        f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{job_filter}"
+        f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}"
+        f" AND {_FH_NOT_SUPERSEDED_BY_TE_PRED}{job_filter}"
         f" GROUP BY eff_class",
         params,
     )
@@ -7125,14 +7147,25 @@ def _completed_builds_for_job_sql(
     exclude_job_id: str = "",
     *,
     legacy_only: bool = False,
+    legacy_before: str | None = None,
     include_created_at: bool = False,
 ) -> tuple[str, list[Any]]:
-    """Build UNION SQL yielding completed ``job_id``s (and optional ``created_at``) for *job_name*."""
+    """Build UNION SQL yielding completed ``job_id``s (and optional ``created_at``) for *job_name*.
+
+    When *legacy_only* is ``True``, restricts to builds lacking ``test_entries``.
+    When *legacy_before* is also provided (earliest completed build timestamp
+    with ``test_entries`` for *job_name*), limits legacy builds strictly to
+    ``r.created_at < legacy_before`` so modern empty-report / console-only
+    failure builds are never miscounted as inferred legacy passes.
+    """
     exclude_r = " AND r.job_id != ?" if exclude_job_id else ""
-    branch_params: list[Any] = (
-        [job_name, exclude_job_id] if exclude_job_id else [job_name]
-    )
+    branch_params: list[Any] = [job_name]
+    if exclude_job_id:
+        branch_params.append(exclude_job_id)
     legacy_r = f" AND {_no_test_entries_predicate('r.job_id')}" if legacy_only else ""
+    if legacy_only and legacy_before:
+        legacy_r += " AND r.created_at < ?"
+        branch_params.append(legacy_before)
     cols = "r.job_id, r.created_at" if include_created_at else "r.job_id"
     branches = [
         (
@@ -7157,6 +7190,28 @@ def _completed_builds_for_job_sql(
         f" WHERE r.status = 'completed' AND fh.child_job_name != '' AND fh.child_job_name = ?{exclude_r}{legacy_r}"
     )
     return " UNION ".join(branches), branch_params * len(branches)
+
+
+async def _get_earliest_test_entries_ts(
+    db: aiosqlite.Connection,
+    job_name: str,
+) -> str | None:
+    """Return earliest completed ``results.created_at`` with ``test_entries`` for *job_name*."""
+    cursor = await db.execute(
+        "SELECT MIN(created_at) FROM ("
+        " SELECT r.created_at FROM results r"
+        " WHERE r.status = 'completed' AND r.job_name = ?"
+        " AND EXISTS (SELECT 1 FROM test_entries te WHERE te.job_id = r.job_id)"
+        " UNION ALL"
+        " SELECT r.created_at FROM test_entries te"
+        " JOIN results r ON r.job_id = te.job_id"
+        " WHERE r.status = 'completed'"
+        " AND te.child_job_name != '' AND te.child_job_name = ?"
+        ")",
+        (job_name, job_name),
+    )
+    row = await cursor.fetchone()
+    return row[0] if row else None
 
 
 async def _count_completed_builds_for_job(
@@ -7232,18 +7287,18 @@ def _test_history_cte(
             SELECT
                 job_id,
                 MAX(build_ts) AS build_ts,
-                MAX(is_failed) AS is_failed,
-                MAX(is_passed) AS is_passed,
-                MAX(is_skipped) AS is_skipped,
+                CASE WHEN MAX(from_te) = 1 THEN MAX(te_failed) ELSE MAX(from_fh) END AS is_failed,
+                CASE WHEN MAX(from_te) = 1 THEN MAX(te_passed) ELSE 0 END AS is_passed,
+                CASE WHEN MAX(from_te) = 1 THEN MAX(te_skipped) ELSE 0 END AS is_skipped,
                 MAX(from_te) AS from_te,
                 MAX(from_fh) AS from_fh
             FROM (
                 SELECT
                     job_id,
                     build_ts,
-                    has_failed AS is_failed,
-                    CASE WHEN has_failed = 0 AND has_passed = 1 THEN 1 ELSE 0 END AS is_passed,
-                    CASE WHEN has_failed = 0 AND has_passed = 0 AND has_skipped = 1 THEN 1 ELSE 0 END AS is_skipped,
+                    has_failed AS te_failed,
+                    CASE WHEN has_failed = 0 AND has_passed = 1 THEN 1 ELSE 0 END AS te_passed,
+                    CASE WHEN has_failed = 0 AND has_passed = 0 AND has_skipped = 1 THEN 1 ELSE 0 END AS te_skipped,
                     1 AS from_te,
                     0 AS from_fh
                 FROM te_builds
@@ -7251,9 +7306,9 @@ def _test_history_cte(
                 SELECT
                     job_id,
                     build_ts,
-                    1 AS is_failed,
-                    0 AS is_passed,
-                    0 AS is_skipped,
+                    0 AS te_failed,
+                    0 AS te_passed,
+                    0 AS te_skipped,
                     0 AS from_te,
                     1 AS from_fh
                 FROM fh_builds
@@ -7283,7 +7338,7 @@ async def _get_test_history_summary(
                 COUNT(CASE WHEN is_failed = 0 AND is_passed = 1 THEN 1 END) AS te_passes,
                 COUNT(CASE WHEN is_failed = 0 AND is_passed = 0 AND is_skipped = 1 THEN 1 END) AS skipped,
                 COUNT(CASE WHEN from_te = 1 THEN 1 END) AS te_build_count,
-                COUNT(CASE WHEN from_fh = 1 THEN 1 END) AS fh_failures,
+                COUNT(CASE WHEN is_failed = 1 AND from_fh = 1 THEN 1 END) AS fh_failures,
                 COUNT(CASE WHEN is_failed = 1 AND from_te = 0 THEN 1 END) AS fh_only_failures,
                 MIN(NULLIF(build_ts, '')) AS first_seen,
                 MAX(NULLIF(build_ts, '')) AS last_seen
@@ -7301,9 +7356,14 @@ async def _get_test_history_summary(
     last_seen = summary_row["last_seen"]
 
     legacy_passes = 0
+    earliest_te_ts: str | None = None
     if job_name and (failures > 0 or te_passes > 0):
+        earliest_te_ts = await _get_earliest_test_entries_ts(db, job_name)
         legacy_sql, legacy_params = _completed_builds_for_job_sql(
-            job_name, exclude_job_id, legacy_only=True
+            job_name,
+            exclude_job_id,
+            legacy_only=True,
+            legacy_before=earliest_te_ts,
         )
         cursor = await db.execute(
             f"WITH fh_builds AS ("
@@ -7325,6 +7385,7 @@ async def _get_test_history_summary(
                 job_name,
                 exclude_job_id,
                 legacy_only=True,
+                legacy_before=earliest_te_ts,
                 include_created_at=True,
             )
             timeline_extra = f"""
@@ -7517,7 +7578,8 @@ async def get_test_history(
                     FROM failure_history fh
                     {_FH_COMPLETED_JOIN}
                     {_TC_LATEST_JOIN}
-                    WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{job_filter}
+                    WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}
+                    AND {_FH_NOT_SUPERSEDED_BY_TE_PRED}{job_filter}
                     ORDER BY COALESCE(r.created_at, fh.analyzed_at) DESC, fh.id DESC LIMIT ?""",
                 [*params, limit],
             )

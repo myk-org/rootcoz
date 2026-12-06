@@ -2535,6 +2535,123 @@ class TestTestEntriesHistory:
             assert scoped["total_runs"] == 4
             assert scoped["failure_rate"] == 0.25
 
+    async def test_get_test_history_stale_failure_history_does_not_override_test_entries(
+        self, setup_test_db
+    ):
+        """Current test_entries pass/skip overrides stale failure_history rows for the same build."""
+        import aiosqlite
+
+        test_name = "tests.reanalyze.TestStale.test_now_passing"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # Build 1: genuine failure
+            await _insert_build(
+                db,
+                "stale-1",
+                "stale-job",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "stale-1", test_name, "failed")
+            await _insert_failure(
+                db,
+                "stale-1",
+                "stale-job",
+                test_name,
+                build_number=1,
+                classification="PRODUCT BUG",
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            # Build 2: test_entries was replaced with 'passed' on re-analysis,
+            # while a stale failure_history row remained.
+            await _insert_build(
+                db,
+                "stale-2",
+                "stale-job",
+                build_number=2,
+                created_at="2026-04-02 10:00:00",
+            )
+            await _insert_test_entry(db, "stale-2", test_name, "passed")
+            await _insert_failure(
+                db,
+                "stale-2",
+                "stale-job",
+                test_name,
+                build_number=2,
+                classification="CODE ISSUE",
+                analyzed_at="2026-04-02 10:00:00",
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="stale-job")
+            assert res["failures"] == 1
+            assert res["passes"] == 1
+            assert res["total_runs"] == 2
+            assert res["failure_rate"] == 0.5
+            assert res["consecutive_failures"] == 0
+            assert res["classifications"] == {"PRODUCT BUG": 1}
+            assert [r["job_id"] for r in res["recent_runs"]] == ["stale-1"]
+
+    async def test_get_test_history_modern_empty_report_build_not_counted_as_pass(
+        self, setup_test_db
+    ):
+        """Modern builds with zero test_entries (compile/infra failures) never count as passes or reset streaks."""
+        import aiosqlite
+
+        test_name = "tests.modern.TestEmpty.test_compile_break"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # Build 1 (modern): failed with test_entries
+            await _insert_build(
+                db,
+                "emp-1",
+                "emp-job",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "emp-1", test_name, "failed")
+            await _insert_failure(
+                db,
+                "emp-1",
+                "emp-job",
+                test_name,
+                build_number=1,
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            # Build 2 (modern): failed with test_entries
+            await _insert_build(
+                db,
+                "emp-2",
+                "emp-job",
+                build_number=2,
+                created_at="2026-04-02 10:00:00",
+            )
+            await _insert_test_entry(db, "emp-2", test_name, "failed")
+            await _insert_failure(
+                db,
+                "emp-2",
+                "emp-job",
+                test_name,
+                build_number=2,
+                analyzed_at="2026-04-02 10:00:00",
+            )
+            # Build 3 (modern): compile/infra failure — completed with zero test_entries
+            await _insert_build(
+                db,
+                "emp-3",
+                "emp-job",
+                build_number=3,
+                created_at="2026-04-03 10:00:00",
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="emp-job")
+            assert res["failures"] == 2
+            assert res["passes"] == 0
+            assert res["total_runs"] == 2
+            assert res["failure_rate"] == 1.0
+            assert res["consecutive_failures"] == 2
+
     async def test_test_entries_name_index_used_in_query_plan(self, setup_test_db):
         import aiosqlite
 

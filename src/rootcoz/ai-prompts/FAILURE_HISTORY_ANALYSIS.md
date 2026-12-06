@@ -19,7 +19,7 @@ You do **not** have bash. Do **not** use curl. Call the HTTP tools listed below 
 For EVERY failed test, call `get_failure_history` with `test_name` BEFORE making any classification.
 
 Examine:
-- `passes`, `skipped`, `total_runs`, and `note` — returned from recorded per-test `test_entries` runs even when `failures == 0`, so you can distinguish a `REGRESSION` (previously passing test that just started failing) from a `NEW` test with no prior runs, and spot `FLAKY` tests with mixed pass/fail runs. Check `note` for provenance: `"recorded test runs"` indicates observed per-test outcomes, while `"estimated"` indicates legacy build-level estimates.
+- `passes`, `skipped`, `total_runs`, and `note` — returned from recorded per-test `test_entries` runs even when `failures == 0`, so you can distinguish a `REGRESSION` (previously passing test that just started failing) from a `NEW` test with no prior runs, and spot `FLAKY` tests with mixed pass/fail runs. Always trust the API response's `note` field over older repository-specific prompt notes about pass estimation: when `note` says `"recorded test runs"`, `passes` and `total_runs` are exact per-test observations from `test_entries` (not job-level estimates), whereas `"estimated"` indicates legacy build-level estimates.
 - `failure_rate` — how often does this test fail?
 - `consecutive_failures` — true consecutive failing-build streak (broken by passing builds; skipped runs neither break nor increment the streak).
 - `classifications` — how was it classified before?
