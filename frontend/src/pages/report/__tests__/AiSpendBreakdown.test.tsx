@@ -57,6 +57,19 @@ describe('AiSpendBreakdown', () => {
     expect(container.querySelectorAll('button button')).toHaveLength(0)
   })
 
+  it('spaces the formatted cost and lower-bound trigger so they never render flush', () => {
+    renderSection(result({
+      token_usage: summary([call({ cost_usd: null })], {
+        total_cost_usd: 0, cost_partial: true,
+      }),
+    }))
+    const trigger = screen.getByRole('button', { name: /why this cost is a lower bound/i })
+    const costWrapper = trigger.parentElement
+    expect(costWrapper).not.toBeNull()
+    expect(costWrapper).toHaveTextContent(/\$0\.00/)
+    expect(costWrapper).toHaveClass('inline-flex', 'items-baseline', 'gap-1.5')
+  })
+
   it('breaks usage down by stage and reports failed-call waste', () => {
     renderSection(result({
       token_usage: summary([
