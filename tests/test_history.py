@@ -2592,6 +2592,107 @@ class TestTestEntriesHistory:
             assert res["classifications"] == {"PRODUCT BUG": 1}
             assert [r["job_id"] for r in res["recent_runs"]] == ["stale-1"]
 
+    async def test_get_test_history_child_build_number_scopes_superseding_test_entries(
+        self, setup_test_db
+    ):
+        """A pass in child build #11 must not hide a failure_history failure in child build #10."""
+        import aiosqlite
+
+        test_name = "tests.child.TestScope.test_child_build_num"
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(
+                db,
+                "cb-1",
+                "parent-cb",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            # Child build #10 failed (failure_history only)
+            await _insert_failure(
+                db,
+                "cb-1",
+                "parent-cb",
+                test_name,
+                child_job_name="child-a",
+                child_build_number=10,
+                classification="PRODUCT BUG",
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            # Child build #11 of the same child_job_name passed (test_entries)
+            await _insert_test_entry(
+                db,
+                "cb-1",
+                test_name,
+                "passed",
+                child_job_name="child-a",
+                child_build_number=11,
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="child-a")
+            assert res["failures"] == 1
+            assert res["passes"] == 0
+            assert res["total_runs"] == 1
+            assert res["consecutive_failures"] == 1
+            assert res["classifications"] == {"PRODUCT BUG": 1}
+            assert [r["child_build_number"] for r in res["recent_runs"]] == [10]
+
+    async def test_get_test_history_other_child_pass_does_not_hide_fh_only_child_failure(
+        self, setup_test_db
+    ):
+        """A test_entries pass in child-pass must not mask a failure_history-only failure in child-fail."""
+        import aiosqlite
+
+        test_name = "tests.child.TestScope.test_other_child"
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(
+                db,
+                "oc-1",
+                "parent-oc",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_failure(
+                db,
+                "oc-1",
+                "parent-oc",
+                test_name,
+                child_job_name="child-fail",
+                child_build_number=10,
+                classification="INFRASTRUCTURE",
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(
+                db,
+                "oc-1",
+                test_name,
+                "passed",
+                child_job_name="child-pass",
+                child_build_number=20,
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            parent_res = await storage.get_test_history(test_name, job_name="parent-oc")
+            assert parent_res["failures"] == 1
+            assert parent_res["passes"] == 0
+            assert parent_res["total_runs"] == 1
+            assert parent_res["failure_rate"] == 1.0
+            assert parent_res["consecutive_failures"] == 1
+            assert parent_res["classifications"] == {"INFRASTRUCTURE": 1}
+            assert [r["child_job_name"] for r in parent_res["recent_runs"]] == [
+                "child-fail"
+            ]
+
+            child_pass_res = await storage.get_test_history(
+                test_name, job_name="child-pass"
+            )
+            assert child_pass_res["failures"] == 0
+            assert child_pass_res["passes"] == 1
+            assert child_pass_res["total_runs"] == 1
+            assert child_pass_res["consecutive_failures"] == 0
+
     async def test_get_test_history_modern_empty_report_build_not_counted_as_pass(
         self, setup_test_db
     ):

@@ -7012,21 +7012,24 @@ _TC_LATEST_JOIN = """
 _FH_COMPLETED_JOIN = "LEFT JOIN results r ON r.job_id = fh.job_id"
 _FH_COMPLETED_PRED = "(r.job_id IS NULL OR r.status = 'completed')"
 # Exclude stale failure_history rows for a build where test_entries already
-# holds a non-failing outcome for the same (test_name, job_id, child_job_name)
-# and no failing entry (e.g. failure_history repopulation failed after a
-# re-analysis where the test now passes/skips).
+# holds a non-failing outcome for the exact same
+# (test_name, job_id, child_job_name, child_build_number) and no failing entry
+# (e.g. failure_history repopulation failed after a re-analysis where the test
+# now passes/skips).
 _FH_NOT_SUPERSEDED_BY_TE_PRED = (
     "NOT EXISTS ("
     " SELECT 1 FROM test_entries te_cur"
     " WHERE te_cur.test_name = fh.test_name"
     " AND te_cur.job_id = fh.job_id"
     " AND te_cur.child_job_name = fh.child_job_name"
+    " AND te_cur.child_build_number = fh.child_build_number"
     " AND te_cur.status != 'failed'"
     " AND NOT EXISTS ("
     "  SELECT 1 FROM test_entries te_fail"
     "  WHERE te_fail.test_name = fh.test_name"
     "  AND te_fail.job_id = fh.job_id"
     "  AND te_fail.child_job_name = fh.child_job_name"
+    "  AND te_fail.child_build_number = fh.child_build_number"
     "  AND te_fail.status = 'failed'"
     " )"
     ")"
@@ -7280,25 +7283,26 @@ def _test_history_cte(
                 COALESCE(r.created_at, MAX(fh.analyzed_at)) AS build_ts
             FROM failure_history fh
             {_FH_COMPLETED_JOIN}
-            WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{fh_job_filter}
+            WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}
+              AND {_FH_NOT_SUPERSEDED_BY_TE_PRED}{fh_job_filter}
             GROUP BY fh.job_id
         ),
         combined AS (
             SELECT
                 job_id,
                 MAX(build_ts) AS build_ts,
-                CASE WHEN MAX(from_te) = 1 THEN MAX(te_failed) ELSE MAX(from_fh) END AS is_failed,
-                CASE WHEN MAX(from_te) = 1 THEN MAX(te_passed) ELSE 0 END AS is_passed,
-                CASE WHEN MAX(from_te) = 1 THEN MAX(te_skipped) ELSE 0 END AS is_skipped,
+                MAX(is_failed) AS is_failed,
+                MAX(is_passed) AS is_passed,
+                MAX(is_skipped) AS is_skipped,
                 MAX(from_te) AS from_te,
                 MAX(from_fh) AS from_fh
             FROM (
                 SELECT
                     job_id,
                     build_ts,
-                    has_failed AS te_failed,
-                    CASE WHEN has_failed = 0 AND has_passed = 1 THEN 1 ELSE 0 END AS te_passed,
-                    CASE WHEN has_failed = 0 AND has_passed = 0 AND has_skipped = 1 THEN 1 ELSE 0 END AS te_skipped,
+                    has_failed AS is_failed,
+                    CASE WHEN has_failed = 0 AND has_passed = 1 THEN 1 ELSE 0 END AS is_passed,
+                    CASE WHEN has_failed = 0 AND has_passed = 0 AND has_skipped = 1 THEN 1 ELSE 0 END AS is_skipped,
                     1 AS from_te,
                     0 AS from_fh
                 FROM te_builds
@@ -7306,9 +7310,9 @@ def _test_history_cte(
                 SELECT
                     job_id,
                     build_ts,
-                    0 AS te_failed,
-                    0 AS te_passed,
-                    0 AS te_skipped,
+                    1 AS is_failed,
+                    0 AS is_passed,
+                    0 AS is_skipped,
                     0 AS from_te,
                     1 AS from_fh
                 FROM fh_builds
@@ -7369,7 +7373,8 @@ async def _get_test_history_summary(
             f"WITH fh_builds AS ("
             f" SELECT fh.job_id FROM failure_history fh"
             f" {_FH_COMPLETED_JOIN}"
-            f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{fh_job_filter}"
+            f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}"
+            f" AND {_FH_NOT_SUPERSEDED_BY_TE_PRED}{fh_job_filter}"
             f" GROUP BY fh.job_id"
             f")"
             f" SELECT COUNT(*) FROM ({legacy_sql}) lb"
