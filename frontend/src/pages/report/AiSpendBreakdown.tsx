@@ -38,7 +38,7 @@ function Cost({ usage }: { usage: UsageCost | null | undefined }) {
   const resolved = resolveUsageCost(usage)
   const calls = usage?.calls ?? []
   return (
-    <span>
+    <span className="inline-flex items-baseline gap-1.5">
       {formatResolvedCost(resolved)}
       {resolved.partial && (
         <Hint
