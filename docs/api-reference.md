@@ -119,7 +119,7 @@ A submission above `max_concurrent_analyses` (default `10`) is still accepted: i
 | Method | Path | Min role | Body highlights |
 | --- | --- | --- | --- |
 | POST | `/analyze` | operator | `type` (`jenkins`, `file`, `raw`, `prow`) plus source-specific fields |
-| POST | `/submit` | operator | Same body; stops at ingest, `analysis_state=submitted` |
+| POST | `/submit` | operator | Same body; stops at ingest, `analysis_state=submitted`. When ingested failures match an earlier direct human root-cause override by error signature, those overrides are carried forward with `is_carried_forward = true` (manual overrides remain preserved if `POST /results/{job_id}/analyze` runs later) |
 | POST | `/results/{job_id}/analyze` | operator | Runs the AI pipeline on a submitted job; optional `ReAnalyzeRequest`. The claim starts a **fresh analysis window**: `analysis_started_at` and `completed_at` are reset when the job is claimed, so `GET /results/{job_id}` returns those two allowlisted fields with the new run's values rather than the earlier ingest run's |
 | POST | `/re-analyze/{job_id}` | operator | Re-runs analysis with a new `ReAnalyzeRequest` |
 | POST | `/api/failures/{failure_uuid}/re-analyze` | operator | Re-analyzes one failure in place, keeps the previous answer |

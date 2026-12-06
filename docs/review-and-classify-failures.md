@@ -59,7 +59,7 @@ Use this when you already know the job ID and test name and only need to confirm
    | Root cause | `CODE ISSUE`, `PRODUCT BUG`, `INFRASTRUCTURE` | The AI blamed the wrong owner or system |
    | Pattern | `NEW`, `REGRESSION`, `FLAKY`, `INTERMITTENT`, `KNOWN BUG`, `PERSISTENT` | The root cause is right, but the failure's behavior over time is wrong |
 
-   > **Note:** Direct human root-cause overrides carry forward to later runs of the same test and parent job only when the failure's error signature matches. Carried-forward copies do not chain onto subsequent runs.
+   > **Note:** Direct human root-cause overrides carry forward to later runs of the same test and parent job — both full analyses (`POST /analyze`) and ingest-only submissions (`POST /submit`) — only when the failure's error signature matches. Carried-forward copies do not chain onto subsequent runs, and any manual classification already set on a submitted job is preserved if you later run `POST /results/{job_id}/analyze`.
 
 7. Repeat the same flow inside child jobs when the report contains nested failures.
 

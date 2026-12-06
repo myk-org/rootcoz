@@ -6884,6 +6884,10 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
     under :func:`signatures_match` are carried forward. Failures without any
     signature hash fail closed. Carried-forward rows are persisted with
     ``is_carried_forward = 1`` so they never chain across subsequent runs.
+    Failures that already have a visible primary classification on *job_id* are
+    skipped so repeated passes (e.g. ``POST /submit`` followed by
+    ``POST /results/{job_id}/analyze``) stay idempotent and preserve manual
+    overrides.
 
     Args:
         job_id: The new analysis job ID.
@@ -6894,6 +6898,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
     """
     job_name = result_data.get("job_name", "")
     carried = 0
+    skipped_existing = 0
 
     failures_to_check: list[tuple[dict[str, Any], str, str, int]] = []
     for failure, child_job_name, raw_child_build in _iter_all_failures(result_data):
@@ -6910,7 +6915,23 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
         return 0
 
     async with _connect_db() as db:
+        existing_cursor = await db.execute(
+            "SELECT test_name, job_name, child_build_number "
+            "FROM test_classifications "
+            f"WHERE job_id = ? AND visible = 1 AND classification IN {_PRIMARY_CLASSIFICATIONS_SQL}",
+            (job_id,),
+        )
+        existing_keys: set[tuple[str, str, int]] = {
+            (r["test_name"], r["job_name"] or "", r["child_build_number"] or 0)
+            for r in await existing_cursor.fetchall()
+        }
+
         for failure, test_name, child_job_name, child_build_number in failures_to_check:
+            key = (test_name, child_job_name, child_build_number)
+            if key in existing_keys:
+                skipped_existing += 1
+                continue
+
             # Find candidate direct human overrides for this test and parent job
             # (newest first; never select carried-forward rows).
             cursor = await db.execute(
@@ -6977,6 +6998,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                     sig_v2,
                 ),
             )
+            existing_keys.add(key)
             carried += 1
             logger.info(
                 "Carried forward user override for %s: %s (by %s) to job %s",
@@ -6988,6 +7010,13 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
 
         if carried:
             await db.commit()
+
+    if skipped_existing:
+        logger.debug(
+            "Skipped %d already-classified failure(s) during carry-forward for job_id=%s",
+            skipped_existing,
+            job_id,
+        )
 
     return carried
 

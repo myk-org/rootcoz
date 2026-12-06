@@ -21788,6 +21788,236 @@ class TestSubmitIntake:
         )
         assert bad.status_code == 400
 
+    @staticmethod
+    def _seed_prior_override_for_failure(
+        *,
+        job_id: str,
+        parent_job_name: str,
+        test_name: str,
+        error_message: str,
+        stack_trace: str = "",
+        classification: str = "PRODUCT BUG",
+        username: str = "alice",
+        child_job_name: str = "",
+        child_build_number: int = 0,
+    ) -> None:
+        from rootcoz.engine.core import get_failure_signature, get_legacy_signature
+        from rootcoz.models import FailedTest
+
+        ft = FailedTest(
+            test_name=test_name,
+            error_message=error_message,
+            stack_trace=stack_trace,
+        )
+        sig_v1 = get_legacy_signature(ft)
+        sig_v2 = get_failure_signature(ft)
+
+        async def _seed() -> None:
+            async with aiosqlite.connect(storage.DB_PATH) as db:
+                await db.execute(
+                    "INSERT INTO failure_history "
+                    "(job_id, job_name, build_number, test_name, error_message, "
+                    "error_signature, error_signature_v2, classification, pattern, "
+                    "child_job_name, child_build_number) "
+                    "VALUES (?, ?, 1, ?, ?, ?, ?, 'CODE ISSUE', 'NEW', ?, ?)",
+                    (
+                        job_id,
+                        parent_job_name,
+                        test_name,
+                        error_message,
+                        sig_v1,
+                        sig_v2,
+                        child_job_name,
+                        child_build_number,
+                    ),
+                )
+                await db.commit()
+            await storage.override_classification(
+                job_id=job_id,
+                test_name=test_name,
+                classification=classification,
+                child_job_name=child_job_name,
+                child_build_number=child_build_number,
+                username=username,
+                parent_job_name=parent_job_name,
+            )
+
+        asyncio.run(_seed())
+
+    def test_submit_carries_forward_matching_human_override(self, test_client) -> None:
+        from rootcoz.main import _process_ci_source_analysis
+
+        suite_name = "submit-cf-suite"
+        test_name = "tests.cf.test_match"
+        err_msg = "AssertionError: widget exploded"
+        self._seed_prior_override_for_failure(
+            job_id="prior-job-match",
+            parent_job_name=suite_name,
+            test_name=test_name,
+            error_message=err_msg,
+            classification="PRODUCT BUG",
+            username="alice",
+        )
+        xml = (
+            f'<testsuite name="{suite_name}" tests="1" failures="1">'
+            f'<testcase classname="tests.cf" name="test_match">'
+            f'<failure message="{err_msg}"/>'
+            f"</testcase></testsuite>"
+        )
+        data, mock_process = _post_submit_queued(
+            test_client, {"type": "file", "raw_xml": xml}
+        )
+        job_id = data["job_id"]
+        asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
+
+        stored = test_client.get(f"/results/{job_id}").json()
+        assert stored["status"] == "completed"
+        assert stored["result"]["analysis_state"] == "submitted"
+
+        cls_resp = test_client.get(
+            "/history/classifications", params={"job_id": job_id}
+        )
+        assert cls_resp.status_code == 200
+        rows = cls_resp.json()["classifications"]
+        assert len(rows) == 1
+        assert rows[0]["test_name"] == test_name
+        assert rows[0]["classification"] == "PRODUCT BUG"
+        assert rows[0]["created_by"] == "alice"
+        assert rows[0]["is_carried_forward"] is True
+
+    def test_submit_does_not_carry_forward_differing_signature(
+        self, test_client
+    ) -> None:
+        from rootcoz.main import _process_ci_source_analysis
+
+        suite_name = "submit-cf-diff-suite"
+        test_name = "tests.cf.test_diff"
+        self._seed_prior_override_for_failure(
+            job_id="prior-job-diff",
+            parent_job_name=suite_name,
+            test_name=test_name,
+            error_message="AssertionError: original failure",
+            classification="PRODUCT BUG",
+            username="alice",
+        )
+        xml = (
+            f'<testsuite name="{suite_name}" tests="1" failures="1">'
+            f'<testcase classname="tests.cf" name="test_diff">'
+            f'<failure message="TimeoutError: completely different error"/>'
+            f"</testcase></testsuite>"
+        )
+        data, mock_process = _post_submit_queued(
+            test_client, {"type": "file", "raw_xml": xml}
+        )
+        job_id = data["job_id"]
+        asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
+
+        cls_resp = test_client.get(
+            "/history/classifications", params={"job_id": job_id}
+        )
+        assert cls_resp.status_code == 200
+        assert cls_resp.json()["classifications"] == []
+
+    def test_submit_zero_failure_skips_carry_forward(self, test_client) -> None:
+        from rootcoz.main import _process_ci_source_analysis
+
+        xml = (
+            '<testsuite name="submit-zero-fail-suite" tests="1" failures="0">'
+            '<testcase classname="tests.ok" name="test_passes"/>'
+            "</testsuite>"
+        )
+        data, mock_process = _post_submit_queued(
+            test_client, {"type": "file", "raw_xml": xml}
+        )
+        job_id = data["job_id"]
+        with patch(
+            "rootcoz.main._carry_forward_overrides", new_callable=AsyncMock
+        ) as mock_cf:
+            asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
+        mock_cf.assert_not_awaited()
+        stored = test_client.get(f"/results/{job_id}").json()
+        assert stored["status"] == "completed"
+        assert stored["result"]["passed_count"] == 1
+        assert stored["result"]["failed_count"] == 0
+
+    def test_submit_carries_forward_child_job_override(self, test_client) -> None:
+        from rootcoz.main import _process_ci_source_analysis
+        from rootcoz.models import ChildJobAnalysis, FailedTest
+        from rootcoz.sources.base import CISourceResult
+        from rootcoz.sources.jenkins_source import JenkinsSource
+
+        parent_job = "parent-jenkins-cf"
+        child_job = "child-jenkins-cf"
+        test_name = "tests.child.test_broken"
+        err_msg = "RuntimeError: child cluster unreachable"
+        self._seed_prior_override_for_failure(
+            job_id="prior-parent-child-job",
+            parent_job_name=parent_job,
+            test_name=test_name,
+            error_message=err_msg,
+            classification="INFRASTRUCTURE",
+            username="alice",
+            child_job_name=child_job,
+            child_build_number=10,
+        )
+
+        child_source_result = CISourceResult(
+            failures=[FailedTest(test_name=test_name, error_message=err_msg)]
+        )
+        child_analysis = ChildJobAnalysis(
+            job_name=child_job,
+            build_number=11,
+            jenkins_url="https://jenkins.example/job/child/11",
+            summary="Ingest complete",
+            failures=child_source_result.unanalyzed_failure_analyses(),
+            failed_count=1,
+        )
+        parent_source_result = CISourceResult(
+            failures=[],
+            child_job_infos=[(child_job, 11)],
+            identity={"build_number": 2},
+        )
+
+        data, mock_process = _post_submit_queued(
+            test_client,
+            {"type": "jenkins", "job_name": parent_job, "build_number": 2},
+        )
+        job_id = data["job_id"]
+        with (
+            patch.object(
+                JenkinsSource,
+                "pre_fetch",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch.object(
+                JenkinsSource,
+                "fetch",
+                new_callable=AsyncMock,
+                return_value=parent_source_result,
+            ),
+            patch.object(
+                JenkinsSource,
+                "analyze_children",
+                new_callable=AsyncMock,
+                return_value=([child_analysis], []),
+            ),
+        ):
+            asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
+
+        cls_resp = test_client.get(
+            "/history/classifications", params={"job_id": job_id}
+        )
+        assert cls_resp.status_code == 200
+        rows = cls_resp.json()["classifications"]
+        assert len(rows) == 1
+        assert rows[0]["test_name"] == test_name
+        assert rows[0]["job_name"] == child_job
+        assert rows[0]["child_build_number"] == 11
+        assert rows[0]["classification"] == "INFRASTRUCTURE"
+        assert rows[0]["created_by"] == "alice"
+        assert rows[0]["is_carried_forward"] is True
+
 
 def _post_submit_queued(test_client, payload: dict) -> tuple[dict, AsyncMock]:
     with patch(
