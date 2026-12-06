@@ -6911,10 +6911,11 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
         grouped_failures.setdefault(key, []).append(failure)
 
     # Effective classifications are scoped by (job_id, test_name, child_job_name,
-    # child_build_number). Deduplicate identical-signature entries, and fail closed
-    # when one context carries conflicting or missing signatures so one failure
-    # never inherits another failure's cause.
-    failures_to_check: list[tuple[dict[str, Any], str, str, int]] = []
+    # child_build_number). Group identical/v2-matching entries together so every
+    # member's legacy anchor remains eligible for matching, and fail closed when
+    # one context carries conflicting or missing signatures so one failure never
+    # inherits another failure's cause.
+    failures_to_check: list[tuple[list[dict[str, Any]], str, str, int]] = []
     skipped_ambiguous = 0
     for (tn, child_job_name, child_build_number), group in grouped_failures.items():
         if any(not signature_hashes(f) for f in group):
@@ -6926,7 +6927,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
         ):
             skipped_ambiguous += 1
             continue
-        failures_to_check.append((group[0], tn, child_job_name, child_build_number))
+        failures_to_check.append((group, tn, child_job_name, child_build_number))
 
     if skipped_ambiguous:
         logger.debug(
@@ -6954,7 +6955,12 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
             tuple[str, str, str, str, str, str, str, int, str, str | None]
         ] = []
 
-        for failure, test_name, child_job_name, child_build_number in failures_to_check:
+        for (
+            failure_group,
+            test_name,
+            child_job_name,
+            child_build_number,
+        ) in failures_to_check:
             key = (test_name, child_job_name, child_build_number)
             if key in existing_keys:
                 skipped_existing += 1
@@ -6976,6 +6982,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                 (test_name, job_id, AI_SYSTEM_USERNAME, job_name),
             )
             matched_row = None
+            matched_failure: dict[str, Any] | None = None
             for candidate in await cursor.fetchall():
                 if signature_hashes(candidate):
                     candidate_sig_source: Any = candidate
@@ -6995,15 +7002,23 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                     candidate_sig_source = await fh_cursor.fetchone()
                     if candidate_sig_source is None:
                         continue
-                if signatures_match(candidate_sig_source, failure):
+                matched_failure = next(
+                    (
+                        f
+                        for f in failure_group
+                        if signatures_match(candidate_sig_source, f)
+                    ),
+                    None,
+                )
+                if matched_failure is not None:
                     matched_row = candidate
                     break
 
-            if matched_row is None:
+            if matched_row is None or matched_failure is None:
                 continue
 
-            sig_v1 = _signature_field(failure, "error_signature")
-            sig_v2 = _signature_field(failure, "error_signature_v2") or None
+            sig_v1 = _signature_field(matched_failure, "error_signature")
+            sig_v2 = _signature_field(matched_failure, "error_signature_v2") or None
             created_by = matched_row["created_by"] or ""
             pending_inserts.append(
                 (

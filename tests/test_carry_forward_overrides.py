@@ -1266,3 +1266,45 @@ async def test_carry_forward_atomic_guard_preserves_concurrent_human_override(
     assert rows[0]["classification"] == "INFRASTRUCTURE"
     assert rows[0]["created_by"] == "bob"
     assert rows[0]["is_carried_forward"] == 0
+
+
+async def test_carry_forward_matches_second_group_member_legacy_anchor(
+    setup_test_db: Path,
+) -> None:
+    """An older v1-only override matching a non-first v2 group member still carries forward."""
+    await _seed_direct_override(
+        setup_test_db,
+        "job-1",
+        "t1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_second",
+        error_signature_v2=None,
+    )
+
+    carried = await storage.carry_forward_user_overrides(
+        "job-2",
+        _result_payload(
+            [
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_first",
+                    "error_signature_v2": "v2_shared",
+                },
+                {
+                    "test_name": "t1",
+                    "error_signature": "v1_second",
+                    "error_signature_v2": "v2_shared",
+                },
+            ]
+        ),
+    )
+
+    assert carried == 1
+    rows = await _fetch_tc_rows(setup_test_db, "job-2")
+    assert len(rows) == 1
+    assert rows[0]["classification"] == "PRODUCT BUG"
+    assert rows[0]["created_by"] == "alice"
+    assert rows[0]["is_carried_forward"] == 1
+    assert rows[0]["error_signature"] == "v1_second"
+    assert rows[0]["error_signature_v2"] == "v2_shared"
