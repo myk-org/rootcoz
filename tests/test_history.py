@@ -774,102 +774,148 @@ class TestGetJobStats:
             assert result["total_builds_analyzed"] == 0
 
 
-class TestChildJobHistory:
-    """Tests for matching child_job_name across history and job stats queries (#715)."""
-
-    @staticmethod
-    async def _insert_build(
-        db,
-        job_id: str,
-        job_name: str,
-        *,
-        status: str = "completed",
-        build_number: int = 1,
-    ) -> None:
+async def _insert_build(
+    db,
+    job_id: str,
+    job_name: str,
+    *,
+    status: str = "completed",
+    build_number: int = 1,
+    created_at: str | None = None,
+) -> None:
+    result_payload = json.dumps(
+        {
+            "job_name": job_name,
+            "build_number": build_number,
+            "failures": [],
+            "child_job_analyses": [],
+        }
+    )
+    if created_at is not None:
+        await db.execute(
+            "INSERT INTO results (job_id, build_url, status, result_json, job_name, created_at)"
+            " VALUES (?, '', ?, ?, ?, ?)",
+            (job_id, status, result_payload, job_name, created_at),
+        )
+    else:
         await db.execute(
             "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
             " VALUES (?, '', ?, ?, ?)",
+            (job_id, status, result_payload, job_name),
+        )
+
+
+async def _insert_test_entry(
+    db,
+    job_id: str,
+    test_name: str,
+    status: str,
+    *,
+    child_job_name: str = "",
+    child_build_number: int = 0,
+) -> None:
+    await db.execute(
+        "INSERT INTO test_entries"
+        " (job_id, child_job_name, child_build_number, test_name, duration, status)"
+        " VALUES (?, ?, ?, ?, 1.0, ?)",
+        (job_id, child_job_name, child_build_number, test_name, status),
+    )
+
+
+async def _insert_failure(
+    db,
+    job_id: str,
+    job_name: str,
+    test_name: str,
+    *,
+    child_job_name: str = "",
+    child_build_number: int = 0,
+    build_number: int = 1,
+    classification: str = "PRODUCT BUG",
+    error_message: str = "boom",
+    analyzed_at: str | None = None,
+) -> None:
+    if analyzed_at is not None:
+        await db.execute(
+            "INSERT INTO failure_history"
+            " (job_id, job_name, build_number, test_name, error_message,"
+            "  error_signature, classification, child_job_name, child_build_number, analyzed_at)"
+            " VALUES (?, ?, ?, ?, ?, 'sig-1', ?, ?, ?, ?)",
             (
                 job_id,
-                status,
-                json.dumps(
-                    {
-                        "job_name": job_name,
-                        "build_number": build_number,
-                        "failures": [],
-                        "child_job_analyses": [],
-                    }
-                ),
                 job_name,
+                build_number,
+                test_name,
+                error_message,
+                classification,
+                child_job_name,
+                child_build_number,
+                analyzed_at,
+            ),
+        )
+    else:
+        await db.execute(
+            "INSERT INTO failure_history"
+            " (job_id, job_name, build_number, test_name, error_message,"
+            "  error_signature, classification, child_job_name, child_build_number)"
+            " VALUES (?, ?, ?, ?, ?, 'sig-1', ?, ?, ?)",
+            (
+                job_id,
+                job_name,
+                build_number,
+                test_name,
+                error_message,
+                classification,
+                child_job_name,
+                child_build_number,
             ),
         )
 
-    @staticmethod
-    async def _insert_test_entry(
-        db,
-        job_id: str,
-        test_name: str,
-        status: str,
-        *,
-        child_job_name: str = "",
-        child_build_number: int = 0,
-    ) -> None:
-        await db.execute(
-            "INSERT INTO test_entries"
-            " (job_id, child_job_name, child_build_number, test_name, duration, status)"
-            " VALUES (?, ?, ?, ?, 1.0, ?)",
-            (job_id, child_job_name, child_build_number, test_name, status),
-        )
 
-    @staticmethod
-    async def _insert_failure(
-        db,
-        job_id: str,
-        job_name: str,
-        test_name: str,
-        *,
-        child_job_name: str = "",
-        child_build_number: int = 0,
-        build_number: int = 1,
-        classification: str = "PRODUCT BUG",
-        error_message: str = "boom",
-        analyzed_at: str | None = None,
-    ) -> None:
-        if analyzed_at is not None:
-            await db.execute(
-                "INSERT INTO failure_history"
-                " (job_id, job_name, build_number, test_name, error_message,"
-                "  error_signature, classification, child_job_name, child_build_number, analyzed_at)"
-                " VALUES (?, ?, ?, ?, ?, 'sig-1', ?, ?, ?, ?)",
-                (
-                    job_id,
-                    job_name,
-                    build_number,
-                    test_name,
-                    error_message,
-                    classification,
-                    child_job_name,
-                    child_build_number,
-                    analyzed_at,
-                ),
-            )
-        else:
-            await db.execute(
-                "INSERT INTO failure_history"
-                " (job_id, job_name, build_number, test_name, error_message,"
-                "  error_signature, classification, child_job_name, child_build_number)"
-                " VALUES (?, ?, ?, ?, ?, 'sig-1', ?, ?, ?)",
-                (
-                    job_id,
-                    job_name,
-                    build_number,
-                    test_name,
-                    error_message,
-                    classification,
-                    child_job_name,
-                    child_build_number,
-                ),
-            )
+def _record_query_plans(db_path):
+    """Context manager patching storage DB access to record EXPLAIN QUERY PLANs."""
+    from contextlib import asynccontextmanager, contextmanager
+
+    import aiosqlite
+
+    @contextmanager
+    def _ctx():
+        plans: list[tuple[str, list[str]]] = []
+
+        class _PlanProxy:
+            def __init__(self, conn):
+                self._conn = conn
+
+            async def execute(self, sql: str, params=()):
+                if sql.lstrip().upper().startswith(("SELECT", "WITH")):
+                    cur = await self._conn.execute("EXPLAIN QUERY PLAN " + sql, params)
+                    plans.append((sql, [r[-1] for r in await cur.fetchall()]))
+                return await self._conn.execute(sql, params)
+
+            def __getattr__(self, name: str):
+                return getattr(self._conn, name)
+
+        @asynccontextmanager
+        async def _rec_connect():
+            async with aiosqlite.connect(db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                yield _PlanProxy(conn)
+
+        with (
+            patch.object(storage, "DB_PATH", db_path),
+            patch.object(storage, "_connect_db", _rec_connect),
+        ):
+            yield plans
+
+    return _ctx()
+
+
+class TestChildJobHistory:
+    """Tests for matching child_job_name across history and job stats queries (#715)."""
+
+    _insert_build = staticmethod(_insert_build)
+    _insert_test_entry = staticmethod(_insert_test_entry)
+    _insert_failure = staticmethod(_insert_failure)
 
     async def test_get_test_history_matches_child_job_name(self, setup_test_db):
         import aiosqlite
@@ -1333,39 +1379,16 @@ class TestChildJobHistory:
             await db.execute("ANALYZE")
             await db.commit()
 
-        plans: list[tuple[str, list[str]]] = []
-
-        class _PlanProxy:
-            def __init__(self, conn):
-                self._conn = conn
-
-            async def execute(self, sql: str, params=()):
-                if sql.lstrip().upper().startswith("SELECT"):
-                    cur = await self._conn.execute("EXPLAIN QUERY PLAN " + sql, params)
-                    plans.append((sql, [r[-1] for r in await cur.fetchall()]))
-                return await self._conn.execute(sql, params)
-
-            def __getattr__(self, name: str):
-                return getattr(self._conn, name)
-
-        from contextlib import asynccontextmanager
-
-        @asynccontextmanager
-        async def _rec_connect():
-            async with aiosqlite.connect(setup_test_db) as conn:
-                conn.row_factory = aiosqlite.Row
-                yield _PlanProxy(conn)
-
-        with (
-            patch.object(storage, "DB_PATH", setup_test_db),
-            patch.object(storage, "_connect_db", _rec_connect),
-        ):
+        with _record_query_plans(setup_test_db) as plans:
+            await storage.get_job_stats("child-1")
             await storage.get_test_history("tests.t_1", job_name="child-1")
 
         union_plans = [
-            p for sql, p in plans if "UNION" in sql and "test_entries" in sql
+            p
+            for sql, p in plans
+            if "UNION" in sql and "test_entries te" in sql and "NOT EXISTS" not in sql
         ]
-        assert union_plans, f"Expected UNION query in plans: {plans}"
+        assert union_plans, f"Expected 3-branch UNION query in plans: {plans}"
         union_plan = union_plans[0]
         assert any("idx_results_job_name" in step for step in union_plan), union_plan
         assert any("idx_result_child_jobs_name" in step for step in union_plan), (
@@ -1392,19 +1415,18 @@ class TestChildJobHistory:
         expected = {
             "idx_fh_child_job_name",
             "idx_test_entries_child_job",
+            "idx_test_entries_name_job_status",
             "idx_results_child_jobs_pending",
         }
 
         async def _present() -> set[str]:
             async with aiosqlite.connect(setup_test_db) as db:
+                placeholders = ", ".join("?" * len(expected))
                 rows = await (
                     await db.execute(
                         "SELECT name FROM sqlite_master WHERE type='index'"
-                        " AND name IN ("
-                        "'idx_fh_child_job_name',"
-                        " 'idx_test_entries_child_job',"
-                        " 'idx_results_child_jobs_pending'"
-                        ")"
+                        f" AND name IN ({placeholders})",
+                        tuple(expected),
                     )
                 ).fetchall()
                 return {row[0] for row in rows}
@@ -1812,6 +1834,1039 @@ class TestChildJobHistory:
             stats = await storage.get_job_stats("repaired-child")
             assert stats["total_builds_analyzed"] == 1
             assert stats["builds_with_failures"] == 0
+
+
+class TestTestEntriesHistory:
+    """Tests for test_entries pass/skip history & true streak in get_test_history (#714)."""
+
+    async def test_get_test_history_passes_only_zero_failures(self, setup_test_db):
+        import aiosqlite
+
+        test_name = "tests.storage.TestPVC.test_bind"
+        async with aiosqlite.connect(setup_test_db) as db:
+            for i in range(4):
+                jid = f"pass-only-{i}"
+                await _insert_build(
+                    db,
+                    jid,
+                    "ocp-e2e",
+                    build_number=i + 1,
+                    created_at=f"2026-04-0{i + 1} 10:00:00",
+                )
+                await _insert_test_entry(db, jid, test_name, "passed")
+            await db.execute(
+                "INSERT INTO comments (job_id, test_name, comment, username, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (
+                    "pass-only-0",
+                    test_name,
+                    "stable test",
+                    "alice",
+                    "2026-04-01 11:00:00",
+                ),
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            for job_arg in ("ocp-e2e", ""):
+                res = await storage.get_test_history(test_name, job_name=job_arg)
+                assert res["total_runs"] == 4
+                assert res["passes"] == 4
+                assert res["failures"] == 0
+                assert res["skipped"] == 0
+                assert res["failure_rate"] == 0.0
+                assert res["consecutive_failures"] == 0
+                assert res["first_seen"] == "2026-04-01 10:00:00"
+                assert res["last_seen"] == "2026-04-04 10:00:00"
+                assert res["recent_runs"] == []
+                assert res["comments"][0]["comment"] == "stable test"
+                assert "recorded test runs" in res["note"]
+
+    async def test_get_test_history_mixed_pass_and_fail_without_job_name(
+        self, setup_test_db
+    ):
+        import aiosqlite
+
+        test_name = "tests.net.TestIngress.test_tls"
+        async with aiosqlite.connect(setup_test_db) as db:
+            for i in range(4):
+                jid = f"mixed-{i}"
+                ts = f"2026-04-0{i + 1} 08:00:00"
+                await _insert_build(
+                    db, jid, "ocp-e2e", build_number=i + 1, created_at=ts
+                )
+                status = "failed" if i == 3 else "passed"
+                await _insert_test_entry(db, jid, test_name, status)
+                if status == "failed":
+                    await _insert_failure(
+                        db,
+                        jid,
+                        "ocp-e2e",
+                        test_name,
+                        build_number=i + 1,
+                        analyzed_at=ts,
+                    )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name)
+            assert res["total_runs"] == 4
+            assert res["passes"] == 3
+            assert res["failures"] == 1
+            assert res["skipped"] == 0
+            assert res["failure_rate"] == 0.25
+            assert res["consecutive_failures"] == 1
+            assert res["first_seen"] == "2026-04-01 08:00:00"
+            assert res["last_seen"] == "2026-04-04 08:00:00"
+
+    async def test_get_test_history_unexecuted_builds_do_not_inflate_passes(
+        self, setup_test_db
+    ):
+        import aiosqlite
+
+        test_name = "tests.selective.TestSubset.test_only_four"
+        async with aiosqlite.connect(setup_test_db) as db:
+            for i in range(10):
+                jid = f"sel-{i}"
+                ts = f"2026-04-{i + 1:02d} 09:00:00"
+                await _insert_build(db, jid, "job-a", build_number=i + 1, created_at=ts)
+                # Every build has test_entries (modern builds)
+                await _insert_test_entry(db, jid, "tests.other.test_always", "passed")
+                if i < 3:
+                    await _insert_test_entry(db, jid, test_name, "passed")
+                elif i == 3:
+                    await _insert_test_entry(db, jid, test_name, "failed")
+                    await _insert_failure(
+                        db, jid, "job-a", test_name, build_number=i + 1, analyzed_at=ts
+                    )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="job-a")
+            assert res["total_runs"] == 4
+            assert res["passes"] == 3
+            assert res["failures"] == 1
+            assert res["failure_rate"] == 0.25
+
+    async def test_get_test_history_true_consecutive_failures_streak(
+        self, setup_test_db
+    ):
+        import aiosqlite
+
+        test_name = "tests.streak.TestStreak.test_interleaved"
+        # Chronological order: fail, fail, pass, fail, fail (newest)
+        outcomes = ["failed", "failed", "passed", "failed", "failed"]
+        async with aiosqlite.connect(setup_test_db) as db:
+            for i, outcome in enumerate(outcomes):
+                jid = f"streak-{i}"
+                ts = f"2026-04-0{i + 1} 12:00:00"
+                await _insert_build(
+                    db, jid, "streak-job", build_number=i + 1, created_at=ts
+                )
+                await _insert_test_entry(db, jid, test_name, outcome)
+                if outcome == "failed":
+                    await _insert_failure(
+                        db,
+                        jid,
+                        "streak-job",
+                        test_name,
+                        build_number=i + 1,
+                        analyzed_at=ts,
+                    )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="streak-job")
+            assert res["failures"] == 4
+            assert res["passes"] == 1
+            assert res["total_runs"] == 5
+            assert res["consecutive_failures"] == 2
+
+        # Add a newest skipped build — streak must stay 2 (skip neither breaks nor increments)
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(
+                db,
+                "streak-5",
+                "streak-job",
+                build_number=6,
+                created_at="2026-04-06 12:00:00",
+            )
+            await _insert_test_entry(db, "streak-5", test_name, "skipped")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res_skip = await storage.get_test_history(test_name, job_name="streak-job")
+            assert res_skip["consecutive_failures"] == 2
+            assert res_skip["skipped"] == 1
+
+        # Add a newest passing build — streak resets to 0
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(
+                db,
+                "streak-6",
+                "streak-job",
+                build_number=7,
+                created_at="2026-04-07 12:00:00",
+            )
+            await _insert_test_entry(db, "streak-6", test_name, "passed")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res_pass = await storage.get_test_history(test_name, job_name="streak-job")
+            assert res_pass["consecutive_failures"] == 0
+            assert res_pass["passes"] == 2
+
+    async def test_get_test_history_skipped_runs(self, setup_test_db):
+        import aiosqlite
+
+        mixed_test = "tests.skip.TestSkip.test_mixed"
+        skip_only_test = "tests.skip.TestSkip.test_only_skipped"
+        async with aiosqlite.connect(setup_test_db) as db:
+            for i, status in enumerate(
+                ["passed", "passed", "failed", "skipped", "skipped"]
+            ):
+                jid = f"skip-mix-{i}"
+                ts = f"2026-04-0{i + 1} 10:00:00"
+                await _insert_build(
+                    db, jid, "skip-job", build_number=i + 1, created_at=ts
+                )
+                await _insert_test_entry(db, jid, mixed_test, status)
+                if status == "failed":
+                    await _insert_failure(
+                        db,
+                        jid,
+                        "skip-job",
+                        mixed_test,
+                        build_number=i + 1,
+                        analyzed_at=ts,
+                    )
+            for i in range(2):
+                jid = f"skip-only-{i}"
+                ts = f"2026-04-1{i} 10:00:00"
+                await _insert_build(
+                    db, jid, "skip-job", build_number=10 + i, created_at=ts
+                )
+                await _insert_test_entry(db, jid, skip_only_test, "skipped")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(mixed_test, job_name="skip-job")
+            assert res["total_runs"] == 3
+            assert res["passes"] == 2
+            assert res["failures"] == 1
+            assert res["skipped"] == 2
+            assert res["failure_rate"] == round(1 / 3, 4)
+            assert "2 skipped run(s)" in res["note"]
+
+            res_only = await storage.get_test_history(
+                skip_only_test, job_name="skip-job"
+            )
+            assert res_only["total_runs"] == 0
+            assert res_only["passes"] == 0
+            assert res_only["failures"] == 0
+            assert res_only["skipped"] == 2
+            assert res_only["failure_rate"] == 0.0
+            assert res_only["first_seen"] == "2026-04-10 10:00:00"
+            assert res_only["last_seen"] == "2026-04-11 10:00:00"
+            assert "2 skipped run(s)" in res_only["note"]
+
+    async def test_get_test_history_child_job_passes_and_failures(self, setup_test_db):
+        import aiosqlite
+
+        test_name = "tests.child.TestChild.test_pass_and_fail"
+        async with aiosqlite.connect(setup_test_db) as db:
+            for i, status in enumerate(["passed", "passed", "failed"]):
+                jid = f"child-pf-{i}"
+                ts = f"2026-04-0{i + 1} 10:00:00"
+                await _insert_build(
+                    db, jid, "parent-job", build_number=i + 1, created_at=ts
+                )
+                await _insert_test_entry(
+                    db,
+                    jid,
+                    test_name,
+                    status,
+                    child_job_name="child-a",
+                    child_build_number=100 + i,
+                )
+                if status == "failed":
+                    await _insert_failure(
+                        db,
+                        jid,
+                        "parent-job",
+                        test_name,
+                        child_job_name="child-a",
+                        child_build_number=100 + i,
+                        analyzed_at=ts,
+                    )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="child-a")
+            assert res["total_runs"] == 3
+            assert res["passes"] == 2
+            assert res["failures"] == 1
+            assert res["skipped"] == 0
+            assert res["failure_rate"] == round(1 / 3, 4)
+            assert res["consecutive_failures"] == 1
+
+    async def test_get_test_history_exclude_job_id_excludes_test_entries(
+        self, setup_test_db
+    ):
+        import aiosqlite
+
+        test_name = "tests.excl.TestExclude.test_pass_excluded"
+        async with aiosqlite.connect(setup_test_db) as db:
+            for i in range(3):
+                jid = f"excl-te-{i}"
+                await _insert_build(db, jid, "excl-job", build_number=i + 1)
+                await _insert_test_entry(db, jid, test_name, "passed")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(
+                test_name, job_name="excl-job", exclude_job_id="excl-te-0"
+            )
+            assert res["total_runs"] == 2
+            assert res["passes"] == 2
+            assert res["failures"] == 0
+
+    async def test_get_test_history_legacy_and_modern_mixed(self, setup_test_db):
+        import aiosqlite
+
+        test_name = "tests.legacy.TestMix.test_transition"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # 2 legacy completed builds (no test_entries): 1 failed, 1 passed implicitly
+            await _insert_build(
+                db,
+                "leg-0",
+                "mix-job",
+                build_number=1,
+                created_at="2026-03-01 10:00:00",
+            )
+            await _insert_failure(
+                db,
+                "leg-0",
+                "mix-job",
+                test_name,
+                build_number=1,
+                analyzed_at="2026-03-01 10:00:00",
+            )
+            await _insert_build(
+                db,
+                "leg-1",
+                "mix-job",
+                build_number=2,
+                created_at="2026-03-02 10:00:00",
+            )
+
+            # 2 modern completed builds (with test_entries): 1 passed, 1 failed
+            await _insert_build(
+                db,
+                "mod-0",
+                "mix-job",
+                build_number=3,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "mod-0", test_name, "passed")
+
+            await _insert_build(
+                db,
+                "mod-1",
+                "mix-job",
+                build_number=4,
+                created_at="2026-04-02 10:00:00",
+            )
+            await _insert_test_entry(db, "mod-1", test_name, "failed")
+            await _insert_failure(
+                db,
+                "mod-1",
+                "mix-job",
+                test_name,
+                build_number=4,
+                analyzed_at="2026-04-02 10:00:00",
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="mix-job")
+            assert res["failures"] == 2
+            assert res["passes"] == 2
+            assert res["total_runs"] == 4
+            assert res["failure_rate"] == 0.5
+            assert res["consecutive_failures"] == 1
+            assert "legacy builds" in res["note"]
+
+    async def test_get_test_history_ignores_non_completed_test_entries(
+        self, setup_test_db
+    ):
+        import aiosqlite
+
+        test_name = "tests.status.TestStatus.test_completed_only"
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(db, "done-1", "st-job", status="completed")
+            await _insert_test_entry(db, "done-1", test_name, "passed")
+
+            for status in ("running", "pending", "failed"):
+                jid = f"non-done-{status}"
+                await _insert_build(db, jid, "st-job", status=status)
+                await _insert_test_entry(db, jid, test_name, "passed")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="st-job")
+            assert res["total_runs"] == 1
+            assert res["passes"] == 1
+            assert res["failures"] == 0
+
+    async def test_get_test_history_same_build_pass_and_fail_precedence(
+        self, setup_test_db
+    ):
+        import aiosqlite
+
+        test_name = "tests.multi.TestMulti.test_dual_outcome"
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(
+                db,
+                "dual-1",
+                "parent-job",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(
+                db,
+                "dual-1",
+                test_name,
+                "failed",
+                child_job_name="child-fail",
+                child_build_number=1,
+            )
+            await _insert_failure(
+                db,
+                "dual-1",
+                "parent-job",
+                test_name,
+                child_job_name="child-fail",
+                child_build_number=1,
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(
+                db,
+                "dual-1",
+                test_name,
+                "passed",
+                child_job_name="child-pass",
+                child_build_number=2,
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            parent_res = await storage.get_test_history(
+                test_name, job_name="parent-job"
+            )
+            assert parent_res["failures"] == 1
+            assert parent_res["passes"] == 0
+            assert parent_res["total_runs"] == 1
+            assert parent_res["consecutive_failures"] == 1
+
+            child_pass_res = await storage.get_test_history(
+                test_name, job_name="child-pass"
+            )
+            assert child_pass_res["failures"] == 0
+            assert child_pass_res["passes"] == 1
+            assert child_pass_res["total_runs"] == 1
+            assert child_pass_res["consecutive_failures"] == 0
+
+    async def test_get_test_history_overlapping_analyses_single_clock(
+        self, setup_test_db
+    ):
+        """Older failing build finishing later must not outrank a newer passing build."""
+        import aiosqlite
+
+        test_name = "tests.clock.TestClock.test_overlap"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # Build A submitted at 10:00, AI analysis finishes at 10:05
+            await _insert_build(
+                db,
+                "build-a",
+                "clock-job",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "build-a", test_name, "failed")
+            await _insert_failure(
+                db,
+                "build-a",
+                "clock-job",
+                test_name,
+                build_number=1,
+                analyzed_at="2026-04-01 10:05:00",
+            )
+
+            # Build B submitted at 10:02 and passes immediately (fast path)
+            await _insert_build(
+                db,
+                "build-b",
+                "clock-job",
+                build_number=2,
+                created_at="2026-04-01 10:02:00",
+            )
+            await _insert_test_entry(db, "build-b", test_name, "passed")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="clock-job")
+            assert res["failures"] == 1
+            assert res["passes"] == 1
+            assert res["consecutive_failures"] == 0
+            assert res["first_seen"] == "2026-04-01 10:00:00"
+            assert res["last_seen"] == "2026-04-01 10:02:00"
+
+    async def test_get_test_history_excludes_non_completed_failure_history(
+        self, setup_test_db
+    ):
+        """failure_history rows tied to non-completed results must not inflate metrics."""
+        import aiosqlite
+
+        test_name = "tests.inprog.TestStatus.test_fh_completed_only"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # 1 completed failure
+            await _insert_build(
+                db,
+                "fh-done",
+                "st-fh-job",
+                status="completed",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "fh-done", test_name, "failed")
+            await _insert_failure(
+                db,
+                "fh-done",
+                "st-fh-job",
+                test_name,
+                build_number=1,
+                classification="PRODUCT BUG",
+                analyzed_at="2026-04-01 10:00:00",
+            )
+
+            # Non-completed builds that still have failure_history rows (e.g. re-analysis)
+            for idx, status in enumerate(("running", "failed", "pending"), start=2):
+                jid = f"fh-{status}"
+                await _insert_build(
+                    db,
+                    jid,
+                    "st-fh-job",
+                    status=status,
+                    build_number=idx,
+                    created_at=f"2026-04-0{idx} 10:00:00",
+                )
+                await _insert_failure(
+                    db,
+                    jid,
+                    "st-fh-job",
+                    test_name,
+                    build_number=idx,
+                    classification="INFRASTRUCTURE",
+                    analyzed_at=f"2026-04-0{idx} 10:00:00",
+                )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="st-fh-job")
+            assert res["failures"] == 1
+            assert res["total_runs"] == 1
+            assert res["consecutive_failures"] == 1
+            assert res["classifications"] == {"PRODUCT BUG": 1}
+            assert res["last_classification"] == "PRODUCT BUG"
+            assert [r["job_id"] for r in res["recent_runs"]] == ["fh-done"]
+
+    async def test_get_test_history_passes_only_preserves_legacy_builds(
+        self, setup_test_db
+    ):
+        """Passing tests with job_name include completed legacy builds without test_entries."""
+        import aiosqlite
+
+        test_name = "tests.legacy.TestPassOnly.test_with_legacy"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # 2 legacy completed builds (no test_entries)
+            for i in range(2):
+                await _insert_build(
+                    db,
+                    f"leg-pass-{i}",
+                    "legacy-pass-job",
+                    build_number=i + 1,
+                    created_at=f"2026-03-0{i + 1} 10:00:00",
+                )
+            # 2 modern passing builds (with test_entries)
+            for i in range(2):
+                jid = f"mod-pass-{i}"
+                await _insert_build(
+                    db,
+                    jid,
+                    "legacy-pass-job",
+                    build_number=i + 3,
+                    created_at=f"2026-04-0{i + 1} 10:00:00",
+                )
+                await _insert_test_entry(db, jid, test_name, "passed")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="legacy-pass-job")
+            assert res["failures"] == 0
+            assert res["passes"] == 4
+            assert res["total_runs"] == 4
+            assert res["failure_rate"] == 0.0
+            assert "legacy builds" in res["note"]
+
+    async def test_get_test_history_legacy_pass_resets_consecutive_failures(
+        self, setup_test_db
+    ):
+        """Completed legacy builds without failures interrupt consecutive_failures."""
+        import aiosqlite
+
+        test_name = "tests.legacy.TestStreak.test_legacy_pass_breaks"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # Build 1 (legacy): failed
+            await _insert_build(
+                db,
+                "ls-1",
+                "ls-job",
+                build_number=1,
+                created_at="2026-03-01 10:00:00",
+            )
+            await _insert_failure(
+                db,
+                "ls-1",
+                "ls-job",
+                test_name,
+                build_number=1,
+                analyzed_at="2026-03-01 10:00:00",
+            )
+            # Build 2 (legacy): completed without failure -> inferred legacy pass
+            await _insert_build(
+                db,
+                "ls-2",
+                "ls-job",
+                build_number=2,
+                created_at="2026-03-02 10:00:00",
+            )
+            # Build 3 (modern): failed
+            await _insert_build(
+                db,
+                "ls-3",
+                "ls-job",
+                build_number=3,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "ls-3", test_name, "failed")
+            await _insert_failure(
+                db,
+                "ls-3",
+                "ls-job",
+                test_name,
+                build_number=3,
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="ls-job")
+            assert res["failures"] == 2
+            assert res["passes"] == 1
+            assert res["total_runs"] == 3
+            assert res["consecutive_failures"] == 1
+
+    async def test_get_test_history_unscoped_mixed_legacy_and_modern_returns_none_rate(
+        self, setup_test_db
+    ):
+        """Unscoped mixed legacy-failure + modern-pass history avoids mismatched rate."""
+        import aiosqlite
+
+        test_name = "tests.legacy.TestUnscoped.test_mixed"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # 2 legacy builds (1 failed, 1 implicitly passed)
+            await _insert_build(
+                db,
+                "um-leg-1",
+                "um-job",
+                build_number=1,
+                created_at="2026-03-01 10:00:00",
+            )
+            await _insert_failure(
+                db,
+                "um-leg-1",
+                "um-job",
+                test_name,
+                build_number=1,
+                analyzed_at="2026-03-01 10:00:00",
+            )
+            await _insert_build(
+                db,
+                "um-leg-2",
+                "um-job",
+                build_number=2,
+                created_at="2026-03-02 10:00:00",
+            )
+            # 2 modern passing builds
+            for i in range(2):
+                jid = f"um-mod-{i}"
+                await _insert_build(
+                    db,
+                    jid,
+                    "um-job",
+                    build_number=i + 3,
+                    created_at=f"2026-04-0{i + 1} 10:00:00",
+                )
+                await _insert_test_entry(db, jid, test_name, "passed")
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            unscoped = await storage.get_test_history(test_name)
+            assert unscoped["failures"] == 1
+            assert unscoped["passes"] is None
+            assert unscoped["failure_rate"] is None
+            assert unscoped["total_runs"] == 1
+            assert "without job_name" in unscoped["note"]
+
+            scoped = await storage.get_test_history(test_name, job_name="um-job")
+            assert scoped["failures"] == 1
+            assert scoped["passes"] == 3
+            assert scoped["total_runs"] == 4
+            assert scoped["failure_rate"] == 0.25
+
+    async def test_get_test_history_stale_failure_history_does_not_override_test_entries(
+        self, setup_test_db
+    ):
+        """Current test_entries pass/skip overrides stale failure_history rows for the same build."""
+        import aiosqlite
+
+        test_name = "tests.reanalyze.TestStale.test_now_passing"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # Build 1: genuine failure
+            await _insert_build(
+                db,
+                "stale-1",
+                "stale-job",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "stale-1", test_name, "failed")
+            await _insert_failure(
+                db,
+                "stale-1",
+                "stale-job",
+                test_name,
+                build_number=1,
+                classification="PRODUCT BUG",
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            # Build 2: test_entries was replaced with 'passed' on re-analysis,
+            # while a stale failure_history row remained.
+            await _insert_build(
+                db,
+                "stale-2",
+                "stale-job",
+                build_number=2,
+                created_at="2026-04-02 10:00:00",
+            )
+            await _insert_test_entry(db, "stale-2", test_name, "passed")
+            await _insert_failure(
+                db,
+                "stale-2",
+                "stale-job",
+                test_name,
+                build_number=2,
+                classification="CODE ISSUE",
+                analyzed_at="2026-04-02 10:00:00",
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="stale-job")
+            assert res["failures"] == 1
+            assert res["passes"] == 1
+            assert res["total_runs"] == 2
+            assert res["failure_rate"] == 0.5
+            assert res["consecutive_failures"] == 0
+            assert res["classifications"] == {"PRODUCT BUG": 1}
+            assert [r["job_id"] for r in res["recent_runs"]] == ["stale-1"]
+
+    async def test_get_test_history_child_build_number_scopes_superseding_test_entries(
+        self, setup_test_db
+    ):
+        """A pass in child build #11 must not hide a failure_history failure in child build #10."""
+        import aiosqlite
+
+        test_name = "tests.child.TestScope.test_child_build_num"
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(
+                db,
+                "cb-1",
+                "parent-cb",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            # Child build #10 failed (failure_history only)
+            await _insert_failure(
+                db,
+                "cb-1",
+                "parent-cb",
+                test_name,
+                child_job_name="child-a",
+                child_build_number=10,
+                classification="PRODUCT BUG",
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            # Child build #11 of the same child_job_name passed (test_entries)
+            await _insert_test_entry(
+                db,
+                "cb-1",
+                test_name,
+                "passed",
+                child_job_name="child-a",
+                child_build_number=11,
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="child-a")
+            assert res["failures"] == 1
+            assert res["passes"] == 0
+            assert res["total_runs"] == 1
+            assert res["consecutive_failures"] == 1
+            assert res["classifications"] == {"PRODUCT BUG": 1}
+            assert [r["child_build_number"] for r in res["recent_runs"]] == [10]
+
+    async def test_get_test_history_other_child_pass_does_not_hide_fh_only_child_failure(
+        self, setup_test_db
+    ):
+        """A test_entries pass in child-pass must not mask a failure_history-only failure in child-fail."""
+        import aiosqlite
+
+        test_name = "tests.child.TestScope.test_other_child"
+        async with aiosqlite.connect(setup_test_db) as db:
+            await _insert_build(
+                db,
+                "oc-1",
+                "parent-oc",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_failure(
+                db,
+                "oc-1",
+                "parent-oc",
+                test_name,
+                child_job_name="child-fail",
+                child_build_number=10,
+                classification="INFRASTRUCTURE",
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(
+                db,
+                "oc-1",
+                test_name,
+                "passed",
+                child_job_name="child-pass",
+                child_build_number=20,
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            parent_res = await storage.get_test_history(test_name, job_name="parent-oc")
+            assert parent_res["failures"] == 1
+            assert parent_res["passes"] == 0
+            assert parent_res["total_runs"] == 1
+            assert parent_res["failure_rate"] == 1.0
+            assert parent_res["consecutive_failures"] == 1
+            assert parent_res["classifications"] == {"INFRASTRUCTURE": 1}
+            assert [r["child_job_name"] for r in parent_res["recent_runs"]] == [
+                "child-fail"
+            ]
+
+            child_pass_res = await storage.get_test_history(
+                test_name, job_name="child-pass"
+            )
+            assert child_pass_res["failures"] == 0
+            assert child_pass_res["passes"] == 1
+            assert child_pass_res["total_runs"] == 1
+            assert child_pass_res["consecutive_failures"] == 0
+
+    async def test_get_test_history_modern_empty_report_build_not_counted_as_pass(
+        self, setup_test_db
+    ):
+        """Modern builds with zero test_entries (compile/infra failures) never count as passes or reset streaks."""
+        import aiosqlite
+
+        test_name = "tests.modern.TestEmpty.test_compile_break"
+        async with aiosqlite.connect(setup_test_db) as db:
+            # Build 1 (modern): failed with test_entries
+            await _insert_build(
+                db,
+                "emp-1",
+                "emp-job",
+                build_number=1,
+                created_at="2026-04-01 10:00:00",
+            )
+            await _insert_test_entry(db, "emp-1", test_name, "failed")
+            await _insert_failure(
+                db,
+                "emp-1",
+                "emp-job",
+                test_name,
+                build_number=1,
+                analyzed_at="2026-04-01 10:00:00",
+            )
+            # Build 2 (modern): failed with test_entries
+            await _insert_build(
+                db,
+                "emp-2",
+                "emp-job",
+                build_number=2,
+                created_at="2026-04-02 10:00:00",
+            )
+            await _insert_test_entry(db, "emp-2", test_name, "failed")
+            await _insert_failure(
+                db,
+                "emp-2",
+                "emp-job",
+                test_name,
+                build_number=2,
+                analyzed_at="2026-04-02 10:00:00",
+            )
+            # Build 3 (modern): compile/infra failure — completed with zero test_entries
+            await _insert_build(
+                db,
+                "emp-3",
+                "emp-job",
+                build_number=3,
+                created_at="2026-04-03 10:00:00",
+            )
+            await db.commit()
+
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            res = await storage.get_test_history(test_name, job_name="emp-job")
+            assert res["failures"] == 2
+            assert res["passes"] == 0
+            assert res["total_runs"] == 2
+            assert res["failure_rate"] == 1.0
+            assert res["consecutive_failures"] == 2
+
+    async def test_test_entries_name_index_used_in_query_plan(self, setup_test_db):
+        import aiosqlite
+
+        async with aiosqlite.connect(setup_test_db) as db:
+            cursor = await db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+            indexes = {row[0] for row in await cursor.fetchall()}
+            assert "idx_test_entries_name_job_status" in indexes
+            assert "idx_test_entries_failed_name" in indexes
+
+            # Seed 10,000 realistic rows (100 builds x 100 tests) so ANALYZE has
+            # non-trivial selectivity statistics.
+            build_rows = [
+                (
+                    f"idx-plan-{b}",
+                    "",
+                    "completed",
+                    json.dumps({"job_name": f"job-{b % 5}", "failures": []}),
+                    f"job-{b % 5}",
+                )
+                for b in range(100)
+            ]
+            await db.executemany(
+                "INSERT INTO results (job_id, build_url, status, result_json, job_name)"
+                " VALUES (?, ?, ?, ?, ?)",
+                build_rows,
+            )
+            entry_rows = [
+                (
+                    f"idx-plan-{b}",
+                    f"child-{b % 5}",
+                    b + 1,
+                    f"tests.suite.test_{t}",
+                    1.0,
+                    "failed" if (b + t) % 25 == 0 else "passed",
+                )
+                for b in range(100)
+                for t in range(100)
+            ]
+            await db.executemany(
+                "INSERT INTO test_entries"
+                " (job_id, child_job_name, child_build_number, test_name, duration, status)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                entry_rows,
+            )
+            await db.execute("ANALYZE")
+            await db.commit()
+
+        def _assert_plans(plans: list[tuple[str, list[str]]], label: str) -> None:
+            te_run_plans = [
+                p
+                for sql, p in plans
+                if "FROM test_entries te" in sql and "has_failed" in sql
+            ]
+            assert te_run_plans, f"[{label}] Expected te_builds plans: {plans}"
+            for plan in te_run_plans:
+                assert any(
+                    "idx_test_entries_name_job_status" in step for step in plan
+                ), (label, plan)
+                assert not any(
+                    step in ("SCAN te", "SCAN test_entries", "SCAN r")
+                    or step.startswith(("SCAN te ", "SCAN test_entries ", "SCAN r "))
+                    for step in plan
+                ), (label, plan)
+
+            failed_typeahead_plans = [
+                p
+                for sql, p in plans
+                if "FROM test_entries" in sql and "failure_count" in sql
+            ]
+            assert failed_typeahead_plans, (
+                f"[{label}] Expected list_failed_test_names query plan: {plans}"
+            )
+            assert any(
+                "idx_test_entries_failed_name" in step
+                for step in failed_typeahead_plans[0]
+            ), (label, failed_typeahead_plans[0])
+
+        with _record_query_plans(setup_test_db) as plans_10k:
+            await storage.get_test_history("tests.suite.test_1")
+            await storage.get_test_history("tests.suite.test_1", job_name="child-1")
+            await storage.list_failed_test_names("suite", limit=10)
+        _assert_plans(plans_10k, "10k-rows")
+
+        # Also simulate production scale (~1.3M test_entries rows, 50k failed rows)
+        # in sqlite_stat1 to verify SQLite's cost-based planner keeps using the
+        # covering index and partial typeahead index at million-row cardinality.
+        async with aiosqlite.connect(setup_test_db) as db:
+            await db.execute("DELETE FROM sqlite_stat1 WHERE tbl = 'test_entries'")
+            await db.executemany(
+                "INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES (?, ?, ?)",
+                [
+                    (
+                        "test_entries",
+                        "idx_test_entries_name_job_status",
+                        "1300000 1000 1 1 1",
+                    ),
+                    (
+                        "test_entries",
+                        "idx_test_entries_job_status",
+                        "1300000 200 100 100 100",
+                    ),
+                    ("test_entries", "idx_test_entries_failed_name", "50000 50"),
+                    ("test_entries", "idx_test_entries_child_job", "1300000 50000 500"),
+                ],
+            )
+            await db.commit()
+
+        with _record_query_plans(setup_test_db) as plans_1m:
+            await storage.get_test_history("tests.suite.test_1")
+            await storage.get_test_history("tests.suite.test_1", job_name="child-1")
+            await storage.list_failed_test_names("suite", limit=10)
+        _assert_plans(plans_1m, "1.3M-stat1")
 
 
 class TestClassifySourceSpoofing:

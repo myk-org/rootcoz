@@ -1697,8 +1697,12 @@ class TestHistoryCommands:
     def test_history_test(self, mock_client):
         mock_client.get_test_history.return_value = {
             "test_name": "tests.TestA.test_one",
+            "total_runs": 5,
+            "passes": 2,
             "failures": 3,
+            "skipped": 0,
             "failure_rate": 0.6,
+            "consecutive_failures": 2,
             "last_classification": "PRODUCT BUG",
             "recent_runs": [],
             "comments": [],
@@ -1706,6 +1710,33 @@ class TestHistoryCommands:
         result = runner.invoke(app, ["history", "test", "tests.TestA.test_one"])
         assert result.exit_code == 0
         assert "tests.TestA.test_one" in result.output
+        assert "Total runs: 5" in result.output
+        assert "Passes: 2" in result.output
+        assert "Failures: 3" in result.output
+        assert "Skipped:" not in result.output
+        assert "Consecutive failures: 2" in result.output
+
+    def test_history_test_shows_skipped_when_nonzero(self, mock_client):
+        mock_client.get_test_history.return_value = {
+            "test_name": "tests.TestA.test_skip",
+            "total_runs": 4,
+            "passes": 4,
+            "failures": 0,
+            "skipped": 2,
+            "failure_rate": 0.0,
+            "consecutive_failures": 0,
+            "last_classification": "",
+            "recent_runs": [],
+            "comments": [],
+        }
+        result = runner.invoke(app, ["history", "test", "tests.TestA.test_skip"])
+        assert result.exit_code == 0
+        assert "Total runs: 4" in result.output
+        assert "Passes: 4" in result.output
+        assert "Skipped: 2" in result.output
+        assert "Failure rate: 0.0%" in result.output
+        assert "Consecutive failures: 0" in result.output
+        assert "Last classification: N/A" in result.output
 
     def test_history_search(self, mock_client):
         mock_client.search_by_signature.return_value = {
@@ -2010,6 +2041,8 @@ class TestNullFieldHandling:
         result = runner.invoke(app, ["history", "test", "tests.TestFoo.test_bar"])
         assert result.exit_code == 0
         assert "test_bar" in result.output or "TestFoo" in result.output
+        assert "Passes:" not in result.output
+        assert "Failure rate: N/A" in result.output
 
     def test_history_stats_with_null_failure_rate(self, mock_client):
         """history stats should handle None overall_failure_rate without crashing."""
