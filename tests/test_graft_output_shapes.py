@@ -103,3 +103,32 @@ def test_absolute_paths_outside_the_snapshot_are_rejected(
 ) -> None:
     with pytest.raises(ValueError):
         graft._validate_paths({"file": "/etc/passwd"}, snapshot, repo, _MANIFEST)
+
+
+def test_compact_freshness_matches_real_fixture() -> None:
+    """Real captured ``check_freshness`` output compacts to fixed-size counts."""
+    compact = graft._compact_freshness(_fixture("check_freshness"))
+    assert compact == {
+        "fresh": True,
+        "graph": {
+            "ok": True,
+            "missing": False,
+            "nodes": 28,
+            "added": 0,
+            "removed": 0,
+            "changed": 0,
+            "stale": 0,
+            "pending": 28,
+        },
+        "context": {
+            "ok": False,
+            "missing": True,
+            "content_drift": 0,
+            "removed": 0,
+            "coverage": 0,
+            "index_drift": 0,
+        },
+    }
+    serialized = json.dumps(compact)
+    assert "pendingIds" not in serialized
+    assert len(serialized.encode("utf-8")) < 512

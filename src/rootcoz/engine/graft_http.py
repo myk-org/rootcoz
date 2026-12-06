@@ -244,8 +244,9 @@ _TOOL_DESCRIPTIONS = {
         " clone, or place a component named in a failure."
     ),
     "graft_check_freshness": (
-        "Whether the index still matches the source. Use before concluding that"
-        " code is absent when a query came back empty."
+        "Compact freshness verdict and change counts for the index (no"
+        " file/symbol lists). Use before concluding that code is absent when a"
+        " query came back empty."
     ),
 }
 
