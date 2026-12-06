@@ -456,9 +456,10 @@ export interface TestHistory {
   total_runs: number
   failures: number
   passes: number | null
+  skipped?: number
   failure_rate: number | null
-  first_seen: string
-  last_seen: string
+  first_seen: string | null
+  last_seen: string | null
   last_classification: string
   classifications: Record<string, number>
   recent_runs: Array<{
