@@ -30,7 +30,7 @@ Use the first command to find matching failures, the second to inspect one test 
 Open `History`, use the search box to narrow the table by test name, error message, or top-level/child job name, then add a classification filter or date range if the list is still noisy. Click a row to open that result, or click the test name itself to open that test's dedicated history page.
 
 3. Read the test history page.
-Start with `Failure Rate`, `Total Runs`, `Failures`, and `Consecutive` to understand whether the test is stable, degrading, or repeatedly broken. Then read the classification badges, comments, `First seen`, and `Last seen`, and open any row in `Recent Runs` to jump back to a specific result.
+Start with `Failure Rate`, `Total Runs`, `Passes`, `Failures`, `Skipped` (shown when non-zero), and `Consecutive` to understand whether the test is stable, degrading, or repeatedly broken. Counts reflect recorded passing, skipped, and failing runs, and `Consecutive` tracks the true failing-build streak broken by passes (skipped runs neither break nor extend the streak). Then read the classification badges, comments, `First seen`, and `Last seen`, and open any row in `Recent Runs` to jump back to a specific result.
 
 4. Move to `Reports` for broader trends.
 Choose `Total Failures` when you want summary counts, `Classification Overrides` when you want review changes, or `Issues Created` when you want follow-up visibility. Use the filters across the top — `All teams`, `All tiers`, `All versions`, any admin-defined tag facet dropdowns (with live per-option match counts; OR within a facet, AND across facets), `All statuses`, `Review:`, the date range picker, and the `Tags:` include/exclude chips — to narrow the slice.
