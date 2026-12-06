@@ -250,6 +250,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     | `CHAT_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
     | `REPO_CLONE_TIMEOUT_SECONDS` | `900` | integer > 0 | no | no | yes |
    | `MAX_WORKSPACE_GRAPH_MB` | `1024` | integer 16–1048576 | no | no | yes |
+   | `GRAFT_BUILD_TIMEOUT_SECONDS` | `120` | integer 30–1800 | no | no | yes |
+   | `MAX_CONCURRENT_GRAFT_BUILDS` | `4` | integer 1–16 | no | no | yes |
     | `WAIT_FOR_COMPLETION` | `true` | boolean | no | no | yes |
     | `POLL_INTERVAL_MINUTES` | `2` | integer > 0 | no | no | yes |
     | `MAX_WAIT_MINUTES` | `0` | integer ≥ 0 | no | no | yes |
@@ -262,7 +264,11 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     | `ENABLE_AUTO_REVIEW` | `true` | boolean | no | no | yes |
     | `AUTO_PUSH_EXPORTERS` | empty | string | no | no | yes |
 
-   `MAX_WORKSPACE_GRAPH_MB` is the **only** size limit on the code-graph indexes and lives on its own **Workspace** tab (last on the page, because it is rarely touched). It caps the total bytes of all graphs in one analysis workspace; a graph that would push the workspace over the budget is dropped and retried after a backoff, so the workspace never ends above the limit. The budget covers the graphs **and** the source snapshots they are built from: `kubev2v/forklift` alone indexes 27,257 files in ~28s and occupies ~608 MB (a 557 MB source snapshot plus a 48 MB graph), which is why the default is 1 GB. The former per-repository (40 MB) and per-snapshot (2,000 files / 20 MB) caps were removed deliberately: they silently excluded the largest and most relevant clones — `kubev2v/forklift` alone is 27,257 tracked files occupying ~608 MB of workspace. Raise this value for very large repositories. Run the analysis from the container and the indexer (`trail`) ships with it; a host install must provide it itself.
+   `MAX_WORKSPACE_GRAPH_MB` is the **only** size limit on the code-graph indexes and lives on the **Repos & workspace** tab. It caps the total bytes of all graphs in one analysis workspace; a graph that would push the workspace over the budget is dropped and retried after a backoff, so the workspace never ends above the limit. The budget covers the graphs **and** the source snapshots they are built from: `kubev2v/forklift` alone indexes 27,257 files in ~28s and occupies ~608 MB (a 557 MB source snapshot plus a 48 MB graph), which is why the default is 1 GB. The former per-repository (40 MB) and per-snapshot (2,000 files / 20 MB) caps were removed deliberately: they silently excluded the largest and most relevant clones — `kubev2v/forklift` alone is 27,257 tracked files occupying ~608 MB of workspace. Raise this value for very large repositories. Run the analysis from the container and the indexer (`trail`) ships with it; a host install must provide it itself.
+
+   `GRAFT_BUILD_TIMEOUT_SECONDS` (default `120`, range `30`–`1800`) is the per-repository wall-clock timeout for building a code graph (`trail build`). The clock starts **after** the repository acquires a process-wide build slot, so time spent queued behind other jobs never eats into a repository's own build timeout. Raising this setting at runtime immediately lifts the 24-hour unchanged-HEAD backoff for repositories that previously timed out at a lower timeout. The workspace-cleanup reaper scales its lock wait dynamically with `min(2 * graft_build_timeout_seconds, 600)` so raising the build timeout never stalls cleanup indefinitely.
+
+   `MAX_CONCURRENT_GRAFT_BUILDS` (default `4`, range `1`–`16`) bounds how many `trail build` processes run at once **across the whole server** (shared by all concurrent analyses and chats). Applies live at runtime — raising it wakes queued builds promptly without a restart. Both `GRAFT_BUILD_TIMEOUT_SECONDS` and `MAX_CONCURRENT_GRAFT_BUILDS` are server-only settings under **Repos & workspace**.
 
    **Chat sessions have a second, independent reason a graph can be skipped: a time limit.** Indexing a chat workspace is bounded (about three minutes), and repositories the clock did not reach get the same backoff marker — so raising `MAX_WORKSPACE_GRAPH_MB` cannot prevent it. The chat still starts: the model keeps `read`, `ls`, `find` and `grep` and simply has no code-graph tools for those repositories. This applies to chat only; an analysis workspace is indexed with no deadline.
 
@@ -473,7 +479,9 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `ANALYSIS_CLONE_DEPTH` | `analysis_clone_depth` | Repos & workspace | runtime |
 | `CHAT_CLONE_DEPTH` | `chat_clone_depth` | Server | runtime |
 | `REPO_CLONE_TIMEOUT_SECONDS` | `repo_clone_timeout_seconds` | Server | runtime |
-| `MAX_WORKSPACE_GRAPH_MB` | `max_workspace_graph_mb` | Workspace | runtime |
+| `MAX_WORKSPACE_GRAPH_MB` | `max_workspace_graph_mb` | Repos & workspace | runtime |
+| `GRAFT_BUILD_TIMEOUT_SECONDS` | `graft_build_timeout_seconds` | Repos & workspace | runtime |
+| `MAX_CONCURRENT_GRAFT_BUILDS` | `max_concurrent_graft_builds` | Repos & workspace | runtime |
 | `WAIT_FOR_COMPLETION` | `wait_for_completion` | Server | runtime |
 | `POLL_INTERVAL_MINUTES` | `poll_interval_minutes` | Server | runtime |
 | `MAX_WAIT_MINUTES` | `max_wait_minutes` | Server | runtime |

@@ -665,6 +665,24 @@ class Settings(BaseSettings):
             " cap: raise it for very large repositories."
         ),
     )
+    graft_build_timeout_seconds: int = Field(
+        default=120,
+        ge=30,
+        le=1800,
+        description=(
+            "Per-repository timeout in seconds for building a code graph "
+            "(starts after acquiring a build slot)."
+        ),
+    )
+    max_concurrent_graft_builds: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description=(
+            "Maximum number of code-graph builds running at once across "
+            "the whole server."
+        ),
+    )
     max_concurrent_repo_clones: int = Field(
         default=10,
         gt=0,

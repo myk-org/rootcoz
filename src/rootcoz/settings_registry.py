@@ -854,6 +854,14 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 "max_workspace_graph_mb",
                 label_override="Workspace graph budget (MB)",
             ),
+            SettingSpec(
+                "graft_build_timeout_seconds",
+                label_override="Code-graph build timeout (seconds)",
+            ),
+            SettingSpec(
+                "max_concurrent_graft_builds",
+                label_override="Max concurrent code-graph builds",
+            ),
         ),
     ),
     (

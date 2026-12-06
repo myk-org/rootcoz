@@ -903,7 +903,7 @@ async def test_recovery_refuses_to_reuse_while_a_builder_holds_the_lock(
     (path / "repo").mkdir(parents=True)
     (path / "repo" / "file.txt").write_text("x")
     delete_marker(path).write_text("", encoding="utf-8")
-    monkeypatch.setattr(graft, "GRAPH_LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
     deleted: list[Path] = []
     monkeypatch.setattr(
         temp_paths, "delete_tree", lambda target: deleted.append(target) or (0, 0)
@@ -1021,7 +1021,7 @@ async def test_recovery_deletes_after_the_builder_releases_the_lock(
     (path / "repo").mkdir(parents=True)
     (path / "repo" / "file.txt").write_text("x")
     delete_marker(path).write_text("", encoding="utf-8")
-    monkeypatch.setattr(graft, "GRAPH_LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
 
     with _builder_holding(path):
         pass  # The abandoning builder's lock, then released.
@@ -1102,7 +1102,7 @@ async def test_an_abandoned_cleanup_keeps_the_marker_while_a_builder_holds_the_l
     (path / "repo").mkdir(parents=True)
     (path / "repo" / "file.txt").write_text("x")
     monkeypatch.setattr(graft, "reap_graph", _abandoning_reap_graph)
-    monkeypatch.setattr(graft, "GRAPH_LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
 
     await cleanup_path_off_loop(
         "job-marker", path, partial(graft.reap_graph, "job-marker", path)

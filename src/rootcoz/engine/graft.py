@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, TypeGuard
 
@@ -30,14 +31,14 @@ from rootcoz.temp_paths import (
 logger = get_child_logger(__name__)
 
 MAX_SECONDS = 30
-BUILD_SECONDS = 120
-#: Longest a reaper waits for a live graph build before abandoning a delete.
-#: ``index_repositories`` holds the workspace lock for a whole run, four repos at
-#: a time, and one trail build is bounded by ``BUILD_SECONDS``; the usual
-#: five-clone job is ``ceil(5 / 4)`` batches, so a builder's own worst case is
-#: ``2 * BUILD_SECONDS``. Waiting exactly that long abandons the delete only when
-#: the build has outrun its bound, and the startup reclaim picks the graph up.
-GRAPH_LOCK_SECONDS = BUILD_SECONDS * 2
+#: Upper bound (seconds) on how long a reaper waits for a live graph build
+#: before abandoning a delete. Keeps the shared workspace-cleanup reaper from
+#: stalling for an hour when ``graft_build_timeout_seconds`` is raised to its
+#: maximum (1800s); an abandoned workspace is reclaimed on next create/startup.
+MAX_GRAPH_LOCK_SECONDS = 600
+_BUILD_SLOT_POLL_SECONDS = 1.0
+_build_cond = threading.Condition()
+_active_builds = 0
 FAILED_RETRY_SECONDS = 300
 #: Longer backoff for deterministic per-repo refusals (failed builds/scans and
 #: workspace-budget skips) while ``HEAD`` has not changed: avoids retrying an
@@ -117,6 +118,83 @@ def max_workspace_graph_bytes() -> int:
     from rootcoz.config import get_settings
 
     return int(get_settings().max_workspace_graph_mb) * 1024 * 1024
+
+
+def graph_build_timeout_seconds() -> int:
+    """Per-repository code-graph build timeout in seconds."""
+    from rootcoz.config import get_settings
+
+    return int(get_settings().graft_build_timeout_seconds)
+
+
+def max_concurrent_graft_builds() -> int:
+    """Process-wide limit on concurrent code-graph builds (at least 1)."""
+    from rootcoz.config import get_settings
+
+    return max(1, int(get_settings().max_concurrent_graft_builds))
+
+
+def graph_lock_seconds() -> float:
+    """Dynamic wait limit for graph reapers, capped at ``MAX_GRAPH_LOCK_SECONDS``."""
+    return min(graph_build_timeout_seconds() * 2, MAX_GRAPH_LOCK_SECONDS)
+
+
+def _acquire_build_slot(deadline: float | None) -> None:
+    """Wait for a process-wide code-graph build slot, respecting *deadline*."""
+    global _active_builds
+    wait_start: float | None = None
+    with _build_cond:
+        while True:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                if wait_start is not None:
+                    logger.info(
+                        "Code-graph build skipped: caller deadline expired while "
+                        "waiting for a build slot (waited=%.2fs; trail build not started)",
+                        now - wait_start,
+                    )
+                raise TimeoutError("graph deadline")
+            limit = max(1, max_concurrent_graft_builds())
+            if _active_builds < limit:
+                _active_builds += 1
+                if wait_start is not None:
+                    logger.debug(
+                        "Code-graph build acquired slot after %.2fs (active=%d, limit=%d)",
+                        now - wait_start,
+                        _active_builds,
+                        limit,
+                    )
+                return
+            if wait_start is None:
+                wait_start = now
+                logger.debug(
+                    "Code-graph build waiting for slot (active=%d, limit=%d)",
+                    _active_builds,
+                    limit,
+                )
+            wait_s = (
+                _BUILD_SLOT_POLL_SECONDS
+                if deadline is None
+                else min(deadline - now, _BUILD_SLOT_POLL_SECONDS)
+            )
+            _build_cond.wait(timeout=wait_s)
+
+
+def _release_build_slot() -> None:
+    """Release a process-wide code-graph build slot and wake waiters."""
+    global _active_builds
+    with _build_cond:
+        _active_builds = max(0, _active_builds - 1)
+        _build_cond.notify_all()
+
+
+@contextmanager
+def _build_slot(deadline: float | None) -> Iterator[None]:
+    _acquire_build_slot(deadline)
+    try:
+        yield
+    finally:
+        _release_build_slot()
 
 
 TRAIL = "/app/sidecar-helper/node_modules/.bin/trail"
@@ -332,9 +410,9 @@ def _deadline_fired(deadline: float | None) -> bool:
     """Whether the index clock has run out.
 
     The one classifier for the index deadline, asked at the catch site: a build
-    that overruns ``BUILD_SECONDS`` and a ``_sources`` that overruns
-    ``MAX_SECONDS`` raise the same ``TimeoutError``, so the clock — not the
-    exception type — decides whether the repository was refused or is broken.
+    that overruns ``graph_build_timeout_seconds()`` and a ``_sources`` that
+    overruns ``MAX_SECONDS`` raise the same ``TimeoutError``, so the clock — not
+    the exception type — decides whether the repository was refused or is broken.
     """
     return deadline is not None and time.monotonic() >= deadline
 
@@ -415,6 +493,12 @@ def _budget_limit_increased(payload: dict[str, Any]) -> bool:
     """Whether the active workspace graph budget exceeds the marker's recorded limit."""
     limit = payload.get("budget_limit")
     return _is_number(limit) and max_workspace_graph_bytes() > limit
+
+
+def _build_timeout_increased(payload: dict[str, Any]) -> bool:
+    """Whether the active build timeout exceeds the marker's recorded timeout."""
+    recorded = payload.get("build_timeout")
+    return _is_number(recorded) and graph_build_timeout_seconds() > recorded
 
 
 def budget_marker_reason(
@@ -637,9 +721,10 @@ def _estimated_graph_bytes(
     The snapshot is a byte copy of every manifest file, so the source bytes are
     exact and the trail index adds ~10% (forklift measured 557 MB + 48 MB). The
     admission gate needs this *before* the build: a repository that cannot fit
-    used to be admitted, built for up to ``BUILD_SECONDS`` and only then measured
-    and dropped, which is most of the two minutes one chat waited for its first
-    answer. Counting stops at the caller's clock; the build re-checks anyway.
+    used to be admitted, built for up to ``graph_build_timeout_seconds()`` and
+    only then measured and dropped, which is most of the two minutes one chat
+    waited for its first answer. Counting stops at the caller's clock; the build
+    re-checks anyway.
     """
     total = 0
     for path in manifest:
@@ -734,6 +819,7 @@ def _index_one(
     #: our own may be dropped when the clock fires: the graph that was there
     #: before this run is not this run's to destroy.
     building = False
+    build_timeout: int | None = None
     try:
         if root.is_symlink() or (root.exists() and not root.is_dir()):
             return {"status": "failed", "reason": "invalid graph root"}
@@ -796,17 +882,23 @@ def _index_one(
                     total += len(chunk)
             if digest_hasher.hexdigest() != digest:
                 raise ValueError("source changed")
-        _run(
-            [TRAIL, "--dir", str(graph), "build", str(snapshot)],
-            cwd=snapshot,
-            timeout=(
-                BUILD_SECONDS
-                if deadline is None
-                else min(BUILD_SECONDS, _remaining(deadline))
-            ),
-            disk=destination,
-            discard_output=True,
-        )
+        with _build_slot(deadline):
+            active_build_timeout = graph_build_timeout_seconds()
+            try:
+                _run(
+                    [TRAIL, "--dir", str(graph), "build", str(snapshot)],
+                    cwd=snapshot,
+                    timeout=(
+                        active_build_timeout
+                        if deadline is None
+                        else min(active_build_timeout, _remaining(deadline))
+                    ),
+                    disk=destination,
+                    discard_output=True,
+                )
+            except TimeoutError:
+                build_timeout = active_build_timeout
+                raise
         if not graph.is_dir() or graph.is_symlink():
             raise _Limit("graph disk limit")
         if _sources(repo, deadline) != manifest:
@@ -889,6 +981,8 @@ def _index_one(
                     failed_payload["head"] = head
                 if isinstance(exc, _Limit) and str(exc) == "workspace graph budget":
                     failed_payload["budget_limit"] = max_workspace_graph_bytes()
+                if isinstance(exc, TimeoutError) and build_timeout is not None:
+                    failed_payload["build_timeout"] = build_timeout
                 (destination / "failed.json").write_text(json.dumps(failed_payload))
             except OSError:
                 pass  # Failure must not mask the original indexing outcome.
@@ -978,31 +1072,33 @@ def index_repositories(
         with gate:
             reservations.pop(destination, None)
 
-    # Analysis waits for this before its first AI call, so the width matters:
-    # two at a time turned five clones into a ~6 minute pause per job.
-    with (
-        workspace_lock(workspace, deadline=deadline),
-        ThreadPoolExecutor(max_workers=4) as pool,
-    ):
-        futures = {
-            name: pool.submit(
-                _index_one,
-                workspace,
-                root,
-                name,
-                cloned_repos[name],
-                reserve,
-                release,
-                deadline,
-            )
-            for name in cloned_repos
-        }
-        results = {}
-        for name, future in futures.items():
-            try:
-                results[name] = future.result()
-            except Exception as exc:  # noqa: BLE001 - isolate and sanitize unexpected worker failures
-                results[name] = {"status": "failed", "reason": type(exc).__name__}
+    # Analysis waits for this before its first AI call, so the width matters,
+    # while the process-wide build slot gate bounds total concurrent trail
+    # processes across all jobs.
+    with workspace_lock(workspace, deadline=deadline):
+        if not cloned_repos:
+            return {}
+        workers = max(1, min(len(cloned_repos), max_concurrent_graft_builds()))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                name: pool.submit(
+                    _index_one,
+                    workspace,
+                    root,
+                    name,
+                    cloned_repos[name],
+                    reserve,
+                    release,
+                    deadline,
+                )
+                for name in cloned_repos
+            }
+            results = {}
+            for name, future in futures.items():
+                try:
+                    results[name] = future.result()
+                except Exception as exc:  # noqa: BLE001 - isolate and sanitize unexpected worker failures
+                    results[name] = {"status": "failed", "reason": type(exc).__name__}
     return results
 
 
@@ -1405,6 +1501,7 @@ def roots_needing_index(
                 or not _is_number(failed.get("retry_after"))
                 or time.time() >= failed["retry_after"]
                 or _budget_limit_increased(failed)
+                or _build_timeout_increased(failed)
                 or _marker_head_changed(failed, repo, timeout=head_timeout)
             ):
                 result[name] = repo
@@ -1500,13 +1597,14 @@ def reap_graph(job_id: str, workspace: Path) -> DeleteResult | _Abandoned:
     belong to the startup reclaim. One shared worker runs every queued delete, so
     an unbounded wait here is what stalled them all (#402).
     """
+    lock_seconds = graph_lock_seconds()
     try:
-        return cleanup_graph(workspace, deadline=time.monotonic() + GRAPH_LOCK_SECONDS)
+        return cleanup_graph(workspace, deadline=time.monotonic() + lock_seconds)
     except TimeoutError:
         logger.warning(
             "graph-lock-timeout job_id=%s: graph build still holds the workspace "
-            "lock after %ds; leaving the graph for the startup reclaim",
+            "lock after %ss; leaving the graph for the startup reclaim",
             job_id,
-            GRAPH_LOCK_SECONDS,
+            lock_seconds,
         )
         return ABANDON

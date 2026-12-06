@@ -6442,7 +6442,7 @@ _CHAT_FATAL_STATUSES = frozenset({401, 403, 404})
 
 #: How long the CLI waits for a chat to become ready, or for a reply. Derived
 #: from clone headroom for a 17-repository workspace plus
-#: ``CHAT_INDEX_DEADLINE_SECONDS + graft.BUILD_SECONDS`` plus session creation.
+#: ``CHAT_INDEX_DEADLINE_SECONDS + graft.graph_build_timeout_seconds()`` plus session creation.
 #: It was 120 s per command before preparation moved off the request.
 CHAT_WAIT_SECONDS = 600
 

@@ -1713,6 +1713,8 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "chat_clone_depth",
         "repo_clone_timeout_seconds",
         "max_workspace_graph_mb",
+        "graft_build_timeout_seconds",
+        "max_concurrent_graft_builds",
     },
     "Logging": {
         "log_level",
@@ -1777,7 +1779,67 @@ def test_settings_categories_match_the_agreed_tabs():
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
     assert set(placed) == set(Settings.model_fields)
-    assert len(placed) == 137
+    assert len(placed) == 139
+
+
+def test_graft_build_settings_are_server_only_repos_settings(client, monkeypatch):
+    """graft_build_timeout_seconds & max_concurrent_graft_builds (#718):
+    registered under Repos & workspace, runtime-tunable, bounded, and server-only."""
+    from rootcoz.cli.config import ServerConfig
+    from rootcoz.models import BaseAnalysisRequest, UnifiedAnalyzeRequest
+
+    by_key = {
+        item["key"]: item
+        for item in client.get("/api/admin/settings", headers=_admin_headers()).json()
+    }
+    expected = {
+        "graft_build_timeout_seconds": (
+            "Code-graph build timeout (seconds)",
+            "120",
+            "GRAFT_BUILD_TIMEOUT_SECONDS",
+            (29, 1801, True),
+            300,
+        ),
+        "max_concurrent_graft_builds": (
+            "Max concurrent code-graph builds",
+            "4",
+            "MAX_CONCURRENT_GRAFT_BUILDS",
+            (0, 17, True),
+            6,
+        ),
+    }
+    for key, (label, default, env_var, invalid_values, valid_value) in expected.items():
+        assert key in settings_registry.SETTINGS_CATEGORIES["Repos & workspace"]
+        # Server-only configuration parity disposition: not per-request or CLI config.
+        assert key not in BaseAnalysisRequest.model_fields
+        assert key not in UnifiedAnalyzeRequest.model_fields
+        assert not hasattr(ServerConfig, key)
+
+        row = by_key[key]
+        assert (row["category"], row["label"], row["default"], row["env_var"]) == (
+            "Repos & workspace",
+            label,
+            default,
+            env_var,
+        )
+        assert (row["restart_required"], row["sensitive"]) == (False, False)
+
+        for bad in invalid_values:
+            refused = client.put(
+                "/api/admin/settings",
+                headers=_admin_headers(),
+                json={"settings": {key: bad}},
+            )
+            assert refused.status_code == 400, (key, bad)
+
+        saved = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={"settings": {key: valid_value}},
+        )
+        assert saved.status_code == 200, (key, saved.text)
+        clear_settings_cache()
+        assert getattr(get_settings(), key) == valid_value
 
 
 def test_every_setting_has_a_description():

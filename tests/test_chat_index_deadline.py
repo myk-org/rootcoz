@@ -451,8 +451,8 @@ def test_a_repo_that_cannot_fit_is_never_built(tmp_path, monkeypatch):
     """The budget refuses at admission, before the build it would throw away.
 
     Chat paid for the whole build and only then measured the workspace, so nine
-    of twelve repositories were built to completion (up to ``BUILD_SECONDS``
-    each, four at a time) and deleted. The estimate is the snapshot's exact cost
+    of twelve repositories were built to completion (up to
+    ``graph_build_timeout_seconds()`` each, four at a time) and deleted. The estimate is the snapshot's exact cost
     plus a tenth for the index: the graph cannot be smaller than the sources it
     copies, so a repository refused here could not have fitted either.
     """
