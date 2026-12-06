@@ -2021,6 +2021,7 @@ class TestDashboardQueryPlan:
 
         plan = _plan_for(plans, "UNION")
         assert any("idx_results_job_name" in step for step in plan), plan
+        assert any("idx_result_child_jobs_name" in step for step in plan), plan
         assert any("idx_test_entries_child_job" in step for step in plan), plan
         assert any("idx_fh_child_job_name" in step for step in plan), plan
 

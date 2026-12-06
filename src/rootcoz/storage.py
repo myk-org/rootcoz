@@ -1314,41 +1314,149 @@ _TEST_COUNT_INDEXES: tuple[tuple[str, str], ...] = (
     ("idx_results_denorm_pending_v3", _PENDING_TEST_COUNTS_INDEX_SQL),
     ("idx_results_text_payload", _TEXT_PAYLOAD_INDEX_SQL),
 )
+_FH_CHILD_JOB_INDEX: tuple[str, str] = (
+    "idx_fh_child_job_name",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_fh_child_job_name"
+        " ON failure_history (child_job_name) WHERE child_job_name != ''"
+    ),
+)
+_TEST_ENTRIES_CHILD_JOB_INDEX: tuple[str, str] = (
+    "idx_test_entries_child_job",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_test_entries_child_job"
+        " ON test_entries (child_job_name, job_id) WHERE child_job_name != ''"
+    ),
+)
+_CHILD_JOB_INDEXES: tuple[tuple[str, str], ...] = (
+    _FH_CHILD_JOB_INDEX,
+    _TEST_ENTRIES_CHILD_JOB_INDEX,
+)
+_RESULT_CHILD_JOBS_BACKFILL_KEY = "backfill_result_child_jobs_v1"
 
 
-async def _ensure_test_count_indexes(
-    db: aiosqlite.Connection, *, sweep: _SweepDb | None = None
+async def _ensure_deferred_indexes(
+    db: aiosqlite.Connection,
+    indexes: Sequence[tuple[str, str]],
+    *,
+    sweep: _SweepDb | None = None,
 ) -> None:
-    """Create the ``test_result`` filter indexes if any are missing.
+    """Create deferred indexes if any are missing.
 
     Checks ``sqlite_master`` with a read-only query first so steady-state boots
     take zero write locks and issue zero DDL. Each missing index builds in its
     own autocommit DDL statement rather than holding one write transaction
     across multiple index builds.
     """
+    names = [name for name, _ in indexes]
+    placeholders = ", ".join("?" * len(names))
     existing = {
         row[0]
         for row in await (
             await db.execute(
                 "SELECT name FROM sqlite_master"
-                " WHERE type='index'"
-                " AND name IN ("
-                "'idx_results_test_counts',"
-                " 'idx_results_denorm_pending_v3',"
-                " 'idx_results_text_payload'"
-                ")"
+                f" WHERE type='index' AND name IN ({placeholders})",
+                names,
             )
         ).fetchall()
     }
-    if len(existing) == len(_TEST_COUNT_INDEXES):
+    if len(existing) == len(indexes):
         return
-    for index_name, create_sql in _TEST_COUNT_INDEXES:
+    for index_name, create_sql in indexes:
         if index_name in existing:
             continue
         if sweep is not None and not _sweep_path_still_pinned(sweep):
             sweep.moved = True
             break
         await db.execute(create_sql)
+
+
+async def _ensure_test_count_indexes(
+    db: aiosqlite.Connection, *, sweep: _SweepDb | None = None
+) -> None:
+    """Create the ``test_result`` filter indexes if any are missing."""
+    await _ensure_deferred_indexes(db, _TEST_COUNT_INDEXES, sweep=sweep)
+
+
+async def _ensure_child_job_indexes(
+    db: aiosqlite.Connection, *, sweep: _SweepDb | None = None
+) -> None:
+    """Create the child-job history partial indexes if any are missing."""
+    await _ensure_deferred_indexes(db, _CHILD_JOB_INDEXES, sweep=sweep)
+
+
+def _extract_child_job_rows(
+    rows: Sequence[aiosqlite.Row],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Parse stored payloads off the event loop and collect ``result_child_jobs`` pairs."""
+    pairs: list[tuple[str, str]] = []
+    unreadable: list[str] = []
+    for row in rows:
+        job_id = row["job_id"]
+        try:
+            payload = parse_result_json(row["result_json"], job_id=job_id)
+        except UnreadableResultJson:
+            unreadable.append(job_id)
+            continue
+        for child_name in _extract_child_job_names(payload):
+            pairs.append((job_id, child_name))
+    return pairs, unreadable
+
+
+async def _backfill_result_child_jobs(
+    sweep: _SweepDb,
+    batch_size: int = 200,
+) -> int:
+    """One-time background backfill of ``result_child_jobs`` from completed results.
+
+    Reads ``results`` keyset-paged without modifying any ``results`` row and
+    parses payloads off the event loop so startup and ``/health`` never stall.
+    """
+    db = sweep.db
+    if await _migration_applied(db, _RESULT_CHILD_JOBS_BACKFILL_KEY):
+        return 0
+    rowid = 0
+    inserted = 0
+    had_unreadable = False
+    while True:
+        cursor = await db.execute(
+            "SELECT rowid AS rid, job_id, result_json FROM results"
+            " WHERE rowid > ? AND status = 'completed' AND result_json IS NOT NULL"
+            " ORDER BY rowid LIMIT ?",
+            (rowid, batch_size),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            break
+        rowid = rows[-1]["rid"]
+        pairs, unreadable = await asyncio.to_thread(_extract_child_job_rows, rows)
+        if unreadable:
+            had_unreadable = True
+        if pairs:
+            await db.executemany(
+                "INSERT OR IGNORE INTO result_child_jobs (job_id, child_job_name)"
+                " VALUES (?, ?)",
+                pairs,
+            )
+        if not _sweep_path_still_pinned(sweep):
+            await db.rollback()
+            sweep.moved = True
+            return inserted
+        await db.commit()
+        inserted += len(pairs)
+    if not sweep.moved and not had_unreadable:
+        await _mark_migration_applied(db, _RESULT_CHILD_JOBS_BACKFILL_KEY)
+        if not _sweep_path_still_pinned(sweep):
+            await db.rollback()
+            sweep.moved = True
+            return inserted
+        await db.commit()
+    if inserted:
+        logger.info(
+            "Migration: backfilled %d result_child_jobs row(s) from completed results",
+            inserted,
+        )
+    return inserted
 
 
 # One-shot: the plain-column index replaced an expression index of the same
@@ -1508,27 +1616,38 @@ async def backfill_results_denorm(batch_size: int = 200) -> int:
                         (_RESULTS_DENORM_VERSION,),
                         batch_size,
                     )
+            if not sweep.moved:
+                await _backfill_result_child_jobs(sweep, batch_size)
         except BaseException:
             sweep_failed = True
             raise
         finally:
-            # Ensure test_result indexes in the background (including when
-            # pending == 0 or a derivation page raised a transient error) so
-            # upgraded non-empty DBs never stall init_db() / /health.
+            # Ensure deferred large-table indexes in the background (including
+            # when pending == 0 or a derivation page raised a transient error)
+            # so upgraded non-empty DBs never stall init_db() / /health.
             if not sweep.moved:
                 if sweep_failed:
-                    try:
-                        if db.in_transaction:
-                            await db.rollback()
-                        await _ensure_test_count_indexes(db, sweep=sweep)
-                    except Exception:
-                        logger.warning(
-                            "Migration: failed to ensure test_result indexes"
-                            " after denorm backfill error",
-                            exc_info=True,
-                        )
+                    for ensure_fn, label in (
+                        (_ensure_test_count_indexes, "test_result"),
+                        (_ensure_child_job_indexes, "child_job"),
+                    ):
+                        try:
+                            if db.in_transaction:
+                                await db.rollback()
+                            await ensure_fn(db, sweep=sweep)
+                        except Exception:
+                            logger.warning(
+                                "Migration: failed to ensure %s indexes"
+                                " after denorm backfill error",
+                                label,
+                                exc_info=True,
+                            )
+                        if sweep.moved:
+                            break
                 else:
                     await _ensure_test_count_indexes(db, sweep=sweep)
+                    if not sweep.moved:
+                        await _ensure_child_job_indexes(db, sweep=sweep)
     if sweep.moved:
         _sweep_stopped("denorm backfill", db_path)
         logger.info(
@@ -2305,6 +2424,22 @@ async def init_db() -> None:
             await (await db.execute("SELECT 1 FROM results LIMIT 1")).fetchone()
         ) is None:
             await _ensure_test_count_indexes(db)
+            await _mark_migration_applied(db, _RESULT_CHILD_JOBS_BACKFILL_KEY)
+
+        # Denormalized mapping from parent job_id -> nested child job names so
+        # completed child analyses with zero test_entries and zero failures are
+        # still counted in history/stats without scanning result_json blobs.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS result_child_jobs (
+                job_id TEXT NOT NULL,
+                child_job_name TEXT NOT NULL,
+                PRIMARY KEY (job_id, child_job_name)
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_result_child_jobs_name "
+            "ON result_child_jobs (child_job_name, job_id)"
+        )
         # Submitter enumeration goes through the plain-column index, never per-row JSON.
         # The plain column replaced an expression index of the same name, and
         # CREATE INDEX IF NOT EXISTS would keep the old one silently: drop it once,
@@ -2353,10 +2488,12 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_fh_classification ON failure_history (classification)"
         )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_fh_child_job_name"
-            " ON failure_history (child_job_name) WHERE child_job_name != ''"
-        )
+        # Defer child-job partial index creation on non-empty upgraded DBs to
+        # backfill_results_denorm() so init_db() never stalls /health.
+        if (
+            await (await db.execute("SELECT 1 FROM failure_history LIMIT 1")).fetchone()
+        ) is None:
+            await _ensure_deferred_indexes(db, (_FH_CHILD_JOB_INDEX,))
 
         # Migration: error_signature_v2 on failure_history (see comments above).
         await _add_signature_v2_column(
@@ -3060,10 +3197,12 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_test_entries_failed_name "
             "ON test_entries (test_name) WHERE status = 'failed'"
         )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_test_entries_child_job "
-            "ON test_entries (child_job_name, job_id) WHERE child_job_name != ''"
-        )
+        # Defer child-job partial index creation on non-empty upgraded DBs to
+        # backfill_results_denorm() so init_db() never stalls /health.
+        if (
+            await (await db.execute("SELECT 1 FROM test_entries LIMIT 1")).fetchone()
+        ) is None:
+            await _ensure_deferred_indexes(db, (_TEST_ENTRIES_CHILD_JOB_INDEX,))
 
         # Named filter presets (#179): saved filter combinations per page.
         # scope='user' rows are personal (unique per username+page+name);
@@ -4444,6 +4583,7 @@ async def _write_saved_result(
     payload_params.append(job_id)
     sql = f"UPDATE results SET {', '.join(payload_parts)} WHERE job_id = ?"
     await db.execute(sql, payload_params)
+    await _sync_result_child_jobs(db, job_id, result)
 
 
 async def _write_status(
@@ -4612,6 +4752,7 @@ async def update_status(
                     f"UPDATE results SET {', '.join(payload_parts)} WHERE job_id = ?",
                     payload_params,
                 )
+            await _sync_result_child_jobs(db, job_id, payload)
             await db.commit()
         await _audit_enriched_xml_omission(job_id, omitted)
         written = payload
@@ -5202,6 +5343,7 @@ async def patch_result_json(
                 f"UPDATE results SET {', '.join(set_parts)} WHERE job_id = ?",
                 params,
             )
+            await _sync_result_child_jobs(db, job_id, result_data)
             await db.commit()
         await _audit_enriched_xml_omission(job_id, omitted)
         return "landed"
@@ -5685,6 +5827,52 @@ async def list_results(
         return [with_build_url_aliases(dict(row)) for row in rows]
 
 
+def _iter_child_analyses(
+    result_data: dict[str, Any] | None,
+) -> Iterator[dict[str, Any]]:
+    """Yield every nested child analysis dict depth-first (``child_job_analyses`` -> ``failed_children``)."""
+    if not isinstance(result_data, dict):
+        return
+
+    def _walk(children: Any) -> Iterator[dict[str, Any]]:
+        for child in children if isinstance(children, list) else []:
+            if not isinstance(child, dict):
+                continue
+            yield child
+            yield from _walk(child.get("failed_children"))
+
+    yield from _walk(result_data.get("child_job_analyses"))
+
+
+def _extract_child_job_names(result_data: dict[str, Any] | None) -> list[str]:
+    """Return sorted unique non-empty child job names from *result_data*."""
+    return sorted(
+        {
+            name
+            for child in _iter_child_analyses(result_data)
+            if (name := str(child.get("job_name") or "").strip())
+        }
+    )
+
+
+async def _sync_result_child_jobs(
+    db: aiosqlite.Connection,
+    job_id: str,
+    result: dict[str, Any] | None,
+) -> None:
+    """Keep ``result_child_jobs`` in sync with *result*'s ``child_job_analyses``."""
+    if result is None:
+        return
+    child_names = _extract_child_job_names(result)
+    await db.execute("DELETE FROM result_child_jobs WHERE job_id = ?", (job_id,))
+    if child_names:
+        await db.executemany(
+            "INSERT OR IGNORE INTO result_child_jobs (job_id, child_job_name)"
+            " VALUES (?, ?)",
+            [(job_id, name) for name in child_names],
+        )
+
+
 def _iter_all_failures(
     result_data: dict[str, Any],
 ) -> Iterator[tuple[Any, str, int]]:
@@ -5697,19 +5885,11 @@ def _iter_all_failures(
     for failure in result_data.get("failures") or []:
         yield failure, "", 0
 
-    def _walk_children(
-        children: Any,
-    ) -> Iterator[tuple[Any, str, int]]:
-        for child in children if isinstance(children, list) else []:
-            if not isinstance(child, dict):
-                continue
-            child_job = str(child.get("job_name") or "")
-            child_build = child.get("build_number") or 0
-            for failure in child.get("failures") or []:
-                yield failure, child_job, child_build
-            yield from _walk_children(child.get("failed_children"))
-
-    yield from _walk_children(result_data.get("child_job_analyses"))
+    for child in _iter_child_analyses(result_data):
+        child_job = str(child.get("job_name") or "")
+        child_build = child.get("build_number") or 0
+        for failure in child.get("failures") or []:
+            yield failure, child_job, child_build
 
 
 def count_all_failures(result_data: dict[str, Any]) -> int:
@@ -6898,6 +7078,10 @@ async def _count_completed_builds_for_job(
         " SELECT job_id FROM results"
         f" WHERE status = 'completed' AND job_name = ?{exclude_top}"
         " UNION"
+        " SELECT rcj.job_id FROM result_child_jobs rcj"
+        " JOIN results r ON r.job_id = rcj.job_id"
+        f" WHERE r.status = 'completed' AND rcj.child_job_name = ?{exclude_r}"
+        " UNION"
         " SELECT te.job_id FROM test_entries te"
         " JOIN results r ON r.job_id = te.job_id"
         f" WHERE r.status = 'completed' AND te.child_job_name != '' AND te.child_job_name = ?{exclude_r}"
@@ -6907,7 +7091,7 @@ async def _count_completed_builds_for_job(
         f" WHERE r.status = 'completed' AND fh.child_job_name != '' AND fh.child_job_name = ?{exclude_r}"
         ")"
     )
-    cursor = await db.execute(query, branch_params * 3)
+    cursor = await db.execute(query, branch_params * 4)
     return (await cursor.fetchone())[0]
 
 
@@ -8138,6 +8322,7 @@ _JOB_SCOPED_DELETES: tuple[tuple[str, str], ...] = (
     ("ai_token_usage", "job_id IN ({jobs})"),
     ("chat_messages", "job_id IN ({jobs})"),
     ("test_entries", "job_id IN ({jobs})"),
+    ("result_child_jobs", "job_id IN ({jobs})"),
     ("tracked_in_links", "job_id IN ({jobs})"),
     ("issue_attachments", "job_id != '' AND job_id IN ({jobs})"),
 )
