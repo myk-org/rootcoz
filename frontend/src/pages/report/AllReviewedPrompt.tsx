@@ -16,6 +16,7 @@ import { pushRejectionDetail } from '@/lib/pushGate'
 import { defaultedNotice, unmatchedFailure } from '@/lib/pushResult'
 import { pushFullySucceeded, pushToExporter } from './useExporterPush'
 import { GreenwavePushForm } from './GreenwavePushForm'
+import { GREENWAVE_ROOT_ONLY_SCOPE_NOTE } from './greenwavePushState'
 
 interface AllReviewedPromptProps {
   jobId: string
@@ -389,8 +390,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
                   </p>
                   {(result.child_job_analyses ?? []).length > 0 && (
                     <p className="text-xs text-text-tertiary">
-                      This submits a waiver for the root result only. Failures of child jobs
-                      are pushed from each child's own row.
+                      {GREENWAVE_ROOT_ONLY_SCOPE_NOTE}
                     </p>
                   )}
                   <GreenwavePushForm

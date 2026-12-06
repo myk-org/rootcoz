@@ -7,6 +7,7 @@ import { exporterEnabled, useReportState } from '@/pages/report/reportState'
 import { unreviewedPushTooltip } from '@/lib/pushGate'
 import { useUnreviewedPushGate } from './pushGate'
 import { GreenwavePushForm } from './GreenwavePushForm'
+import { GREENWAVE_ROOT_ONLY_SCOPE_NOTE } from './greenwavePushState'
 import type { FailureAnalysis } from '@/types'
 
 interface GreenwaveButtonProps {
@@ -17,7 +18,7 @@ interface GreenwaveButtonProps {
 }
 
 export function GreenwaveButton({ jobId, childJobName, childBuildNumber, failures }: GreenwaveButtonProps) {
-  const { exporters } = useReportState()
+  const { exporters, result } = useReportState()
   const { unreviewedCount } = useUnreviewedPushGate(
     'greenwave',
     childJobName ? { childJobName, childBuildNumber } : undefined,
@@ -29,6 +30,7 @@ export function GreenwaveButton({ jobId, childJobName, childBuildNumber, failure
   const hasFailures = failures.length > 0
   // Greenwave has no escape hatch, so any unreviewed failure blocks the push.
   const gateBlocked = hasFailures && unreviewedCount > 0
+  const isMixedPipelineRoot = !childJobName && (result?.child_job_analyses ?? []).length > 0
 
   return (
     <>
@@ -57,6 +59,11 @@ export function GreenwaveButton({ jobId, childJobName, childBuildNumber, failure
             <DialogDescription className="text-xs text-text-tertiary">
               Submit a waiver to WaiverDB for the reviewed failures.
             </DialogDescription>
+            {isMixedPipelineRoot && (
+              <p className="text-xs text-text-tertiary">
+                {GREENWAVE_ROOT_ONLY_SCOPE_NOTE}
+              </p>
+            )}
           </DialogHeader>
           <GreenwavePushForm
             jobId={jobId}

@@ -1,5 +1,8 @@
 import type { ExporterPushResult } from '@/types'
 
+export const GREENWAVE_ROOT_ONLY_SCOPE_NOTE =
+  "This submits a waiver for the root result only. Failures of child jobs are pushed from each child's own row."
+
 export type GreenwavePushOutcome = 'failure' | 'noop' | 'success'
 
 export interface GreenwavePushState {

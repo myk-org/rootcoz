@@ -4,9 +4,11 @@ import userEvent from '@testing-library/user-event'
 import { useEffect } from 'react'
 import { api, ApiError } from '@/lib/api'
 import { GreenwaveButton } from '../GreenwaveButton'
+import { GREENWAVE_ROOT_ONLY_SCOPE_NOTE } from '../greenwavePushState'
+import { reviewKey } from '@/lib/reviewKey'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
-import type { AnalysisResult, ExporterInfo, FailureAnalysis, ReviewState } from '@/types'
+import type { AnalysisResult, ChildJobAnalysis, ExporterInfo, FailureAnalysis, ReviewState } from '@/types'
 
 /* ------------------------------------------------------------------ */
 /*  Mocks / helpers                                                    */
@@ -57,38 +59,76 @@ const FAILURES = [makeFailure('PRODUCT BUG', 'test-a'), makeFailure('CODE ISSUE'
 const REVIEWED: ReviewState = { reviewed: true, username: 'user', updated_at: '2025-01-01T00:00:00Z' }
 const UNREVIEWED: ReviewState = { ...REVIEWED, reviewed: false }
 
-function Injector({ exporters, failures, reviews }: {
+const CHILD_JOB: ChildJobAnalysis = {
+  id: 'child-1',
+  job_name: 'child-job',
+  build_number: 7,
+  jenkins_url: null,
+  summary: null,
+  failures: [makeFailure('PRODUCT BUG', 'child-test')],
+  failed_children: [],
+  note: null,
+}
+
+function Injector({ exporters, failures, reviews, childJobName, childBuildNumber, childJobAnalyses }: {
   exporters: ExporterInfo[]
   failures?: FailureAnalysis[]
   reviews?: Record<string, ReviewState>
+  childJobName?: string
+  childBuildNumber?: number
+  childJobAnalyses?: ChildJobAnalysis[]
 }) {
   const dispatch = useReportDispatch()
   useEffect(() => {
     dispatch({ type: 'SET_EXPORTERS', payload: exporters })
-    if (reviews) {
+    if (reviews || childJobAnalyses) {
       // The gate counts reviews over the report result, so it needs both.
       dispatch({
         type: 'SET_RESULT',
         payload: {
-          result: { job_id: 'job-1', job_name: 'my-job', build_number: 42, failures: failures ?? FAILURES } as AnalysisResult,
+          result: {
+            job_id: 'job-1',
+            job_name: 'my-job',
+            build_number: 42,
+            failures: failures ?? FAILURES,
+            child_job_analyses: childJobAnalyses,
+          } as AnalysisResult,
           createdAt: '',
           completedAt: '',
           analysisStartedAt: '',
         },
       })
+    }
+    if (reviews) {
       dispatch({ type: 'SET_COMMENTS_AND_REVIEWS', payload: { comments: [], reviews } })
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  return <GreenwaveButton jobId="job-1" failures={failures ?? FAILURES} />
+  return (
+    <GreenwaveButton
+      jobId="job-1"
+      childJobName={childJobName}
+      childBuildNumber={childBuildNumber}
+      failures={failures ?? FAILURES}
+    />
+  )
 }
 
 function renderButton(opts: {
   exporters?: ExporterInfo[]
   reviews?: Record<string, ReviewState>
+  childJobName?: string
+  childBuildNumber?: number
+  childJobAnalyses?: ChildJobAnalysis[]
 } = {}) {
   return render(
     <ReportProvider>
-      <Injector exporters={opts.exporters ?? EXPORTERS} reviews={opts.reviews} />
+      <Injector
+        exporters={opts.exporters ?? EXPORTERS}
+        reviews={opts.reviews}
+        childJobName={opts.childJobName}
+        childBuildNumber={opts.childBuildNumber}
+        childJobAnalyses={opts.childJobAnalyses}
+      />
     </ReportProvider>,
   )
 }
@@ -289,5 +329,48 @@ describe('GreenwaveButton', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull()
     })
+  })
+
+  it.each([
+    {
+      label: 'shows root-only scope note for root button on a mixed pipeline',
+      childJobName: undefined,
+      childBuildNumber: undefined,
+      childJobAnalyses: [CHILD_JOB],
+      expected: true,
+    },
+    {
+      label: 'omits root-only scope note for a child-scoped button on a pipeline',
+      childJobName: 'child-job',
+      childBuildNumber: 7,
+      childJobAnalyses: [CHILD_JOB],
+      expected: false,
+    },
+    {
+      label: 'omits root-only scope note when child_job_analyses is empty',
+      childJobName: undefined,
+      childBuildNumber: undefined,
+      childJobAnalyses: [],
+      expected: false,
+    },
+  ])('$label', async ({ childJobName, childBuildNumber, childJobAnalyses, expected }) => {
+    renderButton({
+      childJobName,
+      childBuildNumber,
+      childJobAnalyses,
+      reviews: {
+        'test-a': REVIEWED,
+        'test-b': REVIEWED,
+        [reviewKey('child-test', 'child-job', 7)]: REVIEWED,
+      },
+    })
+    await openConfirmDialog()
+
+    const note = screen.queryByText(GREENWAVE_ROOT_ONLY_SCOPE_NOTE)
+    if (expected) {
+      expect(note).toBeInTheDocument()
+    } else {
+      expect(note).toBeNull()
+    }
   })
 })

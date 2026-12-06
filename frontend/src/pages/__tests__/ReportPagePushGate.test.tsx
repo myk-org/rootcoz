@@ -1,9 +1,9 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { ReportPage } from '@/pages/ReportPage'
 import { api } from '@/lib/api'
-import type { ResultResponse } from '@/types'
+import type { ChildJobAnalysis, ExporterInfo, FailureAnalysis, ResultResponse } from '@/types'
 
 const { sseHandlers } = vi.hoisted(() => ({
   sseHandlers: {} as Record<string, () => void | Promise<void>>,
@@ -19,7 +19,45 @@ vi.mock('@/lib/auth', () => ({
   useAuth: () => ({ role: 'operator', isOperator: true, isViewer: false }),
 }))
 
-function makeResponse(allowUnreviewedPush: boolean, jobName = 'gate-job'): ResultResponse {
+function makeFailure(id: string, testName: string): FailureAnalysis {
+  return {
+    id,
+    test_name: testName,
+    error: `error-${testName}`,
+    analysis: { classification: 'PRODUCT BUG', pattern: '', affected_tests: [testName], details: '', artifacts_evidence: '' },
+    error_signature: `sig-${testName}`,
+  }
+}
+
+const CHILD_JOB: ChildJobAnalysis = {
+  id: 'child-1',
+  job_name: 'child-job',
+  build_number: 7,
+  jenkins_url: null,
+  summary: null,
+  failures: [makeFailure('f-child', 'child-test-a')],
+  failed_children: [],
+  note: null,
+}
+
+interface ReportOptions {
+  jobName?: string
+  failures?: FailureAnalysis[]
+  childJobAnalyses?: ChildJobAnalysis[]
+  exporters?: ExporterInfo[]
+  reportportal?: boolean
+  datadog?: boolean
+}
+
+function makeResponse(allowUnreviewedPush: boolean, opts: ReportOptions = {}): ResultResponse {
+  const {
+    jobName = 'gate-job',
+    failures = [makeFailure('f-a', 'test-a')],
+    childJobAnalyses = [],
+    exporters = [{ name: 'datadog', display_name: 'Datadog', enabled: true, allow_unreviewed_push: allowUnreviewedPush }],
+    reportportal = false,
+    datadog = true,
+  } = opts
   return {
     job_id: 'job-1',
     jenkins_url: null,
@@ -36,16 +74,8 @@ function makeResponse(allowUnreviewedPush: boolean, jobName = 'gate-job'): Resul
       summary: '',
       ai_provider: '',
       ai_model: '',
-      failures: [
-        {
-          id: 'f-a',
-          test_name: 'test-a',
-          error: 'error-a',
-          analysis: { classification: 'PRODUCT BUG', pattern: '', affected_tests: ['test-a'], details: '', artifacts_evidence: '' },
-          error_signature: 'sig-a',
-        },
-      ],
-      child_job_analyses: [],
+      failures,
+      child_job_analyses: childJobAnalyses,
     },
     capabilities: {
       github_issues_enabled: false,
@@ -63,18 +93,19 @@ function makeResponse(allowUnreviewedPush: boolean, jobName = 'gate-job'): Resul
         chat_ui: { available: false, reason: 'browser_chat_unsupported' },
         direct_chat: { available: false, reason: 'tracker_disabled' },
       },
-      datadog: true,
-      exporters: [{ name: 'datadog', display_name: 'Datadog', enabled: true, allow_unreviewed_push: allowUnreviewedPush }],
+      reportportal,
+      datadog,
+      exporters,
     },
   }
 }
 
 /** Renders the report with the given hatch state and returns a switch that
  *  flips it for subsequent result fetches. */
-function renderReport(allowUnreviewedPush: boolean, jobName = 'gate-job') {
+function renderReport(allowUnreviewedPush: boolean, opts: ReportOptions = {}) {
   let hatchOn = allowUnreviewedPush
   vi.mocked(api.get).mockImplementation(async (path) => {
-    if (path === '/results/job-1') return makeResponse(hatchOn, jobName)
+    if (path === '/results/job-1') return makeResponse(hatchOn, opts)
     if (path === '/results/job-1/comments') return { comments: [], reviews: {} }
     if (path === '/api/ai-models') return { providers: {} }
     if (path.startsWith('/history/classifications')) return { classifications: [] }
@@ -96,12 +127,21 @@ function renderReport(allowUnreviewedPush: boolean, jobName = 'gate-job') {
   }
 }
 
-describe('report push-gate flag freshness', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    for (const key of Object.keys(sseHandlers)) delete sseHandlers[key]
-  })
+function getPushButtonContainers(): { headerActions: HTMLElement; childHeader: HTMLElement } {
+  const headerActions = screen.getByRole('link', { name: /chat/i }).parentElement
+  const childHeader = screen.getByRole('button', { name: /child-job/i }).parentElement
+  if (!headerActions || !childHeader) {
+    throw new Error('Expected header actions and child job header containers')
+  }
+  return { headerActions, childHeader }
+}
 
+beforeEach(() => {
+  vi.clearAllMocks()
+  for (const key of Object.keys(sseHandlers)) delete sseHandlers[key]
+})
+
+describe('report push-gate flag freshness', () => {
   it('disables the push button while the hatch is off and unreviewed failures exist', async () => {
     renderReport(false)
     const button = await screen.findByRole('button', { name: /push to datadog/i })
@@ -124,7 +164,62 @@ describe('report push-gate flag freshness', () => {
   })
 
   it('renders the derived JUnit suite job_name on the report page heading', async () => {
-    renderReport(false, 'qe-ui-check-submit')
+    renderReport(false, { jobName: 'qe-ui-check-submit' })
     expect(await screen.findByText('qe-ui-check-submit')).toBeInTheDocument()
+  })
+})
+
+describe('pipeline push button visibility', () => {
+  const greenwaveExporters: ExporterInfo[] = [
+    { name: 'greenwave', display_name: 'Greenwave', enabled: true },
+  ]
+
+  it('renders header and child push buttons for all enabled exporters when a pipeline job also has root-level failures', async () => {
+    renderReport(false, {
+      failures: [makeFailure('f-root', 'root-test')],
+      childJobAnalyses: [CHILD_JOB],
+      exporters: greenwaveExporters,
+      reportportal: true,
+      datadog: true,
+    })
+
+    const buttons = await screen.findAllByRole('button', { name: /push to greenwave/i })
+    expect(buttons).toHaveLength(2)
+
+    const { headerActions, childHeader } = getPushButtonContainers()
+    for (const label of [/push to greenwave/i, /push to report portal/i, /push to datadog/i]) {
+      expect(within(headerActions).getByRole('button', { name: label })).toBeInTheDocument()
+      expect(within(childHeader).getByRole('button', { name: label })).toBeInTheDocument()
+    }
+  })
+
+  it('omits header push buttons for all enabled exporters when a pipeline job has no root-level failures', async () => {
+    renderReport(false, {
+      failures: [],
+      childJobAnalyses: [CHILD_JOB],
+      exporters: greenwaveExporters,
+      reportportal: true,
+      datadog: true,
+    })
+
+    const buttons = await screen.findAllByRole('button', { name: /push to greenwave/i })
+    expect(buttons).toHaveLength(1)
+
+    const { headerActions, childHeader } = getPushButtonContainers()
+    for (const label of [/push to greenwave/i, /push to report portal/i, /push to datadog/i]) {
+      expect(within(headerActions).queryByRole('button', { name: label })).not.toBeInTheDocument()
+      expect(within(childHeader).getByRole('button', { name: label })).toBeInTheDocument()
+    }
+  })
+
+  it('still renders a disabled header Push to Greenwave button on a non-pipeline report with zero failures', async () => {
+    renderReport(false, {
+      failures: [],
+      childJobAnalyses: [],
+      exporters: greenwaveExporters,
+    })
+
+    const button = await screen.findByRole('button', { name: /push to greenwave/i })
+    expect(button).toBeDisabled()
   })
 })
