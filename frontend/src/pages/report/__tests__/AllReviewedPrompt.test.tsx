@@ -1238,7 +1238,13 @@ describe('AllReviewedPrompt greenwave section', () => {
     )
   }
 
-  it('offers the greenwave form when the exporter is enabled', async () => {
+  it('offers the greenwave form with optional waiver comment and allows pushing with empty comment', async () => {
+    mockPost.mockResolvedValueOnce({
+      success: true,
+      message: 'Waiver submitted',
+      waived: 1,
+      details: { waiver_ids: [7] },
+    })
     renderWithExporters(GREENWAVE_ONLY)
     await waitFor(() => {
       expect(screen.getByText('Push the reviewed failures to Greenwave')).toBeDefined()
@@ -1246,6 +1252,27 @@ describe('AllReviewedPrompt greenwave section', () => {
     })
     // No event exporter to answer — the Close action is the only exit.
     expect(screen.queryByRole('button', { name: 'Yes' })).toBeNull()
+
+    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
+    expect(
+      screen.getByText(
+        'Optional — see the WaiverDB comment preview below; any text you enter is appended to it.',
+      ),
+    ).toBeDefined()
+
+    // Generic defaults pre-fill subject_identifier (test-job-1) and testcase (test-job);
+    // filling only product_version leaves waiver comment empty and allows pushing.
+    fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: 'rhel-9' } })
+    fireEvent.click(screen.getByRole('checkbox'))
+    const pushBtn = screen.getByRole('button', { name: /push to greenwave/i })
+    expect(pushBtn).toHaveProperty('disabled', false)
+    fireEvent.click(pushBtn)
+
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith(
+        '/results/job-1/push/greenwave?subject_identifier=test-job-1&waiver_comment=&product_version=rhel-9&testcase=test-job',
+      )
+    })
   })
 
   it('says so instead of offering a push when the root has no failures', async () => {
@@ -1311,7 +1338,7 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     )
   }
 
-  /** Fill all 4 required WaiverDB fields, approve, and push. */
+  /** Fill the required WaiverDB fields (plus optional comment), approve, and push. */
   function pushToGreenwave() {
     fireEvent.change(screen.getByLabelText(/subject identifier/i), {
       target: { value: 'my-nvr-1.0' },

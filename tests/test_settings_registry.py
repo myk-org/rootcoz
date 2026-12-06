@@ -155,6 +155,11 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
             "{tag}",
         ):
             assert var in hint
+        if key == "greenwave_default_waiver_comment":
+            assert "base RootCoz WaiverDB comment" in hint
+        else:
+            assert "fail closed" in hint
+            assert "only when unset" in hint
 
 
 # ---------------------------------------------------------------------------

@@ -26193,12 +26193,12 @@ class TestGreenwaveSsoModePush:
 
     @pytest.mark.parametrize(
         "missing_field",
-        ["subject_identifier", "testcase", "product_version", "waiver_comment"],
+        ["subject_identifier", "testcase", "product_version"],
     )
     def test_missing_required_field_returns_422_before_resolving_sso(
         self, temp_db_path: Path, missing_field: str
     ) -> None:
-        """Explicitly blank per-push fields return 422 without resolving SSO tokens."""
+        """Explicitly blank required gating fields return 422 without resolving SSO tokens."""
         from dataclasses import replace
 
         params = {

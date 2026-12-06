@@ -2307,8 +2307,10 @@ class Settings(BaseSettings):
             "Optional template for the default Greenwave WaiverDB "
             "subject_identifier. Supports {job_name}, {build_number}, "
             "{team}, {tier}, {version}, {tag}, plus any named capture group "
-            "from GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when unset, "
-            "unresolved, or explicitly blank (never falls back to job_name)."
+            "from GREENWAVE_TAG_PATTERN. When configured, unresolved "
+            "placeholders fail closed (HTTP 422). Only when unset falls back "
+            "to a matched GREENWAVE_TAG_PATTERN tag, then "
+            "<job_name>-<build_number> or <job_name>."
         ),
     )
     greenwave_default_testcase: str = Field(
@@ -2317,8 +2319,8 @@ class Settings(BaseSettings):
             "Optional template for the default Greenwave WaiverDB testcase. "
             "Supports {job_name}, {build_number}, {team}, {tier}, {version}, "
             "{tag}, plus any named capture group from GREENWAVE_TAG_PATTERN. "
-            "Fails with HTTP 422 when unset, unresolved, or explicitly blank "
-            "(never falls back to job_name)."
+            "When configured, unresolved placeholders fail closed (HTTP 422). "
+            "Only when unset falls back to the scoped job_name."
         ),
     )
     greenwave_default_product_version: str = Field(
@@ -2327,20 +2329,20 @@ class Settings(BaseSettings):
             "Optional template for the default Greenwave WaiverDB "
             "product_version. Supports {job_name}, {build_number}, {team}, "
             "{tier}, {version}, {tag}, plus any named capture group from "
-            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when unset, "
-            "unresolved, or explicitly blank (never falls back to job_name)."
+            "GREENWAVE_TAG_PATTERN. When configured, unresolved placeholders "
+            "fail closed (HTTP 422). Only when unset falls back to "
+            "job_metadata.version (HTTP 422 if unavailable)."
         ),
     )
     greenwave_default_waiver_comment: str = Field(
         default="",
         description=(
-            "Optional template for the default Greenwave WaiverDB "
-            "waiver_comment. Supports {job_name}, {build_number}, {team}, "
-            "{tier}, {version}, {tag}, plus any named capture group from "
-            "GREENWAVE_TAG_PATTERN. When empty or any referenced placeholder "
-            "is unavailable, automatically falls back to tracked-in issue "
-            "URLs, then the RootCoz report URL, then "
-            "'Reviewed in RootCoz (<job_name> #<build_number>)'."
+            "Optional template for an extra note appended to the base "
+            "RootCoz WaiverDB comment when waiver_comment is omitted. "
+            "Supports {job_name}, {build_number}, {team}, {tier}, {version}, "
+            "{tag}, plus any named capture group from GREENWAVE_TAG_PATTERN. "
+            "When empty or unresolved, or when a push passes an explicit "
+            'blank waiver_comment (""), only the base RootCoz comment is sent.'
         ),
     )
     greenwave_verify_ssl: bool = Field(

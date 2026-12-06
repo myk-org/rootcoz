@@ -78,18 +78,28 @@ class ExportContext:
             extraction.
         subject_identifier: Artifact identifier (e.g. build NVR) for gating
             waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER``
-            (HTTP 422 if unset/unresolved); explicit ``""`` fails validation
-            (HTTP 422).
-        waiver_comment: Human justification comment recorded with WaiverDB
-            waivers. ``None`` resolves via server defaults/job fallbacks;
-            explicit ``""`` fails validation (HTTP 422).
+            when configured (failing closed with HTTP 422 on unresolved
+            placeholders), and only when that template is unset falls back to a
+            matched ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``,
+            or ``<job_name>`` (HTTP 422 if empty); explicit ``""`` fails
+            validation (HTTP 422).
+        waiver_comment: Optional extra human note appended to the base
+            RootCoz WaiverDB comment. ``None`` resolves from
+            ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` if configured and resolved
+            (otherwise omitted); explicit ``""`` suppresses the template and
+            sends only the base comment (never raises HTTP 422).
         product_version: Product version (e.g. ``product-1.0``) for WaiverDB
             waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION``
-            (HTTP 422 if unset/unresolved); explicit ``""`` fails validation
-            (HTTP 422).
+            when configured (failing closed with HTTP 422 on unresolved
+            placeholders), and only when that template is unset falls back to
+            ``job_metadata.version`` (HTTP 422 if unavailable); explicit ``""``
+            fails validation (HTTP 422).
         testcase: Existing failed gating testcase name to waive in WaiverDB.
-            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` (HTTP 422 if
-            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
+            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` when
+            configured (failing closed with HTTP 422 on unresolved
+            placeholders), and only when that template is unset falls back to
+            the scoped ``job_name`` (HTTP 422 if empty); explicit ``""`` fails
+            validation (HTTP 422).
         effective_classifications: Human classification overrides keyed by
             ``(test_name, child_job_name, child_build_number)`` — the scope
             keys ``storage.get_all_effective_classifications`` returns

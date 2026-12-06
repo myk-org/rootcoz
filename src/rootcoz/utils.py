@@ -124,8 +124,9 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 #:   preserved, while tabs, newlines, and other ``Cc`` characters are removed.
 #:   It is a strict superset of :func:`strip_control_chars`, so the two are
 #:   never stacked.
-#: * :func:`strip_gating_text` — :func:`strip_invisible_chars`, for single-token
-#:   or actor strings that reach a gating system (e.g. actor usernames).
+#: * :func:`strip_gating_text` — strips ANSI CSI/OSC sequences then
+#:   :func:`strip_invisible_chars`, for single-token or actor strings that
+#:   reach a gating system (e.g. actor usernames, job/scope names).
 #: * :func:`sanitize_gating_identifier` — normalizes an optional gating
 #:   identifier and strips embedded URL userinfo, returning ``None`` when blank.
 #: * :func:`sanitize_gating_free_text` — collapses whitespace/newlines, strips
@@ -176,20 +177,24 @@ def strip_gating_text(value: str) -> str:
 
     Intended for single-token identifiers and actor names (e.g. a
     proxy-supplied ``X-Forwarded-User`` username) carried into gating writes:
-    ASCII control characters and Unicode invisible/bidi characters are removed
-    so forged log lines and reordered text cannot enter a gating record.
+    ANSI CSI/OSC escape sequences are removed first (so bare ``ESC`` removal
+    cannot leave printable residue like ``[31m`` or ``]0;title``), followed by
+    ASCII control characters and Unicode invisible/bidi characters so forged
+    log lines and reordered text cannot enter a gating record.
     Ordinary ASCII spaces are preserved; tabs, newlines and other ``Cc``
     characters are removed.
 
     For free-text gating fields (WaiverDB comments), use
     :func:`sanitize_gating_free_text` instead so line breaks and whitespace
-    runs collapse cleanly to single spaces and ANSI escapes are stripped.
+    runs collapse cleanly to single spaces.
 
     ``strip_invisible_chars`` already covers ASCII ``Cc``/DEL (every ASCII
     control char categorises as ``Cc``) plus ``Cf``/``Cs``/``Co``/``Cn``, so it
     is a strict superset of ``strip_control_chars`` — no second pass needed.
     """
-    return strip_invisible_chars(value)
+    if not value:
+        return value
+    return strip_invisible_chars(_ANSI_SEQUENCE_RE.sub("", value))
 
 
 def normalize_gating_free_text(value: str | None) -> str | None:
@@ -207,14 +212,14 @@ def normalize_gating_free_text(value: str | None) -> str | None:
 
 
 def normalize_identifier(value: str | None) -> str | None:
-    """Normalize an optional identifier: strip invisible chars + whitespace.
+    """Normalize an optional identifier: strip ANSI/invisible chars + whitespace.
 
     Returns ``None`` for empty, whitespace-only, or invisible-only input so
     downstream guards treat it as absent.
     """
     if not value:
         return None
-    normalized = strip_invisible_chars(value).strip()
+    normalized = strip_gating_text(value).strip()
     return normalized or None
 
 

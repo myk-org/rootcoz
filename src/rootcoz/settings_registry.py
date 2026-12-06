@@ -801,8 +801,10 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                             "Template for default subject_identifier. "
                             "Placeholders: {job_name}, {build_number}, {team}, "
                             "{tier}, {version}, {tag}, plus named groups from "
-                            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when "
-                            "unset/unresolved or blank (no job_name fallback)."
+                            "GREENWAVE_TAG_PATTERN. Configured templates fail "
+                            "closed (HTTP 422) on unresolved placeholders; only "
+                            "when unset falls back to matched tag, then "
+                            "<job_name>-<build_number> or <job_name>."
                         ),
                     ),
                     SettingSpec(
@@ -811,8 +813,9 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                             "Template for default testcase. Placeholders: "
                             "{job_name}, {build_number}, {team}, {tier}, "
                             "{version}, {tag}, plus named groups from "
-                            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when "
-                            "unset/unresolved or blank (no job_name fallback)."
+                            "GREENWAVE_TAG_PATTERN. Configured templates fail "
+                            "closed (HTTP 422) on unresolved placeholders; only "
+                            "when unset falls back to scoped job_name."
                         ),
                     ),
                     SettingSpec(
@@ -821,18 +824,22 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                             "Template for default product_version. "
                             "Placeholders: {job_name}, {build_number}, {team}, "
                             "{tier}, {version}, {tag}, plus named groups from "
-                            "GREENWAVE_TAG_PATTERN. Fails with HTTP 422 when "
-                            "unset/unresolved or blank (no job_name fallback)."
+                            "GREENWAVE_TAG_PATTERN. Configured templates fail "
+                            "closed (HTTP 422) on unresolved placeholders; only "
+                            "when unset falls back to job_metadata.version "
+                            "(HTTP 422 if unavailable)."
                         ),
                     ),
                     SettingSpec(
                         "greenwave_default_waiver_comment",
                         hint=(
-                            "Template for default waiver_comment. "
-                            "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}, {tag}, plus named groups from "
-                            "GREENWAVE_TAG_PATTERN. Fallback: tracked-in issue URLs, "
-                            "report URL, or job/build summary."
+                            "Optional template for extra note appended to the "
+                            "base RootCoz WaiverDB comment when waiver_comment "
+                            "is omitted. Placeholders: {job_name}, "
+                            "{build_number}, {team}, {tier}, {version}, {tag}, "
+                            "plus named groups from GREENWAVE_TAG_PATTERN. "
+                            "Leave empty (or pass explicit blank on push) to "
+                            "send only the base comment."
                         ),
                     ),
                     SettingSpec("greenwave_verify_ssl"),

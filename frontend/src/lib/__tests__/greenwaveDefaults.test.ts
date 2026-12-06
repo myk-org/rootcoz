@@ -5,7 +5,7 @@ import {
   resolveGreenwaveDefaults,
 } from '../greenwaveDefaults'
 import { reviewKey } from '../reviewKey'
-import type { AnalysisResult, Capabilities, FailureAnalysis, JobMetadata, ReviewState, TrackedInEntry } from '@/types'
+import type { AnalysisResult, Capabilities, FailureAnalysis, JobMetadata, ReviewState } from '@/types'
 
 function makeFailure(testName: string): FailureAnalysis {
   return {
@@ -20,15 +20,6 @@ function makeFailure(testName: string): FailureAnalysis {
       artifacts_evidence: '',
     },
     error_signature: `sig-${testName}`,
-  }
-}
-
-function makeTracked(url: string, id = 1): TrackedInEntry {
-  return {
-    id,
-    tracked_in_url: url,
-    tracked_in_type: 'jira',
-    tracked_in_by: 'alice',
   }
 }
 
@@ -141,7 +132,6 @@ describe('resolveGreenwaveDefaults', () => {
       resolveGreenwaveDefaults({
         result: makeResult(),
         metadata,
-        trackedIn: { test_alpha: [makeTracked('https://issues.redhat.com/browse/CNV-1')] },
         capabilities,
       }),
     ).toEqual({
@@ -152,7 +142,7 @@ describe('resolveGreenwaveDefaults', () => {
     })
   })
 
-  it('fails closed to empty gating identifiers when templates are unset or incomplete while keeping waiverComment fallback', () => {
+  it('fails closed to empty string when configured templates have unresolved placeholders, and uses generic fallbacks only when templates are unset or blank', () => {
     const metadata: JobMetadata = {
       job_name: 'cnv-e2e-tier2',
       team: null,
@@ -160,7 +150,7 @@ describe('resolveGreenwaveDefaults', () => {
       version: '4.18',
       labels: [],
     }
-    const capabilities = makeCapabilities({
+    const configuredCaps = makeCapabilities({
       public_base_url: 'https://rootcoz.example.com///',
       greenwave_defaults: {
         subject_identifier: '{team}-{build_number}',
@@ -170,31 +160,123 @@ describe('resolveGreenwaveDefaults', () => {
       },
     })
 
+    // Explicitly configured templates fail closed ('') — never falling back to job_name-build_number, job_name, metadata.version, or tag
     expect(
       resolveGreenwaveDefaults({
         result: makeResult(),
         metadata,
-        capabilities,
+        greenwaveTagVars: { tag: 'v4.23.0.rhel9-146' },
+        capabilities: configuredCaps,
       }),
     ).toEqual({
       subjectIdentifier: '',
       testcase: '',
       productVersion: '',
-      waiverComment: 'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123',
+      waiverComment: '',
     })
 
-    // Also fail closed when greenwave_defaults is omitted entirely
+    // Explicitly configured CNV tag/release templates fail closed when tag/release are absent (even with metadata.version set)
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata: { ...metadata, version: '4.23' },
+        greenwaveTagVars: null,
+        capabilities: makeCapabilities({
+          greenwave_defaults: {
+            subject_identifier: 'hco-bundle-registry-container-{tag}',
+            testcase: 'cnv-qe.{tier}.{job_name}',
+            product_version: 'cnv-{release}',
+            waiver_comment: '',
+          },
+        }),
+      }),
+    ).toEqual({
+      subjectIdentifier: '',
+      testcase: '',
+      productVersion: '',
+      waiverComment: '',
+    })
+
+    // Omitted greenwave_defaults uses generic fallbacks with empty waiverComment
     expect(
       resolveGreenwaveDefaults({
         result: makeResult(),
         metadata,
       }),
     ).toEqual({
-      subjectIdentifier: '',
-      testcase: '',
-      productVersion: '',
-      waiverComment: 'Reviewed in RootCoz (cnv-e2e-tier2 #42)',
+      subjectIdentifier: 'cnv-e2e-tier2-42',
+      testcase: 'cnv-e2e-tier2',
+      productVersion: '4.18',
+      waiverComment: '',
     })
+
+    // Blank/whitespace templates also use generic fallbacks
+    const blankCaps = makeCapabilities({
+      greenwave_defaults: {
+        subject_identifier: '   ',
+        testcase: '',
+        product_version: '  ',
+        waiver_comment: '',
+      },
+    })
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata,
+        capabilities: blankCaps,
+      }),
+    ).toEqual({
+      subjectIdentifier: 'cnv-e2e-tier2-42',
+      testcase: 'cnv-e2e-tier2',
+      productVersion: '4.18',
+      waiverComment: '',
+    })
+
+    // Invisible/ANSI-only templates are treated as unset and fall back to generic fallbacks,
+    // while sanitized non-empty templates with unresolved placeholders still fail closed
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata,
+        capabilities: makeCapabilities({
+          greenwave_defaults: {
+            subject_identifier: '\x1b[31m\x1b[0m\u200b',
+            testcase: '\u202e\x07',
+            product_version: '\x1b[32m{team}-{version}\x1b[0m',
+            waiver_comment: '',
+          },
+        }),
+      }),
+    ).toEqual({
+      subjectIdentifier: 'cnv-e2e-tier2-42',
+      testcase: 'cnv-e2e-tier2',
+      productVersion: '',
+      waiverComment: '',
+    })
+
+    // Matched greenwaveTagVars.tag takes priority over ${job_name}-${build_number} when subject template is unset/blank
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata,
+        greenwaveTagVars: { tag: ' v4.23.0.rhel9-146 ' },
+        capabilities: blankCaps,
+      }),
+    ).toEqual({
+      subjectIdentifier: 'v4.23.0.rhel9-146',
+      testcase: 'cnv-e2e-tier2',
+      productVersion: '4.18',
+      waiverComment: '',
+    })
+
+    // Whitespace-only tag falls through to ${job_name}-${build_number} when subject template is unset
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata,
+        greenwaveTagVars: { tag: '   ' },
+      }).subjectIdentifier,
+    ).toBe('cnv-e2e-tier2-42')
   })
 
   it('substitutes greenwaveTagVars (CNV bundle tag & release) and lets built-in keys take precedence', () => {
@@ -234,7 +316,7 @@ describe('resolveGreenwaveDefaults', () => {
       waiverComment: 'Waived cnv-e2e-tier2 #42 (v4.23.0.rhel9-146)',
     })
 
-    // Missing tag var fails closed rather than emitting literal {release}
+    // Missing {release} in configured cnv-{release} fails closed to '' (never falls back to metadata.version='4.23')
     expect(
       resolveGreenwaveDefaults({
         result: makeResult(),
@@ -243,9 +325,29 @@ describe('resolveGreenwaveDefaults', () => {
         capabilities,
       }).productVersion,
     ).toBe('')
+
+    // Missing {tag} in configured hco-bundle-registry-container-{tag} fails closed to '' (never falls back to job_name-build_number)
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata,
+        greenwaveTagVars: { release: '4.23' },
+        capabilities,
+      }).subjectIdentifier,
+    ).toBe('')
+
+    // Without metadata.version, unresolved {release} also stays ''
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata: null,
+        greenwaveTagVars: { tag: 'v4.23.0.rhel9-146' },
+        capabilities,
+      }).productVersion,
+    ).toBe('')
   })
 
-  it('prefers Prow build_id over build_number: 0 and omits build number for file/raw jobs (build_number: 0, no build_id)', () => {
+  it('prefers Prow build_id over build_number: 0 and falls back to job_name without build number for file/raw jobs', () => {
     const prowSnowflake = resolveGreenwaveDefaults({
       result: makeResult({ build_number: 0, build_id: '2072664659076321280' }),
       capabilities: makeCapabilities({
@@ -261,10 +363,23 @@ describe('resolveGreenwaveDefaults', () => {
       subjectIdentifier: 'pkg-cnv-e2e-tier2-2072664659076321280',
       testcase: 'ci.cnv-e2e-tier2',
       productVersion: 'rhel-9',
-      waiverComment: 'Reviewed in RootCoz (cnv-e2e-tier2 #2072664659076321280)',
+      waiverComment: '',
     })
 
-    const fileOrRawJob = resolveGreenwaveDefaults({
+    // Without templates, Prow build_id is used in the ${job_name}-${build_number} fallback
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult({ build_number: 0, build_id: '2072664659076321280' }),
+      }),
+    ).toEqual({
+      subjectIdentifier: 'cnv-e2e-tier2-2072664659076321280',
+      testcase: 'cnv-e2e-tier2',
+      productVersion: '',
+      waiverComment: '',
+    })
+
+    // File/raw job (build_number: 0, no build_id): configured {build_number} template fails closed to ''
+    const fileOrRawConfigured = resolveGreenwaveDefaults({
       result: makeResult({ build_number: 0, build_id: undefined }),
       capabilities: makeCapabilities({
         greenwave_defaults: {
@@ -275,15 +390,27 @@ describe('resolveGreenwaveDefaults', () => {
         },
       }),
     })
-    expect(fileOrRawJob).toEqual({
+    expect(fileOrRawConfigured).toEqual({
       subjectIdentifier: '',
-      testcase: '',
+      testcase: 'cnv-e2e-tier2',
       productVersion: '',
-      waiverComment: 'Reviewed in RootCoz (cnv-e2e-tier2)',
+      waiverComment: '',
+    })
+
+    // File/raw job with unset subject template falls back to job_name without '-0'
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult({ build_number: 0, build_id: undefined }),
+      }),
+    ).toEqual({
+      subjectIdentifier: 'cnv-e2e-tier2',
+      testcase: 'cnv-e2e-tier2',
+      productVersion: '',
+      waiverComment: '',
     })
   })
 
-  it('fails closed on productVersion when template and metadata.version are empty or incomplete', () => {
+  it('falls back productVersion to version (child-first, then parent) and returns empty when unset', () => {
     const incompleteTemplateCaps = makeCapabilities({
       greenwave_defaults: {
         subject_identifier: '',
@@ -312,12 +439,42 @@ describe('resolveGreenwaveDefaults', () => {
         capabilities: incompleteTemplateCaps,
       }).productVersion,
     ).toBe('')
+
+    // Child scope with child version and unset template -> child version wins over parent version
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult({ job_name: 'parent-pipeline' }),
+        metadata: { job_name: 'parent-pipeline', team: 'core', tier: 'tier-1', version: '4.20', labels: [] },
+        childMetadata: {
+          'child-storage-e2e': {
+            job_name: 'child-storage-e2e',
+            team: null,
+            tier: null,
+            version: '4.21',
+            labels: [],
+          },
+        },
+        childJobName: 'child-storage-e2e',
+        childBuildNumber: 9,
+      }).productVersion,
+    ).toBe('4.21')
+
+    // Child scope without child metadata -> falls back to parent metadata.version
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult({ job_name: 'parent-pipeline' }),
+        metadata: { job_name: 'parent-pipeline', team: 'core', tier: 'tier-1', version: '4.20', labels: [] },
+        childJobName: 'child-storage-e2e',
+        childBuildNumber: 9,
+      }).productVersion,
+    ).toBe('4.20')
   })
 
   it('never inherits parent build_number when childJobName is set and childBuildNumber is omitted or 0', () => {
     const result = makeResult({ build_number: 42, build_id: '99999' })
 
     for (const childBuildNumber of [undefined, 0]) {
+      // Configured template referencing {build_number} fails closed to '' (never inherits parent 42 / 99999)
       expect(
         resolveGreenwaveDefaults({
           result,
@@ -334,174 +491,25 @@ describe('resolveGreenwaveDefaults', () => {
         }),
       ).toEqual({
         subjectIdentifier: '',
-        testcase: '',
+        testcase: 'child-storage',
         productVersion: '',
-        waiverComment: 'Reviewed in RootCoz (child-storage)',
+        waiverComment: '',
+      })
+
+      // Unset template falls back to bare child job_name (never appends parent build_number)
+      expect(
+        resolveGreenwaveDefaults({
+          result,
+          childJobName: 'child-storage',
+          childBuildNumber,
+        }),
+      ).toEqual({
+        subjectIdentifier: 'child-storage',
+        testcase: 'child-storage',
+        productVersion: '',
+        waiverComment: '',
       })
     }
-  })
-
-  it('appends ancestry-qualified child anchor fragment to public_base_url fallback for direct and nested children', () => {
-    const result = makeResult({
-      job_id: 'job-123',
-      child_job_analyses: [
-        {
-          id: 'child-1',
-          job_name: 'child-parent',
-          build_number: 5,
-          jenkins_url: null,
-          summary: null,
-          failures: [],
-          failed_children: [
-            {
-              id: 'child-2',
-              job_name: 'child/nested job',
-              build_number: 11,
-              jenkins_url: null,
-              summary: null,
-              failures: [],
-              failed_children: [],
-              note: null,
-            },
-          ],
-          note: null,
-        },
-      ],
-    })
-    const capabilities = makeCapabilities({
-      public_base_url: 'https://rootcoz.example.com///',
-    })
-
-    const directChild = resolveGreenwaveDefaults({
-      result,
-      capabilities,
-      childJobName: 'child-parent',
-      childBuildNumber: 5,
-    })
-    expect(directChild.waiverComment).toBe(
-      'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5',
-    )
-
-    const nestedChild = resolveGreenwaveDefaults({
-      result,
-      capabilities,
-      childJobName: 'child/nested job',
-      childBuildNumber: 11,
-    })
-    expect(nestedChild.waiverComment).toBe(
-      'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5--child-child%2Fnested%20job-11',
-    )
-  })
-
-  it('sanitizes tracked-in URLs by stripping userinfo and rejecting non-http(s) schemes', () => {
-    const result = makeResult({ failures: [makeFailure('test_alpha')] })
-    const trackedIn: Record<string, TrackedInEntry[]> = {
-      [reviewKey('test_alpha')]: [
-        makeTracked('https://user:pass@tracker.example/1', 1), // pragma: allowlist secret
-        makeTracked('javascript:alert(1)', 2),
-        makeTracked('ftp://files.example/2', 3),
-        makeTracked('https://tracker.example/1', 4), // duplicate after stripping userinfo
-      ],
-    }
-
-    const defaults = resolveGreenwaveDefaults({ result, trackedIn })
-    expect(defaults.waiverComment).toBe('Tracked in https://tracker.example/1')
-  })
-
-  it('collects deduplicated tracked-in URLs for root scope only, ignoring child links', () => {
-    const result = makeResult({
-      failures: [makeFailure('test_alpha'), makeFailure('test_beta')],
-      child_job_analyses: [
-        {
-          id: 'child-1',
-          job_name: 'child-storage',
-          build_number: 7,
-          jenkins_url: null,
-          summary: null,
-          failures: [makeFailure('test_child')],
-          failed_children: [],
-          note: null,
-        },
-      ],
-    })
-    const trackedIn: Record<string, TrackedInEntry[]> = {
-      [reviewKey('test_alpha')]: [
-        makeTracked('https://issues.redhat.com/browse/CNV-10', 1),
-        makeTracked('https://issues.redhat.com/browse/CNV-20', 2),
-      ],
-      [reviewKey('test_beta')]: [
-        makeTracked('https://issues.redhat.com/browse/CNV-10', 3), // duplicate
-      ],
-      [reviewKey('test_child', 'child-storage', 7)]: [
-        makeTracked('https://issues.redhat.com/browse/CNV-99', 4),
-      ],
-    }
-
-    const defaults = resolveGreenwaveDefaults({
-      result,
-      trackedIn,
-      capabilities: makeCapabilities({ public_base_url: 'https://rootcoz.example.com' }),
-    })
-
-    expect(defaults.waiverComment).toBe(
-      'Tracked in https://issues.redhat.com/browse/CNV-10, https://issues.redhat.com/browse/CNV-20',
-    )
-  })
-
-  it('scopes job_name, build_number, and tracked-in links to the selected child job (including nested children and wildcard build 0)', () => {
-    const result = makeResult({
-      failures: [makeFailure('test_root')],
-      child_job_analyses: [
-        {
-          id: 'child-1',
-          job_name: 'child-parent',
-          build_number: 5,
-          jenkins_url: null,
-          summary: null,
-          failures: [makeFailure('test_sibling')],
-          failed_children: [
-            {
-              id: 'child-2',
-              job_name: 'child-nested',
-              build_number: 11,
-              jenkins_url: null,
-              summary: null,
-              failures: [makeFailure('test_nested_a'), makeFailure('test_nested_b')],
-              failed_children: [],
-              note: null,
-            },
-          ],
-          note: null,
-        },
-      ],
-    })
-    const trackedIn: Record<string, TrackedInEntry[]> = {
-      [reviewKey('test_root')]: [makeTracked('https://issues.redhat.com/browse/ROOT-1', 1)],
-      [reviewKey('test_sibling', 'child-parent', 5)]: [
-        makeTracked('https://issues.redhat.com/browse/SIB-1', 2),
-      ],
-      [reviewKey('test_nested_a', 'child-nested', 11)]: [
-        makeTracked('https://issues.redhat.com/browse/NEST-1', 3),
-      ],
-      [reviewKey('test_nested_b', 'child-nested', 0)]: [
-        makeTracked('https://issues.redhat.com/browse/NEST-2', 4),
-      ],
-    }
-
-    const defaults = resolveGreenwaveDefaults({
-      result,
-      trackedIn,
-      childJobName: 'child-nested',
-      childBuildNumber: 11,
-    })
-
-    expect(defaults).toEqual({
-      subjectIdentifier: '',
-      testcase: '',
-      productVersion: '',
-      waiverComment:
-        'Tracked in https://issues.redhat.com/browse/NEST-1, https://issues.redhat.com/browse/NEST-2',
-    })
   })
 
   it('prefers child metadata dimensions over parent metadata on child scope', () => {
@@ -603,7 +611,7 @@ describe('resolveGreenwaveDefaults', () => {
         subjectIdentifier: 'core-4.20-3',
         testcase: 'core.tier-1.' + childJobName,
         productVersion: 'ocp-4.20',
-        waiverComment: `Reviewed in RootCoz (${childJobName} #3)`,
+        waiverComment: '',
       })
     }
   })
@@ -624,6 +632,13 @@ describe('resolveGreenwaveDefaults', () => {
         tier: null,
         labels: [],
       },
+      'child-team-only': {
+        job_name: 'child-team-only',
+        version: null,
+        team: 'storage',
+        tier: null,
+        labels: [],
+      },
     }
     const capabilities = makeCapabilities({
       greenwave_defaults: {
@@ -635,7 +650,7 @@ describe('resolveGreenwaveDefaults', () => {
     })
 
     // Child declares version=4.21 (team=null) -> child row wins, so {team} is empty
-    // (does NOT inherit parent team='core'), causing {team}-dependent templates to fail closed.
+    // (does NOT inherit parent team='core'), causing {team}-dependent templates to fail closed ('').
     expect(
       resolveGreenwaveDefaults({
         result: makeResult({ job_name: 'parent-pipeline' }),
@@ -649,7 +664,24 @@ describe('resolveGreenwaveDefaults', () => {
       subjectIdentifier: '',
       testcase: '',
       productVersion: 'ocp-4.21',
-      waiverComment: 'Reviewed in RootCoz (child-version-only #8)',
+      waiverComment: '',
+    })
+
+    // Child declares team='storage' (version=null) -> does NOT inherit parent version='4.20'
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult({ job_name: 'parent-pipeline' }),
+        metadata: parentMetadata,
+        childMetadata,
+        capabilities,
+        childJobName: 'child-team-only',
+        childBuildNumber: 8,
+      }),
+    ).toEqual({
+      subjectIdentifier: '',
+      testcase: 'storage.child-team-only',
+      productVersion: '',
+      waiverComment: '',
     })
   })
 
@@ -684,10 +716,10 @@ describe('resolveGreenwaveDefaults', () => {
       subjectIdentifier: 'core-4.20-4',
       testcase: 'core.tier-1.constructor',
       productVersion: 'ocp-4.20',
-      waiverComment: 'Reviewed in RootCoz (constructor #4)',
+      waiverComment: '',
     })
 
-    // With empty parent metadata, templates requiring team/tier/version fail closed
+    // With empty parent metadata, configured templates requiring team/tier/version fail closed to ''
     expect(
       resolveGreenwaveDefaults({
         result: makeResult({ job_name: 'parent-pipeline' }),
@@ -701,8 +733,85 @@ describe('resolveGreenwaveDefaults', () => {
       subjectIdentifier: '',
       testcase: '',
       productVersion: '',
-      waiverComment: 'Reviewed in RootCoz (constructor #4)',
+      waiverComment: '',
     })
+  })
+
+  it('sanitizes ANSI CSI/OSC sequences, newlines, control/bidi chars, and URL userinfo in defaults while preserving prose emails', () => {
+    const result = makeResult({
+      job_name: '\x1b[31mcnv-e2e\x1b[0m\n\x00\u202e-tier2\x1b]0;title\x07',
+      build_number: 42,
+    })
+    const metadata: JobMetadata = {
+      job_name: 'cnv-e2e-tier2',
+      team: 'cnv\x1b[32m-qe\x1b[0m\u202e',
+      tier: 'tier\x07-2\r\n',
+      version: '4.23\x1b]0;ver\x1b\\\x7f',
+      labels: [],
+    }
+    const capabilities = makeCapabilities({
+      greenwave_defaults: {
+        subject_identifier: 'https://user:secret@registry.example.com/{tag}', // pragma: allowlist secret
+        testcase: '{team}.{tier}.{job_name}',
+        product_version: 'cnv-{version}',
+        waiver_comment:
+          'See \x1b[31mhttps://user:secret@host/path\x1b[0m and git://u:p@host/repo or email me@example.com\n\x00\u202e\x1b]0;title\x07', // pragma: allowlist secret
+      },
+    })
+
+    const defaults = resolveGreenwaveDefaults({
+      result,
+      metadata,
+      greenwaveTagVars: {
+        tag: '\x1b[33mv4.23.0\x1b[0m\r\n\u202e-146',
+      },
+      capabilities,
+    })
+
+    expect(defaults).toEqual({
+      subjectIdentifier: 'https://registry.example.com/v4.23.0-146',
+      testcase: 'cnv-qe.tier-2.cnv-e2e-tier2',
+      productVersion: 'cnv-4.23',
+      waiverComment: 'See https://host/path and git://host/repo or email me@example.com',
+    })
+
+    for (const val of Object.values(defaults)) {
+      for (const forbidden of ['[31m', ']0;title', 'secret', '\u202e', '\r', '\n', '\x00', '\x07', '\x1b', '\x7f']) {
+        expect(val).not.toContain(forbidden)
+      }
+    }
+  })
+
+  it('pre-sanitizes waiver_comment template before rendering placeholders', () => {
+    const result = makeResult({ job_name: 'cnv-e2e-tier2' })
+
+    expect(
+      resolveGreenwaveDefaults({
+        result,
+        capabilities: makeCapabilities({
+          greenwave_defaults: {
+            subject_identifier: '',
+            testcase: '',
+            product_version: '',
+            waiver_comment: 'Waived {job_\u200bname}',
+          },
+        }),
+      }).waiverComment,
+    ).toBe('Waived cnv-e2e-tier2')
+
+    expect(
+      resolveGreenwaveDefaults({
+        result,
+        capabilities: makeCapabilities({
+          greenwave_defaults: {
+            subject_identifier: '',
+            testcase: '',
+            product_version: '',
+            waiver_comment: 'See https://{user}:pass@host/{job_name}', // pragma: allowlist secret
+          },
+        }),
+      }).waiverComment,
+    ).toBe('See https://host/cnv-e2e-tier2')
   })
 })
 
@@ -713,7 +822,7 @@ describe('composeGreenwaveCommentPreview', () => {
     updated_at: '2025-01-01T00:00:00Z',
   })
 
-  it('composes attribution with real username, deduplicated uppercase classifications, and human reviewers', () => {
+  it('composes base attribution with public_base_url, actor, deduplicated human reviewers, and uppercase classifications', () => {
     const result = makeResult({
       failures: [
         makeFailure('test_alpha'),
@@ -729,15 +838,208 @@ describe('composeGreenwaveCommentPreview', () => {
       test_beta: mkReview('bob'),
       test_gamma: mkReview('alice'), // duplicate reviewer
     }
+    const capabilities = makeCapabilities({
+      public_base_url: 'https://rootcoz.example.com///',
+    })
 
+    // Base sentence without extra comment (no Tracked-in clause, no <comment> placeholder)
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        result,
+        capabilities,
+        reviews,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: alice, bob. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. Classification: PRODUCT BUG, CODE ISSUE.',
+    )
+
+    // Optional extra comment appended with a single space and normalized internal whitespace
     expect(
       composeGreenwaveCommentPreview({
         username: 'rnetser',
         comment: '  Known flake\n\ttracked in CNV-42  ',
         result,
+        capabilities,
         reviews,
       }),
-    ).toBe('rnetser: Known flake tracked in CNV-42 — rootcoz: PRODUCT BUG, CODE ISSUE, reviewed by alice, bob')
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: alice, bob. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. Classification: PRODUCT BUG, CODE ISSUE. Known flake tracked in CNV-42',
+    )
+  })
+
+  it('omits trailing note cleanly when comment is blank, whitespace-only, or undefined', () => {
+    const result = makeResult({ failures: [makeFailure('test_alpha')] })
+    const capabilities = makeCapabilities({ public_base_url: 'https://rootcoz.example.com' })
+    const reviews = { test_alpha: mkReview('alice') }
+    const expected =
+      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. Classification: PRODUCT BUG.'
+
+    for (const comment of [undefined, null, '', '   \n\t  ']) {
+      const preview = composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        comment,
+        result,
+        capabilities,
+        reviews,
+      })
+      expect(preview).toBe(expected)
+      expect(preview).not.toContain('<comment>')
+    }
+  })
+
+  it('falls back source reference when public_base_url is absent, invalid, or job_name/build_number are missing', () => {
+    const reviews = { test_alpha: mkReview('alice') }
+
+    // Job + build_number without public_base_url
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        result: makeResult({ failures: [makeFailure('test_alpha')] }),
+        reviews,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG.',
+    )
+
+    // Prow build_id preferred over build_number: 0
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        result: makeResult({
+          build_number: 0,
+          build_id: '2072664659076321280',
+          failures: [makeFailure('test_alpha')],
+        }),
+        reviews,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #2072664659076321280). Classification: PRODUCT BUG.',
+    )
+
+    // Job without build_number (build_number: 0, no build_id)
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        result: makeResult({
+          build_number: 0,
+          build_id: undefined,
+          failures: [makeFailure('test_alpha')],
+        }),
+        reviews,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2). Classification: PRODUCT BUG.',
+    )
+
+    // Non-http(s) public_base_url is rejected and falls back cleanly
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        result: makeResult({ failures: [makeFailure('test_alpha')] }),
+        capabilities: makeCapabilities({ public_base_url: 'javascript:alert(1)' }),
+        reviews,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG.',
+    )
+
+    // No result/job_name -> bare "Reviewed in RootCoz"
+    expect(composeGreenwaveCommentPreview({})).toBe(
+      'Pushed by: rootcoz. Reviewed by: <reviewer>. Reviewed in RootCoz. Classification: UNCLASSIFIED.',
+    )
+  })
+
+  it('uses child job name, child build number, and ancestry-qualified anchor hash on child scope', () => {
+    const result = makeResult({
+      job_id: 'job-123',
+      child_job_analyses: [
+        {
+          id: 'child-1',
+          job_name: 'child-parent',
+          build_number: 5,
+          jenkins_url: null,
+          summary: null,
+          failures: [makeFailure('test_direct')],
+          failed_children: [
+            {
+              id: 'child-2',
+              job_name: 'child/nested job',
+              build_number: 11,
+              jenkins_url: null,
+              summary: null,
+              failures: [makeFailure('test_nested')],
+              failed_children: [],
+              note: null,
+            },
+          ],
+          note: null,
+        },
+      ],
+    })
+    const capabilities = makeCapabilities({
+      public_base_url: 'https://rootcoz.example.com///',
+    })
+    const reviews: Record<string, ReviewState> = {
+      [reviewKey('test_direct', 'child-parent', 5)]: mkReview('dana'),
+      [reviewKey('test_nested', 'child/nested job', 11)]: mkReview('erin'),
+    }
+
+    // Direct child with public_base_url -> direct child anchor hash
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        result,
+        capabilities,
+        reviews,
+        childJobName: 'child-parent',
+        childBuildNumber: 5,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5. Classification: PRODUCT BUG.',
+    )
+
+    // Nested child with public_base_url -> ancestry-qualified child anchor hash
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        comment: 'Nested note',
+        result,
+        capabilities,
+        reviews,
+        childJobName: 'child/nested job',
+        childBuildNumber: 11,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: erin. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5--child-child%2Fnested%20job-11. Classification: PRODUCT BUG. Nested note',
+    )
+
+    // Child without public_base_url uses child job name + child build number
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        result,
+        reviews,
+        childJobName: 'child-parent',
+        childBuildNumber: 5,
+      }),
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz (child-parent #5). Classification: PRODUCT BUG.',
+    )
+
+    // Child with omitted/0 childBuildNumber never inherits parent build_number
+    for (const childBuildNumber of [undefined, 0]) {
+      expect(
+        composeGreenwaveCommentPreview({
+          username: 'rnetser',
+          result,
+          childJobName: 'child-parent',
+          childBuildNumber,
+        }),
+      ).toBe(
+        'Pushed by: rnetser. Reviewed by: <reviewer>. Reviewed in RootCoz (child-parent). Classification: UNCLASSIFIED.',
+      )
+    }
   })
 
   it('prefers classification overrides over stored analysis and excludes rootcoz-ai & unreviewed entries', () => {
@@ -758,7 +1060,9 @@ describe('composeGreenwaveCommentPreview', () => {
           test_beta: mkReview('charlie', false),
         },
       }),
-    ).toBe('rootcoz: <comment> — rootcoz: INFRASTRUCTURE, PRODUCT BUG, reviewed by <reviewer>')
+    ).toBe(
+      'Pushed by: rootcoz. Reviewed by: <reviewer>. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: INFRASTRUCTURE, PRODUCT BUG.',
+    )
   })
 
   it('falls back to UNCLASSIFIED when failures have no classification or result is absent', () => {
@@ -779,10 +1083,12 @@ describe('composeGreenwaveCommentPreview', () => {
         comment: 'Manual override',
         result: makeResult({ failures: [unclassifiedFailure] }),
       }),
-    ).toBe('alice: Manual override — rootcoz: UNCLASSIFIED, reviewed by <reviewer>')
+    ).toBe(
+      'Pushed by: alice. Reviewed by: <reviewer>. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: UNCLASSIFIED. Manual override',
+    )
 
     expect(composeGreenwaveCommentPreview({})).toBe(
-      'rootcoz: <comment> — rootcoz: UNCLASSIFIED, reviewed by <reviewer>',
+      'Pushed by: rootcoz. Reviewed by: <reviewer>. Reviewed in RootCoz. Classification: UNCLASSIFIED.',
     )
   })
 
@@ -826,7 +1132,9 @@ describe('composeGreenwaveCommentPreview', () => {
         childJobName: 'child-storage',
         childBuildNumber: 7,
       }),
-    ).toBe('rnetser: Child flake — rootcoz: CODE ISSUE, reviewed by dana, erin')
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: dana, erin. Reviewed in RootCoz (child-storage #7). Classification: CODE ISSUE. Child flake',
+    )
   })
 
   it('falls through empty or whitespace exact overrides to wildcard override or stored classification', () => {
@@ -862,7 +1170,9 @@ describe('composeGreenwaveCommentPreview', () => {
           test_root: '   ',
         },
       }),
-    ).toBe('rnetser: Root flake — rootcoz: PRODUCT BUG, reviewed by <reviewer>')
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: <reviewer>. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG. Root flake',
+    )
 
     // Child scope: empty exact override falls through to wildcard; whitespace exact + empty wildcard falls through to stored
     expect(
@@ -879,7 +1189,9 @@ describe('composeGreenwaveCommentPreview', () => {
         childJobName: 'child-storage',
         childBuildNumber: 7,
       }),
-    ).toBe('rnetser: Child flake — rootcoz: INFRASTRUCTURE, CODE ISSUE, reviewed by <reviewer>')
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: <reviewer>. Reviewed in RootCoz (child-storage #7). Classification: INFRASTRUCTURE, CODE ISSUE. Child flake',
+    )
   })
 
   it('falls through exact child review with blank username to wildcard build 0 human review', () => {
@@ -911,6 +1223,97 @@ describe('composeGreenwaveCommentPreview', () => {
         childJobName: 'child-storage',
         childBuildNumber: 7,
       }),
-    ).toBe('rnetser: Child flake — rootcoz: PRODUCT BUG, reviewed by erin')
+    ).toBe(
+      'Pushed by: rnetser. Reviewed by: erin. Reviewed in RootCoz (child-storage #7). Classification: PRODUCT BUG. Child flake',
+    )
+  })
+
+  it('strips ANSI CSI/OSC sequences, newlines, control/bidi chars, and URL userinfo across actor, reviewers, job_name, and extraComment without breaking prose emails', () => {
+    const result = makeResult({
+      job_name: '\x1b[31mcnv-e2e\x1b[0m\n\r\x00\u202e-tier2\x1b]0;title\x07',
+      build_number: 42,
+      failures: [makeFailure('test_alpha')],
+    })
+    const reviews: Record<string, ReviewState> = {
+      test_alpha: mkReview('\x1b[31mdana\x1b[0m\x1b]0;title\x07\n\u202e'),
+    }
+
+    const preview = composeGreenwaveCommentPreview({
+      username: '\x1b[31mrnetser\x1b[0m\x1b]0;title\x07\x00\u202e',
+      comment:
+        'Check \x1b[31mhttps://user:secret@host/path\x1b[0m & git://u:p@host/repo\n\x00\u202e\x1b]0;title\x07 contact me@example.com', // pragma: allowlist secret
+      result,
+      reviews,
+    })
+
+    expect(preview).toBe(
+      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG. Check https://host/path & git://host/repo contact me@example.com',
+    )
+    for (const forbidden of ['[31m', ']0;title', 'user:secret', 'u:p@', '\u202e', '\r', '\n', '\x00', '\x07', '\x1b', '\x7f']) {
+      expect(preview).not.toContain(forbidden)
+    }
+  })
+
+  it('falls back cleanly when public_base_url has control/whitespace/query/fragment/backslash chars or job_id is invalid/path-breaking, and strips userinfo from public_base_url', () => {
+    const reviews = { test_alpha: mkReview('alice') }
+    const expectedFallback =
+      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG.'
+
+    const invalidBaseUrls = [
+      'https://example.com\n/evil',
+      'https://example.com\t/evil',
+      'https://example.com /evil',
+      'https://example.com\u202e',
+      'https://example.com?q=1',
+      'https://example.com#frag',
+      'https://example.com\\evil',
+    ]
+    for (const public_base_url of invalidBaseUrls) {
+      expect(
+        composeGreenwaveCommentPreview({
+          username: 'rnetser',
+          result: makeResult({ failures: [makeFailure('test_alpha')] }),
+          capabilities: makeCapabilities({ public_base_url }),
+          reviews,
+        }),
+      ).toBe(expectedFallback)
+    }
+
+    // Credentials embedded in public_base_url are stripped and never leaked in reportUrl
+    const credPreview = composeGreenwaveCommentPreview({
+      username: 'rnetser',
+      result: makeResult({ failures: [makeFailure('test_alpha')] }),
+      capabilities: makeCapabilities({ public_base_url: 'https://user:secret@example.com' }), // pragma: allowlist secret
+      reviews,
+    })
+    expect(credPreview).toBe(
+      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz: https://example.com/results/job-123. Classification: PRODUCT BUG.',
+    )
+    expect(credPreview).not.toContain('user:secret')
+
+    const invalidJobIds = [
+      '../evil',
+      '..',
+      '.',
+      'id\nfoo',
+      'id foo',
+      'id/evil',
+      'id?x=1',
+      'id#frag',
+      'id\\evil',
+      'id@host',
+      'id%2Fevil',
+      'id\u202efoo',
+    ]
+    for (const job_id of invalidJobIds) {
+      expect(
+        composeGreenwaveCommentPreview({
+          username: 'rnetser',
+          result: makeResult({ job_id, failures: [makeFailure('test_alpha')] }),
+          capabilities: makeCapabilities({ public_base_url: 'https://rootcoz.example.com' }),
+          reviews,
+        }),
+      ).toBe(expectedFallback)
+    }
   })
 })

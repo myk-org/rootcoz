@@ -2081,16 +2081,21 @@ class TestRootCozClientExporters:
         assert result["pushed"] == 1
 
     @pytest.mark.parametrize(
-        ("product_version", "testcase", "waiver_comment"),
-        [("", "", ""), ("   ", "   ", "   ")],
+        ("subject_identifier", "product_version", "testcase", "waiver_comment"),
+        [("", "", "", ""), ("   ", "   ", "   ", "   ")],
     )
     def test_push_to_exporter_preserves_explicit_blank_override_params(
-        self, product_version: str, testcase: str, waiver_comment: str
+        self,
+        subject_identifier: str,
+        product_version: str,
+        testcase: str,
+        waiver_comment: str,
     ):
-        """Explicit blank strings are sent as '' so server rejects 422 instead of defaulting."""
+        """Explicit blank strings are sent as '' (422 for required ids; suppresses template for comment)."""
         response_data = {"pushed": 1, "errors": []}
 
         def handler(request):
+            assert request.url.params.get("subject_identifier") == ""
             assert request.url.params.get("product_version") == ""
             assert request.url.params.get("testcase") == ""
             assert request.url.params.get("waiver_comment") == ""
@@ -2100,7 +2105,7 @@ class TestRootCozClientExporters:
         result = client.push_to_exporter(
             "job-123",
             "greenwave",
-            subject_identifier="pkg-1.0-1.el10",
+            subject_identifier=subject_identifier,
             product_version=product_version,
             testcase=testcase,
             waiver_comment=waiver_comment,

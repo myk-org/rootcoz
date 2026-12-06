@@ -14935,44 +14935,52 @@ async def push_to_exporter(
         default=None,
         description=(
             "Artifact/build identifier (e.g. build NVR). For Greenwave "
-            "WaiverDB pushes, resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER "
-            "(supporting {job_name}, {build_number}, {team}, {tier}, {version}, "
-            "{tag}, plus named capture groups from GREENWAVE_TAG_PATTERN) when "
-            "omitted; fails with HTTP 422 if unset, unresolved, or explicitly "
-            "blank (never falls back to job_name)."
+            "WaiverDB pushes, when omitted resolves from "
+            "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER when configured (supporting "
+            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, plus "
+            "named capture groups from GREENWAVE_TAG_PATTERN; fails closed with "
+            "HTTP 422 if any placeholder is unresolved). Only when that "
+            "template is unset falls back to a matched GREENWAVE_TAG_PATTERN "
+            "tag, <job_name>-<build_number>, or <job_name>; explicit blank or "
+            "unresolved values fail with HTTP 422."
         ),
     ),
     waiver_comment: str | None = Query(
         default=None,
         description=(
-            "Human justification comment for the WaiverDB waiver. For "
-            "Greenwave WaiverDB pushes, resolves from "
-            "GREENWAVE_DEFAULT_WAIVER_COMMENT, then tracked-in URLs, report "
-            "URL, or job summary when omitted (HTTP 422 if unresolved or "
-            "explicitly blank)."
+            "Optional extra note appended to the base RootCoz WaiverDB comment "
+            "(which always records pusher, reviewers, report/job reference, and "
+            "classifications). When omitted, uses "
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT if configured (sending only the "
+            "base comment when unset or unresolved); pass an explicit blank "
+            '("") to suppress GREENWAVE_DEFAULT_WAIVER_COMMENT and send only '
+            "the base comment. Neither omitted nor blank returns HTTP 422."
         ),
     ),
     product_version: str | None = Query(
         default=None,
         description=(
             "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
-            "Greenwave WaiverDB pushes, resolves from "
-            "GREENWAVE_DEFAULT_PRODUCT_VERSION (supporting {job_name}, "
-            "{build_number}, {team}, {tier}, {version}, {tag}, plus named "
-            "capture groups from GREENWAVE_TAG_PATTERN) when omitted; fails "
-            "with HTTP 422 if unset, unresolved, or explicitly blank (never "
-            "falls back to job_name)."
+            "Greenwave WaiverDB pushes, when omitted resolves from "
+            "GREENWAVE_DEFAULT_PRODUCT_VERSION when configured (supporting "
+            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, plus "
+            "named capture groups from GREENWAVE_TAG_PATTERN; fails closed with "
+            "HTTP 422 if any placeholder is unresolved). Only when that "
+            "template is unset falls back to job_metadata.version; explicit "
+            "blank or missing values fail with HTTP 422."
         ),
     ),
     testcase: str | None = Query(
         default=None,
         description=(
             "Existing failed gating testcase name to waive in WaiverDB. For "
-            "Greenwave WaiverDB pushes, resolves from "
-            "GREENWAVE_DEFAULT_TESTCASE (supporting {job_name}, {build_number}, "
-            "{team}, {tier}, {version}, {tag}, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN) when omitted; fails with HTTP 422 if unset, "
-            "unresolved, or explicitly blank (never falls back to job_name)."
+            "Greenwave WaiverDB pushes, when omitted resolves from "
+            "GREENWAVE_DEFAULT_TESTCASE when configured (supporting {job_name}, "
+            "{build_number}, {team}, {tier}, {version}, {tag}, plus named "
+            "capture groups from GREENWAVE_TAG_PATTERN; fails closed with HTTP "
+            "422 if any placeholder is unresolved). Only when that template is "
+            "unset falls back to the scoped job_name; explicit blank or empty "
+            "values fail with HTTP 422."
         ),
     ),
     settings: Settings = _SETTINGS_DEP,
@@ -14987,8 +14995,9 @@ async def push_to_exporter(
     _check_allow_list(request)
     username = auth_principal.get_principal(request).username
     safe_username = strip_gating_text(username)
-    # Preserve explicit blank query params ("") separately from omitted (None)
-    # so blank overrides fail 422 instead of silently falling back to defaults.
+    # Preserve explicit blank query params ("") separately from omitted (None):
+    # blank required gating-identity fields fail 422 instead of falling back to
+    # defaults, while blank waiver_comment suppresses any server template.
     effective_subject_identifier = _normalize_preserving_blank(
         subject_identifier, sanitize_gating_identifier
     )
@@ -15365,19 +15374,31 @@ async def _build_export_context(
         child_job_name: Optional child job name for scoped push.
         child_build_number: Optional child build number.
         pushed_by: Username of the user who triggered the push.
-        waiver_comment: Human justification comment for WaiverDB waivers.
-            ``None`` triggers server default/job fallback; explicit ``""``
-            fails validation (HTTP 422).
+        waiver_comment: Optional extra note appended to the base RootCoz
+            WaiverDB comment. ``None`` uses ``GREENWAVE_DEFAULT_WAIVER_COMMENT``
+            when configured and resolved (otherwise sends only the base
+            comment); explicit ``""`` suppresses the template and sends only
+            the base comment (neither returns HTTP 422).
         product_version: Product version for WaiverDB waivers. ``None``
-            resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` (HTTP 422 if
-            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
+            resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` when configured
+            (failing closed with HTTP 422 on unresolved placeholders), and only
+            when that template is unset falls back to ``job_metadata.version``
+            (HTTP 422 if unavailable); explicit ``""`` fails validation
+            (HTTP 422).
         testcase: Existing failed gating testcase name to waive in WaiverDB.
-            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` (HTTP 422 if
-            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
+            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` when
+            configured (failing closed with HTTP 422 on unresolved
+            placeholders), and only when that template is unset falls back to
+            the scoped ``job_name`` (HTTP 422 if empty); explicit ``""`` fails
+            validation (HTTP 422).
         subject_identifier: Artifact/build identifier (e.g. build NVR) for
             WaiverDB waivers. ``None`` resolves from
-            ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` (HTTP 422 if
-            unset/unresolved); explicit ``""`` fails validation (HTTP 422).
+            ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` when configured (failing
+            closed with HTTP 422 on unresolved placeholders), and only when
+            that template is unset falls back to a matched
+            ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``, or
+            ``<job_name>`` (HTTP 422 if empty); explicit ``""`` fails
+            validation (HTTP 422).
         fetch_history: When ``False``, skip the per-test history classification
             lookups (they hit the DB once per unique test name).  Set to
             ``False`` when no target exporter reads

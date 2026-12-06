@@ -2,7 +2,7 @@ import { childJobHashId } from '@/lib/childJobHash'
 import { findChildNode } from '@/lib/failureKeys'
 import { reviewKey } from '@/lib/reviewKey'
 import { resolveBuildDisplayId, sanitizeHttpHref } from '@/lib/utils'
-import type { AnalysisResult, Capabilities, ChildJobAnalysis, JobMetadata, ReviewState, TrackedInEntry } from '@/types'
+import type { AnalysisResult, Capabilities, ChildJobAnalysis, JobMetadata, ReviewState } from '@/types'
 
 export interface GreenwaveDefaults {
   subjectIdentifier: string
@@ -16,7 +16,6 @@ export interface ResolveGreenwaveDefaultsParams {
   metadata?: JobMetadata | null
   childMetadata?: Record<string, JobMetadata> | null
   greenwaveTagVars?: Record<string, string> | null
-  trackedIn?: Record<string, TrackedInEntry[]> | null
   capabilities?: Capabilities | null
   childJobName?: string
   childBuildNumber?: number
@@ -26,15 +25,95 @@ export interface ComposeGreenwaveCommentPreviewParams {
   username?: string | null
   comment?: string | null
   result?: AnalysisResult | null
+  capabilities?: Capabilities | null
   classifications?: Record<string, string> | null
   reviews?: Record<string, ReviewState> | null
   childJobName?: string
   childBuildNumber?: number
 }
 
+// ANSI CSI (ESC [ ... final) and OSC (ESC ] ... BEL|ST) escape sequences.
+// eslint-disable-next-line no-control-regex
+const ANSI_SEQUENCE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g
+// ASCII control characters (C0/DEL) + Unicode control/invisible/bidi format characters.
+// eslint-disable-next-line no-control-regex
+const CONTROL_AND_INVISIBLE_RE = /[\x00-\x1f\x7f\p{Cc}\p{Cf}]/gu
+// Control, invisible/bidi, and Unicode line/paragraph separators rejected in raw URL/jobId inputs.
+// eslint-disable-next-line no-control-regex
+const RAW_URL_FORBIDDEN_RE = /[\x00-\x1f\x7f\p{Cc}\p{Cf}\u2028\u2029]/u
+// Any whitespace or control/format character — rejected before WHATWG URL parsing can strip/encode it.
+// eslint-disable-next-line no-control-regex
+const URL_WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1f\x7f\p{Cc}\p{Cf}]/u
+// Whitespace (including CR/LF/TAB/NEL/LS/PS) collapsed in free-text gating comments.
+const FREE_TEXT_WHITESPACE_RE = /[\s\u0085]+/g
+// Path-breaking / URL-delimiter characters forbidden in a single /results/<jobId> segment.
+const JOB_ID_FORBIDDEN_RE = /[/?#\\@%]/
+// http(s):// and git:// URLs in free text / gating identifiers (mirrors backend _URL_IN_TEXT).
+const URL_IN_TEXT_RE = /(?:https?|git):\/\/[^\s"'<>`]+/gi
+
+function stripUrlUserinfo(url: string): string {
+  const schemeEnd = url.indexOf('://')
+  if (schemeEnd === -1) return url
+  const authorityStart = schemeEnd + 3
+  const rest = url.slice(authorityStart)
+  const delimOffset = rest.search(/[/?#\\]/)
+  const authorityEnd = delimOffset === -1 ? url.length : authorityStart + delimOffset
+  const authority = url.slice(authorityStart, authorityEnd)
+  const atIndex = authority.lastIndexOf('@')
+  if (atIndex === -1) return url
+  return `${url.slice(0, authorityStart)}${authority.slice(atIndex + 1)}${url.slice(authorityEnd)}`
+}
+
+function stripUrlUserinfoInText(text: string): string {
+  if (!text) return text
+  return text.replace(URL_IN_TEXT_RE, stripUrlUserinfo)
+}
+
+/**
+ * Strip ANSI CSI/OSC sequences BEFORE control/invisible/bidi chars so sequences
+ * like `\x1b[31m` leave no `[31m` residue.
+ */
+function stripGatingText(value: string | null | undefined): string {
+  if (!value) return ''
+  return value.replace(ANSI_SEQUENCE_RE, '').replace(CONTROL_AND_INVISIBLE_RE, '')
+}
+
+function sanitizeGatingIdentifier(value: string | null | undefined): string {
+  const cleaned = stripGatingText(value).trim()
+  return cleaned ? stripUrlUserinfoInText(cleaned) : ''
+}
+
+function sanitizeGatingFreeText(value: string | null | undefined): string {
+  if (!value) return ''
+  const normalized = value
+    .replace(ANSI_SEQUENCE_RE, ' ')
+    .replace(FREE_TEXT_WHITESPACE_RE, ' ')
+    .replace(CONTROL_AND_INVISIBLE_RE, '')
+    .replace(/ +/g, ' ')
+    .trim()
+  return normalized ? stripUrlUserinfoInText(normalized) : ''
+}
+
+function parseStrictHttpUrl(raw: string): URL | null {
+  if (!raw || URL_WHITESPACE_OR_CONTROL_RE.test(raw)) return null
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (!parsed.hostname) return null
+    if (parsed.username !== '' || parsed.password !== '') return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
 function hasMetadataDimension(meta: JobMetadata | null | undefined): meta is JobMetadata {
   if (!meta) return false
-  return Boolean(meta.team?.trim() || meta.tier?.trim() || meta.version?.trim())
+  return Boolean(
+    sanitizeGatingIdentifier(meta.team) ||
+      sanitizeGatingIdentifier(meta.tier) ||
+      sanitizeGatingIdentifier(meta.version),
+  )
 }
 
 /**
@@ -63,50 +142,15 @@ export function renderGreenwaveTemplate(
   return missing ? '' : rendered.trim()
 }
 
-function collectScopedTrackedInUrls(
-  result: AnalysisResult | null | undefined,
-  trackedIn: Record<string, TrackedInEntry[]> | null | undefined,
-  childJobName?: string,
-  childBuildNumber?: number,
-): string[] {
-  if (!result || !trackedIn) return []
-
-  const failures = childJobName
-    ? (findChildNode(result.child_job_analyses ?? [], childJobName, childBuildNumber)?.failures ?? [])
-    : (result.failures ?? [])
-
-  const urls: string[] = []
-  const seen = new Set<string>()
-  const addEntries = (entries: TrackedInEntry[] | undefined) => {
-    for (const entry of entries ?? []) {
-      const url = sanitizeHttpHref(entry.tracked_in_url?.trim())
-      if (url && !seen.has(url)) {
-        seen.add(url)
-        urls.push(url)
-      }
-    }
-  }
-
-  for (const failure of failures) {
-    if (childJobName) {
-      addEntries(trackedIn[reviewKey(failure.test_name, childJobName, childBuildNumber)])
-      if (childBuildNumber != null && childBuildNumber !== 0) {
-        addEntries(trackedIn[reviewKey(failure.test_name, childJobName, 0)])
-      }
-    } else {
-      addEntries(trackedIn[reviewKey(failure.test_name)])
-    }
-  }
-
-  return urls
-}
-
 function childReportAnchor(
   children: ChildJobAnalysis[] | undefined,
   childJobName: string,
   childBuildNumber?: number,
 ): string {
-  const targetBuild = childBuildNumber ?? 0
+  const targetBuild =
+    childBuildNumber != null && Number.isFinite(childBuildNumber) && childBuildNumber > 0
+      ? childBuildNumber
+      : 0
   const walk = (nodes: ChildJobAnalysis[] | undefined, parentHashId?: string): string | null => {
     for (const node of nodes ?? []) {
       const hasValidIdentity = Boolean(node.job_name) && node.build_number != null
@@ -126,27 +170,106 @@ function childReportAnchor(
   return walk(children) ?? childJobHashId(childJobName, targetBuild)
 }
 
+interface GreenwaveScopeIdentity {
+  scopedChildJob: string
+  job_name: string
+  build_number: string
+}
+
+function resolveScopeIdentity(
+  result: AnalysisResult | null | undefined,
+  childJobName?: string,
+  childBuildNumber?: number,
+): GreenwaveScopeIdentity {
+  const scopedChildJob = sanitizeGatingIdentifier(childJobName)
+  const job_name = scopedChildJob || sanitizeGatingIdentifier(result?.job_name)
+  let build_number: string
+  if (scopedChildJob) {
+    build_number =
+      childBuildNumber != null && Number.isFinite(childBuildNumber) && childBuildNumber > 0
+        ? String(childBuildNumber)
+        : ''
+  } else {
+    const rawBuild = sanitizeGatingIdentifier(resolveBuildDisplayId(result))
+    build_number = rawBuild === '0' ? '' : rawBuild
+  }
+  return { scopedChildJob, job_name, build_number }
+}
+
+function resolveReportUrl(
+  result: AnalysisResult | null | undefined,
+  capabilities: Capabilities | null | undefined,
+  scopedChildJob: string,
+  childBuildNumber?: number,
+): string {
+  const rawBase = capabilities?.public_base_url
+  if (!rawBase || RAW_URL_FORBIDDEN_RE.test(rawBase)) return ''
+  const trimmedBase = rawBase.trim()
+  if (!trimmedBase || URL_WHITESPACE_OR_CONTROL_RE.test(trimmedBase) || trimmedBase.includes('\\')) {
+    return ''
+  }
+  const sanitizedBase = sanitizeHttpHref(trimmedBase)
+  if (!sanitizedBase) return ''
+  const baseParsed = parseStrictHttpUrl(sanitizedBase)
+  if (!baseParsed || baseParsed.search || baseParsed.hash) return ''
+  const baseUrl = baseParsed.toString().replace(/\/+$/, '')
+
+  const rawJobId = result?.job_id ?? ''
+  if (!rawJobId || RAW_URL_FORBIDDEN_RE.test(rawJobId)) return ''
+  const jobId = sanitizeGatingIdentifier(rawJobId)
+  if (
+    !jobId ||
+    jobId === '.' ||
+    jobId === '..' ||
+    URL_WHITESPACE_OR_CONTROL_RE.test(jobId) ||
+    JOB_ID_FORBIDDEN_RE.test(jobId)
+  ) {
+    return ''
+  }
+
+  const anchor = scopedChildJob
+    ? childReportAnchor(result?.child_job_analyses, scopedChildJob, childBuildNumber)
+    : ''
+  const candidate = anchor
+    ? `${baseUrl}/results/${jobId}#${anchor}`
+    : `${baseUrl}/results/${jobId}`
+  const finalParsed = parseStrictHttpUrl(candidate)
+  return finalParsed ? finalParsed.toString() : ''
+}
+
+function resolveTemplateOrFallback(
+  template: string | undefined,
+  vars: Record<string, string>,
+  fallback: string,
+): string {
+  // Mirror backend 1:1: only apply generic fallback when template is unset/blank.
+  // An explicitly configured template that fails to resolve fails closed ('').
+  const cleanedTemplate = sanitizeGatingIdentifier(template)
+  if (cleanedTemplate) {
+    return sanitizeGatingIdentifier(renderGreenwaveTemplate(cleanedTemplate, vars))
+  }
+  return sanitizeGatingIdentifier(fallback)
+}
+
 /**
- * Resolve editable defaults for the 4 mandatory Greenwave WaiverDB fields,
- * mirroring the backend's `resolve_greenwave_defaults` precedence 1:1.
+ * Resolve editable defaults for the Greenwave WaiverDB fields (3 required gating
+ * identifiers + optional waiver comment), mirroring backend
+ * `resolve_greenwave_defaults` precedence 1:1.
  */
 export function resolveGreenwaveDefaults({
   result,
   metadata,
   childMetadata,
   greenwaveTagVars,
-  trackedIn,
   capabilities,
   childJobName,
   childBuildNumber,
 }: ResolveGreenwaveDefaultsParams): GreenwaveDefaults {
-  const scopedChildJob = (childJobName ?? '').trim()
-  const job_name = (scopedChildJob || result?.job_name || '').trim()
-  const build_number = scopedChildJob
-    ? childBuildNumber != null && childBuildNumber > 0
-      ? String(childBuildNumber)
-      : ''
-    : (resolveBuildDisplayId(result) ?? '').trim()
+  const { scopedChildJob, job_name, build_number } = resolveScopeIdentity(
+    result,
+    childJobName,
+    childBuildNumber,
+  )
   // Mirror backend `_build_export_context`: child row with any declared dimension
   // (team/tier/version) replaces parent metadata; label-only or absent rows fall back.
   const childRow =
@@ -154,12 +277,23 @@ export function resolveGreenwaveDefaults({
       ? childMetadata[scopedChildJob]
       : undefined
   const effectiveMetadata = hasMetadataDimension(childRow) ? childRow : metadata
-  const team = (effectiveMetadata?.team || '').trim()
-  const tier = (effectiveMetadata?.tier || '').trim()
-  const version = (effectiveMetadata?.version || '').trim()
+  const team = sanitizeGatingIdentifier(effectiveMetadata?.team)
+  const tier = sanitizeGatingIdentifier(effectiveMetadata?.tier)
+  const version = sanitizeGatingIdentifier(effectiveMetadata?.version)
+
+  const sanitizedTagVars: Record<string, string> = {}
+  if (greenwaveTagVars) {
+    for (const [key, rawVal] of Object.entries(greenwaveTagVars)) {
+      const cleaned = sanitizeGatingIdentifier(rawVal)
+      if (cleaned) {
+        sanitizedTagVars[key] = cleaned
+      }
+    }
+  }
+  const tag = Object.hasOwn(sanitizedTagVars, 'tag') ? sanitizedTagVars.tag : ''
 
   const vars: Record<string, string> = {
-    ...(greenwaveTagVars ?? {}),
+    ...sanitizedTagVars,
     job_name,
     build_number,
     team,
@@ -168,30 +302,19 @@ export function resolveGreenwaveDefaults({
   }
   const templates = capabilities?.greenwave_defaults
 
-  // Fail closed for gating identifiers: never fabricate NVR/testcase/product_version
-  // from job_name or metadata when server templates are unset or unresolved.
-  const subjectIdentifier = renderGreenwaveTemplate(templates?.subject_identifier, vars)
-  const testcase = renderGreenwaveTemplate(templates?.testcase, vars)
-  const productVersion = renderGreenwaveTemplate(templates?.product_version, vars)
-
-  const trackedUrls = collectScopedTrackedInUrls(
-    result,
-    trackedIn,
-    scopedChildJob || undefined,
-    childBuildNumber,
+  const fallbackSubject =
+    tag || (job_name && build_number ? `${job_name}-${build_number}` : job_name)
+  const subjectIdentifier = resolveTemplateOrFallback(
+    templates?.subject_identifier,
+    vars,
+    fallbackSubject,
   )
-  const baseUrl = (sanitizeHttpHref(capabilities?.public_base_url?.trim()) ?? '').replace(/\/+$/, '')
-  const jobId = (result?.job_id ?? '').trim()
-  const reportUrl =
-    baseUrl && jobId
-      ? `${baseUrl}/results/${jobId}${scopedChildJob ? `#${childReportAnchor(result?.child_job_analyses, scopedChildJob, childBuildNumber)}` : ''}`
-      : ''
-
-  const waiverComment =
-    renderGreenwaveTemplate(templates?.waiver_comment, vars) ||
-    (trackedUrls.length > 0 ? `Tracked in ${trackedUrls.join(', ')}` : '') ||
-    (reportUrl ? `Reviewed in RootCoz: ${reportUrl}` : '') ||
-    (job_name ? `Reviewed in RootCoz (${build_number ? `${job_name} #${build_number}` : job_name})` : '')
+  const testcase = resolveTemplateOrFallback(templates?.testcase, vars, job_name)
+  const productVersion = resolveTemplateOrFallback(templates?.product_version, vars, version)
+  const cleanedWaiverTemplate = sanitizeGatingFreeText(templates?.waiver_comment)
+  const waiverComment = cleanedWaiverTemplate
+    ? sanitizeGatingFreeText(renderGreenwaveTemplate(cleanedWaiverTemplate, vars))
+    : ''
 
   return {
     subjectIdentifier,
@@ -209,12 +332,18 @@ export function composeGreenwaveCommentPreview({
   username,
   comment,
   result,
+  capabilities,
   classifications,
   reviews,
   childJobName,
   childBuildNumber,
 }: ComposeGreenwaveCommentPreviewParams): string {
-  const scopedChildJob = (childJobName ?? '').trim()
+  const { scopedChildJob, job_name, build_number } = resolveScopeIdentity(
+    result,
+    childJobName,
+    childBuildNumber,
+  )
+  const reportUrl = resolveReportUrl(result, capabilities, scopedChildJob, childBuildNumber)
   const failures = scopedChildJob
     ? (findChildNode(result?.child_job_analyses ?? [], scopedChildJob, childBuildNumber)?.failures ?? [])
     : (result?.failures ?? [])
@@ -233,15 +362,19 @@ export function composeGreenwaveCommentPreview({
         ? reviewKey(failure.test_name, scopedChildJob, 0)
         : undefined
 
-    const exactCls = (
-      classifications && Object.hasOwn(classifications, exactKey) ? classifications[exactKey] ?? '' : ''
-    ).trim()
-    const wildcardCls = (
+    const exactCls = sanitizeGatingIdentifier(
+      classifications && Object.hasOwn(classifications, exactKey) ? classifications[exactKey] : undefined,
+    )
+    const wildcardCls = sanitizeGatingIdentifier(
       wildcardKey && classifications && Object.hasOwn(classifications, wildcardKey)
-        ? classifications[wildcardKey] ?? ''
-        : ''
-    ).trim()
-    const rawCls = (exactCls || wildcardCls || failure.analysis?.classification || '').trim().toUpperCase()
+        ? classifications[wildcardKey]
+        : undefined,
+    )
+    const rawCls = (
+      exactCls ||
+      wildcardCls ||
+      sanitizeGatingIdentifier(failure.analysis?.classification)
+    ).toUpperCase()
     if (rawCls && !seenClassifications.has(rawCls)) {
       seenClassifications.add(rawCls)
       effectiveClassifications.push(rawCls)
@@ -250,13 +383,11 @@ export function composeGreenwaveCommentPreview({
     const exactReview = reviews && Object.hasOwn(reviews, exactKey) ? reviews[exactKey] : undefined
     const wildcardReview =
       wildcardKey && reviews && Object.hasOwn(reviews, wildcardKey) ? reviews[wildcardKey] : undefined
-    const activeReview =
-      exactReview?.reviewed && exactReview.username?.trim()
-        ? exactReview
-        : wildcardReview?.reviewed && wildcardReview.username?.trim()
-          ? wildcardReview
-          : undefined
-    const reviewer = (activeReview?.username ?? '').trim()
+    const exactReviewer = exactReview?.reviewed ? sanitizeGatingIdentifier(exactReview.username) : ''
+    const wildcardReviewer = wildcardReview?.reviewed
+      ? sanitizeGatingIdentifier(wildcardReview.username)
+      : ''
+    const reviewer = exactReviewer || wildcardReviewer
     if (reviewer && reviewer !== 'rootcoz-ai' && !seenReviewers.has(reviewer)) {
       seenReviewers.add(reviewer)
       humanReviewers.push(reviewer)
@@ -265,8 +396,17 @@ export function composeGreenwaveCommentPreview({
 
   const classificationsStr = effectiveClassifications.join(', ') || 'UNCLASSIFIED'
   const reviewersStr = humanReviewers.join(', ') || '<reviewer>'
-  const displayComment = (comment ?? '').replace(/\s+/g, ' ').trim() || '<comment>'
-  const actor = (username ?? '').trim() || 'rootcoz'
+  const actor = sanitizeGatingIdentifier(username) || 'rootcoz'
+  const sourceRef = reportUrl
+    ? `Reviewed in RootCoz: ${reportUrl}`
+    : job_name
+      ? build_number
+        ? `Reviewed in RootCoz (${job_name} #${build_number})`
+        : `Reviewed in RootCoz (${job_name})`
+      : 'Reviewed in RootCoz'
+  const baseComment = `Pushed by: ${actor}. Reviewed by: ${reviewersStr}. ${sourceRef}. Classification: ${classificationsStr}.`
+  const extraComment = sanitizeGatingFreeText(comment)
+  const rawComment = extraComment ? `${baseComment} ${extraComment}` : baseComment
 
-  return `${actor}: ${displayComment} — rootcoz: ${classificationsStr}, reviewed by ${reviewersStr}`
+  return sanitizeGatingFreeText(rawComment) || baseComment
 }

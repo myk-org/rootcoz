@@ -62,6 +62,38 @@ describe('pushToExporter', () => {
       '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0',
     )
   })
+
+  it('propagates explicit waiver_comment="" (and trims whitespace-only to "") while omitting it when undefined', async () => {
+    postSpy.mockResolvedValue({ success: true, message: 'ok' } as never)
+
+    await pushToExporter('job-9', 'greenwave', {}, {
+      subject_identifier: 'my-nvr-1.0',
+      waiver_comment: '',
+      product_version: 'rhel-9',
+      testcase: 'cnv.tc',
+    })
+    expect(postSpy).toHaveBeenCalledWith(
+      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0&waiver_comment=&product_version=rhel-9&testcase=cnv.tc',
+    )
+
+    postSpy.mockClear()
+    await pushToExporter('job-9', 'greenwave', {}, {
+      subject_identifier: 'my-nvr-1.0',
+      waiver_comment: '   ',
+    })
+    expect(postSpy).toHaveBeenCalledWith(
+      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0&waiver_comment=',
+    )
+
+    postSpy.mockClear()
+    await pushToExporter('job-9', 'greenwave', {}, {
+      subject_identifier: 'my-nvr-1.0',
+      waiver_comment: undefined,
+    })
+    expect(postSpy).toHaveBeenCalledWith(
+      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0',
+    )
+  })
 })
 
 describe('useExporterPush', () => {

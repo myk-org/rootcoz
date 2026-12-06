@@ -32,7 +32,9 @@ from rootcoz.exporters.greenwave_auth import UserSSOGreenwaveTokens
 from rootcoz.exporters.greenwave_exporter import (
     GREENWAVE_TEMPLATE_VARS,
     GreenwaveExporter,
+    _compose_waiver_comment,
     _positive_integer_response_id,
+    _resolve_scope_identity,
     _sanitize_error,
     extract_greenwave_tag_vars,
     normalize_waiverdb_api_base,
@@ -441,10 +443,20 @@ class TestGreenwaveSettings:
             desc = Settings.model_fields[field_name].description or ""
             for var in GREENWAVE_TEMPLATE_VARS:
                 assert f"{{{var}}}" in desc
-            if field_name == "greenwave_default_waiver_comment":
-                assert "falls back" in desc
+            if field_name == "greenwave_default_subject_identifier":
+                assert "fail closed" in desc
+                assert "Only when unset falls back" in desc
+                assert "<job_name>-<build_number>" in desc
+            elif field_name == "greenwave_default_testcase":
+                assert "fail closed" in desc
+                assert "Only when unset falls back" in desc
+                assert "job_name" in desc
+            elif field_name == "greenwave_default_product_version":
+                assert "fail closed" in desc
+                assert "Only when unset falls back" in desc
+                assert "job_metadata.version" in desc
             else:
-                assert "never falls back to job_name" in desc
+                assert "base RootCoz comment" in desc
 
     @pytest.mark.parametrize(
         "pattern",
@@ -761,7 +773,7 @@ class TestGreenwaveHelpers:
         assert normalize_waiverdb_api_base(raw_url) == expected
 
     def test_normalize_identifier_strips_invisible_and_whitespace(self):
-        from rootcoz.utils import normalize_identifier
+        from rootcoz.utils import normalize_identifier, strip_gating_text
 
         assert normalize_identifier("  pkg-1.0  ") == "pkg-1.0"
         assert normalize_identifier("\u200bpkg-1.0\u00ad") == "pkg-1.0"
@@ -769,6 +781,53 @@ class TestGreenwaveHelpers:
         assert normalize_identifier("   ") is None
         assert normalize_identifier("") is None
         assert normalize_identifier(None) is None
+
+        # ANSI CSI and OSC sequences are stripped whole before bare Cc stripping
+        assert strip_gating_text("\x1b[31mred\x1b[0m") == "red"
+        assert strip_gating_text("\x1b]0;title\x07value") == "value"
+        assert normalize_identifier(" \x1b[31mred\x1b[0m ") == "red"
+        assert normalize_identifier("\x1b]0;title\x07pkg-1.0") == "pkg-1.0"
+        assert normalize_identifier("\x1b[31m\x1b[0m\x1b]0;title\x07") is None
+
+    def test_ansi_csi_osc_stripped_without_residue_in_scope_identity_and_comment(self):
+        """ANSI CSI/OSC sequences leave no printable [31m or ]0;title residue in scope or comment."""
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="\x1b[31mred\x1b[0m-job",
+            build_number="\x1b]0;title\x0742",
+            report_url="",
+            pushed_by="\x1b[31malice\x1b[0m\x1b]0;title\x07",
+        )
+        job_name, build_number = _resolve_scope_identity(ctx)
+        assert job_name == "red-job"
+        assert build_number == "42"
+
+        child_ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="parent-job",
+            child_job_name="\x1b]0;title\x07\x1b[31mchild-red\x1b[0m",
+            child_build_number=7,
+            report_url="",
+        )
+        assert _resolve_scope_identity(child_ctx) == ("child-red", "7")
+
+        comment = _compose_waiver_comment(
+            ctx,
+            reviewers=["\x1b[31mrev1\x1b[0m", "\x1b]0;title\x07rev2"],
+            classifications=["\x1b[31mINFRASTRUCTURE\x1b[0m"],
+            extra_comment="note \x1b[31mred\x1b[0m \x1b]0;title\x07ok",
+        )
+        assert comment == (
+            "Pushed by: alice. "
+            "Reviewed by: rev1, rev2. "
+            "Reviewed in RootCoz (red-job #42). "
+            "Classification: INFRASTRUCTURE. "
+            "note red ok"
+        )
+        for residue in ("[31m", "[0m", "]0;title", "\x1b"):
+            assert residue not in job_name
+            assert residue not in build_number
+            assert residue not in comment
 
     def test_sanitize_gating_free_text_collapses_multiline_preserving_urls(self):
         from rootcoz.utils import sanitize_gating_free_text
@@ -944,13 +1003,13 @@ class TestGreenwaveExporterPush:
 
     @pytest.mark.parametrize(
         "missing_field",
-        ["subject_identifier", "testcase", "product_version", "waiver_comment"],
+        ["subject_identifier", "testcase", "product_version"],
     )
     @pytest.mark.parametrize("bad_value", ["", "   \t\n ", "\u200b\u00ad"])
-    def test_push_rejects_explicit_blank_on_each_of_four_fields(
+    def test_push_rejects_explicit_blank_on_each_of_three_required_fields(
         self, missing_field: str, bad_value: str
     ):
-        """Explicit blank/invisible value for any field -> 422 without falling back."""
+        """Explicit blank/invisible value for required gating fields -> 422 without falling back."""
         exporter = self._make_exporter(
             GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="tpl-subject",
             GREENWAVE_DEFAULT_TESTCASE="tpl-testcase",
@@ -970,8 +1029,76 @@ class TestGreenwaveExporterPush:
             _run_push(exporter, ctx)
         assert calls == []
 
-    def test_push_missing_all_four_fields_names_every_one(self):
-        """One 422 names all unresolved/explicitly-blank fields at once."""
+    @pytest.mark.parametrize("blank_comment", ["", "   \t\n ", "\u200b\u00ad"])
+    def test_push_explicit_blank_waiver_comment_succeeds_and_suppresses_template(
+        self, blank_comment: str
+    ):
+        """Explicit blank/whitespace/invisible waiver_comment succeeds and suppresses server template."""
+        exporter = self._make_exporter(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="Template note for {job_name}",
+        )
+        ctx = _make_context(
+            [_failure("test_a", "PRODUCT BUG")],
+            reviewed_by={"test_a": "alice"},
+            pushed_by="bob",
+            waiver_comment=blank_comment,
+            tracked_in_links={
+                "test_a": [
+                    {"tracked_in_url": "https://issues.redhat.com/browse/CNV-99"}
+                ]
+            },
+        )
+        with _mock_waiver_http() as calls:
+            result = _run_push(exporter, ctx)
+        assert result.success is True
+        assert len(calls) == 1
+        assert calls[0][1]["comment"] == (
+            "Pushed by: bob. Reviewed by: alice. "
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Classification: PRODUCT BUG."
+        )
+        assert "Template note" not in calls[0][1]["comment"]
+        assert "CNV-99" not in calls[0][1]["comment"]
+
+    def test_push_omitted_waiver_comment_uses_template_or_base_only(self):
+        """Omitted waiver_comment uses GREENWAVE_DEFAULT_WAIVER_COMMENT if set, else base only."""
+        # Without template (even with tracked-in links present): base comment only.
+        exporter_no_tpl = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "PRODUCT BUG")],
+            job_name="cnv-gating",
+            reviewed_by={"test_a": "alice"},
+            pushed_by="bob",
+            waiver_comment=None,
+            tracked_in_links={
+                "test_a": [{"tracked_in_url": "https://issues.redhat.com/browse/CNV-1"}]
+            },
+        )
+        with _mock_waiver_http() as calls:
+            result = _run_push(exporter_no_tpl, ctx)
+        assert result.success is True
+        assert calls[0][1]["comment"] == (
+            "Pushed by: bob. Reviewed by: alice. "
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Classification: PRODUCT BUG."
+        )
+        assert "Tracked in" not in calls[0][1]["comment"]
+
+        # With template: rendered template appended after base sentence with single space.
+        exporter_with_tpl = self._make_exporter(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="Auto note for {job_name}",
+        )
+        with _mock_waiver_http() as calls:
+            result = _run_push(exporter_with_tpl, ctx)
+        assert result.success is True
+        assert calls[0][1]["comment"] == (
+            "Pushed by: bob. Reviewed by: alice. "
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Classification: PRODUCT BUG. Auto note for cnv-gating"
+        )
+
+    def test_push_missing_all_three_required_fields_names_every_one(self):
+        """One 422 names all 3 required unresolved/blank gating fields (never waiver_comment)."""
         exporter = self._make_exporter()
         ctx = _make_context(
             [_failure("test_a", "PRODUCT BUG")],
@@ -994,9 +1121,9 @@ class TestGreenwaveExporterPush:
             "subject_identifier",
             "testcase",
             "product_version",
-            "waiver_comment",
         ):
             assert field in message
+        assert "waiver_comment" not in message
         assert calls == []
 
     def test_push_no_failures_returns_failure_without_http(self):
@@ -1068,7 +1195,9 @@ class TestGreenwaveExporterPush:
             "waived": True,
             "product_version": DEFAULT_PRODUCT_VERSION,
             "comment": (
-                f"ysegev: {DEFAULT_COMMENT} — rootcoz: PRODUCT BUG, reviewed by ysegev"
+                "Pushed by: ysegev. Reviewed by: ysegev. "
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                f"Classification: PRODUCT BUG. {DEFAULT_COMMENT}"
             ),
         }
 
@@ -1134,8 +1263,9 @@ class TestGreenwaveExporterPush:
         assert "\r" not in comment
         assert "  " not in comment
         assert comment == (
-            f"{actor}: {expected_comment_body} — rootcoz: PRODUCT BUG, "
-            f"reviewed by {reviewer}"
+            f"Pushed by: {actor}. Reviewed by: {reviewer}. "
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            f"Classification: PRODUCT BUG. {expected_comment_body}"
         )
 
     def test_push_multi_failure_aggregates_classifications_and_reviewers(self):
@@ -1163,8 +1293,10 @@ class TestGreenwaveExporterPush:
         assert result.details["waived"] == 1
         assert len(calls) == 1
         assert calls[0][1]["comment"] == (
-            "alice: All 3 failures triaged and non-blocking — "
-            "rootcoz: INFRASTRUCTURE, PRODUCT BUG, reviewed by alice, bob"
+            "Pushed by: alice. Reviewed by: alice, bob. "
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Classification: INFRASTRUCTURE, PRODUCT BUG. "
+            "All 3 failures triaged and non-blocking"
         )
 
     def test_push_unclassified_fallback_and_empty_actor_fallback(self):
@@ -1182,9 +1314,134 @@ class TestGreenwaveExporterPush:
             )
         assert result.success is True
         assert calls[0][1]["comment"] == (
-            "rootcoz: Approved by release lead — rootcoz: UNCLASSIFIED, "
-            "reviewed by alice"
+            "Pushed by: rootcoz. Reviewed by: alice. "
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Classification: UNCLASSIFIED. Approved by release lead"
         )
+
+    @pytest.mark.parametrize(
+        (
+            "report_url",
+            "job_name",
+            "build_number",
+            "child_job_name",
+            "child_build_number",
+            "extra_comment",
+            "expected_source_ref",
+        ),
+        [
+            pytest.param(
+                "",
+                "nightly-job",
+                "77",
+                None,
+                None,
+                None,
+                "Reviewed in RootCoz (nightly-job #77)",
+                id="no-base-url-job-and-build",
+            ),
+            pytest.param(
+                "",
+                "nightly-job",
+                "",
+                None,
+                None,
+                None,
+                "Reviewed in RootCoz (nightly-job)",
+                id="no-base-url-job-only",
+            ),
+            pytest.param(
+                "",
+                "nightly-job",
+                "0",
+                None,
+                None,
+                None,
+                "Reviewed in RootCoz (nightly-job)",
+                id="no-base-url-build-zero-omitted",
+            ),
+            pytest.param(
+                "",
+                "",
+                "",
+                None,
+                None,
+                None,
+                "Reviewed in RootCoz",
+                id="no-base-url-no-job-name",
+            ),
+            pytest.param(
+                "https://rootcoz.example.com/results/job-123#child-storage-55",
+                "parent-pipeline",
+                "10",
+                "child-storage",
+                55,
+                "Safe to waive",
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-storage-55",
+                id="child-scope-with-anchor-and-extra-note",
+            ),
+            pytest.param(
+                "",
+                "parent-pipeline",
+                "10",
+                "child-storage",
+                55,
+                None,
+                "Reviewed in RootCoz (child-storage #55)",
+                id="child-scope-no-base-url-with-build",
+            ),
+            pytest.param(
+                "",
+                "parent-pipeline",
+                "10",
+                "child-storage",
+                None,
+                None,
+                "Reviewed in RootCoz (child-storage)",
+                id="child-scope-no-base-url-without-child-build",
+            ),
+        ],
+    )
+    def test_push_comment_source_ref_variants_and_child_scope(
+        self,
+        report_url: str,
+        job_name: str,
+        build_number: str,
+        child_job_name: str | None,
+        child_build_number: int | None,
+        extra_comment: str | None,
+        expected_source_ref: str,
+    ):
+        """WaiverDB comment formats source_ref for missing PUBLIC_BASE_URL and child scopes."""
+        exporter = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name=job_name,
+            build_number=build_number,
+            child_job_name=child_job_name,
+            child_build_number=child_build_number,
+            report_url=report_url,
+            waiver_comment=extra_comment,
+            reviewed_by={"test_a": "bob"},
+            pushed_by="alice",
+            tracked_in_links={
+                "test_a": [
+                    {"tracked_in_url": "https://issues.redhat.com/browse/CNV-99"}
+                ]
+            },
+        )
+        with _mock_waiver_http() as calls:
+            result = _run_push(exporter, ctx)
+        assert result.success is True
+        expected = (
+            f"Pushed by: alice. Reviewed by: bob. {expected_source_ref}. "
+            "Classification: INFRASTRUCTURE."
+        )
+        if extra_comment:
+            expected = f"{expected} {extra_comment}"
+        assert calls[0][1]["comment"] == expected
+        assert "Tracked in" not in calls[0][1]["comment"]
+        assert "CNV-99" not in calls[0][1]["comment"]
 
     def test_push_custom_subject_type_honored(self):
         exporter = self._make_exporter(GREENWAVE_SUBJECT_TYPE="koji_build")
@@ -1620,7 +1877,7 @@ class TestGreenwaveEffectiveClassificationOverrides:
         assert result.success is True
         assert result.details["waived"] == 1
         assert result.details["details"]["waiver_ids"] == [201]
-        assert "rootcoz: INFRASTRUCTURE," in calls[0][1]["comment"]
+        assert "Classification: INFRASTRUCTURE." in calls[0][1]["comment"]
 
     def test_no_override_uses_stored_json(self):
         exporter = self._make_exporter()
@@ -1634,7 +1891,7 @@ class TestGreenwaveEffectiveClassificationOverrides:
             )
         assert result.success is True
         assert result.details["waived"] == 1
-        assert "rootcoz: INFRASTRUCTURE," in calls[0][1]["comment"]
+        assert "Classification: INFRASTRUCTURE." in calls[0][1]["comment"]
 
     def test_child_scope_build_zero_override_applies_to_a_concrete_build(self):
         """Wildcard build-0 child override blocks concrete build 7."""
@@ -1687,7 +1944,7 @@ class TestGreenwaveEffectiveClassificationOverrides:
         assert root_result.success is True
         assert root_result.details["waived"] == 1
         assert len(calls) == 1
-        assert "rootcoz: INFRASTRUCTURE," in calls[0][1]["comment"]
+        assert "Classification: INFRASTRUCTURE." in calls[0][1]["comment"]
 
 
 class TestBuildExportContextEffectiveClassifications:
@@ -2290,12 +2547,12 @@ class TestGreenwaveExporterEndpoints:
 
     @pytest.mark.parametrize(
         "blank_field",
-        ["subject_identifier", "testcase", "product_version", "waiver_comment"],
+        ["subject_identifier", "testcase", "product_version"],
     )
     def test_push_endpoint_explicit_blank_field_returns_422_without_http(
         self, _init_db, temp_db_path, blank_field: str
     ):
-        """Passing explicit blank '' for any of the 4 fields returns 422 without defaulting."""
+        """Passing explicit blank '' for any required gating field returns 422 without defaulting."""
         from tests.conftest import admin_login, make_app_client
 
         params = {
@@ -2324,7 +2581,7 @@ class TestGreenwaveExporterEndpoints:
 
     @pytest.mark.parametrize(
         "blank_field",
-        ["subject_identifier", "testcase", "product_version", "waiver_comment"],
+        ["subject_identifier", "testcase", "product_version"],
     )
     @pytest.mark.parametrize("blank_value", ["", "   ", "\u200b"])
     def test_push_endpoint_explicit_blank_through_real_context_returns_422(
@@ -2388,6 +2645,74 @@ class TestGreenwaveExporterEndpoints:
             assert response.status_code == 422
             assert blank_field in response.json()["detail"]
             assert recorded_calls == []
+
+    @pytest.mark.parametrize("blank_comment", ["", "   ", "\u200b"])
+    def test_push_endpoint_blank_waiver_comment_succeeds_and_suppresses_template(
+        self, _init_db, temp_db_path, blank_comment: str
+    ):
+        """Explicit blank/whitespace/invisible waiver_comment returns 200 and suppresses template."""
+        from tests.conftest import admin_login, make_app_client
+
+        settings = _make_settings(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="Server note for {job_name}",
+        )
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            with self._patch_live_greenwave_endpoint(
+                settings,
+                status_code=201,
+                response_json={"id": 401},
+                job_name="cnv-net-gating",
+                build_number="146",
+                job_metadata={"version": "4.23.0"},
+            ) as env:
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params={"waiver_comment": blank_comment},
+                )
+            assert response.status_code == 200
+            assert response.json()["waived"] == 1
+            assert len(env.recorded_calls) == 1
+            _, payload = env.recorded_calls[0]
+            assert payload["comment"] == (
+                "Pushed by: admin. Reviewed by: reviewer. "
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                "Classification: PRODUCT BUG."
+            )
+            assert "Server note" not in payload["comment"]
+
+    def test_push_endpoint_omitted_waiver_comment_uses_template_and_generic_fallbacks(
+        self, _init_db, temp_db_path
+    ):
+        """Omitting waiver_comment uses GREENWAVE_DEFAULT_WAIVER_COMMENT; omitted ids use fallbacks."""
+        from tests.conftest import admin_login, make_app_client
+
+        settings = _make_settings(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="Server note for {job_name}",
+        )
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            with self._patch_live_greenwave_endpoint(
+                settings,
+                status_code=201,
+                response_json={"id": 402},
+                job_name="cnv-net-gating",
+                build_number="146",
+                job_metadata={"version": "4.23.0"},
+            ) as env:
+                response = client.post("/results/job-1/push/greenwave")
+            assert response.status_code == 200
+            assert response.json()["waived"] == 1
+            assert len(env.recorded_calls) == 1
+            _, payload = env.recorded_calls[0]
+            assert payload["subject_identifier"] == "cnv-net-gating-146"
+            assert payload["testcase"] == "cnv-net-gating"
+            assert payload["product_version"] == "4.23.0"
+            assert payload["comment"] == (
+                "Pushed by: admin. Reviewed by: reviewer. "
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                "Classification: PRODUCT BUG. Server note for cnv-net-gating"
+            )
 
     def test_push_endpoint_post_validation_refusal_audits_resolved_fields(
         self, _init_db, temp_db_path
@@ -2496,10 +2821,10 @@ class TestGreenwaveExporterEndpoints:
             assert "waiver_comment" not in details_503
             assert "secret waiver note" not in json.dumps(details_503)
 
-    def test_push_endpoint_unset_identifier_templates_fail_closed_422(
+    def test_push_endpoint_missing_product_version_without_metadata_or_template_returns_422(
         self, _init_db, temp_db_path
     ):
-        """Omitting gating identifiers without templates fails closed (422) — never falls back to job_name."""
+        """Omitting product_version when job has no version metadata and no template returns 422."""
         from tests.conftest import admin_login, make_app_client
 
         for client in make_app_client(temp_db_path):
@@ -2508,15 +2833,46 @@ class TestGreenwaveExporterEndpoints:
                 _make_settings(),
                 job_name="cnv-net-gating",
                 build_number="146",
-                job_metadata={"version": "4.23.0", "team": "cnv", "tier": "1"},
+                job_metadata={"team": "cnv", "tier": "1"},
             ) as env:
                 response = client.post("/results/job-1/push/greenwave")
             assert response.status_code == 422
             detail = response.json()["detail"]
-            assert "subject_identifier" in detail
-            assert "testcase" in detail
             assert "product_version" in detail
+            assert "subject_identifier" not in detail
+            assert "testcase" not in detail
+            assert "waiver_comment" not in detail
             assert env.recorded_calls == []
+
+    def test_push_endpoint_unset_templates_use_generic_fallbacks_when_version_present(
+        self, _init_db, temp_db_path
+    ):
+        """Without templates, subject/testcase/product_version fall back to job context and metadata.version."""
+        from tests.conftest import admin_login, make_app_client
+
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            with self._patch_live_greenwave_endpoint(
+                _make_settings(),
+                status_code=201,
+                response_json={"id": 403},
+                job_name="cnv-net-gating",
+                build_number="146",
+                job_metadata={"version": "4.23.0", "team": "cnv", "tier": "1"},
+            ) as env:
+                response = client.post("/results/job-1/push/greenwave")
+            assert response.status_code == 200
+            assert response.json()["waived"] == 1
+            assert len(env.recorded_calls) == 1
+            _, payload = env.recorded_calls[0]
+            assert payload["subject_identifier"] == "cnv-net-gating-146"
+            assert payload["testcase"] == "cnv-net-gating"
+            assert payload["product_version"] == "4.23.0"
+            assert payload["comment"] == (
+                "Pushed by: admin. Reviewed by: reviewer. "
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                "Classification: PRODUCT BUG."
+            )
 
     def test_push_endpoint_empty_job_name_and_version_returns_422(
         self, _init_db, temp_db_path
@@ -2534,6 +2890,54 @@ class TestGreenwaveExporterEndpoints:
                 response = client.post("/results/job-1/push/greenwave")
             assert response.status_code == 422
             assert "product_version" in response.json()["detail"]
+            assert env.recorded_calls == []
+
+    @pytest.mark.parametrize(
+        ("setting_overrides", "missing_field"),
+        [
+            (
+                {
+                    "GREENWAVE_TAG_PATTERN": r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
+                    "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER": "hco-bundle-registry-container-{tag}",
+                },
+                "subject_identifier",
+            ),
+            (
+                {
+                    "GREENWAVE_TAG_PATTERN": r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
+                    "GREENWAVE_DEFAULT_PRODUCT_VERSION": "cnv-{release}",
+                },
+                "product_version",
+            ),
+            (
+                {
+                    "GREENWAVE_DEFAULT_TESTCASE": "cnv-{team}",
+                },
+                "testcase",
+            ),
+        ],
+    )
+    def test_push_endpoint_configured_template_unresolved_fails_closed_422(
+        self,
+        _init_db,
+        temp_db_path,
+        setting_overrides: dict[str, str],
+        missing_field: str,
+    ):
+        """Configured GREENWAVE_DEFAULT_* template with missing placeholder fails closed (422)."""
+        from tests.conftest import admin_login, make_app_client
+
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            with self._patch_live_greenwave_endpoint(
+                _make_settings(**setting_overrides),
+                job_name="cnv-net-gating",
+                build_number="146",
+                job_metadata={"version": "4.23", "team": ""},
+            ) as env:
+                response = client.post("/results/job-1/push/greenwave")
+            assert response.status_code == 422
+            assert missing_field in response.json()["detail"]
             assert env.recorded_calls == []
 
     def test_push_endpoint_defaulted_push_audits_resolved_values(
@@ -2581,10 +2985,13 @@ class TestGreenwaveExporterEndpoints:
             assert payload["subject_identifier"] == "hco-bundle-v4.23.0-146"
             assert payload["testcase"] == "cnv-qe.tier-2.cnv-net-gating"
             assert payload["product_version"] == "cnv-4.23.0"
-            assert (
-                "Tracked in https://issues.redhat.com/browse/CNV-99"
-                in payload["comment"]
+            assert payload["comment"] == (
+                "Pushed by: admin. Reviewed by: reviewer. "
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                "Classification: PRODUCT BUG."
             )
+            assert "Tracked in" not in payload["comment"]
+            assert "CNV-99" not in payload["comment"]
             calls = _export_push_audit_calls(mock_audit)
             assert len(calls) == 1
             audit_details = calls[0].kwargs["details"]
@@ -2654,11 +3061,11 @@ class TestGreenwaveExporterEndpoints:
                 assert "waiver_comment" not in err_details
                 assert private_comment not in json.dumps(err_details)
 
-                # 3. Early refusal: 422 explicit blank waiver_comment.
-                params_blank_comment = {**full_params, "waiver_comment": ""}
+                # 3. Early refusal: 422 explicit blank product_version.
+                params_blank_pv = {**full_params, "product_version": ""}
                 with self._patch_live_greenwave_endpoint(settings):
                     resp_422 = client.post(
-                        "/results/job-1/push/greenwave", params=params_blank_comment
+                        "/results/job-1/push/greenwave", params=params_blank_pv
                     )
                 assert resp_422.status_code == 422
                 calls = _export_push_audit_calls(mock_audit)
@@ -2667,8 +3074,9 @@ class TestGreenwaveExporterEndpoints:
                 refused_422 = calls[2].kwargs["details"]
                 assert refused_422["subject_identifier"] == DEFAULT_SUBJECT
                 assert refused_422["testcase"] == DEFAULT_TESTCASE
-                assert refused_422["product_version"] == DEFAULT_PRODUCT_VERSION
+                assert "product_version" not in refused_422
                 assert "waiver_comment" not in refused_422
+                assert private_comment not in json.dumps(refused_422)
 
                 # 4. Early refusal: 409 unreviewed gate (omits comment).
                 with self._patch_live_greenwave_endpoint(settings) as env:
@@ -3182,14 +3590,185 @@ class TestGreenwaveTemplateAndDefaults:
         assert defaults == {
             "subject_identifier": "nvr-4.23-88",
             "testcase": "cnv.net-gating",
-            # Template needed {tier} (missing) -> fails closed (None, no fallback)
+            # Configured template needed {tier} (missing) -> fails closed (no version fallback)
             "product_version": None,
             "waiver_comment": "Auto-waived net-gating #88",
         }
         with pytest.raises(ExporterPrerequisiteError, match="product_version"):
             GreenwaveExporter.validate_push_fields(ctx, settings=settings)
 
-    def test_resolve_defaults_unset_templates_return_none_while_comment_falls_back(
+        # When version is also missing, configured subject_identifier also fails closed
+        ctx_no_version = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="net-gating",
+            build_number="88",
+            job_metadata={"team": "cnv"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        no_ver_defaults = resolve_greenwave_defaults(ctx_no_version, settings=settings)
+        assert no_ver_defaults == {
+            "subject_identifier": None,
+            "testcase": "cnv.net-gating",
+            "product_version": None,
+            "waiver_comment": "Auto-waived net-gating #88",
+        }
+        with pytest.raises(
+            ExporterPrerequisiteError,
+            match=r"subject_identifier.*product_version",
+        ):
+            GreenwaveExporter.validate_push_fields(ctx_no_version, settings=settings)
+
+    def test_configured_templates_fail_closed_vs_unset_generic_fallbacks(self):
+        """Explicitly configured templates fail closed on missing placeholders; unset templates fall back."""
+        tag_pattern = r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$"
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating",
+            build_number="146",
+            tags=["nightly"],  # no tag matches tag_pattern
+            job_metadata={"version": "4.23", "team": ""},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+
+        # 1. Configured subject_identifier referencing missing {tag} fails closed (no job-build fallback)
+        subj_settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=tag_pattern,
+            GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="hco-bundle-registry-container-{tag}",
+        )
+        subj_defaults = resolve_greenwave_defaults(ctx, settings=subj_settings)
+        assert subj_defaults["subject_identifier"] is None
+        assert subj_defaults["testcase"] == "cnv-gating"
+        assert subj_defaults["product_version"] == "4.23"
+        with pytest.raises(ExporterPrerequisiteError, match="subject_identifier"):
+            GreenwaveExporter.validate_push_fields(ctx, settings=subj_settings)
+
+        # 2. Configured product_version referencing missing {release} fails closed (no job_metadata.version fallback)
+        pv_settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=tag_pattern,
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="cnv-{release}",
+        )
+        pv_defaults = resolve_greenwave_defaults(ctx, settings=pv_settings)
+        assert pv_defaults["subject_identifier"] == "cnv-gating-146"
+        assert pv_defaults["testcase"] == "cnv-gating"
+        assert pv_defaults["product_version"] is None
+        with pytest.raises(ExporterPrerequisiteError, match="product_version"):
+            GreenwaveExporter.validate_push_fields(ctx, settings=pv_settings)
+
+        # 3. Configured testcase referencing empty {team} fails closed (no job_name fallback)
+        tc_settings = _make_settings(
+            GREENWAVE_DEFAULT_TESTCASE="cnv-{team}",
+        )
+        tc_defaults = resolve_greenwave_defaults(ctx, settings=tc_settings)
+        assert tc_defaults["subject_identifier"] == "cnv-gating-146"
+        assert tc_defaults["testcase"] is None
+        assert tc_defaults["product_version"] == "4.23"
+        with pytest.raises(ExporterPrerequisiteError, match="testcase"):
+            GreenwaveExporter.validate_push_fields(ctx, settings=tc_settings)
+
+        # 4. Unset/blank templates ("" or settings=None) still use generic fallbacks
+        for unset_settings in (_make_settings(), None):
+            unset_defaults = resolve_greenwave_defaults(ctx, settings=unset_settings)
+            assert unset_defaults == {
+                "subject_identifier": "cnv-gating-146",
+                "testcase": "cnv-gating",
+                "product_version": "4.23",
+                "waiver_comment": None,
+            }
+
+    def test_invisible_or_ansi_only_templates_fallback_and_ansi_wrapped_fail_closed(
+        self,
+    ):
+        """Invisible/ANSI-only templates act as unset; ANSI-wrapped templates with missing vars fail closed."""
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating",
+            build_number="146",
+            job_metadata={"version": "4.23", "team": ""},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+
+        # Invisible/ANSI-only templates sanitize to None -> generic fallbacks apply
+        for invisible_tpl in ("\x1b[31m\x1b[0m\u200b", "\u202e\x07"):
+            invisible_settings = _make_settings(
+                GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER=invisible_tpl,
+                GREENWAVE_DEFAULT_TESTCASE=invisible_tpl,
+                GREENWAVE_DEFAULT_PRODUCT_VERSION=invisible_tpl,
+            )
+            assert resolve_greenwave_defaults(ctx, settings=invisible_settings) == {
+                "subject_identifier": "cnv-gating-146",
+                "testcase": "cnv-gating",
+                "product_version": "4.23",
+                "waiver_comment": None,
+            }
+
+        # ANSI-wrapped templates with unresolved {team} still fail closed to None
+        ansi_wrapped_settings = _make_settings(
+            GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="\x1b[32m{team}-{version}\x1b[0m",
+            GREENWAVE_DEFAULT_TESTCASE="\x1b[32m{team}-{version}\x1b[0m",
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="\x1b[32m{team}-{version}\x1b[0m",
+        )
+        assert resolve_greenwave_defaults(ctx, settings=ansi_wrapped_settings) == {
+            "subject_identifier": None,
+            "testcase": None,
+            "product_version": None,
+            "waiver_comment": None,
+        }
+
+    def test_waiver_comment_template_presanitized_before_rendering(self):
+        """Waiver comment templates are sanitized before placeholder substitution."""
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating",
+            build_number="146",
+            job_metadata={"version": "4.23"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+
+        # Invisible char inside placeholder name is stripped before rendering
+        zwsp_settings = _make_settings(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="{job_\u200bname}",
+        )
+        assert (
+            resolve_greenwave_defaults(ctx, settings=zwsp_settings)["waiver_comment"]
+            == "cnv-gating"
+        )
+
+        # Embedded URL userinfo (even containing an unset placeholder) is stripped before rendering
+        userinfo_settings = _make_settings(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="https://{user}:pass@host/{job_name}",  # pragma: allowlist secret
+        )
+        assert (
+            resolve_greenwave_defaults(ctx, settings=userinfo_settings)[
+                "waiver_comment"
+            ]
+            == "https://host/cnv-gating"
+        )
+
+        # Invisible/ANSI-only comment templates return None
+        for invisible_tpl in ("\x1b[31m\x1b[0m\u200b", "\u202e\x07"):
+            invisible_settings = _make_settings(
+                GREENWAVE_DEFAULT_WAIVER_COMMENT=invisible_tpl,
+            )
+            assert (
+                resolve_greenwave_defaults(ctx, settings=invisible_settings)[
+                    "waiver_comment"
+                ]
+                is None
+            )
+
+    def test_resolve_defaults_unset_templates_use_generic_fallbacks_and_no_comment_fallback(
         self,
     ):
         ctx = _make_context(
@@ -3207,16 +3786,116 @@ class TestGreenwaveTemplateAndDefaults:
         )
         defaults = resolve_greenwave_defaults(ctx, settings=_make_settings())
         assert defaults == {
-            "subject_identifier": None,
-            "testcase": None,
-            "product_version": None,
-            "waiver_comment": (
-                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child"
-            ),
+            "subject_identifier": "child-gating-job-55",
+            "testcase": "child-gating-job",
+            "product_version": "cnv-4.23",
+            "waiver_comment": None,
         }
 
-    def test_resolve_defaults_product_version_fails_closed_without_template(self):
-        """Without a template, product_version never falls back to metadata.version or job_name."""
+    def test_resolve_defaults_subject_identifier_fallback_chain(self):
+        """subject_identifier falls back: template -> matched {tag} -> {job}-{build} -> {job} -> None."""
+        tag_pattern = r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$"
+
+        # 1. Configured template wins over matched {tag} and job-build
+        tpl_settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=tag_pattern,
+            GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="custom-{release}",
+        )
+        ctx_with_tag = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating",
+            build_number="42",
+            tags=["nightly", "v4.23.0.rhel9-146"],
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        assert (
+            resolve_greenwave_defaults(ctx_with_tag, settings=tpl_settings)[
+                "subject_identifier"
+            ]
+            == "custom-4.23.0"
+        )
+
+        # 2a. Configured template with unresolved placeholder fails closed (no tag/job fallback)
+        unresolved_tpl_settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=tag_pattern,
+            GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="missing-{tier}",
+        )
+        assert (
+            resolve_greenwave_defaults(ctx_with_tag, settings=unresolved_tpl_settings)[
+                "subject_identifier"
+            ]
+            is None
+        )
+
+        # 2b. Unset template -> matched {tag} wins over {job_name}-{build_number}
+        unset_tpl_settings = _make_settings(GREENWAVE_TAG_PATTERN=tag_pattern)
+        assert (
+            resolve_greenwave_defaults(ctx_with_tag, settings=unset_tpl_settings)[
+                "subject_identifier"
+            ]
+            == "v4.23.0.rhel9-146"
+        )
+
+        # 3. Unset template + no tag match -> {job_name}-{build_number}
+        ctx_no_tag = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating",
+            build_number="42",
+            tags=["nightly"],
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        assert (
+            resolve_greenwave_defaults(ctx_no_tag, settings=unset_tpl_settings)[
+                "subject_identifier"
+            ]
+            == "cnv-gating-42"
+        )
+
+        # 4. Unset template + no build_number -> {job_name}
+        ctx_job_only = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="cnv-gating",
+            build_number="",
+            tags=["nightly"],
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        assert (
+            resolve_greenwave_defaults(ctx_job_only, settings=unset_tpl_settings)[
+                "subject_identifier"
+            ]
+            == "cnv-gating"
+        )
+
+        # 5. Unset template + empty job_name and no tag match -> None (and testcase also None)
+        ctx_empty = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="",
+            build_number="",
+            tags=[],
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        empty_defaults = resolve_greenwave_defaults(
+            ctx_empty, settings=unset_tpl_settings
+        )
+        assert empty_defaults["subject_identifier"] is None
+        assert empty_defaults["testcase"] is None
+
+    def test_resolve_defaults_product_version_falls_back_to_metadata_and_never_fabricates(
+        self,
+    ):
+        """product_version falls back to job_metadata.version (child-first), never fabricated when absent."""
         root_ctx = _make_context(
             [_failure("test_a", "INFRASTRUCTURE")],
             job_name="net-gating",
@@ -3231,7 +3910,7 @@ class TestGreenwaveTemplateAndDefaults:
             resolve_greenwave_defaults(root_ctx, settings=_make_settings())[
                 "product_version"
             ]
-            is None
+            == "4.23"
         )
 
         child_ctx = _make_context(
@@ -3240,7 +3919,7 @@ class TestGreenwaveTemplateAndDefaults:
             build_number="10",
             child_job_name="child-storage",
             child_build_number=55,
-            job_metadata={"version": "4.23"},
+            job_metadata={"version": "4.23-child"},
             subject_identifier=None,
             testcase=None,
             product_version=None,
@@ -3250,8 +3929,115 @@ class TestGreenwaveTemplateAndDefaults:
             resolve_greenwave_defaults(child_ctx, settings=_make_settings())[
                 "product_version"
             ]
+            == "4.23-child"
+        )
+
+        no_version_ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            job_name="net-gating",
+            build_number="88",
+            tags=["v4.23.0.rhel9-1"],
+            job_metadata={"team": "cnv", "tier": "tier-2"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        assert (
+            resolve_greenwave_defaults(
+                no_version_ctx,
+                settings=_make_settings(
+                    GREENWAVE_TAG_PATTERN=r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$"
+                ),
+            )["product_version"]
             is None
         )
+
+    def test_resolve_defaults_child_first_product_version_via_build_export_context(
+        self,
+    ):
+        """Child-scoped _build_export_context prefers child job_metadata.version over parent's."""
+        from rootcoz.main import _build_export_context
+
+        result_data = {
+            "job_name": "parent-pipeline",
+            "build_number": 10,
+            "jenkins_url": "https://jenkins.example.com/job/parent-pipeline/10/",
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "child-storage",
+                    "build_number": 55,
+                    "failures": [_failure("test_a", "INFRASTRUCTURE")],
+                },
+                {
+                    "job_name": "child-net",
+                    "build_number": 56,
+                    "failures": [_failure("test_b", "INFRASTRUCTURE")],
+                },
+            ],
+        }
+        settings = _make_settings()
+
+        async def _fake_metadata(name: str) -> dict[str, Any] | None:
+            if name == "child-storage":
+                return {"version": "4.23-child", "team": "storage"}
+            if name == "parent-pipeline":
+                return {"version": "4.23-parent", "team": "cnv"}
+            return None
+
+        with (
+            patch(
+                "rootcoz.main.storage.get_job_metadata",
+                new_callable=AsyncMock,
+                side_effect=_fake_metadata,
+            ),
+            patch(
+                "rootcoz.storage.get_reviews_for_job",
+                new_callable=AsyncMock,
+                return_value={},
+            ),
+            patch(
+                "rootcoz.main.storage.get_all_effective_classifications",
+                new_callable=AsyncMock,
+                return_value={},
+            ),
+        ):
+            child_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-child-ver",
+                    result_data=result_data,
+                    settings=settings,
+                    child_job_name="child-storage",
+                    child_build_number=55,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                )
+            )
+            inherited_ctx = asyncio.run(
+                _build_export_context(
+                    job_id="job-child-ver",
+                    result_data=result_data,
+                    settings=settings,
+                    child_job_name="child-net",
+                    child_build_number=56,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                )
+            )
+        child_defaults = resolve_greenwave_defaults(child_ctx, settings=settings)
+        assert child_defaults["product_version"] == "4.23-child"
+        assert child_defaults["testcase"] == "child-storage"
+        assert child_defaults["subject_identifier"] == "child-storage-55"
+        assert child_defaults["waiver_comment"] is None
+
+        inherited_defaults = resolve_greenwave_defaults(
+            inherited_ctx, settings=settings
+        )
+        assert inherited_defaults["product_version"] == "4.23-parent"
+        assert inherited_defaults["testcase"] == "child-net"
+        assert inherited_defaults["subject_identifier"] == "child-net-56"
+        assert inherited_defaults["waiver_comment"] is None
 
     def test_resolve_defaults_incomplete_version_template_fails_closed(self):
         """Incomplete {version} template returns None instead of half-rendered or job_name."""
@@ -3301,12 +4087,13 @@ class TestGreenwaveTemplateAndDefaults:
         assert defaults["product_version"] == "hco-bundle-registry-container-v4.22.14"
         assert defaults["testcase"] == "cnv-qe.product-build.tier-1.storage-platform"
 
-        # When no tag matches the pattern, {tag}/{release} templates abort cleanly (None -> 422)
+        # When no tag matches the pattern, BOTH configured {tag} and {release}
+        # templates fail closed (no job-build or metadata.version fallback) -> 422.
         no_match_ctx = _make_context(
             [_failure("test_a", "INFRASTRUCTURE")],
             job_name="cnv-gating-pipeline",
             tags=["maya", "nightly"],
-            job_metadata={"tier": "1", "team": "storage-platform"},
+            job_metadata={"tier": "1", "team": "storage-platform", "version": "4.22"},
             subject_identifier=None,
             testcase=None,
             product_version=None,
@@ -3320,7 +4107,8 @@ class TestGreenwaveTemplateAndDefaults:
             == "cnv-qe.product-build.tier-1.storage-platform"
         )
         with pytest.raises(
-            ExporterPrerequisiteError, match="subject_identifier, product_version"
+            ExporterPrerequisiteError,
+            match=r"subject_identifier.*product_version",
         ):
             GreenwaveExporter.validate_push_fields(no_match_ctx, settings=settings)
 
@@ -3432,8 +4220,9 @@ class TestGreenwaveTemplateAndDefaults:
         with pytest.raises(ExporterPrerequisiteError, match="product_version"):
             GreenwaveExporter.validate_push_fields(ctx, settings=_make_settings())
 
-    def test_resolve_defaults_waiver_comment_fallback_chain(self):
-        # 1. Tracked-in URLs (deduplicated, tracked_in_url and url, credentials stripped)
+    def test_resolve_defaults_waiver_comment_only_uses_template_without_fallbacks(self):
+        """waiver_comment resolves ONLY from GREENWAVE_DEFAULT_WAIVER_COMMENT (None when unset/unresolved)."""
+        # 1. Tracked-in URLs present, no template -> None (no Tracked in fallback)
         ctx_tracked = _make_context(
             [_failure("t1", "PRODUCT BUG"), _failure("t2", "PRODUCT BUG")],
             tracked_in_links={
@@ -3446,65 +4235,47 @@ class TestGreenwaveTemplateAndDefaults:
                 "t2": [
                     {"tracked_in_url": "https://issues.redhat.com/browse/CNV-1"},
                 ],
-                "unmatched_test": [
-                    {"tracked_in_url": "https://issues.redhat.com/browse/IGNORED-9"},
-                ],
             },
             subject_identifier=None,
             testcase=None,
             product_version=None,
             waiver_comment=None,
         )
-        assert (
-            resolve_greenwave_defaults(ctx_tracked)["waiver_comment"]
-            == "Tracked in https://issues.redhat.com/browse/CNV-1, https://github.com/org/repo/issues/7"
-        )
+        assert resolve_greenwave_defaults(ctx_tracked)["waiver_comment"] is None
 
-        # 2. Report URL fallback when no tracked-in links
+        # 2. Report URL / job_name / build_number present, no template -> None (no Reviewed in RootCoz fallback)
         ctx_report = _make_context(
             [_failure("t1", "INFRASTRUCTURE")],
+            job_name="nightly-job",
+            build_number="77",
             report_url="https://rootcoz.example.com/results/job-123",
             subject_identifier=None,
             testcase=None,
             product_version=None,
             waiver_comment=None,
         )
+        assert resolve_greenwave_defaults(ctx_report)["waiver_comment"] is None
+
+        # 3. Unresolved template (missing placeholder var) -> None
+        unresolved_settings = _make_settings(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="Tier {tier} note",
+        )
         assert (
-            resolve_greenwave_defaults(ctx_report)["waiver_comment"]
-            == "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123"
+            resolve_greenwave_defaults(ctx_report, settings=unresolved_settings)[
+                "waiver_comment"
+            ]
+            is None
         )
 
-        # 3. Job/build summary when no tracked-in links or report_url
-        ctx_job_build = _make_context(
-            [_failure("t1", "INFRASTRUCTURE")],
-            job_name="nightly-job",
-            build_number="77",
-            report_url="",
-            subject_identifier=None,
-            testcase=None,
-            product_version=None,
-            waiver_comment=None,
+        # 4. Resolved template -> rendered comment
+        resolved_settings = _make_settings(
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="Reviewed {job_name} #{build_number}",
         )
         assert (
-            resolve_greenwave_defaults(ctx_job_build)["waiver_comment"]
-            == "Reviewed in RootCoz (nightly-job #77)"
-        )
-
-        # 4. Job-only comment summary when build_number is empty; subject stays None (fail closed)
-        ctx_job_only = _make_context(
-            [_failure("t1", "INFRASTRUCTURE")],
-            job_name="nightly-job",
-            build_number="",
-            report_url="",
-            subject_identifier=None,
-            testcase=None,
-            product_version=None,
-            waiver_comment=None,
-        )
-        defaults_job_only = resolve_greenwave_defaults(ctx_job_only)
-        assert defaults_job_only["subject_identifier"] is None
-        assert (
-            defaults_job_only["waiver_comment"] == "Reviewed in RootCoz (nightly-job)"
+            resolve_greenwave_defaults(ctx_report, settings=resolved_settings)[
+                "waiver_comment"
+            ]
+            == "Reviewed nightly-job #77"
         )
 
     @pytest.mark.parametrize(
@@ -3541,10 +4312,16 @@ class TestGreenwaveTemplateAndDefaults:
             waiver_comment=None,
         )
         defaults = resolve_greenwave_defaults(ctx, settings=settings)
-        # Templates referencing {build_number} must be skipped cleanly; subject fails closed (None),
-        # while waiver_comment fallback omits #0.
+        # Configured template referencing {build_number} fails closed (None);
+        # unset testcase falls back to job name; waiver_comment stays None.
         assert defaults["subject_identifier"] is None
-        assert defaults["waiver_comment"] == f"Reviewed in RootCoz ({expected_job})"
+        assert defaults["testcase"] == expected_job
+        assert defaults["waiver_comment"] is None
+
+        # When subject_identifier template is unset, fallback omits '-0'.
+        unset_defaults = resolve_greenwave_defaults(ctx, settings=_make_settings())
+        assert unset_defaults["subject_identifier"] == expected_job
+        assert unset_defaults["testcase"] == expected_job
 
     def test_resolve_defaults_child_job_without_child_build_does_not_inherit_root_build(
         self,
@@ -3567,9 +4344,15 @@ class TestGreenwaveTemplateAndDefaults:
             waiver_comment=None,
         )
         defaults = resolve_greenwave_defaults(ctx, settings=settings)
+        # Configured template referencing {build_number} fails closed (never inherits '99')
         assert defaults["subject_identifier"] is None
-        assert defaults["testcase"] is None
-        assert defaults["waiver_comment"] == "Reviewed in RootCoz (child-a)"
+        assert defaults["testcase"] == "child-a"
+        assert defaults["waiver_comment"] is None
+
+        # Unset template falls back to child_job_name without inheriting root build '99'
+        unset_defaults = resolve_greenwave_defaults(ctx, settings=_make_settings())
+        assert unset_defaults["subject_identifier"] == "child-a"
+        assert unset_defaults["testcase"] == "child-a"
 
     def test_resolve_defaults_root_scope_preserves_root_build_when_child_build_is_zero(
         self,
@@ -3592,7 +4375,7 @@ class TestGreenwaveTemplateAndDefaults:
         )
         defaults = resolve_greenwave_defaults(ctx, settings=settings)
         assert defaults["subject_identifier"] == "pkg-nightly-job-99"
-        assert defaults["testcase"] is None
+        assert defaults["testcase"] == "nightly-job"
         assert defaults["waiver_comment"] == "Waived nightly-job #99"
 
     def test_resolve_defaults_strips_url_credentials_in_comment_template(self):
@@ -3639,9 +4422,10 @@ class TestGreenwaveTemplateAndDefaults:
         assert result.success is True
         assert len(calls) == 1
         sent_comment = calls[0][1]["comment"]
-        assert (
-            sent_comment
-            == "alice: See https://tracker.example/1 — rootcoz: INFRASTRUCTURE, reviewed by alice"
+        assert sent_comment == (
+            "Pushed by: alice. Reviewed by: alice. "
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Classification: INFRASTRUCTURE. See https://tracker.example/1"
         )
         assert "user:secret" not in sent_comment
         assert "secret" not in sent_comment
@@ -3671,11 +4455,13 @@ class TestGreenwaveTemplateAndDefaults:
             "tpl-comment",
         )
 
-    def test_greenwave_exporter_requests_tracked_in_links(self):
+    def test_greenwave_exporter_does_not_request_tracked_in_links(self):
         from rootcoz.main import _exporter_needs_tracked_in_links
 
-        assert GreenwaveExporter.needs_tracked_in_links is True
-        assert _exporter_needs_tracked_in_links(["greenwave"], _make_settings()) is True
+        assert GreenwaveExporter.needs_tracked_in_links is False
+        assert (
+            _exporter_needs_tracked_in_links(["greenwave"], _make_settings()) is False
+        )
 
     def test_capabilities_and_get_result_expose_greenwave_defaults_and_public_base_url(
         self, tmp_path

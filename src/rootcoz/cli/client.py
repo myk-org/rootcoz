@@ -2049,21 +2049,33 @@ class RootCozClient:
             child_job_name: Optional child job name for scoped push.
             child_build_number: Optional child build number for scoped push.
             subject_identifier: Artifact/build identifier (e.g. build NVR);
-                for Greenwave WaiverDB pushes, resolves from
-                ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` when omitted (HTTP 422
-                if unset/unresolved or blank; never falls back to ``job_name``).
-            waiver_comment: Human justification comment for WaiverDB waivers;
-                falls back to ``GREENWAVE_DEFAULT_WAIVER_COMMENT``, tracked-in
-                URLs, report URL, or job summary for Greenwave pushes when
-                omitted.
+                for Greenwave WaiverDB pushes, when omitted (``None``), resolves
+                from ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` when configured
+                (failing closed with HTTP 422 on unresolved placeholders), and
+                only when that template is unset falls back to a matched
+                ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``,
+                or ``<job_name>`` (HTTP 422 if empty). Explicit blank (``""``)
+                returns HTTP 422.
+            waiver_comment: Optional extra note appended to the base RootCoz
+                WaiverDB comment; when omitted (``None``), uses
+                ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` if configured and resolved
+                (otherwise sends only the base comment), while explicit blank
+                (``""``) suppresses the template and sends only the base
+                comment. Neither returns HTTP 422.
             product_version: Product version (e.g. product-1.0) for WaiverDB
-                waivers; for Greenwave pushes, resolves from
-                ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` when omitted (HTTP 422 if
-                unset/unresolved or blank; never falls back to ``job_name``).
+                waivers; for Greenwave pushes, when omitted (``None``), resolves
+                from ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` when configured
+                (failing closed with HTTP 422 on unresolved placeholders), and
+                only when that template is unset falls back to
+                ``job_metadata.version`` (HTTP 422 if unavailable). Explicit
+                blank (``""``) returns HTTP 422.
             testcase: Existing failed gating testcase name to waive in
-                WaiverDB; for Greenwave pushes, resolves from
-                ``GREENWAVE_DEFAULT_TESTCASE`` when omitted (HTTP 422 if
-                unset/unresolved or blank; never falls back to ``job_name``).
+                WaiverDB; for Greenwave pushes, when omitted (``None``),
+                resolves from ``GREENWAVE_DEFAULT_TESTCASE`` when configured
+                (failing closed with HTTP 422 on unresolved placeholders), and
+                only when that template is unset falls back to the scoped
+                ``job_name`` (HTTP 422 if empty). Explicit blank (``""``)
+                returns HTTP 422.
         """
         params: dict[str, str | int] = {}
         if child_job_name is not None:

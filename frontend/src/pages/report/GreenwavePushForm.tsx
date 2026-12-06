@@ -32,9 +32,10 @@ function formatMissingFields(fields: string[]): string {
 /**
  * The one Greenwave WaiverDB submit surface — rendered by both GreenwaveButton's
  * dialog and the all-reviewed prompt. Fields are pre-filled with editable defaults
- * from `resolveGreenwaveDefaults`, all four per-push waiver fields are strictly
- * required client-side and server-side, and the push is gated behind explicit
- * approval of the waiver details above.
+ * from `resolveGreenwaveDefaults`: the three gating identifiers
+ * (`subjectIdentifier`, `testcase`, `productVersion`) are required while
+ * `waiverComment` is an optional note appended to the composed WaiverDB comment,
+ * and the push is gated behind explicit approval of the waiver details above.
  */
 export function GreenwavePushForm({
   jobId,
@@ -50,7 +51,6 @@ export function GreenwavePushForm({
     metadata,
     childMetadata,
     greenwaveTagVars,
-    trackedIn,
     capabilities,
     classifications,
     reviews,
@@ -62,12 +62,11 @@ export function GreenwavePushForm({
         metadata,
         childMetadata,
         greenwaveTagVars,
-        trackedIn,
         capabilities,
         childJobName,
         childBuildNumber,
       }),
-    [reportResult, metadata, childMetadata, greenwaveTagVars, trackedIn, capabilities, childJobName, childBuildNumber],
+    [reportResult, metadata, childMetadata, greenwaveTagVars, capabilities, childJobName, childBuildNumber],
   )
 
   const { push, pushing, result, error } = useExporterPush({ jobId, plugin: 'greenwave', childJobName, childBuildNumber })
@@ -86,16 +85,26 @@ export function GreenwavePushForm({
         username,
         comment,
         result: reportResult,
+        capabilities,
         classifications,
         reviews,
         childJobName,
         childBuildNumber,
       }),
-    [username, comment, reportResult, classifications, reviews, childJobName, childBuildNumber],
+    [username, comment, reportResult, capabilities, classifications, reviews, childJobName, childBuildNumber],
   )
 
-  // Approval binds to the exact payload snapshot (including live comment preview); any edit or context change voids it.
-  const payloadKey = `${subjectIdentifier}\0${testcase}\0${productVersion}\0${comment}\0${composedCommentPreview}`
+  // Approval binds to the exact target scope and payload snapshot (including live comment preview); any edit or context change voids it.
+  const payloadKey = JSON.stringify([
+    jobId,
+    childJobName ?? '',
+    childBuildNumber ?? '',
+    subjectIdentifier,
+    testcase,
+    productVersion,
+    comment,
+    composedCommentPreview,
+  ])
   const [approvedKey, setApprovedKey] = useState<string | null>(null)
   const approved = approvedKey !== null && approvedKey === payloadKey
   const uid = useId()
@@ -108,13 +117,11 @@ export function GreenwavePushForm({
   const trimmedSubject = subjectIdentifier.trim()
   const trimmedTestcase = testcase.trim()
   const trimmedProductVersion = productVersion.trim()
-  const trimmedComment = comment.trim()
 
   const missingFields = [
     !trimmedSubject && 'subject identifier',
     !trimmedTestcase && 'testcase',
     !trimmedProductVersion && 'product version',
-    !trimmedComment && 'waiver comment',
   ].filter(Boolean) as string[]
 
   const allFieldsFilled = missingFields.length === 0
@@ -181,7 +188,7 @@ export function GreenwavePushForm({
 
         <div className="space-y-1.5">
           <label htmlFor={`${uid}-comment`} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
-            Waiver comment (required)
+            Waiver comment (optional)
           </label>
           <Textarea
             id={`${uid}-comment`}
@@ -189,8 +196,12 @@ export function GreenwavePushForm({
             className="max-h-32 overflow-y-auto"
             value={comment}
             onChange={(e) => setField('waiverComment', e.target.value)}
-            placeholder="Provide a reason (and Jira / PR link) for waiving this testcase..."
+            placeholder="Add an optional note to append to the preview below..."
+            aria-describedby={`${uid}-comment-hint`}
           />
+          <p id={`${uid}-comment-hint`} className="text-xs text-text-tertiary">
+            Optional — see the WaiverDB comment preview below; any text you enter is appended to it.
+          </p>
         </div>
 
         <div className="rounded-md border border-border-default bg-surface-elevated p-2.5">

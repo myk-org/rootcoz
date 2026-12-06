@@ -178,18 +178,42 @@ describe('GreenwaveButton', () => {
     expect(postSpy).not.toHaveBeenCalled()
   })
 
-  it('blocks submit and shows an inline reason when required fields are blank', async () => {
+  it('blocks submit and shows an inline reason when required fields are blank (never listing waiver comment)', async () => {
     renderButton()
     await openConfirmDialog()
+    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
+    expect(
+      screen.getByText(
+        'Optional — see the WaiverDB comment preview below; any text you enter is appended to it.',
+      ),
+    ).toBeDefined()
+
     fireEvent.click(screen.getByRole('checkbox'))
 
     expect(formPushButton()).toHaveProperty('disabled', true)
     expect(
-      screen.getByText(
-        'Fill in subject identifier, testcase, product version, and waiver comment to push.',
-      ),
+      screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
     ).toBeDefined()
     expect(postSpy).not.toHaveBeenCalled()
+  })
+
+  it('allows approving and pushing when optional waiver comment is empty and sends waiver_comment=', async () => {
+    renderButton()
+    await openConfirmDialog()
+    fillAndApprove({
+      subject: 'my-package-1.0',
+      testcase: 'cnv.tc.1',
+      productVersion: 'rhel-9',
+      comment: '',
+    })
+    expect(formPushButton()).toHaveProperty('disabled', false)
+    fireEvent.click(formPushButton())
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/results/job-1/push/greenwave?subject_identifier=my-package-1.0&waiver_comment=&product_version=rhel-9&testcase=cnv.tc.1',
+      )
+    })
   })
 
   it('posts all 4 WaiverDB parameters when filled and approved', async () => {

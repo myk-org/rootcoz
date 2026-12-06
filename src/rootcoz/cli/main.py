@@ -3838,17 +3838,21 @@ def push_cmd(
         "--subject-identifier",
         help=(
             "Artifact/build identifier (e.g. build NVR). For Greenwave pushes, "
-            "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER template "
-            "(HTTP 422 if unset/unresolved or blank; never falls back to job_name)."
+            "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER when set "
+            "(failing closed with HTTP 422 if a placeholder is unresolved); "
+            "only when that template is unset falls back to a matched "
+            "GREENWAVE_TAG_PATTERN tag, <job_name>-<build_number>, or "
+            "<job_name> (HTTP 422 if blank or empty)."
         ),
     ),
     waiver_comment: str | None = typer.Option(
         None,
         "--waiver-comment",
         help=(
-            "Human justification comment for the WaiverDB waiver. Defaults to "
-            "GREENWAVE_DEFAULT_WAIVER_COMMENT template, tracked-in URLs, "
-            "report URL, or job summary for Greenwave pushes."
+            "Optional extra note appended to the base RootCoz WaiverDB comment. "
+            "When omitted, uses greenwave_waiver_comment from config.toml, then "
+            "server GREENWAVE_DEFAULT_WAIVER_COMMENT if configured; pass blank "
+            '("") to suppress defaults and send only the base comment.'
         ),
     ),
     product_version: str | None = typer.Option(
@@ -3857,8 +3861,9 @@ def push_cmd(
         help=(
             "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
             "Greenwave pushes, resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION "
-            "template (HTTP 422 if unset/unresolved or blank; never falls back "
-            "to job_name)."
+            "when set (failing closed with HTTP 422 if a placeholder is "
+            "unresolved); only when that template is unset falls back to "
+            "job_metadata.version (HTTP 422 if unavailable or explicitly blank)."
         ),
     ),
     testcase: str | None = typer.Option(
@@ -3866,18 +3871,20 @@ def push_cmd(
         "--testcase",
         help=(
             "Existing failed gating testcase name to waive in WaiverDB. For "
-            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_TESTCASE "
-            "template (HTTP 422 if unset/unresolved or blank; never falls back "
-            "to job_name)."
+            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_TESTCASE when "
+            "set (failing closed with HTTP 422 if a placeholder is unresolved); "
+            "only when that template is unset falls back to the scoped job_name "
+            "(HTTP 422 if empty or explicitly blank)."
         ),
     ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Push analysis results to an exporter plugin."""
-    # Config-file fallback for the Greenwave waiver comment (CLI flag wins).
-    # Explicit blank (--waiver-comment "") stays "" instead of None so the
-    # server rejects it with 422 rather than silently falling back to server
-    # defaults; omitting the flag (None) lets the server resolve defaults.
+    # Config-file fallback for the optional Greenwave extra comment (CLI flag
+    # wins). Explicit blank (--waiver-comment "") stays "" instead of None so
+    # it suppresses any server GREENWAVE_DEFAULT_WAIVER_COMMENT template and
+    # sends only the base RootCoz comment; omitting the flag (None) lets the
+    # server apply its template if configured.
     cfg = _state.get("server_config")
     if waiver_comment is not None:
         effective_waiver_comment: str | None = waiver_comment.strip()

@@ -5397,33 +5397,46 @@ class TestPushRpCommand:
 
 
 class TestPushCommand:
-    def test_push_help_states_the_identifier_is_required(self):
-        """No surface may promise a job-name fallback the server refuses.
+    def test_push_help_documents_greenwave_defaults_and_optional_comment(self):
+        """CLI help and client docstring document Greenwave fallbacks and optional comment.
 
-        Every Greenwave push is a gating write keyed on the subject
-        identifier, so a bare ``push --plugin greenwave`` always fails with
-        422. Four places once claimed otherwise (CLI help, both docstrings,
-        the exporter docstring), so all four are pinned here. The option help
-        is read from the click command: the rendered panel is wrapped and
-        clipped to the terminal width, so asserting on it would test Rich's
-        layout instead of the wording.
+        The option help is read from the click command: the rendered panel is
+        wrapped and clipped to the terminal width, so asserting on it would
+        test Rich's layout instead of the wording.
         """
         command = get_command(app).commands["push"]
         help_by_option = {param.name: param.help or "" for param in command.params}
 
-        for opt, env_var in (
-            ("subject_identifier", "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER"),
-            ("product_version", "GREENWAVE_DEFAULT_PRODUCT_VERSION"),
-            ("testcase", "GREENWAVE_DEFAULT_TESTCASE"),
-        ):
-            opt_help = " ".join(help_by_option[opt].split())
-            assert f"resolves from {env_var}" in opt_help
-            assert "never falls back to job_name" in opt_help
-            assert "Greenwave pushes" in opt_help
+        subject_help = " ".join(help_by_option["subject_identifier"].split())
+        assert "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER" in subject_help
+        assert "failing closed with HTTP 422" in subject_help
+        assert "only when that template is unset" in subject_help
+        assert "GREENWAVE_TAG_PATTERN" in subject_help
+        assert "<job_name>-<build_number>" in subject_help
+        assert "Greenwave pushes" in subject_help
+
+        pv_help = " ".join(help_by_option["product_version"].split())
+        assert "resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION" in pv_help
+        assert "failing closed with HTTP 422" in pv_help
+        assert "only when that template is unset" in pv_help
+        assert "job_metadata.version" in pv_help
+        assert "Greenwave pushes" in pv_help
+
+        tc_help = " ".join(help_by_option["testcase"].split())
+        assert "resolves from GREENWAVE_DEFAULT_TESTCASE" in tc_help
+        assert "failing closed with HTTP 422" in tc_help
+        assert "only when that template is unset" in tc_help
+        assert "scoped job_name" in tc_help
+        assert "Greenwave pushes" in tc_help
 
         comment_help = " ".join(help_by_option["waiver_comment"].split())
-        assert "Defaults to GREENWAVE_DEFAULT_WAIVER_COMMENT" in comment_help
-        assert "Greenwave pushes" in comment_help
+        assert (
+            "Optional extra note appended to the base RootCoz WaiverDB comment"
+            in comment_help
+        )
+        assert "greenwave_waiver_comment from config.toml" in comment_help
+        assert "GREENWAVE_DEFAULT_WAIVER_COMMENT" in comment_help
+        assert "suppress defaults and send only the base comment" in comment_help
 
         plugin_help = help_by_option["plugin"]
         for plugin in ("reportportal", "datadog", "greenwave"):
@@ -5431,7 +5444,12 @@ class TestPushCommand:
 
         client_doc = " ".join((RootCozClient.push_to_exporter.__doc__ or "").split())
         assert "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER" in client_doc
-        assert "never falls back to ``job_name``" in client_doc
+        assert "GREENWAVE_TAG_PATTERN" in client_doc
+        assert "job_metadata.version" in client_doc
+        assert (
+            "Optional extra note appended to the base RootCoz WaiverDB comment"
+            in client_doc
+        )
 
     def test_push(self, mock_client):
         mock_client.push_to_exporter.return_value = {
@@ -5702,7 +5720,7 @@ class TestPushCommand:
     def test_push_greenwave_waiver_comment_flag_overrides_profile(
         self, mock_client, raw_comment, expected
     ):
-        """Explicit --waiver-comment trims or forwards explicit blank without falling back."""
+        """Explicit --waiver-comment trims or forwards '' to suppress server/profile templates."""
         result = self._invoke_push_with_saved_waiver_comment(
             mock_client,
             extra_args=["--waiver-comment", raw_comment],

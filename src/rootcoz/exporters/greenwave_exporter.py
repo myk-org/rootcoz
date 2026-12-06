@@ -5,21 +5,24 @@ existing failed gating testcase for a build/artifact.
 
 Push flow:
 
-1. Resolve omitted (``None``) per-push fields: gating-identity fields
-   (``subject_identifier``, ``testcase``, ``product_version``) resolve
-   strictly from configured ``GREENWAVE_DEFAULT_*`` templates (failing
-   closed with HTTP 422 when unset or unresolved), while omitted
-   ``waiver_comment`` resolves from ``GREENWAVE_DEFAULT_WAIVER_COMMENT``
-   or its automatic fallback chain. Validate all 4 required fields before
-   any HTTP call.
+1. Resolve omitted (``None``) per-push fields from configured
+   ``GREENWAVE_DEFAULT_*`` templates (failing closed when a configured
+   template has an unresolved placeholder) or, when unset, generic job
+   fallbacks: ``subject_identifier`` falls back to a matched
+   ``GREENWAVE_TAG_PATTERN`` tag, then ``<job_name>-<build_number>`` (or
+   ``<job_name>``); ``testcase`` falls back to ``<job_name>``;
+   ``product_version`` falls back to ``job_metadata.version`` (no fabricated
+   fallback); and optional ``waiver_comment`` resolves only from
+   ``GREENWAVE_DEFAULT_WAIVER_COMMENT``.
+   Validate the 3 required gating-identity fields before any HTTP call.
 2. Verify the scope has failures and that reviewer data is available.
 3. Verify whole-push eligibility across every failure in scope: zero malformed
    entries, every failure reviewed by a human (never
    ``storage.AI_SYSTEM_USERNAME``), and — when
    ``GREENWAVE_WAIVABLE_CLASSIFICATIONS`` is non-empty — every failure's
    effective classification is listed.
-4. Submit one ``POST <waiver_api_base>/waivers/`` request with the user's
-   comment and RootCoz classification/reviewer attribution appended.
+4. Submit one ``POST <waiver_api_base>/waivers/`` request with the RootCoz
+   attribution comment (and optional extra ``waiver_comment`` appended).
 
 .. _WaiverDB: https://waiverdb.fedoraproject.org/
 """
@@ -161,34 +164,8 @@ def render_greenwave_template(
     return rendered.strip()
 
 
-def _collect_tracked_in_urls(context: ExportContext) -> list[str]:
-    """Collect deduplicated sanitized tracked-in URLs for failures in scope."""
-    urls: list[str] = []
-    seen: set[str] = set()
-    if not context.tracked_in_links or not context.failures:
-        return urls
-    for raw_failure in context.failures:
-        if not isinstance(raw_failure, dict):
-            continue
-        test_name = raw_failure.get("test_name")
-        if not isinstance(test_name, str) or not test_name:
-            continue
-        for link in context.tracked_in_links.get(test_name, ()):
-            if not isinstance(link, dict):
-                continue
-            raw_url = link.get("tracked_in_url") or link.get("url") or ""
-            clean_url = sanitize_http_href(str(raw_url)).strip()
-            if clean_url and clean_url not in seen:
-                seen.add(clean_url)
-                urls.append(clean_url)
-    return urls
-
-
-def resolve_greenwave_defaults(
-    context: ExportContext,
-    settings: Settings | None = None,
-) -> dict[str, str | None]:
-    """Resolve default WaiverDB fields from server templates and job context."""
+def _resolve_scope_identity(context: ExportContext) -> tuple[str, str]:
+    """Return sanitized ``(job_name, build_number)`` for the pushed scope."""
     scoped_child_job = strip_gating_text(context.child_job_name or "").strip()
     job_name = scoped_child_job or strip_gating_text(context.job_name or "").strip()
     if scoped_child_job:
@@ -203,6 +180,29 @@ def resolve_greenwave_defaults(
     else:
         raw_build = strip_gating_text(context.build_number or "").strip()
         build_number = "" if raw_build == "0" else raw_build
+    return job_name, build_number
+
+
+def _resolve_template_or_fallback(
+    template: str | None,
+    variables: Mapping[str, str],
+    fallback: str | None,
+) -> str | None:
+    """Resolve a configured template (fail-closed) or fall back when unset."""
+    cleaned_template = sanitize_gating_identifier(template)
+    if cleaned_template:
+        return sanitize_gating_identifier(
+            render_greenwave_template(cleaned_template, variables)
+        )
+    return sanitize_gating_identifier(fallback)
+
+
+def resolve_greenwave_defaults(
+    context: ExportContext,
+    settings: Settings | None = None,
+) -> dict[str, str | None]:
+    """Resolve default WaiverDB fields from server templates and job context."""
+    job_name, build_number = _resolve_scope_identity(context)
     metadata = context.job_metadata or {}
     team = strip_gating_text(str(metadata.get("team") or "")).strip()
     tier = strip_gating_text(str(metadata.get("tier") or "")).strip()
@@ -234,37 +234,31 @@ def resolve_greenwave_defaults(
         settings.greenwave_default_waiver_comment if settings is not None else None
     )
 
-    # Gating identifiers fail closed: resolve ONLY from configured templates
-    # (never fall back to raw job_name/build_number/metadata.version).
-    subject_identifier = sanitize_gating_identifier(
-        render_greenwave_template(subject_template, variables)
+    subject_fallback = (
+        tag_vars.get("tag")
+        or (f"{job_name}-{build_number}" if job_name and build_number else job_name)
+        or None
     )
-    testcase = sanitize_gating_identifier(
-        render_greenwave_template(testcase_template, variables)
+    subject_identifier = _resolve_template_or_fallback(
+        subject_template, variables, subject_fallback
     )
-    product_version = sanitize_gating_identifier(
-        render_greenwave_template(product_version_template, variables)
+    testcase = _resolve_template_or_fallback(
+        testcase_template, variables, job_name or None
+    )
+    product_version = _resolve_template_or_fallback(
+        product_version_template, variables, version or None
     )
 
-    waiver_comment = sanitize_gating_free_text(
-        render_greenwave_template(comment_template, variables)
+    # Extra waiver_comment comes only from GREENWAVE_DEFAULT_WAIVER_COMMENT;
+    # the base WaiverDB comment always carries the RootCoz review reference.
+    cleaned_comment_template = sanitize_gating_free_text(comment_template)
+    waiver_comment = (
+        sanitize_gating_free_text(
+            render_greenwave_template(cleaned_comment_template, variables)
+        )
+        if cleaned_comment_template
+        else None
     )
-    if not waiver_comment:
-        tracked_urls = _collect_tracked_in_urls(context)
-        report_url = sanitize_http_href(context.report_url or "").strip()
-        if tracked_urls:
-            comment_fallback = "Tracked in " + ", ".join(tracked_urls)
-        elif report_url:
-            comment_fallback = f"Reviewed in RootCoz: {report_url}"
-        elif job_name:
-            comment_fallback = (
-                f"Reviewed in RootCoz ({job_name} #{build_number})"
-                if build_number
-                else f"Reviewed in RootCoz ({job_name})"
-            )
-        else:
-            comment_fallback = ""
-        waiver_comment = sanitize_gating_free_text(comment_fallback)
 
     return {
         "subject_identifier": subject_identifier,
@@ -272,6 +266,53 @@ def resolve_greenwave_defaults(
         "product_version": product_version,
         "waiver_comment": waiver_comment,
     }
+
+
+def _compose_waiver_comment(
+    context: ExportContext,
+    *,
+    reviewers: Sequence[str],
+    classifications: Sequence[str],
+    extra_comment: str = "",
+) -> str:
+    """Compose the WaiverDB comment with RootCoz attribution and optional note."""
+    actor = strip_gating_text(context.pushed_by or "").strip() or "rootcoz"
+    reviewers_str = ", ".join(
+        dict.fromkeys(
+            r for r in (strip_gating_text(item).strip() for item in reviewers) if r
+        )
+    )
+    classifications_str = (
+        ", ".join(
+            dict.fromkeys(
+                c
+                for c in (strip_gating_text(cls).strip() for cls in classifications)
+                if c
+            )
+        )
+        or "UNCLASSIFIED"
+    )
+    job_name, build_number = _resolve_scope_identity(context)
+    report_url = sanitize_http_href(context.report_url or "").strip()
+    if report_url:
+        source_ref = f"Reviewed in RootCoz: {report_url}"
+    elif job_name:
+        source_ref = (
+            f"Reviewed in RootCoz ({job_name} #{build_number})"
+            if build_number
+            else f"Reviewed in RootCoz ({job_name})"
+        )
+    else:
+        source_ref = "Reviewed in RootCoz"
+    base_comment = (
+        f"Pushed by: {actor}. "
+        f"Reviewed by: {reviewers_str}. "
+        f"{source_ref}. "
+        f"Classification: {classifications_str}."
+    )
+    cleaned_extra = sanitize_gating_free_text(extra_comment) or ""
+    raw_comment = f"{base_comment} {cleaned_extra}" if cleaned_extra else base_comment
+    return sanitize_gating_free_text(raw_comment) or base_comment
 
 
 def normalize_waiverdb_api_base(url: str) -> str:
@@ -395,10 +436,6 @@ class GreenwaveExporter(Exporter):
     #: authoritative for gating writes.
     needs_effective_classifications = True
 
-    #: Reads ``ExportContext.tracked_in_links`` for default waiver comment
-    #: fallback when no explicit comment or template is supplied.
-    needs_tracked_in_links = True
-
     def __init__(
         self,
         settings: Settings,
@@ -456,12 +493,17 @@ class GreenwaveExporter(Exporter):
         context: ExportContext,
         settings: Settings | None = None,
     ) -> tuple[str, str, str, str]:
-        """Validate and resolve the 4 required per-push WaiverDB fields.
+        """Validate and resolve per-push WaiverDB fields.
 
         Omitted (``None``) fields resolve via :func:`resolve_greenwave_defaults`.
-        Explicitly supplied fields (non-``None``) are normalized directly
-        without falling back, so an explicit blank/invisible value still raises
+        Explicitly supplied gating-identity fields (``subject_identifier``,
+        ``testcase``, ``product_version``) are normalized directly without
+        falling back, so an explicit blank/invisible value still raises
         :class:`ExporterPrerequisiteError` (HTTP 422).
+
+        ``waiver_comment`` is optional: omitted resolves from
+        ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` (or ``""``); an explicit blank or
+        whitespace value normalizes to ``""`` and never raises HTTP 422.
         """
         defaults = (
             resolve_greenwave_defaults(context, settings=settings)
@@ -492,9 +534,9 @@ class GreenwaveExporter(Exporter):
             else sanitize_gating_identifier(context.product_version)
         )
         waiver_comment = (
-            defaults.get("waiver_comment")
+            (defaults.get("waiver_comment") or "")
             if context.waiver_comment is None
-            else sanitize_gating_free_text(context.waiver_comment)
+            else (sanitize_gating_free_text(context.waiver_comment) or "")
         )
         missing: list[str] = []
         if not subject_identifier:
@@ -503,8 +545,6 @@ class GreenwaveExporter(Exporter):
             missing.append("testcase")
         if not product_version:
             missing.append("product_version")
-        if not waiver_comment:
-            missing.append("waiver_comment")
         if missing:
             raise ExporterPrerequisiteError(
                 f"Greenwave waiver requires {', '.join(missing)}"
@@ -513,13 +553,13 @@ class GreenwaveExporter(Exporter):
             subject_identifier is not None
             and testcase is not None
             and product_version is not None
-            and waiver_comment is not None
         )
         return subject_identifier, testcase, product_version, waiver_comment
 
     async def push(self, context: ExportContext) -> ExporterResult:
         """Validate scope eligibility and submit one WaiverDB waiver."""
-        # 1. Validate all 4 required per-push fields before any HTTP call.
+        # 1. Validate required gating-identity fields and resolve optional
+        # waiver_comment before any HTTP call.
         (
             subject_identifier,
             testcase,
@@ -613,15 +653,11 @@ class GreenwaveExporter(Exporter):
             )
 
         # 5. Compose the WaiverDB comment with RootCoz attribution.
-        classifications_str = (
-            ", ".join(dict.fromkeys(cls for cls in classifications if cls))
-            or "UNCLASSIFIED"
-        )
-        reviewers_str = ", ".join(dict.fromkeys(reviewers))
-        actor = strip_gating_text(context.pushed_by or "").strip() or "rootcoz"
-        waiver_comment = (
-            f"{actor}: {comment} — rootcoz: {classifications_str}, "
-            f"reviewed by {reviewers_str}"
+        waiver_comment = _compose_waiver_comment(
+            context,
+            reviewers=reviewers,
+            classifications=classifications,
+            extra_comment=comment,
         )
 
         # 6. Submit 1 POST <waiver_api_base>/waivers/ request.

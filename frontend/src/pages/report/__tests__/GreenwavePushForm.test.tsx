@@ -112,15 +112,22 @@ beforeEach(() => {
 })
 
 describe('GreenwavePushForm', () => {
-  it('renders all 4 required fields empty outside ReportProvider with live comment preview and no redundant echo box', () => {
+  it('renders 3 required fields and optional waiver comment with hint and live comment preview outside ReportProvider', () => {
     renderForm()
 
     expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('')
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('')
-    expect(screen.getByLabelText('Waiver comment (required)')).toHaveValue('')
 
-    expect(screen.queryByText(/optional/i)).toBeNull()
+    const commentField = screen.getByLabelText('Waiver comment (optional)')
+    expect(commentField).toHaveValue('')
+
+    const hintText =
+      'Optional — see the WaiverDB comment preview below; any text you enter is appended to it.'
+    const hint = screen.getByText(hintText)
+    expect(hint).toBeDefined()
+    expect(commentField.getAttribute('aria-describedby')).toBe(hint.id)
+
     expect(screen.queryByText(/server default/i)).toBeNull()
     expect(screen.queryByText(/ResultsDB/i)).toBeNull()
 
@@ -132,12 +139,12 @@ describe('GreenwavePushForm', () => {
 
     expect(screen.getByText('WaiverDB comment preview')).toBeDefined()
     expect(screen.getByTestId('greenwave-comment-preview')).toHaveTextContent(
-      'alice: <comment> — rootcoz: UNCLASSIFIED, reviewed by <reviewer>',
+      'Pushed by: alice. Reviewed by: <reviewer>. Reviewed in RootCoz. Classification: UNCLASSIFIED.',
     )
     expect(screen.getByText('I approve the waiver details above.')).toBeDefined()
   })
 
-  it('renders live composed WaiverDB comment preview with username, classifications, reviewers, and updates while typing', () => {
+  it('renders live composed WaiverDB comment preview with username, classifications, reviewers, and appends optional note live', () => {
     mockUsername = 'rnetser'
     const state = makeReportState({
       result: makeResult({
@@ -155,6 +162,7 @@ describe('GreenwavePushForm', () => {
         release: '4.23',
       },
       capabilities: makeCapabilities({
+        public_base_url: 'https://rootcoz.example.com',
         greenwave_defaults: {
           subject_identifier: 'hco-bundle-registry-container-{tag}',
           testcase: 'cnv-qe.test',
@@ -175,23 +183,22 @@ describe('GreenwavePushForm', () => {
       'hco-bundle-registry-container-v4.23.0.rhel9-146',
     )
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('cnv-4.23')
+    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
 
+    const basePreview =
+      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz: https://rootcoz.example.com/results/job-1. Classification: PRODUCT BUG, INFRASTRUCTURE.'
     const preview = screen.getByTestId('greenwave-comment-preview')
-    expect(preview).toHaveTextContent(
-      'rnetser: Reviewed in RootCoz (cnv-e2e-tier2 #42) — rootcoz: PRODUCT BUG, INFRASTRUCTURE, reviewed by dana',
-    )
+    expect(preview).toHaveTextContent(basePreview)
     // Preview must not echo subject_identifier, testcase, or product_version
     expect(preview.textContent).not.toContain('hco-bundle-registry-container-v4.23.0.rhel9-146')
     expect(preview.textContent).not.toContain('cnv-qe.test')
     expect(preview.textContent).not.toContain('cnv-4.23')
 
-    // Typing in Waiver comment updates preview live
+    // Typing an optional note appends it live to the preview
     fireEvent.change(screen.getByLabelText(/waiver comment/i), {
       target: { value: 'Known flake\nin CNV-999' },
     })
-    expect(preview).toHaveTextContent(
-      'rnetser: Known flake in CNV-999 — rootcoz: PRODUCT BUG, INFRASTRUCTURE, reviewed by dana',
-    )
+    expect(preview).toHaveTextContent(`${basePreview} Known flake in CNV-999`)
   })
 
   it('pre-fills editable defaults from report context and server templates on mount', () => {
@@ -225,11 +232,9 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('hco-4.18-42')
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue('cnv-qe.tier-2.cnv-e2e-tier2')
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.18')
-    expect(screen.getByLabelText('Waiver comment (required)')).toHaveValue(
-      'Reviewed in RootCoz: https://rootcoz.example.com/results/job-1',
-    )
+    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
 
-    // Approval still gates submission even when all 4 fields are pre-filled
+    // Approval still gates submission even when all 3 required fields are pre-filled (with empty optional comment)
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
     expect(pushButton).toHaveProperty('disabled', true)
     expect(screen.getByText('Approve the waiver details above to push.')).toBeDefined()
@@ -258,13 +263,11 @@ describe('GreenwavePushForm', () => {
       </StateCtx.Provider>,
     )
 
-    // Unresolved {version} fails closed to '', while resolved templates & comment auto-fill
+    // Unresolved {version} with no metadata.version resolves to '' and empty comment template stays ''
     expect(screen.getByLabelText(/subject identifier/i)).toHaveValue('initial-42')
     expect(screen.getByLabelText(/testcase/i)).toHaveValue('initial.testcase')
     expect(screen.getByLabelText(/product version/i)).toHaveValue('')
-    expect(screen.getByLabelText(/waiver comment/i)).toHaveValue(
-      'Reviewed in RootCoz (cnv-e2e-tier2 #42)',
-    )
+    expect(screen.getByLabelText(/waiver comment/i)).toHaveValue('')
 
     // User customizes subject and intentionally clears testcase
     fireEvent.change(screen.getByLabelText(/subject identifier/i), {
@@ -272,7 +275,7 @@ describe('GreenwavePushForm', () => {
     })
     fireEvent.change(screen.getByLabelText(/testcase/i), { target: { value: '' } })
 
-    // Context updates later with metadata + capabilities + trackedIn
+    // Context updates later with metadata + capabilities
     const updated = makeReportState({
       result: makeResult(),
       metadata: {
@@ -282,22 +285,12 @@ describe('GreenwavePushForm', () => {
         version: '4.19',
         labels: [],
       },
-      trackedIn: {
-        'test-a': [
-          {
-            id: 1,
-            tracked_in_url: 'https://issues.redhat.com/browse/CNV-555',
-            tracked_in_type: 'jira',
-            tracked_in_by: 'alice',
-          },
-        ],
-      },
       capabilities: makeCapabilities({
         greenwave_defaults: {
           subject_identifier: 'server-template-{build_number}',
           testcase: 'server.testcase',
           product_version: 'ocp-{version}',
-          waiver_comment: '',
+          waiver_comment: 'Waived {team} #{build_number}',
         },
       }),
     })
@@ -314,12 +307,10 @@ describe('GreenwavePushForm', () => {
 
     // Untouched fields pick up the updated defaults
     expect(screen.getByLabelText(/product version/i)).toHaveValue('ocp-4.19')
-    expect(screen.getByLabelText(/waiver comment/i)).toHaveValue(
-      'Tracked in https://issues.redhat.com/browse/CNV-555',
-    )
+    expect(screen.getByLabelText(/waiver comment/i)).toHaveValue('Waived cnv-qe #42')
   })
 
-  it('disables push and names the missing field when a pre-filled field is cleared', () => {
+  it('disables push and names the missing required field when any required field is cleared (never listing waiver comment)', () => {
     const state = makeReportState({
       result: makeResult(),
       metadata: {
@@ -349,9 +340,21 @@ describe('GreenwavePushForm', () => {
     approve()
     expect(pushButton).toHaveProperty('disabled', false)
 
-    fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: '' } })
-    expect(pushButton).toHaveProperty('disabled', true)
-    expect(screen.getByText('Fill in product version to push.')).toBeDefined()
+    for (const [label, fieldName, restoreValue] of [
+      [/subject identifier/i, 'subject identifier', 'hco-4.18-42'],
+      [/testcase/i, 'testcase', 'ci.cnv-e2e-tier2'],
+      [/product version/i, 'product version', 'ocp-4.18'],
+    ] as const) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value: '' } })
+      expect(pushButton).toHaveProperty('disabled', true)
+      const hint = screen.getByText(`Fill in ${fieldName} to push.`)
+      expect(hint).toBeDefined()
+      expect(hint.textContent).not.toMatch(/waiver comment/i)
+
+      fireEvent.change(screen.getByLabelText(label), { target: { value: restoreValue } })
+      approve()
+      expect(pushButton).toHaveProperty('disabled', false)
+    }
   })
 
   it('pre-fills child metadata dimensions on child-scoped form instead of parent metadata', () => {
@@ -392,10 +395,10 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('storage-4.21-7')
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue('storage.tier-2.child-storage')
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.21')
-    expect(screen.getByLabelText('Waiver comment (required)')).toHaveValue('Waived storage tier-2 4.21')
+    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('Waived storage tier-2 4.21')
   })
 
-  it('falls back to parent metadata when child metadata is absent or label-only, and does not merge partial child metadata', () => {
+  it('falls back to parent metadata when child metadata is absent or label-only, and fails closed for partial child metadata with configured templates', () => {
     const parentMetadata: JobMetadata = {
       job_name: 'parent-pipeline',
       version: '4.20',
@@ -444,7 +447,7 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.20')
     unmount()
 
-    // Version-only child wins over parent (team/tier stay empty -> {team} templates fail closed)
+    // Version-only child wins over parent (team/tier stay empty -> configured {team} templates fail closed to '')
     render(
       <StateCtx.Provider value={state}>
         <GreenwavePushForm jobId="job-1" childJobName="child-version-only" childBuildNumber={8} />
@@ -453,46 +456,174 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('')
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.21')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toHaveProperty('disabled', true)
+    expect(screen.getByText('Fill in subject identifier and testcase to push.')).toBeDefined()
   })
 
-  it('blocks push until all 4 required fields are filled and approved', () => {
+  it('opens empty and disables push when configured templates have missing placeholders, while unset templates still use generic fallbacks', () => {
+    const metadata: JobMetadata = {
+      job_name: 'cnv-e2e-tier2',
+      team: null,
+      tier: null,
+      version: '4.23',
+      labels: [],
+    }
+
+    // Configured templates with missing {tag}, {tier}, {release} fail closed even though metadata.version='4.23'
+    const configuredState = makeReportState({
+      result: makeResult(),
+      metadata,
+      greenwaveTagVars: undefined,
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: 'cnv-qe.{tier}.{job_name}',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    const { unmount } = render(
+      <StateCtx.Provider value={configuredState}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByLabelText('Product version (required)')).toHaveValue('')
+
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+    expect(pushButton).toHaveProperty('disabled', true)
+    approve()
+    expect(pushButton).toHaveProperty('disabled', true)
+    expect(
+      screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
+    ).toBeDefined()
+
+    // Filling the 3 required fields and approving enables Push to Greenwave
+    fillAllFields({ comment: '' })
+    approve()
+    expect(pushButton).toHaveProperty('disabled', false)
+    unmount()
+
+    // Unset/blank templates still fall back generically
+    const unsetState = makeReportState({
+      result: makeResult(),
+      metadata,
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: '',
+          testcase: '   ',
+          product_version: '',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={unsetState}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('cnv-e2e-tier2-42')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('cnv-e2e-tier2')
+    expect(screen.getByLabelText('Product version (required)')).toHaveValue('4.23')
+  })
+
+  it('blocks push until the 3 required fields are filled and approved, allowing empty optional waiver comment', async () => {
     renderForm()
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
 
     expect(pushButton).toHaveProperty('disabled', true)
     expect(
-      screen.getByText('Fill in subject identifier, testcase, product version, and waiver comment to push.'),
+      screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
     ).toBeDefined()
 
-    // Approving with missing fields still blocks push
+    // Approving with missing required fields still blocks push
     approve()
     expect(pushButton).toHaveProperty('disabled', true)
     expect(
-      screen.getByText('Fill in subject identifier, testcase, product version, and waiver comment to push.'),
+      screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
     ).toBeDefined()
 
-    // Filling 3 of 4 fields names the remaining missing field
+    // Filling 2 of 3 required fields names the remaining missing required field (never waiver comment)
     fireEvent.change(screen.getByLabelText(/subject identifier/i), { target: { value: 'nvr-1' } })
     fireEvent.change(screen.getByLabelText(/testcase/i), { target: { value: 'tc-1' } })
-    fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: 'pv-1' } })
     expect(pushButton).toHaveProperty('disabled', true)
-    expect(screen.getByText('Fill in waiver comment to push.')).toBeDefined()
+    expect(screen.getByText('Fill in product version to push.')).toBeDefined()
 
-    // Filling the last field switches the reason to approval
-    fireEvent.change(screen.getByLabelText(/waiver comment/i), { target: { value: 'Jira link' } })
+    // Filling the 3rd required field with empty waiver comment switches the reason to approval
+    fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: 'pv-1' } })
     expect(pushButton).toHaveProperty('disabled', true)
     expect(screen.getByText('Approve the waiver details above to push.')).toBeDefined()
 
-    // Approving unlocks the push button
+    // Approving unlocks the push button and sends explicit waiver_comment=
     approve()
     expect(pushButton).toHaveProperty('disabled', false)
     expect(screen.queryByText(/to push\./i)).toBeNull()
-    expect(postSpy).not.toHaveBeenCalled()
+
+    fireEvent.click(pushButton)
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/results/job-1/push/greenwave?subject_identifier=nvr-1&waiver_comment=&product_version=pv-1&testcase=tc-1',
+      )
+    })
+  })
+
+  it('clearing a template-prefilled comment removes extra text from live preview and sends waiver_comment=', async () => {
+    const state = makeReportState({
+      result: makeResult({ failures: [makeFailure('test-a')] }),
+      reviews: {
+        'test-a': { reviewed: true, username: 'dana', updated_at: '2025-01-01T00:00:00Z' },
+      },
+      capabilities: makeCapabilities({
+        public_base_url: 'https://rootcoz.example.com',
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{build_number}',
+          testcase: 'ci.{job_name}',
+          product_version: 'rhel-9',
+          waiver_comment: 'Template note',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const basePreview =
+      'Pushed by: alice. Reviewed by: dana. Reviewed in RootCoz: https://rootcoz.example.com/results/job-1. Classification: PRODUCT BUG.'
+    const preview = screen.getByTestId('greenwave-comment-preview')
+
+    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('Template note')
+    expect(preview).toHaveTextContent(`${basePreview} Template note`)
+
+    // Clearing the pre-filled comment strips the extra text from the live preview
+    fireEvent.change(screen.getByLabelText('Waiver comment (optional)'), { target: { value: '' } })
+    expect(preview).toHaveTextContent(basePreview)
+    expect(preview.textContent).not.toContain('Template note')
+
+    // Approving and pushing still works and sends explicit waiver_comment= to suppress backend template
+    approve()
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+    expect(pushButton).toHaveProperty('disabled', false)
+    fireEvent.click(pushButton)
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/results/job-1/push/greenwave?subject_identifier=pkg-42&waiver_comment=&product_version=rhel-9&testcase=ci.cnv-e2e-tier2',
+      )
+    })
   })
 
   it('rejects whitespace-only values for every required field', () => {
     renderForm()
-    fillAllFields({ subject: '   ', testcase: 'tc-1', productVersion: 'pv-1', comment: 'reason' })
+    fillAllFields({ subject: '   ', testcase: 'tc-1', productVersion: 'pv-1', comment: '' })
     approve()
     expect(screen.getByRole('button', { name: /push to greenwave/i })).toHaveProperty('disabled', true)
     expect(screen.getByText('Fill in subject identifier to push.')).toBeDefined()
@@ -544,7 +675,9 @@ describe('GreenwavePushForm', () => {
     const checkbox = screen.getByRole('checkbox')
     const preview = screen.getByTestId('greenwave-comment-preview')
 
-    expect(preview).toHaveTextContent('alice: Known flake — rootcoz: PRODUCT BUG, reviewed by dana')
+    expect(preview).toHaveTextContent(
+      'Pushed by: alice. Reviewed by: dana. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG. Known flake',
+    )
     approve()
     expect(checkbox).toHaveAttribute('data-state', 'checked')
     expect(pushButton).toHaveProperty('disabled', false)
@@ -559,7 +692,9 @@ describe('GreenwavePushForm', () => {
         <GreenwavePushForm jobId="job-1" />
       </StateCtx.Provider>,
     )
-    expect(preview).toHaveTextContent('alice: Known flake — rootcoz: INFRASTRUCTURE, reviewed by dana')
+    expect(preview).toHaveTextContent(
+      'Pushed by: alice. Reviewed by: dana. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: INFRASTRUCTURE. Known flake',
+    )
     expect(checkbox).toHaveAttribute('data-state', 'unchecked')
     expect(pushButton).toHaveProperty('disabled', true)
 
@@ -579,7 +714,45 @@ describe('GreenwavePushForm', () => {
         <GreenwavePushForm jobId="job-1" />
       </StateCtx.Provider>,
     )
-    expect(preview).toHaveTextContent('alice: Known flake — rootcoz: INFRASTRUCTURE, reviewed by erin')
+    expect(preview).toHaveTextContent(
+      'Pushed by: alice. Reviewed by: erin. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: INFRASTRUCTURE. Known flake',
+    )
+    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
+    expect(pushButton).toHaveProperty('disabled', true)
+  })
+
+  it('voids approval when jobId, childJobName, or childBuildNumber changes while mounted', () => {
+    const { rerender } = render(
+      <GreenwavePushForm jobId="job-1" childJobName="child-a" childBuildNumber={5} />,
+    )
+
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+    const checkbox = screen.getByRole('checkbox')
+
+    readyToPush()
+    expect(checkbox).toHaveAttribute('data-state', 'checked')
+    expect(pushButton).toHaveProperty('disabled', false)
+
+    // Changing jobId alone (same fields & same composed preview without public_base_url) voids approval
+    rerender(<GreenwavePushForm jobId="job-2" childJobName="child-a" childBuildNumber={5} />)
+    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
+    expect(pushButton).toHaveProperty('disabled', true)
+
+    // Re-approve, then change childJobName -> voids approval
+    approve()
+    expect(checkbox).toHaveAttribute('data-state', 'checked')
+    expect(pushButton).toHaveProperty('disabled', false)
+
+    rerender(<GreenwavePushForm jobId="job-2" childJobName="child-b" childBuildNumber={5} />)
+    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
+    expect(pushButton).toHaveProperty('disabled', true)
+
+    // Re-approve, then change childBuildNumber -> voids approval
+    approve()
+    expect(checkbox).toHaveAttribute('data-state', 'checked')
+    expect(pushButton).toHaveProperty('disabled', false)
+
+    rerender(<GreenwavePushForm jobId="job-2" childJobName="child-b" childBuildNumber={6} />)
     expect(checkbox).toHaveAttribute('data-state', 'unchecked')
     expect(pushButton).toHaveProperty('disabled', true)
   })

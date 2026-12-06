@@ -24,11 +24,13 @@ export interface ExporterPushExtras {
  * POST /results/{job_id}/push/{plugin} — the ONLY place that builds this
  * request, for every exporter (reportportal, datadog, greenwave, …).
  * Scope params come from `pushScopeQuery`, so every caller gets an
- * identical URL. Extras are only sent when non-empty: Greenwave WaiverDB
- * requires `subject_identifier`, `testcase`, `product_version`, and
- * `waiver_comment`, while non-gating exporters (reportportal, datadog) omit
- * them. `waiver_comment` is embedded by the server into the composed WaiverDB
- * comment (pusher name, classification, reviewer).
+ * identical URL. Extras are only sent when non-empty, except `waiver_comment`,
+ * which is serialized whenever defined (including `''`) so clearing the field
+ * explicitly suppresses any server-side default template. Greenwave WaiverDB
+ * requires `subject_identifier`, `testcase`, and `product_version`, with an
+ * optional `waiver_comment`, while non-gating exporters (reportportal, datadog)
+ * omit them. Any non-empty `waiver_comment` is appended by the server to the
+ * composed WaiverDB comment (pusher name, reviewers, source link, classification).
  *
  * The response is exporter-specific: pass the plugin's result type
  * (`ReportPortalPushResult`, `DatadogPushResult`, …); `ExporterPushResult`
@@ -43,8 +45,9 @@ export function pushToExporter<T = ExporterPushResult>(
   const params = new URLSearchParams(pushScopeQuery(scope).slice(1))
   const subject = extra?.subject_identifier?.trim()
   if (subject) params.set('subject_identifier', subject)
-  const comment = extra?.waiver_comment?.trim()
-  if (comment) params.set('waiver_comment', comment)
+  if (extra?.waiver_comment !== undefined) {
+    params.set('waiver_comment', extra.waiver_comment.trim())
+  }
   const productVersion = extra?.product_version?.trim()
   if (productVersion) params.set('product_version', productVersion)
   const testcase = extra?.testcase?.trim()
