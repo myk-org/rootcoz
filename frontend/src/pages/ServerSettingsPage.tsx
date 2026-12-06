@@ -79,6 +79,8 @@ interface ServerSetting {
   default: string
   description: string
   type: 'string' | 'boolean' | 'integer'
+  min?: number
+  max?: number
   category: string
   sensitive: boolean
   /** Whether a value is stored at all (#379 E2E-F31). Older servers omit it. */
@@ -2577,6 +2579,32 @@ function FallbackSettingInput({ setting, saving, onSave }: Omit<EnumPickerProps,
   )
 }
 
+/** Return the bound only when JS represents it exactly (guards 64-bit SQLite max). */
+function safeNumericBound(bound?: number): number | undefined {
+  return bound !== undefined && Number.isSafeInteger(bound) ? bound : undefined
+}
+
+/** Validate a numeric setting input string against optional inclusive integer bounds. */
+function validateNumericSetting(raw: string, min?: number, max?: number): string | null {
+  const trimmed = raw.trim()
+  if (trimmed === '' || !/^-?\d+$/.test(trimmed)) {
+    return 'Enter a whole number'
+  }
+  const n = BigInt(trimmed)
+  const safeMin = safeNumericBound(min)
+  const safeMax = safeNumericBound(max)
+  if (safeMin !== undefined && safeMax !== undefined && (n < BigInt(safeMin) || n > BigInt(safeMax))) {
+    return `Must be between ${safeMin} and ${safeMax}`
+  }
+  if (safeMin !== undefined && n < BigInt(safeMin)) {
+    return `Must be at least ${safeMin}`
+  }
+  if (safeMax !== undefined && n > BigInt(safeMax)) {
+    return `Must be at most ${safeMax}`
+  }
+  return null
+}
+
 // ---------------------------------------------------------------------------
 // Setting Row
 // ---------------------------------------------------------------------------
@@ -2658,7 +2686,13 @@ function SettingRow({
   // A set, unrevealed secret must not be saveable without a replacement value
   // — submitting empty would send the mask and corrupt the credential (#585).
   const isUnrevealedSecret = setting.sensitive && isSet && revealedValue === undefined
-  const saveBlocked = isUnrevealedSecret && !editValue.trim()
+  const safeMin = setting.type === 'integer' ? safeNumericBound(setting.min) : undefined
+  const safeMax = setting.type === 'integer' ? safeNumericBound(setting.max) : undefined
+  const numericError =
+    isEditing && setting.type === 'integer'
+      ? validateNumericSetting(editValue, setting.min, setting.max)
+      : null
+  const saveBlocked = (isUnrevealedSecret && !editValue.trim()) || Boolean(numericError)
 
   if (isEditing) {
     return (
@@ -2667,6 +2701,9 @@ function SettingRow({
         <Input
           ref={inputRef}
           type={setting.type === 'integer' ? 'number' : setting.sensitive ? 'password' : 'text'}
+          min={safeMin}
+          max={safeMax}
+          step={setting.type === 'integer' ? 1 : undefined}
           autoComplete={setting.sensitive ? 'new-password' : 'off'}
           value={editValue}
           placeholder={isUnrevealedSecret ? 'Enter new value to replace' : undefined}
@@ -2678,7 +2715,9 @@ function SettingRow({
           }}
           className="h-9 font-mono text-sm"
           aria-label={`Edit ${setting.env_var}`}
+          aria-invalid={numericError ? true : undefined}
         />
+        {numericError && <p role="alert" className="text-xs text-signal-red">{numericError}</p>}
         {trap && <ValueTrap text={trap} />}
         {hint && <p className="text-xs text-text-quaternary">{hint}</p>}
         <div className="flex items-center gap-2">

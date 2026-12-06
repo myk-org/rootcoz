@@ -68,6 +68,8 @@ interface TestSetting {
   default: string
   description: string
   type: 'string' | 'boolean' | 'integer'
+  min?: number
+  max?: number
   category: string
   sensitive: boolean
   is_set?: boolean
@@ -200,6 +202,7 @@ const baseSettings = (): TestSetting[] => [
 const get = vi.mocked(api.get)
 const put = vi.mocked(api.put)
 const post = vi.mocked(api.post)
+const del = vi.mocked(api.delete)
 const testIntegration = vi.mocked(api.testIntegration)
 const persistSetting = vi.mocked(api.persistSetting)
 
@@ -3743,5 +3746,186 @@ describe('ServerSettingsPage backend-driven registry metadata (#663)', () => {
     await waitForRow('custom_bootstrap_secret')
 
     expect(screen.queryByRole('button', { name: 'Save to DB' })).not.toBeInTheDocument()
+  })
+})
+
+describe('ServerSettingsPage numeric bounds validation (#723)', () => {
+  it('wires min/step onto analysis_clone_depth, blocks invalid/out-of-range saves, and keeps Reset to default active', async () => {
+    get.mockResolvedValue([
+      mk('analysis_clone_depth', 'Repos & workspace', '3', {
+        type: 'integer',
+        min: 1,
+        source: 'db',
+        category_order: 0,
+      }),
+    ] as never)
+    del.mockResolvedValue({} as never)
+
+    renderPage()
+    await waitForRow('analysis_clone_depth')
+
+    fireEvent.click(
+      within(row('analysis_clone_depth')!).getByRole('button', { name: 'Edit ANALYSIS_CLONE_DEPTH' }),
+    )
+    const input = screen.getByLabelText('Edit ANALYSIS_CLONE_DEPTH') as HTMLInputElement
+    expect(input).toHaveAttribute('type', 'number')
+    expect(input).toHaveAttribute('min', '1')
+    expect(input).not.toHaveAttribute('max')
+    expect(input).toHaveAttribute('step', '1')
+
+    // Below min (0 and negative) -> alert shown, Save & Enter blocked
+    for (const bad of ['0', '-5']) {
+      fireEvent.change(input, { target: { value: bad } })
+      expect(within(row('analysis_clone_depth')!).getByRole('alert')).toHaveTextContent(
+        'Must be at least 1',
+      )
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(put).not.toHaveBeenCalled()
+    }
+
+    // Empty, scientific notation, and decimals -> alert shown, Save & Enter blocked
+    for (const nonInt of ['', '1e3', '1.0', '1.5']) {
+      fireEvent.change(input, { target: { value: nonInt } })
+      expect(within(row('analysis_clone_depth')!).getByRole('alert')).toHaveTextContent(
+        'Enter a whole number',
+      )
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(put).not.toHaveBeenCalled()
+    }
+
+    // Reset to default stays enabled even while numericError blocks Save
+    const resetBtn = screen.getByRole('button', { name: 'Reset to default' })
+    expect(resetBtn).not.toBeDisabled()
+    fireEvent.click(resetBtn)
+    await waitFor(() => expect(del).toHaveBeenCalledWith('/api/admin/settings/analysis_clone_depth'))
+  })
+
+  it('enables Save and submits when a valid in-range integer is entered', async () => {
+    get.mockResolvedValue([
+      mk('analysis_clone_depth', 'Repos & workspace', '1', {
+        type: 'integer',
+        min: 1,
+        category_order: 0,
+      }),
+    ] as never)
+
+    renderPage()
+    await waitForRow('analysis_clone_depth')
+
+    fireEvent.click(
+      within(row('analysis_clone_depth')!).getByRole('button', { name: 'Edit ANALYSIS_CLONE_DEPTH' }),
+    )
+    const input = screen.getByLabelText('Edit ANALYSIS_CLONE_DEPTH') as HTMLInputElement
+
+    fireEvent.change(input, { target: { value: '0' } })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    fireEvent.change(input, { target: { value: '5' } })
+    expect(within(row('analysis_clone_depth')!).queryByRole('alert')).not.toBeInTheDocument()
+    const saveBtn = screen.getByRole('button', { name: 'Save' })
+    expect(saveBtn).not.toBeDisabled()
+
+    fireEvent.click(saveBtn)
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', {
+        settings: { analysis_clone_depth: '5' },
+      }),
+    )
+  })
+
+  it('enforces both min and max bounds and shows combined range error', async () => {
+    get.mockResolvedValue([
+      mk('max_workspace_graph_mb', 'Repos & workspace', '1024', {
+        type: 'integer',
+        min: 16,
+        max: 1048576,
+        category_order: 0,
+      }),
+    ] as never)
+
+    renderPage()
+    await waitForRow('max_workspace_graph_mb')
+
+    fireEvent.click(
+      within(row('max_workspace_graph_mb')!).getByRole('button', {
+        name: 'Edit MAX_WORKSPACE_GRAPH_MB',
+      }),
+    )
+    const input = screen.getByLabelText('Edit MAX_WORKSPACE_GRAPH_MB') as HTMLInputElement
+    expect(input).toHaveAttribute('min', '16')
+    expect(input).toHaveAttribute('max', '1048576')
+    expect(input).toHaveAttribute('step', '1')
+
+    for (const bad of ['15', '1048577']) {
+      fireEvent.change(input, { target: { value: bad } })
+      expect(within(row('max_workspace_graph_mb')!).getByRole('alert')).toHaveTextContent(
+        'Must be between 16 and 1048576',
+      )
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    }
+
+    fireEvent.change(input, { target: { value: '16' } })
+    expect(within(row('max_workspace_graph_mb')!).queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).not.toBeDisabled()
+  })
+
+  it('enforces max-only bounds without setting min', async () => {
+    get.mockResolvedValue([
+      mk('upper_only_limit', 'Server', '5', {
+        type: 'integer',
+        max: 10,
+        category_order: 0,
+      }),
+    ] as never)
+
+    renderPage()
+    await waitForRow('upper_only_limit')
+
+    fireEvent.click(
+      within(row('upper_only_limit')!).getByRole('button', { name: 'Edit UPPER_ONLY_LIMIT' }),
+    )
+    const input = screen.getByLabelText('Edit UPPER_ONLY_LIMIT') as HTMLInputElement
+    expect(input).not.toHaveAttribute('min')
+    expect(input).toHaveAttribute('max', '10')
+
+    fireEvent.change(input, { target: { value: '11' } })
+    expect(within(row('upper_only_limit')!).getByRole('alert')).toHaveTextContent(
+      'Must be at most 10',
+    )
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+
+  it('drops unsafe 64-bit max on results_max_rows while enforcing min=0', async () => {
+    get.mockResolvedValue([
+      mk('results_max_rows', 'Data & retention', '0', {
+        type: 'integer',
+        min: 0,
+        // Simulates JSON.parse(9223372036854775807) rounding above MAX_SAFE_INTEGER
+        max: 9223372036854776000,
+        category_order: 0,
+      }),
+    ] as never)
+
+    renderPage()
+    await waitForRow('results_max_rows')
+
+    fireEvent.click(
+      within(row('results_max_rows')!).getByRole('button', { name: 'Edit RESULTS_MAX_ROWS' }),
+    )
+    const input = screen.getByLabelText('Edit RESULTS_MAX_ROWS') as HTMLInputElement
+    expect(input).toHaveAttribute('min', '0')
+    expect(input).not.toHaveAttribute('max')
+
+    fireEvent.change(input, { target: { value: '-1' } })
+    expect(within(row('results_max_rows')!).getByRole('alert')).toHaveTextContent(
+      'Must be at least 0',
+    )
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    fireEvent.change(input, { target: { value: '9223372036854775807' } })
+    expect(within(row('results_max_rows')!).queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).not.toBeDisabled()
   })
 })
