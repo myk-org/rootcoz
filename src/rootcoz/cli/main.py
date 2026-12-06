@@ -2519,7 +2519,7 @@ def history_search(
 
 @history_app.command("stats")
 def history_stats(
-    job_name: str = typer.Argument(help="Jenkins job name."),
+    job_name: str = typer.Argument(help="CI job name (top-level or child job name)."),
     exclude_job_id: str = typer.Option(
         "", "--exclude-job-id", help="Exclude results from this job ID."
     ),
@@ -2556,7 +2556,12 @@ def history_stats(
 def history_failures(
     limit: int = typer.Option(50, "--limit", "-l"),
     offset: int = typer.Option(0, "--offset", "-o"),
-    search: str = typer.Option("", "--search", "-s", help="Search test names."),
+    search: str = typer.Option(
+        "",
+        "--search",
+        "-s",
+        help="Search test names, error messages, and top-level or child job names.",
+    ),
     classification: str = typer.Option("", "--classification", "-c"),
     job_name: str = typer.Option("", "--job-name", "-j"),
     json_output: bool = _JSON_OPTION,

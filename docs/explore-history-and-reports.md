@@ -27,7 +27,7 @@ Use the first command to find matching failures, the second to inspect one test 
 | See what follow-up work already exists | `Reports` | GitHub and Jira issue summaries |
 
 2. Search recurring failures in `History`.
-Open `History`, use the search box to narrow the table by test name, then add a classification filter or date range if the list is still noisy. Click a row to open that result, or click the test name itself to open that test's dedicated history page.
+Open `History`, use the search box to narrow the table by test name, error message, or top-level/child job name, then add a classification filter or date range if the list is still noisy. Click a row to open that result, or click the test name itself to open that test's dedicated history page.
 
 3. Read the test history page.
 Start with `Failure Rate`, `Total Runs`, `Failures`, and `Consecutive` to understand whether the test is stable, degrading, or repeatedly broken. Then read the classification badges, comments, `First seen`, and `Last seen`, and open any row in `Recent Runs` to jump back to a specific result.
@@ -43,7 +43,7 @@ In `Total Failures`, expand `Job Details` to compare jobs in the current slice. 
 When you find a specific result you want to confirm or correct, see [Reviewing and Classifying Failures](review-and-classify-failures.html) for details.
 
 ## Advanced Usage
-Use the CLI when you want repeatable lookups or want to save filters in shell history.
+Use the CLI when you want repeatable lookups or want to save filters in shell history. Job-name filters and lookups (`history test --job-name`, `history stats`, and `history failures --job-name` / `--search`) match both top-level and child job names.
 
 ```bash
 rootcoz history failures --classification "INFRASTRUCTURE" --limit 50

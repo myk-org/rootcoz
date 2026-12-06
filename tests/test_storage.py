@@ -2019,8 +2019,10 @@ class TestDashboardQueryPlan:
         ):
             await storage.get_job_stats("plan-job-1")
 
-        plan = _plan_for(plans, "COUNT(DISTINCT job_id) FROM results")
+        plan = _plan_for(plans, "UNION")
         assert any("idx_results_job_name" in step for step in plan), plan
+        assert any("idx_test_entries_child_job" in step for step in plan), plan
+        assert any("idx_fh_child_job_name" in step for step in plan), plan
 
     async def test_substring_search_remains_a_scan(self, setup_test_db: Path) -> None:
         """LIKE '%term%' cannot use the index — the search path stays a scan."""

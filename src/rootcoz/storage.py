@@ -2353,6 +2353,10 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_fh_classification ON failure_history (classification)"
         )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fh_child_job_name"
+            " ON failure_history (child_job_name) WHERE child_job_name != ''"
+        )
 
         # Migration: error_signature_v2 on failure_history (see comments above).
         await _add_signature_v2_column(
@@ -3055,6 +3059,10 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_test_entries_failed_name "
             "ON test_entries (test_name) WHERE status = 'failed'"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_test_entries_child_job "
+            "ON test_entries (child_job_name, job_id) WHERE child_job_name != ''"
         )
 
         # Named filter presets (#179): saved filter combinations per page.
@@ -6859,6 +6867,50 @@ async def _get_related_comments(
     return [dict(row) for row in await cursor.fetchall()]
 
 
+def _fh_job_name_filter(job_name: str, alias: str = "fh") -> tuple[str, list[str]]:
+    """Build a failure_history predicate matching top-level or child job name.
+
+    Includes an explicit ``child_job_name != ''`` predicate so SQLite's query
+    planner can prove partial-index eligibility for bound parameters and an
+    empty string never matches standalone rows.
+    """
+    return (
+        f"({alias}.job_name = ? OR ({alias}.child_job_name != '' AND {alias}.child_job_name = ?))",
+        [job_name, job_name],
+    )
+
+
+async def _count_completed_builds_for_job(
+    db: aiosqlite.Connection,
+    job_name: str,
+    exclude_job_id: str = "",
+) -> int:
+    """Count distinct completed builds where *job_name* ran as top-level or child."""
+    if not job_name:
+        return 0
+    exclude_top = " AND job_id != ?" if exclude_job_id else ""
+    exclude_r = " AND r.job_id != ?" if exclude_job_id else ""
+    branch_params: list[Any] = (
+        [job_name, exclude_job_id] if exclude_job_id else [job_name]
+    )
+    query = (
+        "SELECT COUNT(*) FROM ("
+        " SELECT job_id FROM results"
+        f" WHERE status = 'completed' AND job_name = ?{exclude_top}"
+        " UNION"
+        " SELECT te.job_id FROM test_entries te"
+        " JOIN results r ON r.job_id = te.job_id"
+        f" WHERE r.status = 'completed' AND te.child_job_name != '' AND te.child_job_name = ?{exclude_r}"
+        " UNION"
+        " SELECT fh.job_id FROM failure_history fh"
+        " JOIN results r ON r.job_id = fh.job_id"
+        f" WHERE r.status = 'completed' AND fh.child_job_name != '' AND fh.child_job_name = ?{exclude_r}"
+        ")"
+    )
+    cursor = await db.execute(query, branch_params * 3)
+    return (await cursor.fetchone())[0]
+
+
 async def get_test_history(
     test_name: str,
     limit: int = 20,
@@ -6870,7 +6922,7 @@ async def get_test_history(
     Args:
         test_name: Full test name to look up.
         limit: Maximum number of recent runs to return.
-        job_name: Optional filter by job name.
+        job_name: Optional filter by top-level or child job name.
         exclude_job_id: Exclude results from this job ID.
 
     Returns:
@@ -6886,8 +6938,9 @@ async def get_test_history(
         job_filter = ""
         params: list[Any] = [test_name]
         if job_name:
-            job_filter = " AND fh.job_name = ?"
-            params.append(job_name)
+            job_pred, job_params = _fh_job_name_filter(job_name, "fh")
+            job_filter = f" AND {job_pred}"
+            params.extend(job_params)
         if exclude_job_id:
             job_filter += " AND fh.job_id != ?"
             params.append(exclude_job_id)
@@ -6959,27 +7012,15 @@ async def get_test_history(
         # Count only completed results for the denominator so that
         # pending/running/failed analyses don't inflate total_runs.
         if job_name:
-            total_query = (
-                "SELECT COUNT(DISTINCT job_id) FROM results "
-                "WHERE status = 'completed' "
-                "AND job_name = ?"
+            total_runs = await _count_completed_builds_for_job(
+                db, job_name, exclude_job_id
             )
-            total_params: list[Any] = [job_name]
+            passes = max(0, total_runs - failures)
+            failure_rate = round(failures / total_runs, 4) if total_runs > 0 else 0.0
         else:
             # Without job_name filtering, pass count cannot be accurately derived.
             # failure_history only records failures, not total test executions,
             # so total_runs == failures and passes would always be 0 (100% failure).
-            total_query = None
-            total_params = []
-        if total_query is not None:
-            if exclude_job_id:
-                total_query += " AND job_id != ?"
-                total_params.append(exclude_job_id)
-            cursor = await db.execute(total_query, total_params)
-            total_runs = (await cursor.fetchone())[0]
-            passes = max(0, total_runs - failures)
-            failure_rate = round(failures / total_runs, 4) if total_runs > 0 else 0.0
-        else:
             total_runs = failures
             passes = None
             failure_rate = None
@@ -7134,10 +7175,10 @@ async def search_by_signature(
 
 
 async def get_job_stats(job_name: str, exclude_job_id: str = "") -> dict[str, Any]:
-    """Get aggregate statistics for a specific job name.
+    """Get aggregate statistics for a specific top-level or child job name.
 
     Args:
-        job_name: The job name to get statistics for.
+        job_name: The top-level or child job name to get statistics for.
         exclude_job_id: Exclude results from this job ID.
 
     Returns:
@@ -7145,43 +7186,38 @@ async def get_job_stats(job_name: str, exclude_job_id: str = "") -> dict[str, An
         overall_failure_rate, most_common_failures, and recent_trend.
     """
     logger.debug(f"get_job_stats: job_name={job_name}, exclude_job_id={exclude_job_id}")
+    empty_stats: dict[str, Any] = {
+        "job_name": job_name,
+        "total_builds_analyzed": 0,
+        "builds_with_failures": 0,
+        "overall_failure_rate": 0.0,
+        "most_common_failures": [],
+        "recent_trend": "stable",
+    }
+    if not job_name:
+        return empty_stats
+
     async with _connect_db() as db:
-        # Build optional exclude filter
-        exclude_filter = ""
-        exclude_params: list[Any] = []
-        if exclude_job_id:
-            exclude_filter = " AND job_id != ?"
-            exclude_params = [exclude_job_id]
-
-        # Total completed builds — count from results table (not failure_history)
-        # so that builds with zero failures are included in the denominator.
-        # Matches the denormalized job_name column written by save_result.
-        total_builds_query = (
-            "SELECT COUNT(DISTINCT job_id) FROM results "
-            "WHERE status = 'completed' AND "
-            "job_name = ?"
+        total_builds = await _count_completed_builds_for_job(
+            db, job_name, exclude_job_id
         )
-        total_builds_params: list[Any] = [job_name]
-        if exclude_job_id:
-            total_builds_query += " AND job_id != ?"
-            total_builds_params.append(exclude_job_id)
-        cursor = await db.execute(total_builds_query, total_builds_params)
-        total_builds = (await cursor.fetchone())[0]
-
         if total_builds == 0:
-            return {
-                "job_name": job_name,
-                "total_builds_analyzed": 0,
-                "builds_with_failures": 0,
-                "overall_failure_rate": 0.0,
-                "most_common_failures": [],
-                "recent_trend": "stable",
-            }
+            return empty_stats
 
-        # Builds with failures (distinct job_ids in failure_history for this job)
+        job_pred, job_params = _fh_job_name_filter(job_name, "fh")
+        exclude_filter = " AND fh.job_id != ?" if exclude_job_id else ""
+        exclude_params: list[Any] = [exclude_job_id] if exclude_job_id else []
+        fh_from_where = (
+            "FROM failure_history fh "
+            "JOIN results r ON r.job_id = fh.job_id "
+            f"WHERE r.status = 'completed' AND {job_pred}{exclude_filter}"
+        )
+        base_fh_params = [*job_params, *exclude_params]
+
+        # Builds with failures (distinct completed job_ids in failure_history)
         cursor = await db.execute(
-            f"SELECT COUNT(DISTINCT job_id) FROM failure_history WHERE job_name = ?{exclude_filter}",
-            [job_name] + exclude_params,
+            f"SELECT COUNT(DISTINCT fh.job_id) {fh_from_where}",
+            base_fh_params,
         )
         builds_with_failures = (await cursor.fetchone())[0]
 
@@ -7193,10 +7229,10 @@ async def get_job_stats(job_name: str, exclude_job_id: str = "") -> dict[str, An
         # GROUP BY test_name, classification to avoid non-deterministic
         # classification values when a test has been reclassified over time.
         cursor = await db.execute(
-            f"SELECT test_name, COUNT(*) as count, classification "
-            f"FROM failure_history WHERE job_name = ?{exclude_filter} "
-            f"GROUP BY test_name, classification ORDER BY count DESC LIMIT 10",
-            [job_name, *exclude_params],
+            f"SELECT fh.test_name, COUNT(*) as count, fh.classification "
+            f"{fh_from_where} "
+            f"GROUP BY fh.test_name, fh.classification ORDER BY count DESC LIMIT 10",
+            base_fh_params,
         )
         most_common = [dict(row) for row in await cursor.fetchall()]
 
@@ -7206,16 +7242,15 @@ async def get_job_stats(job_name: str, exclude_job_id: str = "") -> dict[str, An
         fourteen_days_ago = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
 
         cursor = await db.execute(
-            f"SELECT COUNT(DISTINCT job_id) FROM failure_history "
-            f"WHERE job_name = ? AND analyzed_at >= ?{exclude_filter}",
-            [job_name, seven_days_ago] + exclude_params,
+            f"SELECT COUNT(DISTINCT fh.job_id) {fh_from_where} AND fh.analyzed_at >= ?",
+            [*base_fh_params, seven_days_ago],
         )
         recent_failures = (await cursor.fetchone())[0]
 
         cursor = await db.execute(
-            f"SELECT COUNT(DISTINCT job_id) FROM failure_history "
-            f"WHERE job_name = ? AND analyzed_at >= ? AND analyzed_at < ?{exclude_filter}",
-            [job_name, fourteen_days_ago, seven_days_ago] + exclude_params,
+            f"SELECT COUNT(DISTINCT fh.job_id) {fh_from_where} "
+            f"AND fh.analyzed_at >= ? AND fh.analyzed_at < ?",
+            [*base_fh_params, fourteen_days_ago, seven_days_ago],
         )
         previous_failures = (await cursor.fetchone())[0]
 
@@ -8018,8 +8053,8 @@ async def get_all_failures(
     Returns dict with 'failures' list and 'total' count.
 
     Args:
-        search: Free-text search across test_name, error_message, and job_name.
-        job_name: Exact match filter on job_name column.
+        search: Free-text search across test_name, error_message, job_name, and child_job_name.
+        job_name: Exact match filter on top-level job_name or child_job_name.
         classification: Exact match filter on classification column.
         limit: Maximum number of rows to return.
         offset: Number of rows to skip for pagination.
@@ -8040,13 +8075,16 @@ async def get_all_failures(
     params: list[str | int] = []
 
     if search:
+        pattern = f"%{_like_escape(search)}%"
         conditions.append(
-            "(fh.test_name LIKE ? OR fh.error_message LIKE ? OR fh.job_name LIKE ?)"
+            "(fh.test_name LIKE ? ESCAPE '\\' OR fh.error_message LIKE ? ESCAPE '\\' "
+            "OR fh.job_name LIKE ? ESCAPE '\\' OR fh.child_job_name LIKE ? ESCAPE '\\')"
         )
-        params.extend([f"%{search}%", f"%{search}%", f"%{search}%"])
+        params.extend([pattern, pattern, pattern, pattern])
     if job_name:
-        conditions.append("fh.job_name = ?")
-        params.append(job_name)
+        job_pred, job_params = _fh_job_name_filter(job_name, "fh")
+        conditions.append(job_pred)
+        params.extend(job_params)
     if classification:
         conditions.append("COALESCE(tc_latest.classification, fh.classification) = ?")
         params.append(classification)
