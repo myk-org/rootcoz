@@ -5997,6 +5997,8 @@ async def _finish_ci_ingest(
         _apply_cached_test_counts(result_data, _all_entries, child_test_scopes)
     await replace_job_test_entries(job_id, _all_entries, child_test_scopes)
     await _preserve_request_params(job_id, result_data)
+    if ingest_only and (failures or child_job_analyses):
+        await _carry_forward_overrides(job_id, result_data)
     logger.info(
         "Job %s: ingest complete (%s), %d failed, %d passed, %d skipped",
         job_id,
