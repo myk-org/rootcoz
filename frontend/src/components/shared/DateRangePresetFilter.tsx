@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { CONTROL_CLASS } from '@/lib/controlStyles'
+import { formatDateLabel } from '@/lib/dateRange'
 import { cn } from '@/lib/utils'
 import { Calendar, Check } from 'lucide-react'
 
@@ -37,18 +38,6 @@ function daysAgoString(days: number): string {
   const d = new Date()
   d.setUTCDate(d.getUTCDate() - days)
   return toDateString(d)
-}
-
-/** Format custom date range for button label: "May 1 – May 28" (UTC calendar day). */
-function formatDateLabel(from: string, to: string): string {
-  const fmt = (s: string) => {
-    const d = new Date(s + 'T00:00:00Z')
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
-  }
-  if (from && to) return `${fmt(from)} – ${fmt(to)}`
-  if (from) return `From ${fmt(from)}`
-  if (to) return `Until ${fmt(to)}`
-  return 'All time'
 }
 
 export interface DateRangePresetFilterProps {
