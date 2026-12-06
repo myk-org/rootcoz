@@ -7009,53 +7009,27 @@ _TC_LATEST_JOIN = """
 """
 
 
-async def _get_failure_stats(
+_FH_COMPLETED_JOIN = "LEFT JOIN results r ON r.job_id = fh.job_id"
+_FH_COMPLETED_PRED = "(r.job_id IS NULL OR r.status = 'completed')"
+
+
+async def _get_last_classification(
     db: aiosqlite.Connection,
     job_filter: str,
     params: list[Any],
-) -> tuple[int, str | None, str | None, str]:
-    """Return (failure_count, first_seen, last_seen, last_classification).
-
-    Args:
-        db: Open aiosqlite connection with row_factory set.
-        job_filter: SQL fragment for optional job_name/exclude_job_id filtering.
-        params: Bind parameters matching the job_filter placeholders
-                (first element is always test_name).
-    """
-    # Failure count — count distinct builds (job_ids) where this test
-    # failed, not raw rows. A test can fail multiple times in different
-    # child jobs within the same build, and counting rows would inflate
-    # the failure count relative to total_runs (which counts builds).
-    cursor = await db.execute(
-        f"SELECT COUNT(DISTINCT fh.job_id) FROM failure_history fh WHERE fh.test_name = ?{job_filter}",
-        params,
-    )
-    failures = (await cursor.fetchone())[0]
-
-    if failures == 0:
-        return 0, None, None, ""
-
-    # First and last seen
-    cursor = await db.execute(
-        f"SELECT MIN(fh.analyzed_at), MAX(fh.analyzed_at) FROM failure_history fh WHERE fh.test_name = ?{job_filter}",
-        params,
-    )
-    row = await cursor.fetchone()
-    first_seen = row[0]
-    last_seen = row[1]
-
-    # Last effective classification (most recent failure, with user override)
+) -> str:
+    """Return the latest effective classification for a test's completed failures."""
     cursor = await db.execute(
         f"SELECT COALESCE(tc_latest.classification, fh.classification)"
         f" FROM failure_history fh"
+        f" {_FH_COMPLETED_JOIN}"
         f" {_TC_LATEST_JOIN}"
-        f" WHERE fh.test_name = ?{job_filter}"
-        f" ORDER BY fh.analyzed_at DESC, fh.id DESC LIMIT 1",
+        f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{job_filter}"
+        f" ORDER BY COALESCE(r.created_at, fh.analyzed_at) DESC, fh.id DESC LIMIT 1",
         params,
     )
-    last_classification = (await cursor.fetchone())[0] or ""
-
-    return failures, first_seen, last_seen, last_classification
+    row = await cursor.fetchone()
+    return (row[0] or "") if row else ""
 
 
 async def _get_classification_breakdown(
@@ -7077,8 +7051,9 @@ async def _get_classification_breakdown(
     cursor = await db.execute(
         f"SELECT COALESCE(tc_latest.classification, fh.classification) AS eff_class, COUNT(*)"
         f" FROM failure_history fh"
+        f" {_FH_COMPLETED_JOIN}"
         f" {_TC_LATEST_JOIN}"
-        f" WHERE fh.test_name = ?{job_filter}"
+        f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{job_filter}"
         f" GROUP BY eff_class",
         params,
     )
@@ -7145,6 +7120,45 @@ def _no_test_entries_predicate(job_id_col: str) -> str:
     return f"NOT EXISTS (SELECT 1 FROM test_entries te_chk WHERE te_chk.job_id = {job_id_col})"
 
 
+def _completed_builds_for_job_sql(
+    job_name: str,
+    exclude_job_id: str = "",
+    *,
+    legacy_only: bool = False,
+    include_created_at: bool = False,
+) -> tuple[str, list[Any]]:
+    """Build UNION SQL yielding completed ``job_id``s (and optional ``created_at``) for *job_name*."""
+    exclude_r = " AND r.job_id != ?" if exclude_job_id else ""
+    branch_params: list[Any] = (
+        [job_name, exclude_job_id] if exclude_job_id else [job_name]
+    )
+    legacy_r = f" AND {_no_test_entries_predicate('r.job_id')}" if legacy_only else ""
+    cols = "r.job_id, r.created_at" if include_created_at else "r.job_id"
+    branches = [
+        (
+            f"SELECT {cols} FROM results r"
+            f" WHERE r.status = 'completed' AND r.job_name = ?{exclude_r}{legacy_r}"
+        ),
+        (
+            f"SELECT {cols} FROM result_child_jobs rcj"
+            " JOIN results r ON r.job_id = rcj.job_id"
+            f" WHERE r.status = 'completed' AND rcj.child_job_name = ?{exclude_r}{legacy_r}"
+        ),
+    ]
+    if not legacy_only:
+        branches.append(
+            f"SELECT {cols} FROM test_entries te"
+            " JOIN results r ON r.job_id = te.job_id"
+            f" WHERE r.status = 'completed' AND te.child_job_name != '' AND te.child_job_name = ?{exclude_r}"
+        )
+    branches.append(
+        f"SELECT {cols} FROM failure_history fh"
+        " JOIN results r ON r.job_id = fh.job_id"
+        f" WHERE r.status = 'completed' AND fh.child_job_name != '' AND fh.child_job_name = ?{exclude_r}{legacy_r}"
+    )
+    return " UNION ".join(branches), branch_params * len(branches)
+
+
 async def _count_completed_builds_for_job(
     db: aiosqlite.Connection,
     job_name: str,
@@ -7160,90 +7174,214 @@ async def _count_completed_builds_for_job(
     """
     if not job_name:
         return 0
-    exclude_r = " AND r.job_id != ?" if exclude_job_id else ""
-    branch_params: list[Any] = (
-        [job_name, exclude_job_id] if exclude_job_id else [job_name]
+    union_sql, params = _completed_builds_for_job_sql(
+        job_name, exclude_job_id, legacy_only=legacy_only
     )
-    legacy_r = f" AND {_no_test_entries_predicate('r.job_id')}" if legacy_only else ""
-    branches = [
-        (
-            "SELECT r.job_id FROM results r"
-            f" WHERE r.status = 'completed' AND r.job_name = ?{exclude_r}{legacy_r}"
-        ),
-        (
-            "SELECT rcj.job_id FROM result_child_jobs rcj"
-            " JOIN results r ON r.job_id = rcj.job_id"
-            f" WHERE r.status = 'completed' AND rcj.child_job_name = ?{exclude_r}{legacy_r}"
-        ),
-    ]
-    if not legacy_only:
-        branches.append(
-            "SELECT te.job_id FROM test_entries te"
-            " JOIN results r ON r.job_id = te.job_id"
-            f" WHERE r.status = 'completed' AND te.child_job_name != '' AND te.child_job_name = ?{exclude_r}"
-        )
-    branches.append(
-        "SELECT fh.job_id FROM failure_history fh"
-        " JOIN results r ON r.job_id = fh.job_id"
-        f" WHERE r.status = 'completed' AND fh.child_job_name != '' AND fh.child_job_name = ?{exclude_r}{legacy_r}"
-    )
-    query = f"SELECT COUNT(*) FROM ({' UNION '.join(branches)})"
-    cursor = await db.execute(query, branch_params * len(branches))
+    cursor = await db.execute(f"SELECT COUNT(*) FROM ({union_sql})", params)
     return (await cursor.fetchone())[0]
 
 
-async def _get_test_entry_runs(
-    db: aiosqlite.Connection,
+def _test_history_cte(
     test_name: str,
-    job_name: str = "",
-    exclude_job_id: str = "",
-) -> list[dict[str, Any]]:
-    """Return per-build ``test_entries`` outcomes for *test_name* across completed builds."""
-    where_clauses = ["te.test_name = ?", "r.status = 'completed'"]
-    params: list[Any] = [test_name]
+    job_name: str,
+    exclude_job_id: str,
+    fh_job_filter: str,
+    fh_params: list[Any],
+) -> tuple[str, list[Any]]:
+    """Build shared CTE combining completed ``test_entries`` and ``failure_history`` builds.
+
+    All builds with a ``results`` row share a single clock (``r.created_at``),
+    falling back to ``fh.analyzed_at`` only when no ``results.created_at`` exists.
+    """
+    te_where = ["te.test_name = ?", "r.status = 'completed'"]
+    te_params: list[Any] = [test_name]
     if job_name:
         job_pred, job_params = _job_name_scope_filter(
             job_name, job_col="r.job_name", child_col="te.child_job_name"
         )
-        where_clauses.append(job_pred)
-        params.extend(job_params)
+        te_where.append(job_pred)
+        te_params.extend(job_params)
     if exclude_job_id:
-        where_clauses.append("te.job_id != ?")
-        params.append(exclude_job_id)
+        te_where.append("te.job_id != ?")
+        te_params.append(exclude_job_id)
+    te_where_sql = " AND ".join(te_where)
 
-    where_sql = " AND ".join(where_clauses)
-    cursor = await db.execute(
-        f"""SELECT
+    cte_sql = f"""
+        te_builds AS (
+            SELECT
                 te.job_id,
-                r.created_at AS analyzed_at,
+                r.created_at AS build_ts,
                 MAX(CASE WHEN te.status = 'failed' THEN 1 ELSE 0 END) AS has_failed,
                 MAX(CASE WHEN te.status = 'passed' THEN 1 ELSE 0 END) AS has_passed,
                 MAX(CASE WHEN te.status = 'skipped' THEN 1 ELSE 0 END) AS has_skipped
             FROM test_entries te
-            JOIN results r ON r.job_id = te.job_id
-            WHERE {where_sql}
+            CROSS JOIN results r ON r.job_id = te.job_id
+            WHERE {te_where_sql}
             GROUP BY te.job_id
-            ORDER BY r.created_at DESC, te.job_id DESC""",
-        params,
-    )
-    runs: list[dict[str, Any]] = []
-    for row in await cursor.fetchall():
-        if row["has_failed"]:
-            outcome = "failed"
-        elif row["has_passed"]:
-            outcome = "passed"
-        elif row["has_skipped"]:
-            outcome = "skipped"
-        else:
-            continue
-        runs.append(
-            {
-                "job_id": row["job_id"],
-                "analyzed_at": row["analyzed_at"],
-                "outcome": outcome,
-            }
+        ),
+        fh_builds AS (
+            SELECT
+                fh.job_id,
+                COALESCE(r.created_at, MAX(fh.analyzed_at)) AS build_ts
+            FROM failure_history fh
+            {_FH_COMPLETED_JOIN}
+            WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{fh_job_filter}
+            GROUP BY fh.job_id
+        ),
+        combined AS (
+            SELECT
+                job_id,
+                MAX(build_ts) AS build_ts,
+                MAX(is_failed) AS is_failed,
+                MAX(is_passed) AS is_passed,
+                MAX(is_skipped) AS is_skipped,
+                MAX(from_te) AS from_te,
+                MAX(from_fh) AS from_fh
+            FROM (
+                SELECT
+                    job_id,
+                    build_ts,
+                    has_failed AS is_failed,
+                    CASE WHEN has_failed = 0 AND has_passed = 1 THEN 1 ELSE 0 END AS is_passed,
+                    CASE WHEN has_failed = 0 AND has_passed = 0 AND has_skipped = 1 THEN 1 ELSE 0 END AS is_skipped,
+                    1 AS from_te,
+                    0 AS from_fh
+                FROM te_builds
+                UNION ALL
+                SELECT
+                    job_id,
+                    build_ts,
+                    1 AS is_failed,
+                    0 AS is_passed,
+                    0 AS is_skipped,
+                    0 AS from_te,
+                    1 AS from_fh
+                FROM fh_builds
+            )
+            GROUP BY job_id
         )
-    return runs
+    """
+    return cte_sql, [*te_params, *fh_params]
+
+
+async def _get_test_history_summary(
+    db: aiosqlite.Connection,
+    test_name: str,
+    job_name: str,
+    exclude_job_id: str,
+    fh_job_filter: str,
+    fh_params: list[Any],
+) -> dict[str, Any]:
+    """Compute per-test run counts, timestamps, legacy passes, and streak in SQL (O(1) memory)."""
+    cte_sql, cte_params = _test_history_cte(
+        test_name, job_name, exclude_job_id, fh_job_filter, fh_params
+    )
+    cursor = await db.execute(
+        f"""WITH {cte_sql}
+            SELECT
+                COUNT(CASE WHEN is_failed = 1 THEN 1 END) AS failures,
+                COUNT(CASE WHEN is_failed = 0 AND is_passed = 1 THEN 1 END) AS te_passes,
+                COUNT(CASE WHEN is_failed = 0 AND is_passed = 0 AND is_skipped = 1 THEN 1 END) AS skipped,
+                COUNT(CASE WHEN from_te = 1 THEN 1 END) AS te_build_count,
+                COUNT(CASE WHEN from_fh = 1 THEN 1 END) AS fh_failures,
+                COUNT(CASE WHEN is_failed = 1 AND from_te = 0 THEN 1 END) AS fh_only_failures,
+                MIN(NULLIF(build_ts, '')) AS first_seen,
+                MAX(NULLIF(build_ts, '')) AS last_seen
+            FROM combined""",
+        cte_params,
+    )
+    summary_row = await cursor.fetchone()
+    failures = summary_row["failures"]
+    te_passes = summary_row["te_passes"]
+    skipped = summary_row["skipped"]
+    te_build_count = summary_row["te_build_count"]
+    fh_failures = summary_row["fh_failures"]
+    fh_only_failures = summary_row["fh_only_failures"]
+    first_seen = summary_row["first_seen"]
+    last_seen = summary_row["last_seen"]
+
+    legacy_passes = 0
+    if job_name and (failures > 0 or te_passes > 0):
+        legacy_sql, legacy_params = _completed_builds_for_job_sql(
+            job_name, exclude_job_id, legacy_only=True
+        )
+        cursor = await db.execute(
+            f"WITH fh_builds AS ("
+            f" SELECT fh.job_id FROM failure_history fh"
+            f" {_FH_COMPLETED_JOIN}"
+            f" WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{fh_job_filter}"
+            f" GROUP BY fh.job_id"
+            f")"
+            f" SELECT COUNT(*) FROM ({legacy_sql}) lb"
+            f" WHERE lb.job_id NOT IN (SELECT job_id FROM fh_builds)",
+            [*fh_params, *legacy_params],
+        )
+        legacy_passes = (await cursor.fetchone())[0]
+
+    consecutive_failures = 0
+    if failures > 0:
+        if job_name and legacy_passes > 0:
+            legacy_ts_sql, legacy_ts_params = _completed_builds_for_job_sql(
+                job_name,
+                exclude_job_id,
+                legacy_only=True,
+                include_created_at=True,
+            )
+            timeline_extra = f"""
+                UNION ALL
+                SELECT lb.job_id, lb.created_at AS build_ts, 'passed' AS outcome
+                FROM ({legacy_ts_sql}) lb
+                WHERE lb.job_id NOT IN (SELECT job_id FROM combined)
+            """
+            streak_params = [*cte_params, *legacy_ts_params]
+        else:
+            timeline_extra = ""
+            streak_params = list(cte_params)
+
+        cursor = await db.execute(
+            f"""WITH {cte_sql},
+                timeline AS (
+                    SELECT
+                        job_id,
+                        build_ts,
+                        CASE
+                            WHEN is_failed = 1 THEN 'failed'
+                            WHEN is_passed = 1 THEN 'passed'
+                            ELSE 'skipped'
+                        END AS outcome
+                    FROM combined
+                    {timeline_extra}
+                ),
+                latest_pass AS (
+                    SELECT COALESCE(build_ts, '') AS ts, job_id
+                    FROM timeline
+                    WHERE outcome = 'passed'
+                    ORDER BY COALESCE(build_ts, '') DESC, job_id DESC
+                    LIMIT 1
+                )
+                SELECT COUNT(*)
+                FROM timeline t
+                WHERE t.outcome = 'failed'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM latest_pass lp
+                      WHERE (COALESCE(t.build_ts, ''), t.job_id) < (lp.ts, lp.job_id)
+                  )""",
+            streak_params,
+        )
+        consecutive_failures = (await cursor.fetchone())[0]
+
+    return {
+        "failures": failures,
+        "te_passes": te_passes,
+        "skipped": skipped,
+        "te_build_count": te_build_count,
+        "fh_failures": fh_failures,
+        "fh_only_failures": fh_only_failures,
+        "legacy_passes": legacy_passes,
+        "consecutive_failures": consecutive_failures,
+        "first_seen": first_seen,
+        "last_seen": last_seen,
+    }
 
 
 def _with_skipped_note(base_note: str, skipped: int) -> str:
@@ -7287,46 +7425,21 @@ async def get_test_history(
             job_filter += " AND fh.job_id != ?"
             params.append(exclude_job_id)
 
-        (
-            fh_failures,
-            fh_first_seen,
-            fh_last_seen,
-            last_classification,
-        ) = await _get_failure_stats(db, job_filter, params)
-        te_runs = await _get_test_entry_runs(
-            db, test_name, job_name=job_name, exclude_job_id=exclude_job_id
+        summary = await _get_test_history_summary(
+            db, test_name, job_name, exclude_job_id, job_filter, params
         )
+        failures = summary["failures"]
+        te_passes = summary["te_passes"]
+        skipped = summary["skipped"]
+        te_build_count = summary["te_build_count"]
+        fh_failures = summary["fh_failures"]
+        fh_only_failures = summary["fh_only_failures"]
+        legacy_passes = summary["legacy_passes"]
+        consecutive_failures = summary["consecutive_failures"]
+        first_seen = summary["first_seen"]
+        last_seen = summary["last_seen"]
 
-        fh_build_times: dict[str, str] = {}
-        if fh_failures > 0:
-            cursor = await db.execute(
-                f"SELECT fh.job_id, MAX(fh.analyzed_at) AS analyzed_at"
-                f" FROM failure_history fh WHERE fh.test_name = ?{job_filter}"
-                f" GROUP BY fh.job_id",
-                params,
-            )
-            fh_build_times = {
-                row["job_id"]: (row["analyzed_at"] or "")
-                for row in await cursor.fetchall()
-            }
-
-        fh_job_ids = set(fh_build_times.keys())
-        te_failed_ids = {r["job_id"] for r in te_runs if r["outcome"] == "failed"}
-        te_passed_ids = {
-            r["job_id"]
-            for r in te_runs
-            if r["outcome"] == "passed" and r["job_id"] not in fh_job_ids
-        }
-        te_skipped_ids = {
-            r["job_id"]
-            for r in te_runs
-            if r["outcome"] == "skipped" and r["job_id"] not in fh_job_ids
-        }
-        failed_ids = fh_job_ids | te_failed_ids
-        failures = len(failed_ids)
-        skipped = len(te_skipped_ids)
-
-        if failures == 0 and not te_passed_ids and skipped == 0:
+        if failures == 0 and te_passes == 0 and skipped == 0:
             return {
                 "test_name": test_name,
                 "total_runs": 0,
@@ -7344,36 +7457,28 @@ async def get_test_history(
                 "note": "No failure or pass records found for this test.",
             }
 
-        timestamps = [
-            ts
-            for ts in (
-                fh_first_seen,
-                fh_last_seen,
-                *(r["analyzed_at"] for r in te_runs),
-            )
-            if ts
-        ]
-        first_seen = min(timestamps) if timestamps else None
-        last_seen = max(timestamps) if timestamps else None
-
         if failures == 0:
             comments = await _get_related_comments(db, test_name, set(), exclude_job_id)
-            passes_only = len(te_passed_ids)
-            if passes_only > 0:
-                note = _with_skipped_note(
-                    "No failures recorded; pass history from recorded test runs.",
-                    skipped,
+            if te_passes > 0:
+                passes_total = te_passes + legacy_passes
+                base_note = (
+                    "No failures recorded; pass history combines recorded test runs"
+                    " with estimated passes from legacy builds without test entries."
+                    if legacy_passes > 0
+                    else "No failures recorded; pass history from recorded test runs."
                 )
+                note = _with_skipped_note(base_note, skipped)
             else:
+                passes_total = 0
                 note = (
                     f"No pass or fail records found for this test"
                     f" ({skipped} skipped run(s) recorded)."
                 )
             return {
                 "test_name": test_name,
-                "total_runs": passes_only,
+                "total_runs": passes_total,
                 "failures": 0,
-                "passes": passes_only,
+                "passes": passes_total,
                 "skipped": skipped,
                 "failure_rate": 0.0,
                 "first_seen": first_seen,
@@ -7386,6 +7491,11 @@ async def get_test_history(
                 "note": note,
             }
 
+        last_classification = (
+            await _get_last_classification(db, job_filter, params)
+            if fh_failures > 0
+            else ""
+        )
         classifications = (
             await _get_classification_breakdown(db, job_filter, params)
             if fh_failures > 0
@@ -7405,9 +7515,10 @@ async def get_test_history(
                             AND til.child_job_name = fh.child_job_name
                             AND til.child_build_number = fh.child_build_number) AS tracked_urls
                     FROM failure_history fh
+                    {_FH_COMPLETED_JOIN}
                     {_TC_LATEST_JOIN}
-                    WHERE fh.test_name = ?{job_filter}
-                    ORDER BY fh.analyzed_at DESC, fh.id DESC LIMIT ?""",
+                    WHERE fh.test_name = ? AND {_FH_COMPLETED_PRED}{job_filter}
+                    ORDER BY COALESCE(r.created_at, fh.analyzed_at) DESC, fh.id DESC LIMIT ?""",
                 [*params, limit],
             )
             recent_runs = [dict(row) for row in await cursor.fetchall()]
@@ -7423,74 +7534,19 @@ async def get_test_history(
                     )
                     run["tracked_urls"] = ", ".join(clean_urls) or None
 
-        # True consecutive failure streak when test_entries exist; fallback to
-        # legacy failure_history row count for pre-test_entries databases.
-        if te_runs:
-            timeline: dict[str, tuple[str, str]] = {}
-            for run in te_runs:
-                jid = run["job_id"]
-                ts = run["analyzed_at"] or ""
-                if jid in failed_ids:
-                    outcome = "failed"
-                elif jid in te_passed_ids:
-                    outcome = "passed"
-                else:
-                    outcome = "skipped"
-                timeline[jid] = (ts, outcome)
-            for jid, fh_ts in fh_build_times.items():
-                prev_ts = timeline[jid][0] if jid in timeline else ""
-                timeline[jid] = (max(prev_ts, fh_ts), "failed")
-
-            ordered_builds = sorted(
-                timeline.items(),
-                key=lambda item: (item[1][0], item[0]),
-                reverse=True,
-            )
-            consecutive_failures = 0
-            for _jid, (_ts, outcome) in ordered_builds:
-                if outcome == "skipped":
-                    continue
-                if outcome == "failed":
-                    consecutive_failures += 1
-                else:
-                    break
-        else:
-            cursor = await db.execute(
-                f"SELECT COUNT(*) FROM failure_history fh WHERE fh.test_name = ?{job_filter}",
-                params,
-            )
-            consecutive_failures = (await cursor.fetchone())[0]
-
-        # Estimate passes only for legacy completed builds lacking test_entries
-        # so modern builds counted from test_entries are never inflated or
-        # double-counted.
-        legacy_passes = 0
-        if job_name:
-            legacy_builds = await _count_completed_builds_for_job(
-                db, job_name, exclude_job_id, legacy_only=True
-            )
-            if legacy_builds > 0:
-                cursor = await db.execute(
-                    f"SELECT COUNT(DISTINCT fh.job_id)"
-                    f" FROM failure_history fh"
-                    f" JOIN results r ON r.job_id = fh.job_id"
-                    f" WHERE r.status = 'completed' AND fh.test_name = ?{job_filter}"
-                    f" AND {_no_test_entries_predicate('fh.job_id')}",
-                    params,
-                )
-                legacy_failures = (await cursor.fetchone())[0]
-                legacy_passes = max(0, legacy_builds - legacy_failures)
-
         passes: int | None
         failure_rate: float | None
-        if te_runs or job_name:
-            passes = len(te_passed_ids) + legacy_passes
-            total_runs = failures + passes
-            failure_rate = round(failures / total_runs, 4) if total_runs > 0 else 0.0
-        else:
+        if not job_name and fh_only_failures > 0:
+            # Legacy failure-only builds have unknown pass counts without
+            # job_name; avoid computing a mismatched rate that combines legacy
+            # failures with modern test_entries passes only.
             total_runs = failures
             passes = None
             failure_rate = None
+        else:
+            passes = te_passes + legacy_passes
+            total_runs = failures + passes
+            failure_rate = round(failures / total_runs, 4) if total_runs > 0 else 0.0
 
         # Collect every signature hash for comment lookup -- both columns, so a
         # comment filed under the anchor of a pre-v2 run is still found by a
@@ -7504,20 +7560,24 @@ async def get_test_history(
     logger.debug(
         f"get_test_history: test_name={test_name}, failures={failures}, passes={passes}, skipped={skipped}, recent_runs={len(recent_runs)}"
     )
-    if te_runs and legacy_passes == 0:
+    if passes is None:
+        base_note = (
+            "Pass/fail stats unavailable without job_name — history includes"
+            " legacy failure records without test_entries; pass job_name to"
+            " include legacy build estimates."
+            if te_build_count > 0
+            else "Pass/fail stats unavailable without job_name —"
+            " failure_history only records failures."
+        )
+    elif te_build_count > 0 and legacy_passes == 0:
         base_note = "Pass/fail stats from recorded test runs."
-    elif te_runs and legacy_passes > 0:
+    elif te_build_count > 0 and legacy_passes > 0:
         base_note = (
             "Pass/fail stats combine recorded test runs with estimated passes"
             " from legacy builds without test entries."
         )
-    elif passes is not None:
-        base_note = "Pass count is estimated from total analyzed builds minus recorded failures."
     else:
-        base_note = (
-            "Pass/fail stats unavailable without job_name —"
-            " failure_history only records failures."
-        )
+        base_note = "Pass count is estimated from total analyzed builds minus recorded failures."
     note = _with_skipped_note(base_note, skipped)
     return {
         "test_name": test_name,
