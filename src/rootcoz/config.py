@@ -73,6 +73,10 @@ RESULTS_RETENTION_DAYS_MAX = 36500
 SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = 999_999
 SIDECAR_TRANSCRIPTS_MAX_SIZE_MB = 999_999_999
 
+# Upper bound for ``max_concurrent_graft_builds`` (shared with ``engine/graft.py``
+# so per-job worker pools can wake queued repos when the limit is raised live).
+MAX_CONCURRENT_GRAFT_BUILDS_CEILING = 16
+
 
 def _split_outside_brackets(raw: str) -> list[str]:
     """Split string on commas that are not inside square brackets."""
@@ -677,7 +681,7 @@ class Settings(BaseSettings):
     max_concurrent_graft_builds: int = Field(
         default=4,
         ge=1,
-        le=16,
+        le=MAX_CONCURRENT_GRAFT_BUILDS_CEILING,
         description=(
             "Maximum number of code-graph builds running at once across "
             "the whole server."

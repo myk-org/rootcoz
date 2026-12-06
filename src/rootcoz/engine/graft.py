@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -39,6 +40,8 @@ MAX_GRAPH_LOCK_SECONDS = 600
 _BUILD_SLOT_POLL_SECONDS = 1.0
 _build_cond = threading.Condition()
 _active_builds = 0
+_build_waiters: list[tuple[int, int]] = []
+_build_waiter_seq = 0
 FAILED_RETRY_SECONDS = 300
 #: Longer backoff for deterministic per-repo refusals (failed builds/scans and
 #: workspace-budget skips) while ``HEAD`` has not changed: avoids retrying an
@@ -140,44 +143,71 @@ def graph_lock_seconds() -> float:
 
 
 def _acquire_build_slot(deadline: float | None) -> None:
-    """Wait for a process-wide code-graph build slot, respecting *deadline*."""
-    global _active_builds
+    """Wait for a process-wide code-graph build slot, respecting *deadline*.
+
+    Waiters are admitted in priority-FIFO order: callers with a bounded
+    ``deadline`` (interactive chat indexing) take precedence over queued
+    unbounded analysis builds so an analysis backlog cannot starve chats out
+    of code-graph tools, while peers of the same class are served FIFO.
+    """
+    global _active_builds, _build_waiter_seq
     wait_start: float | None = None
+    ticket: tuple[int, int] | None = None
     with _build_cond:
-        while True:
-            now = time.monotonic()
-            if deadline is not None and now >= deadline:
-                if wait_start is not None:
-                    logger.info(
-                        "Code-graph build skipped: caller deadline expired while "
-                        "waiting for a build slot (waited=%.2fs; trail build not started)",
-                        now - wait_start,
-                    )
-                raise TimeoutError("graph deadline")
-            limit = max(1, max_concurrent_graft_builds())
-            if _active_builds < limit:
-                _active_builds += 1
-                if wait_start is not None:
+        try:
+            while True:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    if wait_start is not None:
+                        logger.info(
+                            "Code-graph build skipped: caller deadline expired while "
+                            "waiting for a build slot (waited=%.2fs; trail build not started)",
+                            now - wait_start,
+                        )
+                    raise TimeoutError("graph deadline")
+                limit = max(1, max_concurrent_graft_builds())
+                if ticket is None:
+                    if _active_builds < limit and not _build_waiters:
+                        _active_builds += 1
+                        return
+                    _build_waiter_seq += 1
+                    ticket = (0 if deadline is not None else 1, _build_waiter_seq)
+                    bisect.insort(_build_waiters, ticket)
+                if _active_builds < limit and _build_waiters[0] == ticket:
+                    _build_waiters.pop(0)
+                    ticket = None
+                    _active_builds += 1
+                    if _active_builds < limit and _build_waiters:
+                        _build_cond.notify_all()
+                    if wait_start is not None:
+                        logger.debug(
+                            "Code-graph build acquired slot after %.2fs (active=%d, limit=%d)",
+                            now - wait_start,
+                            _active_builds,
+                            limit,
+                        )
+                    return
+                if wait_start is None:
+                    wait_start = now
                     logger.debug(
-                        "Code-graph build acquired slot after %.2fs (active=%d, limit=%d)",
-                        now - wait_start,
+                        "Code-graph build waiting for slot (active=%d, limit=%d)",
                         _active_builds,
                         limit,
                     )
-                return
-            if wait_start is None:
-                wait_start = now
-                logger.debug(
-                    "Code-graph build waiting for slot (active=%d, limit=%d)",
-                    _active_builds,
-                    limit,
+                wait_s = (
+                    _BUILD_SLOT_POLL_SECONDS
+                    if deadline is None
+                    else min(deadline - now, _BUILD_SLOT_POLL_SECONDS)
                 )
-            wait_s = (
-                _BUILD_SLOT_POLL_SECONDS
-                if deadline is None
-                else min(deadline - now, _BUILD_SLOT_POLL_SECONDS)
-            )
-            _build_cond.wait(timeout=wait_s)
+                _build_cond.wait(timeout=wait_s)
+        finally:
+            if ticket is not None:
+                try:
+                    _build_waiters.remove(ticket)
+                except ValueError:
+                    pass
+                if _build_waiters:
+                    _build_cond.notify_all()
 
 
 def _release_build_slot() -> None:
@@ -1072,13 +1102,22 @@ def index_repositories(
         with gate:
             reservations.pop(destination, None)
 
-    # Analysis waits for this before its first AI call, so the width matters,
-    # while the process-wide build slot gate bounds total concurrent trail
-    # processes across all jobs.
+    # Size the per-job executor up to the setting ceiling rather than the
+    # current limit so all repositories can reach ``_build_slot`` and benefit
+    # immediately if an admin raises ``max_concurrent_graft_builds`` mid-job,
+    # while ``_build_slot`` enforces the exact process-wide trail concurrency.
+    from rootcoz.config import MAX_CONCURRENT_GRAFT_BUILDS_CEILING
+
     with workspace_lock(workspace, deadline=deadline):
         if not cloned_repos:
             return {}
-        workers = max(1, min(len(cloned_repos), max_concurrent_graft_builds()))
+        workers = max(
+            1,
+            min(
+                len(cloned_repos),
+                max(MAX_CONCURRENT_GRAFT_BUILDS_CEILING, max_concurrent_graft_builds()),
+            ),
+        )
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 name: pool.submit(
