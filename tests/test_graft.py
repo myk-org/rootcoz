@@ -1360,3 +1360,231 @@ def test_repo_head_ignores_inherited_git_dir_and_symlinks_and_budget_withheld_va
     (real_repo / "a.py").write_text("x = 2\n")
     _commit(real_repo, "c2")
     assert session_tools._budget_withheld(workspace, {"repo": real_repo}) == {}
+
+
+def test_compact_freshness_valid_and_edge_cases() -> None:
+    """Compaction keeps only strict verdict and counts, with lazy pending and optional context."""
+    dirty = {
+        "graph": {
+            "ok": False,
+            "missing": False,
+            "nodes": 100,
+            "added": ["a.py", "b.py"],
+            "removed": ["c.py"],
+            "changed": ["d.py", "e.py", "f.py"],
+            "stale": ["g.py"],
+            "pending": 4,
+            # Must not be inspected when ``pending`` is already an int.
+            "pendingIds": "ignored-because-pending-present",
+        },
+        "context": {
+            "ok": True,
+            "missing": False,
+            "contentDrift": ["h.py"],
+            "removed": ["i.py", "j.py"],
+            "coverage": ["k.py"],
+            "indexDrift": ["l.py", "m.py", "n.py"],
+        },
+    }
+    assert graft._compact_freshness(dirty) == {
+        "fresh": False,
+        "graph": {
+            "ok": False,
+            "missing": False,
+            "nodes": 100,
+            "added": 2,
+            "removed": 1,
+            "changed": 3,
+            "stale": 1,
+            "pending": 4,
+        },
+        "context": {
+            "ok": True,
+            "missing": False,
+            "content_drift": 1,
+            "removed": 2,
+            "coverage": 1,
+            "index_drift": 3,
+        },
+    }
+
+    # Omitted ``context`` is omitted from output; ``pending`` falls back to ``pendingIds``.
+    no_context = {
+        "graph": {
+            "ok": True,
+            "missing": False,
+            "nodes": None,
+            "added": None,
+            "pendingIds": ["a.py#f", "b.py#g"],
+        }
+    }
+    compact_no_ctx = graft._compact_freshness(no_context)
+    assert "context" not in compact_no_ctx
+    assert compact_no_ctx == {
+        "fresh": True,
+        "graph": {
+            "ok": True,
+            "missing": False,
+            "nodes": 0,
+            "added": 0,
+            "removed": 0,
+            "changed": 0,
+            "stale": 0,
+            "pending": 2,
+        },
+    }
+
+    # ``ok=True`` with ``missing=True`` is not fresh; absent ``pending`` and ``pendingIds`` -> 0.
+    missing_graph = {"graph": {"ok": True, "missing": True}}
+    assert graft._compact_freshness(missing_graph)["fresh"] is False
+    assert graft._compact_freshness(missing_graph)["graph"]["pending"] == 0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        "not-a-dict",
+        {},
+        {"graph": None},
+        {"graph": []},
+        {"graph": {"missing": False}},
+        {"graph": {"ok": True}},
+        {"graph": {"ok": "false", "missing": False}},
+        {"graph": {"ok": 1, "missing": False}},
+        {"graph": {"ok": True, "missing": "false"}},
+        {"graph": {"ok": True, "missing": 0}},
+        {"graph": {"ok": True, "missing": False, "nodes": True}},
+        {"graph": {"ok": True, "missing": False, "nodes": -1}},
+        {"graph": {"ok": True, "missing": False, "nodes": 1.5}},
+        {"graph": {"ok": True, "missing": False, "nodes": "5"}},
+        {"graph": {"ok": True, "missing": False, "nodes": []}},
+        {"graph": {"ok": True, "missing": False, "pending": False}},
+        {"graph": {"ok": True, "missing": False, "pending": -1}},
+        {"graph": {"ok": True, "missing": False, "pending": []}},
+        {"graph": {"ok": True, "missing": False, "added": True}},
+        {"graph": {"ok": True, "missing": False, "added": -1}},
+        {"graph": {"ok": True, "missing": False, "added": "2"}},
+        {"graph": {"ok": True, "missing": False, "pendingIds": "bad"}},
+        {"graph": {"ok": True, "missing": False, "pendingIds": True}},
+        {"graph": {"ok": True, "missing": False, "pendingIds": -1}},
+        {"graph": {"ok": True, "missing": False}, "context": None},
+        {"graph": {"ok": True, "missing": False}, "context": []},
+        {"graph": {"ok": True, "missing": False}, "context": {"ok": True}},
+        {
+            "graph": {"ok": True, "missing": False},
+            "context": {"ok": "false", "missing": False},
+        },
+        {
+            "graph": {"ok": True, "missing": False},
+            "context": {"ok": True, "missing": 1},
+        },
+    ],
+)
+def test_compact_freshness_rejects_invalid_payloads(payload) -> None:
+    with pytest.raises(ValueError, match="invalid freshness payload"):
+        graft._compact_freshness(payload)
+
+
+def test_check_freshness_large_payload_and_output_limits(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """check_freshness accepts >1 MiB raw output, fails closed >16 MiB, and keeps 1 MiB for other tools."""
+    workspace = tmp_path / "workspace"
+    repo = workspace / "code"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    (repo / "a.py").write_text("def alpha():\n    return 1\n")
+
+    seen_limits: list[tuple[str, int | None]] = []
+    next_stdout = {"value": "{}"}
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        if "build" in argv and "--check" not in argv:
+            (graft._root(workspace) / "code" / "graph").mkdir(
+                parents=True, exist_ok=True
+            )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        tool_flag = "check_freshness" if "--check" in argv else argv[3]
+        seen_limits.append((tool_flag, max_output))
+        return subprocess.CompletedProcess(argv, 0, next_stdout["value"], "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+    assert (
+        graft.index_repositories(workspace, {"code": repo})["code"]["status"]
+        == "indexed"
+    )
+
+    # 1. >1 MiB freshness payload succeeds and compacts without logging paths.
+    sample_symbol = "pkg/internal/sample_symbol_name.py#Func"
+    big_ids = [f"{sample_symbol}_{i:05d}" for i in range(25_000)]
+    big_payload = json.dumps(
+        {
+            "graph": {
+                "ok": True,
+                "missing": False,
+                "nodes": len(big_ids),
+                "added": [],
+                "removed": [],
+                "changed": [],
+                "stale": [],
+                "pending": len(big_ids),
+                "pendingIds": big_ids,
+            }
+        }
+    )
+    raw_bytes = len(big_payload.encode("utf-8"))
+    assert raw_bytes > graft.MAX_OUTPUT
+    assert raw_bytes < graft._FRESHNESS_MAX_OUTPUT
+    next_stdout["value"] = big_payload
+
+    with capture_main_logs(caplog, logging.DEBUG, logger=graft.logger):
+        res = graft.query_repo(workspace, "code", "check_freshness", {})
+
+    assert res == {
+        "status": "ok",
+        "result": {
+            "fresh": True,
+            "graph": {
+                "ok": True,
+                "missing": False,
+                "nodes": 25_000,
+                "added": 0,
+                "removed": 0,
+                "changed": 0,
+                "stale": 0,
+                "pending": 25_000,
+            },
+        },
+    }
+    assert seen_limits[-1] == ("check_freshness", graft._FRESHNESS_MAX_OUTPUT)
+    assert any(
+        f"Compacted check_freshness payload ({raw_bytes} raw bytes)" in rec.message
+        for rec in caplog.records
+    )
+    assert all(sample_symbol not in rec.message for rec in caplog.records)
+
+    # 2. >16 MiB freshness payload fails closed with truncated=True.
+    oversized_freshness = (
+        '{"graph":{"ok":true,"missing":false,"nodes":1,"pendingIds":["'
+        + ("x" * (graft._FRESHNESS_MAX_OUTPUT + 64))
+        + '"]}}'
+    )
+    next_stdout["value"] = oversized_freshness
+    assert graft.query_repo(workspace, "code", "check_freshness", {}) == {
+        "status": "failed",
+        "reason": "_Limit",
+        "truncated": True,
+    }
+
+    # 3. Non-freshness query keeps the 1 MiB MAX_OUTPUT cap.
+    next_stdout["value"] = json.dumps(
+        {"hits": [{"file": "a.py", "pad": "y" * graft.MAX_OUTPUT}]}
+    )
+    assert graft.query_repo(workspace, "code", "find_code", {"query": "alpha"}) == {
+        "status": "failed",
+        "reason": "_Limit",
+        "truncated": True,
+    }
+    assert seen_limits[-1] == ("ask", graft.MAX_OUTPUT)

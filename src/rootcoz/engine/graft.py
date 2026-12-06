@@ -49,6 +49,7 @@ UNCHANGED_HEAD_RETRY_SECONDS = 24 * 3600
 HEAD_TIMEOUT_SECONDS = 2.0
 QUERY_SECONDS = 45
 MAX_OUTPUT = 1024 * 1024
+_FRESHNESS_MAX_OUTPUT = 16 * MAX_OUTPUT
 
 #: Vendored, dependency, cache, and build-output directories skipped before
 #: hashing and snapshotting. Aligns with ``@trailhq/trail-code``'s own
@@ -1128,6 +1129,65 @@ def _validate_paths(
     return value
 
 
+def _require_bool(section: dict[str, Any], key: str) -> bool:
+    value = section.get(key)
+    if type(value) is not bool:
+        raise ValueError("invalid freshness payload")
+    return value
+
+
+def _item_count(value: Any, *, accept_list: bool = True) -> int:
+    if value is None:
+        return 0
+    if accept_list and isinstance(value, list):
+        return len(value)
+    if type(value) is int and value >= 0:
+        return value
+    raise ValueError("invalid freshness payload")
+
+
+def _compact_freshness(raw: Any) -> dict[str, Any]:
+    """Reduce ``trail build --check --json`` output to a fixed-size verdict and counts."""
+    if not isinstance(raw, dict):
+        raise ValueError("invalid freshness payload")  # noqa: TRY004
+    graph = raw.get("graph")
+    if not isinstance(graph, dict):
+        raise ValueError("invalid freshness payload")  # noqa: TRY004
+    graph_ok = _require_bool(graph, "ok")
+    graph_missing = _require_bool(graph, "missing")
+    pending = (
+        _item_count(graph["pending"], accept_list=False)
+        if graph.get("pending") is not None
+        else _item_count(graph.get("pendingIds"))
+    )
+    summary: dict[str, Any] = {
+        "fresh": graph_ok and not graph_missing,
+        "graph": {
+            "ok": graph_ok,
+            "missing": graph_missing,
+            "nodes": _item_count(graph.get("nodes"), accept_list=False),
+            "added": _item_count(graph.get("added")),
+            "removed": _item_count(graph.get("removed")),
+            "changed": _item_count(graph.get("changed")),
+            "stale": _item_count(graph.get("stale")),
+            "pending": pending,
+        },
+    }
+    if "context" in raw:
+        ctx = raw["context"]
+        if not isinstance(ctx, dict):
+            raise ValueError("invalid freshness payload")
+        summary["context"] = {
+            "ok": _require_bool(ctx, "ok"),
+            "missing": _require_bool(ctx, "missing"),
+            "content_drift": _item_count(ctx.get("contentDrift")),
+            "removed": _item_count(ctx.get("removed")),
+            "coverage": _item_count(ctx.get("coverage")),
+            "index_drift": _item_count(ctx.get("indexDrift")),
+        }
+    return summary
+
+
 def query_repo(
     workspace: Path,
     scope: str,
@@ -1238,6 +1298,9 @@ def _query_locked(
                 or params[key].startswith("-")
             ):
                 raise ValueError("invalid query")
+        output_limit = (
+            _FRESHNESS_MAX_OUTPUT if tool == "check_freshness" else MAX_OUTPUT
+        )
         output = _run(
             [
                 TRAIL,
@@ -1249,13 +1312,18 @@ def _query_locked(
             ],
             cwd=snapshot,
             timeout=_remaining(deadline),
+            max_output=output_limit,
         ).stdout
-        if len(output.encode()) > MAX_OUTPUT:
+        raw_bytes = len(output.encode())
+        if raw_bytes > output_limit:
             raise _Limit("query output limit")
         _remaining(deadline)
-        data = _validate_paths(
-            json.loads(output), snapshot, repo, set(manifest), deadline
-        )
+        parsed = json.loads(output)
+        if tool == "check_freshness":
+            data = _compact_freshness(parsed)
+            logger.debug("Compacted check_freshness payload (%d raw bytes)", raw_bytes)
+        else:
+            data = _validate_paths(parsed, snapshot, repo, set(manifest), deadline)
         if _disk_size(destination, deadline, limit=None) > max_workspace_graph_bytes():
             raise _Limit("workspace graph budget")
         if _sources(repo, deadline) != manifest:

@@ -627,3 +627,93 @@ def test_reject_unregistered_roots_and_listener_failure(
     (ws / "repo").mkdir()
     assert register_workspace(ws, {"repo": ws / "repo"}) == []
     unregister_workspace(ws)
+
+
+def test_check_freshness_large_payload_returns_200_compact(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Large >64 KiB and >1 MiB raw freshness responses return HTTP 200 compact summaries."""
+    import subprocess
+
+    from rootcoz.engine import graft
+
+    ws = tmp_path / "work"
+    repo = ws / "source"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "app.py").write_text("def run():\n    return 1\n")
+
+    raw_stdout = {"value": ""}
+
+    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+        if "build" in argv and "--check" not in argv:
+            (graft._root(ws) / "source" / "graph").mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, raw_stdout["value"], "")
+
+    monkeypatch.setattr(graft, "_run", fake_run)
+    assert (
+        graft.index_repositories(ws, {"source": repo})["source"]["status"] == "indexed"
+    )
+
+    tools = register_workspace(ws, {"source": repo})
+    freshness_tool = next(t for t in tools if t["name"] == "graft_check_freshness")
+    assert (
+        "Compact freshness verdict and change counts" in freshness_tool["description"]
+    )
+    url = freshness_tool["http"]["url"]
+    token = freshness_tool["http"]["headers"]["Authorization"]
+
+    try:
+        for count, min_bytes in (
+            (3_000, graft_http._MAX_RESULT),
+            (35_000, graft.MAX_OUTPUT),
+        ):
+            pending_ids = [f"pkg/mod_{i:05d}.py#Symbol_{i:05d}" for i in range(count)]
+            raw_json = json.dumps(
+                {
+                    "graph": {
+                        "ok": True,
+                        "missing": False,
+                        "nodes": count,
+                        "added": [],
+                        "removed": [],
+                        "changed": [],
+                        "stale": [],
+                        "pending": count,
+                        "pendingIds": pending_ids,
+                    }
+                }
+            )
+            assert len(raw_json.encode("utf-8")) > min_bytes
+            raw_stdout["value"] = raw_json
+
+            req = Request(
+                url,
+                json.dumps({"repo": "source"}).encode(),
+                {"Authorization": token},
+                method="POST",
+            )
+            with urlopen(req, timeout=5) as response:
+                assert response.status == 200
+                body_bytes = response.read()
+            assert len(body_bytes) < graft_http._MAX_RESULT
+            assert b"pendingIds" not in body_bytes
+            assert json.loads(body_bytes) == {
+                "status": "ok",
+                "result": {
+                    "fresh": True,
+                    "graph": {
+                        "ok": True,
+                        "missing": False,
+                        "nodes": count,
+                        "added": 0,
+                        "removed": 0,
+                        "changed": 0,
+                        "stale": 0,
+                        "pending": count,
+                    },
+                },
+            }
+    finally:
+        unregister_workspace(ws)
