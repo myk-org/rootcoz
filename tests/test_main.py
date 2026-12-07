@@ -2327,7 +2327,11 @@ class TestRawJobNaming:
             ),
         ):
             asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
-        stored = test_client.get(f"/results/{job_id}").json()["result"]
+        res1 = test_client.get(f"/results/{job_id}").json()
+        assert res1["status"] == "failed"
+        stored = res1["result"]
+        assert stored["error"] == "invalid settings"
+        assert "summary" not in stored
         assert stored["job_name"] == "my-raw-job"
         assert stored["display_name"] == "Custom Raw Display"
 
@@ -2345,7 +2349,11 @@ class TestRawJobNaming:
             side_effect=RuntimeError("fetch failed"),
         ):
             asyncio.run(_process_ci_source_analysis(**mock_process2.await_args.kwargs))
-        stored2 = test_client.get(f"/results/{job_id2}").json()["result"]
+        res2 = test_client.get(f"/results/{job_id2}").json()
+        assert res2["status"] == "failed"
+        stored2 = res2["result"]
+        assert stored2["error"] == stored2["summary"]
+        assert stored2["error"]
         assert stored2["job_name"] == "my-raw-job"
         assert stored2["display_name"] == "Custom Raw Display"
 

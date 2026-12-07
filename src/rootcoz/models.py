@@ -1125,7 +1125,7 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
         description=(
             "Job name (required for type=jenkins; optional for type=file, "
             "overrides JUnit <testsuite name>; optional for type=raw, "
-            "defaults to raw-analysis-<id>)"
+            "falling back to name or raw-analysis-<id> when omitted)"
         ),
     )
     build_number: int | None = Field(
