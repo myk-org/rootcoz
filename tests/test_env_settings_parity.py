@@ -2471,6 +2471,12 @@ def test_jira_visible_when_is_emitted_only_where_declared(client):
             "key": "jira_auth_mode",
             "in": modes,
         }, key
+    for key, modes in _GREENWAVE_VISIBLE_WHEN.items():
+        assert by_key[key]["visible_when"] == {
+            "key": "greenwave_auth_mode",
+            "in": modes,
+        }, key
+    assert _GREENWAVE_ALWAYS_VISIBLE <= set(by_key)
     # Most settings carry no such key at all — never a null to render.
     declared = set(_JIRA_VISIBLE_WHEN) | set(_GREENWAVE_VISIBLE_WHEN)
     for key, item in by_key.items():
