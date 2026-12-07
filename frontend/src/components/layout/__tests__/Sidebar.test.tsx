@@ -155,13 +155,53 @@ describe('Sidebar', () => {
     for (const role of ['viewer', 'reviewer', 'operator', 'admin']) {
       mockAuth.role = role
       mockAuth.isAdmin = role === 'admin'
-      const { unmount } = renderSidebar()
+      const { container, unmount } = renderSidebar()
       expect(screen.getByText('Dashboard')).toBeDefined()
       expect(screen.getByText('History')).toBeDefined()
-      const usageLink = screen.getByText('Usage').closest('a')
-      expect(usageLink?.getAttribute('href')).toBe('/usage')
+      const userUsageLink = screen.getByRole('link', { name: 'My Usage' })
+      expect(userUsageLink.getAttribute('href')).toBe('/usage')
+      expect(userUsageLink.textContent).toBe('Usage')
+      const adminUsageLink = container.querySelector('a[href="/admin/token-usage"]')
+      if (role === 'admin') {
+        const adminGroup = screen.getByRole('group', { name: 'Administration' })
+        expect(within(adminGroup).getByText('Admin')).toBeDefined()
+        const adminLink = within(adminGroup).getByRole('link', { name: 'Admin Usage' })
+        expect(adminLink).toBe(adminUsageLink)
+        expect(adminLink.textContent).toBe('Usage')
+      } else {
+        expect(screen.queryByRole('group', { name: 'Administration' })).toBeNull()
+        expect(adminUsageLink).toBeNull()
+      }
+      expect(screen.getAllByText('Usage')).toHaveLength(role === 'admin' ? 2 : 1)
       unmount()
     }
+  })
+
+  it('uses distinct tooltips for personal and admin Usage links when collapsed', async () => {
+    localStorage.setItem('rootcoz_sidebar_collapsed', 'true')
+    mockAuth.isAdmin = true
+    mockAuth.role = 'admin'
+    renderSidebar()
+
+    const userUsageLink = screen.getByRole('link', { name: 'My Usage' })
+    const adminUsageLink = screen.getByRole('link', { name: 'Admin Usage' })
+    expect(userUsageLink.getAttribute('href')).toBe('/usage')
+    expect(adminUsageLink.getAttribute('href')).toBe('/admin/token-usage')
+
+    await userEvent.hover(userUsageLink)
+    await waitFor(() => {
+      expect(screen.getByRole('tooltip')).toHaveTextContent('My Usage')
+    })
+
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => {
+      expect(screen.queryByRole('tooltip')).toBeNull()
+    })
+
+    await userEvent.hover(adminUsageLink)
+    await waitFor(() => {
+      expect(screen.getByRole('tooltip')).toHaveTextContent('Admin Usage')
+    })
   })
 
   it('renders Mentions link for non-viewer users', () => {
@@ -180,10 +220,11 @@ describe('Sidebar', () => {
     mockAuth.isAdmin = true
     mockAuth.canViewReports = true
     mockAuth.role = 'admin'
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.getByText('Reports')).toBeDefined()
     expect(screen.getByText('Users')).toBeDefined()
-    expect(screen.getByText('Tokens')).toBeDefined()
+    expect(container.querySelector('a[href="/admin/token-usage"]')?.textContent).toBe('Usage')
+    expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.getByText('Settings')).toBeDefined()
     expect(screen.getByText('Chat')).toBeDefined()
     expect(screen.getByText('Logs')).toBeDefined()
@@ -195,10 +236,11 @@ describe('Sidebar', () => {
     mockAuth.canViewReports = false
     mockAuth.role = 'admin'
     mockAuth.loading = false
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.getByText('Reports')).toBeDefined()
     expect(screen.getByText('Users')).toBeDefined()
-    expect(screen.getByText('Tokens')).toBeDefined()
+    expect(container.querySelector('a[href="/admin/token-usage"]')?.textContent).toBe('Usage')
+    expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.getByText('Settings')).toBeDefined()
     expect(screen.getByText('Chat')).toBeDefined()
     expect(screen.getByText('Logs')).toBeDefined()
@@ -208,9 +250,10 @@ describe('Sidebar', () => {
     mockAuth.isAdmin = false
     mockAuth.canViewReports = true
     mockAuth.role = 'reviewer'
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.getByText('Reports')).toBeDefined()
     expect(screen.queryByText('Users')).toBeNull()
+    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
     expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.queryByText('Settings')).toBeNull()
     expect(screen.queryByText('Chat')).toBeNull()
@@ -220,9 +263,10 @@ describe('Sidebar', () => {
   it('hides Reports and admin section for non-admin without canViewReports', () => {
     mockAuth.isAdmin = false
     mockAuth.canViewReports = false
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.queryByText('Reports')).toBeNull()
     expect(screen.queryByText('Users')).toBeNull()
+    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
     expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.queryByText('Settings')).toBeNull()
     expect(screen.queryByText('Chat')).toBeNull()
@@ -233,9 +277,10 @@ describe('Sidebar', () => {
     mockAuth.isAdmin = true
     mockAuth.canViewReports = true
     mockAuth.role = 'admin'
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.queryByText('Reports')).toBeNull()
     expect(screen.queryByText('Users')).toBeNull()
+    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
     expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.queryByText('Settings')).toBeNull()
     expect(screen.queryByText('Chat')).toBeNull()
