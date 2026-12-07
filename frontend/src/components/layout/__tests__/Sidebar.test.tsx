@@ -155,11 +155,18 @@ describe('Sidebar', () => {
     for (const role of ['viewer', 'reviewer', 'operator', 'admin']) {
       mockAuth.role = role
       mockAuth.isAdmin = role === 'admin'
-      const { unmount } = renderSidebar()
+      const { container, unmount } = renderSidebar()
       expect(screen.getByText('Dashboard')).toBeDefined()
       expect(screen.getByText('History')).toBeDefined()
-      const usageLink = screen.getByText('Usage').closest('a')
-      expect(usageLink?.getAttribute('href')).toBe('/usage')
+      const userUsageLink = container.querySelector('a[href="/usage"]')
+      expect(userUsageLink?.textContent).toBe('Usage')
+      const adminUsageLink = container.querySelector('a[href="/admin/token-usage"]')
+      if (role === 'admin') {
+        expect(adminUsageLink?.textContent).toBe('Usage')
+      } else {
+        expect(adminUsageLink).toBeNull()
+      }
+      expect(screen.getAllByText('Usage')).toHaveLength(role === 'admin' ? 2 : 1)
       unmount()
     }
   })
@@ -180,10 +187,11 @@ describe('Sidebar', () => {
     mockAuth.isAdmin = true
     mockAuth.canViewReports = true
     mockAuth.role = 'admin'
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.getByText('Reports')).toBeDefined()
     expect(screen.getByText('Users')).toBeDefined()
-    expect(screen.getByText('Tokens')).toBeDefined()
+    expect(container.querySelector('a[href="/admin/token-usage"]')?.textContent).toBe('Usage')
+    expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.getByText('Settings')).toBeDefined()
     expect(screen.getByText('Chat')).toBeDefined()
     expect(screen.getByText('Logs')).toBeDefined()
@@ -195,10 +203,11 @@ describe('Sidebar', () => {
     mockAuth.canViewReports = false
     mockAuth.role = 'admin'
     mockAuth.loading = false
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.getByText('Reports')).toBeDefined()
     expect(screen.getByText('Users')).toBeDefined()
-    expect(screen.getByText('Tokens')).toBeDefined()
+    expect(container.querySelector('a[href="/admin/token-usage"]')?.textContent).toBe('Usage')
+    expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.getByText('Settings')).toBeDefined()
     expect(screen.getByText('Chat')).toBeDefined()
     expect(screen.getByText('Logs')).toBeDefined()
@@ -208,9 +217,10 @@ describe('Sidebar', () => {
     mockAuth.isAdmin = false
     mockAuth.canViewReports = true
     mockAuth.role = 'reviewer'
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.getByText('Reports')).toBeDefined()
     expect(screen.queryByText('Users')).toBeNull()
+    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
     expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.queryByText('Settings')).toBeNull()
     expect(screen.queryByText('Chat')).toBeNull()
@@ -220,9 +230,10 @@ describe('Sidebar', () => {
   it('hides Reports and admin section for non-admin without canViewReports', () => {
     mockAuth.isAdmin = false
     mockAuth.canViewReports = false
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.queryByText('Reports')).toBeNull()
     expect(screen.queryByText('Users')).toBeNull()
+    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
     expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.queryByText('Settings')).toBeNull()
     expect(screen.queryByText('Chat')).toBeNull()
@@ -233,9 +244,10 @@ describe('Sidebar', () => {
     mockAuth.isAdmin = true
     mockAuth.canViewReports = true
     mockAuth.role = 'admin'
-    renderSidebar()
+    const { container } = renderSidebar()
     expect(screen.queryByText('Reports')).toBeNull()
     expect(screen.queryByText('Users')).toBeNull()
+    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
     expect(screen.queryByText('Tokens')).toBeNull()
     expect(screen.queryByText('Settings')).toBeNull()
     expect(screen.queryByText('Chat')).toBeNull()
