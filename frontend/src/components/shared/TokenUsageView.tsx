@@ -728,7 +728,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="font-display text-xl font-bold text-text-primary">
-              {isAdmin ? 'Token Usage' : 'My Usage'}
+              {isAdmin ? 'Usage' : 'My Usage'}
             </h1>
             <p className="mt-0.5 text-sm text-text-tertiary inline-flex items-center gap-1">
               {isAdmin

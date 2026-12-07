@@ -200,6 +200,9 @@ describe('TokenUsagePage (admin mode)', () => {
       expect(screen.getByText('claude / sonnet')).toBeDefined()
     })
 
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Usage')
+    expect(screen.queryByText('Token Usage')).toBeNull()
+
     const urls = mockApiGet.mock.calls.map(([u]) => String(u))
     expect(urls.some((u) => u.includes('/api/admin/token-usage?') && u.includes('credential_source=server') && u.includes('group_by=model'))).toBe(true)
     expect(urls.some((u) => u.includes('group_by=job') && u.includes('limit=5') && u.includes('credential_source=server'))).toBe(true)
@@ -638,7 +641,7 @@ describe('UserTokenUsagePage (user mode)', () => {
     )
 
     await waitFor(() => {
-      expect(screen.getByText('My Usage')).toBeDefined()
+      expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('My Usage')
       expect(screen.getByText('claude / sonnet')).toBeDefined()
     })
 
