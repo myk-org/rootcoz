@@ -891,8 +891,8 @@ describe('RegisterPage SSO ticket failures and ticket identity', () => {
     ).toBeInTheDocument()
   })
 
-  it('strips URL fragments like #filter= from SSO login ?next= links so client-only filters never reach the server', async () => {
-    renderLogin({
+  it('strips /admin/logs #filter= fragments from SSO ?next= links while preserving report/audit anchors', async () => {
+    const { unmount } = renderLogin({
       pathname: '/login',
       state: { from: { pathname: '/admin/logs', search: '?level=ERROR', hash: '#filter=secret-token' } },
     })
@@ -904,5 +904,16 @@ describe('RegisterPage SSO ticket failures and ticket identity', () => {
     )
     expect(href).not.toContain('secret-token')
     expect(href).not.toContain('filter')
+    unmount()
+
+    // Report comment and child-job anchors must stay intact across SSO sign-in
+    renderLogin({
+      pathname: '/login',
+      state: { from: { pathname: '/results/job-123', search: '', hash: '#comment-42' } },
+    })
+    const reportLink = await screen.findByRole('link', { name: /sign in with google/i })
+    expect(reportLink.getAttribute('href')).toBe(
+      `/api/auth/sso/google/login?next=${encodeURIComponent('/results/job-123#comment-42')}`,
+    )
   })
 })
