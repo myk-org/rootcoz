@@ -8592,8 +8592,71 @@ async def list_dashboard_submitters() -> list[str]:
     return sorted(picked.values(), key=_ascii_fold)
 
 
+async def _load_result_row_in_db(
+    db: aiosqlite.Connection,
+    job_id: str,
+    *,
+    skip_json_if_job_name: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Load denormalized ``job_name`` and leniently parsed ``result_json`` for *job_id*.
+
+    When *skip_json_if_job_name* is True and the denormalized ``job_name`` column
+    is already non-empty, returns ``(job_name, None)`` without decompressing
+    ``result_json``.
+    """
+    cursor = await db.execute(
+        "SELECT job_name, result_json FROM results WHERE job_id = ? LIMIT 1",
+        (job_id,),
+    )
+    row = await cursor.fetchone()
+    if not row:
+        return "", None
+    stored_job_name = row["job_name"] if isinstance(row["job_name"], str) else ""
+    if skip_json_if_job_name and stored_job_name:
+        return stored_job_name, None
+    return stored_job_name, parse_result_json_lenient(row["result_json"], job_id=job_id)
+
+
+def _scoped_result_failures(
+    result_data: dict[str, Any],
+    child_job_name: str,
+    child_build_number: int,
+) -> list[tuple[dict[str, Any], str, int]]:
+    """Return ``(failure, child_job_name, child_build_number)`` entries matching a scope.
+
+    Mirrors :func:`_child_scope_sql` across its three modes:
+    - ``child_job_name`` + ``child_build_number > 0`` -> specific child build.
+    - ``child_job_name`` + ``child_build_number == 0`` -> wildcard (name only, any build).
+    - No ``child_job_name`` -> top-level failures (empty name, build 0).
+    """
+    scoped: list[tuple[dict[str, Any], str, int]] = []
+    for failure, c_job, raw_c_build in _iter_all_failures(result_data):
+        if not isinstance(failure, dict):
+            continue
+        tn = failure.get("test_name")
+        if not isinstance(tn, str) or not tn:
+            continue
+        c_build = _coerce_sqlite_build_number(raw_c_build)
+        if child_job_name and child_build_number > 0:
+            if c_job != child_job_name or c_build != child_build_number:
+                continue
+        elif child_job_name:
+            if c_job != child_job_name:
+                continue
+        else:
+            if c_job != "" or c_build != 0:
+                continue
+        scoped.append((failure, c_job, c_build))
+    return scoped
+
+
 async def get_parent_job_name_for_test(test_name: str, job_id: str = "") -> str:
-    """Look up the parent pipeline job name for a test from failure_history.
+    """Look up the parent pipeline job name for a test from failure_history or results.
+
+    Checks ``failure_history`` first and falls back to ``results`` (preferring the
+    denormalized ``results.job_name`` column before decoding ``result_json``) when
+    no non-empty ``job_name`` exists in ``failure_history`` (e.g. ingest-only
+    ``POST /submit`` jobs or in-progress analyses).
 
     Args:
         test_name: The test name to look up.
@@ -8617,7 +8680,17 @@ async def get_parent_job_name_for_test(test_name: str, job_id: str = "") -> str:
             params = (test_name,)
         cursor = await db.execute(query, params)
         row = await cursor.fetchone()
-        return row[0] if row else ""
+        if row and row[0]:
+            return row[0]
+        if job_id:
+            stored_job_name, parsed = await _load_result_row_in_db(
+                db, job_id, skip_json_if_job_name=True
+            )
+            if stored_job_name:
+                return stored_job_name
+            if isinstance(parsed, dict) and isinstance(parsed.get("job_name"), str):
+                return parsed["job_name"]
+        return ""
 
 
 async def set_test_classification(
@@ -9478,104 +9551,171 @@ async def _override_failure_field(
 
         cursor = await db.execute(sig_query, sig_params)
         row = await cursor.fetchone()
-        error_signature = resolve_signature(row) if row else ""
+        if row is not None:
+            error_signature = resolve_signature(row)
 
-        # Collect all test_names in the signature group BEFORE
-        # the UPDATE so we can read per-test original values.
-        group_where, group_sig_params = signature_match([error_signature])
-        if error_signature and group_where:
-            group_cursor = await db.execute(
-                "SELECT DISTINCT test_name FROM failure_history "
-                f"WHERE job_id = ? AND {group_where}{child_sql}",
-                (job_id, *group_sig_params, *child_params),
-            )
-            group_tests = [r[0] for r in await group_cursor.fetchall()]
-        else:
-            group_tests = [test_name]
+            # Collect all test_names in the signature group BEFORE
+            # the UPDATE so we can read per-test original values.
+            group_where, group_sig_params = signature_match([error_signature])
+            if error_signature and group_where:
+                group_cursor = await db.execute(
+                    "SELECT DISTINCT test_name FROM failure_history "
+                    f"WHERE job_id = ? AND {group_where}{child_sql}",
+                    (job_id, *group_sig_params, *child_params),
+                )
+                group_tests = [r[0] for r in await group_cursor.fetchall()]
+            else:
+                group_tests = [test_name]
 
-        # Read original values per-test BEFORE the UPDATE mutates them.
-        orig_values: dict[str, str] = {}
-        for t in group_tests:
-            orig_cursor = await db.execute(
-                f"SELECT {field} FROM failure_history "
-                f"WHERE job_id = ? AND test_name = ?{child_sql}"
-                " ORDER BY analyzed_at DESC LIMIT 1",
-                [job_id, t, *child_params],
-            )
-            orig_row = await orig_cursor.fetchone()
-            orig_values[t] = orig_row[0] if orig_row and orig_row[0] else ""
+            # Read original values per-test BEFORE the UPDATE mutates them.
+            orig_values: dict[str, str] = {}
+            for t in group_tests:
+                orig_cursor = await db.execute(
+                    f"SELECT {field} FROM failure_history "
+                    f"WHERE job_id = ? AND test_name = ?{child_sql}"
+                    " ORDER BY analyzed_at DESC LIMIT 1",
+                    [job_id, t, *child_params],
+                )
+                orig_row = await orig_cursor.fetchone()
+                orig_values[t] = orig_row[0] if orig_row and orig_row[0] else ""
 
-        # UPDATE failure_history rows.
-        if group_where:
-            await db.execute(
-                f"""UPDATE failure_history
-                   SET {field} = ?
-                   WHERE job_id = ? AND {group_where}{child_sql}""",
-                (value, job_id, *group_sig_params, *child_params),
-            )
-        else:
-            await db.execute(
-                f"""UPDATE failure_history
-                   SET {field} = ?
-                   WHERE job_id = ? AND test_name = ?{child_sql}""",
-                (value, job_id, test_name, *child_params),
-            )
+            # UPDATE failure_history rows.
+            if group_where:
+                await db.execute(
+                    f"""UPDATE failure_history
+                       SET {field} = ?
+                       WHERE job_id = ? AND {group_where}{child_sql}""",
+                    (value, job_id, *group_sig_params, *child_params),
+                )
+            else:
+                await db.execute(
+                    f"""UPDATE failure_history
+                       SET {field} = ?
+                       WHERE job_id = ? AND test_name = ?{child_sql}""",
+                    (value, job_id, test_name, *child_params),
+                )
 
-        # Resolve build numbers for test_classifications INSERT.
-        # Wildcard overrides must fan out to each actual build number
-        # so reports JOINs on exact child_build_number still match.
-        if is_wildcard and group_where:
-            builds_cursor = await db.execute(
-                "SELECT DISTINCT child_build_number FROM failure_history "
-                f"WHERE job_id = ? AND {group_where} AND child_job_name = ?",
-                (job_id, *group_sig_params, child_job_name),
-            )
-            build_numbers = [r[0] for r in await builds_cursor.fetchall()]
-        elif is_wildcard:
-            builds_cursor = await db.execute(
-                "SELECT DISTINCT child_build_number FROM failure_history "
-                "WHERE job_id = ? AND test_name = ? AND child_job_name = ?",
-                (job_id, test_name, child_job_name),
-            )
-            build_numbers = [r[0] for r in await builds_cursor.fetchall()]
-        else:
-            build_numbers = [child_build_number]
+            # Resolve build numbers for test_classifications INSERT.
+            # Wildcard overrides must fan out to each actual build number
+            # so reports JOINs on exact child_build_number still match.
+            if is_wildcard and group_where:
+                builds_cursor = await db.execute(
+                    "SELECT DISTINCT child_build_number FROM failure_history "
+                    f"WHERE job_id = ? AND {group_where} AND child_job_name = ?",
+                    (job_id, *group_sig_params, child_job_name),
+                )
+                build_numbers = [r[0] for r in await builds_cursor.fetchall()]
+            elif is_wildcard:
+                builds_cursor = await db.execute(
+                    "SELECT DISTINCT child_build_number FROM failure_history "
+                    "WHERE job_id = ? AND test_name = ? AND child_job_name = ?",
+                    (job_id, test_name, child_job_name),
+                )
+                build_numbers = [r[0] for r in await builds_cursor.fetchall()]
+            else:
+                build_numbers = [child_build_number]
 
-        # Resolve per-(test_name, child_build_number) signatures once so every
-        # sibling in a v2-merged group records its own (v1, v2) signature pair.
-        if group_where:
-            sig_map_cursor = await db.execute(
-                "SELECT test_name, child_build_number, error_signature, error_signature_v2 "
-                "FROM failure_history "
-                f"WHERE job_id = ? AND {group_where}{child_sql} "
-                "ORDER BY analyzed_at DESC, id DESC",
-                (job_id, *group_sig_params, *child_params),
-            )
-        else:
-            sig_map_cursor = await db.execute(
-                "SELECT test_name, child_build_number, error_signature, error_signature_v2 "
-                "FROM failure_history "
-                f"WHERE job_id = ? AND test_name = ?{child_sql} "
-                "ORDER BY analyzed_at DESC, id DESC",
-                (job_id, test_name, *child_params),
-            )
-        sig_map: dict[tuple[str, int], tuple[str, str | None]] = {}
-        for sig_row in await sig_map_cursor.fetchall():
-            sig_map.setdefault(
-                (sig_row["test_name"], sig_row["child_build_number"]),
-                (
-                    _signature_field(sig_row, "error_signature"),
-                    _signature_field(sig_row, "error_signature_v2") or None,
-                ),
-            )
-        fallback_sig: tuple[str, str | None] = (
-            (
+            # Resolve per-(test_name, child_build_number) signatures once so every
+            # sibling in a v2-merged group records its own (v1, v2) signature pair.
+            if group_where:
+                sig_map_cursor = await db.execute(
+                    "SELECT test_name, child_build_number, error_signature, error_signature_v2 "
+                    "FROM failure_history "
+                    f"WHERE job_id = ? AND {group_where}{child_sql} "
+                    "ORDER BY analyzed_at DESC, id DESC",
+                    (job_id, *group_sig_params, *child_params),
+                )
+            else:
+                sig_map_cursor = await db.execute(
+                    "SELECT test_name, child_build_number, error_signature, error_signature_v2 "
+                    "FROM failure_history "
+                    f"WHERE job_id = ? AND test_name = ?{child_sql} "
+                    "ORDER BY analyzed_at DESC, id DESC",
+                    (job_id, test_name, *child_params),
+                )
+            sig_map: dict[tuple[str, int], tuple[str, str | None]] = {}
+            for sig_row in await sig_map_cursor.fetchall():
+                sig_map.setdefault(
+                    (sig_row["test_name"], sig_row["child_build_number"]),
+                    (
+                        _signature_field(sig_row, "error_signature"),
+                        _signature_field(sig_row, "error_signature_v2") or None,
+                    ),
+                )
+            fallback_sig: tuple[str, str | None] = (
                 _signature_field(row, "error_signature"),
                 _signature_field(row, "error_signature_v2") or None,
             )
-            if row
-            else ("", None)
-        )
+        else:
+            stored_job_name, result_data = await _load_result_row_in_db(db, job_id)
+            if not parent_job_name:
+                parent_job_name = stored_job_name or (
+                    result_data["job_name"]
+                    if isinstance(result_data, dict)
+                    and isinstance(result_data.get("job_name"), str)
+                    else ""
+                )
+            group_tests = [test_name]
+            build_numbers = [] if is_wildcard else [child_build_number]
+            sig_map = {}
+            fallback_sig = ("", None)
+
+            if result_data is not None:
+                scoped_failures = _scoped_result_failures(
+                    result_data, child_job_name, child_build_number
+                )
+                target_entries = [
+                    (f, c_build)
+                    for f, _c_job, c_build in scoped_failures
+                    if f["test_name"] == test_name
+                ]
+                target_sig_entry = next(
+                    (f for f, _c_build in target_entries if resolve_signature(f)),
+                    None,
+                )
+                if target_sig_entry is not None:
+                    matched_entries = [
+                        (f, c_build)
+                        for f, _c_job, c_build in scoped_failures
+                        if signatures_match(target_sig_entry, f)
+                    ]
+                    seen_tests: list[str] = []
+                    seen_builds: list[int] = []
+                    for f, c_build in matched_entries:
+                        t_name = f["test_name"]
+                        if t_name not in seen_tests:
+                            seen_tests.append(t_name)
+                        if c_build not in seen_builds:
+                            seen_builds.append(c_build)
+                        sig_map.setdefault(
+                            (t_name, c_build),
+                            (
+                                _signature_field(f, "error_signature"),
+                                _signature_field(f, "error_signature_v2") or None,
+                            ),
+                        )
+                    if test_name not in seen_tests:
+                        seen_tests.insert(0, test_name)
+                    group_tests = seen_tests
+                    if is_wildcard:
+                        build_numbers = seen_builds
+                    fallback_sig = (
+                        _signature_field(target_sig_entry, "error_signature"),
+                        _signature_field(target_sig_entry, "error_signature_v2")
+                        or None,
+                    )
+                else:
+                    seen_builds = []
+                    for _f, c_build in target_entries:
+                        if c_build not in seen_builds:
+                            seen_builds.append(c_build)
+                        sig_map.setdefault((test_name, c_build), ("", None))
+                    if is_wildcard:
+                        build_numbers = seen_builds
+
+            # Keep original_* empty unconditionally in the results fallback:
+            # no failure_history row exists, so no AI verdict existed to override.
+            orig_values = {t: "" for t in group_tests}
 
         # Build classification-specific or pattern-specific INSERT columns.
         if field == "classification":

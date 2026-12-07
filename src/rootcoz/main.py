@@ -16667,15 +16667,10 @@ async def classify_test(request: Request, body: ClassifyTestRequest) -> dict[str
                 child_build_number=body.child_build_number,
             )
 
-        # Look up parent job name from failure_history, scoped to this job
+        # Look up parent job name from failure_history (with results fallback)
         parent_job_name = await storage.get_parent_job_name_for_test(
             test_name, job_id=classify_job_id
         )
-        if not parent_job_name and classify_job_id:
-            # Job might not be in failure_history yet (analysis in progress)
-            result = await storage.get_result(classify_job_id)
-            if result and result.get("result"):
-                parent_job_name = result["result"].get("job_name", "")
 
         try:
             classification_id = await storage.set_test_classification(
