@@ -1,5 +1,5 @@
-import { render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { AdminTranscriptsPage } from '@/pages/AdminTranscriptsPage'
 import { ApiError } from '@/lib/api'
@@ -19,10 +19,25 @@ vi.mock('@/lib/api', async (importOriginal) => {
 
 const SESSION = '00000000-0000-0000-0000-000000000001'
 
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="loc">{location.pathname}{location.search}</div>
+}
+
 function renderPage(entry = '/admin/transcripts') {
   return render(
     <MemoryRouter initialEntries={[entry]}>
-      <AdminTranscriptsPage />
+      <Routes>
+        <Route
+          path="/admin/transcripts"
+          element={
+            <>
+              <AdminTranscriptsPage />
+              <LocationProbe />
+            </>
+          }
+        />
+      </Routes>
     </MemoryRouter>,
   )
 }
@@ -101,5 +116,44 @@ describe('AdminTranscriptsPage', () => {
     apiGet.mockRejectedValue(new Error('boom'))
     renderPage()
     await waitFor(() => expect(screen.getByText('boom')).toBeInTheDocument())
+  })
+
+  it('hydrates ?job_id= on mount and updates/clears it while preserving ?session=', async () => {
+    apiGet.mockClear()
+    apiGetText.mockClear()
+    apiGet.mockResolvedValue(listed([]) as never)
+    apiGetText.mockResolvedValue('{"type":"turn"}\n')
+    renderPage(`/admin/transcripts?session=${SESSION}&job_id=job-abc`)
+
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith('/api/admin/transcripts?job_id=job-abc')
+      expect(apiGetText).toHaveBeenCalledWith(`/api/admin/transcripts/${SESSION}`)
+    })
+    // Close the auto-opened ?session= dialog before interacting with the background filter form
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+
+    const input = screen.getByPlaceholderText('Filter by job id…')
+    expect(input).toHaveValue('job-abc')
+
+    // Update filter -> updates job_id and preserves session
+    fireEvent.change(input, { target: { value: 'job-xyz' } })
+    fireEvent.click(screen.getByRole('button', { name: /Filter/i }))
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith('/api/admin/transcripts?job_id=job-xyz')
+    })
+    const locParams = new URLSearchParams(screen.getByTestId('loc').textContent?.split('?')[1] ?? '')
+    expect(locParams.get('job_id')).toBe('job-xyz')
+    expect(locParams.get('session')).toBe(SESSION)
+
+    // Clear filter -> removes job_id and still preserves session
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith('/api/admin/transcripts')
+    })
+    const clearedParams = new URLSearchParams(
+      screen.getByTestId('loc').textContent?.split('?')[1] ?? '',
+    )
+    expect(clearedParams.get('job_id')).toBeNull()
+    expect(clearedParams.get('session')).toBe(SESSION)
   })
 })

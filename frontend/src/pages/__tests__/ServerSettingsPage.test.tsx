@@ -393,6 +393,45 @@ describe('ServerSettingsPage tabs and search', () => {
     await waitFor(() => expect(shown('jenkins_url')).toBe(true))
     expect(shown('audit_retention_days')).toBe(true)
   })
+
+  it('hydrates ?tab= and ?search= from URL and persists manual tab/search changes to URL', async () => {
+    const { router } = renderRouted('/admin/settings?tab=Jira')
+    await waitForRow('jira_project_key')
+    expect(shown('public_base_url')).toBe(false)
+
+    // Manual tab switch updates both URL and localStorage
+    fireEvent.click(screen.getByRole('tab', { name: 'Prow' }))
+    await waitForRow('prow_url')
+    expect(router.state.location.search).toBe('?tab=Prow')
+    expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Prow')
+
+    // Switching back to default Server tab omits ?tab=
+    fireEvent.click(screen.getByRole('tab', { name: 'Server' }))
+    await waitForRow('public_base_url')
+    expect(router.state.location.search).toBe('')
+
+    // Typing search persists ?search= in URL after debounce
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'jenkins_url' } })
+    await waitFor(() => expect(router.state.location.search).toBe('?search=jenkins_url'))
+    expect(shown('jenkins_url')).toBe(true)
+  })
+
+  it('preserves ?tab= and localStorage when ?highlight= jumps tabs, and clears ?search= in URL', async () => {
+    localStorage.setItem('rootcoz_settings_tab', 'Jira')
+    const { router } = renderRouted('/admin/settings?tab=Jira&search=jenkins_url&highlight=admin_key')
+
+    const row = await waitFor(() => {
+      const found = document.querySelector('[data-setting-key="admin_key"]')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+    expect(row.className).toContain('bg-signal-blue/10')
+    expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Jira')
+    const params = new URLSearchParams(router.state.location.search)
+    expect(params.get('tab')).toBe('Jira')
+    expect(params.get('highlight')).toBe('admin_key')
+    expect(params.get('search')).toBeNull()
+  })
 })
 
 describe('ServerSettingsPage silent refetch on save', () => {

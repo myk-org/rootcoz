@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, ApiError, extractApiDetail, type TestIntegrationResult } from '@/lib/api'
+import { patchSearchParams, readStringParam, useUrlTextParam } from '@/lib/urlState'
 import { useLatestRef } from '@/lib/useLatestRef'
 import { useSSE } from '@/lib/useSSE'
 import { useAuth } from '@/lib/auth'
@@ -231,7 +232,6 @@ interface PageState {
   settings: ServerSetting[]
   loading: boolean
   error: string | null
-  search: string
   collapsedCategories: Set<string>
   editingKey: string | null
   editValue: string
@@ -252,7 +252,6 @@ type PageAction =
   | { type: 'FETCH_START' }
   | { type: 'FETCH_SUCCESS'; settings: ServerSetting[] }
   | { type: 'FETCH_ERROR'; error: string }
-  | { type: 'SET_SEARCH'; search: string }
   | { type: 'TOGGLE_CATEGORY'; category: string }
   | { type: 'START_EDIT'; key: string; currentValue: string }
   | { type: 'CANCEL_EDIT'; keys?: string[] }
@@ -278,8 +277,6 @@ function reducer(state: PageState, action: PageAction): PageState {
       return { ...state, loading: false, settings: action.settings, error: null }
     case 'FETCH_ERROR':
       return { ...state, loading: false, error: action.error }
-    case 'SET_SEARCH':
-      return { ...state, search: action.search }
     case 'TOGGLE_CATEGORY': {
       const next = new Set(state.collapsedCategories)
       if (next.has(action.category)) next.delete(action.category)
@@ -359,7 +356,6 @@ const initialState: PageState = {
   settings: [],
   loading: true,
   error: null,
-  search: '',
   collapsedCategories: new Set(),
   editingKey: null,
   editValue: '',
@@ -787,14 +783,20 @@ export function ServerSettingsPage() {
   // never overwrites a selection the admin has not saved yet.
   const [serverProvidersDraft, setServerProvidersDraft] = useState<string[] | null>(null)
 
-  // Active settings tab (persisted across reloads)
-  const [activeTab, setActiveTab] = useState<string>(() => {
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  // Remembered settings tab (localStorage fallback when ?tab= is absent)
+  const [storedTab, setStoredTab] = useState<string>(() => {
     try {
       return localStorage.getItem('rootcoz_settings_tab') || ''
     } catch {
       return ''
     }
   })
+  const urlTab = readStringParam(searchParams, 'tab')
+  // Local non-destructive override used when ?highlight=<key> opens another tab
+  // without mutating localStorage or ?tab=.
+  const [highlightTab, setHighlightTab] = useState('')
 
   // Jira auth method switch confirmation (target method, or 'none' = disable) + section-local save error
   const [pendingJiraSwitch, setPendingJiraSwitch] = useState<JiraMethod | 'none' | null>(null)
@@ -823,17 +825,22 @@ export function ServerSettingsPage() {
   // Collapsible SSO provider sections — collapsed by default.
   const [expandedSections, setExpandedSections] = useState<Set<string>>(() => new Set())
 
-  // Debounced search
-  const [searchInput, setSearchInput] = useState('')
-  useEffect(() => {
-    const timer = setTimeout(() => dispatch({ type: 'SET_SEARCH', search: searchInput }), 200)
-    return () => clearTimeout(timer)
-  }, [searchInput])
+  // Debounced URL-persisted search
+  const {
+    inputValue: searchInput,
+    value: committedSearch,
+    setInputValue: setSearchInput,
+    commitNow: commitSearchNow,
+  } = useUrlTextParam(searchParams, setSearchParams, 'search', { delay: 200 })
 
   // ?highlight=<key> comes from an audit row's target link: mark that setting's
   // row for a moment so the admin sees which one the event changed.
-  const [searchParams] = useSearchParams()
   const highlightKey = searchParams.get('highlight') ?? ''
+  const [prevHighlightKey, setPrevHighlightKey] = useState(highlightKey)
+  if (highlightKey !== prevHighlightKey) {
+    setPrevHighlightKey(highlightKey)
+    setHighlightTab('')
+  }
   const [highlighted, setHighlighted] = useState('')
   // The highlight whose search this effect already cleared: the admin's own
   // typing in the 2.5s the row stays marked must survive.
@@ -1230,7 +1237,7 @@ export function ServerSettingsPage() {
   const groups: CategoryGroup[] = useMemo(() => {
     // Every whitespace-separated word must appear somewhere: "audit retention"
     // matches AUDIT_RETENTION_DAYS even though the words are not adjacent.
-    const tokens = state.search.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const tokens = committedSearch.trim().toLowerCase().split(/\s+/).filter(Boolean)
     if (tokens.length === 0) return allGroups
     // The category is searchable too: "audit security" finds AUDIT_RETENTION_DAYS
     // under "Auth & Security".
@@ -1244,7 +1251,7 @@ export function ServerSettingsPage() {
         settings: settings.filter(s => matches(s, category)),
       }))
       .filter(g => g.settings.length > 0)
-  }, [allGroups, state.search])
+  }, [allGroups, committedSearch])
 
   // ---- Jira auth method (explicit selection, persisted as jira_auth_mode) ----
   // The checkbox state comes ONLY from the persisted jira_auth_mode setting.
@@ -1336,8 +1343,10 @@ export function ServerSettingsPage() {
 
   function handleTabChange(tab: string) {
     testGenerationRef.current++ // invalidate in-flight test results
-    setActiveTab(tab)
+    setHighlightTab('')
+    setStoredTab(tab)
     setTestResult(null) // dismiss test banners on tab change
+    patchSearchParams(setSearchParams, { tab: tab === 'Server' ? null : tab })
     try {
       localStorage.setItem('rootcoz_settings_tab', tab)
     } catch {
@@ -1347,9 +1356,11 @@ export function ServerSettingsPage() {
 
   // The strip follows the backend order above; the Server tab stays the tab a
   // first-time admin lands on (changing that is a UX decision, not a rename).
+  // Precedence: transient ?highlight= tab jump > explicit ?tab= > localStorage > Server.
   const landingTab = allGroups.find(g => g.category === 'Server') ?? allGroups[0]
-  const effectiveTab = allGroups.some(g => g.category === activeTab)
-    ? activeTab
+  const candidateTab = highlightTab || urlTab || storedTab
+  const effectiveTab = allGroups.some(g => g.category === candidateTab)
+    ? candidateTab
     : landingTab?.category ?? ''
 
   // ---- Live transcript directory usage (transcripts card) ----
@@ -1364,7 +1375,7 @@ export function ServerSettingsPage() {
   const transcriptsUsageVisible = groups.some(
     ({ category, settings }) =>
       showsTranscriptsUsage(category, settings)
-      && (Boolean(state.search) || effectiveTab === category),
+      && (Boolean(committedSearch) || effectiveTab === category),
   )
   const [transcriptsUsage, setTranscriptsUsage] = useState<ServerStatusDisk | null>(null)
   const [transcriptsUsageLoading, setTranscriptsUsageLoading] = useState(false)
@@ -1407,9 +1418,8 @@ export function ServerSettingsPage() {
     // A filtered-out row is never rendered, so there would be nothing to mark.
     if (clearedHighlightRef.current !== highlighted) {
       clearedHighlightRef.current = highlighted
-      if (searchInput || state.search) {
-        setSearchInput('')
-        dispatch({ type: 'SET_SEARCH', search: '' })
+      if (searchInput || committedSearch) {
+        commitSearchNow('')
         return
       }
     }
@@ -1421,7 +1431,7 @@ export function ServerSettingsPage() {
         return
       }
       if (category !== effectiveTab) {
-        setActiveTab(category)
+        setHighlightTab(category)
         return
       }
     }
@@ -1433,7 +1443,7 @@ export function ServerSettingsPage() {
     document
       .querySelector(`[data-setting-key="${CSS.escape(highlighted)}"]`)
       ?.scrollIntoView({ block: 'center' })
-  }, [highlighted, searchInput, state.search, state.settings, state.collapsedCategories, effectiveTab, expandedSections])
+  }, [highlighted, searchInput, committedSearch, commitSearchNow, state.settings, state.collapsedCategories, effectiveTab, expandedSections])
 
   // ---- Per-category card (shared by the tab view and search results) ----
   function renderCategory(category: string, settings: ServerSetting[]) {
@@ -1451,7 +1461,7 @@ export function ServerSettingsPage() {
     // selector, so it never gets a row of its own (E2E-F33). Hiding is
     // rendering only: no hidden setting is ever reset or written back (#585).
     const rowSettings = settings.filter(s => s.key !== 'jira_auth_mode' && (
-      Boolean(state.search) || visibleWhenMet(s, settingValue)
+      Boolean(committedSearch) || visibleWhenMet(s, settingValue)
     ))
     // One setting row; the map below supplies the shared key, data attribute and
     // match mark, so no branch can render an unaddressable row.
@@ -1886,7 +1896,7 @@ export function ServerSettingsPage() {
       // Auto-expand collapsible sections that contain the highlighted or
       // searched setting so the row is visible.
       const autoExpand = (rows: ServerSetting[]) =>
-        Boolean(state.search) ||
+        Boolean(committedSearch) ||
         (!!highlighted && rows.some((r) => r.key === highlighted))
 
       return (
@@ -2279,14 +2289,14 @@ export function ServerSettingsPage() {
         ) : groups.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-lg border border-border-muted bg-surface-card py-16 text-center">
             <p className="text-text-secondary">
-              {state.search ? 'No settings match your search.' : 'No settings found.'}
+              {committedSearch ? 'No settings match your search.' : 'No settings found.'}
             </p>
           </div>
-        ) : state.search ? (
+        ) : committedSearch ? (
           <div>
             <h2 className="font-display text-sm font-semibold text-text-primary">Search results</h2>
             <p className="mb-3 mt-0.5 text-xs text-text-tertiary">
-              {groups.reduce((n, g) => n + g.settings.length, 0)} settings match &ldquo;{state.search}&rdquo;
+              {groups.reduce((n, g) => n + g.settings.length, 0)} settings match &ldquo;{committedSearch}&rdquo;
             </p>
             <div className="space-y-4">
               {groups.map(({ category, settings }) => renderCategory(category, settings))}

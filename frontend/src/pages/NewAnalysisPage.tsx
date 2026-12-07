@@ -1,8 +1,9 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { api, ApiError, apiDetailMessages, extractApiDetail } from '@/lib/api'
+import { patchSearchParams, readEnumParam } from '@/lib/urlState'
 import { toIntInRange, PROW_JOB_NAME_RE, PROW_BUILD_ID_RE } from '@/lib/utils'
 import { extractSuiteNameFromXml, validateFileJobName } from '@/lib/junitXml'
 import { parseJobUrl, type ParsedJobUrl } from '@/lib/jobUrlParser'
@@ -24,6 +25,8 @@ import { useAuth } from '@/lib/auth'
 const DUPLICATE_PREFIX = 'Duplicate additional repo names: '
 const QUICK_FILL_INVALID_ERROR =
   'Unrecognized job URL. Paste a Jenkins build URL or an HTTPS Prow Deck / GCS build URL.'
+const SOURCE_MODES = ['jenkins', 'prow', 'paste', 'upload'] as const
+type SourceMode = (typeof SOURCE_MODES)[number]
 
 /** True when both values are valid HTTP(S) URLs sharing the exact same origin. */
 function isSameHttpOrigin(a: string, b: string): boolean {
@@ -74,8 +77,15 @@ export function NewAnalysisPage() {
   const [quickFillError, setQuickFillError] = useState('')
   const [autoFilledNotice, setAutoFilledNotice] = useState('')
 
-  // Input mode
-  const [inputMode, setInputMode] = useState<'jenkins' | 'prow' | 'paste' | 'upload'>('jenkins')
+  // Input mode (persisted in ?source=; never stores credentials or raw XML in URL)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const inputMode: SourceMode = readEnumParam(searchParams, 'source', SOURCE_MODES, 'jenkins')
+  const setInputMode = useCallback(
+    (mode: SourceMode) => {
+      patchSearchParams(setSearchParams, { source: mode === 'jenkins' ? null : mode })
+    },
+    [setSearchParams],
+  )
 
   // Raw XML (paste / upload)
   const [rawXml, setRawXml] = useState('')
@@ -212,7 +222,7 @@ export function NewAnalysisPage() {
   const [error, setError] = useState('')
 
   const applyParsedJobUrl = useCallback(
-    (parsed: ParsedJobUrl) => {
+    (parsed: ParsedJobUrl, options?: { syncUrl?: boolean }) => {
       setQuickFillError('')
       setError('')
       if (parsed.type === 'jenkins') {
@@ -222,7 +232,7 @@ export function NewAnalysisPage() {
           setJenkinsUser('')
           setJenkinsPassword('')
         }
-        setInputMode('jenkins')
+        if (options?.syncUrl !== false) setInputMode('jenkins')
         setJobName(parsed.jobName)
         setBuildNumber(parsed.buildNumber)
         setJenkinsUrl(parsed.jenkinsUrl)
@@ -230,7 +240,7 @@ export function NewAnalysisPage() {
           `Auto-filled Jenkins job ${parsed.jobName} #${parsed.buildNumber} from pasted URL — review details before submitting.`,
         )
       } else {
-        setInputMode('prow')
+        if (options?.syncUrl !== false) setInputMode('prow')
         setProwJobName(parsed.prowJobName)
         setProwBuildId(parsed.buildId)
         setGcsBucket(parsed.gcsBucket)
@@ -241,7 +251,7 @@ export function NewAnalysisPage() {
         )
       }
     },
-    [jenkinsUrl],
+    [jenkinsUrl, setInputMode],
   )
 
   useEffect(() => {
@@ -249,9 +259,16 @@ export function NewAnalysisPage() {
     if (!state?.pastedJob || !state.pasteId) return
     if (lastAppliedPasteIdRef.current === state.pasteId) return
     lastAppliedPasteIdRef.current = state.pasteId
-    applyParsedJobUrl(state.pastedJob)
-    navigate(location.pathname, { replace: true, state: null })
-  }, [location.state, location.pathname, navigate, applyParsedJobUrl])
+    applyParsedJobUrl(state.pastedJob, { syncUrl: false })
+    const nextParams = new URLSearchParams(location.search)
+    if (state.pastedJob.type === 'prow') nextParams.set('source', 'prow')
+    else nextParams.delete('source')
+    const nextSearch = nextParams.toString()
+    navigate(
+      { pathname: location.pathname, search: nextSearch ? `?${nextSearch}` : '' },
+      { replace: true, state: null },
+    )
+  }, [location.state, location.pathname, location.search, navigate, applyParsedJobUrl])
 
   const handleQuickFillPaste = useCallback(
     (e: React.ClipboardEvent<HTMLInputElement>) => {
@@ -552,7 +569,7 @@ export function NewAnalysisPage() {
 
           {/* Input Mode Selector */}
           <div className="flex gap-2 pb-2">
-            {(['jenkins', 'prow', 'paste', 'upload'] as const).map((mode) => (
+            {SOURCE_MODES.map((mode) => (
               <button
                 key={mode}
                 type="button"

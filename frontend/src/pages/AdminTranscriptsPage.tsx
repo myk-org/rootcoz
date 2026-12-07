@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '@/lib/api'
+import { patchSearchParams, readStringParam } from '@/lib/urlState'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -72,32 +73,47 @@ function contextSummary(item: TranscriptItem): string {
 }
 
 export function AdminTranscriptsPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const appliedFilter = readStringParam(searchParams, 'job_id').trim()
   const [data, setData] = useState<TranscriptsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [jobFilter, setJobFilter] = useState('')
-  const [appliedFilter, setAppliedFilter] = useState('')
+  const [jobFilter, setJobFilter] = useState(appliedFilter)
+  const [prevAppliedFilter, setPrevAppliedFilter] = useState(appliedFilter)
+  if (appliedFilter !== prevAppliedFilter) {
+    setPrevAppliedFilter(appliedFilter)
+    setJobFilter(appliedFilter)
+  }
   const [viewing, setViewing] = useState<string | null>(null)
   const [viewContent, setViewContent] = useState('')
   const [viewLoading, setViewLoading] = useState(false)
   const [viewError, setViewError] = useState('')
+  const requestSeqRef = useRef(0)
 
   const load = useCallback(async (jobId: string) => {
+    const seq = ++requestSeqRef.current
     setLoading(true)
     setError('')
     try {
       const query = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
-      setData(await api.get<TranscriptsResponse>(`/api/admin/transcripts${query}`))
+      const res = await api.get<TranscriptsResponse>(`/api/admin/transcripts${query}`)
+      if (seq === requestSeqRef.current) setData(res)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load transcripts')
+      if (seq === requestSeqRef.current) {
+        setError(err instanceof Error ? err.message : 'Failed to load transcripts')
+      }
     } finally {
-      setLoading(false)
+      if (seq === requestSeqRef.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    void load('')
-  }, [load])
+    void load(appliedFilter)
+  }, [appliedFilter, load])
+
+  useEffect(() => {
+    return () => { requestSeqRef.current += 1 }
+  }, [])
 
   const items = useMemo(() => data?.items ?? [], [data])
 
@@ -124,7 +140,6 @@ export function AdminTranscriptsPage() {
   }, [])
 
   // ?session=<id> is an audit row's target: open that transcript straight away.
-  const [searchParams] = useSearchParams()
   const sessionParam = searchParams.get('session') ?? ''
   useEffect(() => {
     if (sessionParam) void openViewer(sessionParam)
@@ -156,8 +171,12 @@ export function AdminTranscriptsPage() {
         className="flex gap-2 items-center"
         onSubmit={(e) => {
           e.preventDefault()
-          setAppliedFilter(jobFilter.trim())
-          void load(jobFilter.trim())
+          const trimmed = jobFilter.trim()
+          if (trimmed === appliedFilter) {
+            void load(trimmed)
+          } else {
+            patchSearchParams(setSearchParams, { job_id: trimmed || null })
+          }
         }}
       >
         <Input
@@ -176,8 +195,7 @@ export function AdminTranscriptsPage() {
             size="sm"
             onClick={() => {
               setJobFilter('')
-              setAppliedFilter('')
-              void load('')
+              patchSearchParams(setSearchParams, { job_id: null })
             }}
           >
             Clear

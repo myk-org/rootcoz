@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -8,6 +9,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  patchSearchParams,
+  readBoolParam,
+  readEnumParam,
+  useUrlTextParam,
+} from '@/lib/urlState'
 import { Trash2, ArrowDownToLine, Pause, Play, AlertCircle } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 
@@ -50,22 +57,33 @@ function getLineColor(line: string): string {
   return 'text-text-secondary'
 }
 
-const INITIAL_LINES_OPTIONS = ['100', '500', '1000', '2000']
+const LEVEL_FILTER_OPTIONS = ['all', 'DEBUG', 'INFO', 'WARNING', 'ERROR'] as const
+const INITIAL_LINES_OPTIONS = ['100', '500', '1000', '2000'] as const
 
 /** Maximum log lines kept in the browser buffer to prevent unbounded memory growth. */
 const MAX_LOG_BUFFER = 10_000
 
 export function LogsPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
   const [lines, setLines] = useState<string[]>([])
-  const [autoScroll, setAutoScroll] = useState(true)
-  const [filter, setFilter] = useState('')
-  const [levelFilter, setLevelFilter] = useState('all')
-  const [initialLines, setInitialLines] = useState('500')
+  const autoScroll = readBoolParam(searchParams, 'auto_scroll', true)
+  const { inputValue: filter, setInputValue: setFilter } = useUrlTextParam(
+    searchParams,
+    setSearchParams,
+    'filter',
+  )
+  const levelFilter = readEnumParam(searchParams, 'level', LEVEL_FILTER_OPTIONS, 'all')
+  const initialLines = readEnumParam(searchParams, 'lines', INITIAL_LINES_OPTIONS, '500')
   const [connected, setConnected] = useState(false)
   // Stream errors belong to the stream they arrived on; key them so switching
   // `lines`/`level` immediately hides the previous stream's error instead of
   // waiting for the new EventSource to open.
   const streamKey = `${initialLines}:${levelFilter}`
+  const [prevStreamKey, setPrevStreamKey] = useState(streamKey)
+  if (streamKey !== prevStreamKey) {
+    setPrevStreamKey(streamKey)
+    setLines([])
+  }
   const [streamError, setStreamError] = useState<{ key: string; text: string }>({ key: streamKey, text: '' })
   const error = streamError.key === streamKey ? streamError.text : ''
   const containerRef = useRef<HTMLDivElement>(null)
@@ -148,20 +166,32 @@ export function LogsPage() {
         </Tooltip>
         <span className="text-xs text-text-secondary whitespace-nowrap">{filteredLines.length} lines</span>
 
-        <Select value={levelFilter} onValueChange={(v) => { setLevelFilter(v); setLines([]) }}>
+        <Select
+          value={levelFilter}
+          onValueChange={(v) => {
+            setLines([])
+            patchSearchParams(setSearchParams, { level: v === 'all' ? null : v })
+          }}
+        >
           <SelectTrigger className="h-8 w-32 text-xs">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">All levels</SelectItem>
-            <SelectItem value="DEBUG">DEBUG</SelectItem>
-            <SelectItem value="INFO">INFO</SelectItem>
-            <SelectItem value="WARNING">WARNING</SelectItem>
-            <SelectItem value="ERROR">ERROR</SelectItem>
+            {LEVEL_FILTER_OPTIONS.map((lvl) => (
+              <SelectItem key={lvl} value={lvl}>
+                {lvl === 'all' ? 'All levels' : lvl}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
 
-        <Select value={initialLines} onValueChange={(v) => { setInitialLines(v); setLines([]) }}>
+        <Select
+          value={initialLines}
+          onValueChange={(v) => {
+            setLines([])
+            patchSearchParams(setSearchParams, { lines: v === '500' ? null : v })
+          }}
+        >
           <SelectTrigger className="h-8 w-28 text-xs">
             <SelectValue />
           </SelectTrigger>
@@ -184,7 +214,7 @@ export function LogsPage() {
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon" className="h-8 w-8"
-              onClick={() => setAutoScroll(!autoScroll)}>
+              onClick={() => patchSearchParams(setSearchParams, { auto_scroll: autoScroll ? '0' : null })}>
               {autoScroll ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
             </Button>
           </TooltipTrigger>

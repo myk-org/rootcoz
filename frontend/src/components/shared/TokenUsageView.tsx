@@ -1,7 +1,14 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useLatestRef } from '@/lib/useLatestRef'
 import { useSSE } from '@/lib/useSSE'
+import {
+  patchSearchParams,
+  readDateParam,
+  readEnumParam,
+  readStringParam,
+  useUrlTextParam,
+} from '@/lib/urlState'
 import { api } from '@/lib/api'
 import { formatCompactNumber } from '@/lib/format'
 import { Button } from '@/components/ui/button'
@@ -138,11 +145,15 @@ const BASE_GROUP_BY_OPTIONS: ReadonlyArray<{ value: GroupByValue; label: string 
   { value: 'job', label: 'Job' },
 ]
 
+const BASE_GROUP_BY_VALUES: readonly GroupByValue[] = BASE_GROUP_BY_OPTIONS.map((o) => o.value)
+
 const CREDENTIAL_SCOPE_OPTIONS: ReadonlyArray<{ value: CredentialScope; label: string }> = [
   { value: 'server', label: 'Server' },
   { value: 'user', label: 'Users' },
   { value: 'all', label: 'Combined' },
 ]
+
+const CREDENTIAL_SCOPES: readonly CredentialScope[] = CREDENTIAL_SCOPE_OPTIONS.map((o) => o.value)
 
 const CALL_TYPE_LABELS: Record<string, string> = {
   primary: 'Analysis',
@@ -328,13 +339,41 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
   const isAdmin = mode === 'admin'
   const baseUrl = isAdmin ? '/api/admin/token-usage' : '/api/user/token-usage'
 
-  const [credentialSource, setCredentialSource] = useState<CredentialScope>('server')
-  const [selectedUser, setSelectedUser] = useState<string | null>(null)
-  const [groupBy, setGroupBy] = useState<GroupByValue>('model')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo] = useState('')
-  const [searchInput, setSearchInput] = useState('')
-  const [debouncedSearch, setDebouncedSearch] = useState('')
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  // Admin-only scope and user drill-down are strictly ignored on /usage (mode === 'user').
+  const credentialSource: CredentialScope = isAdmin
+    ? readEnumParam(searchParams, 'scope', CREDENTIAL_SCOPES, 'server')
+    : 'server'
+  const rawUser = isAdmin && credentialSource === 'user'
+    ? readStringParam(searchParams, 'user')
+    : ''
+  const selectedUser: string | null = rawUser && rawUser !== UNATTRIBUTED_USER ? rawUser : null
+
+  const groupByOptions = useMemo(() => {
+    if (!isAdmin) return BASE_GROUP_BY_OPTIONS
+    const extras: Array<{ value: GroupByValue; label: string }> = [
+      { value: 'credential_source', label: 'Credential Source' },
+    ]
+    if (!selectedUser) {
+      extras.unshift({ value: 'user', label: 'User' })
+    }
+    return [...BASE_GROUP_BY_OPTIONS, ...extras]
+  }, [isAdmin, selectedUser])
+
+  const allowedGroupByValues = useMemo(
+    () => (isAdmin ? groupByOptions.map((o) => o.value) : BASE_GROUP_BY_VALUES),
+    [isAdmin, groupByOptions],
+  )
+  const groupBy = readEnumParam(searchParams, 'group_by', allowedGroupByValues, 'model')
+  const dateFrom = readDateParam(searchParams, 'date_from')
+  const dateTo = readDateParam(searchParams, 'date_to')
+  const {
+    inputValue: searchInput,
+    value: debouncedSearch,
+    setInputValue: setSearchInput,
+    commitNow: commitSearchNow,
+  } = useUrlTextParam(searchParams, setSearchParams, 'search')
 
   const [totals, setTotals] = useState<UsageTotals | null>(null)
   const [breakdown, setBreakdown] = useState<BreakdownRow[]>([])
@@ -358,23 +397,6 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
     DESC_SORT_KEYS,
   )
   const sortKey = VALID_SORT_KEYS.has(rawSortKey) ? rawSortKey : 'cost_usd'
-
-  const groupByOptions = useMemo(() => {
-    if (!isAdmin) return BASE_GROUP_BY_OPTIONS
-    const extras: Array<{ value: GroupByValue; label: string }> = [
-      { value: 'credential_source', label: 'Credential Source' },
-    ]
-    if (!selectedUser) {
-      extras.unshift({ value: 'user', label: 'User' })
-    }
-    return [...BASE_GROUP_BY_OPTIONS, ...extras]
-  }, [isAdmin, selectedUser])
-
-  // Debounce search input
-  useEffect(() => {
-    const timer = setTimeout(() => setDebouncedSearch(searchInput), 300)
-    return () => clearTimeout(timer)
-  }, [searchInput])
 
   // Clear expanded job state when groupBy changes
   useEffect(() => {
@@ -571,22 +593,35 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
   }, [fetchBreakdown, fetchPanels])
 
   function handleScopeChange(next: CredentialScope) {
-    setCredentialSource(next)
-    if (next !== 'user') {
-      setSelectedUser(null)
-    }
+    patchSearchParams(setSearchParams, {
+      scope: next === 'server' ? null : next,
+      ...(next !== 'user' ? { user: null } : {}),
+    })
+  }
+
+  function handleGroupByChange(next: GroupByValue) {
+    patchSearchParams(setSearchParams, {
+      group_by: next === 'model' ? null : next,
+    })
+  }
+
+  function handleDateRangeChange(from: string, to: string) {
+    patchSearchParams(setSearchParams, {
+      date_from: from || null,
+      date_to: to || null,
+    })
   }
 
   function handleSelectUser(username: string) {
     if (username === UNATTRIBUTED_USER) return
-    setSelectedUser(username)
-    if (groupBy === 'user') {
-      setGroupBy('model')
-    }
+    patchSearchParams(setSearchParams, {
+      user: username,
+      ...(groupBy === 'user' ? { group_by: null } : {}),
+    })
   }
 
   function handleClearUserDrilldown() {
-    setSelectedUser(null)
+    patchSearchParams(setSearchParams, { user: null })
   }
 
   async function toggleJobExpand(jobId: string) {
@@ -719,10 +754,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
           <DateRangePresetFilter
             from={dateFrom}
             to={dateTo}
-            onChange={(from, to) => {
-              setDateFrom(from)
-              setDateTo(to)
-            }}
+            onChange={handleDateRangeChange}
           />
 
           {isAdmin && (
@@ -748,7 +780,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
 
           <div className="flex items-center gap-2">
             <span className="text-xs text-text-tertiary">Group by:</span>
-            <Select value={groupBy} onValueChange={(v) => setGroupBy(v as GroupByValue)}>
+            <Select value={groupBy} onValueChange={(v) => handleGroupByChange(v as GroupByValue)}>
               <SelectTrigger className="w-40 text-xs" aria-label="Group by">
                 <SelectValue />
               </SelectTrigger>
@@ -908,10 +940,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => {
-                      setDateFrom('')
-                      setDateTo('')
-                    }}
+                    onClick={() => handleDateRangeChange('', '')}
                   >
                     Show All Time
                   </Button>
@@ -920,11 +949,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => {
-                      setSearchInput('')
-                      setDebouncedSearch('')
-                      setSelectedUser(null)
-                    }}
+                    onClick={() => commitSearchNow('', isAdmin ? { user: null } : undefined)}
                   >
                     Clear Filters
                   </Button>
@@ -933,10 +958,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => {
-                      setCredentialSource('all')
-                      setSelectedUser(null)
-                    }}
+                    onClick={() => handleScopeChange('all')}
                   >
                     Show Combined
                   </Button>

@@ -26,7 +26,7 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
 
 2. **Pick the input mode that matches what you have.**
 
-   The four mode buttons are `Jenkins Job`, `Prow Job`, `Paste XML`, and `Upload File`. `Upload File` and `Paste XML` are both JUnit XML input and send the same `file` request type; the difference is only how the XML gets into the form.
+   The four mode buttons are `Jenkins Job`, `Prow Job`, `Paste XML`, and `Upload File`. The active tab is kept in the `?source=` query parameter (`prow`, `paste`, or `upload`; omitted for the default `jenkins` tab) so reloading preserves the selected mode without ever placing credentials or raw XML in the URL. `Upload File` and `Paste XML` are both JUnit XML input and send the same `file` request type; the difference is only how the XML gets into the form.
 
    | Mode | `type` sent | Required fields | What happens after submit |
    | --- | --- | --- | --- |

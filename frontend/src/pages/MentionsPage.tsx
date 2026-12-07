@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '@/lib/api'
+import { patchSearchParams, readPositiveIntParam } from '@/lib/urlState'
 import { cn, formatRelativeTime } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Button } from '@/components/ui/button'
@@ -48,12 +49,21 @@ function truncate(text: string, max: number): string {
 /* ------------------------------------------------------------------ */
 
 export function MentionsPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
   const [mentions, setMentions] = useState<Mention[]>([])
   const [total, setTotal] = useState(0)
   const [unreadCount, setUnreadCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [page, setPage] = useState(1)
+  const page = readPositiveIntParam(searchParams, 'page', 1)
+  const setPage = useCallback(
+    (nextPage: number) => {
+      patchSearchParams(setSearchParams, {
+        page: nextPage <= 1 ? null : String(nextPage),
+      })
+    },
+    [setSearchParams],
+  )
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set())
   const [markingAll, setMarkingAll] = useState(false)
   const requestSeqRef = useRef(0)

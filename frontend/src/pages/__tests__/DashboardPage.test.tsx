@@ -1050,3 +1050,81 @@ describe('DashboardPage test result filter (#684)', () => {
     expect(noFailuresOpt).toHaveAccessibleDescription(TEST_RESULT_DESCRIPTIONS.no_failures)
   })
 })
+
+describe('DashboardPage URL state persistence (page, per_page, view)', () => {
+  it('preserves ?page=3 on reload while initial fetchJobs is still loading', async () => {
+    let resolveJobs!: (val: { jobs: unknown[]; total: number }) => void
+    const pendingJobs = new Promise<{ jobs: unknown[]; total: number }>((resolve) => {
+      resolveJobs = resolve
+    })
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) return pendingJobs
+      return Promise.resolve([])
+    })
+
+    renderPage('/?page=3')
+
+    // While loading is true, ?page=3 must NOT be wiped back to 1
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=3')
+
+    resolveJobs({
+      jobs: [job({ job_id: 'job-41', job_name: 'job-41' })],
+      total: 60,
+    })
+
+    await waitFor(() => expect(screen.getByText('3 / 3')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=3')
+  })
+
+  it('preserves non-1 page across Back/Forward between different filtered pages', async () => {
+    mockApi(60)
+    renderPage('/', ['/?team=a&page=2', '/?team=b&page=3'])
+
+    await waitFor(() => expect(screen.getByText('3 / 3')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?team=b&page=3')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Go back' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toBe('/?team=a&page=2')
+      expect(screen.getByText('2 / 3')).toBeInTheDocument()
+    })
+  })
+
+  it('persists view=grouped and per_page allowlist [10, 20, 50] and resets page on filter/per_page change', async () => {
+    mockApi(60)
+    renderPage('/?page=2&per_page=100&view=invalid')
+
+    // Invalid per_page=100 and view=invalid fall back to 20 and flat; page=2 stays valid (total=60 -> 3 pages)
+    await waitFor(() => {
+      expect(requests.at(-1)?.get('limit')).toBe('20')
+      expect(requests.at(-1)?.get('offset')).toBe('20')
+    })
+
+    // Switch to grouped view
+    await userEvent.click(screen.getByRole('button', { name: 'Grouped by job view' }))
+    expect(screen.getByTestId('location-probe').textContent).toContain('view=grouped')
+
+    // Switch per_page to 50 -> writes per_page=50 and resets page atomically
+    await userEvent.click(screen.getByRole('combobox', { name: 'Rows per page' }))
+    await userEvent.click(screen.getByRole('option', { name: '50' }))
+    await waitFor(() => {
+      const params = new URLSearchParams(
+        screen.getByTestId('location-probe').textContent?.split('?')[1] ?? '',
+      )
+      expect(params.get('per_page')).toBe('50')
+      expect(params.get('page')).toBeNull()
+      expect(params.get('view')).toBe('grouped')
+    })
+  })
+
+  it('falls back to page 1 on oversized tampered ?page=', async () => {
+    mockApi(60)
+    renderPage('/?page=999999999999999999999999')
+
+    await waitFor(() => {
+      expect(requests.at(-1)?.get('offset')).toBe('0')
+    })
+  })
+})

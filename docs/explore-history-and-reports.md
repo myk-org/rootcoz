@@ -53,7 +53,7 @@ rootcoz reports overrides --status completed --tags nightly,smoke
 rootcoz reports issues --team alpha --review-status reviewed
 ```
 
-> **Tip:** The `Reports` page keeps its active tab and filters in the URL, so you can refresh, bookmark, or share the same filtered view.
+> **Tip:** The `Dashboard`, `History`, and `Reports` pages keep their active tabs, filters, grouping, and pagination in the URL, so you can refresh, bookmark, or share the same filtered view.
 
 Saved report presets appear directly under `Reports` in the sidebar, grouped into `Server` and `User` when those groups have entries; both `Reports` and its shortcuts are shown only when your account has reports access (admins always do). Clicking `Reports` opens the page, while its chevron and the `Server`/`User` headers toggle the shortcut lists and remember your open or closed choices per signed-in user in browser storage. Creating, updating, renaming, and deleting presets stays in the `Presets` menu on the filter bar — see [Tracking Analysis Progress](track-analysis-progress.html) for full preset and sidebar disclosure details.
 

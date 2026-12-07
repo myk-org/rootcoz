@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '@/lib/api'
+import {
+  patchSearchParams,
+  readDateParam,
+  readEnumParam,
+  readPositiveIntParam,
+  useUrlTextParam,
+} from '@/lib/urlState'
 import { parseApiTimestamp, resolveBuildDisplayId } from '@/lib/utils'
 import type { FailureHistoryEntry } from '@/types'
 import { DateRangePresetFilter } from '@/components/shared/DateRangePresetFilter'
@@ -52,26 +59,30 @@ export function HistoryPage() {
 
 function FailureHistoryTab() {
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [data, setData] = useState<FailureHistoryEntry[]>([])
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [inputValue, setInputValue] = useState('')
-  const [search, setSearch] = useState('')
-  const [classification, setClassification] = useState('ALL')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo] = useState('')
+  const {
+    inputValue,
+    value: search,
+    setInputValue: handleSearch,
+    commitNow: commitSearchNow,
+  } = useUrlTextParam(searchParams, setSearchParams, 'search', {
+    onCommitPatch: { page: null },
+  })
+  const classification = readEnumParam(
+    searchParams,
+    'classification',
+    CLASSIFICATION_FILTER_OPTIONS,
+    'ALL',
+  )
+  const dateFrom = readDateParam(searchParams, 'date_from')
+  const dateTo = readDateParam(searchParams, 'date_to')
   const { sortKey, sortDir, handleSort } = useTableSort('hist', 'analyzed_at', 'desc', ['analyzed_at'])
-  const [page, setPage] = useState(1)
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>(null)
+  const page = readPositiveIntParam(searchParams, 'page', 1)
   const requestSeqRef = useRef(0)
-
-  const clearDebounce = useCallback(() => {
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current)
-      debounceRef.current = null
-    }
-  }, [])
 
   const fetchData = useCallback(
     async (s: string, cls: string, p: number, from: string, to: string) => {
@@ -113,35 +124,32 @@ function FailureHistoryTab() {
     fetchData(search, classification, page, dateFrom, dateTo)
   }, [page, classification, fetchData, search, dateFrom, dateTo])
 
-  // Cleanup debounce on unmount
+  // Invalidate in-flight request on unmount
   useEffect(() => {
     return () => {
-      clearDebounce()
       requestSeqRef.current += 1
     }
-  }, [clearDebounce])
-
-  // Debounce search — only updates state after delay
-  function handleSearch(v: string) {
-    setInputValue(v)
-    clearDebounce()
-    debounceRef.current = setTimeout(() => {
-      setSearch(v)
-      setPage(1)
-    }, 300)
-  }
+  }, [])
 
   function handleClassification(v: string) {
-    clearDebounce()
-    setSearch(inputValue)
-    setClassification(v)
-    setPage(1)
+    commitSearchNow(inputValue, {
+      classification: v === 'ALL' ? null : v,
+      page: null,
+    })
   }
 
   function handleDateRangeChange(from: string, to: string) {
-    setDateFrom(from)
-    setDateTo(to)
-    setPage(1)
+    patchSearchParams(setSearchParams, {
+      date_from: from || null,
+      date_to: to || null,
+      page: null,
+    })
+  }
+
+  function handlePageChange(nextPage: number) {
+    patchSearchParams(setSearchParams, {
+      page: nextPage <= 1 ? null : String(nextPage),
+    })
   }
 
   // Client-side sort applies to the current page only. Server-side sorting
@@ -272,7 +280,7 @@ function FailureHistoryTab() {
         </Table>
       )}
 
-      <Pagination page={page} totalPages={totalPages} onPageChange={setPage} />
+      <Pagination page={page} totalPages={totalPages} onPageChange={handlePageChange} />
     </div>
   )
 }
