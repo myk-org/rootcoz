@@ -1512,7 +1512,7 @@ class TestRootCozClientAnalyzeRaw:
         )
         assert result["status"] == "queued"
 
-    def test_analyze_raw_omits_empty_job_name(self):
+    def test_analyze_raw_omits_unset_job_name(self):
         def handler(request):
             body = json.loads(request.content)
             assert body["type"] == "raw"
@@ -1521,6 +1521,20 @@ class TestRootCozClientAnalyzeRaw:
 
         client = _make_client(handler)
         client.analyze(
+            type="raw",
+            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
+        )
+
+    def test_analyze_raw_sends_explicit_empty_job_name(self):
+        def handler(request):
+            body = json.loads(request.content)
+            assert body["type"] == "raw"
+            assert body["job_name"] == ""
+            return httpx.Response(202, json={"status": "queued", "job_id": "r4"})
+
+        client = _make_client(handler)
+        client.analyze(
+            job_name="",
             type="raw",
             failures=[{"test_name": "t.Foo", "error_message": "boom"}],
         )

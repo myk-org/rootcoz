@@ -2085,7 +2085,10 @@ def analyze(
             typer.echo(f"Error: file not found: {xml_file}", err=True)
             raise typer.Exit(1)
 
-    if source in ("file", "raw") and job_name:
+    job_name_explicit = (
+        ctx.get_parameter_source("job_name") == ParameterSource.COMMANDLINE
+    )
+    if source in ("file", "raw") and (job_name or job_name_explicit):
         from rootcoz.models import validate_file_job_name
 
         try:
@@ -2247,7 +2250,12 @@ def analyze(
                 )
                 raise typer.Exit(1)
             post = client.submit if ingest_only else client.analyze
-            data = post(job_name=job_name, name=name, type="raw", **extras)
+            data = post(
+                job_name=job_name if (job_name or job_name_explicit) else None,
+                name=name,
+                type="raw",
+                **extras,
+            )
         elif source == "prow":
             extras["prow_job_name"] = job_name
             extras["build_id"] = build_number

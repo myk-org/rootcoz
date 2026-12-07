@@ -2246,6 +2246,109 @@ class TestRawJobNaming:
         assert stored["job_name"] == "my-raw-job"
         assert stored["display_name"] == "my-raw-job"
 
+    def test_reanalyze_raw_job_ignores_unknown_hostile_job_name_override(
+        self, test_client
+    ) -> None:
+        with patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock):
+            resp = test_client.post(
+                "/submit",
+                json={
+                    "type": "raw",
+                    "job_name": "my-raw-job",
+                    "failures": self._FAILURES,
+                },
+            )
+        assert resp.status_code == 202
+        orig_job_id = resp.json()["job_id"]
+
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mock_reanalyze:
+            re_resp = test_client.post(
+                f"/re-analyze/{orig_job_id}",
+                json={
+                    "job_name": "../evil",
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+            )
+        assert re_resp.status_code == 202
+        new_job_id = re_resp.json()["job_id"]
+        assert mock_reanalyze.await_args.kwargs["display_name"] == "my-raw-job"
+        stored = test_client.get(f"/results/{new_job_id}").json()["result"]
+        assert stored["job_name"] == "my-raw-job"
+
+    def test_failed_raw_run_with_distinct_display_name_preserves_job_name(
+        self, test_client
+    ) -> None:
+        from types import SimpleNamespace
+
+        from rootcoz.main import _process_ci_source_analysis
+        from rootcoz.rootcoz_repo_settings import RootcozSettingsError
+        from rootcoz.sources.raw_source import RawSource
+
+        payload = {
+            "type": "raw",
+            "job_name": "my-raw-job",
+            "name": "Custom Raw Display",
+            "failures": self._FAILURES,
+            "ai_provider": "claude",
+            "ai_model": "test-model",
+        }
+
+        # Case 1: failure inside _fail_settings_overlay after fetch()
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mock_process:
+            resp = test_client.post("/analyze", json=payload)
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        fake_ws = SimpleNamespace(
+            workspace=Path("/tmp"),
+            repo_path=None,
+            tests_repo_path=None,
+            cloned_repos={},
+        )
+        with (
+            patch(
+                "rootcoz.main._preflight_sidecar_check",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch(
+                "rootcoz.main.setup_analysis_workspace",
+                new_callable=AsyncMock,
+                return_value=(fake_ws, ""),
+            ),
+            patch(
+                "rootcoz.main.resolve_repo_analysis_settings",
+                new_callable=AsyncMock,
+                side_effect=RootcozSettingsError("invalid settings"),
+            ),
+        ):
+            asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
+        stored = test_client.get(f"/results/{job_id}").json()["result"]
+        assert stored["job_name"] == "my-raw-job"
+        assert stored["display_name"] == "Custom Raw Display"
+
+        # Case 2: failure before fetch() returns (generic exception handler)
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mock_process2:
+            resp2 = test_client.post("/analyze", json=payload)
+        assert resp2.status_code == 202
+        job_id2 = resp2.json()["job_id"]
+        with patch.object(
+            RawSource,
+            "fetch",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("fetch failed"),
+        ):
+            asyncio.run(_process_ci_source_analysis(**mock_process2.await_args.kwargs))
+        stored2 = test_client.get(f"/results/{job_id2}").json()["result"]
+        assert stored2["job_name"] == "my-raw-job"
+        assert stored2["display_name"] == "Custom Raw Display"
+
 
 class TestProwIdentityStamping:
     """Tests for ProwSource identity helpers."""

@@ -37,9 +37,7 @@ class RawSource(CISource):
         self._failures = failures or []
         self._passed_tests = passed_tests or []
         self._skipped_tests = skipped_tests or []
-        self._job_name = (
-            job_name.strip() if isinstance(job_name, str) and job_name.strip() else None
-        )
+        self._job_name = self._normalize_job_name(job_name)
         if not (self._failures or self._passed_tests or self._skipped_tests):
             raise ValueError(
                 "At least one test list (failures, passed_tests, or skipped_tests) must not be empty"

@@ -1119,12 +1119,13 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
         description="Analysis type: jenkins (CI job), file (JUnit XML), raw (failure list), or prow (Prow CI job)"
     )
 
-    # Jenkins/file job name (required for type="jenkins", optional for type="file")
+    # Jenkins/file/raw job name (required for type="jenkins", optional for type="file" or "raw")
     job_name: str | None = Field(
         default=None,
         description=(
             "Job name (required for type=jenkins; optional for type=file, "
-            "overrides JUnit <testsuite name>)"
+            "overrides JUnit <testsuite name>; optional for type=raw, "
+            "defaults to raw-analysis-<id>)"
         ),
     )
     build_number: int | None = Field(

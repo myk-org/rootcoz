@@ -4558,7 +4558,10 @@ class TestAnalyzeSourceFlag:
         assert "../bad" not in result.output
         mock_client.analyze.assert_not_called()
 
-    def test_analyze_source_raw_rejects_blank_job_name(self, mock_client):
+    @pytest.mark.parametrize("blank_name", ["", "   "])
+    def test_analyze_source_raw_rejects_blank_job_name(
+        self, mock_client, blank_name: str
+    ):
         result = runner.invoke(
             app,
             [
@@ -4566,7 +4569,7 @@ class TestAnalyzeSourceFlag:
                 "--source",
                 "raw",
                 "--job-name",
-                "   ",
+                blank_name,
                 "--failures",
                 '[{"test_name": "t.Foo", "error_message": "boom"}]',
             ],

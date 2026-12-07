@@ -1167,7 +1167,7 @@ class RootCozClient:
 
     def analyze(
         self,
-        job_name: str = "",
+        job_name: str | None = None,
         build_number: int = 0,
         *,
         name: str = "",
@@ -1209,7 +1209,7 @@ class RootCozClient:
             if build_number <= 0:
                 raise ValueError("build_number must be positive for Jenkins analysis")
             body["build_number"] = build_number
-        if job_name and body["type"] in ("jenkins", "raw"):
+        if job_name is not None and body["type"] in ("jenkins", "raw"):
             body["job_name"] = job_name
         self._apply_optional_analysis_fields(
             body,
@@ -1229,7 +1229,7 @@ class RootCozClient:
 
     def submit(
         self,
-        job_name: str = "",
+        job_name: str | None = None,
         build_number: int = 0,
         *,
         name: str = "",

@@ -29,7 +29,7 @@ class FileSource(CISource):
             job_name: Optional explicit job name for this file analysis.
         """
         self._raw_xml = raw_xml
-        self._job_name = job_name
+        self._job_name = self._normalize_job_name(job_name)
 
     async def fetch(self) -> CISourceResult:
         """Parse XML and extract all test outcomes.

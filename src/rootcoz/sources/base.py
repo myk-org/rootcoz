@@ -306,12 +306,14 @@ class CISource(ABC):
         return base_params
 
     @staticmethod
+    def _normalize_job_name(value: Any) -> str | None:
+        """Return a stripped non-empty job name string, or ``None``."""
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    @staticmethod
     def _extract_job_name(body: Any) -> str | None:
         """Return a stripped explicit ``job_name`` from ``body``, or ``None``."""
-        job_name = getattr(body, "job_name", None)
-        return (
-            job_name.strip() if isinstance(job_name, str) and job_name.strip() else None
-        )
+        return CISource._normalize_job_name(getattr(body, "job_name", None))
 
     @staticmethod
     def _persist_optional_job_name(
