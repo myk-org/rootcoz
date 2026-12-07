@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -5841,3 +5842,46 @@ class TestReportsCommands:
             ],
         }
         assert "Total issues created: 2" in _invoke("reports issues").output
+
+
+class TestAdminDbBackupCommand:
+    """Tests for `rootcoz admin db-backup`."""
+
+    def test_db_backup_explicit_output_path(self, mock_client, tmp_path):
+        target = tmp_path / "backup.db.zst"
+        mock_client.admin_download_db_backup.return_value = 4096
+
+        res = runner.invoke(app, ["admin", "db-backup", "-o", str(target)])
+        assert res.exit_code == 0, res.output
+        mock_client.admin_download_db_backup.assert_called_once_with(str(target))
+        assert f"Saved database backup to {target} (4096 bytes)" in res.output
+
+    def test_db_backup_default_filename(self, mock_client):
+        mock_client.admin_download_db_backup.return_value = 1024
+
+        res = runner.invoke(app, ["admin", "db-backup"])
+        assert res.exit_code == 0, res.output
+        mock_client.admin_download_db_backup.assert_called_once()
+        chosen_path = mock_client.admin_download_db_backup.call_args[0][0]
+        assert re.match(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.zst$", chosen_path)
+        assert f"Saved database backup to {chosen_path} (1024 bytes)" in res.output
+
+    def test_db_backup_stdout_prints_no_status_noise(self, mock_client):
+        mock_client.admin_download_db_backup.return_value = 2048
+
+        res = runner.invoke(app, ["admin", "db-backup", "-o", "-"])
+        assert res.exit_code == 0, res.output
+        mock_client.admin_download_db_backup.assert_called_once_with("-")
+        assert res.output == ""
+
+    def test_db_backup_error_exits_nonzero(self, mock_client, tmp_path):
+        mock_client.admin_download_db_backup.side_effect = RootCozError(
+            status_code=409,
+            detail="A database backup is already in progress. Try again shortly.",
+        )
+
+        res = runner.invoke(
+            app, ["admin", "db-backup", "-o", str(tmp_path / "out.db.zst")]
+        )
+        assert res.exit_code == 1
+        assert "already in progress" in res.output

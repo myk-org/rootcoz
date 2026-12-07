@@ -436,6 +436,7 @@ On both `/api/dashboard/filtered` (`label=...`) and `/api/reports/*` (`tags=...`
 | GET | `/api/admin/component-versions` | Backend, sidecar, and chart versions |
 | GET | `/api/admin/server-status` | Live server status: `disk` (filesystem usage of the data directory plus `transcripts_bytes` — every regular file under the transcripts directory, summed recursively — and `transcripts_files` — the top-level `*.jsonl` regular files the sidecar prunes, `0` when the directory exists with none and `null` when it is absent or unreadable — and `transcripts_oldest_age_seconds`, the oldest counted file's age, `null` when there are no files *or* when the probe could not read the directory; `transcripts_files` (`0` vs `null`) tells the two `null` ages apart — plus `database_bytes` and `logs_bytes`), `cpu` (`process_percent`, `quota_cores`, `quota_state` = `set`/`unlimited`/`unknown`), `memory` (`rss_bytes`, `current_bytes`, `working_set_bytes`, `limit_bytes`, `limit_state`, `percent_of_limit` from the working set), `process` (`git_sha`, `restart_count` — `null` inside a container), `database` (size including the WAL, row counts, `compression_ratio`), `sidecar`, `activity` (`analyses_running`, `analyses` with per-analysis `elapsed_seconds`, `chat_turns_in_flight`, `sse_clients`), `health_monitor` (`enabled`, `interval_seconds`, `last_sample_ago_seconds`, and `conditions`: one row per condition with `key`, `label`, `state` = `ok`/`firing`, `held_seconds`, `threshold_seconds`, and `age_seconds`/`age_known` for the stuck-analysis condition — `age_known: false` means the age could not be read, which is *not* the same as `age_seconds: null` with `age_known: true`, meaning nothing is running), and `warnings`. Each probe block carries `available`; a probe that cannot read its source answers `{"available": false, "reason": "..."}` instead of failing the request, the health monitor's block included |
 | GET | `/api/admin/db/schema` | Read-only schema dump (excludes blocked sensitive tables and columns) |
+| GET | `/api/admin/db-backup` | Stream a WAL-safe, `zstd`-compressed SQLite database snapshot (`application/zstd`; `operation_id`: `downloadDatabaseBackup`). Admin only (`403 Admin access required` for unauthenticated and non-admin requests); single-flight guarded (`409 Conflict` if another backup is in progress, `507 Insufficient Storage` if temp space is insufficient, `404` if the DB file is missing, `500` if `PRAGMA quick_check` or backup creation fails); authenticated attempts are audited as `admin.db_backup`. See [Database backup](#database-backup) below |
 | GET | `/api/admin/results-retention` | Dry run for results retention: what the limits would delete right now. Parameters `retention_days` (optional, `0`–`36500`) and `max_rows` (optional, `0`–`9223372036854775807`); an omitted parameter uses the stored setting. Returns `{enabled, retention_days, max_rows, jobs, truncated, oldest_created_at, newest_created_at, rows: {<table>: <count>}}`, where `rows` counts every job-scoped table plus `results` for exactly the jobs listed in `jobs`. With both limits `0` it answers `200` with `enabled: false`, `jobs: 0`, `rows: {}`. Read-only: no audit row, nothing deleted, and it applies the same live-task guards and per-run bound as the prune itself. Admin only |
 | POST | `/api/admin/db/query` | Read-only SQL for the admin chat (fail-closed SQLite authorizer blocks writes, `ATTACH`, `VACUUM`, `PRAGMA`, and sensitive tables/columns; nested payloads are recursively redacted) |
 | GET | `/api/admin/chat` | Admin chat history |
@@ -505,6 +506,30 @@ Time bounds are timezone-correct. A bare `YYYY-MM-DD` means a UTC day, so `since
 
 All audit read endpoints require `admin` and return `403 Admin access required` otherwise. `GET /api/admin/audit/stream` pushes each new event as it is written, so an audit page can stay live without polling. Events pass through the same redaction as the list endpoint. A subscriber that cannot keep up is never silently starved: when its queue overflows the stream emits an `audit-gap` event with `{"dropped": N}` at the next event **or** at the next keepalive, whichever comes first — so a burst dropped into an emptying queue is reported within one keepalive window rather than waiting for an event that may never come. A client can then tell the administrator that events were missed instead of showing a broken view as live. The event name and the count are unchanged.
 
+#### Database backup
+
+`GET /api/admin/db-backup` (`operation_id`: `downloadDatabaseBackup`) requires `admin` and returns `403 Admin access required` for unauthenticated and non-admin requests (from `AuthMiddleware` / `_require_admin`, matching the audit endpoints). It takes a WAL-safe consistent snapshot of the SQLite database with `sqlite3.Connection.backup()`, verifies the snapshot with `PRAGMA quick_check` in a background worker thread, compresses it with `zstd`, and streams the resulting `application/zstd` archive.
+
+The endpoint is single-flight guarded so concurrent requests cannot contend for snapshot I/O or temporary disk space. Possible error responses:
+
+- `403 Forbidden` (`Admin access required`) when the request is unauthenticated or the caller is not an `admin`.
+- `409 Conflict` when another backup is already in progress.
+- `507 Insufficient Storage` when available temporary space is insufficient for the snapshot and compressed archive.
+- `404 Not Found` when the database file is missing.
+- `500 Internal Server Error` when `PRAGMA quick_check` or backup creation fails.
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | `application/zstd` |
+| `Content-Disposition` | `attachment; filename="rootcoz-results-YYYYMMDDTHHMMSSZ.db.zst"` |
+| `Content-Length` | Compressed archive size in bytes |
+| `Cache-Control` | `no-store` |
+| `X-Backup-SHA256` | Hex SHA-256 digest of the compressed archive |
+| `X-Backup-Uncompressed-Bytes` | Size of the uncompressed SQLite snapshot in bytes |
+
+Every authenticated attempt (admin or non-admin) records an `admin.db_backup` audit event — `success` (`200`, with detail fields including `backup_filename` and `backup_sha256`), `denied` (`403` non-admin or `409` concurrent backup in progress), or `failure` (`404`/`507`/`500`) — while unauthenticated middleware rejections do not write an `admin.db_backup` row.
+
+> **Note:** The backup archive contains only the SQLite database. `ROOTCOZ_ENCRYPTION_KEY` is never included and must be backed up separately. For CLI usage and restore verification, see [CLI Reference](cli-reference.html) and [Managing Users and Server Settings](manage-users-and-server-settings.html#database-backups).
 
 ## Advanced Usage
 

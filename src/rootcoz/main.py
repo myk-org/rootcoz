@@ -44,6 +44,7 @@ from urllib.parse import quote as _urlquote
 from urllib.parse import urlparse
 
 import aiosqlite
+import anyio
 import httpx
 import uvicorn
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
@@ -71,6 +72,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from rootcoz import (
     ai_catalog,
     analysis_slots,
+    db_backup,
     get_child_logger,
     issue_attachments,
     issue_matching,
@@ -1134,17 +1136,18 @@ _AUDIT_RUN_RE = re.compile(r"[A-Za-z0-9_-]{24,}")
 # they are the hashes we compute ourselves. Anywhere else a hex token is
 # scrubbed like any other run.
 _AUDIT_HEX_DIGEST_RE = re.compile(r"\A[0-9a-f]{24,}\Z")
-_AUDIT_DIGEST_DETAIL_KEYS: frozenset[str] = frozenset({"sql_hash"})
+_AUDIT_DIGEST_DETAIL_KEYS: frozenset[str] = frozenset({"sql_hash", "backup_sha256"})
 # A detail that names a destination the create call used (the tracker's link,
-# repository, site or project). Those are identifiers, and a repository named
-# ``OpenShiftVirtualization2024`` is credential-shaped to the bare-run heuristic
-# below — which would leave the row's own destination unreadable. A known
-# credential prefix is still scrubbed. The exemption covers a destination this
-# process RESOLVED or validated, never text a caller typed: a value that is
-# merely stored under one of these names still has to be shaped like one (see
-# :func:`_refused_issue_details`).
+# repository, site or project) or a server-generated artifact filename. Those
+# are identifiers, and a repository named ``OpenShiftVirtualization2024`` or an
+# ISO-8601 timestamped filename like ``rootcoz-results-20261207T093503Z.db.zst``
+# is credential-shaped to the bare-run heuristic below — which would leave the
+# row's own destination unreadable. A known credential prefix is still scrubbed.
+# The exemption covers a destination this process RESOLVED or validated, never
+# text a caller typed: a value that is merely stored under one of these names
+# still has to be shaped like one (see :func:`_refused_issue_details`).
 _AUDIT_DESTINATION_DETAIL_KEYS: frozenset[str] = frozenset(
-    {"url", "repo", "site", "jira_project"}
+    {"url", "repo", "site", "jira_project", "backup_filename"}
 )
 # A lowercase letters-and-digits run of this length with no separator is the
 # shape of a hex/base32 blob, the one id-like form that is also credential-like.
@@ -3487,15 +3490,36 @@ async def _reclaim_abandoned_workspaces(
     chats, chats_seen, kept = await _reclaim_chat_workspaces(job_ids)
     extracts, extracts_seen = await _reclaim_artifact_extracts(base, kept)
     attachments, attachments_seen = await _reclaim_issue_attachments(job_ids, owner_ids)
+    backups, backups_seen = await asyncio.to_thread(
+        db_backup.reclaim_abandoned_backups,
+        (base, storage.current_db_path().parent),
+        older_than=_PROCESS_STARTED_AT,
+    )
+    if backup_survivors := backups_seen - backups:
+        logger.warning(
+            "Startup reclaim: %d abandoned database backup staging dir(s) survived "
+            "their delete and stay until the next restart",
+            backup_survivors,
+        )
     await asyncio.to_thread(_purge_legacy_http_tools_dumps, base)
-    reclaimed = trees + chats + extracts + attachments
+    reclaimed = trees + chats + extracts + attachments + backups
     survivors = (
         (trees_seen - trees)
         + (chats_seen - chats)
         + (extracts_seen - extracts)
         + (attachments_seen - attachments)
+        + (backups_seen - backups)
     )
     if reclaimed or survivors:
+        details: dict[str, int] = {
+            "workspace_trees": trees,
+            "chat_workspaces": chats,
+            "artifact_extracts": extracts,
+            "issue_attachments": attachments,
+            "survived": survivors,
+        }
+        if backups:
+            details["db_backups"] = backups
         await record_audit(
             action="startup.workspace_reclaim",
             actor="system",
@@ -3504,13 +3528,7 @@ async def _reclaim_abandoned_workspaces(
                 "process temp roots and data directory"
             ),
             outcome="failure" if survivors else "success",
-            details={
-                "workspace_trees": trees,
-                "chat_workspaces": chats,
-                "artifact_extracts": extracts,
-                "issue_attachments": attachments,
-                "survived": survivors,
-            },
+            details=details,
         )
     return reclaimed
 
@@ -4140,6 +4158,24 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 _spawn_background(_safe_track_user(username))
 
             if path.startswith("/api/admin/") and not is_admin:
+                if (
+                    path_key == "/api/admin/db-backup"
+                    and has_valid_session
+                    and username
+                ):
+                    await record_audit(
+                        action="admin.db_backup",
+                        actor=username,
+                        message=(
+                            f"User '{username}' denied database backup "
+                            "(admin access required)"
+                        ),
+                        target_type="database",
+                        target_id=storage.current_db_path().name,
+                        outcome="denied",
+                        details={"reason": "admin_required"},
+                        request=request,
+                    )
                 return JSONResponse(
                     status_code=403, content={"detail": "Admin access required"}
                 )
@@ -4469,8 +4505,18 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
         return response
 
 
+class _GZipMiddleware(GZipMiddleware):
+    """Skip gzip on endpoints that already stream compressed archives."""
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") == "/api/admin/db-backup":
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 app.add_middleware(CacheControlMiddleware)
-app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(_GZipMiddleware, minimum_size=500)
 
 
 def _mask_pydantic_error(error: dict[str, Any]) -> dict[str, Any]:
@@ -17230,6 +17276,318 @@ async def admin_server_status(request: Request) -> dict[str, Any]:
             chat_turns=_chat_turns_in_flight(),
         )
     )
+
+
+_DB_BACKUP_ERROR_MAP: tuple[tuple[type[Exception], int, str, str, str, bool], ...] = (
+    (
+        db_backup.BackupSourceMissingError,
+        404,
+        "db_missing",
+        "database file missing",
+        "Database file not found.",
+        False,
+    ),
+    (
+        db_backup.BackupStorageError,
+        507,
+        "insufficient_disk_space",
+        "insufficient disk space",
+        "Insufficient free disk space to create database backup.",
+        False,
+    ),
+    (
+        db_backup.BackupIntegrityError,
+        500,
+        "integrity_check_failed",
+        "integrity check failed",
+        "Database backup integrity check failed.",
+        True,
+    ),
+)
+
+
+class _CleanupStreamingResponse(StreamingResponse):
+    """StreamingResponse that deterministically runs sync cleanup off the event loop."""
+
+    def __init__(
+        self,
+        *args: Any,
+        on_cleanup: Callable[[], None],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_cleanup = on_cleanup
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            task = asyncio.create_task(asyncio.to_thread(self._on_cleanup))
+            _background_tasks.add(task)
+
+            def _done(done_task: asyncio.Task[Any]) -> None:
+                _background_tasks.discard(done_task)
+                if not done_task.cancelled():
+                    exc = done_task.exception()
+                    if exc is not None:
+                        logger.warning("Streaming response cleanup failed: %s", exc)
+
+            task.add_done_callback(_done)
+            with (
+                anyio.CancelScope(shield=True),
+                contextlib.suppress(asyncio.CancelledError),
+            ):
+                await asyncio.wait({task})
+
+
+@app.get("/api/admin/db-backup", operation_id="downloadDatabaseBackup")
+async def download_database_backup(request: Request) -> StreamingResponse:
+    """Create and stream a verified, zstd-compressed online SQLite backup (admin only)."""
+    db_path = storage.current_db_path()
+    target_id = db_path.name
+    actor = auth_principal.get_principal(request).username
+
+    try:
+        _require_admin(request)
+    except HTTPException as exc:
+        await _record_refused_attempt(
+            action="admin.db_backup",
+            request=request,
+            message=f"User '{actor}' attempted database backup",
+            target_type="database",
+            target_id=target_id,
+            exc=exc,
+        )
+        raise
+
+    async def _audit(
+        *,
+        message: str,
+        outcome: Literal["success", "failure", "denied"],
+        details: dict[str, Any],
+    ) -> None:
+        await record_audit(
+            action="admin.db_backup",
+            actor=actor,
+            message=message,
+            target_type="database",
+            target_id=target_id,
+            outcome=outcome,
+            details=details,
+            request=request,
+        )
+
+    if not db_backup.try_acquire_backup_slot():
+        await _audit(
+            message=f"Admin '{actor}' was denied database backup (already in progress)",
+            outcome="denied",
+            details={"reason": "backup_in_progress"},
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="A database backup is already in progress. Try again shortly.",
+        )
+
+    cancel_event = threading.Event()
+    handoff_lock = threading.Lock()
+    cancelled_before_handoff = False
+    worker_artifact: db_backup.DatabaseBackupArtifact | None = None
+
+    def _run_backup() -> db_backup.DatabaseBackupArtifact:
+        nonlocal worker_artifact
+        try:
+            created = db_backup.create_compressed_db_backup(
+                db_path, cancel_event=cancel_event
+            )
+        except BaseException:
+            db_backup.release_backup_slot()
+            raise
+        with handoff_lock:
+            if cancelled_before_handoff:
+                abandoned = created
+            else:
+                worker_artifact = created
+                abandoned = None
+        if abandoned is not None:
+            try:
+                abandoned.cleanup()
+            finally:
+                db_backup.release_backup_slot()
+            raise db_backup.BackupCancelledError("Database backup cancelled")
+        return created
+
+    def _finish_bg_task(task: asyncio.Task[Any]) -> None:
+        _background_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    artifact: db_backup.DatabaseBackupArtifact | None = None
+    release_slot_in_finally = True
+    try:
+        # Transfer slot ownership to the worker thread until it hands back an artifact;
+        # asyncio.wait() avoids cancelling the task so the worker always runs its cleanup.
+        backup_task: asyncio.Task[db_backup.DatabaseBackupArtifact] = (
+            asyncio.create_task(asyncio.to_thread(_run_backup))
+        )
+        _background_tasks.add(backup_task)
+        backup_task.add_done_callback(_finish_bg_task)
+        release_slot_in_finally = False
+
+        try:
+            await asyncio.wait({backup_task})
+            artifact = backup_task.result()
+            release_slot_in_finally = True
+        except asyncio.CancelledError:
+            cancel_event.set()
+            with handoff_lock:
+                cancelled_before_handoff = True
+                handed_off = worker_artifact
+                worker_artifact = None
+            if handed_off is not None:
+                artifact = handed_off
+                release_slot_in_finally = True
+            raise
+        except Exception as exc:
+            for (
+                exc_type,
+                status_code,
+                reason,
+                audit_note,
+                http_detail,
+                is_error,
+            ) in _DB_BACKUP_ERROR_MAP:
+                if isinstance(exc, exc_type):
+                    log_fn = logger.error if is_error else logger.warning
+                    log_fn(
+                        "Database backup failed (%s) for %s: %s",
+                        reason,
+                        target_id,
+                        exc,
+                    )
+                    await _audit(
+                        message=f"Admin '{actor}' failed database backup ({audit_note})",
+                        outcome="failure",
+                        details={"reason": reason},
+                    )
+                    raise HTTPException(
+                        status_code=status_code,
+                        detail=http_detail,
+                    ) from None
+            logger.exception("Database backup failed for %s", target_id)
+            await _audit(
+                message=f"Admin '{actor}' failed database backup",
+                outcome="failure",
+                details={"reason": "backup_failed"},
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Database backup failed.",
+            ) from None
+
+        await _audit(
+            message=(
+                f"Admin '{actor}' created database backup {artifact.filename} "
+                f"({artifact.compressed_bytes} bytes compressed, "
+                f"{artifact.uncompressed_bytes} bytes uncompressed)"
+            ),
+            outcome="success",
+            details={
+                "backup_filename": artifact.filename,
+                "uncompressed_bytes": artifact.uncompressed_bytes,
+                "compressed_bytes": artifact.compressed_bytes,
+                "backup_sha256": artifact.sha256,
+                "duration_seconds": round(artifact.duration_seconds, 2),
+            },
+        )
+
+        # Guarded so both generator finally and response __call__ finally can run
+        # safely without ever releasing a subsequent request's slot.
+        cleanup_lock = threading.Lock()
+        cleaned_up = False
+        io_lock = threading.Lock()
+        fh: BinaryIO | None = None
+        closed = False
+        staged = artifact
+
+        def cleanup_once() -> None:
+            nonlocal cleaned_up
+            with cleanup_lock:
+                if cleaned_up:
+                    return
+                cleaned_up = True
+                try:
+                    staged.cleanup()
+                finally:
+                    db_backup.release_backup_slot()
+
+        def _close_and_cleanup() -> None:
+            nonlocal closed, fh
+            with io_lock:
+                closed = True
+                handle = fh
+                fh = None
+                if handle is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        handle.close()
+            cleanup_once()
+
+        # Sync generator: Starlette iterates sync generators in its threadpool,
+        # while io_lock synchronizes reads against disconnect-triggered close.
+        def stream_and_cleanup() -> Iterator[bytes]:
+            nonlocal fh
+            try:
+                with io_lock:
+                    if closed:
+                        return
+                    fh = staged.archive_path.open("rb")
+                while True:
+                    with io_lock:
+                        if closed or fh is None:
+                            return
+                        chunk = fh.read(65536)
+                    if not chunk:
+                        return
+                    yield chunk
+            finally:
+                _close_and_cleanup()
+
+        response = _CleanupStreamingResponse(
+            stream_and_cleanup(),
+            media_type="application/zstd",
+            headers={
+                "Content-Disposition": f'attachment; filename="{staged.filename}"',
+                "Content-Length": str(staged.compressed_bytes),
+                "Cache-Control": "no-store",
+                "X-Backup-SHA256": staged.sha256,
+                "X-Backup-Uncompressed-Bytes": str(staged.uncompressed_bytes),
+            },
+            on_cleanup=_close_and_cleanup,
+        )
+        release_slot_in_finally = False
+        return response
+    finally:
+        if release_slot_in_finally:
+            if artifact is not None:
+                leftover = artifact
+
+                def _cleanup_and_release() -> None:
+                    try:
+                        leftover.cleanup()
+                    finally:
+                        db_backup.release_backup_slot()
+
+                cleanup_task = asyncio.create_task(
+                    asyncio.to_thread(_cleanup_and_release)
+                )
+                _background_tasks.add(cleanup_task)
+                cleanup_task.add_done_callback(_finish_bg_task)
+                with (
+                    anyio.CancelScope(shield=True),
+                    contextlib.suppress(asyncio.CancelledError),
+                ):
+                    await asyncio.wait({cleanup_task})
+            else:
+                db_backup.release_backup_slot()
 
 
 @app.get("/metrics", operation_id="prometheusMetrics")

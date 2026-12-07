@@ -488,6 +488,9 @@ def test_exemptions_are_not_stale() -> None:
         "issue_attachment.delete",
         "provider.models_refresh",
         "admin.settings_export",
+        # GET /api/admin/db-backup streams a full database snapshot; the
+        # mutating-route gate only inspects POST/PUT/DELETE/PATCH (#734).
+        "admin.db_backup",
         "audit.export",
         # The server reporting a document it did not store (#456).
         "result.enriched_xml_omitted",

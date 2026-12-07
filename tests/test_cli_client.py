@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -1976,10 +1977,7 @@ class TestDownloadsAndStreaming:
         dest = tmp_path / "evidence.bin"
         client = _make_client(ok_handler)
         assert client.download_issue_attachment("att/id", str(dest)) == len(binary)
-        assert (
-            dest.read_bytes() == binary
-            and not (tmp_path / "evidence.bin.part").exists()
-        )
+        assert dest.read_bytes() == binary and list(tmp_path.glob("*.part")) == []
 
         assert client.download_issue_attachment("att/id", "-") == len(binary)
         captured = capsysbinary.readouterr()
@@ -1997,20 +1995,15 @@ class TestDownloadsAndStreaming:
 
         with pytest.raises(RootCozError):
             _make_client(drop_handler).download_issue_attachment("att-1", str(existing))
-        assert (
-            existing.read_bytes() == b"original"
-            and not (tmp_path / "keep.bin.part").exists()
-        )
+        assert existing.read_bytes() == b"original" and list(tmp_path.glob("*.part")) == []
 
         audit_target = tmp_path / "audit-drop.csv"
         with pytest.raises(RootCozError):
             _make_client(drop_handler).admin_export_audit(output=str(audit_target))
-        assert (
-            not audit_target.exists()
-            and not (tmp_path / "audit-drop.csv.part").exists()
-        )
+        assert not audit_target.exists() and list(tmp_path.glob("*.part")) == []
 
-        # Symlink destination and planted .part symlink are both refused safely.
+        # Symlink destination is refused safely; unique O_EXCL .part staging
+        # ignores any pre-planted predictable .part symlink without touching its target.
         sentinel = tmp_path / "sentinel.txt"
         sentinel.write_bytes(b"keep-safe")
         link_dest = tmp_path / "link-dest.bin"
@@ -2018,13 +2011,15 @@ class TestDownloadsAndStreaming:
         with pytest.raises(RootCozError, match="Cannot write"):
             client.download_issue_attachment("att/id", str(link_dest))
         assert sentinel.read_bytes() == b"keep-safe"
+        assert list(tmp_path.glob("*.part")) == []
 
         real_dest = tmp_path / "real-dest.bin"
         planted_part = tmp_path / "real-dest.bin.part"
         planted_part.symlink_to(sentinel)
-        with pytest.raises(RootCozError, match="Cannot write"):
-            client.download_issue_attachment("att/id", str(real_dest))
+        assert client.download_issue_attachment("att/id", str(real_dest)) == len(binary)
+        assert real_dest.read_bytes() == binary
         assert planted_part.is_symlink() and sentinel.read_bytes() == b"keep-safe"
+        assert list(tmp_path.glob("*.part")) == [planted_part]
 
 
 # ---------------------------------------------------------------------------
@@ -2347,3 +2342,154 @@ class TestIssueAttachmentsClient:
             assert "duplicate" in detail_lower
         else:
             assert "filed" not in detail_lower and "duplicate" not in detail_lower
+
+
+class TestRootCozClientDbBackup:
+    """Tests for RootCozClient.admin_download_db_backup and SHA-256 stream verification."""
+
+    @pytest.mark.parametrize("uppercase_hex", [False, True])
+    def test_download_db_backup_atomic_and_verifies_sha256(
+        self, tmp_path, uppercase_hex: bool
+    ):
+        payload = b"\x28\xb5\x2f\xfd" + b"compressed-db-bytes" * 64
+        digest = hashlib.sha256(payload).hexdigest()
+        header_digest = digest.upper() if uppercase_hex else digest
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/zstd",
+                    "X-Backup-SHA256": header_digest,
+                },
+            )
+
+        target = tmp_path / "backup.db.zst"
+        written = _make_client(handler).admin_download_db_backup(str(target))
+        assert written == len(payload)
+        assert target.read_bytes() == payload
+        assert list(tmp_path.glob("*.part")) == []
+
+    def test_download_db_backup_sha256_mismatch_removes_part_and_preserves_target(
+        self, tmp_path
+    ):
+        payload = b"corrupted-in-transit"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"X-Backup-SHA256": "0" * 64},
+            )
+
+        # New destination must not be created and .part must be removed.
+        fresh_target = tmp_path / "fresh.db.zst"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(fresh_target))
+        assert exc_info.value.status_code == 0
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        assert not fresh_target.exists()
+        assert list(tmp_path.glob("*.part")) == []
+
+        # Existing destination must not be overwritten on mismatch.
+        existing_target = tmp_path / "existing.db.zst"
+        existing_target.write_bytes(b"original-good-backup")
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(existing_target))
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        assert existing_target.read_bytes() == b"original-good-backup"
+        assert list(tmp_path.glob("*.part")) == []
+
+    @pytest.mark.parametrize(
+        "header_value",
+        [None, "", "   ", "not-a-sha256", "a" * 63, "g" * 64],
+    )
+    def test_download_db_backup_missing_or_invalid_sha256_header_fails_closed(
+        self, tmp_path, capsysbinary, header_value: str | None
+    ):
+        payload = b"unverified-backup-bytes"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            headers = {"Content-Type": "application/zstd"}
+            if header_value is not None:
+                headers["X-Backup-SHA256"] = header_value
+            return httpx.Response(200, content=payload, headers=headers)
+
+        # Fresh file target must not be created and no .part file may be staged.
+        fresh_target = tmp_path / "fresh.db.zst"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(fresh_target))
+        assert exc_info.value.status_code == 0
+        assert "x-backup-sha256" in exc_info.value.detail.lower()
+        assert not fresh_target.exists()
+        assert list(tmp_path.glob("*.part")) == []
+
+        # Existing destination must not be overwritten.
+        existing_target = tmp_path / "existing.db.zst"
+        existing_target.write_bytes(b"original-good-backup")
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(existing_target))
+        assert exc_info.value.status_code == 0
+        assert "x-backup-sha256" in exc_info.value.detail.lower()
+        assert existing_target.read_bytes() == b"original-good-backup"
+        assert list(tmp_path.glob("*.part")) == []
+
+        # Stdout target must fail before emitting any bytes.
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup("-")
+        assert exc_info.value.status_code == 0
+        assert "x-backup-sha256" in exc_info.value.detail.lower()
+        captured = capsysbinary.readouterr()
+        assert captured.out == b""
+
+    def test_download_db_backup_stdout_verifies_sha256(self, capsys):
+        payload = b"streamed-zstd-payload\n"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"X-Backup-SHA256": digest},
+            )
+
+        written = _make_client(ok_handler).admin_download_db_backup("-")
+        assert written == len(payload)
+        assert capsys.readouterr().out.encode() == payload
+
+        def bad_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"X-Backup-SHA256": "f" * 64},
+            )
+
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(bad_handler).admin_download_db_backup("-")
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        capsys.readouterr()
+
+    @pytest.mark.parametrize(
+        ("status_code", "detail"),
+        [
+            (409, "A database backup is already in progress. Try again shortly."),
+            (403, "Admin privileges required"),
+        ],
+    )
+    def test_download_db_backup_http_errors_raise_with_detail(
+        self, tmp_path, status_code: int, detail: str
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status_code, json={"detail": detail})
+
+        target = tmp_path / "denied.db.zst"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(target))
+        assert exc_info.value.status_code == status_code
+        assert detail in exc_info.value.detail
+        assert not target.exists()
+        assert list(tmp_path.glob("*.part")) == []

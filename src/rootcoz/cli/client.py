@@ -3,12 +3,14 @@
 import base64
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import os
 import re
 import stat
 import sys
+import tempfile
 from typing import Any
 from urllib.parse import quote
 
@@ -26,6 +28,9 @@ _MAX_ATTACHMENT_FILE_BYTES = 5 * 1024 * 1024
 _MAX_ATTACHMENT_TOTAL_BYTES = 10 * 1024 * 1024
 # Outlives server issue creation plus the 65s native attachment upload deadline.
 _ISSUE_ATTACHMENT_REQUEST_TIMEOUT = 150.0
+# Large online SQLite backups can take several minutes to stage and stream.
+_DB_BACKUP_READ_TIMEOUT = 600.0
+_DB_BACKUP_IO_TIMEOUT = 30.0
 
 _TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SYMLINK_ERRNOS = frozenset(
@@ -149,14 +154,32 @@ def _encode_attachments(paths: list[str] | None) -> list[dict[str, str]]:
     return result
 
 
-def _copy_stream(response: httpx.Response, sink: Any) -> int:
+def _copy_stream(
+    response: httpx.Response, sink: Any, *, hasher: Any | None = None
+) -> int:
     """Write a streamed response body to *sink*; return bytes written."""
     written = 0
     for chunk in response.iter_bytes():
         sink.write(chunk)
+        if hasher is not None:
+            hasher.update(chunk)
         written += len(chunk)
     sink.flush()
     return written
+
+
+def _verify_stream_sha256(hasher: Any | None, expected_hex: str) -> None:
+    """Raise RootCozError if *hasher* digest does not match *expected_hex*."""
+    if hasher is None or not expected_hex:
+        return
+    actual_hex = hasher.hexdigest().lower()
+    if actual_hex != expected_hex:
+        raise RootCozError(
+            status_code=0,
+            detail=(
+                f"Backup checksum mismatch: expected {expected_hex}, got {actual_hex}"
+            ),
+        )
 
 
 class RootCozClient:
@@ -764,20 +787,46 @@ class RootCozClient:
             f"/api/admin/transcripts/{quote(session_id, safe='')}", path
         )
 
+    def admin_download_db_backup(self, path: str) -> int:
+        """Stream a verified, zstd-compressed SQLite backup to *path* (``-`` = stdout). Admin only."""
+        io_timeout = max(self.timeout, _DB_BACKUP_IO_TIMEOUT)
+        backup_timeout = httpx.Timeout(
+            connect=io_timeout,
+            read=max(self.timeout, _DB_BACKUP_READ_TIMEOUT),
+            write=io_timeout,
+            pool=io_timeout,
+        )
+        return self._stream_to_file(
+            "/api/admin/db-backup",
+            path,
+            verify_sha256_header="X-Backup-SHA256",
+            timeout=backup_timeout,
+        )
+
     def _stream_to_file(
-        self, url: str, path: str, params: dict[str, Any] | None = None
+        self,
+        url: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        verify_sha256_header: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
     ) -> int:
         """Stream one GET response to *path* (``-`` = stdout); bytes written.
 
         Consumes the server's streamed chunks instead of buffering the whole
-        download in memory. A file target is written to ``<path>.part`` and only
-        renamed into place once the stream completed, so an interrupted export
-        never leaves a truncated file that looks like a valid one.
+        download in memory. A file target is written to a unique staging file
+        alongside *path* and only renamed into place once the stream completed
+        (and verified, when *verify_sha256_header* is provided), so an
+        interrupted or corrupted transfer never leaves a partial file at *path*.
         """
         if params:
             params = {k: v for k, v in params.items() if v is not None and v != ""}
+        stream_kwargs: dict[str, Any] = {"params": params}
+        if timeout is not None:
+            stream_kwargs["timeout"] = timeout
         try:
-            with self._client.stream("GET", url, params=params) as response:
+            with self._client.stream("GET", url, **stream_kwargs) as response:
                 if response.status_code != 200:
                     response.read()
                     detail = ""
@@ -786,34 +835,51 @@ class RootCozClient:
                     except ValueError, KeyError:
                         detail = response.text
                     raise RootCozError(status_code=response.status_code, detail=detail)
+                expected_sha256 = ""
+                if verify_sha256_header is not None:
+                    expected_sha256 = (
+                        response.headers.get(verify_sha256_header, "").strip().lower()
+                    )
+                    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+                        raise RootCozError(
+                            status_code=0,
+                            detail=f"Missing or invalid {verify_sha256_header} header",
+                        )
+                hasher = hashlib.sha256() if expected_sha256 else None
                 written = 0
                 if path == "-":
                     try:
-                        written = _copy_stream(response, sys.stdout.buffer)
+                        written = _copy_stream(
+                            response, sys.stdout.buffer, hasher=hasher
+                        )
                     except OSError as exc:
                         raise RootCozError(
                             status_code=0, detail=f"Cannot write {path}: {exc}"
                         ) from exc
+                    _verify_stream_sha256(hasher, expected_sha256)
                 else:
-                    partial = f"{path}.part"
-                    created_partial = False
+                    partial: str | None = None
                     try:
                         if os.path.islink(path):
                             raise OSError(errno.ELOOP, "destination is a symlink", path)
-                        fd = os.open(
-                            partial,
-                            os.O_WRONLY
-                            | os.O_CREAT
-                            | os.O_TRUNC
-                            | getattr(os, "O_NOFOLLOW", 0),
-                            0o600,
+                        parent_dir = os.path.dirname(path) or "."
+                        fd, partial = tempfile.mkstemp(
+                            prefix=f".{os.path.basename(path)}.",
+                            suffix=".part",
+                            dir=parent_dir,
                         )
-                        created_partial = True
-                        with os.fdopen(fd, "wb") as handle:
-                            written = _copy_stream(response, handle)
+                        try:
+                            handle = os.fdopen(fd, "wb")
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        with handle:
+                            written = _copy_stream(response, handle, hasher=hasher)
+                        _verify_stream_sha256(hasher, expected_sha256)
                         os.replace(partial, path)
+                        partial = None
                     except BaseException as exc:
-                        if created_partial:
+                        if partial is not None:
                             with contextlib.suppress(OSError):
                                 os.unlink(partial)
                         if isinstance(exc, OSError):
