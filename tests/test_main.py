@@ -22053,6 +22053,271 @@ class TestSubmitIntake:
         assert rows[0]["created_by"] == "alice"
         assert rows[0]["is_carried_forward"] is True
 
+    def test_submit_override_carries_forward_to_next_submit_and_skips_different_sig(
+        self, test_client
+    ) -> None:
+        from rootcoz.main import _process_ci_source_analysis
+
+        suite_name = "submit-override-e2e-suite"
+        shared_err = "AssertionError: database pool exhausted " + ("x" * 1200)
+        other_err = "ValueError: unrelated parser issue"
+        xml_a = (
+            f'<testsuite name="{suite_name}" tests="3" failures="3">'
+            f'<testcase classname="tests.sub" name="test_sib_1">'
+            f'<failure message="{shared_err}"/></testcase>'
+            f'<testcase classname="tests.sub" name="test_sib_2">'
+            f'<failure message="{shared_err}"/></testcase>'
+            f'<testcase classname="tests.sub" name="test_other">'
+            f'<failure message="{other_err}"/></testcase>'
+            f"</testsuite>"
+        )
+        data_a, mock_a = _post_submit_queued(
+            test_client, {"type": "file", "raw_xml": xml_a}
+        )
+        job_a = data_a["job_id"]
+        asyncio.run(_process_ci_source_analysis(**mock_a.await_args.kwargs))
+
+        override_resp = test_client.put(
+            f"/results/{job_a}/override-classification",
+            json={
+                "test_name": "tests.sub.test_sib_1",
+                "classification": "PRODUCT BUG",
+            },
+        )
+        assert override_resp.status_code == 200
+
+        async def _read_tc_rows(target_job_id: str) -> list[dict]:
+            async with aiosqlite.connect(storage.DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute(
+                    "SELECT test_name, parent_job_name, classification, "
+                    "original_classification, error_signature, error_signature_v2, "
+                    "is_carried_forward FROM test_classifications "
+                    "WHERE job_id = ? ORDER BY id ASC",
+                    (target_job_id,),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+        rows_a = asyncio.run(_read_tc_rows(job_a))
+        assert {r["test_name"] for r in rows_a} == {
+            "tests.sub.test_sib_1",
+            "tests.sub.test_sib_2",
+        }
+        for row in rows_a:
+            assert row["parent_job_name"] == suite_name
+            assert row["classification"] == "PRODUCT BUG"
+            assert row["original_classification"] == ""
+            assert row["error_signature"] != ""
+            assert row["error_signature_v2"]
+            assert row["is_carried_forward"] == 0
+
+        # Job B: same suite + matching error -> carries forward.
+        xml_b = (
+            f'<testsuite name="{suite_name}" tests="2" failures="2">'
+            f'<testcase classname="tests.sub" name="test_sib_1">'
+            f'<failure message="{shared_err}"/></testcase>'
+            f'<testcase classname="tests.sub" name="test_other">'
+            f'<failure message="{other_err}"/></testcase>'
+            f"</testsuite>"
+        )
+        data_b, mock_b = _post_submit_queued(
+            test_client, {"type": "file", "raw_xml": xml_b}
+        )
+        job_b = data_b["job_id"]
+        asyncio.run(_process_ci_source_analysis(**mock_b.await_args.kwargs))
+
+        cls_b = test_client.get(
+            "/history/classifications", params={"job_id": job_b}
+        ).json()["classifications"]
+        assert len(cls_b) == 1
+        assert cls_b[0]["test_name"] == "tests.sub.test_sib_1"
+        assert cls_b[0]["classification"] == "PRODUCT BUG"
+        assert cls_b[0]["is_carried_forward"] is True
+
+        result_b = test_client.get(f"/results/{job_b}").json()
+        failures_b = {f["test_name"]: f for f in result_b["result"]["failures"]}
+        assert (
+            failures_b["tests.sub.test_sib_1"]["analysis"]["classification"]
+            == "PRODUCT BUG"
+        )
+        assert failures_b["tests.sub.test_other"]["analysis"]["classification"] == ""
+
+        # Job C: same suite & test_name, DIFFERENT error -> must not carry forward.
+        xml_c = (
+            f'<testsuite name="{suite_name}" tests="1" failures="1">'
+            f'<testcase classname="tests.sub" name="test_sib_1">'
+            f'<failure message="TimeoutError: brand new failure"/>'
+            f"</testcase></testsuite>"
+        )
+        data_c, mock_c = _post_submit_queued(
+            test_client, {"type": "file", "raw_xml": xml_c}
+        )
+        job_c = data_c["job_id"]
+        asyncio.run(_process_ci_source_analysis(**mock_c.await_args.kwargs))
+
+        cls_c = test_client.get(
+            "/history/classifications", params={"job_id": job_c}
+        ).json()["classifications"]
+        assert cls_c == []
+
+    def test_submit_double_override_keeps_report_accuracy_unchanged(
+        self, test_client
+    ) -> None:
+        from rootcoz.main import _process_ci_source_analysis
+
+        before = test_client.get("/api/reports/classification-overrides").json()
+
+        suite_name = "submit-report-invariance-suite"
+        xml = (
+            f'<testsuite name="{suite_name}" tests="1" failures="1">'
+            f'<testcase classname="tests.rep" name="test_once">'
+            f'<failure message="AssertionError: report invariance check"/>'
+            f"</testcase></testsuite>"
+        )
+        data, mock_process = _post_submit_queued(
+            test_client, {"type": "file", "raw_xml": xml}
+        )
+        job_id = data["job_id"]
+        asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
+
+        r1 = test_client.put(
+            f"/results/{job_id}/override-classification",
+            json={"test_name": "tests.rep.test_once", "classification": "PRODUCT BUG"},
+        )
+        assert r1.status_code == 200
+        r2 = test_client.put(
+            f"/results/{job_id}/override-classification",
+            json={"test_name": "tests.rep.test_once", "classification": "CODE ISSUE"},
+        )
+        assert r2.status_code == 200
+        rev = test_client.put(
+            f"/results/{job_id}/reviewed",
+            json={"test_name": "tests.rep.test_once", "reviewed": True},
+        )
+        assert rev.status_code == 200
+
+        after = test_client.get("/api/reports/classification-overrides").json()
+        assert after["total"] == before["total"]
+        assert after["human_reviewed"] == before["human_reviewed"]
+        assert after["human_ai_accuracy_pct"] == before["human_ai_accuracy_pct"]
+
+    def test_classify_endpoint_resolves_parent_job_name_from_results_without_failure_history(
+        self, test_client
+    ) -> None:
+        job_id = "job-classify-results-fallback"
+        asyncio.run(
+            storage.save_result(
+                job_id,
+                "",
+                "running",
+                {"job_name": "in-progress-pipeline", "failures": []},
+            )
+        )
+        resp = test_client.post(
+            "/history/classify",
+            json={
+                "test_name": "tests.cls.test_x",
+                "classification": "FLAKY",
+                "job_id": job_id,
+            },
+        )
+        assert resp.status_code == 201
+
+        async def _get_parent() -> str:
+            async with aiosqlite.connect(storage.DB_PATH) as db:
+                cur = await db.execute(
+                    "SELECT parent_job_name FROM test_classifications WHERE job_id = ?",
+                    (job_id,),
+                )
+                row = await cur.fetchone()
+                return row[0] if row else ""
+
+        assert asyncio.run(_get_parent()) == "in-progress-pipeline"
+
+    def test_wildcard_child_override_patches_only_matched_builds_in_result_json(
+        self, test_client
+    ) -> None:
+        job_id = "job-wildcard-exact-patch"
+        asyncio.run(
+            storage.save_result(
+                job_id,
+                "",
+                "completed",
+                {
+                    "job_name": "wildcard-parent",
+                    "analysis_state": "submitted",
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 10,
+                            "failures": [
+                                {
+                                    "test_name": "t_target",
+                                    "error_signature": "v1_t10",
+                                    "error_signature_v2": "v2_shared",
+                                    "analysis": {"classification": "", "pattern": ""},
+                                },
+                                {
+                                    "test_name": "t_sib",
+                                    "error_signature": "v1_s10",
+                                    "error_signature_v2": "v2_shared",
+                                    "analysis": {"classification": "", "pattern": ""},
+                                },
+                            ],
+                        },
+                        {
+                            "job_name": "child-a",
+                            "build_number": 11,
+                            "failures": [
+                                {
+                                    "test_name": "t_sib",
+                                    "error_signature": "v1_s11_diff",
+                                    "error_signature_v2": "v2_other",
+                                    "analysis": {"classification": "", "pattern": ""},
+                                }
+                            ],
+                        },
+                    ],
+                },
+            )
+        )
+
+        cls_resp = test_client.put(
+            f"/results/{job_id}/override-classification",
+            json={
+                "test_name": "t_target",
+                "classification": "PRODUCT BUG",
+                "child_job_name": "child-a",
+                "child_build_number": 0,
+            },
+        )
+        assert cls_resp.status_code == 200
+
+        pat_resp = test_client.put(
+            f"/results/{job_id}/override-pattern",
+            json={
+                "test_name": "t_target",
+                "pattern": "FLAKY",
+                "child_job_name": "child-a",
+                "child_build_number": 0,
+            },
+        )
+        assert pat_resp.status_code == 200
+
+        stored = test_client.get(f"/results/{job_id}").json()["result"]
+        children = {c["build_number"]: c for c in stored["child_job_analyses"]}
+        b10 = {f["test_name"]: f["analysis"] for f in children[10]["failures"]}
+        b11 = {f["test_name"]: f["analysis"] for f in children[11]["failures"]}
+
+        assert b10["t_target"]["classification"] == "PRODUCT BUG"
+        assert b10["t_sib"]["classification"] == "PRODUCT BUG"
+        assert b10["t_target"]["pattern"] == "FLAKY"
+        assert b10["t_sib"]["pattern"] == "FLAKY"
+        # Build 11's t_sib has a different signature and no saved row: must NOT be patched.
+        assert b11["t_sib"]["classification"] == ""
+        assert b11["t_sib"]["pattern"] == ""
+
 
 def _post_submit_queued(test_client, payload: dict) -> tuple[dict, AsyncMock]:
     with patch(

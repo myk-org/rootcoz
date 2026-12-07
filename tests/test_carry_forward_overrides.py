@@ -1308,3 +1308,847 @@ async def test_carry_forward_matches_second_group_member_legacy_anchor(
     assert rows[0]["is_carried_forward"] == 1
     assert rows[0]["error_signature"] == "v1_second"
     assert rows[0]["error_signature_v2"] == "v2_shared"
+
+
+async def test_get_parent_job_name_falls_back_to_results_column_and_zstd_json(
+    setup_test_db: Path,
+) -> None:
+    """get_parent_job_name_for_test prefers results.job_name, else decodes zstd result_json."""
+    padding = "x" * 2048
+
+    # 1. Non-empty results.job_name returns immediately without decompressing result_json.
+    await storage.save_result(
+        "job-col-name",
+        "",
+        "completed",
+        {
+            "job_name": "denorm-job-name",
+            "analysis_state": "submitted",
+            "failures": [{"test_name": "t1", "error_message": padding}],
+        },
+    )
+    async with aiosqlite.connect(setup_test_db) as db:
+        cur = await db.execute(
+            "SELECT result_json FROM results WHERE job_id = ?", ("job-col-name",)
+        )
+        raw = (await cur.fetchone())[0]
+    assert isinstance(raw, bytes)  # zstd-compressed (>= 1 KB)
+
+    with patch.object(
+        storage,
+        "parse_result_json_lenient",
+        wraps=storage.parse_result_json_lenient,
+    ) as spy_parse:
+        resolved = await storage.get_parent_job_name_for_test(
+            "t1", job_id="job-col-name"
+        )
+    assert resolved == "denorm-job-name"
+    assert spy_parse.call_count == 0
+
+    # 2. Empty results.job_name falls back to zstd-compressed result_json["job_name"].
+    await storage.save_result(
+        "job-zstd-json",
+        "",
+        "completed",
+        {
+            "job_name": "zstd-json-job",
+            "analysis_state": "submitted",
+            "failures": [{"test_name": "t1", "error_message": padding}],
+        },
+    )
+    async with aiosqlite.connect(setup_test_db) as db:
+        await db.execute(
+            "UPDATE results SET job_name = '' WHERE job_id = ?", ("job-zstd-json",)
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT result_json FROM results WHERE job_id = ?", ("job-zstd-json",)
+        )
+        raw_zstd = (await cur.fetchone())[0]
+    assert isinstance(raw_zstd, bytes)
+
+    assert (
+        await storage.get_parent_job_name_for_test("t1", job_id="job-zstd-json")
+        == "zstd-json-job"
+    )
+
+    # 3. Empty job_name in failure_history falls back to results.
+    await _add_failure_history(
+        setup_test_db,
+        "job-empty-fh",
+        "t1",
+        job_name="",
+        error_signature="v1_e",
+    )
+    await storage.save_result(
+        "job-empty-fh",
+        "",
+        "completed",
+        {"job_name": "recovered-from-results", "failures": []},
+    )
+    assert (
+        await storage.get_parent_job_name_for_test("t1", job_id="job-empty-fh")
+        == "recovered-from-results"
+    )
+
+    # 4. Missing everywhere returns "".
+    assert (
+        await storage.get_parent_job_name_for_test("t1", job_id="job-nonexistent") == ""
+    )
+
+
+async def test_override_classification_on_submitted_job_zstd_grouped_siblings(
+    setup_test_db: Path,
+) -> None:
+    """Overriding a submitted job with >=1 KB zstd result_json populates signatures and siblings."""
+    padding = "E" * 2048
+    await storage.save_result(
+        "job-sub-zstd",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "submitted",
+            "failures": [
+                "not-a-dict",
+                {"test_name": ""},
+                {"test_name": 123},
+                {
+                    "test_name": "t_sib_1",
+                    "error_message": padding,
+                    "error_signature": "v1_sib_1",
+                    "error_signature_v2": "v2_shared",
+                    "analysis": {"classification": "", "pattern": ""},
+                },
+                {
+                    "test_name": "t_sib_2",
+                    "error_message": padding,
+                    "error_signature": "v1_sib_2",
+                    "error_signature_v2": "v2_shared",
+                    "analysis": {"classification": "", "pattern": ""},
+                },
+                {
+                    "test_name": "t_other",
+                    "error_message": "different",
+                    "error_signature": "v1_other",
+                    "error_signature_v2": "v2_other",
+                    "analysis": {"classification": "", "pattern": ""},
+                },
+            ],
+            "child_job_analyses": [],
+        },
+    )
+    async with aiosqlite.connect(setup_test_db) as db:
+        cur = await db.execute(
+            "SELECT result_json FROM results WHERE job_id = ?", ("job-sub-zstd",)
+        )
+        assert isinstance((await cur.fetchone())[0], bytes)
+
+    # Direct storage caller passes parent_job_name="" — fallback must still resolve it.
+    group = await storage.override_classification(
+        job_id="job-sub-zstd",
+        test_name="t_sib_1",
+        classification="PRODUCT BUG",
+        username="alice",
+        parent_job_name="",
+    )
+    assert group == ["t_sib_1", "t_sib_2"]
+
+    rows = await _fetch_tc_rows(
+        setup_test_db,
+        "job-sub-zstd",
+        columns=(
+            "test_name, parent_job_name, classification, original_classification, "
+            "created_by, is_carried_forward, error_signature, error_signature_v2"
+        ),
+    )
+    assert len(rows) == 2
+    by_test = {r["test_name"]: r for r in rows}
+    assert set(by_test) == {"t_sib_1", "t_sib_2"}
+    assert by_test["t_sib_1"] == {
+        "test_name": "t_sib_1",
+        "parent_job_name": _PARENT_JOB,
+        "classification": "PRODUCT BUG",
+        "original_classification": "",
+        "created_by": "alice",
+        "is_carried_forward": 0,
+        "error_signature": "v1_sib_1",
+        "error_signature_v2": "v2_shared",
+    }
+    assert by_test["t_sib_2"] == {
+        "test_name": "t_sib_2",
+        "parent_job_name": _PARENT_JOB,
+        "classification": "PRODUCT BUG",
+        "original_classification": "",
+        "created_by": "alice",
+        "is_carried_forward": 0,
+        "error_signature": "v1_sib_2",
+        "error_signature_v2": "v2_shared",
+    }
+
+    # Subsequent submitted run carries forward overrides for both siblings.
+    carried = await storage.carry_forward_user_overrides(
+        "job-sub-next",
+        _result_payload(
+            [
+                {
+                    "test_name": "t_sib_1",
+                    "error_signature": "v1_new_1",
+                    "error_signature_v2": "v2_shared",
+                },
+                {
+                    "test_name": "t_sib_2",
+                    "error_signature": "v1_new_2",
+                    "error_signature_v2": "v2_shared",
+                },
+                {
+                    "test_name": "t_other",
+                    "error_signature": "v1_other",
+                    "error_signature_v2": "v2_other",
+                },
+            ]
+        ),
+    )
+    assert carried == 2
+    next_rows = await _fetch_tc_rows(setup_test_db, "job-sub-next")
+    assert {r["test_name"] for r in next_rows} == {"t_sib_1", "t_sib_2"}
+    assert all(
+        r["classification"] == "PRODUCT BUG" and r["is_carried_forward"] == 1
+        for r in next_rows
+    )
+
+
+async def test_repeat_overrides_on_submitted_job_keep_original_empty_and_preserve_reports(
+    setup_test_db: Path,
+) -> None:
+    """Repeat overrides on a submitted job keep original_* empty even after in-place analyze."""
+    # Baseline analyzed job: 2 human-reviewed failures, 1 overridden -> 50% accuracy, total=1.
+    await storage.save_result(
+        "job-base",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "analyzed",
+            "failures": [
+                {
+                    "test_name": "t_base_1",
+                    "error_signature": "v1_b1",
+                    "error_signature_v2": "v2_b1",
+                },
+                {
+                    "test_name": "t_base_2",
+                    "error_signature": "v1_b2",
+                    "error_signature_v2": "v2_b2",
+                },
+            ],
+        },
+    )
+    await _seed_direct_override(
+        setup_test_db,
+        "job-base",
+        "t_base_1",
+        classification="PRODUCT BUG",
+        username="alice",
+        error_signature="v1_b1",
+        error_signature_v2="v2_b1",
+    )
+    await _add_failure_history(
+        setup_test_db,
+        "job-base",
+        "t_base_2",
+        error_signature="v1_b2",
+        error_signature_v2="v2_b2",
+        classification="CODE ISSUE",
+    )
+    await storage.set_reviewed("job-base", "t_base_1", True, username="alice")
+    await storage.set_reviewed("job-base", "t_base_2", True, username="alice")
+
+    baseline = await storage.get_report_classification_overrides()
+    assert baseline["total"] == 1
+    assert baseline["human_reviewed"] == 2
+    assert baseline["human_ai_accuracy_pct"] == 50.0
+
+    # Submitted job with repeat human classification & pattern overrides + result_json patching.
+    await storage.save_result(
+        "job-sub-repeat",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "submitted",
+            "failures": [
+                {
+                    "test_name": "t_sub",
+                    "error_signature": "v1_sub",
+                    "error_signature_v2": "v2_sub",
+                    "analysis": {"classification": "", "pattern": ""},
+                }
+            ],
+        },
+    )
+    await storage.override_classification(
+        job_id="job-sub-repeat",
+        test_name="t_sub",
+        classification="PRODUCT BUG",
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+    # Simulate endpoint patching result_json after the first human override.
+    await storage.patch_result_json(
+        "job-sub-repeat",
+        lambda rd: rd["failures"][0]["analysis"].update(
+            {"classification": "PRODUCT BUG"}
+        ),
+    )
+    # Second human classification override.
+    await storage.override_classification(
+        job_id="job-sub-repeat",
+        test_name="t_sub",
+        classification="CODE ISSUE",
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+    await storage.patch_result_json(
+        "job-sub-repeat",
+        lambda rd: rd["failures"][0]["analysis"].update(
+            {"classification": "CODE ISSUE"}
+        ),
+    )
+    # Two consecutive pattern overrides with result_json patching in between.
+    await storage.override_pattern(
+        job_id="job-sub-repeat",
+        test_name="t_sub",
+        pattern="FLAKY",
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+    await storage.patch_result_json(
+        "job-sub-repeat",
+        lambda rd: rd["failures"][0]["analysis"].update({"pattern": "FLAKY"}),
+    )
+    await storage.override_pattern(
+        job_id="job-sub-repeat",
+        test_name="t_sub",
+        pattern="REGRESSION",
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+
+    tc_rows = await _fetch_tc_rows(
+        setup_test_db,
+        "job-sub-repeat",
+        columns=(
+            "classification, original_classification, pattern, original_pattern, "
+            "error_signature, error_signature_v2"
+        ),
+    )
+    assert len(tc_rows) == 4
+    assert all(r["original_classification"] == "" for r in tc_rows)
+    assert all(r["original_pattern"] == "" for r in tc_rows)
+    assert all(
+        r["error_signature"] == "v1_sub" and r["error_signature_v2"] == "v2_sub"
+        for r in tc_rows
+    )
+
+    await storage.set_reviewed("job-sub-repeat", "t_sub", True, username="alice")
+    after_submitted = await storage.get_report_classification_overrides()
+    assert after_submitted["total"] == baseline["total"]
+    assert after_submitted["human_reviewed"] == baseline["human_reviewed"]
+    assert after_submitted["human_ai_accuracy_pct"] == baseline["human_ai_accuracy_pct"]
+
+    # Simulate subsequent in-place POST /results/{job_id}/analyze populating failure_history.
+    await _add_failure_history(
+        setup_test_db,
+        "job-sub-repeat",
+        "t_sub",
+        job_name=_PARENT_JOB,
+        error_signature="v1_sub",
+        error_signature_v2="v2_sub",
+        classification="CODE ISSUE",
+        pattern="REGRESSION",
+    )
+    after_analyze = await storage.get_report_classification_overrides()
+    assert after_analyze["total"] == baseline["total"]
+    assert after_analyze["overridden_groups"] == baseline["overridden_groups"]
+
+
+async def test_override_classification_on_submitted_child_job_exact_and_wildcards(
+    setup_test_db: Path,
+) -> None:
+    """Child-job overrides on submitted jobs handle exact, signed wildcard, and unsigned wildcard scopes."""
+    await storage.save_result(
+        "job-sub-children",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "submitted",
+            "failures": [
+                {
+                    "test_name": "t_child",
+                    "error_signature": "v1_c",
+                    "error_signature_v2": "v2_c",
+                }
+            ],
+            "child_job_analyses": [
+                {
+                    "job_name": "child-signed",
+                    "build_number": 10,
+                    "failures": [
+                        {
+                            "test_name": "t_child",
+                            "error_signature": "v1_c10",
+                            "error_signature_v2": "v2_c_shared",
+                        },
+                        {
+                            "test_name": "t_child_sib",
+                            "error_signature": "v1_s10",
+                            "error_signature_v2": "v2_c_shared",
+                        },
+                    ],
+                },
+                {
+                    "job_name": "child-signed",
+                    "build_number": 11,
+                    "failures": [
+                        {
+                            "test_name": "t_child",
+                            "error_signature": "v1_c11",
+                            "error_signature_v2": "v2_c_shared",
+                        }
+                    ],
+                },
+                {
+                    "job_name": "child-unsigned",
+                    "build_number": 20,
+                    "failures": [{"test_name": "t_nosig"}],
+                },
+                {
+                    "job_name": "child-unsigned",
+                    "build_number": 21,
+                    "failures": [{"test_name": "t_nosig"}],
+                },
+            ],
+        },
+    )
+
+    # 1. Exact child build 10 overrides build 10 siblings only (not build 11 or top-level).
+    exact_group = await storage.override_classification(
+        job_id="job-sub-children",
+        test_name="t_child",
+        classification="INFRASTRUCTURE",
+        child_job_name="child-signed",
+        child_build_number=10,
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+    assert exact_group == ["t_child", "t_child_sib"]
+    rows_exact = await _fetch_tc_rows(setup_test_db, "job-sub-children")
+    assert [
+        (
+            r["test_name"],
+            r["job_name"],
+            r["child_build_number"],
+            r["error_signature"],
+            r["error_signature_v2"],
+        )
+        for r in rows_exact
+    ] == [
+        ("t_child", "child-signed", 10, "v1_c10", "v2_c_shared"),
+        ("t_child_sib", "child-signed", 10, "v1_s10", "v2_c_shared"),
+    ]
+
+    # 2. Signed wildcard fans out to build 10 (both siblings) and build 11 (t_child only).
+    async with aiosqlite.connect(setup_test_db) as db:
+        await db.execute(
+            "DELETE FROM test_classifications WHERE job_id = ?", ("job-sub-children",)
+        )
+        await db.commit()
+
+    wc_group = await storage.override_classification(
+        job_id="job-sub-children",
+        test_name="t_child",
+        classification="PRODUCT BUG",
+        child_job_name="child-signed",
+        child_build_number=0,
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+    assert wc_group == ["t_child", "t_child_sib"]
+    rows_wc = await _fetch_tc_rows(setup_test_db, "job-sub-children")
+    assert [
+        (
+            r["test_name"],
+            r["job_name"],
+            r["child_build_number"],
+            r["error_signature"],
+            r["error_signature_v2"],
+        )
+        for r in rows_wc
+    ] == [
+        ("t_child", "child-signed", 10, "v1_c10", "v2_c_shared"),
+        ("t_child", "child-signed", 11, "v1_c11", "v2_c_shared"),
+        ("t_child_sib", "child-signed", 10, "v1_s10", "v2_c_shared"),
+    ]
+
+    # 3. Unsigned wildcard still inserts rows for every matching build (20 and 21).
+    nosig_group = await storage.override_classification(
+        job_id="job-sub-children",
+        test_name="t_nosig",
+        classification="CODE ISSUE",
+        child_job_name="child-unsigned",
+        child_build_number=0,
+        username="bob",
+        parent_job_name=_PARENT_JOB,
+    )
+    assert nosig_group == ["t_nosig"]
+    rows_nosig = [
+        r
+        for r in await _fetch_tc_rows(setup_test_db, "job-sub-children")
+        if r["job_name"] == "child-unsigned"
+    ]
+    assert [
+        (
+            r["test_name"],
+            r["child_build_number"],
+            r["error_signature"],
+            r["error_signature_v2"],
+        )
+        for r in rows_nosig
+    ] == [
+        ("t_nosig", 20, "", None),
+        ("t_nosig", 21, "", None),
+    ]
+
+
+async def test_override_classification_corrupt_result_json_degrades_gracefully(
+    setup_test_db: Path,
+) -> None:
+    """Corrupt/unreadable result_json in results degrades gracefully without raising."""
+    async with aiosqlite.connect(setup_test_db) as db:
+        await db.execute(
+            "INSERT INTO results (job_id, build_url, status, job_name, result_json) "
+            "VALUES (?, '', 'completed', ?, ?)",
+            ("job-corrupt", "", b"\x28\xb5\x2f\xfdnot-valid-zstd"),
+        )
+        await db.commit()
+
+    assert await storage.get_parent_job_name_for_test("t1", job_id="job-corrupt") == ""
+
+    group = await storage.override_classification(
+        job_id="job-corrupt",
+        test_name="t1",
+        classification="CODE ISSUE",
+        username="alice",
+        parent_job_name="",
+    )
+    assert group == ["t1"]
+    rows = await _fetch_tc_rows(
+        setup_test_db,
+        "job-corrupt",
+        columns="test_name, parent_job_name, classification, original_classification, error_signature, error_signature_v2",
+    )
+    assert rows == [
+        {
+            "test_name": "t1",
+            "parent_job_name": "",
+            "classification": "CODE ISSUE",
+            "original_classification": "",
+            "error_signature": "",
+            "error_signature_v2": None,
+        }
+    ]
+
+    # Wildcard override on corrupt result_json inserts 0 rows without raising.
+    wc_group = await storage.override_classification(
+        job_id="job-corrupt",
+        test_name="t1",
+        classification="CODE ISSUE",
+        child_job_name="child-x",
+        child_build_number=0,
+        username="alice",
+        parent_job_name="",
+    )
+    assert wc_group == ["t1"]
+    assert len(await _fetch_tc_rows(setup_test_db, "job-corrupt")) == 1
+
+
+async def test_override_pattern_on_submitted_job_populates_parent_and_signatures(
+    setup_test_db: Path,
+) -> None:
+    """override_pattern on a submitted job populates parent_job_name, signatures, and empty original_pattern."""
+    await storage.save_result(
+        "job-sub-pattern",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "submitted",
+            "failures": [
+                {
+                    "test_name": "t_pat",
+                    "error_message": "P" * 2048,
+                    "error_signature": "v1_pat",
+                    "error_signature_v2": "v2_pat",
+                }
+            ],
+        },
+    )
+    group = await storage.override_pattern(
+        job_id="job-sub-pattern",
+        test_name="t_pat",
+        pattern="FLAKY",
+        username="alice",
+        parent_job_name="",
+    )
+    assert group == ["t_pat"]
+    rows = await _fetch_tc_rows(
+        setup_test_db,
+        "job-sub-pattern",
+        columns=(
+            "test_name, parent_job_name, classification, pattern, original_pattern, "
+            "is_carried_forward, error_signature, error_signature_v2"
+        ),
+    )
+    assert rows == [
+        {
+            "test_name": "t_pat",
+            "parent_job_name": _PARENT_JOB,
+            "classification": "",
+            "pattern": "FLAKY",
+            "original_pattern": "",
+            "is_carried_forward": 0,
+            "error_signature": "v1_pat",
+            "error_signature_v2": "v2_pat",
+        }
+    ]
+
+
+async def test_override_classification_ambiguous_duplicate_test_fails_closed(
+    setup_test_db: Path,
+) -> None:
+    """Duplicate test_name entries with conflicting signatures fail closed instead of binding to the first."""
+    await storage.save_result(
+        "job-sub-dup",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "submitted",
+            "failures": [
+                {
+                    "test_name": "t_dup",
+                    "error_signature": "v1_first",
+                    "error_signature_v2": "v2_first",
+                },
+                {
+                    "test_name": "t_dup",
+                    "error_signature": "v1_second",
+                    "error_signature_v2": "v2_second",
+                },
+                {
+                    "test_name": "t_sib_first",
+                    "error_signature": "v1_sib",
+                    "error_signature_v2": "v2_first",
+                },
+            ],
+        },
+    )
+
+    group = await storage.override_classification(
+        job_id="job-sub-dup",
+        test_name="t_dup",
+        classification="PRODUCT BUG",
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+    assert group == ["t_dup"]
+    rows = await _fetch_tc_rows(setup_test_db, "job-sub-dup")
+    assert len(rows) == 1
+    assert rows[0]["test_name"] == "t_dup"
+    assert rows[0]["error_signature"] == ""
+    assert rows[0]["error_signature_v2"] is None
+
+    # A later run with only the first signature must NOT inherit the ambiguous override.
+    carried = await storage.carry_forward_user_overrides(
+        "job-sub-dup-next",
+        _result_payload(
+            [
+                {
+                    "test_name": "t_dup",
+                    "error_signature": "v1_first",
+                    "error_signature_v2": "v2_first",
+                }
+            ]
+        ),
+    )
+    assert carried == 0
+
+    # Even after in-place analysis populates failure_history with both conflicting
+    # rows, carry-forward must still fail closed for both signatures.
+    await storage.populate_failure_history(
+        "job-sub-dup",
+        {
+            "job_name": _PARENT_JOB,
+            "build_number": 1,
+            "failures": [
+                {
+                    "test_name": "t_dup",
+                    "error_message": "first error",
+                    "error_signature": "v1_first",
+                    "error_signature_v2": "v2_first",
+                    "analysis": {"classification": "CODE ISSUE", "pattern": "NEW"},
+                },
+                {
+                    "test_name": "t_dup",
+                    "error_message": "second error",
+                    "error_signature": "v1_second",
+                    "error_signature_v2": "v2_second",
+                    "analysis": {"classification": "PRODUCT BUG", "pattern": "NEW"},
+                },
+            ],
+            "child_job_analyses": [],
+        },
+    )
+    for idx, (s1, s2) in enumerate(
+        [("v1_first", "v2_first"), ("v1_second", "v2_second")]
+    ):
+        assert (
+            await storage.carry_forward_user_overrides(
+                f"job-sub-dup-after-analyze-{idx}",
+                _result_payload(
+                    [
+                        {
+                            "test_name": "t_dup",
+                            "error_signature": s1,
+                            "error_signature_v2": s2,
+                        }
+                    ]
+                ),
+            )
+            == 0
+        )
+
+
+async def test_override_classification_does_not_merge_shared_v1_with_distinct_v2(
+    setup_test_db: Path,
+) -> None:
+    """Failures sharing a legacy v1 anchor but having distinct v2 hashes stay separate groups."""
+    await storage.save_result(
+        "job-sub-v1-overlap",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "submitted",
+            "failures": [
+                {
+                    "test_name": "t_card_a",
+                    "error_signature": "v1_shared_legacy",
+                    "error_signature_v2": "v2_card_a",
+                },
+                {
+                    "test_name": "t_card_b",
+                    "error_signature": "v1_shared_legacy",
+                    "error_signature_v2": "v2_card_b",
+                },
+            ],
+        },
+    )
+
+    group = await storage.override_classification(
+        job_id="job-sub-v1-overlap",
+        test_name="t_card_a",
+        classification="PRODUCT BUG",
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+    assert group == ["t_card_a"]
+    rows = await _fetch_tc_rows(setup_test_db, "job-sub-v1-overlap")
+    assert [r["test_name"] for r in rows] == ["t_card_a"]
+    assert rows[0]["error_signature"] == "v1_shared_legacy"
+    assert rows[0]["error_signature_v2"] == "v2_card_a"
+
+
+async def test_carry_forward_does_not_cross_child_job_scopes(
+    setup_test_db: Path,
+) -> None:
+    """Overrides stay scoped to their own child_job_name and never leak to other children or top-level."""
+    await storage.save_result(
+        "job-child-scope-src",
+        "",
+        "completed",
+        {
+            "job_name": _PARENT_JOB,
+            "analysis_state": "submitted",
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "child-a",
+                    "build_number": 10,
+                    "failures": [
+                        {
+                            "test_name": "t_shared",
+                            "error_signature": "v1_scope",
+                            "error_signature_v2": "v2_scope",
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    await storage.override_classification(
+        job_id="job-child-scope-src",
+        test_name="t_shared",
+        classification="INFRASTRUCTURE",
+        child_job_name="child-a",
+        child_build_number=10,
+        username="alice",
+        parent_job_name=_PARENT_JOB,
+    )
+
+    # Next run has the same test+signature in child-a, child-b, and top-level:
+    # ONLY child-a should receive the carried-forward override.
+    carried = await storage.carry_forward_user_overrides(
+        "job-child-scope-dst",
+        _result_payload(
+            [
+                {
+                    "test_name": "t_shared",
+                    "error_signature": "v1_scope",
+                    "error_signature_v2": "v2_scope",
+                }
+            ],
+            child_job_analyses=[
+                {
+                    "job_name": "child-a",
+                    "build_number": 11,
+                    "failures": [
+                        {
+                            "test_name": "t_shared",
+                            "error_signature": "v1_scope",
+                            "error_signature_v2": "v2_scope",
+                        }
+                    ],
+                },
+                {
+                    "job_name": "child-b",
+                    "build_number": 21,
+                    "failures": [
+                        {
+                            "test_name": "t_shared",
+                            "error_signature": "v1_scope",
+                            "error_signature_v2": "v2_scope",
+                        }
+                    ],
+                },
+            ],
+        ),
+    )
+    assert carried == 1
+    rows = await _fetch_tc_rows(setup_test_db, "job-child-scope-dst")
+    assert len(rows) == 1
+    assert rows[0]["job_name"] == "child-a"
+    assert rows[0]["child_build_number"] == 11
+    assert rows[0]["classification"] == "INFRASTRUCTURE"

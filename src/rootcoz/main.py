@@ -14997,13 +14997,13 @@ async def _execute_rp_push(
 
 def _patch_failures(
     failures: list[dict[str, Any]],
-    test_name: str,
+    test_names: set[str],
     field: str,
     value: str,
     *,
     extra_patch: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
-    """Patch ``analysis[field] = value`` for matching failures in a list.
+    """Patch ``analysis[field] = value`` for matching failures in a single pass.
 
     Uses ``setdefault`` so the analysis dict is created and attached to the
     failure when the key is missing.
@@ -15013,7 +15013,7 @@ def _patch_failures(
             (clearing stale subtype fields like code_fix / product_bug_report).
     """
     for f in failures:
-        if f.get("test_name") == test_name:
+        if isinstance(f, dict) and f.get("test_name") in test_names:
             analysis = f.setdefault("analysis", {})
             if isinstance(analysis, dict):
                 analysis[field] = value
@@ -15038,44 +15038,50 @@ def _classification_extra_patch(
     return _patch
 
 
+def _resolve_override_patch_targets(
+    affected_targets: set[tuple[str, int]],
+    group_tests: list[str],
+    child_job_name: str,
+    child_build_number: int,
+) -> set[tuple[str, int]]:
+    """Return exact ``(test_name, build_number)`` targets to patch in ``result_json``."""
+    if affected_targets or (child_job_name and child_build_number == 0):
+        return affected_targets
+    return {(t, child_build_number) for t in group_tests}
+
+
 def _apply_override_to_failures(
     result_data: dict[str, Any],
-    test_name: str,
+    targets: set[tuple[str, int]],
     field: str,
     value: str,
     child_job_name: str,
-    child_build_number: int,
     *,
     extra_patch: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
-    """Mutate *result_data* to apply an override to matching failures.
+    """Mutate *result_data* to apply an override to exact ``(test_name, build)`` targets.
 
     Traverses top-level failures (when *child_job_name* is empty) or
-    child_job_analyses / nested failed_children recursively.
+    child_job_analyses / nested failed_children recursively in a single pass.
     """
+    if not targets:
+        return
     if child_job_name:
-        for child in result_data.get("child_job_analyses", []):
-            if _child_matches(child, child_job_name, child_build_number):
-                _patch_failures(
-                    child.get("failures", []),
-                    test_name,
-                    field,
-                    value,
-                    extra_patch=extra_patch,
-                )
-            _apply_override_to_children(
-                child.get("failed_children", []),
-                test_name,
-                field,
-                value,
-                child_job_name,
-                child_build_number,
-                extra_patch=extra_patch,
-            )
+        tests_by_build: dict[int, set[str]] = {}
+        for test_name, build_num in targets:
+            tests_by_build.setdefault(build_num, set()).add(test_name)
+        _apply_override_to_children(
+            result_data.get("child_job_analyses", []),
+            tests_by_build,
+            field,
+            value,
+            child_job_name,
+            extra_patch=extra_patch,
+        )
     else:
         _patch_failures(
             result_data.get("failures", []),
-            test_name,
+            {test_name for test_name, _build_num in targets},
             field,
             value,
             extra_patch=extra_patch,
@@ -15084,69 +15090,66 @@ def _apply_override_to_failures(
 
 def _apply_override_to_children(
     children: list[dict[str, Any]],
-    test_name: str,
+    tests_by_build: dict[int, set[str]],
     field: str,
     value: str,
     child_job_name: str,
-    child_build_number: int,
     *,
     extra_patch: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
-    """Recursively patch ``analysis[field]`` in nested children."""
+    """Recursively patch ``analysis[field]`` in matching child build entries."""
     for child in children:
-        if _child_matches(child, child_job_name, child_build_number):
-            _patch_failures(
-                child.get("failures", []),
-                test_name,
-                field,
-                value,
-                extra_patch=extra_patch,
-            )
+        if child.get("job_name") == child_job_name:
+            c_build = storage._coerce_sqlite_build_number(child.get("build_number"))
+            matched_names = tests_by_build.get(c_build)
+            if matched_names:
+                _patch_failures(
+                    child.get("failures", []),
+                    matched_names,
+                    field,
+                    value,
+                    extra_patch=extra_patch,
+                )
         _apply_override_to_children(
             child.get("failed_children", []),
-            test_name,
+            tests_by_build,
             field,
             value,
             child_job_name,
-            child_build_number,
             extra_patch=extra_patch,
         )
 
 
 def _apply_classification_override(
     result_data: dict[str, Any],
-    test_name: str,
+    targets: set[tuple[str, int]],
     classification: str,
     child_job_name: str,
-    child_build_number: int,
 ) -> None:
-    """Mutate result_data to apply a classification override to matching failures."""
+    """Mutate result_data to apply a classification override to exact targets."""
     _apply_override_to_failures(
         result_data,
-        test_name,
+        targets,
         "classification",
         classification,
         child_job_name,
-        child_build_number,
         extra_patch=_classification_extra_patch(classification),
     )
 
 
 def _apply_pattern_override(
     result_data: dict[str, Any],
-    test_name: str,
+    targets: set[tuple[str, int]],
     pattern: str,
     child_job_name: str,
-    child_build_number: int,
 ) -> None:
-    """Mutate result_data to apply a pattern override to matching failures."""
+    """Mutate result_data to apply a pattern override to exact targets."""
     _apply_override_to_failures(
         result_data,
-        test_name,
+        targets,
         "pattern",
         pattern,
         child_job_name,
-        child_build_number,
     )
 
 
@@ -15255,6 +15258,7 @@ async def override_classification_endpoint(
         body.test_name, job_id=job_id
     )
 
+    affected_targets: set[tuple[str, int]] = set()
     group_tests = await storage.override_classification(
         job_id=job_id,
         test_name=body.test_name,
@@ -15263,6 +15267,10 @@ async def override_classification_endpoint(
         child_build_number=body.child_build_number,
         username=username,
         parent_job_name=parent_job_name,
+        affected_targets=affected_targets,
+    )
+    patch_targets = _resolve_override_patch_targets(
+        affected_targets, group_tests, body.child_job_name, body.child_build_number
     )
 
     # Persist the override into result_json so page refresh reflects it.
@@ -15270,16 +15278,14 @@ async def override_classification_endpoint(
     # so concurrent overrides by different reviewers cannot clobber each other.
     # Wrapped in try/except: the authoritative override is already committed
     # above; a failure here should not turn the response into a 500.
-    # Patch ALL tests in the signature group so grouped siblings also update.
+    # Patch ONLY the exact (test_name, build_number) targets written above in one pass.
     def _patch_group(rd: dict[str, Any]) -> None:
-        for t in group_tests:
-            _apply_classification_override(
-                rd,
-                t,
-                body.classification,
-                body.child_job_name,
-                body.child_build_number,
-            )
+        _apply_classification_override(
+            rd,
+            patch_targets,
+            body.classification,
+            body.child_job_name,
+        )
 
     try:
         await patch_result_json(job_id, _patch_group)
@@ -15358,6 +15364,7 @@ async def override_pattern_endpoint(
         child_build_number=body.child_build_number,
     )
 
+    affected_targets: set[tuple[str, int]] = set()
     group_tests = await storage.override_pattern(
         job_id=job_id,
         test_name=body.test_name,
@@ -15366,17 +15373,19 @@ async def override_pattern_endpoint(
         child_build_number=body.child_build_number,
         username=username,
         parent_job_name=parent_job_name,
+        affected_targets=affected_targets,
+    )
+    patch_targets = _resolve_override_patch_targets(
+        affected_targets, group_tests, body.child_job_name, body.child_build_number
     )
 
     def _patch_group(rd: dict[str, Any]) -> None:
-        for t in group_tests:
-            _apply_pattern_override(
-                rd,
-                t,
-                body.pattern,
-                body.child_job_name,
-                body.child_build_number,
-            )
+        _apply_pattern_override(
+            rd,
+            patch_targets,
+            body.pattern,
+            body.child_job_name,
+        )
 
     try:
         await patch_result_json(job_id, _patch_group)
@@ -16667,15 +16676,10 @@ async def classify_test(request: Request, body: ClassifyTestRequest) -> dict[str
                 child_build_number=body.child_build_number,
             )
 
-        # Look up parent job name from failure_history, scoped to this job
+        # Look up parent job name from failure_history (with results fallback)
         parent_job_name = await storage.get_parent_job_name_for_test(
             test_name, job_id=classify_job_id
         )
-        if not parent_job_name and classify_job_id:
-            # Job might not be in failure_history yet (analysis in progress)
-            result = await storage.get_result(classify_job_id)
-            if result and result.get("result"):
-                parent_job_name = result["result"].get("job_name", "")
 
         try:
             classification_id = await storage.set_test_classification(
