@@ -39,12 +39,14 @@ interface NavItem {
   to: string
   label: string
   icon: LucideIcon
+  /** Distinct accessible name and collapsed tooltip when two nav items share a short visible label. */
+  ariaLabel?: string
 }
 
 const USER_NAV_ITEMS: NavItem[] = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/history', label: 'History', icon: Clock },
-  { to: '/usage', label: 'Usage', icon: Coins },
+  { to: '/usage', label: 'Usage', icon: Coins, ariaLabel: 'My Usage' },
 ]
 
 const MENTIONS_ITEM: NavItem = { to: '/mentions', label: 'Mentions', icon: AtSign }
@@ -54,7 +56,7 @@ const REPORTS_ITEM: NavItem = { to: '/reports', label: 'Reports', icon: BarChart
 const ADMIN_NAV_ITEMS: NavItem[] = [
   { to: '/admin/users', label: 'Users', icon: Users },
   { to: '/admin/audit', label: 'Audit', icon: ShieldCheck },
-  { to: '/admin/token-usage', label: 'Usage', icon: Coins },
+  { to: '/admin/token-usage', label: 'Usage', icon: Coins, ariaLabel: 'Admin Usage' },
   { to: '/admin/chat', label: 'Chat', icon: MessageSquare },
   { to: '/admin/logs', label: 'Logs', icon: ScrollText },
   { to: '/admin/transcripts', label: 'Transcripts', icon: FileText },
@@ -221,11 +223,12 @@ export function Sidebar({ badges, mobileOpen, onMobileClose }: SidebarProps) {
     const active = isActive(item.to)
     const Icon = item.icon
     const badge = getBadge(item.to, badges)
+    const accessibleLabel = item.ariaLabel ?? item.label
 
     const link = (
       <Link
         to={item.to}
-        aria-label={presentationCollapsed ? item.label : undefined}
+        aria-label={item.ariaLabel ?? (presentationCollapsed ? item.label : undefined)}
         className={cn(
           'relative flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-accent',
           presentationCollapsed && 'justify-center px-0',
@@ -244,7 +247,7 @@ export function Sidebar({ badges, mobileOpen, onMobileClose }: SidebarProps) {
       return (
         <Tooltip key={item.to}>
           <TooltipTrigger asChild>{link}</TooltipTrigger>
-          <TooltipContent side="right">{item.label}</TooltipContent>
+          <TooltipContent side="right">{accessibleLabel}</TooltipContent>
         </Tooltip>
       )
     }
@@ -283,7 +286,16 @@ export function Sidebar({ badges, mobileOpen, onMobileClose }: SidebarProps) {
             collapsed={presentationCollapsed}
             onNavigate={onMobileClose}
           />
-          {isAdmin && ADMIN_NAV_ITEMS.map((item) => renderItem(item, presentationCollapsed))}
+          {isAdmin && (
+            <div role="group" aria-label="Administration" className="flex flex-col gap-1">
+              {!presentationCollapsed && (
+                <span className="px-3 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-text-tertiary">
+                  Admin
+                </span>
+              )}
+              {ADMIN_NAV_ITEMS.map((item) => renderItem(item, presentationCollapsed))}
+            </div>
+          )}
         </>
       )}
     </nav>

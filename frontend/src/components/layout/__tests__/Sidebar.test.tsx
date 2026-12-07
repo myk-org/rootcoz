@@ -158,17 +158,50 @@ describe('Sidebar', () => {
       const { container, unmount } = renderSidebar()
       expect(screen.getByText('Dashboard')).toBeDefined()
       expect(screen.getByText('History')).toBeDefined()
-      const userUsageLink = container.querySelector('a[href="/usage"]')
-      expect(userUsageLink?.textContent).toBe('Usage')
+      const userUsageLink = screen.getByRole('link', { name: 'My Usage' })
+      expect(userUsageLink.getAttribute('href')).toBe('/usage')
+      expect(userUsageLink.textContent).toBe('Usage')
       const adminUsageLink = container.querySelector('a[href="/admin/token-usage"]')
       if (role === 'admin') {
-        expect(adminUsageLink?.textContent).toBe('Usage')
+        const adminGroup = screen.getByRole('group', { name: 'Administration' })
+        expect(within(adminGroup).getByText('Admin')).toBeDefined()
+        const adminLink = within(adminGroup).getByRole('link', { name: 'Admin Usage' })
+        expect(adminLink).toBe(adminUsageLink)
+        expect(adminLink.textContent).toBe('Usage')
       } else {
+        expect(screen.queryByRole('group', { name: 'Administration' })).toBeNull()
         expect(adminUsageLink).toBeNull()
       }
       expect(screen.getAllByText('Usage')).toHaveLength(role === 'admin' ? 2 : 1)
       unmount()
     }
+  })
+
+  it('uses distinct tooltips for personal and admin Usage links when collapsed', async () => {
+    localStorage.setItem('rootcoz_sidebar_collapsed', 'true')
+    mockAuth.isAdmin = true
+    mockAuth.role = 'admin'
+    renderSidebar()
+
+    const userUsageLink = screen.getByRole('link', { name: 'My Usage' })
+    const adminUsageLink = screen.getByRole('link', { name: 'Admin Usage' })
+    expect(userUsageLink.getAttribute('href')).toBe('/usage')
+    expect(adminUsageLink.getAttribute('href')).toBe('/admin/token-usage')
+
+    await userEvent.hover(userUsageLink)
+    await waitFor(() => {
+      expect(screen.getByRole('tooltip')).toHaveTextContent('My Usage')
+    })
+
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => {
+      expect(screen.queryByRole('tooltip')).toBeNull()
+    })
+
+    await userEvent.hover(adminUsageLink)
+    await waitFor(() => {
+      expect(screen.getByRole('tooltip')).toHaveTextContent('Admin Usage')
+    })
   })
 
   it('renders Mentions link for non-viewer users', () => {
