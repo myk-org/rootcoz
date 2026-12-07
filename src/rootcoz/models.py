@@ -1242,6 +1242,8 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
                     "(extracted from source automatically)"
                 )
         elif self.type == "raw":
+            if self.job_name is not None and not _is_stored_replay(info):
+                self.job_name = validate_file_job_name(self.job_name)
             has_failures = bool(self.failures)
             has_passed = bool(self.passed_tests)
             has_skipped = bool(self.skipped_tests)

@@ -1896,7 +1896,7 @@ def analyze(
         "-j",
         help=(
             "Job name (required when --source jenkins or prow; "
-            "optional override for --source file)."
+            "optional override for --source file or raw)."
         ),
     ),
     build_number: str = typer.Option(
@@ -2084,14 +2084,15 @@ def analyze(
         if not xml_path.exists() or not xml_path.is_file():
             typer.echo(f"Error: file not found: {xml_file}", err=True)
             raise typer.Exit(1)
-        if job_name:
-            from rootcoz.models import validate_file_job_name
 
-            try:
-                job_name = validate_file_job_name(job_name)
-            except ValueError as exc:
-                typer.echo(f"Error: invalid job name: {exc}", err=True)
-                raise typer.Exit(1) from None
+    if source in ("file", "raw") and job_name:
+        from rootcoz.models import validate_file_job_name
+
+        try:
+            job_name = validate_file_job_name(job_name)
+        except ValueError as exc:
+            typer.echo(f"Error: invalid job name: {exc}", err=True)
+            raise typer.Exit(1) from None
 
     _positive_int_fields: dict[str, int | None] = {
         "--jira-max-results": jira_max_results,
@@ -2246,7 +2247,7 @@ def analyze(
                 )
                 raise typer.Exit(1)
             post = client.submit if ingest_only else client.analyze
-            data = post(name=name, type="raw", **extras)
+            data = post(job_name=job_name, name=name, type="raw", **extras)
         elif source == "prow":
             extras["prow_job_name"] = job_name
             extras["build_id"] = build_number

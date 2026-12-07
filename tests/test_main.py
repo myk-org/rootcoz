@@ -2072,27 +2072,6 @@ class TestFileJobNaming:
         stored = test_client.get(f"/results/{job_id}").json()["result"]
         assert stored["job_name"] == "file-analysis"
 
-    def test_raw_request_with_stray_job_name_still_gets_unique_fallback_suffix(
-        self, test_client
-    ) -> None:
-        with patch(
-            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_process:
-            resp = test_client.post(
-                "/submit",
-                json={
-                    "type": "raw",
-                    "job_name": "stray-name",
-                    "failures": [{"test_name": "t1", "error": "boom"}],
-                },
-            )
-        assert resp.status_code == 202
-        job_id = resp.json()["job_id"]
-        expected = f"raw-analysis-{job_id[:8]}"
-        assert mock_process.await_args.kwargs["display_name"] == expected
-        stored = test_client.get(f"/results/{job_id}").json()["result"]
-        assert stored["job_name"] == expected
-
     def test_resolve_request_display_name_offloads_file_source_to_thread(self) -> None:
         from rootcoz.main import _resolve_request_display_name
         from rootcoz.models import UnifiedAnalyzeRequest
@@ -2111,6 +2090,161 @@ class TestFileJobNaming:
         assert display_name == "qe-ui-check-submit"
         assert is_fallback is False
         assert calls == [(FileSource.resolve_display_name, (body,))]
+
+
+class TestRawJobNaming:
+    """Tests for explicit and fallback job_name handling on RawSource (#733)."""
+
+    _FAILURES: ClassVar[list[dict[str, str]]] = [
+        {"test_name": "tests.raw.test_one", "error": "boom"}
+    ]
+
+    def test_resolve_and_default_display_name(self) -> None:
+        from types import SimpleNamespace
+
+        from rootcoz.sources.raw_source import RawSource
+
+        assert RawSource.resolve_display_name(
+            SimpleNamespace(job_name="my-raw-job")
+        ) == ("my-raw-job", False)
+        assert RawSource.resolve_display_name(
+            SimpleNamespace(job_name="  my-raw-job  ")
+        ) == ("my-raw-job", False)
+        assert RawSource.resolve_display_name(
+            SimpleNamespace(job_name="raw-analysis")
+        ) == ("raw-analysis", False)
+        assert RawSource.resolve_display_name(SimpleNamespace(job_name=None)) == (
+            "raw-analysis",
+            True,
+        )
+        assert RawSource.resolve_display_name(SimpleNamespace(job_name="   ")) == (
+            "raw-analysis",
+            True,
+        )
+
+    def test_raw_source_fetch_stamps_optional_job_name_identity(self) -> None:
+        from rootcoz.models import UnifiedAnalyzeRequest
+        from rootcoz.sources.raw_source import RawSource
+
+        req_named = UnifiedAnalyzeRequest(
+            type="raw", failures=self._FAILURES, job_name="my-raw-job"
+        )
+        src_named = RawSource.from_analyze_request(req_named, None)
+        res_named = asyncio.run(src_named.fetch())
+        assert res_named.identity == {"job_name": "my-raw-job"}
+
+        req_unnamed = UnifiedAnalyzeRequest(type="raw", failures=self._FAILURES)
+        src_unnamed = RawSource.from_analyze_request(req_unnamed, None)
+        res_unnamed = asyncio.run(src_unnamed.fetch())
+        assert res_unnamed.identity == {}
+
+    def test_build_and_restore_reanalyze_fields_round_trip_job_name(self) -> None:
+        from rootcoz.models import UnifiedAnalyzeRequest
+        from rootcoz.sources.raw_source import RawSource
+
+        body_named = UnifiedAnalyzeRequest(
+            type="raw", failures=self._FAILURES, job_name="my-raw-job"
+        )
+        params_named = RawSource.build_request_params(body_named, None, {})
+        assert params_named["job_name"] == "my-raw-job"
+        restored_named = RawSource.restore_reanalyze_fields(params_named)
+        assert restored_named["job_name"] == "my-raw-job"
+        assert len(restored_named["failures"]) == 1
+
+        body_unnamed = UnifiedAnalyzeRequest(type="raw", failures=self._FAILURES)
+        params_unnamed = RawSource.build_request_params(body_unnamed, None, {})
+        assert "job_name" not in params_unnamed
+        restored_unnamed = RawSource.restore_reanalyze_fields(params_unnamed)
+        assert "job_name" not in restored_unnamed
+
+        with pytest.raises(ValueError, match="no stored test lists"):
+            RawSource.restore_reanalyze_fields({"job_name": "only-name"})
+
+    @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
+    @pytest.mark.parametrize("explicit_name", ["my-raw-job", "raw-analysis"])
+    def test_raw_request_honors_explicit_job_name_without_suffix(
+        self, test_client, endpoint: str, explicit_name: str
+    ) -> None:
+        payload: dict = {
+            "type": "raw",
+            "job_name": explicit_name,
+            "failures": self._FAILURES,
+        }
+        if endpoint == "/analyze":
+            payload.update({"ai_provider": "claude", "ai_model": "test-model"})
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mock_process:
+            resp = test_client.post(endpoint, json=payload)
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        assert mock_process.await_args.kwargs["display_name"] == explicit_name
+        stored = test_client.get(f"/results/{job_id}").json()["result"]
+        assert stored["job_name"] == explicit_name
+        assert stored["display_name"] == explicit_name
+
+    @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
+    def test_raw_request_without_job_name_keeps_unique_fallback_suffix(
+        self, test_client, endpoint: str
+    ) -> None:
+        payload: dict = {
+            "type": "raw",
+            "failures": self._FAILURES,
+        }
+        if endpoint == "/analyze":
+            payload.update({"ai_provider": "claude", "ai_model": "test-model"})
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mock_process:
+            resp = test_client.post(endpoint, json=payload)
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        expected = f"raw-analysis-{job_id[:8]}"
+        assert mock_process.await_args.kwargs["display_name"] == expected
+        stored = test_client.get(f"/results/{job_id}").json()["result"]
+        assert stored["job_name"] == expected
+
+    @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
+    @pytest.mark.parametrize("hostile_name", ["../etc/passwd", "folder/job", "   "])
+    def test_raw_request_hostile_job_name_rejected_with_422(
+        self, test_client, endpoint: str, hostile_name: str
+    ) -> None:
+        payload: dict = {
+            "type": "raw",
+            "job_name": hostile_name,
+            "failures": self._FAILURES,
+        }
+        if endpoint == "/analyze":
+            payload.update({"ai_provider": "claude", "ai_model": "test-model"})
+        resp = test_client.post(endpoint, json=payload)
+        assert resp.status_code == 422
+
+    def test_reanalyze_raw_job_preserves_explicit_job_name(self, test_client) -> None:
+        with patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock):
+            resp = test_client.post(
+                "/submit",
+                json={
+                    "type": "raw",
+                    "job_name": "my-raw-job",
+                    "failures": self._FAILURES,
+                },
+            )
+        assert resp.status_code == 202
+        orig_job_id = resp.json()["job_id"]
+
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mock_reanalyze:
+            re_resp = test_client.post(
+                f"/re-analyze/{orig_job_id}",
+                json={"ai_provider": "claude", "ai_model": "test-model"},
+            )
+        assert re_resp.status_code == 202
+        new_job_id = re_resp.json()["job_id"]
+        assert mock_reanalyze.await_args.kwargs["display_name"] == "my-raw-job"
+        stored = test_client.get(f"/results/{new_job_id}").json()["result"]
+        assert stored["job_name"] == "my-raw-job"
+        assert stored["display_name"] == "my-raw-job"
 
 
 class TestProwIdentityStamping:

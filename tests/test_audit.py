@@ -1852,6 +1852,9 @@ def test_analysis_submit_records_the_submitted_job_name(app_client) -> None:
 
     Live defect on #381: ``POST /submit`` with ``job_name`` recorded the
     source's generic name, so the row pointed at nothing the caller sent.
+    Since #733, ``RawSource`` honors explicit ``job_name`` as the display name,
+    so ``display_name`` is omitted when identical to ``job_name`` and recorded
+    when an explicit ``name`` differs.
     """
     admin_login(app_client)
     submitted = "details-probe-1755999999"
@@ -1873,8 +1876,27 @@ def test_analysis_submit_records_the_submitted_job_name(app_client) -> None:
     details = _events(action="analysis.submit")[0]["details"]
     assert details["job_name"] == submitted
     assert details["ingest_only"] is True
-    # The dashboard name is still there, under its own key.
-    assert details["display_name"] == "raw-analysis"
+    assert "display_name" not in details
+
+    with patch.object(
+        main,
+        "_enqueue_ci_source_analysis",
+        AsyncMock(return_value={"job_id": "job-named-display"}),
+    ):
+        response2 = app_client.post(
+            "/submit",
+            json={
+                "type": "raw",
+                "job_name": submitted,
+                "name": "Custom Raw Run",
+                "failures": [{"test_name": "test_a", "error_message": "x"}],
+            },
+        )
+    assert response2.status_code == 202, response2.text
+
+    details2 = _events(action="analysis.submit")[0]["details"]
+    assert details2["job_name"] == submitted
+    assert details2["display_name"] == "Custom Raw Run"
 
 
 def test_analysis_submit_ai_config_failure_is_audited(app_client) -> None:

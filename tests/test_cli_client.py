@@ -1476,6 +1476,56 @@ class TestRootCozClientAnalyzeFile:
             assert body["version"] == "5.1"
 
 
+class TestRootCozClientAnalyzeRaw:
+    """Tests for RootCozClient.analyze/submit with type='raw' and job_name (#733)."""
+
+    def test_analyze_raw_with_job_name(self):
+        def handler(request):
+            assert request.url.path == "/analyze"
+            body = json.loads(request.content)
+            assert body["type"] == "raw"
+            assert body["job_name"] == "my-raw-job"
+            assert body["failures"] == [{"test_name": "t.Foo", "error_message": "boom"}]
+            return httpx.Response(202, json={"status": "queued", "job_id": "r1"})
+
+        client = _make_client(handler)
+        result = client.analyze(
+            job_name="my-raw-job",
+            type="raw",
+            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
+        )
+        assert result["status"] == "queued"
+
+    def test_submit_raw_with_job_name(self):
+        def handler(request):
+            assert request.url.path == "/submit"
+            body = json.loads(request.content)
+            assert body["type"] == "raw"
+            assert body["job_name"] == "my-raw-job"
+            return httpx.Response(202, json={"status": "queued", "job_id": "r2"})
+
+        client = _make_client(handler)
+        result = client.submit(
+            job_name="my-raw-job",
+            type="raw",
+            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
+        )
+        assert result["status"] == "queued"
+
+    def test_analyze_raw_omits_empty_job_name(self):
+        def handler(request):
+            body = json.loads(request.content)
+            assert body["type"] == "raw"
+            assert "job_name" not in body
+            return httpx.Response(202, json={"status": "queued", "job_id": "r3"})
+
+        client = _make_client(handler)
+        client.analyze(
+            type="raw",
+            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
+        )
+
+
 class TestRootCozClientAnalyzeProw:
     def test_analyze_prow_sends_correct_body(self):
         def handler(request):
