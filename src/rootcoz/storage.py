@@ -6978,8 +6978,8 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                 skipped_existing += 1
                 continue
 
-            # Find candidate direct human overrides for this test and parent job
-            # (newest first; never select carried-forward rows).
+            # Find candidate direct human overrides for this test, parent job,
+            # and child job scope (newest first; never select carried-forward rows).
             cursor = await db.execute(
                 "SELECT job_id, job_name, child_build_number, classification, "
                 "reason, references_info, created_by, parent_job_name, "
@@ -6990,8 +6990,9 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                 "AND created_by != ? "
                 "AND classification != '' "
                 "AND parent_job_name = ? "
+                "AND COALESCE(job_name, '') = ? "
                 "ORDER BY created_at DESC, id DESC",
-                (test_name, job_id, AI_SYSTEM_USERNAME, job_name),
+                (test_name, job_id, AI_SYSTEM_USERNAME, job_name, child_job_name),
             )
             matched_row = None
             matched_failure: dict[str, Any] | None = None
@@ -9512,6 +9513,7 @@ async def _override_failure_field(
     child_build_number: int,
     username: str,
     parent_job_name: str,
+    affected_targets: set[tuple[str, int]] | None = None,
 ) -> list[str]:
     """Shared logic for overriding classification or pattern in failure_history.
 
@@ -9669,24 +9671,26 @@ async def _override_failure_field(
                     for f, _c_job, c_build in scoped_failures
                     if f["test_name"] == test_name
                 ]
-                target_sig_entry = next(
-                    (f for f, _c_build in target_entries if resolve_signature(f)),
-                    None,
+                target_resolved_sigs = {
+                    resolve_signature(f) for f, _c_build in target_entries
+                }
+                # Fail closed on ambiguous duplicate test names with conflicting
+                # or mixed signed/unsigned signatures within the requested scope.
+                target_sig = (
+                    next(iter(target_resolved_sigs))
+                    if len(target_resolved_sigs) == 1 and "" not in target_resolved_sigs
+                    else ""
                 )
-                if target_sig_entry is not None:
-                    matched_entries = [
-                        (f, c_build)
-                        for f, _c_job, c_build in scoped_failures
-                        if signatures_match(target_sig_entry, f)
-                    ]
-                    seen_tests: list[str] = []
-                    seen_builds: list[int] = []
-                    for f, c_build in matched_entries:
+                if target_sig:
+                    target_sig_entry = target_entries[0][0]
+                    seen_tests: dict[str, None] = {}
+                    seen_builds: dict[int, None] = {}
+                    for f, _c_job, c_build in scoped_failures:
+                        if resolve_signature(f) != target_sig:
+                            continue
                         t_name = f["test_name"]
-                        if t_name not in seen_tests:
-                            seen_tests.append(t_name)
-                        if c_build not in seen_builds:
-                            seen_builds.append(c_build)
+                        seen_tests[t_name] = None
+                        seen_builds[c_build] = None
                         sig_map.setdefault(
                             (t_name, c_build),
                             (
@@ -9694,24 +9698,25 @@ async def _override_failure_field(
                                 _signature_field(f, "error_signature_v2") or None,
                             ),
                         )
-                    if test_name not in seen_tests:
-                        seen_tests.insert(0, test_name)
-                    group_tests = seen_tests
+                    group_tests = (
+                        list(seen_tests)
+                        if test_name in seen_tests
+                        else [test_name, *seen_tests]
+                    )
                     if is_wildcard:
-                        build_numbers = seen_builds
+                        build_numbers = list(seen_builds)
                     fallback_sig = (
                         _signature_field(target_sig_entry, "error_signature"),
                         _signature_field(target_sig_entry, "error_signature_v2")
                         or None,
                     )
                 else:
-                    seen_builds = []
+                    seen_builds = {}
                     for _f, c_build in target_entries:
-                        if c_build not in seen_builds:
-                            seen_builds.append(c_build)
+                        seen_builds[c_build] = None
                         sig_map.setdefault((test_name, c_build), ("", None))
                     if is_wildcard:
-                        build_numbers = seen_builds
+                        build_numbers = list(seen_builds)
 
             # Keep original_* empty unconditionally in the results fallback:
             # no failure_history row exists, so no AI verdict existed to override.
@@ -9757,6 +9762,8 @@ async def _override_failure_field(
                         sig_v2,
                     ),
                 )
+                if affected_targets is not None:
+                    affected_targets.add((t, build_num))
 
         await db.commit()
     return group_tests
@@ -9770,6 +9777,7 @@ async def override_classification(
     child_build_number: int = 0,
     username: str = "",
     parent_job_name: str = "",
+    affected_targets: set[tuple[str, int]] | None = None,
 ) -> list[str]:
     """Override the classification of a failure in failure_history.
 
@@ -9794,6 +9802,7 @@ async def override_classification(
         child_build_number=child_build_number,
         username=username,
         parent_job_name=parent_job_name,
+        affected_targets=affected_targets,
     )
     logger.info(
         f"Classification overridden: job_id={job_id}, test_name={test_name}, "
@@ -9810,6 +9819,7 @@ async def override_pattern(
     child_build_number: int = 0,
     username: str = "",
     parent_job_name: str = "",
+    affected_targets: set[tuple[str, int]] | None = None,
 ) -> list[str]:
     """Override the pattern axis of a failure in failure_history.
 
@@ -9833,6 +9843,7 @@ async def override_pattern(
         child_build_number=child_build_number,
         username=username,
         parent_job_name=parent_job_name,
+        affected_targets=affected_targets,
     )
     logger.info(
         f"Pattern overridden: job_id={job_id}, test_name={test_name}, "

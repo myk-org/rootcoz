@@ -22234,6 +22234,90 @@ class TestSubmitIntake:
 
         assert asyncio.run(_get_parent()) == "in-progress-pipeline"
 
+    def test_wildcard_child_override_patches_only_matched_builds_in_result_json(
+        self, test_client
+    ) -> None:
+        job_id = "job-wildcard-exact-patch"
+        asyncio.run(
+            storage.save_result(
+                job_id,
+                "",
+                "completed",
+                {
+                    "job_name": "wildcard-parent",
+                    "analysis_state": "submitted",
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 10,
+                            "failures": [
+                                {
+                                    "test_name": "t_target",
+                                    "error_signature": "v1_t10",
+                                    "error_signature_v2": "v2_shared",
+                                    "analysis": {"classification": "", "pattern": ""},
+                                },
+                                {
+                                    "test_name": "t_sib",
+                                    "error_signature": "v1_s10",
+                                    "error_signature_v2": "v2_shared",
+                                    "analysis": {"classification": "", "pattern": ""},
+                                },
+                            ],
+                        },
+                        {
+                            "job_name": "child-a",
+                            "build_number": 11,
+                            "failures": [
+                                {
+                                    "test_name": "t_sib",
+                                    "error_signature": "v1_s11_diff",
+                                    "error_signature_v2": "v2_other",
+                                    "analysis": {"classification": "", "pattern": ""},
+                                }
+                            ],
+                        },
+                    ],
+                },
+            )
+        )
+
+        cls_resp = test_client.put(
+            f"/results/{job_id}/override-classification",
+            json={
+                "test_name": "t_target",
+                "classification": "PRODUCT BUG",
+                "child_job_name": "child-a",
+                "child_build_number": 0,
+            },
+        )
+        assert cls_resp.status_code == 200
+
+        pat_resp = test_client.put(
+            f"/results/{job_id}/override-pattern",
+            json={
+                "test_name": "t_target",
+                "pattern": "FLAKY",
+                "child_job_name": "child-a",
+                "child_build_number": 0,
+            },
+        )
+        assert pat_resp.status_code == 200
+
+        stored = test_client.get(f"/results/{job_id}").json()["result"]
+        children = {c["build_number"]: c for c in stored["child_job_analyses"]}
+        b10 = {f["test_name"]: f["analysis"] for f in children[10]["failures"]}
+        b11 = {f["test_name"]: f["analysis"] for f in children[11]["failures"]}
+
+        assert b10["t_target"]["classification"] == "PRODUCT BUG"
+        assert b10["t_sib"]["classification"] == "PRODUCT BUG"
+        assert b10["t_target"]["pattern"] == "FLAKY"
+        assert b10["t_sib"]["pattern"] == "FLAKY"
+        # Build 11's t_sib has a different signature and no saved row: must NOT be patched.
+        assert b11["t_sib"]["classification"] == ""
+        assert b11["t_sib"]["pattern"] == ""
+
 
 def _post_submit_queued(test_client, payload: dict) -> tuple[dict, AsyncMock]:
     with patch(
