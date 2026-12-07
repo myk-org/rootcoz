@@ -82,10 +82,16 @@ describe('urlState parsers', () => {
     expect(readBoolParam(new URLSearchParams(''), 'flag', false)).toBe(false)
   })
 
-  it('readStringParam bounds length and defaults to empty string', () => {
+  it('readStringParam bounds length by Unicode code points without splitting surrogate pairs', () => {
     expect(readStringParam(new URLSearchParams('q=hello'), 'q')).toBe('hello')
     expect(readStringParam(new URLSearchParams(''), 'q')).toBe('')
     expect(readStringParam(new URLSearchParams('q=abcdefghij'), 'q', 5)).toBe('abcde')
+    // 4 ASCII chars + emoji (2 UTF-16 code units) + trailing char bounded to 5 code points
+    // must keep the intact emoji and never introduce a lone surrogate / U+FFFD.
+    const emojiBound = readStringParam(new URLSearchParams('q=abcd🚀x'), 'q', 5)
+    expect(emojiBound).toBe('abcd🚀')
+    expect(new URLSearchParams({ q: emojiBound }).get('q')).toBe('abcd🚀')
+    expect(emojiBound).not.toContain('\uFFFD')
   })
 
   it('dateRangePatch omits empty bounds and merges companion keys', () => {

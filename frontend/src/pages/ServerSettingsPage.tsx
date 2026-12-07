@@ -1343,7 +1343,7 @@ export function ServerSettingsPage() {
         })
       }
     } finally {
-      setTestingCategory(null)
+      if (generation === testGenerationRef.current) setTestingCategory(null)
     }
   }
 
@@ -1370,7 +1370,7 @@ export function ServerSettingsPage() {
     ? candidateTab
     : landingTab?.category ?? ''
 
-  // Invalidate in-flight connection tests and dismiss stale test banners on ANY
+  // Invalidate in-flight connection tests and release testing state on ANY
   // tab change — manual clicks AND Back/Forward URL navigations alike.
   const prevEffectiveTabRef = useRef(effectiveTab)
   useEffect(() => {
@@ -1378,6 +1378,7 @@ export function ServerSettingsPage() {
     prevEffectiveTabRef.current = effectiveTab
     testGenerationRef.current++
     setTestResult(null)
+    setTestingCategory(null)
   }, [effectiveTab])
 
   // ---- Live transcript directory usage (transcripts card) ----

@@ -15,7 +15,11 @@ export const DEFAULT_MAX_STRING_LENGTH = 500
 export type SearchParamPatch = Record<string, string | null | undefined>
 
 function boundString(raw: string, maxLength: number): string {
-  return raw.length > maxLength ? raw.slice(0, maxLength) : raw
+  if (raw.length <= maxLength) return raw
+  // Slice by Unicode code points so surrogate pairs (e.g. emoji) are never
+  // split into lone surrogates that URLSearchParams turns into U+FFFD.
+  const codePoints = Array.from(raw)
+  return codePoints.length <= maxLength ? raw : codePoints.slice(0, maxLength).join('')
 }
 
 /**
@@ -163,6 +167,39 @@ export function usePageParam(
     [setSearchParams],
   )
   return [page, setPage]
+}
+
+export interface UseClampPageOptions {
+  page: number
+  totalPages: number
+  loading: boolean
+  error: string | null
+  /** Key uniquely identifying the current request's filters, page size, and page. */
+  currentPageKey: string
+  /** Key of the last completed fetch (cleared when a new fetch starts). */
+  fetchedPageKey: string
+  setPage: (nextPage: number) => void
+}
+
+/**
+ * Shared stale-page reconciliation hook for URL-paginated pages.
+ * Only clamps once a fresh response for `currentPageKey` has completed with no
+ * error, preventing initial-load or Back/Forward races from wiping valid links.
+ */
+export function useClampPage({
+  page,
+  totalPages,
+  loading,
+  error,
+  currentPageKey,
+  fetchedPageKey,
+  setPage,
+}: UseClampPageOptions): void {
+  useEffect(() => {
+    if (!loading && !error && fetchedPageKey === currentPageKey && page > totalPages) {
+      setPage(totalPages)
+    }
+  }, [loading, error, fetchedPageKey, currentPageKey, page, totalPages, setPage])
 }
 
 /**

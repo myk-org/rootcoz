@@ -46,6 +46,7 @@ import {
   dateRangePatch,
   patchSearchParams,
   readEnumParam,
+  useClampPage,
   usePageParam,
   useUrlTextParam,
 } from '@/lib/urlState'
@@ -499,6 +500,7 @@ export function DashboardPage() {
 
   const fetchJobs = useCallback(async () => {
     const thisSeq = ++fetchSeqRef.current
+    setFetchedPageKey('')
     try {
       const params = new URLSearchParams(apiFilterQuery)
       // Server-side pagination
@@ -607,11 +609,15 @@ export function DashboardPage() {
     return () => cancelAnimationFrame(expandRafRef.current)
   }, [viewMode])
 
-  useEffect(() => {
-    if (!loading && !error && fetchedPageKey === currentPageKey && page !== safePage) {
-      setPage(safePage)
-    }
-  }, [loading, error, fetchedPageKey, currentPageKey, page, safePage, setPage])
+  useClampPage({
+    page,
+    totalPages,
+    loading,
+    error,
+    currentPageKey,
+    fetchedPageKey,
+    setPage,
+  })
 
   function toggleSelect(jobId: string) {
     setSelectedIds(prev => {

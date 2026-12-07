@@ -479,6 +479,9 @@ describe('ServerSettingsPage tabs and search', () => {
     })
     await waitForRow('jenkins_url')
 
+    // Button must be immediately re-enabled so the returning admin can retry
+    expect(screen.getByRole('button', { name: /Test connection/i })).toBeEnabled()
+
     // Late test result from before navigation must be dropped
     await act(async () => {
       resolveTest({ ok: true, message: 'stale-result' })

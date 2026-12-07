@@ -10,11 +10,14 @@ import { Button } from '@/components/ui/button'
  */
 export function SsoProviderButtons({ providers, returnTo }: { providers: SsoProvider[]; returnTo: string }) {
   if (providers.length === 0) return null
+  // URL fragments (e.g. /admin/logs#filter=...) are client-only and must never
+  // be transmitted to the server inside an SSO ?next= query parameter.
+  const serverNext = returnTo.split('#', 1)[0] || '/'
   return (
     <div className="space-y-2 border-t border-border-muted pt-4">
       {providers.map((provider) => (
         <Button key={provider.name} asChild variant="outline" className="w-full">
-          <a href={`/api/auth/sso/${encodeURIComponent(provider.name)}/login?next=${encodeURIComponent(returnTo)}`}>
+          <a href={`/api/auth/sso/${encodeURIComponent(provider.name)}/login?next=${encodeURIComponent(serverNext)}`}>
             Sign in with {provider.display_name}
           </a>
         </Button>

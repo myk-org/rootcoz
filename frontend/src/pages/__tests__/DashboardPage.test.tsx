@@ -1156,4 +1156,41 @@ describe('DashboardPage URL state persistence (page, per_page, view)', () => {
     await waitFor(() => expect(screen.getByText('2 / 2')).toBeInTheDocument())
     expect(screen.getByTestId('location-probe').textContent).toBe('/?team=a&page=2')
   })
+
+  it('invalidates fetchedPageKey when starting a new fetch after clamping so returning to that page waits for fresh total', async () => {
+    let callCount = 0
+    let resolveFallback!: (v: { jobs: unknown[]; total: number }) => void
+    let resolveReturn!: (v: { jobs: unknown[]; total: number }) => void
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) {
+        callCount += 1
+        if (callCount === 1) {
+          // Initial ?page=2 sees only 10 jobs -> triggers clamp to page 1
+          return Promise.resolve({ jobs: [], total: 10 })
+        }
+        if (callCount === 2) {
+          // Clamped page 1 fetch stays pending
+          return new Promise((resolve) => { resolveFallback = resolve })
+        }
+        // Returning to ?page=2 stays pending until server confirms 40 jobs
+        return new Promise((resolve) => { resolveReturn = resolve })
+      }
+      return Promise.resolve([])
+    })
+
+    renderPage('/', ['/?page=2', '/?page=2'])
+    // First visit clamps to / and starts fallback fetch
+    await waitFor(() => expect(screen.getByTestId('location-probe').textContent).toBe('/'))
+
+    // Before fallback completes, go back to earlier history entry /?page=2
+    await userEvent.click(screen.getByRole('button', { name: 'Go back' }))
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=2')
+
+    // Fresh response confirms page 2 is now valid
+    resolveFallback({ jobs: [job()], total: 10 })
+    resolveReturn({ jobs: [job({ job_id: 'job-21', job_name: 'job-21' })], total: 40 })
+    await waitFor(() => expect(screen.getByText('2 / 2')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=2')
+  })
 })

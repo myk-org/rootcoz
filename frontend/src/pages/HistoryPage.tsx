@@ -6,6 +6,7 @@ import {
   patchSearchParams,
   readDateParam,
   readEnumParam,
+  useClampPage,
   usePageParam,
   useUrlTextParam,
 } from '@/lib/urlState'
@@ -90,6 +91,7 @@ function FailureHistoryTab() {
   const fetchData = useCallback(
     async (s: string, cls: string, p: number, from: string, to: string, pageKey: string) => {
       const seq = ++requestSeqRef.current
+      setFetchedPageKey('')
       setLoading(true)
       setError(null)
       try {
@@ -167,13 +169,15 @@ function FailureHistoryTab() {
 
   const totalPages = Math.max(1, Math.ceil(total / LIMIT))
 
-  // Reconcile stale ?page= links when rows exist on an earlier page so
-  // retention or smaller result sets never strand the user on an empty page.
-  useEffect(() => {
-    if (!loading && !error && fetchedPageKey === currentPageKey && total > 0 && page > totalPages) {
-      handlePageChange(totalPages)
-    }
-  }, [loading, error, fetchedPageKey, currentPageKey, total, page, totalPages, handlePageChange])
+  useClampPage({
+    page,
+    totalPages,
+    loading,
+    error,
+    currentPageKey,
+    fetchedPageKey,
+    setPage: handlePageChange,
+  })
 
   return (
     <div className="space-y-4 pt-4">

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { usePageParam } from '@/lib/urlState'
+import { useClampPage, usePageParam } from '@/lib/urlState'
 import { cn, formatRelativeTime } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Button } from '@/components/ui/button'
@@ -56,13 +56,15 @@ export function MentionsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = usePageParam(searchParams, setSearchParams)
-  const [fetchedPage, setFetchedPage] = useState<number | null>(null)
+  const currentPageKey = String(page)
+  const [fetchedPageKey, setFetchedPageKey] = useState('')
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set())
   const [markingAll, setMarkingAll] = useState(false)
   const requestSeqRef = useRef(0)
 
   const fetchMentions = useCallback(async (p: number) => {
     const seq = ++requestSeqRef.current
+    setFetchedPageKey('')
     setLoading(true)
     setError(null)
     try {
@@ -76,7 +78,7 @@ export function MentionsPage() {
         setMentions(res.mentions)
         setTotal(res.total)
         setUnreadCount(res.unread_count)
-        setFetchedPage(p)
+        setFetchedPageKey(String(p))
       }
     } catch (err) {
       if (seq === requestSeqRef.current) {
@@ -138,13 +140,15 @@ export function MentionsPage() {
   const navigate = useNavigate()
   const totalPages = Math.max(1, Math.ceil(total / LIMIT))
 
-  // Reconcile stale ?page= links when rows exist on an earlier page so
-  // recipients with fewer mentions are never stranded on an empty page.
-  useEffect(() => {
-    if (!loading && !error && fetchedPage === page && total > 0 && page > totalPages) {
-      setPage(totalPages)
-    }
-  }, [loading, error, fetchedPage, page, total, totalPages, setPage])
+  useClampPage({
+    page,
+    totalPages,
+    loading,
+    error,
+    currentPageKey,
+    fetchedPageKey,
+    setPage,
+  })
 
   function buildMentionUrl(m: Mention): string {
     const params = new URLSearchParams({ comment: String(m.id) })
