@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '@/lib/api'
 import {
+  dateRangePatch,
   patchSearchParams,
   readDateParam,
   readEnumParam,
-  readPositiveIntParam,
+  usePageParam,
   useUrlTextParam,
 } from '@/lib/urlState'
 import { parseApiTimestamp, resolveBuildDisplayId } from '@/lib/utils'
@@ -81,11 +82,13 @@ function FailureHistoryTab() {
   const dateFrom = readDateParam(searchParams, 'date_from')
   const dateTo = readDateParam(searchParams, 'date_to')
   const { sortKey, sortDir, handleSort } = useTableSort('hist', 'analyzed_at', 'desc', ['analyzed_at'])
-  const page = readPositiveIntParam(searchParams, 'page', 1)
+  const [page, handlePageChange] = usePageParam(searchParams, setSearchParams)
+  const currentPageKey = `${search}|${classification}|${dateFrom}|${dateTo}|${page}`
+  const [fetchedPageKey, setFetchedPageKey] = useState('')
   const requestSeqRef = useRef(0)
 
   const fetchData = useCallback(
-    async (s: string, cls: string, p: number, from: string, to: string) => {
+    async (s: string, cls: string, p: number, from: string, to: string, pageKey: string) => {
       const seq = ++requestSeqRef.current
       setLoading(true)
       setError(null)
@@ -105,6 +108,7 @@ function FailureHistoryTab() {
         if (seq === requestSeqRef.current) {
           setData(res.failures)
           setTotal(res.total)
+          setFetchedPageKey(pageKey)
         }
       } catch (err) {
         if (seq === requestSeqRef.current) {
@@ -121,8 +125,8 @@ function FailureHistoryTab() {
 
   // Fetch on page/search/classification/date change
   useEffect(() => {
-    fetchData(search, classification, page, dateFrom, dateTo)
-  }, [page, classification, fetchData, search, dateFrom, dateTo])
+    fetchData(search, classification, page, dateFrom, dateTo, currentPageKey)
+  }, [page, classification, fetchData, search, dateFrom, dateTo, currentPageKey])
 
   // Invalidate in-flight request on unmount
   useEffect(() => {
@@ -139,17 +143,7 @@ function FailureHistoryTab() {
   }
 
   function handleDateRangeChange(from: string, to: string) {
-    patchSearchParams(setSearchParams, {
-      date_from: from || null,
-      date_to: to || null,
-      page: null,
-    })
-  }
-
-  function handlePageChange(nextPage: number) {
-    patchSearchParams(setSearchParams, {
-      page: nextPage <= 1 ? null : String(nextPage),
-    })
+    patchSearchParams(setSearchParams, dateRangePatch(from, to, { page: null }))
   }
 
   // Client-side sort applies to the current page only. Server-side sorting
@@ -172,6 +166,14 @@ function FailureHistoryTab() {
   }, [data, sortKey, sortDir])
 
   const totalPages = Math.max(1, Math.ceil(total / LIMIT))
+
+  // Reconcile stale ?page= links when rows exist on an earlier page so
+  // retention or smaller result sets never strand the user on an empty page.
+  useEffect(() => {
+    if (!loading && !error && fetchedPageKey === currentPageKey && total > 0 && page > totalPages) {
+      handlePageChange(totalPages)
+    }
+  }, [loading, error, fetchedPageKey, currentPageKey, total, page, totalPages, handlePageChange])
 
   return (
     <div className="space-y-4 pt-4">

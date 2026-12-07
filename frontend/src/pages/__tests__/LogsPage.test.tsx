@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { LogsPage } from '../LogsPage'
 
 HTMLElement.prototype.hasPointerCapture = () => false
@@ -34,12 +34,19 @@ class FakeEventSource {
 
 function LocationProbe() {
   const location = useLocation()
-  return <div data-testid="loc">{location.pathname}{location.search}</div>
+  const navigate = useNavigate()
+  return (
+    <>
+      <div data-testid="loc-search">{location.search}</div>
+      <div data-testid="loc-hash">{location.hash}</div>
+      <button type="button" onClick={() => navigate(-1)}>Go back</button>
+    </>
+  )
 }
 
-function renderLogs(entry = '/admin/logs') {
+function renderLogs(initialEntries: string[] = ['/admin/logs']) {
   return render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={initialEntries}>
       <Routes>
         <Route
           path="/admin/logs"
@@ -68,7 +75,7 @@ describe('LogsPage URL state persistence', () => {
   })
 
   it('renders exact level and initial-lines option lists matching URL allowlists', () => {
-    renderLogs('/admin/logs')
+    renderLogs(['/admin/logs'])
     const comboboxes = screen.getAllByRole('combobox')
 
     fireEvent.click(comboboxes[0])
@@ -90,34 +97,23 @@ describe('LogsPage URL state persistence', () => {
     ])
   })
 
-  it('hydrates level, lines, filter, and auto_scroll from URL params', () => {
-    renderLogs('/admin/logs?level=WARNING&lines=1000&filter=timeout&auto_scroll=0')
+  it('hydrates level, lines, auto_scroll from query and filter from URL fragment (#filter=)', () => {
+    renderLogs(['/admin/logs?level=WARNING&lines=1000&auto_scroll=0#filter=timeout'])
 
     expect(createdUrls[0]).toBe('/api/admin/logs/stream?lines=1000&level=WARNING')
     expect(screen.getByPlaceholderText('Filter logs...')).toHaveValue('timeout')
   })
 
   it('falls back to defaults on invalid level (e.g. CRITICAL) and lines (e.g. 250)', () => {
-    renderLogs('/admin/logs?level=CRITICAL&lines=250&auto_scroll=bogus')
+    renderLogs(['/admin/logs?level=CRITICAL&lines=250&auto_scroll=bogus'])
 
     expect(createdUrls[0]).toBe('/api/admin/logs/stream?lines=500')
   })
 
-  it('persists level, lines, filter, and auto_scroll changes in URL', async () => {
-    renderLogs('/admin/logs')
+  it('stores text filter only in URL hash fragment (never query string) and preserves hash across toolbar updates', async () => {
+    renderLogs(['/admin/logs'])
 
-    const comboboxes = screen.getAllByRole('combobox')
-    // Level select
-    fireEvent.click(comboboxes[0])
-    fireEvent.click(screen.getByRole('option', { name: 'ERROR' }))
-    expect(screen.getByTestId('loc').textContent).toBe('/admin/logs?level=ERROR')
-
-    // Lines select
-    fireEvent.click(comboboxes[1])
-    fireEvent.click(screen.getByRole('option', { name: 'Last 2000' }))
-    expect(screen.getByTestId('loc').textContent).toBe('/admin/logs?level=ERROR&lines=2000')
-
-    // Filter text debounces to URL
+    // Typing filter writes #filter=worker to hash only, never to query string
     fireEvent.change(screen.getByPlaceholderText('Filter logs...'), {
       target: { value: 'worker' },
     })
@@ -126,18 +122,45 @@ describe('LogsPage URL state persistence', () => {
     })
 
     await waitFor(() => {
-      const params = new URLSearchParams(screen.getByTestId('loc').textContent?.split('?')[1] ?? '')
-      expect(params.get('level')).toBe('ERROR')
-      expect(params.get('lines')).toBe('2000')
-      expect(params.get('filter')).toBe('worker')
+      expect(screen.getByTestId('loc-hash').textContent).toBe('#filter=worker')
+      expect(screen.getByTestId('loc-search').textContent).toBe('')
     })
 
-    // Toggle auto-scroll off -> writes auto_scroll=0; toggling back omits it
+    // Changing level and lines preserves #filter=worker
+    const comboboxes = screen.getAllByRole('combobox')
+    fireEvent.click(comboboxes[0])
+    fireEvent.click(screen.getByRole('option', { name: 'ERROR' }))
+    expect(screen.getByTestId('loc-search').textContent).toBe('?level=ERROR')
+    expect(screen.getByTestId('loc-hash').textContent).toBe('#filter=worker')
+
+    fireEvent.click(comboboxes[1])
+    fireEvent.click(screen.getByRole('option', { name: 'Last 2000' }))
+    expect(screen.getByTestId('loc-search').textContent).toBe('?level=ERROR&lines=2000')
+    expect(screen.getByTestId('loc-hash').textContent).toBe('#filter=worker')
+
+    // Toggle auto-scroll off -> writes auto_scroll=0 and preserves hash; toggling back omits it
     const buttons = screen.getAllByRole('button')
     fireEvent.click(buttons[0])
-    expect(screen.getByTestId('loc').textContent).toContain('auto_scroll=0')
+    expect(screen.getByTestId('loc-search').textContent).toContain('auto_scroll=0')
+    expect(screen.getByTestId('loc-hash').textContent).toBe('#filter=worker')
 
     fireEvent.click(buttons[0])
-    expect(screen.getByTestId('loc').textContent).not.toContain('auto_scroll')
+    expect(screen.getByTestId('loc-search').textContent).not.toContain('auto_scroll')
+    expect(screen.getByTestId('loc-hash').textContent).toBe('#filter=worker')
+  })
+
+  it('restores level, lines, and hash filter on browser Back navigation', () => {
+    renderLogs([
+      '/admin/logs?level=DEBUG&lines=100#filter=first',
+      '/admin/logs?level=ERROR&lines=2000#filter=second',
+    ])
+
+    expect(createdUrls.at(-1)).toBe('/api/admin/logs/stream?lines=2000&level=ERROR')
+    expect(screen.getByPlaceholderText('Filter logs...')).toHaveValue('second')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go back' }))
+
+    expect(createdUrls.at(-1)).toBe('/api/admin/logs/stream?lines=100&level=DEBUG')
+    expect(screen.getByPlaceholderText('Filter logs...')).toHaveValue('first')
   })
 })

@@ -976,4 +976,28 @@ describe('FeedbackDialog issue attachments', () => {
     expect(readSpy).not.toHaveBeenCalled()
     expect(mockPost.mock.calls.filter(([p]) => p === '/api/feedback/create')).toHaveLength(0)
   })
+
+  it('bounds active_filters to 1000 serialized characters so long URL filters never break feedback preview', async () => {
+    const user = userEvent.setup()
+    mockPost.mockResolvedValue({ title: 'Preview T', body: 'Preview B', labels: ['bug'] })
+
+    const originalPath = window.location.pathname + window.location.search
+    // Multibyte/encoded search expands well past 1000 serialized characters
+    const longEncodedSearch = encodeURIComponent('é'.repeat(400))
+    window.history.replaceState({}, '', `/admin/settings?tab=Jira&search=${longEncodedSearch}`)
+    try {
+      render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
+      await user.type(screen.getByLabelText('Description'), 'Preview with long query')
+      await user.click(screen.getByRole('button', { name: /preview/i }))
+
+      await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+      const previewCall = mockPost.mock.calls.find(([p]) => p === '/api/feedback/preview')
+      expect(previewCall).toBeDefined()
+      const activeFilters = (previewCall![1] as { page_state: { active_filters?: string } }).page_state.active_filters ?? ''
+      expect(activeFilters.length).toBeLessThanOrEqual(1000)
+      expect(activeFilters).toBe('tab=Jira')
+    } finally {
+      window.history.replaceState({}, '', originalPath)
+    }
+  })
 })

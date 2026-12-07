@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { useLatestRef } from '@/lib/useLatestRef'
 import { useSSE } from '@/lib/useSSE'
 import {
+  dateRangePatch,
   patchSearchParams,
   readDateParam,
   readEnumParam,
@@ -403,10 +404,13 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
     setExpandedJobs(new Set())
   }, [groupBy])
 
-  // Clear job details cache & expansion when any active filter or scope changes
+  // Clear stale totals, breakdown, job details & expansion when any active filter or scope changes
+  // (including URL-driven Back/Forward navigation), so old KPI cards never render under new controls.
   const scopeGenRef = useRef(0)
   useEffect(() => {
     scopeGenRef.current += 1
+    setTotals(null)
+    setBreakdown([])
     setExpandedJobs(new Set())
     setJobDetails({})
     setJobDetailsLoading(new Set())
@@ -606,10 +610,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
   }
 
   function handleDateRangeChange(from: string, to: string) {
-    patchSearchParams(setSearchParams, {
-      date_from: from || null,
-      date_to: to || null,
-    })
+    patchSearchParams(setSearchParams, dateRangePatch(from, to))
   }
 
   function handleSelectUser(username: string) {

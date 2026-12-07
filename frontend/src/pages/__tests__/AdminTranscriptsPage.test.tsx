@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { AdminTranscriptsPage } from '@/pages/AdminTranscriptsPage'
 import { ApiError } from '@/lib/api'
@@ -21,12 +21,19 @@ const SESSION = '00000000-0000-0000-0000-000000000001'
 
 function LocationProbe() {
   const location = useLocation()
-  return <div data-testid="loc">{location.pathname}{location.search}</div>
+  const navigate = useNavigate()
+  return (
+    <>
+      <div data-testid="loc">{location.pathname}{location.search}</div>
+      <button type="button" onClick={() => navigate(-1)}>Go back</button>
+    </>
+  )
 }
 
-function renderPage(entry = '/admin/transcripts') {
+function renderPage(entry: string | string[] = '/admin/transcripts') {
+  const entries = Array.isArray(entry) ? entry : [entry]
   return render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={entries}>
       <Routes>
         <Route
           path="/admin/transcripts"
@@ -155,5 +162,37 @@ describe('AdminTranscriptsPage', () => {
     )
     expect(clearedParams.get('job_id')).toBeNull()
     expect(clearedParams.get('session')).toBe(SESSION)
+  })
+
+  it('bounds overlong ?job_id=, ignores whitespace-only ?job_id=, and restores filter on Back navigation', async () => {
+    apiGet.mockClear()
+    apiGet.mockResolvedValue(listed([]) as never)
+    const { unmount } = renderPage('/admin/transcripts?job_id=%20%20%20')
+
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith('/api/admin/transcripts')
+    })
+    unmount()
+
+    apiGet.mockClear()
+    const longId = 'a'.repeat(600)
+    const { unmount: unmountLong } = renderPage(`/admin/transcripts?job_id=${longId}`)
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith(`/api/admin/transcripts?job_id=${'a'.repeat(500)}`)
+    })
+    unmountLong()
+
+    apiGet.mockClear()
+    renderPage(['/admin/transcripts?job_id=job-first', '/admin/transcripts?job_id=job-second'])
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith('/api/admin/transcripts?job_id=job-second')
+    })
+    expect(screen.getByPlaceholderText('Filter by job id…')).toHaveValue('job-second')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go back' }))
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith('/api/admin/transcripts?job_id=job-first')
+    })
+    expect(screen.getByPlaceholderText('Filter by job id…')).toHaveValue('job-first')
   })
 })

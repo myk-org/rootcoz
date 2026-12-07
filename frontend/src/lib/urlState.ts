@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { SetURLSearchParams } from 'react-router-dom'
+import {
+  useLocation,
+  useNavigate,
+  useNavigationType,
+  type SetURLSearchParams,
+} from 'react-router-dom'
 
 const POSITIVE_INT_RE = /^[1-9]\d*$/
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -8,6 +13,10 @@ export const DEFAULT_MAX_POSITIVE_INT = 100_000
 export const DEFAULT_MAX_STRING_LENGTH = 500
 
 export type SearchParamPatch = Record<string, string | null | undefined>
+
+function boundString(raw: string, maxLength: number): string {
+  return raw.length > maxLength ? raw.slice(0, maxLength) : raw
+}
 
 /**
  * Read a string enum value from URL search params, falling back when absent or
@@ -82,8 +91,27 @@ export function readStringParam(
   key: string,
   maxLength = DEFAULT_MAX_STRING_LENGTH,
 ): string {
-  const raw = params.get(key) ?? ''
-  return raw.length > maxLength ? raw.slice(0, maxLength) : raw
+  return boundString(params.get(key) ?? '', maxLength)
+}
+
+/**
+ * Apply a partial key patch to `URLSearchParams`, deleting keys mapped to
+ * `null`, `undefined`, or `''` while preserving all unrelated keys.
+ * Returns `prev` unchanged when the serialized query is identical.
+ */
+export function applySearchParamPatch(
+  prev: URLSearchParams,
+  patch: SearchParamPatch,
+): URLSearchParams {
+  const next = new URLSearchParams(prev)
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null || value === undefined || value === '') {
+      next.delete(key)
+    } else {
+      next.set(key, value)
+    }
+  }
+  return next.toString() === prev.toString() ? prev : next
 }
 
 /**
@@ -97,50 +125,113 @@ export function patchSearchParams(
   options?: { replace?: boolean },
 ): void {
   setSearchParams(
-    (prev) => {
-      const next = new URLSearchParams(prev)
-      for (const [key, value] of Object.entries(patch)) {
-        if (value === null || value === undefined || value === '') {
-          next.delete(key)
-        } else {
-          next.set(key, value)
-        }
-      }
-      return next.toString() === prev.toString() ? prev : next
-    },
+    (prev) => applySearchParamPatch(prev, patch),
     { replace: options?.replace ?? true },
+  )
+}
+
+/**
+ * Build a search-param patch for `date_from` / `date_to` (omitting empty values),
+ * optionally merged with companion updates (e.g. `{ page: null }`).
+ */
+export function dateRangePatch(
+  from: string,
+  to: string,
+  extra?: SearchParamPatch,
+): SearchParamPatch {
+  return {
+    ...extra,
+    date_from: from || null,
+    date_to: to || null,
+  }
+}
+
+/**
+ * Shared 1-indexed URL `?page=` reader + writer that omits the default page 1.
+ */
+export function usePageParam(
+  searchParams: URLSearchParams,
+  setSearchParams: SetURLSearchParams,
+): [number, (nextPage: number) => void] {
+  const page = readPositiveIntParam(searchParams, 'page', 1)
+  const setPage = useCallback(
+    (nextPage: number) => {
+      patchSearchParams(setSearchParams, {
+        page: nextPage <= 1 ? null : String(nextPage),
+      })
+    },
+    [setSearchParams],
+  )
+  return [page, setPage]
+}
+
+/**
+ * Search-param patcher that preserves `location.hash` (needed on pages such as
+ * LogsPage where client-only filter text lives in the URL fragment so it never
+ * reaches server HTTP access logs).
+ */
+export function usePatchSearchParams(): (
+  patch: SearchParamPatch,
+  options?: { replace?: boolean },
+) => void {
+  const location = useLocation()
+  const navigate = useNavigate()
+  return useCallback(
+    (patch: SearchParamPatch, options?: { replace?: boolean }) => {
+      const prev = new URLSearchParams(location.search)
+      const next = applySearchParamPatch(prev, patch)
+      if (next === prev) return
+      const nextSearch = next.toString()
+      navigate(
+        {
+          pathname: location.pathname,
+          search: nextSearch ? `?${nextSearch}` : '',
+          hash: location.hash,
+        },
+        { replace: options?.replace ?? true },
+      )
+    },
+    [location.pathname, location.search, location.hash, navigate],
   )
 }
 
 export interface UseUrlTextParamOptions {
   /** Debounce delay in milliseconds before committing typed input to the URL. */
   delay?: number
-  /** Maximum accepted length when reading from URL search params. */
+  /** Maximum accepted length when reading and writing the URL param. */
   maxLength?: number
   /** Additional keys patched atomically when debounced text commits (e.g. `{ page: null }`). */
   onCommitPatch?: SearchParamPatch
   /** Optional external counter that forces re-syncing local input from URL (e.g. preset apply). */
   syncTrigger?: number
+  /**
+   * Where to store the text parameter:
+   * - `'search'` (default): URL query string (`?key=...`)
+   * - `'hash'`: URL fragment (`#key=...`), never transmitted to the server or HTTP access logs
+   */
+  target?: 'search' | 'hash'
 }
 
 export interface UseUrlTextParamResult {
-  /** Live input value (updates immediately on every keystroke). */
+  /** Live input value (updates immediately on every keystroke, bounded to `maxLength`). */
   inputValue: string
-  /** Committed/debounced value (hydrated immediately from URL on mount and Back/Forward). */
+  /** Committed value directly from the URL (always atomic with companion URL params). */
   value: string
   /** Update live input value and schedule debounced URL commit. */
   setInputValue: (next: string) => void
   /** Cancel any pending debounce timer without mutating the URL. */
   cancelPending: () => void
-  /** Immediately commit `next` (plus optional extra keys) to local state and URL. */
+  /** Immediately commit `next` (plus optional extra keys) to the URL. */
   commitNow: (next: string, extraPatch?: SearchParamPatch) => void
 }
 
 /**
- * Synchronize a text search/filter input with a URL query parameter:
- * - Hydrates immediately from `searchParams` on mount
- * - Syncs during render on external URL changes (Back/Forward, presets, links)
- * - Debounces keystroke writes into `patchSearchParams` (`replace: true`)
+ * Synchronize a text search/filter input with a URL parameter:
+ * - Hydrates immediately from URL on mount
+ * - Uses the URL value directly as the committed `value` so companion params
+ *   (e.g. `page: null`, `classification`) commit in the exact same router render
+ * - Discards pending drafts on Back/Forward (`POP`) or link (`PUSH`) navigations
+ * - Bounds both input and written URL values to `maxLength`
  */
 export function useUrlTextParam(
   searchParams: URLSearchParams,
@@ -151,16 +242,27 @@ export function useUrlTextParam(
   const delay = options?.delay ?? 300
   const maxLength = options?.maxLength ?? DEFAULT_MAX_STRING_LENGTH
   const syncTrigger = options?.syncTrigger ?? 0
+  const target = options?.target ?? 'search'
+  const location = useLocation()
+  const navigate = useNavigate()
+  const navigationType = useNavigationType()
+
   const onCommitPatchRef = useRef<SearchParamPatch | undefined>(options?.onCommitPatch)
   useEffect(() => {
     onCommitPatchRef.current = options?.onCommitPatch
   }, [options?.onCommitPatch])
 
-  const urlValue = readStringParam(searchParams, key, maxLength)
-  const [inputValue, setInputValue] = useState(urlValue)
-  const [value, setValue] = useState(urlValue)
+  const hashParams = target === 'hash'
+    ? new URLSearchParams(location.hash.startsWith('#') ? location.hash.slice(1) : location.hash)
+    : null
+  const urlValue = target === 'hash'
+    ? readStringParam(hashParams!, key, maxLength)
+    : readStringParam(searchParams, key, maxLength)
+
+  const [inputValue, setRawInputValue] = useState(urlValue)
   const [prevUrlValue, setPrevUrlValue] = useState(urlValue)
   const [prevSyncTrigger, setPrevSyncTrigger] = useState(syncTrigger)
+  const [prevLocationKey, setPrevLocationKey] = useState(location.key)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const cancelPending = useCallback(() => {
@@ -170,43 +272,82 @@ export function useUrlTextParam(
     }
   }, [])
 
-  // Sync external URL changes (Back/Forward, sidebar links, presets) during render
-  // so downstream fetch effects never fire once with the previous query.
-  if (urlValue !== prevUrlValue || syncTrigger !== prevSyncTrigger) {
+  // Sync draft from URL on external value change, explicit syncTrigger, or any
+  // POP/PUSH history navigation (discarding abandoned drafts on Back/Forward even
+  // when the restored history entry has the same text value).
+  if (
+    urlValue !== prevUrlValue ||
+    syncTrigger !== prevSyncTrigger ||
+    (location.key !== prevLocationKey && navigationType !== 'REPLACE')
+  ) {
     setPrevUrlValue(urlValue)
     setPrevSyncTrigger(syncTrigger)
-    setInputValue(urlValue)
-    setValue(urlValue)
+    setPrevLocationKey(location.key)
+    setRawInputValue(urlValue)
+  } else if (location.key !== prevLocationKey) {
+    setPrevLocationKey(location.key)
   }
 
-  // Debounce keystroke changes and commit both local committed value and URL together
-  useEffect(() => {
-    cancelPending()
-    if (inputValue === value) return
-    debounceRef.current = setTimeout(() => {
-      debounceRef.current = null
-      setValue(inputValue)
+  const writeUrlValue = useCallback(
+    (bounded: string, extraPatch?: SearchParamPatch) => {
+      if (target === 'hash') {
+        const prevHash = new URLSearchParams(
+          location.hash.startsWith('#') ? location.hash.slice(1) : location.hash,
+        )
+        const nextHash = applySearchParamPatch(prevHash, {
+          ...onCommitPatchRef.current,
+          ...extraPatch,
+          [key]: bounded || null,
+        })
+        if (nextHash === prevHash) return
+        const hashStr = nextHash.toString()
+        navigate(
+          {
+            pathname: location.pathname,
+            search: location.search,
+            hash: hashStr ? `#${hashStr}` : '',
+          },
+          { replace: true },
+        )
+        return
+      }
       patchSearchParams(setSearchParams, {
         ...onCommitPatchRef.current,
-        [key]: inputValue || null,
+        ...extraPatch,
+        [key]: bounded || null,
       })
+    },
+    [target, location.pathname, location.search, location.hash, navigate, setSearchParams, key],
+  )
+
+  const setInputValue = useCallback(
+    (next: string) => {
+      setRawInputValue(boundString(next, maxLength))
+    },
+    [maxLength],
+  )
+
+  // Debounce keystroke changes and write bounded value to the URL
+  useEffect(() => {
+    cancelPending()
+    const bounded = boundString(inputValue, maxLength)
+    if (bounded === urlValue) return
+    debounceRef.current = setTimeout(() => {
+      debounceRef.current = null
+      writeUrlValue(bounded)
     }, delay)
     return cancelPending
-  }, [inputValue, value, delay, key, setSearchParams, cancelPending])
+  }, [inputValue, urlValue, maxLength, delay, cancelPending, writeUrlValue])
 
   const commitNow = useCallback(
     (next: string, extraPatch?: SearchParamPatch) => {
       cancelPending()
-      setInputValue(next)
-      setValue(next)
-      patchSearchParams(setSearchParams, {
-        ...onCommitPatchRef.current,
-        ...extraPatch,
-        [key]: next || null,
-      })
+      const bounded = boundString(next, maxLength)
+      setRawInputValue(bounded)
+      writeUrlValue(bounded, extraPatch)
     },
-    [cancelPending, key, setSearchParams],
+    [cancelPending, maxLength, writeUrlValue],
   )
 
-  return { inputValue, value, setInputValue, cancelPending, commitNow }
+  return { inputValue, value: urlValue, setInputValue, cancelPending, commitNow }
 }

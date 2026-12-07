@@ -10,9 +10,9 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import {
-  patchSearchParams,
   readBoolParam,
   readEnumParam,
+  usePatchSearchParams,
   useUrlTextParam,
 } from '@/lib/urlState'
 import { Trash2, ArrowDownToLine, Pause, Play, AlertCircle } from 'lucide-react'
@@ -65,12 +65,16 @@ const MAX_LOG_BUFFER = 10_000
 
 export function LogsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
+  const patchSearch = usePatchSearchParams()
   const [lines, setLines] = useState<string[]>([])
   const autoScroll = readBoolParam(searchParams, 'auto_scroll', true)
+  // Keep client-side log search text in the URL fragment (#filter=...) so it
+  // persists across reloads without ever reaching HTTP access logs.
   const { inputValue: filter, setInputValue: setFilter } = useUrlTextParam(
     searchParams,
     setSearchParams,
     'filter',
+    { target: 'hash' },
   )
   const levelFilter = readEnumParam(searchParams, 'level', LEVEL_FILTER_OPTIONS, 'all')
   const initialLines = readEnumParam(searchParams, 'lines', INITIAL_LINES_OPTIONS, '500')
@@ -170,7 +174,7 @@ export function LogsPage() {
           value={levelFilter}
           onValueChange={(v) => {
             setLines([])
-            patchSearchParams(setSearchParams, { level: v === 'all' ? null : v })
+            patchSearch({ level: v === 'all' ? null : v })
           }}
         >
           <SelectTrigger className="h-8 w-32 text-xs">
@@ -189,7 +193,7 @@ export function LogsPage() {
           value={initialLines}
           onValueChange={(v) => {
             setLines([])
-            patchSearchParams(setSearchParams, { lines: v === '500' ? null : v })
+            patchSearch({ lines: v === '500' ? null : v })
           }}
         >
           <SelectTrigger className="h-8 w-28 text-xs">
@@ -214,7 +218,7 @@ export function LogsPage() {
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon" className="h-8 w-8"
-              onClick={() => patchSearchParams(setSearchParams, { auto_scroll: autoScroll ? '0' : null })}>
+              onClick={() => patchSearch({ auto_scroll: autoScroll ? '0' : null })}>
               {autoScroll ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
             </Button>
           </TooltipTrigger>

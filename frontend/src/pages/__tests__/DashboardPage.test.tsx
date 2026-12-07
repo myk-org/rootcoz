@@ -1127,4 +1127,33 @@ describe('DashboardPage URL state persistence (page, per_page, view)', () => {
       expect(requests.at(-1)?.get('offset')).toBe('0')
     })
   })
+
+  it('does not clamp a valid page-only Back navigation using a stale smaller total from the prior page', async () => {
+    let callCount = 0
+    let resolvePage2!: (v: { jobs: unknown[]; total: number }) => void
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) {
+        callCount += 1
+        if (callCount === 1) {
+          // First page had only 10 jobs
+          return Promise.resolve({ jobs: [job({ job_id: 'job-1', job_name: 'job-1' })], total: 10 })
+        }
+        // Page 2 is now valid because result set grew to 40 jobs
+        return new Promise((resolve) => { resolvePage2 = resolve })
+      }
+      return Promise.resolve([])
+    })
+
+    renderPage('/', ['/?team=a&page=2', '/?team=a'])
+    await waitFor(() => expect(screen.getByText('10 analysis runs')).toBeInTheDocument())
+
+    // Go back to /?team=a&page=2 (same filters, different page) while page 2 fetch is still pending
+    await userEvent.click(screen.getByRole('button', { name: 'Go back' }))
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?team=a&page=2')
+
+    resolvePage2({ jobs: [job({ job_id: 'job-21', job_name: 'job-21' })], total: 40 })
+    await waitFor(() => expect(screen.getByText('2 / 2')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?team=a&page=2')
+  })
 })

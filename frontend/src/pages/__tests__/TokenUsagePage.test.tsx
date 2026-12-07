@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { TokenUsagePage } from '../TokenUsagePage'
 import { UserTokenUsagePage } from '../UserTokenUsagePage'
 
@@ -573,6 +573,53 @@ describe('TokenUsagePage (admin mode)', () => {
       expect(mainCall).not.toContain('start_date=')
       expect(mainCall).not.toContain('end_date=')
     })
+  })
+
+  it('clears stale totals during URL-driven scope change and restores state on Back navigation', async () => {
+    let resolveSecond!: (v: ReturnType<typeof makeUsageResponse>) => void
+    let pendingUsersScope = false
+    mockApiGet.mockImplementation((url: string) => {
+      if (pendingUsersScope && url.includes('credential_source=user') && url.includes('group_by=model')) {
+        return new Promise((resolve) => { resolveSecond = resolve })
+      }
+      return defaultMockRouter(url)
+    })
+
+    function BackButton() {
+      const navigate = useNavigate()
+      return <button type="button" onClick={() => navigate(-1)}>Go back</button>
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/admin/token-usage?scope=user&group_by=model', '/admin/token-usage']}>
+        <Routes>
+          <Route
+            path="/admin/token-usage"
+            element={
+              <>
+                <TokenUsagePage />
+                <BackButton />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getAllByText('$0.75').length).toBeGreaterThan(0))
+
+    // Navigate Back to ?scope=user while its breakdown request is still pending -> stale $0.75 card clears
+    pendingUsersScope = true
+    fireEvent.click(screen.getByRole('button', { name: 'Go back' }))
+
+    await waitFor(() => {
+      expect(screen.queryAllByText('$0.75')).toHaveLength(0)
+    })
+
+    await act(async () => {
+      resolveSecond(makeUsageResponse({ total_cost_usd: 1.25 }))
+    })
+    await waitFor(() => expect(screen.getAllByText('$1.25').length).toBeGreaterThan(0))
   })
 })
 

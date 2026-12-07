@@ -43,9 +43,10 @@ import { JobAttribution } from '@/components/shared/JobAttribution'
 import { useAuth } from '@/lib/auth'
 import { parsePageSize } from '@/lib/pageParams'
 import {
+  dateRangePatch,
   patchSearchParams,
   readEnumParam,
-  readPositiveIntParam,
+  usePageParam,
   useUrlTextParam,
 } from '@/lib/urlState'
 import { FILTER_PRESET_KEYS, PRESET_APPLIED_EVENT, type FilterPresetPage } from '@/lib/filterPresets'
@@ -213,15 +214,9 @@ export function DashboardPage() {
   }, [searchParams, search, urlSearch])
 
   const { sortKey, sortDir, handleSort } = useTableSort('dash', 'created_at', 'desc', ['created_at'])
-  const page = readPositiveIntParam(searchParams, 'page', 1)
+  const [page, setPage] = usePageParam(searchParams, setSearchParams)
   const perPage = parsePageSize(searchParams.get('per_page'), DASHBOARD_PAGE_SIZES, 20)
   const viewMode = readEnumParam(searchParams, 'view', DASHBOARD_VIEW_MODES, 'flat')
-
-  const setPage = useCallback((nextPage: number) => {
-    patchSearchParams(setSearchParams, {
-      page: nextPage <= 1 ? null : String(nextPage),
-    })
-  }, [setSearchParams])
 
   const setPerPage = useCallback((nextPerPage: number) => {
     const validated = parsePageSize(String(nextPerPage), DASHBOARD_PAGE_SIZES, 20)
@@ -465,12 +460,10 @@ export function DashboardPage() {
   const setDateRange = useCallback((from: string, to: string) => {
     const aliasClears: Record<string, null> = {}
     for (const alias of JOB_FILTER_READ_ALIASES) aliasClears[alias] = null
-    patchSearchParams(setSearchParams, {
-      ...aliasClears,
-      date_from: from || null,
-      date_to: to || null,
-      page: null,
-    })
+    patchSearchParams(
+      setSearchParams,
+      dateRangePatch(from, to, { ...aliasClears, page: null }),
+    )
   }, [setSearchParams])
   const [deleteTarget, setDeleteTarget] = useState<DashboardJob | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -482,8 +475,8 @@ export function DashboardPage() {
   const selectAllRef = useRef<HTMLInputElement>(null)
   const expandRafRef = useRef<number>(0)
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
-  const currentFilterKey = `${apiFilterQuery}|${perPage}`
-  const [fetchedFilterKey, setFetchedFilterKey] = useState('')
+  const currentPageKey = `${apiFilterQuery}|${perPage}|${page}`
+  const [fetchedPageKey, setFetchedPageKey] = useState('')
 
   const showCheckboxes = selectedIds.size > 0
 
@@ -518,7 +511,7 @@ export function DashboardPage() {
         setError(null)
         setJobs(data.jobs)
         setTotalJobs(data.total)
-        setFetchedFilterKey(currentFilterKey)
+        setFetchedPageKey(currentPageKey)
       }
     } catch (err) {
       if (thisSeq === fetchSeqRef.current) {
@@ -529,7 +522,7 @@ export function DashboardPage() {
         setLoading(false)
       }
     }
-  }, [apiFilterQuery, perPage, page, currentFilterKey])
+  }, [apiFilterQuery, perPage, page, currentPageKey])
 
   const fetchJobsRef = useLatestRef(fetchJobs)
 
@@ -615,10 +608,10 @@ export function DashboardPage() {
   }, [viewMode])
 
   useEffect(() => {
-    if (!loading && !error && fetchedFilterKey === currentFilterKey && page !== safePage) {
+    if (!loading && !error && fetchedPageKey === currentPageKey && page !== safePage) {
       setPage(safePage)
     }
-  }, [loading, error, fetchedFilterKey, currentFilterKey, page, safePage, setPage])
+  }, [loading, error, fetchedPageKey, currentPageKey, page, safePage, setPage])
 
   function toggleSelect(jobId: string) {
     setSelectedIds(prev => {

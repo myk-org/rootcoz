@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { HistoryPage } from '../HistoryPage'
 
 const mockApiGet = vi.fn()
@@ -18,12 +18,19 @@ HTMLElement.prototype.scrollIntoView = () => {}
 
 function LocationProbe() {
   const location = useLocation()
-  return <div data-testid="loc">{location.pathname}{location.search}</div>
+  const navigate = useNavigate()
+  return (
+    <>
+      <div data-testid="loc">{location.pathname}{location.search}</div>
+      <button type="button" onClick={() => navigate(-1)}>Go back</button>
+    </>
+  )
 }
 
-function renderHistory(entry = '/history') {
+function renderHistory(entry: string | string[] = '/history') {
+  const entries = Array.isArray(entry) ? entry : [entry]
   return render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={entries}>
       <Routes>
         <Route
           path="/history"
@@ -119,6 +126,47 @@ describe('HistoryPage URL state persistence', () => {
       expect(params.get('search')).toBe('timeout')
       expect(params.get('classification')).toBe('PRODUCT BUG')
       expect(params.get('page')).toBeNull()
+    })
+  })
+
+  it('clamps stale ?page= links when rows exist on earlier pages and restores state on Back navigation', async () => {
+    mockApiGet.mockImplementation((url: string) => {
+      const offset = new URL(url, 'http://localhost').searchParams.get('offset')
+      return Promise.resolve({
+        failures: offset === '0'
+          ? [
+              {
+                id: 1,
+                job_id: 'job-1',
+                job_name: 'ci-job',
+                test_name: 'tests.surviving_row',
+                classification: 'PRODUCT BUG',
+                analyzed_at: '2025-01-15T10:00:00Z',
+              },
+            ]
+          : [],
+        total: 1,
+      })
+    })
+
+    const { unmount } = renderHistory('/history?page=3')
+    await waitFor(() => {
+      expect(screen.getByTestId('loc').textContent).toBe('/history')
+      expect(screen.getByText('tests.surviving_row')).toBeInTheDocument()
+    })
+    unmount()
+
+    mockApiGet.mockClear()
+    renderHistory([
+      '/history?search=alpha&classification=PRODUCT+BUG',
+      '/history?search=beta',
+    ])
+    await waitFor(() => expect(screen.getByPlaceholderText('Search test names...')).toHaveValue('beta'))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go back' }))
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText('Search test names...')).toHaveValue('alpha')
+      expect(screen.getByTestId('loc').textContent).toBe('/history?search=alpha&classification=PRODUCT+BUG')
     })
   })
 })

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { patchSearchParams, readPositiveIntParam } from '@/lib/urlState'
+import { usePageParam } from '@/lib/urlState'
 import { cn, formatRelativeTime } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Button } from '@/components/ui/button'
@@ -55,15 +55,8 @@ export function MentionsPage() {
   const [unreadCount, setUnreadCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const page = readPositiveIntParam(searchParams, 'page', 1)
-  const setPage = useCallback(
-    (nextPage: number) => {
-      patchSearchParams(setSearchParams, {
-        page: nextPage <= 1 ? null : String(nextPage),
-      })
-    },
-    [setSearchParams],
-  )
+  const [page, setPage] = usePageParam(searchParams, setSearchParams)
+  const [fetchedPage, setFetchedPage] = useState<number | null>(null)
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set())
   const [markingAll, setMarkingAll] = useState(false)
   const requestSeqRef = useRef(0)
@@ -83,6 +76,7 @@ export function MentionsPage() {
         setMentions(res.mentions)
         setTotal(res.total)
         setUnreadCount(res.unread_count)
+        setFetchedPage(p)
       }
     } catch (err) {
       if (seq === requestSeqRef.current) {
@@ -143,6 +137,14 @@ export function MentionsPage() {
 
   const navigate = useNavigate()
   const totalPages = Math.max(1, Math.ceil(total / LIMIT))
+
+  // Reconcile stale ?page= links when rows exist on an earlier page so
+  // recipients with fewer mentions are never stranded on an empty page.
+  useEffect(() => {
+    if (!loading && !error && fetchedPage === page && total > 0 && page > totalPages) {
+      setPage(totalPages)
+    }
+  }, [loading, error, fetchedPage, page, total, totalPages, setPage])
 
   function buildMentionUrl(m: Mention): string {
     const params = new URLSearchParams({ comment: String(m.id) })

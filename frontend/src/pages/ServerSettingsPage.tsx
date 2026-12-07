@@ -837,16 +837,22 @@ export function ServerSettingsPage() {
   // row for a moment so the admin sees which one the event changed.
   const highlightKey = searchParams.get('highlight') ?? ''
   const [prevHighlightKey, setPrevHighlightKey] = useState(highlightKey)
-  if (highlightKey !== prevHighlightKey) {
+  const [prevUrlTab, setPrevUrlTab] = useState(urlTab)
+  if (highlightKey !== prevHighlightKey || urlTab !== prevUrlTab) {
     setPrevHighlightKey(highlightKey)
+    setPrevUrlTab(urlTab)
     setHighlightTab('')
   }
   const [highlighted, setHighlighted] = useState('')
-  // The highlight whose search this effect already cleared: the admin's own
-  // typing in the 2.5s the row stays marked must survive.
+  // Track which highlight key has already cleared search or jumped tabs once so
+  // the admin's own typing or manual tab switch during the 2.5s window survives.
   const clearedHighlightRef = useRef('')
+  const appliedHighlightTabRef = useRef('')
   useEffect(() => {
-    if (!highlightKey) return
+    if (!highlightKey) {
+      setHighlighted('')
+      return
+    }
     setHighlighted(highlightKey)
     const timer = setTimeout(() => setHighlighted(''), HIGHLIGHT_MS)
     return () => clearTimeout(timer)
@@ -1342,11 +1348,12 @@ export function ServerSettingsPage() {
   }
 
   function handleTabChange(tab: string) {
-    testGenerationRef.current++ // invalidate in-flight test results
     setHighlightTab('')
+    setHighlighted('')
     setStoredTab(tab)
-    setTestResult(null) // dismiss test banners on tab change
-    patchSearchParams(setSearchParams, { tab: tab === 'Server' ? null : tab })
+    // Always write ?tab= explicitly (including Server) so a shared link opens
+    // the chosen tab even when the recipient's localStorage remembers another.
+    patchSearchParams(setSearchParams, { tab })
     try {
       localStorage.setItem('rootcoz_settings_tab', tab)
     } catch {
@@ -1362,6 +1369,16 @@ export function ServerSettingsPage() {
   const effectiveTab = allGroups.some(g => g.category === candidateTab)
     ? candidateTab
     : landingTab?.category ?? ''
+
+  // Invalidate in-flight connection tests and dismiss stale test banners on ANY
+  // tab change — manual clicks AND Back/Forward URL navigations alike.
+  const prevEffectiveTabRef = useRef(effectiveTab)
+  useEffect(() => {
+    if (prevEffectiveTabRef.current === effectiveTab) return
+    prevEffectiveTabRef.current = effectiveTab
+    testGenerationRef.current++
+    setTestResult(null)
+  }, [effectiveTab])
 
   // ---- Live transcript directory usage (transcripts card) ----
   // The card follows the transcript rows themselves — they ship on Advanced
@@ -1413,6 +1430,7 @@ export function ServerSettingsPage() {
   useEffect(() => {
     if (!highlighted) {
       clearedHighlightRef.current = ''
+      appliedHighlightTabRef.current = ''
       return
     }
     // A filtered-out row is never rendered, so there would be nothing to mark.
@@ -1430,9 +1448,12 @@ export function ServerSettingsPage() {
         dispatch({ type: 'TOGGLE_CATEGORY', category })
         return
       }
-      if (category !== effectiveTab) {
-        setHighlightTab(category)
-        return
+      if (appliedHighlightTabRef.current !== highlighted) {
+        appliedHighlightTabRef.current = highlighted
+        if (category !== effectiveTab) {
+          setHighlightTab(category)
+          return
+        }
       }
     }
     // Auto-expand a collapsible section that contains the highlighted setting.

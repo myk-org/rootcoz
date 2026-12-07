@@ -4,12 +4,15 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   DEFAULT_MAX_POSITIVE_INT,
+  dateRangePatch,
   patchSearchParams,
   readBoolParam,
   readDateParam,
   readEnumParam,
   readPositiveIntParam,
   readStringParam,
+  usePageParam,
+  usePatchSearchParams,
   useUrlTextParam,
 } from '../urlState'
 
@@ -84,17 +87,27 @@ describe('urlState parsers', () => {
     expect(readStringParam(new URLSearchParams(''), 'q')).toBe('')
     expect(readStringParam(new URLSearchParams('q=abcdefghij'), 'q', 5)).toBe('abcde')
   })
+
+  it('dateRangePatch omits empty bounds and merges companion keys', () => {
+    expect(dateRangePatch('2025-01-01', '', { page: null })).toEqual({
+      page: null,
+      date_from: '2025-01-01',
+      date_to: null,
+    })
+  })
 })
 
-function PatchAndTextHarness() {
+function PatchAndTextHarness({ maxLength = 500, target = 'search' as 'search' | 'hash' }) {
   const [searchParams, setSearchParams] = useSearchParams()
   const location = useLocation()
   const navigate = useNavigate()
+  const [page, setPage] = usePageParam(searchParams, setSearchParams)
+  const patchPreservingHash = usePatchSearchParams()
   const { inputValue, value, setInputValue, commitNow } = useUrlTextParam(
     searchParams,
     setSearchParams,
     'q',
-    { delay: 50, onCommitPatch: { page: null } },
+    { delay: 50, maxLength, target, onCommitPatch: target === 'search' ? { page: null } : undefined },
   )
   return createElement(
     'div',
@@ -105,7 +118,8 @@ function PatchAndTextHarness() {
       onChange: (e: React.ChangeEvent<HTMLInputElement>) => setInputValue(e.target.value),
     }),
     createElement('div', { 'data-testid': 'committed' }, value),
-    createElement('div', { 'data-testid': 'location' }, location.search),
+    createElement('div', { 'data-testid': 'page' }, String(page)),
+    createElement('div', { 'data-testid': 'location' }, `${location.search}${location.hash}`),
     createElement(
       'button',
       {
@@ -114,6 +128,16 @@ function PatchAndTextHarness() {
       },
       'Patch',
     ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        onClick: () => patchPreservingHash({ level: 'ERROR' }),
+      },
+      'PatchPreserveHash',
+    ),
+    createElement('button', { type: 'button', onClick: () => setPage(3) }, 'Page3'),
+    createElement('button', { type: 'button', onClick: () => setPage(1) }, 'Page1'),
     createElement(
       'button',
       { type: 'button', onClick: () => commitNow('instant', { extra: 'yes' }) },
@@ -128,30 +152,46 @@ function PatchAndTextHarness() {
   )
 }
 
-function renderHarness(initialEntry: string) {
+function renderHarness(
+  initialEntries: string[],
+  props: { maxLength?: number; target?: 'search' | 'hash' } = {},
+) {
   return render(
     createElement(
       MemoryRouter,
-      { initialEntries: [initialEntry] },
+      { initialEntries },
       createElement(
         Routes,
         null,
-        createElement(Route, { path: '/', element: createElement(PatchAndTextHarness) }),
+        createElement(Route, { path: '/', element: createElement(PatchAndTextHarness, props) }),
       ),
     ),
   )
 }
 
-describe('patchSearchParams and useUrlTextParam', () => {
+describe('patchSearchParams, usePageParam, and useUrlTextParam', () => {
   it('patchSearchParams preserves unrelated keys and deletes null/empty keys', () => {
-    renderHarness('/?session=abc&drop=1&empty=x')
+    renderHarness(['/?session=abc&drop=1&empty=x'])
 
     fireEvent.click(screen.getByRole('button', { name: 'Patch' }))
     expect(screen.getByTestId('location').textContent).toBe('?session=abc&tab=jira')
   })
 
+  it('usePageParam writes page>1 and omits page=1', () => {
+    renderHarness(['/'])
+    expect(screen.getByTestId('page').textContent).toBe('1')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Page3' }))
+    expect(screen.getByTestId('location').textContent).toBe('?page=3')
+    expect(screen.getByTestId('page').textContent).toBe('3')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Page1' }))
+    expect(screen.getByTestId('location').textContent).toBe('')
+    expect(screen.getByTestId('page').textContent).toBe('1')
+  })
+
   it('useUrlTextParam hydrates, debounces commits with onCommitPatch, and syncs on external navigation/Back', async () => {
-    renderHarness('/?q=initial&page=3&session=keep')
+    renderHarness(['/?q=initial&page=3&session=keep'])
 
     const input = screen.getByLabelText('Query') as HTMLInputElement
     expect(input.value).toBe('initial')
@@ -185,5 +225,57 @@ describe('patchSearchParams and useUrlTextParam', () => {
     expect(input.value).toBe('instant')
     expect(screen.getByTestId('committed').textContent).toBe('instant')
     expect(screen.getByTestId('location').textContent).toBe('?q=instant&session=keep&extra=yes')
+  })
+
+  it('discards a pending draft on browser Back even when the restored entry has the same text param', async () => {
+    renderHarness(['/?page=2', '/?classification=BUG'])
+
+    const input = screen.getByLabelText('Query') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'abandoned' } })
+    expect(input.value).toBe('abandoned')
+
+    // Navigate Back BEFORE the debounce timer fires — both entries have q=''
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(input.value).toBe('')
+    expect(screen.getByTestId('location').textContent).toBe('?page=2')
+
+    // After the original debounce window passes, page=2 must remain intact and q must stay absent
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80))
+    })
+    expect(screen.getByTestId('location').textContent).toBe('?page=2')
+    expect(input.value).toBe('')
+  })
+
+  it('enforces maxLength consistently on both input and URL commit', async () => {
+    renderHarness(['/?q=12345'], { maxLength: 5 })
+
+    const input = screen.getByLabelText('Query') as HTMLInputElement
+    expect(input.value).toBe('12345')
+
+    fireEvent.change(input, { target: { value: '123456789' } })
+    expect(input.value).toBe('12345')
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80))
+    })
+    expect(screen.getByTestId('location').textContent).toBe('?q=12345')
+    expect(screen.getByTestId('committed').textContent).toBe('12345')
+  })
+
+  it('supports target="hash" and preserves hash across usePatchSearchParams', async () => {
+    renderHarness(['/?lines=500#q=secret'], { target: 'hash' })
+
+    const input = screen.getByLabelText('Query') as HTMLInputElement
+    expect(input.value).toBe('secret')
+
+    fireEvent.click(screen.getByRole('button', { name: 'PatchPreserveHash' }))
+    expect(screen.getByTestId('location').textContent).toBe('?lines=500&level=ERROR#q=secret')
+
+    fireEvent.change(input, { target: { value: 'updated' } })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80))
+    })
+    expect(screen.getByTestId('location').textContent).toBe('?lines=500&level=ERROR#q=updated')
   })
 })

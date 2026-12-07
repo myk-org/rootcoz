@@ -1,7 +1,7 @@
 import { StrictMode } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AuthProvider } from '@/lib/AuthProvider'
 import { NewAnalysisPage } from '@/pages/NewAnalysisPage'
@@ -68,10 +68,12 @@ function setupApi(defaultsPromise?: Promise<typeof baseDefaults>) {
 
 function LocationStateSpy() {
   const location = useLocation()
+  const navigate = useNavigate()
   return (
     <>
       <div data-testid="loc-state">{JSON.stringify(location.state)}</div>
       <div data-testid="loc-search">{location.search}</div>
+      <button type="button" onClick={() => navigate(-1)}>Go back</button>
     </>
   )
 }
@@ -612,6 +614,38 @@ describe('NewAnalysisPage Job URL Paste & Quick-Fill', () => {
       ).toBe('custom-job')
     })
     expect(screen.getByTestId('loc-state').textContent).toBe('null')
+    expect(screen.getByTestId('loc-search').textContent).toBe('?source=prow')
+  })
+
+  it('restores ?source= tab across browser Back navigation', async () => {
+    setupApi()
+    const user = userEvent.setup()
+
+    render(
+      <AuthProvider>
+        <MemoryRouter initialEntries={['/new-analysis?source=prow', '/new-analysis?source=paste']}>
+          <Routes>
+            <Route
+              path="/new-analysis"
+              element={
+                <>
+                  <LocationStateSpy />
+                  <NewAnalysisPage />
+                </>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+
+    expect(await screen.findByText('JUnit XML Content *')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Go back' }))
+
+    expect(
+      await screen.findByPlaceholderText('pull-kubevirt-e2e-k8s-1.36-sig-operator'),
+    ).toBeInTheDocument()
     expect(screen.getByTestId('loc-search').textContent).toBe('?source=prow')
   })
 })

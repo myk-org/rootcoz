@@ -115,15 +115,26 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
   }, [])
 
   function collectPageState(): FeedbackRequest['page_state'] {
+    // Matches PageState.active_filters max_length in src/rootcoz/models.py.
+    const MAX_ACTIVE_FILTERS_LENGTH = 1000
     const state: FeedbackRequest['page_state'] = {}
     // Extract report_id from URL if on a report page
     const reportMatch = window.location.pathname.match(/\/results\/([^/]+)/)
     if (reportMatch) {
       state.report_id = reportMatch[1]
     }
-    // Capture active filters from URL search params
+    // Capture active filters from URL search params without exceeding the API
+    // schema bound (keep only whole key=value pairs so encoding stays valid).
     const params = new URLSearchParams(window.location.search)
-    const filters = params.toString()
+    const bounded = new URLSearchParams()
+    for (const [key, value] of params.entries()) {
+      const candidate = new URLSearchParams(bounded)
+      candidate.append(key, value)
+      if (candidate.toString().length <= MAX_ACTIVE_FILTERS_LENGTH) {
+        bounded.append(key, value)
+      }
+    }
+    const filters = bounded.toString()
     if (filters) {
       state.active_filters = filters
     }

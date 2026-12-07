@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { MentionsPage } from '../MentionsPage'
 
 const mockApiGet = vi.fn()
@@ -15,12 +15,19 @@ vi.mock('@/lib/api', () => ({
 
 function LocationProbe() {
   const location = useLocation()
-  return <div data-testid="loc">{location.pathname}{location.search}</div>
+  const navigate = useNavigate()
+  return (
+    <>
+      <div data-testid="loc">{location.pathname}{location.search}</div>
+      <button type="button" onClick={() => navigate(-1)}>Go back</button>
+    </>
+  )
 }
 
-function renderMentions(entry = '/mentions') {
+function renderMentions(entry: string | string[] = '/mentions') {
+  const entries = Array.isArray(entry) ? entry : [entry]
   return render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={entries}>
       <Routes>
         <Route
           path="/mentions"
@@ -92,6 +99,52 @@ describe('MentionsPage URL state persistence', () => {
     fireEvent.click(screen.getByRole('button', { name: /Previous/i }))
     await waitFor(() => {
       expect(screen.getByTestId('loc').textContent).toBe('/mentions')
+    })
+  })
+
+  it('clamps stale ?page= links when mentions exist on an earlier page and restores page on Back navigation', async () => {
+    mockApiGet.mockImplementation((url: string) => {
+      const offset = new URL(url, 'http://localhost').searchParams.get('offset')
+      return Promise.resolve({
+        mentions: offset === '0'
+          ? [
+              {
+                id: 7,
+                job_id: 'job-7',
+                test_name: 'test_bar',
+                child_job_name: '',
+                child_build_number: 0,
+                comment: 'Surviving mention',
+                username: 'bob',
+                created_at: '2025-01-15T10:00:00Z',
+                is_read: false,
+              },
+            ]
+          : [],
+        total: 1,
+        unread_count: 1,
+      })
+    })
+
+    const { unmount } = renderMentions('/mentions?page=3')
+    await waitFor(() => {
+      expect(screen.getByTestId('loc').textContent).toBe('/mentions')
+      expect(screen.getByText('Surviving mention')).toBeInTheDocument()
+    })
+    unmount()
+
+    mockApiGet.mockResolvedValue({
+      mentions: [],
+      total: 120,
+      unread_count: 0,
+    })
+    renderMentions(['/mentions?page=2', '/mentions?page=3'])
+    await waitFor(() => expect(screen.getByText('3 / 3')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go back' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('loc').textContent).toBe('/mentions?page=2')
+      expect(screen.getByText('2 / 3')).toBeInTheDocument()
     })
   })
 })
