@@ -305,13 +305,45 @@ class CISource(ABC):
         """
         return base_params
 
+    @staticmethod
+    def _normalize_job_name(value: Any) -> str | None:
+        """Return a stripped non-empty job name string, or ``None``."""
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    @staticmethod
+    def _extract_job_name(body: Any) -> str | None:
+        """Return a stripped explicit ``job_name`` from ``body``, or ``None``."""
+        return CISource._normalize_job_name(getattr(body, "job_name", None))
+
+    @staticmethod
+    def _persist_optional_job_name(
+        body: Any, base_params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Persist an optional explicit ``job_name`` onto ``base_params``."""
+        job_name = CISource._extract_job_name(body)
+        if job_name:
+            base_params["job_name"] = job_name
+        return base_params
+
+    @staticmethod
+    def _restore_optional_job_name(
+        decrypted_params: dict[str, Any], fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Restore an optional stored ``job_name`` into re-analyze ``fields``."""
+        job_name = decrypted_params.get("job_name")
+        if isinstance(job_name, str) and job_name.strip():
+            fields["job_name"] = job_name
+        return fields
+
     @classmethod
     def pre_persist_identity_from_request(cls, body: Any) -> dict[str, Any]:
         """Identity fields to stamp on the initial result before ``fetch``.
 
-        Default returns an empty dict (display name only until fetch).
+        Stamps an explicit ``job_name`` when present on the request; otherwise
+        returns an empty dict (display name only until fetch).
         """
-        return {}
+        job_name = cls._extract_job_name(body)
+        return {"job_name": job_name} if job_name else {}
 
     @classmethod
     def from_analyze_request(cls, body: Any, merged: Any) -> CISource:
@@ -341,7 +373,10 @@ class CISource(ABC):
         metadata.
         """
         name = cls.default_display_name(body)
-        return name, name in GENERIC_FALLBACK_DISPLAY_NAMES
+        return name, (
+            name in GENERIC_FALLBACK_DISPLAY_NAMES
+            and cls._extract_job_name(body) is None
+        )
 
     @classmethod
     def restore_reanalyze_fields(

@@ -1167,7 +1167,7 @@ class RootCozClient:
 
     def analyze(
         self,
-        job_name: str = "",
+        job_name: str | None = None,
         build_number: int = 0,
         *,
         name: str = "",
@@ -1185,7 +1185,8 @@ class RootCozClient:
         For Prow: ``analyze(type="prow", prow_job_name="...", build_id="...")``
 
         Args:
-            job_name: Jenkins job name (when type=jenkins).
+            job_name: Jenkins job name (required when type=jenkins) or optional
+                explicit job name (when type=raw).
             build_number: Jenkins build number (when type=jenkins).
             name: Display name for this analysis on the dashboard.
             tags: Optional list of tags for categorization.
@@ -1207,8 +1208,9 @@ class RootCozClient:
                 raise ValueError("job_name is required for Jenkins analysis")
             if build_number <= 0:
                 raise ValueError("build_number must be positive for Jenkins analysis")
-            body["job_name"] = job_name
             body["build_number"] = build_number
+        if job_name is not None and body["type"] in ("jenkins", "raw"):
+            body["job_name"] = job_name
         self._apply_optional_analysis_fields(
             body,
             name=name,
@@ -1227,7 +1229,7 @@ class RootCozClient:
 
     def submit(
         self,
-        job_name: str = "",
+        job_name: str | None = None,
         build_number: int = 0,
         *,
         name: str = "",

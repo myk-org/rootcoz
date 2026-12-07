@@ -29,7 +29,7 @@ class FileSource(CISource):
             job_name: Optional explicit job name for this file analysis.
         """
         self._raw_xml = raw_xml
-        self._job_name = job_name
+        self._job_name = self._normalize_job_name(job_name)
 
     async def fetch(self) -> CISourceResult:
         """Parse XML and extract all test outcomes.
@@ -63,16 +63,7 @@ class FileSource(CISource):
         """Persist raw XML (and optional explicit job_name) on the job request params."""
         _ = merged
         base_params["raw_xml"] = body.raw_xml
-        if getattr(body, "job_name", None):
-            base_params["job_name"] = body.job_name
-        return base_params
-
-    @classmethod
-    def pre_persist_identity_from_request(cls, body: Any) -> dict[str, Any]:
-        """Stamp explicit job_name on initial result when supplied."""
-        if getattr(body, "job_name", None):
-            return {"job_name": body.job_name}
-        return {}
+        return cls._persist_optional_job_name(body, base_params)
 
     @classmethod
     def from_analyze_request(cls, body: Any, merged: Any) -> FileSource:
@@ -118,6 +109,4 @@ class FileSource(CISource):
                 "Original file analysis has no stored raw_xml; cannot re-analyze"
             )
         fields: dict[str, Any] = {"raw_xml": stored_xml}
-        if decrypted_params.get("job_name"):
-            fields["job_name"] = decrypted_params["job_name"]
-        return fields
+        return cls._restore_optional_job_name(decrypted_params, fields)

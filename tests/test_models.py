@@ -1,6 +1,7 @@
 """Tests for Pydantic models."""
 
 from datetime import UTC, datetime
+from typing import ClassVar
 
 import pytest
 from pydantic import ValidationError
@@ -1521,22 +1522,45 @@ class TestPushEndpointModels:
             UnsubscribeRequest(endpoint="http://fcm.googleapis.com/fcm/send/abc123")
 
 
+_VALID_EXPLICIT_JOB_NAMES = [
+    "qe-ui-check-submit",
+    "TestSuite",
+    "com.example.MyTestSuite",
+    "Kubernetes e2e suite",
+    "ocp-4.17_tier1:storage",
+    "unit-tests (py3.12)",
+    "suite+extra",
+    "a" * 500,
+]
+
+_HOSTILE_EXPLICIT_JOB_NAMES = [
+    "",
+    "   ",
+    "../etc/passwd",
+    "foo/bar",
+    "foo\\bar",
+    "foo..bar",
+    ".",
+    "..",
+    ".hidden",
+    "suite\x00name",
+    "suite\nname",
+    "suite\r\nname",
+    "suite\x1b[31mred",
+    "suite\tname",
+    "<script>alert(1)</script>",
+    "suite; rm -rf /",
+    "[user=admin]",
+    "$(whoami)",
+    "-leading-dash",
+    "a" * 501,
+]
+
+
 class TestFileJobNameValidation:
     """Validation tests for optional job_name on type=file requests (#637)."""
 
-    @pytest.mark.parametrize(
-        "job_name",
-        [
-            "qe-ui-check-submit",
-            "TestSuite",
-            "com.example.MyTestSuite",
-            "Kubernetes e2e suite",
-            "ocp-4.17_tier1:storage",
-            "unit-tests (py3.12)",
-            "suite+extra",
-            "a" * 500,
-        ],
-    )
+    @pytest.mark.parametrize("job_name", _VALID_EXPLICIT_JOB_NAMES)
     def test_valid_file_job_name_accepted(self, job_name: str) -> None:
         from rootcoz.models import UnifiedAnalyzeRequest
 
@@ -1551,31 +1575,7 @@ class TestFileJobNameValidation:
         req = UnifiedAnalyzeRequest(type="file", raw_xml="<testsuites/>")
         assert req.job_name is None
 
-    @pytest.mark.parametrize(
-        "hostile",
-        [
-            "",
-            "   ",
-            "../etc/passwd",
-            "foo/bar",
-            "foo\\bar",
-            "foo..bar",
-            ".",
-            "..",
-            ".hidden",
-            "suite\x00name",
-            "suite\nname",
-            "suite\r\nname",
-            "suite\x1b[31mred",
-            "suite\tname",
-            "<script>alert(1)</script>",
-            "suite; rm -rf /",
-            "[user=admin]",
-            "$(whoami)",
-            "-leading-dash",
-            "a" * 501,
-        ],
-    )
+    @pytest.mark.parametrize("hostile", _HOSTILE_EXPLICIT_JOB_NAMES)
     def test_hostile_file_job_name_rejected(self, hostile: str) -> None:
         from rootcoz.models import UnifiedAnalyzeRequest
 
@@ -1601,6 +1601,68 @@ class TestFileJobNameValidation:
             type="jenkins", job_name="folder/my-job", build_number=42
         )
         assert req.job_name == "folder/my-job"
+
+
+class TestRawJobNameValidation:
+    """Validation tests for optional job_name on type=raw requests (#733)."""
+
+    _RAW_FAILURES: ClassVar[list[dict[str, str]]] = [
+        {"test_name": "t1", "error_message": "boom"}
+    ]
+
+    @pytest.mark.parametrize("job_name", _VALID_EXPLICIT_JOB_NAMES)
+    def test_valid_raw_job_name_accepted(self, job_name: str) -> None:
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        req = UnifiedAnalyzeRequest(
+            type="raw",
+            failures=self._RAW_FAILURES,
+            job_name=f"  {job_name}  ",
+        )
+        assert req.job_name == job_name
+
+    def test_omitted_raw_job_name_allowed(self) -> None:
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        req = UnifiedAnalyzeRequest(type="raw", failures=self._RAW_FAILURES)
+        assert req.job_name is None
+
+    @pytest.mark.parametrize("hostile", _HOSTILE_EXPLICIT_JOB_NAMES)
+    def test_hostile_raw_job_name_rejected_without_echo(self, hostile: str) -> None:
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        with pytest.raises(ValidationError) as exc_info:
+            UnifiedAnalyzeRequest(
+                type="raw",
+                failures=self._RAW_FAILURES,
+                job_name=hostile,
+            )
+        msg = exc_info.value.errors()[0]["msg"]
+        if len(hostile.strip()) > 2:
+            assert hostile.strip() not in msg
+
+    def test_non_string_raw_job_name_rejected_cleanly(self) -> None:
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        with pytest.raises(ValidationError):
+            UnifiedAnalyzeRequest(
+                type="raw",
+                failures=self._RAW_FAILURES,
+                job_name=123,  # type: ignore[arg-type]
+            )
+
+    def test_stored_replay_preserves_legacy_raw_job_name(self) -> None:
+        from rootcoz.models import UnifiedAnalyzeRequest
+
+        req = UnifiedAnalyzeRequest.model_validate(
+            {
+                "type": "raw",
+                "failures": self._RAW_FAILURES,
+                "job_name": "legacy/folder/job",
+            },
+            context={"stored_replay": True},
+        )
+        assert req.job_name == "legacy/folder/job"
 
 
 class TestAnalysisRequestMetadataScalars:

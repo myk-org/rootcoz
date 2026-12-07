@@ -6998,11 +6998,12 @@ async def _process_ci_source_analysis(
         cloned_repos = ws_result.cloned_repos
 
         async def _fail_settings_overlay(error: str) -> None:
-            fail_data = {
-                "job_name": display_name,
+            fail_data: dict[str, Any] = {
+                "job_name": metadata_job_name,
                 "display_name": display_name,
                 "error": error,
             }
+            _stamp_result_metadata(fail_data, source_result)
             await _preserve_request_params(job_id, fail_data)
             await update_status(job_id, "failed", fail_data)
             notify_active_count_changed()
@@ -7532,9 +7533,9 @@ async def _process_ci_source_analysis(
         )
         fail_data = fail_result.model_dump(mode="json")
         fail_data["error"] = fail_result.summary
-        fail_data["job_name"] = display_name
         _stamp_result_metadata(fail_data, source_result)
         await _preserve_request_params(job_id, fail_data)
+        fail_data.setdefault("job_name", display_name)
 
         # Attach token usage even on failure
         await _attach_token_usage(job_id, fail_data)

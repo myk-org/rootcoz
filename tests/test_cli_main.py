@@ -4504,6 +4504,80 @@ class TestAnalyzeSourceFlag:
         assert kwargs["type"] == "raw"
         assert kwargs["failures"] == [{"test_name": "t.Foo", "error_message": "boom"}]
 
+    def test_analyze_source_raw_forwards_job_name(self, mock_client):
+        mock_client.analyze.return_value = self._ANALYZE_RESPONSE
+        result = runner.invoke(
+            app,
+            [
+                "analyze",
+                "--source",
+                "raw",
+                "--job-name",
+                "my-raw-job",
+                "--failures",
+                '[{"test_name": "t.Foo", "error_message": "boom"}]',
+            ],
+        )
+        assert result.exit_code == 0
+        assert mock_client.analyze.call_args.kwargs["job_name"] == "my-raw-job"
+        assert mock_client.analyze.call_args.kwargs["type"] == "raw"
+
+    def test_submit_source_raw_forwards_job_name(self, mock_client):
+        mock_client.submit.return_value = self._ANALYZE_RESPONSE
+        result = runner.invoke(
+            app,
+            [
+                "submit",
+                "--source",
+                "raw",
+                "--job-name",
+                "my-raw-job",
+                "--failures",
+                '[{"test_name": "t.Foo", "error_message": "boom"}]',
+            ],
+        )
+        assert result.exit_code == 0
+        assert mock_client.submit.call_args.kwargs["job_name"] == "my-raw-job"
+        assert mock_client.submit.call_args.kwargs["type"] == "raw"
+
+    def test_analyze_source_raw_rejects_hostile_job_name(self, mock_client):
+        result = runner.invoke(
+            app,
+            [
+                "analyze",
+                "--source",
+                "raw",
+                "--job-name",
+                "../bad",
+                "--failures",
+                '[{"test_name": "t.Foo", "error_message": "boom"}]',
+            ],
+        )
+        assert result.exit_code == 1
+        assert "invalid job name" in result.output
+        assert "../bad" not in result.output
+        mock_client.analyze.assert_not_called()
+
+    @pytest.mark.parametrize("blank_name", ["", "   "])
+    def test_analyze_source_raw_rejects_blank_job_name(
+        self, mock_client, blank_name: str
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze",
+                "--source",
+                "raw",
+                "--job-name",
+                blank_name,
+                "--failures",
+                '[{"test_name": "t.Foo", "error_message": "boom"}]',
+            ],
+        )
+        assert result.exit_code == 1
+        assert "invalid job name" in result.output
+        mock_client.analyze.assert_not_called()
+
     def test_analyze_source_raw_accepts_passed_and_skipped_tests(self, mock_client):
         """Regression for #298: --passed-tests/--skipped-tests are reachable on raw."""
         mock_client.analyze.return_value = self._ANALYZE_RESPONSE
