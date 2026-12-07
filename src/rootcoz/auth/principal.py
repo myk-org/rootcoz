@@ -32,6 +32,7 @@ from typing import Any
 from fastapi import HTTPException, Request, Response
 
 from rootcoz import get_child_logger, storage
+from rootcoz.auth import api_key as auth_api_key
 from rootcoz.auth import approval as auth_approval
 from rootcoz.auth import registry as auth_registry
 from rootcoz.auth.base import (
@@ -44,6 +45,7 @@ from rootcoz.auth.base import (
     set_username_cookie,
 )
 from rootcoz.config import Settings, get_settings
+from rootcoz.url_utils import is_same_origin
 
 logger = get_child_logger(__name__)
 
@@ -393,6 +395,25 @@ def check_allow_list(request: Request, settings: Settings) -> Principal:
             detail="User not allowed. Contact an administrator to be added to the allow list.",
         )
     return principal
+
+
+def request_is_same_origin(request: Request, settings: Settings | None = None) -> bool:
+    """Whether a request proves it came from this deployment's own origin."""
+    fetch_site = request.headers.get("sec-fetch-site", "")
+    if fetch_site:
+        return fetch_site == "same-origin"
+    source = request.headers.get("origin") or request.headers.get("referer") or ""
+    active_settings = settings if settings is not None else get_settings()
+    return is_same_origin(source, (active_settings.public_base_url or "").strip())
+
+
+def request_is_forgeable(
+    request: Request, principal: Principal, settings: Settings | None = None
+) -> bool:
+    """Whether a request uses an ambient credential with no same-origin proof."""
+    if principal.auth_strategy == auth_api_key.ApiKeyStrategy.name:
+        return False
+    return not request_is_same_origin(request, settings)
 
 
 # ---------------------------------------------------------------------------

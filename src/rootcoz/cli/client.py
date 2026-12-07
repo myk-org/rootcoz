@@ -864,7 +864,7 @@ class RootCozClient:
                             raise OSError(errno.ELOOP, "destination is a symlink", path)
                         parent_dir = os.path.dirname(path) or "."
                         fd, partial = tempfile.mkstemp(
-                            prefix=f".{os.path.basename(path)}.",
+                            prefix=".rootcoz-dl-",
                             suffix=".part",
                             dir=parent_dir,
                         )

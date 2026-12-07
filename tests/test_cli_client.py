@@ -2493,3 +2493,27 @@ class TestRootCozClientDbBackup:
         assert detail in exc_info.value.detail
         assert not target.exists()
         assert list(tmp_path.glob("*.part")) == []
+
+    def test_download_db_backup_long_250_byte_basename_succeeds(self, tmp_path):
+        payload = b"\x28\xb5\x2f\xfd" + b"long-filename-backup" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/zstd",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        long_name = "a" * 243 + ".db.zst"
+        assert len(long_name.encode()) == 250
+        target = tmp_path / long_name
+        written = _make_client(handler).admin_download_db_backup(str(target))
+        assert written == len(payload)
+        assert target.read_bytes() == payload
+        assert list(tmp_path.glob("*.part")) == []

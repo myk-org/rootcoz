@@ -508,11 +508,11 @@ All audit read endpoints require `admin` and return `403 Admin access required` 
 
 #### Database backup
 
-`GET /api/admin/db-backup` (`operation_id`: `downloadDatabaseBackup`) requires `admin` and returns `403 Admin access required` for unauthenticated and non-admin requests (from `AuthMiddleware` / `_require_admin`, matching the audit endpoints). It takes a WAL-safe consistent snapshot of the SQLite database with `sqlite3.Connection.backup()`, verifies the snapshot with `PRAGMA quick_check` in a background worker thread, compresses it with `zstd`, and streams the resulting `application/zstd` archive.
+`GET /api/admin/db-backup` (`operation_id`: `downloadDatabaseBackup`) requires `admin` and returns `403 Admin access required` for unauthenticated and non-admin requests (from `AuthMiddleware` / `_require_admin`, matching the audit endpoints). Cookie- or ambient-authenticated browser requests also require same-origin proof and return `403` on cross-origin requests; `Authorization: Bearer` token requests (for CLI/scripts) do not need an origin header. It takes a WAL-safe consistent snapshot of the SQLite database with `sqlite3.Connection.backup()`, verifies the snapshot with `PRAGMA quick_check` in a background worker thread, compresses it with `zstd`, and streams the resulting `application/zstd` archive.
 
 The endpoint is single-flight guarded so concurrent requests cannot contend for snapshot I/O or temporary disk space. Possible error responses:
 
-- `403 Forbidden` (`Admin access required`) when the request is unauthenticated or the caller is not an `admin`.
+- `403 Forbidden` when the request is unauthenticated or the caller is not an `admin` (`Admin access required`), or when a cookie/ambient-authenticated browser request fails same-origin validation (cross-origin request).
 - `409 Conflict` when another backup is already in progress.
 - `507 Insufficient Storage` when available temporary space is insufficient for the snapshot and compressed archive.
 - `404 Not Found` when the database file is missing.
@@ -527,9 +527,9 @@ The endpoint is single-flight guarded so concurrent requests cannot contend for 
 | `X-Backup-SHA256` | Hex SHA-256 digest of the compressed archive |
 | `X-Backup-Uncompressed-Bytes` | Size of the uncompressed SQLite snapshot in bytes |
 
-Every authenticated attempt (admin or non-admin) records an `admin.db_backup` audit event — `success` (`200`, with detail fields including `backup_filename` and `backup_sha256`), `denied` (`403` non-admin or `409` concurrent backup in progress), or `failure` (`404`/`507`/`500`) — while unauthenticated middleware rejections do not write an `admin.db_backup` row.
+Authenticated attempts record an `admin.db_backup` audit event: `success` once the full archive streams to EOF (with detail fields including `backup_filename` and `backup_sha256`), `denied` on `403` (non-admin or cross-origin) or `409` (concurrent backup in progress), or `failure` on `507`/`500` or when streaming ends before EOF (`stream_interrupted`, `client_cancelled`, or `client_disconnected`). Missing-database `404` responses log server-side without inserting an audit row (to avoid recreating an empty database file), and unauthenticated middleware rejections do not write an `admin.db_backup` row.
 
-> **Note:** The backup archive contains only the SQLite database. `ROOTCOZ_ENCRYPTION_KEY` is never included and must be backed up separately. For CLI usage and restore verification, see [CLI Reference](cli-reference.html) and [Managing Users and Server Settings](manage-users-and-server-settings.html#database-backups).
+> **Warning:** The backup archive contains only the SQLite database — never the encryption secret. Operators must preserve and restore the original encryption secret whether supplied via `ROOTCOZ_ENCRYPTION_KEY` or the auto-generated key file at `$XDG_DATA_HOME/rootcoz/.encryption_key` (default `~/.local/share/rootcoz/.encryption_key`). `PRAGMA integrity_check` verifies SQLite structure only (not the encryption key); restoring with a missing or mismatched encryption secret breaks decryption of stored tokens/settings and invalidates existing API keys. For CLI usage and restore verification, see [CLI Reference](cli-reference.html) and [Managing Users and Server Settings](manage-users-and-server-settings.html#database-backups).
 
 ## Advanced Usage
 

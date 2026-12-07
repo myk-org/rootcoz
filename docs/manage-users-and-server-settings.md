@@ -314,7 +314,7 @@ RootCoz runs SQLite in WAL (Write-Ahead Logging) mode. Taking raw filesystem cop
 rootcoz admin db-backup -o backup.db.zst
 ```
 
-- **Single-flight protection and audit trail.** Only one backup runs at a time; a concurrent request fails with `409 Conflict` so overlapping snapshots cannot exhaust I/O or temporary disk space. Authenticated attempts are recorded in the audit log as `admin.db_backup` (`success` on `200`, `denied` on `403`/`409`, `failure` on `404`/`507`/`500`; unauthenticated rejections do not write an `admin.db_backup` row). See [API Endpoint Reference](api-reference.html#database-backup) and [CLI Command Reference](cli-reference.html) for response headers and options.
+- **Single-flight protection and audit trail.** Only one backup runs at a time; a concurrent request fails with `409 Conflict` so overlapping snapshots cannot exhaust I/O or temporary disk space. Authenticated attempts are recorded in the audit log as `admin.db_backup` (`success` once the full archive streams to EOF, `denied` on `403`/`409`, `failure` on `507`/`500` or interrupted/cancelled/disconnected streams); missing-database `404` responses log server-side without inserting an audit row, and unauthenticated rejections do not write an `admin.db_backup` row. See [API Endpoint Reference](api-reference.html#database-backup) and [CLI Command Reference](cli-reference.html) for response headers, same-origin requirements, and options.
 - **Verify and decompress a backup.** Decompress the archive and run SQLite's integrity check against the restored file before relying on it:
 
   ```bash
@@ -324,7 +324,7 @@ rootcoz admin db-backup -o backup.db.zst
 
   An intact database prints `ok`.
 
-> **Warning:** `ROOTCOZ_ENCRYPTION_KEY` is never included in the SQLite backup. Store it separately in a secret manager alongside your backup procedure — without the matching key, encrypted server settings, stored tracker tokens, AI credentials, and API key hashes in the restored database cannot be read.
+> **Warning:** The encryption secret is never included in the SQLite backup. Preserve and restore the original encryption secret alongside your backup procedure whether it is supplied via `ROOTCOZ_ENCRYPTION_KEY` or the auto-generated key file at `$XDG_DATA_HOME/rootcoz/.encryption_key` (default `~/.local/share/rootcoz/.encryption_key`). `PRAGMA integrity_check` verifies SQLite structure only (not the encryption key): restoring with a missing or mismatched encryption secret breaks decryption of stored tracker tokens, AI credentials, and encrypted server settings, and invalidates existing API keys.
 
 ## Advanced Usage
 

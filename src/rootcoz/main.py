@@ -4505,12 +4505,91 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
         return response
 
 
+_DB_BACKUP_STREAM_AUDIT_SCOPE_KEY = "_rootcoz_db_backup_stream_audit"
+_DB_BACKUP_STREAM_AUDIT_OWNED_KEY = "_rootcoz_db_backup_stream_audit_owned"
+
+
+class _TrackedASGITransport:
+    """Track ASGI response status, delivered bytes, final frame, and pre-EOF disconnect."""
+
+    __slots__ = (
+        "_receive",
+        "_send",
+        "bytes_sent",
+        "disconnected_before_eof",
+        "sent_final_frame",
+        "status_code",
+    )
+
+    def __init__(self, receive: Any, send: Any) -> None:
+        self._receive = receive
+        self._send = send
+        self.status_code: int | None = None
+        self.bytes_sent = 0
+        self.sent_final_frame = False
+        self.disconnected_before_eof = False
+
+    async def receive(self) -> dict[str, Any]:
+        message = await self._receive()
+        if message.get("type") == "http.disconnect" and not self.sent_final_frame:
+            self.disconnected_before_eof = True
+        return message
+
+    async def send(self, message: dict[str, Any]) -> None:
+        await self._send(message)
+        msg_type = message.get("type")
+        if msg_type == "http.response.start":
+            self.status_code = message.get("status")
+        elif msg_type == "http.response.body" and not self.disconnected_before_eof:
+            body = message.get("body", b"")
+            if body:
+                self.bytes_sent += len(body)
+            if not message.get("more_body", False):
+                self.sent_final_frame = True
+
+
+async def _run_db_backup_stream_audit(
+    scope: dict[str, Any],
+    tracker: _TrackedASGITransport,
+    stream_succeeded: bool,
+) -> None:
+    """Invoke the db-backup stream audit callback under cancellation shielding."""
+    audit_cb: Callable[[bool, bool, int], Awaitable[None]] | None = scope.pop(
+        _DB_BACKUP_STREAM_AUDIT_SCOPE_KEY, None
+    )
+    if audit_cb is None:
+        return
+    with anyio.CancelScope(shield=True):
+        try:
+            await audit_cb(
+                stream_succeeded
+                and not tracker.disconnected_before_eof
+                and tracker.status_code == 200,
+                tracker.sent_final_frame,
+                tracker.bytes_sent,
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.warning(
+                "Database backup stream audit callback failed", exc_info=True
+            )
+
+
 class _GZipMiddleware(GZipMiddleware):
-    """Skip gzip on endpoints that already stream compressed archives."""
+    """Skip gzip and track outer-ASGI delivery on pre-compressed backup streams."""
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") == "http" and scope.get("path") == "/api/admin/db-backup":
-            await self.app(scope, receive, send)
+            tracker = _TrackedASGITransport(receive, send)
+            stream_succeeded = False
+            scope[_DB_BACKUP_STREAM_AUDIT_OWNED_KEY] = True
+            try:
+                await self.app(scope, tracker.receive, tracker.send)
+                stream_succeeded = True
+            finally:
+                scope.pop(_DB_BACKUP_STREAM_AUDIT_OWNED_KEY, None)
+                await _run_db_backup_stream_audit(scope, tracker, stream_succeeded)
             return
         await super().__call__(scope, receive, send)
 
@@ -17280,14 +17359,6 @@ async def admin_server_status(request: Request) -> dict[str, Any]:
 
 _DB_BACKUP_ERROR_MAP: tuple[tuple[type[Exception], int, str, str, str, bool], ...] = (
     (
-        db_backup.BackupSourceMissingError,
-        404,
-        "db_missing",
-        "database file missing",
-        "Database file not found.",
-        False,
-    ),
-    (
         db_backup.BackupStorageError,
         507,
         "insufficient_disk_space",
@@ -17319,8 +17390,19 @@ class _CleanupStreamingResponse(StreamingResponse):
         self._on_cleanup = on_cleanup
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        track_locally = (
+            not scope.get(_DB_BACKUP_STREAM_AUDIT_OWNED_KEY)
+            and scope.get(_DB_BACKUP_STREAM_AUDIT_SCOPE_KEY) is not None
+        )
+        tracker = _TrackedASGITransport(receive, send) if track_locally else None
+        stream_succeeded = False
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(
+                scope,
+                tracker.receive if tracker is not None else receive,
+                tracker.send if tracker is not None else send,
+            )
+            stream_succeeded = True
         finally:
             task = asyncio.create_task(asyncio.to_thread(self._on_cleanup))
             _background_tasks.add(task)
@@ -17333,19 +17415,38 @@ class _CleanupStreamingResponse(StreamingResponse):
                         logger.warning("Streaming response cleanup failed: %s", exc)
 
             task.add_done_callback(_done)
-            with (
-                anyio.CancelScope(shield=True),
-                contextlib.suppress(asyncio.CancelledError),
-            ):
-                await asyncio.wait({task})
+            with anyio.CancelScope(shield=True):
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.warning(
+                        "Streaming response cleanup wait failed", exc_info=True
+                    )
+            if track_locally and tracker is not None:
+                await _run_db_backup_stream_audit(scope, tracker, stream_succeeded)
 
 
-@app.get("/api/admin/db-backup", operation_id="downloadDatabaseBackup")
-async def download_database_backup(request: Request) -> StreamingResponse:
+@app.get(
+    "/api/admin/db-backup",
+    operation_id="downloadDatabaseBackup",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "Zstandard-compressed SQLite database backup.",
+            "content": {
+                "application/zstd": {"schema": {"type": "string", "format": "binary"}}
+            },
+        }
+    },
+)
+async def download_database_backup(request: Request) -> Response:
     """Create and stream a verified, zstd-compressed online SQLite backup (admin only)."""
     db_path = storage.current_db_path()
     target_id = db_path.name
-    actor = auth_principal.get_principal(request).username
+    principal = auth_principal.get_principal(request)
+    actor = principal.username
 
     try:
         _require_admin(request)
@@ -17375,6 +17476,45 @@ async def download_database_backup(request: Request) -> StreamingResponse:
             outcome=outcome,
             details=details,
             request=request,
+        )
+
+    async def _audit_best_effort(
+        *,
+        message: str,
+        outcome: Literal["success", "failure", "denied"],
+        details: dict[str, Any],
+    ) -> None:
+        if not db_path.is_file():
+            logger.info("[AUDIT] %s", message, extra={"dedup_exempt": True})
+            return
+        with anyio.CancelScope(shield=True):
+            try:
+                await _audit(
+                    message=message,
+                    outcome=outcome,
+                    details=details,
+                )
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning(
+                    "Database backup audit logging failed (%s)",
+                    details.get("reason", outcome),
+                    exc_info=True,
+                )
+
+    if auth_principal.request_is_forgeable(request, principal):
+        await _audit(
+            outcome="denied",
+            message=f"Admin '{actor}' denied database backup (cross-origin request)",
+            details={"reason": "cross_origin"},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Database backup with cookie or proxy authentication requires a "
+                "same-origin request; use Bearer authentication for CLI or scripts."
+            ),
         )
 
     if not db_backup.try_acquire_backup_slot():
@@ -17423,6 +17563,27 @@ async def download_database_backup(request: Request) -> StreamingResponse:
 
     artifact: db_backup.DatabaseBackupArtifact | None = None
     release_slot_in_finally = True
+    abort_audited = False
+
+    async def _abort_before_streaming(*, reason: str, message: str) -> None:
+        nonlocal artifact, cancelled_before_handoff, release_slot_in_finally
+        nonlocal worker_artifact, abort_audited
+        cancel_event.set()
+        with handoff_lock:
+            cancelled_before_handoff = True
+            handed_off = worker_artifact
+            worker_artifact = None
+        if handed_off is not None:
+            artifact = handed_off
+            release_slot_in_finally = True
+        if not abort_audited:
+            abort_audited = True
+            await _audit_best_effort(
+                outcome="failure",
+                message=message,
+                details={"reason": reason},
+            )
+
     try:
         # Transfer slot ownership to the worker thread until it hands back an artifact;
         # asyncio.wait() avoids cancelling the task so the worker always runs its cleanup.
@@ -17433,21 +17594,87 @@ async def download_database_backup(request: Request) -> StreamingResponse:
         backup_task.add_done_callback(_finish_bg_task)
         release_slot_in_finally = False
 
+        watch_scope = anyio.CancelScope()
+        stop_watching = False
+        observed_disconnect = False
+
+        async def _watch_disconnect() -> None:
+            nonlocal observed_disconnect
+            # Await receive() directly; is_disconnected() polls in a pre-cancelled
+            # CancelScope and misses http.disconnect through BaseHTTPMiddleware.
+            if stop_watching:
+                return
+            with watch_scope:
+                while not stop_watching:
+                    message = await request.receive()
+                    if message.get("type") == "http.disconnect":
+                        observed_disconnect = True
+                        return
+
+        disconnect_task: asyncio.Task[None] = asyncio.create_task(_watch_disconnect())
+        disconnect_exc_handled = False
         try:
-            await asyncio.wait({backup_task})
+            done, _ = await asyncio.wait(
+                {backup_task, disconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnect_task in done:
+                if disconnect_task.cancelled():
+                    logger.warning(
+                        "Database backup disconnect watcher was cancelled unexpectedly"
+                    )
+                else:
+                    disconnect_exc = disconnect_task.exception()
+                    if disconnect_exc is not None:
+                        disconnect_exc_handled = True
+                        logger.warning(
+                            "Database backup disconnect watcher failed",
+                            exc_info=disconnect_exc,
+                        )
+                    elif observed_disconnect:
+                        if backup_task in done and not backup_task.cancelled():
+                            backup_task.exception()
+                        await _abort_before_streaming(
+                            reason="client_disconnected",
+                            message=(
+                                f"Admin '{actor}' database backup aborted "
+                                "(client disconnected before streaming)"
+                            ),
+                        )
+                        return Response(status_code=499)
+                    else:
+                        logger.warning(
+                            "Database backup disconnect watcher exited without disconnect event"
+                        )
+
+            if backup_task not in done:
+                await asyncio.wait({backup_task})
+
             artifact = backup_task.result()
             release_slot_in_finally = True
         except asyncio.CancelledError:
-            cancel_event.set()
-            with handoff_lock:
-                cancelled_before_handoff = True
-                handed_off = worker_artifact
-                worker_artifact = None
-            if handed_off is not None:
-                artifact = handed_off
-                release_slot_in_finally = True
+            await _abort_before_streaming(
+                reason="client_cancelled",
+                message=f"Admin '{actor}' database backup cancelled before streaming",
+            )
             raise
         except Exception as exc:
+            if isinstance(exc, db_backup.BackupSourceMissingError):
+                # Do not call record_audit(): opening SQLite at db_path would
+                # create an empty database file when the source DB is missing.
+                logger.error(
+                    "Database backup failed: source database %s not found",
+                    target_id,
+                )
+                logger.info(
+                    f"[AUDIT] Admin '{actor}' failed database backup "
+                    f"(database file missing: {target_id})",
+                    extra={"dedup_exempt": True},
+                )
+                raise HTTPException(
+                    status_code=404,
+                    detail="Database file not found.",
+                ) from None
             for (
                 exc_type,
                 status_code,
@@ -17483,22 +17710,20 @@ async def download_database_backup(request: Request) -> StreamingResponse:
                 status_code=500,
                 detail="Database backup failed.",
             ) from None
-
-        await _audit(
-            message=(
-                f"Admin '{actor}' created database backup {artifact.filename} "
-                f"({artifact.compressed_bytes} bytes compressed, "
-                f"{artifact.uncompressed_bytes} bytes uncompressed)"
-            ),
-            outcome="success",
-            details={
-                "backup_filename": artifact.filename,
-                "uncompressed_bytes": artifact.uncompressed_bytes,
-                "compressed_bytes": artifact.compressed_bytes,
-                "backup_sha256": artifact.sha256,
-                "duration_seconds": round(artifact.duration_seconds, 2),
-            },
-        )
+        finally:
+            stop_watching = True
+            watch_scope.cancel()
+            with anyio.CancelScope(shield=True):
+                try:
+                    await disconnect_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    if not disconnect_exc_handled:
+                        logger.warning(
+                            "Database backup disconnect watcher failed",
+                            exc_info=True,
+                        )
 
         # Guarded so both generator finally and response __call__ finally can run
         # safely without ever releasing a subsequent request's slot.
@@ -17551,6 +17776,47 @@ async def download_database_backup(request: Request) -> StreamingResponse:
             finally:
                 _close_and_cleanup()
 
+        async def _audit_stream_outcome(
+            stream_succeeded: bool, sent_final_frame: bool, bytes_sent: int
+        ) -> None:
+            if (
+                stream_succeeded
+                and sent_final_frame
+                and bytes_sent == staged.compressed_bytes
+            ):
+                await _audit(
+                    message=(
+                        f"Admin '{actor}' created database backup {staged.filename} "
+                        f"({staged.compressed_bytes} bytes compressed, "
+                        f"{staged.uncompressed_bytes} bytes uncompressed)"
+                    ),
+                    outcome="success",
+                    details={
+                        "backup_filename": staged.filename,
+                        "uncompressed_bytes": staged.uncompressed_bytes,
+                        "compressed_bytes": staged.compressed_bytes,
+                        "bytes_sent": bytes_sent,
+                        "backup_sha256": staged.sha256,
+                        "duration_seconds": round(staged.duration_seconds, 2),
+                    },
+                )
+            else:
+                await _audit(
+                    message=(
+                        f"Admin '{actor}' database backup stream interrupted "
+                        f"for {staged.filename} "
+                        f"({bytes_sent}/{staged.compressed_bytes} bytes sent)"
+                    ),
+                    outcome="failure",
+                    details={
+                        "reason": "stream_interrupted",
+                        "backup_filename": staged.filename,
+                        "compressed_bytes": staged.compressed_bytes,
+                        "bytes_sent": bytes_sent,
+                        "backup_sha256": staged.sha256,
+                    },
+                )
+
         response = _CleanupStreamingResponse(
             stream_and_cleanup(),
             media_type="application/zstd",
@@ -17563,6 +17829,7 @@ async def download_database_backup(request: Request) -> StreamingResponse:
             },
             on_cleanup=_close_and_cleanup,
         )
+        request.scope[_DB_BACKUP_STREAM_AUDIT_SCOPE_KEY] = _audit_stream_outcome
         release_slot_in_finally = False
         return response
     finally:
@@ -17576,11 +17843,21 @@ async def download_database_backup(request: Request) -> StreamingResponse:
                     finally:
                         db_backup.release_backup_slot()
 
+                def _finish_cleanup_task(task: asyncio.Task[Any]) -> None:
+                    _background_tasks.discard(task)
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            logger.warning(
+                                "Database backup leftover cleanup failed",
+                                exc_info=exc,
+                            )
+
                 cleanup_task = asyncio.create_task(
                     asyncio.to_thread(_cleanup_and_release)
                 )
                 _background_tasks.add(cleanup_task)
-                cleanup_task.add_done_callback(_finish_bg_task)
+                cleanup_task.add_done_callback(_finish_cleanup_task)
                 with (
                     anyio.CancelScope(shield=True),
                     contextlib.suppress(asyncio.CancelledError),
