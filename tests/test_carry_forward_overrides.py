@@ -1985,6 +1985,51 @@ async def test_override_classification_ambiguous_duplicate_test_fails_closed(
     )
     assert carried == 0
 
+    # Even after in-place analysis populates failure_history with both conflicting
+    # rows, carry-forward must still fail closed for both signatures.
+    await storage.populate_failure_history(
+        "job-sub-dup",
+        {
+            "job_name": _PARENT_JOB,
+            "build_number": 1,
+            "failures": [
+                {
+                    "test_name": "t_dup",
+                    "error_message": "first error",
+                    "error_signature": "v1_first",
+                    "error_signature_v2": "v2_first",
+                    "analysis": {"classification": "CODE ISSUE", "pattern": "NEW"},
+                },
+                {
+                    "test_name": "t_dup",
+                    "error_message": "second error",
+                    "error_signature": "v1_second",
+                    "error_signature_v2": "v2_second",
+                    "analysis": {"classification": "PRODUCT BUG", "pattern": "NEW"},
+                },
+            ],
+            "child_job_analyses": [],
+        },
+    )
+    for idx, (s1, s2) in enumerate(
+        [("v1_first", "v2_first"), ("v1_second", "v2_second")]
+    ):
+        assert (
+            await storage.carry_forward_user_overrides(
+                f"job-sub-dup-after-analyze-{idx}",
+                _result_payload(
+                    [
+                        {
+                            "test_name": "t_dup",
+                            "error_signature": s1,
+                            "error_signature_v2": s2,
+                        }
+                    ]
+                ),
+            )
+            == 0
+        )
+
 
 async def test_override_classification_does_not_merge_shared_v1_with_distinct_v2(
     setup_test_db: Path,

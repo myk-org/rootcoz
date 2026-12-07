@@ -6998,9 +6998,12 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
             matched_failure: dict[str, Any] | None = None
             for candidate in await cursor.fetchall():
                 if signature_hashes(candidate):
-                    candidate_sig_source: Any = candidate
+                    candidate_sig_sources: list[Any] = [candidate]
                 else:
                     # Legacy unbackfilled row: read-only lookup in failure_history.
+                    # Fetch all rows in the candidate's scope and fail closed if
+                    # multiple conflicting or mixed signed/unsigned signatures exist
+                    # (e.g. an ambiguous submitted override later analyzed in place).
                     cand_child_sql, cand_child_params = _child_scope_sql(
                         candidate["job_name"] or "",
                         candidate["child_build_number"] or 0,
@@ -7009,17 +7012,23 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                         "SELECT error_signature, error_signature_v2 "
                         "FROM failure_history "
                         f"WHERE job_id = ? AND test_name = ?{cand_child_sql} "
-                        "ORDER BY analyzed_at DESC, id DESC LIMIT 1",
+                        "ORDER BY analyzed_at DESC, id DESC",
                         (candidate["job_id"], test_name, *cand_child_params),
                     )
-                    candidate_sig_source = await fh_cursor.fetchone()
-                    if candidate_sig_source is None:
+                    fh_rows = await fh_cursor.fetchall()
+                    if not fh_rows:
                         continue
+                    fh_resolved = {resolve_signature(r) for r in fh_rows}
+                    if len(fh_resolved) != 1 or "" in fh_resolved:
+                        continue
+                    candidate_sig_sources = list(fh_rows)
                 matched_failure = next(
                     (
                         f
                         for f in failure_group
-                        if signatures_match(candidate_sig_source, f)
+                        if any(
+                            signatures_match(src, f) for src in candidate_sig_sources
+                        )
                     ),
                     None,
                 )
