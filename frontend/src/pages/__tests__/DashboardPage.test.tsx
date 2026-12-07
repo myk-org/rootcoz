@@ -1050,3 +1050,147 @@ describe('DashboardPage test result filter (#684)', () => {
     expect(noFailuresOpt).toHaveAccessibleDescription(TEST_RESULT_DESCRIPTIONS.no_failures)
   })
 })
+
+describe('DashboardPage URL state persistence (page, per_page, view)', () => {
+  it('preserves ?page=3 on reload while initial fetchJobs is still loading', async () => {
+    let resolveJobs!: (val: { jobs: unknown[]; total: number }) => void
+    const pendingJobs = new Promise<{ jobs: unknown[]; total: number }>((resolve) => {
+      resolveJobs = resolve
+    })
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) return pendingJobs
+      return Promise.resolve([])
+    })
+
+    renderPage('/?page=3')
+
+    // While loading is true, ?page=3 must NOT be wiped back to 1
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=3')
+
+    resolveJobs({
+      jobs: [job({ job_id: 'job-41', job_name: 'job-41' })],
+      total: 60,
+    })
+
+    await waitFor(() => expect(screen.getByText('3 / 3')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=3')
+  })
+
+  it('preserves non-1 page across Back/Forward between different filtered pages', async () => {
+    mockApi(60)
+    renderPage('/', ['/?team=a&page=2', '/?team=b&page=3'])
+
+    await waitFor(() => expect(screen.getByText('3 / 3')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?team=b&page=3')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Go back' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toBe('/?team=a&page=2')
+      expect(screen.getByText('2 / 3')).toBeInTheDocument()
+    })
+  })
+
+  it('persists view=grouped and per_page allowlist [10, 20, 50] and resets page on filter/per_page change', async () => {
+    mockApi(60)
+    renderPage('/?page=2&per_page=100&view=invalid')
+
+    // Invalid per_page=100 and view=invalid fall back to 20 and flat; page=2 stays valid (total=60 -> 3 pages)
+    await waitFor(() => {
+      expect(requests.at(-1)?.get('limit')).toBe('20')
+      expect(requests.at(-1)?.get('offset')).toBe('20')
+    })
+
+    // Switch to grouped view
+    await userEvent.click(screen.getByRole('button', { name: 'Grouped by job view' }))
+    expect(screen.getByTestId('location-probe').textContent).toContain('view=grouped')
+
+    // Switch per_page to 50 -> writes per_page=50 and resets page atomically
+    await userEvent.click(screen.getByRole('combobox', { name: 'Rows per page' }))
+    await userEvent.click(screen.getByRole('option', { name: '50' }))
+    await waitFor(() => {
+      const params = new URLSearchParams(
+        screen.getByTestId('location-probe').textContent?.split('?')[1] ?? '',
+      )
+      expect(params.get('per_page')).toBe('50')
+      expect(params.get('page')).toBeNull()
+      expect(params.get('view')).toBe('grouped')
+    })
+  })
+
+  it('falls back to page 1 on oversized tampered ?page=', async () => {
+    mockApi(60)
+    renderPage('/?page=999999999999999999999999')
+
+    await waitFor(() => {
+      expect(requests.at(-1)?.get('offset')).toBe('0')
+    })
+  })
+
+  it('does not clamp a valid page-only Back navigation using a stale smaller total from the prior page', async () => {
+    let callCount = 0
+    let resolvePage2!: (v: { jobs: unknown[]; total: number }) => void
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) {
+        callCount += 1
+        if (callCount === 1) {
+          // First page had only 10 jobs
+          return Promise.resolve({ jobs: [job({ job_id: 'job-1', job_name: 'job-1' })], total: 10 })
+        }
+        // Page 2 is now valid because result set grew to 40 jobs
+        return new Promise((resolve) => { resolvePage2 = resolve })
+      }
+      return Promise.resolve([])
+    })
+
+    renderPage('/', ['/?team=a&page=2', '/?team=a'])
+    await waitFor(() => expect(screen.getByText('10 analysis runs')).toBeInTheDocument())
+
+    // Go back to /?team=a&page=2 (same filters, different page) while page 2 fetch is still pending
+    await userEvent.click(screen.getByRole('button', { name: 'Go back' }))
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?team=a&page=2')
+
+    resolvePage2({ jobs: [job({ job_id: 'job-21', job_name: 'job-21' })], total: 40 })
+    await waitFor(() => expect(screen.getByText('2 / 2')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?team=a&page=2')
+  })
+
+  it('invalidates fetchedPageKey when starting a new fetch after clamping so returning to that page waits for fresh total', async () => {
+    let callCount = 0
+    let resolveFallback!: (v: { jobs: unknown[]; total: number }) => void
+    let resolveReturn!: (v: { jobs: unknown[]; total: number }) => void
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) {
+        callCount += 1
+        if (callCount === 1) {
+          // Initial ?page=2 sees only 10 jobs -> triggers clamp to page 1
+          return Promise.resolve({ jobs: [], total: 10 })
+        }
+        if (callCount === 2) {
+          // Clamped page 1 fetch stays pending
+          return new Promise((resolve) => { resolveFallback = resolve })
+        }
+        // Returning to ?page=2 stays pending until server confirms 40 jobs
+        return new Promise((resolve) => { resolveReturn = resolve })
+      }
+      return Promise.resolve([])
+    })
+
+    renderPage('/', ['/?page=2', '/?page=2'])
+    // First visit clamps to / and starts fallback fetch
+    await waitFor(() => expect(screen.getByTestId('location-probe').textContent).toBe('/'))
+
+    // Before fallback completes, go back to earlier history entry /?page=2
+    await userEvent.click(screen.getByRole('button', { name: 'Go back' }))
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=2')
+
+    // Fresh response confirms page 2 is now valid
+    resolveFallback({ jobs: [job()], total: 10 })
+    resolveReturn({ jobs: [job({ job_id: 'job-21', job_name: 'job-21' })], total: 40 })
+    await waitFor(() => expect(screen.getByText('2 / 2')).toBeInTheDocument())
+    expect(screen.getByTestId('location-probe').textContent).toBe('/?page=2')
+  })
+})

@@ -41,6 +41,15 @@ import { useTableSort } from '@/lib/useTableSort'
 import { Trash2, MessageSquare, CheckCircle2, GitFork, Github, List, ListTree, ChevronRight } from 'lucide-react'
 import { JobAttribution } from '@/components/shared/JobAttribution'
 import { useAuth } from '@/lib/auth'
+import { parsePageSize } from '@/lib/pageParams'
+import {
+  dateRangePatch,
+  patchSearchParams,
+  readEnumParam,
+  useClampPage,
+  usePageParam,
+  useUrlTextParam,
+} from '@/lib/urlState'
 import { FILTER_PRESET_KEYS, PRESET_APPLIED_EVENT, type FilterPresetPage } from '@/lib/filterPresets'
 import {
   applyFiltersToParams,
@@ -66,6 +75,8 @@ import { TestResultsCell } from '@/components/shared/TestResultsCell'
 
 const BULK_DELETE_LIMIT = 500
 const TEST_RESULTS_COLUMN_LABEL = 'Test Results'
+const DASHBOARD_PAGE_SIZES = [10, 20, 50] as const
+const DASHBOARD_VIEW_MODES = ['flat', 'grouped'] as const
 
 function MetricCell({ value, displayValue, icon, tone, tooltipText }: {
   value: number | null | undefined
@@ -165,30 +176,19 @@ export function DashboardPage() {
   const [totalJobs, setTotalJobs] = useState(0)
   const [loading, setLoading] = useState(true)
   const [searchParams, setSearchParams] = useSearchParams()
-  const urlSearch = searchParams.get('search') ?? ''
-  const [search, setSearch] = useState(urlSearch)
-  const [debouncedSearch, setDebouncedSearch] = useState(urlSearch)
-  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [prevUrlSearch, setPrevUrlSearch] = useState(urlSearch)
   const [presetApplySeq, setPresetApplySeq] = useState(0)
-  const [prevPresetApplySeq, setPrevPresetApplySeq] = useState(0)
-
-  const cancelPendingSearchDebounce = useCallback(() => {
-    if (searchDebounceRef.current) {
-      clearTimeout(searchDebounceRef.current)
-      searchDebounceRef.current = null
-    }
-  }, [])
-
-  // Sync external URL `search` changes (preset apply, sidebar navigation, back/forward)
-  // during render so `fetchJobs` never fires a stale request with the previous search
-  // when a navigation changes both `search` and another filter in the same commit.
-  if (urlSearch !== prevUrlSearch || presetApplySeq !== prevPresetApplySeq) {
-    setPrevUrlSearch(urlSearch)
-    setPrevPresetApplySeq(presetApplySeq)
-    setSearch(urlSearch)
-    setDebouncedSearch(urlSearch)
-  }
+  const urlSearch = searchParams.get('search') ?? ''
+  const {
+    inputValue: search,
+    value: debouncedSearch,
+    setInputValue: setSearch,
+    cancelPending: cancelPendingSearchDebounce,
+    commitNow: commitSearchNow,
+  } = useUrlTextParam(searchParams, setSearchParams, 'search', {
+    delay: 300,
+    onCommitPatch: { page: null },
+    syncTrigger: presetApplySeq,
+  })
 
   // Follow sidebar preset clicks even when the preset's `search` matches the current URL
   // (e.g. both empty while un-debounced text is pending in the input).
@@ -203,23 +203,6 @@ export function DashboardPage() {
     return () => window.removeEventListener(PRESET_APPLIED_EVENT, onPresetApplied)
   }, [cancelPendingSearchDebounce])
 
-  // Debounce search input (300ms) and commit both fetch state and URL (`replace: true`) together
-  useEffect(() => {
-    cancelPendingSearchDebounce()
-    if (search === debouncedSearch) return
-    searchDebounceRef.current = setTimeout(() => {
-      searchDebounceRef.current = null
-      setDebouncedSearch(search)
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev)
-        if (search) next.set('search', search)
-        else next.delete('search')
-        return next
-      }, { replace: true })
-    }, 300)
-    return cancelPendingSearchDebounce
-  }, [search, debouncedSearch, setSearchParams, cancelPendingSearchDebounce])
-
   // Overlay the immediate displayed `search` onto the URL params passed to FilterPresetsMenu
   // so modified-state, Save, and Update reflect newly typed text during the 300ms debounce
   // without causing premature URL navigations or API fetches.
@@ -232,8 +215,23 @@ export function DashboardPage() {
   }, [searchParams, search, urlSearch])
 
   const { sortKey, sortDir, handleSort } = useTableSort('dash', 'created_at', 'desc', ['created_at'])
-  const [page, setPage] = useState(1)
-  const [perPage, setPerPage] = useState(20)
+  const [page, setPage] = usePageParam(searchParams, setSearchParams)
+  const perPage = parsePageSize(searchParams.get('per_page'), DASHBOARD_PAGE_SIZES, 20)
+  const viewMode = readEnumParam(searchParams, 'view', DASHBOARD_VIEW_MODES, 'flat')
+
+  const setPerPage = useCallback((nextPerPage: number) => {
+    const validated = parsePageSize(String(nextPerPage), DASHBOARD_PAGE_SIZES, 20)
+    patchSearchParams(setSearchParams, {
+      per_page: validated === 20 ? null : String(validated),
+      page: null,
+    })
+  }, [setSearchParams])
+
+  const setViewMode = useCallback((nextView: 'flat' | 'grouped') => {
+    patchSearchParams(setSearchParams, {
+      view: nextView === 'flat' ? null : nextView,
+    })
+  }, [setSearchParams])
 
   const statusParam = searchParams.getAll('status').sort().join(',')
   const selectedStatuses = useMemo(() => {
@@ -245,6 +243,7 @@ export function DashboardPage() {
       const next = new URLSearchParams(prev)
       next.delete('status')
       for (const s of statuses) next.append('status', s)
+      next.delete('page')
       return next
     }, { replace: true })
   }, [setSearchParams])
@@ -260,6 +259,7 @@ export function DashboardPage() {
         for (const s of current) next.append('status', s)
         next.append('status', status)
       }
+      next.delete('page')
       return next
     }, { replace: true })
   }, [setSearchParams])
@@ -269,12 +269,10 @@ export function DashboardPage() {
   }, [searchParams])
 
   const setReviewStatus = useCallback((value: ReviewStatusValue) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev)
-      if (value === 'all') next.delete('review_status')
-      else next.set('review_status', value)
-      return next
-    }, { replace: true })
+    patchSearchParams(setSearchParams, {
+      review_status: value === 'all' ? null : value,
+      page: null,
+    })
   }, [setSearchParams])
 
   const analysisState = useMemo<AnalysisStateFilter>(() => {
@@ -282,12 +280,10 @@ export function DashboardPage() {
   }, [searchParams])
 
   const setAnalysisState = useCallback((value: AnalysisStateFilter) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev)
-      if (value === 'all') next.delete('analysis_state')
-      else next.set('analysis_state', value)
-      return next
-    }, { replace: true })
+    patchSearchParams(setSearchParams, {
+      analysis_state: value === 'all' ? null : value,
+      page: null,
+    })
   }, [setSearchParams])
 
   const testResult = useMemo<TestResultFilterValue>(() => {
@@ -295,12 +291,10 @@ export function DashboardPage() {
   }, [searchParams])
 
   const setTestResult = useCallback((value: TestResultFilterValue) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev)
-      if (value === 'all') next.delete('test_result')
-      else next.set('test_result', value)
-      return next
-    }, { replace: true })
+    patchSearchParams(setSearchParams, {
+      test_result: value === 'all' ? null : value,
+      page: null,
+    })
   }, [setSearchParams])
 
   // Metadata filter state — persisted in URL query params (multi-select)
@@ -338,7 +332,7 @@ export function DashboardPage() {
         // The aliases are read here so the canonical pair is written as they are
         // dropped: editing the test name must not lose the link's dates.
         const current = jobFiltersFromParams(prev, TEST_NAME_WRITE_KEYS)
-        return applyJobFiltersToParams(
+        const next = applyJobFiltersToParams(
           prev,
           {
             ...EMPTY_JOB_FILTERS,
@@ -349,6 +343,8 @@ export function DashboardPage() {
           },
           TEST_NAME_WRITE_KEYS,
         )
+        next.delete('page')
+        return next
       },
       { replace: true },
     )
@@ -359,6 +355,7 @@ export function DashboardPage() {
       const next = new URLSearchParams(prev)
       next.delete('submitted_by')
       for (const v of values) next.append('submitted_by', v)
+      next.delete('page')
       return next
     }, { replace: true })
   }, [setSearchParams])
@@ -374,16 +371,13 @@ export function DashboardPage() {
         for (const v of current) next.append(key, v)
         next.append(key, value)
       }
+      next.delete('page')
       return next
     }, { replace: true })
   }, [setSearchParams])
 
   const clearMetaParam = useCallback((key: string) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev)
-      next.delete(key)
-      return next
-    }, { replace: true })
+    patchSearchParams(setSearchParams, { [key]: null, page: null })
   }, [setSearchParams])
   const handleLabelToggle = useCallback((label: string, action: 'include' | 'exclude' | 'off') => {
     setSearchParams((prev) => {
@@ -401,6 +395,7 @@ export function DashboardPage() {
       if (action === 'include') next.append('label', label)
       else if (action === 'exclude') next.append('exclude_label', label)
       // 'off' = don't add to either
+      next.delete('page')
       return next
     }, { replace: true })
   }, [setSearchParams])
@@ -413,29 +408,23 @@ export function DashboardPage() {
       next.delete('exclude_label')
       for (const l of nextLabels) next.append('label', l)
       for (const l of remainingExclude) next.append('exclude_label', l)
+      next.delete('page')
       return next
     }, { replace: true })
   }, [setSearchParams])
   const clearSearch = useCallback(() => {
-    cancelPendingSearchDebounce()
-    setSearch('')
-    setDebouncedSearch('')
-    setPage(1)
-    setSearchParams((prev) => {
-      if (!prev.has('search')) return prev
-      const next = new URLSearchParams(prev)
-      next.delete('search')
-      return next
-    }, { replace: true })
-  }, [cancelPendingSearchDebounce, setSearchParams])
+    commitSearchNow('', { page: null })
+  }, [commitSearchNow])
 
   const clearAllFilters = useCallback(() => {
     cancelPendingSearchDebounce()
-    setSearch('')
-    setDebouncedSearch('')
-    setPage(1)
+    setPresetApplySeq((n) => n + 1)
     setSearchParams(
-      (prev) => applyJobFiltersToParams(prev, EMPTY_JOB_FILTERS, FILTER_PRESET_KEYS.dashboard),
+      (prev) => {
+        const next = applyJobFiltersToParams(prev, EMPTY_JOB_FILTERS, FILTER_PRESET_KEYS.dashboard)
+        next.delete('page')
+        return next
+      },
       { replace: true },
     )
   }, [cancelPendingSearchDebounce, setSearchParams])
@@ -470,15 +459,12 @@ export function DashboardPage() {
   const { options: metadataOptions } = useMetadataOptions()
   const { facets: filterFacets } = useFilterFacets()
   const setDateRange = useCallback((from: string, to: string) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev)
-      for (const alias of JOB_FILTER_READ_ALIASES) next.delete(alias)
-      if (from) next.set('date_from', from)
-      else next.delete('date_from')
-      if (to) next.set('date_to', to)
-      else next.delete('date_to')
-      return next
-    }, { replace: true })
+    const aliasClears: Record<string, null> = {}
+    for (const alias of JOB_FILTER_READ_ALIASES) aliasClears[alias] = null
+    patchSearchParams(
+      setSearchParams,
+      dateRangePatch(from, to, { ...aliasClears, page: null }),
+    )
   }, [setSearchParams])
   const [deleteTarget, setDeleteTarget] = useState<DashboardJob | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -489,8 +475,9 @@ export function DashboardPage() {
   const [bulkResultMessage, setBulkResultMessage] = useState<string | null>(null)
   const selectAllRef = useRef<HTMLInputElement>(null)
   const expandRafRef = useRef<number>(0)
-  const [viewMode, setViewMode] = useState<'flat' | 'grouped'>('flat')
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
+  const currentPageKey = `${apiFilterQuery}|${perPage}|${page}`
+  const [fetchedPageKey, setFetchedPageKey] = useState('')
 
   const showCheckboxes = selectedIds.size > 0
 
@@ -513,6 +500,7 @@ export function DashboardPage() {
 
   const fetchJobs = useCallback(async () => {
     const thisSeq = ++fetchSeqRef.current
+    setFetchedPageKey('')
     try {
       const params = new URLSearchParams(apiFilterQuery)
       // Server-side pagination
@@ -525,6 +513,7 @@ export function DashboardPage() {
         setError(null)
         setJobs(data.jobs)
         setTotalJobs(data.total)
+        setFetchedPageKey(currentPageKey)
       }
     } catch (err) {
       if (thisSeq === fetchSeqRef.current) {
@@ -535,7 +524,7 @@ export function DashboardPage() {
         setLoading(false)
       }
     }
-  }, [apiFilterQuery, perPage, page])
+  }, [apiFilterQuery, perPage, page, currentPageKey])
 
   const fetchJobsRef = useLatestRef(fetchJobs)
 
@@ -550,15 +539,6 @@ export function DashboardPage() {
   }), [fetchJobsRef])
 
   useSSE('dashboard', dashboardEvents)
-  // Reset page when filters change (but not when page itself changes)
-  const prevFiltersRef = useRef('')
-  useEffect(() => {
-    const filterKey = `${apiFilterQuery}|${perPage}`
-    if (prevFiltersRef.current && prevFiltersRef.current !== filterKey) {
-      setPage(1)
-    }
-    prevFiltersRef.current = filterKey
-  }, [apiFilterQuery, perPage])
 
   const sorted = useMemo(() => {
     const copy = [...jobs]
@@ -629,9 +609,15 @@ export function DashboardPage() {
     return () => cancelAnimationFrame(expandRafRef.current)
   }, [viewMode])
 
-  useEffect(() => {
-    if (page !== safePage) setPage(safePage)
-  }, [page, safePage])
+  useClampPage({
+    page,
+    totalPages,
+    loading,
+    error,
+    currentPageKey,
+    fetchedPageKey,
+    setPage,
+  })
 
   function toggleSelect(jobId: string) {
     setSelectedIds(prev => {
@@ -739,7 +725,11 @@ export function DashboardPage() {
             cancelPendingSearchDebounce()
             setPresetApplySeq((n) => n + 1)
             setSearchParams(
-              (prev) => applyFiltersToParams(prev, filters, FILTER_PRESET_KEYS.dashboard),
+              (prev) => {
+                const next = applyFiltersToParams(prev, filters, FILTER_PRESET_KEYS.dashboard)
+                next.delete('page')
+                return next
+              },
               { replace: true },
             )
           }}
@@ -856,9 +846,9 @@ export function DashboardPage() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="10">10</SelectItem>
-                <SelectItem value="20">20</SelectItem>
-                <SelectItem value="50">50</SelectItem>
+                {DASHBOARD_PAGE_SIZES.map((size) => (
+                  <SelectItem key={size} value={String(size)}>{size}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>

@@ -393,6 +393,101 @@ describe('ServerSettingsPage tabs and search', () => {
     await waitFor(() => expect(shown('jenkins_url')).toBe(true))
     expect(shown('audit_retention_days')).toBe(true)
   })
+
+  it('hydrates ?tab= and ?search= from URL, writes ?tab=Server explicitly for shared links, and falls back on invalid ?tab=', async () => {
+    localStorage.setItem('rootcoz_settings_tab', 'Jira')
+    const { router } = renderRouted('/admin/settings?tab=NoSuchTab')
+    // Invalid ?tab= falls back to landing Server tab
+    await waitForRow('public_base_url')
+
+    // Navigate to valid ?tab=Jira
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=Jira')
+    })
+    await waitForRow('jira_project_key')
+    expect(shown('public_base_url')).toBe(false)
+
+    // Manual tab switch updates both URL and localStorage
+    fireEvent.click(screen.getByRole('tab', { name: 'Prow' }))
+    await waitForRow('prow_url')
+    expect(router.state.location.search).toBe('?tab=Prow')
+    expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Prow')
+
+    // Switching explicitly to Server writes ?tab=Server so shared links beat recipient localStorage
+    fireEvent.click(screen.getByRole('tab', { name: 'Server' }))
+    await waitForRow('public_base_url')
+    expect(router.state.location.search).toBe('?tab=Server')
+
+    // Browser Back restores previous route cleanly
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=Jira')
+    })
+    await waitForRow('jira_project_key')
+    await act(async () => {
+      await router.navigate(-1)
+    })
+    await waitForRow('public_base_url')
+
+    // Typing search persists ?search= in URL after debounce
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'jenkins_url' } })
+    await waitFor(() => {
+      const params = new URLSearchParams(router.state.location.search)
+      expect(params.get('search')).toBe('jenkins_url')
+    })
+    expect(shown('jenkins_url')).toBe(true)
+  })
+
+  it('preserves ?tab= and localStorage when ?highlight= jumps tabs, clears ?search=, and lets manual clicks or URL changes leave the highlighted tab', async () => {
+    localStorage.setItem('rootcoz_settings_tab', 'Jira')
+    const { router } = renderRouted('/admin/settings?tab=Jira&search=jenkins_url&highlight=admin_key')
+
+    const row = await waitFor(() => {
+      const found = document.querySelector('[data-setting-key="admin_key"]')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+    expect(row.className).toContain('bg-signal-blue/10')
+    expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Jira')
+    const params = new URLSearchParams(router.state.location.search)
+    expect(params.get('tab')).toBe('Jira')
+    expect(params.get('highlight')).toBe('admin_key')
+    expect(params.get('search')).toBeNull()
+
+    // Clicking another tab before HIGHLIGHT_MS expires must NOT yank the admin back
+    fireEvent.click(screen.getByRole('tab', { name: 'Prow' }))
+    await waitForRow('prow_url')
+    expect(shown('admin_key')).toBe(false)
+  })
+
+  it('invalidates an in-flight connection test when navigating away via URL Back/Forward', async () => {
+    let resolveTest!: (v: { ok: boolean; message: string }) => void
+    testIntegration.mockImplementationOnce(
+      () => new Promise((r) => { resolveTest = r }),
+    )
+    const { router } = renderRouted('/admin/settings?tab=Jenkins')
+    await waitForRow('jenkins_url')
+
+    fireEvent.click(screen.getByRole('button', { name: /Test connection/i }))
+
+    // Navigate away and back via router history while test is still in flight
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=Prow')
+    })
+    await waitForRow('prow_url')
+    await act(async () => {
+      await router.navigate(-1)
+    })
+    await waitForRow('jenkins_url')
+
+    // Button must be immediately re-enabled so the returning admin can retry
+    expect(screen.getByRole('button', { name: /Test connection/i })).toBeEnabled()
+
+    // Late test result from before navigation must be dropped
+    await act(async () => {
+      resolveTest({ ok: true, message: 'stale-result' })
+    })
+    expect(screen.queryByText('stale-result')).toBeNull()
+  })
 })
 
 describe('ServerSettingsPage silent refetch on save', () => {

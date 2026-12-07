@@ -8,13 +8,31 @@ import { Button } from '@/components/ui/button'
  * deployment's, not the form's, and hiding SSO from people who happen to be
  * registering only makes them pick a weaker credential.
  */
+/**
+ * Strip client-only / sensitive fragments (e.g. `/admin/logs#filter=...` or
+ * `#sso_ticket=...`) before encoding `next` into an SSO login URL, while
+ * preserving navigation anchors such as report `#comment-…` / `#child-…`.
+ */
+function sanitizeSsoNext(returnTo: string): string {
+  const hashIdx = returnTo.indexOf('#')
+  if (hashIdx === -1) return returnTo || '/'
+  const pathAndSearch = returnTo.slice(0, hashIdx) || '/'
+  const pathname = pathAndSearch.split('?', 1)[0]
+  const fragment = returnTo.slice(hashIdx + 1)
+  if (pathname === '/admin/logs' || /(?:^|&)(?:filter|sso_ticket)=/.test(fragment)) {
+    return pathAndSearch
+  }
+  return returnTo
+}
+
 export function SsoProviderButtons({ providers, returnTo }: { providers: SsoProvider[]; returnTo: string }) {
   if (providers.length === 0) return null
+  const serverNext = sanitizeSsoNext(returnTo)
   return (
     <div className="space-y-2 border-t border-border-muted pt-4">
       {providers.map((provider) => (
         <Button key={provider.name} asChild variant="outline" className="w-full">
-          <a href={`/api/auth/sso/${encodeURIComponent(provider.name)}/login?next=${encodeURIComponent(returnTo)}`}>
+          <a href={`/api/auth/sso/${encodeURIComponent(provider.name)}/login?next=${encodeURIComponent(serverNext)}`}>
             Sign in with {provider.display_name}
           </a>
         </Button>

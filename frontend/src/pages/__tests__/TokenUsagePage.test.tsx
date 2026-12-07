@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { TokenUsagePage } from '../TokenUsagePage'
 import { UserTokenUsagePage } from '../UserTokenUsagePage'
 
@@ -485,6 +485,145 @@ describe('TokenUsagePage (admin mode)', () => {
     expect(copyBtn.textContent).toContain('Copy')
     expect(copyBtn.textContent).not.toContain('Copied')
   })
+
+  it('hydrates admin scope, user, group_by, dates, and search from URL and survives remount', async () => {
+    function LocationProbe() {
+      const loc = useLocation()
+      return <div data-testid="loc">{loc.pathname}{loc.search}</div>
+    }
+
+    const initialUrl =
+      '/admin/token-usage?scope=user&user=alice&group_by=day&date_from=2025-01-01&date_to=2025-01-31&search=foo'
+    const { unmount } = render(
+      <MemoryRouter initialEntries={[initialUrl]}>
+        <Routes>
+          <Route
+            path="/admin/token-usage"
+            element={
+              <>
+                <TokenUsagePage />
+                <LocationProbe />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      const matching = mockApiGet.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.includes('group_by=day'))
+      expect(matching).toBeDefined()
+      expect(matching).toContain('credential_source=user')
+      expect(matching).toContain('username=alice')
+      expect(matching).toContain('start_date=2025-01-01')
+      expect(matching).toContain('end_date=2025-01-31')
+      expect(matching).toContain('search=foo')
+    })
+
+    expect(screen.getByLabelText('Search provider, model, or job')).toHaveValue('foo')
+    expect(screen.getByText('alice')).toBeDefined()
+
+    // Switch scope to Combined -> clears user atomically and updates URL
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Combined' }))
+    await waitFor(() => {
+      const loc = screen.getByTestId('loc').textContent ?? ''
+      expect(loc).toContain('scope=all')
+      expect(loc).not.toContain('user=')
+    })
+
+    const persistedUrl = screen.getByTestId('loc').textContent ?? '/admin/token-usage'
+    unmount()
+    mockApiGet.mockClear()
+
+    // Remount with the persisted URL -> preserves scope=all and group_by=day
+    render(
+      <MemoryRouter initialEntries={[persistedUrl]}>
+        <Routes>
+          <Route path="/admin/token-usage" element={<TokenUsagePage />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      const matching = mockApiGet.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.includes('group_by=day'))
+      expect(matching).toBeDefined()
+      expect(matching).not.toContain('credential_source=')
+    })
+  })
+
+  it('falls back safely on invalid admin URL params and drops group_by=user when drilling into a user', async () => {
+    render(
+      <MemoryRouter
+        initialEntries={[
+          '/admin/token-usage?scope=invalid&group_by=bogus&date_from=2025-99-99&date_to=2025-02-30',
+        ]}
+      >
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      const mainCall = mockApiGet.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.includes('group_by=model'))
+      expect(mainCall).toBeDefined()
+      expect(mainCall).toContain('credential_source=server')
+      expect(mainCall).not.toContain('start_date=')
+      expect(mainCall).not.toContain('end_date=')
+    })
+  })
+
+  it('clears stale totals during URL-driven scope change and restores state on Back navigation', async () => {
+    let resolveSecond!: (v: ReturnType<typeof makeUsageResponse>) => void
+    let pendingUsersScope = false
+    mockApiGet.mockImplementation((url: string) => {
+      if (pendingUsersScope && url.includes('credential_source=user') && url.includes('group_by=model')) {
+        return new Promise((resolve) => { resolveSecond = resolve })
+      }
+      return defaultMockRouter(url)
+    })
+
+    function BackButton() {
+      const navigate = useNavigate()
+      return <button type="button" onClick={() => navigate(-1)}>Go back</button>
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/admin/token-usage?scope=user&group_by=model', '/admin/token-usage']}>
+        <Routes>
+          <Route
+            path="/admin/token-usage"
+            element={
+              <>
+                <TokenUsagePage />
+                <BackButton />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getAllByText('$0.75').length).toBeGreaterThan(0))
+
+    // Navigate Back to ?scope=user while its breakdown request is still pending -> stale $0.75 card clears
+    pendingUsersScope = true
+    fireEvent.click(screen.getByRole('button', { name: 'Go back' }))
+
+    await waitFor(() => {
+      expect(screen.queryAllByText('$0.75')).toHaveLength(0)
+    })
+
+    await act(async () => {
+      resolveSecond(makeUsageResponse({ total_cost_usd: 1.25 }))
+    })
+    await waitFor(() => expect(screen.getAllByText('$1.25').length).toBeGreaterThan(0))
+  })
 })
 
 describe('UserTokenUsagePage (user mode)', () => {
@@ -511,5 +650,51 @@ describe('UserTokenUsagePage (user mode)', () => {
     expect(screen.queryByRole('combobox', { name: 'Credential source scope' })).toBeNull()
     expect(screen.queryByText('By Credential Source')).toBeNull()
     expect(mockUseSSE).not.toHaveBeenCalled()
+  })
+
+  it('ignores admin-only scope and user URL params on /usage while persisting group_by, dates, and search', async () => {
+    function LocationProbe() {
+      const loc = useLocation()
+      return <div data-testid="loc">{loc.pathname}{loc.search}</div>
+    }
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          '/usage?scope=all&user=admin&group_by=day&date_from=2025-02-01&date_to=2025-02-28&search=sonnet',
+        ]}
+      >
+        <Routes>
+          <Route
+            path="/usage"
+            element={
+              <>
+                <UserTokenUsagePage />
+                <LocationProbe />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      const mainCall = mockApiGet.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.includes('group_by=day'))
+      expect(mainCall).toBeDefined()
+      expect(mainCall).toContain('start_date=2025-02-01')
+      expect(mainCall).toContain('end_date=2025-02-28')
+      expect(mainCall).toContain('search=sonnet')
+      expect(mainCall).not.toContain('credential_source=')
+      expect(mainCall).not.toContain('username=')
+    })
+
+    // Switching group_by persists in URL
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Provider' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('loc').textContent).toContain('group_by=provider')
+    })
   })
 })

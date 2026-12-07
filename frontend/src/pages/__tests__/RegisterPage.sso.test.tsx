@@ -83,7 +83,9 @@ function defaultServer() {
 
 const TICKET_ENTRY = { pathname: '/login', hash: '#sso_ticket=tkt-1' } // pragma: allowlist secret
 
-function renderLogin(entry: string | typeof TICKET_ENTRY = '/login') {
+function renderLogin(
+  entry: string | { pathname: string; search?: string; hash?: string; state?: unknown } = '/login',
+) {
   return render(
     <MemoryRouter initialEntries={[entry]}>
       <RegisterPage />
@@ -887,5 +889,31 @@ describe('RegisterPage SSO ticket failures and ticket identity', () => {
     expect(
       screen.getByText(/Enter your existing RootCoz username to link this sign-in, or a new user "ruthn" will be created in RootCoz\./),
     ).toBeInTheDocument()
+  })
+
+  it('strips /admin/logs #filter= fragments from SSO ?next= links while preserving report/audit anchors', async () => {
+    const { unmount } = renderLogin({
+      pathname: '/login',
+      state: { from: { pathname: '/admin/logs', search: '?level=ERROR', hash: '#filter=secret-token' } },
+    })
+
+    const googleLink = await screen.findByRole('link', { name: /sign in with google/i })
+    const href = googleLink.getAttribute('href') ?? ''
+    expect(href).toBe(
+      `/api/auth/sso/google/login?next=${encodeURIComponent('/admin/logs?level=ERROR')}`,
+    )
+    expect(href).not.toContain('secret-token')
+    expect(href).not.toContain('filter')
+    unmount()
+
+    // Report comment and child-job anchors must stay intact across SSO sign-in
+    renderLogin({
+      pathname: '/login',
+      state: { from: { pathname: '/results/job-123', search: '', hash: '#comment-42' } },
+    })
+    const reportLink = await screen.findByRole('link', { name: /sign in with google/i })
+    expect(reportLink.getAttribute('href')).toBe(
+      `/api/auth/sso/google/login?next=${encodeURIComponent('/results/job-123#comment-42')}`,
+    )
   })
 })
