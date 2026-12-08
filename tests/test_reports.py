@@ -1085,6 +1085,79 @@ class TestReportTotals:
             assert fully_rev["total_failures"] == 2500
             assert fully_rev["total_reviewed"] == 2500
 
+    @pytest.mark.asyncio
+    async def test_reprocessed_compressed_mixed_run_keeps_console_and_junit_reviews_in_reports(
+        self, setup_test_db: Path
+    ):
+        """Reprocessing a compressed BLOB run with both a reviewed console failure
+        and a reviewed JUnit failure keeps 2/2 reviewed in Reports even if the
+        pre-save failure_history rewrite fails (88d5d121)."""
+        from rootcoz import main as main_mod
+
+        pad = "z" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            mixed_payload = {
+                "job_name": "rep-mixed-reprocess",
+                "build_number": 9,
+                "failures": [
+                    {"test_name": "t_junit"},
+                    {"test_name": "Console log failure"},
+                ],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-mixed-reprocess",
+                status="completed",
+                result=mixed_payload,
+            )
+            await storage.populate_failure_history("rep-mixed-reprocess", mixed_payload)
+            await storage.replace_job_test_entries(
+                "rep-mixed-reprocess",
+                [{"test_name": "t_junit", "duration": 1.0, "status": "failed"}],
+                [],
+            )
+            async with storage._connect_db() as conn:
+                await conn.executemany(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES ('rep-mixed-reprocess', ?, '', 0, 1, 'alice')",
+                    [("t_junit",), ("Console log failure",)],
+                )
+                await conn.commit()
+
+            with patch.object(
+                main_mod,
+                "populate_failure_history",
+                side_effect=RuntimeError("simulated rewrite failure"),
+            ):
+                fh_synced = await main_mod._try_populate_failure_history(
+                    "rep-mixed-reprocess", mixed_payload
+                )
+            assert fh_synced is False
+            await storage.update_status(
+                "rep-mixed-reprocess",
+                "completed",
+                mixed_payload,
+                sync_failure_history=not fh_synced,
+            )
+
+            unfiltered = await storage.get_report_totals(limit=0)
+            assert unfiltered["total_failures"] == 2
+            assert unfiltered["total_reviewed"] == 2
+            assert [(j["job_id"], j["reviewed_count"]) for j in unfiltered["jobs"]] == [
+                ("rep-mixed-reprocess", 2)
+            ]
+
+            fully_rev = await storage.get_report_totals(
+                review_status="fully_reviewed", limit=0
+            )
+            assert [j["job_id"] for j in fully_rev["jobs"]] == ["rep-mixed-reprocess"]
+
+            has_unrev = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert has_unrev["jobs"] == []
+
 
 class TestReportOverrides:
     @pytest.mark.asyncio

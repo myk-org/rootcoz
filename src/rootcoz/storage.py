@@ -4725,7 +4725,7 @@ async def update_status(
     *,
     refusal_log_level: int = logging.ERROR,
     expect_status: str | Sequence[str] | None = None,
-    clear_stale_failure_history: bool = False,
+    sync_failure_history: bool = False,
 ) -> bool:
     """Update the status of an existing analysis result.
 
@@ -4747,6 +4747,9 @@ async def update_status(
             made from, for a transition that only makes sense against that state
             (see :func:`_write_status`). It is refused rather than reverted over a
             newer one, and never re-read here.
+        sync_failure_history: When True and *result* is provided, replace
+            ``failure_history`` rows for *job_id* atomically in the same write
+            transaction as ``results``.
 
     As in :func:`save_result`, the read, the merge, the encode and the write all
     hold the job's write lock, the write only lands on the row it was encoded from,
@@ -4788,6 +4791,11 @@ async def update_status(
                 result_json, omitted = await asyncio.to_thread(
                     _dump_result_json, payload, job_id=job_id
                 )
+        fh_rows: list[tuple[Any, ...]] | None = (
+            _history_rows_for_result(job_id, payload)
+            if sync_failure_history and payload is not None
+            else None
+        )
         async with _connect_db() as db:
             if not await _begin_guarded_write(db, job_id, expect):
                 return "stale"
@@ -4812,13 +4820,11 @@ async def update_status(
             await _sync_result_child_jobs(
                 db, job_id, payload, mark_synced=(status == "completed")
             )
-            if clear_stale_failure_history:
-                await db.execute(
-                    "DELETE FROM failure_history WHERE job_id = ?",
-                    (job_id,),
-                )
+            if fh_rows is not None:
+                inserted = await _replace_failure_history_rows(db, job_id, fh_rows)
                 logger.info(
-                    "Cleared stale failure_history atomically during update_status for job_id=%s",
+                    "Synced failure_history (%d rows) atomically during update_status for job_id=%s",
+                    inserted,
                     job_id,
                 )
             await db.commit()
@@ -6541,6 +6547,32 @@ async def _history_disagrees_with_payload(
     return stored != expected
 
 
+async def _replace_failure_history_rows(
+    db: aiosqlite.Connection,
+    job_id: str,
+    rows: list[tuple[Any, ...]],
+    *,
+    analyzed_at: str = "",
+) -> int:
+    """Replace ``failure_history`` rows for *job_id* inside an active transaction."""
+    await db.execute(
+        "DELETE FROM failure_history WHERE job_id = ?",
+        (job_id,),
+    )
+    if not rows:
+        return 0
+    # Use analyzed_at when provided (backfill), otherwise let the DB default
+    # apply. analyzed_at is last in the column list, so the sliced columns
+    # pair with row[:-1] below.
+    columns = _FAILURE_HISTORY_COLUMNS if analyzed_at else _FAILURE_HISTORY_COLUMNS[:-1]
+    await db.executemany(
+        f"INSERT INTO failure_history ({', '.join(columns)}) "
+        f"VALUES ({', '.join(['?'] * len(columns))})",
+        rows if analyzed_at else [row[:-1] for row in rows],
+    )
+    return len(rows)
+
+
 async def populate_failure_history(
     job_id: str, result_data: dict[str, Any], analyzed_at: str = ""
 ) -> None:
@@ -6561,45 +6593,18 @@ async def populate_failure_history(
     logger.debug(f"populate_failure_history: job_id={job_id}")
     rows = _history_rows_for_result(job_id, result_data, analyzed_at=analyzed_at)
     async with _connect_db() as db:
-        # Delete existing rows for this job_id (supports re-analysis, including
-        # when re-analysis resolves all previously recorded failures).
-        await db.execute(
-            "DELETE FROM failure_history WHERE job_id = ?",
-            (job_id,),
-        )
-        if not rows:
-            await db.commit()
-            logger.debug(
-                f"populate_failure_history: job_id={job_id}, no failures to insert"
-            )
-            return
-
-        # Use analyzed_at when provided (backfill), otherwise let the DB default
-        # apply.  analyzed_at is last in the column list, so the sliced columns
-        # pair with row[:-1] below.
-        columns = (
-            _FAILURE_HISTORY_COLUMNS if analyzed_at else _FAILURE_HISTORY_COLUMNS[:-1]
-        )
-        await db.executemany(
-            f"INSERT INTO failure_history ({', '.join(columns)}) "
-            f"VALUES ({', '.join(['?'] * len(columns))})",
-            rows if analyzed_at else [row[:-1] for row in rows],
+        inserted = await _replace_failure_history_rows(
+            db, job_id, rows, analyzed_at=analyzed_at
         )
         await db.commit()
+    if not inserted:
+        logger.debug(
+            f"populate_failure_history: job_id={job_id}, no failures to insert"
+        )
+    else:
         logger.info(
-            f"Populated failure_history with {len(rows)} rows for job_id={job_id}"
+            f"Populated failure_history with {inserted} rows for job_id={job_id}"
         )
-
-
-async def delete_failure_history(job_id: str) -> None:
-    """Delete all failure_history rows for a job (e.g. after a failed rewrite)."""
-    async with _connect_db() as db:
-        await db.execute(
-            "DELETE FROM failure_history WHERE job_id = ?",
-            (job_id,),
-        )
-        await db.commit()
-    logger.debug(f"Cleared failure_history for job_id={job_id}")
 
 
 async def add_tracked_in_link(

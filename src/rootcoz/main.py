@@ -381,7 +381,6 @@ from rootcoz.storage import (
     backfill_results_denorm,
     claim_submitted_job_for_analyze,
     copy_stable_analysis_ids,
-    delete_failure_history,
     fail_job_without_result_write,
     get_effective_classification,
     get_history_classification,
@@ -6334,33 +6333,26 @@ def _apply_cached_test_counts(
     result_data["failed_count"] = failed
 
 
-async def _populate_failure_history_or_clear(
+async def _try_populate_failure_history(
     job_id: str, result_data: dict[str, Any]
 ) -> bool:
-    """Populate failure_history, clearing stale rows if the rewrite fails.
+    """Populate failure_history before update_status.
 
-    Returns True when failure_history was rewritten or cleared, False when both
-    failed so the caller can clear stale rows atomically inside ``update_status``.
+    Returns True when failure_history was written, False on error so the caller
+    syncs failure_history atomically inside ``update_status`` instead of
+    deleting history and publishing a completed run without it.
     """
     try:
         await populate_failure_history(job_id, result_data)
         return True
     except Exception:
         logger.warning(
-            "Failed to populate failure_history for job_id=%s",
+            "Failed to populate failure_history for job_id=%s; "
+            "retrying atomically during update_status",
             job_id,
             exc_info=True,
         )
-        try:
-            await delete_failure_history(job_id)
-            return True
-        except Exception:
-            logger.warning(
-                "Failed to clear stale failure_history for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
-            return False
+        return False
 
 
 async def _persist_test_entries_and_cache_counts(
@@ -7275,9 +7267,7 @@ async def _process_ci_source_analysis(
                 _stamp_result_metadata(result_data, source_result)
                 await _preserve_request_params(job_id, result_data)
                 await _attach_token_usage(job_id, result_data)
-                fh_synced = await _populate_failure_history_or_clear(
-                    job_id, result_data
-                )
+                fh_synced = await _try_populate_failure_history(job_id, result_data)
 
                 # Persist top-level + child-scoped test entries
                 await safe_update_progress(job_id, "saving")
@@ -7316,7 +7306,7 @@ async def _process_ci_source_analysis(
                         job_id,
                         "completed",
                         result_data,
-                        clear_stale_failure_history=True,
+                        sync_failure_history=True,
                     )
                 notify_active_count_changed()
                 notify_dashboard_changed()
@@ -7478,7 +7468,7 @@ async def _process_ci_source_analysis(
         # Populate failure history and auto-review BEFORE marking completed
         await safe_update_progress(job_id, "saving")
         logger.info("Saving analysis for job=%s", job_id)
-        fh_synced = await _populate_failure_history_or_clear(job_id, result_data)
+        fh_synced = await _try_populate_failure_history(job_id, result_data)
 
         # Save ALL test entries (passed/skipped/failed) to test_entries table
         _all_test_entries = source_result.test_entry_dicts()
@@ -7528,7 +7518,7 @@ async def _process_ci_source_analysis(
                 job_id,
                 analysis_status,
                 result_data,
-                clear_stale_failure_history=True,
+                sync_failure_history=True,
             )
         notify_active_count_changed()
         notify_dashboard_changed()

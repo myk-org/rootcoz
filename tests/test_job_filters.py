@@ -3552,27 +3552,37 @@ class TestReviewStatusProgressFilters:
                     j["job_id"]: j["reviewed_count"] for j in totals["jobs"]
                 }
 
-                # Write-side guard: failed populate_failure_history clears stale rows
+                # Write-side guard: failed populate_failure_history defers to
+                # atomic sync inside update_status so stale rows are replaced
+                # with the fresh payload's failures (never cleared & left empty).
                 with patch.object(
                     main_mod,
                     "populate_failure_history",
                     side_effect=RuntimeError("simulated insert failure"),
                 ):
-                    await main_mod._populate_failure_history_or_clear(
+                    fh_synced = await main_mod._try_populate_failure_history(
                         "stale-fh-replaced", p1
                     )
+                assert fh_synced is False
+                await storage.update_status(
+                    "stale-fh-replaced",
+                    "completed",
+                    p1,
+                    sync_failure_history=not fh_synced,
+                )
                 async with storage._connect_db() as db:
-                    remaining_fh = (
-                        await (
+                    synced_fh_tests = [
+                        r[0]
+                        for r in await (
                             await db.execute(
-                                "SELECT COUNT(*) FROM failure_history WHERE job_id = 'stale-fh-replaced'"
+                                "SELECT test_name FROM failure_history WHERE job_id = 'stale-fh-replaced'"
                             )
-                        ).fetchone()
-                    )[0]
+                        ).fetchall()
+                    ]
 
-                return results_by_status, reviewed_by_id, remaining_fh
+                return results_by_status, reviewed_by_id, synced_fh_tests
 
-        got, reviewed_by_id, remaining_fh = asyncio.run(_check())
+        got, reviewed_by_id, synced_fh_tests = asyncio.run(_check())
         assert got["partially_reviewed"] == {"stale-fh-multiplicity"}
         assert got["fully_reviewed"] == {"fresh-fh-mixed"}
         assert got["has_unreviewed"] == {
@@ -3588,7 +3598,7 @@ class TestReviewStatusProgressFilters:
             "stale-fh-zero": 0,
             "fresh-fh-mixed": 2,
         }
-        assert remaining_fh == 0
+        assert synced_fh_tests == ["t2"]
 
     def test_nested_pipeline_reviewed_console_descendant_leaves_triage(
         self, temp_db_path: Path
@@ -3845,8 +3855,8 @@ class TestReviewStatusProgressFilters:
                 )
 
                 # 4. Write-side atomic guard: same child job name, new build number
-                #    (child-a#10 -> child-a#11) when BOTH populate_failure_history and
-                #    delete_failure_history fail; update_status clears stale history atomically.
+                #    (child-a#10 -> child-a#11) when pre-save populate_failure_history
+                #    fails; update_status syncs failure_history atomically with results.
                 old_same_child_payload = {
                     "job_name": "pipe-same-child-build",
                     "build_number": 4,
@@ -3882,19 +3892,12 @@ class TestReviewStatusProgressFilters:
                     ],
                     "pad": pad,
                 }
-                with (
-                    patch.object(
-                        main_mod,
-                        "populate_failure_history",
-                        side_effect=RuntimeError("simulated rewrite failure"),
-                    ),
-                    patch.object(
-                        main_mod,
-                        "delete_failure_history",
-                        side_effect=RuntimeError("simulated cleanup failure"),
-                    ),
+                with patch.object(
+                    main_mod,
+                    "populate_failure_history",
+                    side_effect=RuntimeError("simulated rewrite failure"),
                 ):
-                    fh_synced = await main_mod._populate_failure_history_or_clear(
+                    fh_synced = await main_mod._try_populate_failure_history(
                         "atomic-same-child-build", new_same_child_payload
                     )
                 assert fh_synced is False
@@ -3919,18 +3922,20 @@ class TestReviewStatusProgressFilters:
                     "atomic-same-child-build",
                     "completed",
                     new_same_child_payload,
-                    clear_stale_failure_history=not fh_synced,
+                    sync_failure_history=not fh_synced,
                 )
 
                 async with storage._connect_db() as db:
-                    remaining_atomic_fh = (
-                        await (
+                    synced_atomic_fh = [
+                        (r[0], r[1], r[2])
+                        for r in await (
                             await db.execute(
-                                "SELECT COUNT(*) FROM failure_history"
+                                "SELECT test_name, child_job_name, child_build_number"
+                                " FROM failure_history"
                                 " WHERE job_id = 'atomic-same-child-build'"
                             )
-                        ).fetchone()
-                    )[0]
+                        ).fetchall()
+                    ]
                     await db.executemany(
                         "INSERT INTO failure_history"
                         " (job_id, job_name, build_number, test_name,"
@@ -3983,16 +3988,16 @@ class TestReviewStatusProgressFilters:
                 reviewed_by_id = {
                     j["job_id"]: j["reviewed_count"] for j in totals["jobs"]
                 }
-                return results_by_status, reviewed_by_id, remaining_atomic_fh
+                return results_by_status, reviewed_by_id, synced_atomic_fh
 
-        got, reviewed_by_id, remaining_atomic_fh = asyncio.run(_check())
+        got, reviewed_by_id, synced_atomic_fh = asyncio.run(_check())
         expected_ids = {
             "stale-child-swap",
             "stale-child-to-top",
             "stale-leaf-swap",
             "atomic-same-child-build",
         }
-        assert remaining_atomic_fh == 0
+        assert synced_atomic_fh == [("t_new_a11", "child-a", 11)]
         assert got["has_unreviewed"] == expected_ids
         assert got["fully_reviewed"] == set()
         assert got["partially_reviewed"] == set()
@@ -4122,3 +4127,150 @@ class TestReviewStatusProgressFilters:
         assert elapsed < 1.0, (
             f"Expected sub-second linear execution, got {elapsed:.3f}s"
         )
+
+    def test_reprocessed_compressed_mixed_run_stays_fully_reviewed_on_history_retry(
+        self, temp_db_path: Path
+    ) -> None:
+        """Reprocessing a compressed run with a reviewed console + JUnit failure must
+        never publish without failure_history or drop back into triage (88d5d121)."""
+        from rootcoz import main as main_mod
+
+        pad = "p" * 2048
+
+        async def _check() -> tuple[
+            dict[str, set[str]], dict[str, tuple[int, int]], set[str], str, set[str]
+        ]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+
+                mixed_payload = {
+                    "job_name": "mixed-reprocess-job",
+                    "build_number": 7,
+                    "failures": [
+                        {"test_name": "t_junit"},
+                        {"test_name": "Console log failure"},
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "mixed-reprocess", status="completed", result=mixed_payload
+                )
+                await storage.populate_failure_history("mixed-reprocess", mixed_payload)
+                await storage.replace_job_test_entries(
+                    "mixed-reprocess",
+                    [{"test_name": "t_junit", "duration": 1.0, "status": "failed"}],
+                    [],
+                )
+                async with storage._connect_db() as db:
+                    await db.executemany(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                        " VALUES ('mixed-reprocess', ?, '', 0, 1, 'alice')",
+                        [("t_junit",), ("Console log failure",)],
+                    )
+                    await db.commit()
+
+                # 1. Transient history rewrite failure during reprocessing:
+                #    _try_populate_failure_history returns False WITHOUT deleting
+                #    failure_history, and update_status(..., sync_failure_history=True)
+                #    rewrites failure_history atomically with results.
+                with patch.object(
+                    main_mod,
+                    "populate_failure_history",
+                    side_effect=RuntimeError("transient history write error"),
+                ):
+                    fh_synced = await main_mod._try_populate_failure_history(
+                        "mixed-reprocess", mixed_payload
+                    )
+                assert fh_synced is False
+                await storage.update_status(
+                    "mixed-reprocess",
+                    "completed",
+                    mixed_payload,
+                    sync_failure_history=not fh_synced,
+                )
+
+                results_by_status: dict[str, set[str]] = {}
+                for status_val in (
+                    "fully_reviewed",
+                    "has_unreviewed",
+                    "partially_reviewed",
+                ):
+                    listing = await storage.list_results_for_dashboard_filtered(
+                        review_status=status_val, limit=0
+                    )
+                    results_by_status[status_val] = {
+                        j["job_id"] for j in listing["jobs"]
+                    }
+
+                totals = await storage.get_report_totals(limit=0)
+                report_by_id = {
+                    j["job_id"]: (j["failure_count"], j["reviewed_count"])
+                    for j in totals["jobs"]
+                }
+
+                async with storage._connect_db() as db:
+                    fh_names = {
+                        r[0]
+                        for r in await (
+                            await db.execute(
+                                "SELECT test_name FROM failure_history"
+                                " WHERE job_id = 'mixed-reprocess'"
+                            )
+                        ).fetchall()
+                    }
+
+                # 2. Persistent history sync failure inside update_status rolls
+                #    back the transaction instead of completing with empty history.
+                await storage.update_status("mixed-reprocess", "running")
+                with (
+                    patch.object(
+                        storage,
+                        "_replace_failure_history_rows",
+                        side_effect=RuntimeError("persistent db write error"),
+                    ),
+                    pytest.raises(RuntimeError, match="persistent db write error"),
+                ):
+                    await storage.update_status(
+                        "mixed-reprocess",
+                        "completed",
+                        mixed_payload,
+                        sync_failure_history=True,
+                    )
+
+                async with storage._connect_db() as db:
+                    row_status = (
+                        await (
+                            await db.execute(
+                                "SELECT status FROM results WHERE job_id = 'mixed-reprocess'"
+                            )
+                        ).fetchone()
+                    )[0]
+                    fh_after_rollback = {
+                        r[0]
+                        for r in await (
+                            await db.execute(
+                                "SELECT test_name FROM failure_history"
+                                " WHERE job_id = 'mixed-reprocess'"
+                            )
+                        ).fetchall()
+                    }
+
+                return (
+                    results_by_status,
+                    report_by_id,
+                    fh_names,
+                    row_status,
+                    fh_after_rollback,
+                )
+
+        got, report_by_id, fh_names, row_status, fh_after_rollback = asyncio.run(
+            _check()
+        )
+        assert fh_names == {"t_junit", "Console log failure"}
+        assert got["fully_reviewed"] == {"mixed-reprocess"}
+        assert got["has_unreviewed"] == set()
+        assert got["partially_reviewed"] == set()
+        assert report_by_id == {"mixed-reprocess": (2, 2)}
+        assert row_status == "running"
+        assert fh_after_rollback == {"t_junit", "Console log failure"}
