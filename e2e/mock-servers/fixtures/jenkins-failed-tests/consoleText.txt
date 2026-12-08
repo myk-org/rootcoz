@@ -1,0 +1,51 @@
+Started by timer
+[Pipeline] Start of Pipeline
+[Pipeline] node
+Running on ci-worker-01 in /workspace/demo-app-e2e-failed
+[Pipeline] stage
+[Pipeline] { (Run E2E Suite)
++ pytest -vv --junitxml=test-results.xml tests/test_storage_sync.py
+============================= test session starts ==============================
+platform linux -- Python 3.14.2, pytest-9.0.2, pluggy-1.5.0
+rootdir: /workspace/demo-app-e2e-failed
+collected 5 items
+
+tests/test_storage_sync.py::TestStorageSync::test_create_storage_pool[fast-tier] FAILED [ 20%]
+tests/test_storage_sync.py::TestStorageSync::test_attach_network_policy[fast-tier] ERROR [ 40%]
+tests/test_storage_sync.py::TestStorageSync::test_execute_sync_plan[fast-tier] FAILED [ 60%]
+tests/test_storage_sync.py::TestStorageSync::test_validate_cluster_health[fast-tier] PASSED [ 80%]
+tests/test_storage_sync.py::TestStorageSync::test_cleanup_temp_volumes[fast-tier] PASSED [100%]
+
+==================================== ERRORS ====================================
+_____ ERROR at setup of TestStorageSync.test_attach_network_policy[fast-tier] _____
+tests/test_storage_sync.py:142: in network_policy_fixture
+    create_network_policy(namespace="demo-e2e", name="netpol-sync")
+kubernetes.client.exceptions.ApiException: (403) Reason: Forbidden
+networkpolicies.networking.k8s.io "netpol-sync" is forbidden: User "ci-runner" cannot create resource "networkpolicies" in namespace "demo-e2e"
+
+=================================== FAILURES ===================================
+___________ TestStorageSync.test_create_storage_pool[fast-tier] _______________
+tests/test_storage_sync.py:88: in storage_pool_fixture
+    cluster_version = get_cluster_version(admin_client)
+utilities/versioning.py:114: in get_cluster_version
+    return Version(version_str)
+E   packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'
+
+___________ TestStorageSync.test_execute_sync_plan[fast-tier] _________________
+tests/test_storage_sync.py:208: in test_execute_sync_plan
+    run_syncctl(["apply", "--plan", plan_name], timeout=30)
+utilities/syncctl.py:87: in run_syncctl
+    raise TimeoutError("syncctl lock acquisition timed out after 30s")
+E   TimeoutError: syncctl lock acquisition timed out after 30s
+
+=========================== short test summary info ============================
+FAILED tests/test_storage_sync.py::TestStorageSync::test_create_storage_pool[fast-tier] - packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'
+ERROR tests/test_storage_sync.py::TestStorageSync::test_attach_network_policy[fast-tier] - (403) Reason: Forbidden
+FAILED tests/test_storage_sync.py::TestStorageSync::test_execute_sync_plan[fast-tier] - TimeoutError: syncctl lock acquisition timed out after 30s
+=================== 2 failed, 2 passed, 1 error in 29.22s ======================
+[Pipeline] archiveArtifacts
+Archiving artifacts: test-results.xml
+[Pipeline] }
+[Pipeline] End of Pipeline
+ERROR: script returned exit code 1
+Finished: FAILURE

@@ -1,0 +1,18 @@
+Started by upstream project "demo-app-pipeline" build number 7
+[Pipeline] Start of Pipeline
+[Pipeline] node
+Running on ci-worker-04 in /workspace/demo-app-child
+[Pipeline] stage
+[Pipeline] { (Run Child Suite)
++ pytest tests/test_child_pipeline.py --junitxml=test-results.xml
+collected 4 items
+
+tests/test_child_pipeline.py::TestChildPipeline::test_schema_migration_rollback FAILED
+tests/test_child_pipeline.py::TestChildPipeline::test_webhook_signature_check FAILED
+tests/test_child_pipeline.py::TestChildPipeline::test_config_reload_idempotent PASSED
+tests/test_child_pipeline.py::TestChildPipeline::test_metrics_endpoint_ready PASSED
+
+=========================== 2 failed, 2 passed in 18.45s ===========================
+[Pipeline] }
+[Pipeline] End of Pipeline
+Finished: FAILURE

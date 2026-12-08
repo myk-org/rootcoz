@@ -40,7 +40,8 @@
         "api-reference",
         "cli-reference",
         "automate-common-tasks-with-the-cli",
-        "configure-analysis-context"
+        "configure-analysis-context",
+        "run-e2e-tests-with-mock-servers"
       ]
     }
   ]

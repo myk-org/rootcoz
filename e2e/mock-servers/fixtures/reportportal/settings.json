@@ -1,0 +1,9 @@
+{
+  "subTypes": {
+    "NO_DEFECT": [{"locator": "nd001", "longName": "No Defect", "typeRef": "NO_DEFECT"}],
+    "TO_INVESTIGATE": [{"locator": "ti001", "longName": "To Investigate", "typeRef": "TO_INVESTIGATE"}],
+    "PRODUCT_BUG": [{"locator": "pb001", "longName": "Product Bug", "typeRef": "PRODUCT_BUG"}],
+    "AUTOMATION_BUG": [{"locator": "ab001", "longName": "Automation Bug", "typeRef": "AUTOMATION_BUG"}],
+    "SYSTEM_ISSUE": [{"locator": "si001", "longName": "System Issue", "typeRef": "SYSTEM_ISSUE"}]
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "apiVersion": "prow.k8s.io/v1",
+  "kind": "ProwJob",
+  "metadata": {
+    "name": "1876543210987654321",
+    "namespace": "ci",
+    "creationTimestamp": "2026-02-01T10:00:00Z",
+    "labels": {
+      "created-by-prow": "true",
+      "event-GUID": "00000000-0000-0000-0000-000000000411",
+      "job": "pull-ci-acme-org-demo-repo-main-e2e-prow",
+      "prowjob-type": "presubmit",
+      "pull": "acme-org_demo-repo#411"
+    }
+  },
+  "spec": {
+    "type": "presubmit",
+    "job": "pull-ci-acme-org-demo-repo-main-e2e-prow",
+    "refs": {
+      "org": "acme-org",
+      "repo": "demo-repo",
+      "base_ref": "main",
+      "base_sha": "0000000000000000000000000000000000000001",
+      "pulls": [
+        {
+          "number": 411,
+          "author": "e2e-author",
+          "sha": "0000000000000000000000000000000000000002"
+        }
+      ]
+    },
+    "report": false,
+    "pod_spec": {
+      "containers": [
+        {
+          "name": "e2e-tests",
+          "image": "registry.example.invalid/demo-e2e:latest",
+          "command": ["/bin/sh", "-c", "pytest -q --junitxml=/logs/artifacts/junit_01.xml"]
+        },
+        {
+          "name": "gather-logs",
+          "image": "registry.example.invalid/log-gatherer:latest"
+        }
+      ]
+    }
+  },
+  "status": {
+    "startTime": "2026-02-01T10:00:00Z",
+    "completionTime": "2026-02-01T10:24:06Z",
+    "state": "failure",
+    "url": "https://prow.example.invalid/view/gs/rootcoz-e2e-prow/pr-logs/pull/acme-org_demo-repo/411/pull-ci-acme-org-demo-repo-main-e2e-prow/1876543210987654321"
+  }
+}

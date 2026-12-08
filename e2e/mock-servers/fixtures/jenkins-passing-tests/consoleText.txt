@@ -1,0 +1,24 @@
+Started by upstream project "demo-team/demo-app-pipeline" build number 42
+[Pipeline] Start of Pipeline
+[Pipeline] node
+Running on ci-worker-02 in /workspace/demo-team/demo-app-passing
+[Pipeline] stage
+[Pipeline] { (Smoke Suite)
++ pytest -vv --junitxml=test-results.xml tests/test_api_smoke.py
+============================= test session starts ==============================
+platform linux -- Python 3.14.2, pytest-9.0.2, pluggy-1.5.0
+rootdir: /workspace/demo-team/demo-app-passing
+collected 5 items
+
+tests/test_api_smoke.py::TestApiSmoke::test_health_endpoint PASSED       [ 20%]
+tests/test_api_smoke.py::TestApiSmoke::test_list_resources PASSED        [ 40%]
+tests/test_api_smoke.py::TestApiSmoke::test_create_and_delete_item PASSED [ 60%]
+tests/test_api_smoke.py::TestApiSmoke::test_auth_token_refresh PASSED    [ 80%]
+tests/test_api_smoke.py::TestApiSmoke::test_metrics_export PASSED        [100%]
+
+============================== 5 passed in 14.82s ==============================
+[Pipeline] archiveArtifacts
+Archiving artifacts: test-results.xml
+[Pipeline] }
+[Pipeline] End of Pipeline
+Finished: SUCCESS

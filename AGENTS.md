@@ -310,6 +310,15 @@ Every new API endpoint MUST also be supported via the `rootcoz` CLI tool. When a
 - SPA bootstrap helpers (`/api/auth/needs-key`) — browser-only identity probes with no CLI use case
 - The browser-redirect and first-login choice routes — `/api/auth/sso/{provider}/login`, `/api/auth/sso/{provider}/callback`, `/api/auth/sso/ticket`, `/api/auth/sso/create`, `/api/auth/sso/link` — because each one's credential only exists **inside a browser** that just ran the IdP flow: the two redirects *are* that journey (they answer with a 302 to the IdP and back, and a terminal has no cookie jar to follow it), and the choice routes' credential is a ticket handed over in a URL fragment and bound to that browser by an HttpOnly cookie, so a terminal has nothing to present and no command could succeed. What a CLI user needs instead is the device flow (`rootcoz auth sso`), which is the supported terminal path and has client methods, commands and tests. `tests/test_cli_parity.py` asserts that this exemption list and the client methods match the route table, so a new endpoint cannot quietly join it.
 
+### Mock Server Parity (`e2e/mock-servers/`) — MANDATORY
+
+Every new external integration, outbound HTTP/network endpoint, auth mode, or protocol call added to RootCoz **MUST** also be added to `e2e/mock-servers/` in the same PR:
+1. Implement the matching mock endpoint/protocol in `e2e/mock-servers/` (`app.py` / `serve.py`) and register its route and fault key in `e2e/mock-servers/annotations.yaml`.
+2. Add live verification in `e2e/mock-servers/tests/test_clients_live.py`, add its test case row to `e2e/TESTPLAN.md` in the same PR, and pass `./e2e/run.sh check` + `./e2e/mock-servers/run.sh test`.
+3. Whenever **any** file under `e2e/` is modified, every section (`T1`–`T6`) in `e2e/TESTPLAN.md` MUST pass before merging.
+4. Never mark an E2E row `blocked` or leave an auth mode or integration untested because the mock server lacks support — extend `e2e/mock-servers/` instead. Sole architectural exemption: SSRF public-IP-pinned paths (such as Web Push in `src/rootcoz/notifications.py`) that refuse private/container-network addresses by construction.
+5. Keep `e2e/` 100% generic — zero internal, corporate, or personal references (enforced by `./e2e/run.sh check`).
+
 ### AI Provider/Model Resolution
 
 AI provider and model are resolved in this order (first non-empty wins):

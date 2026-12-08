@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="0" failures="2" skipped="0" tests="4" time="18.450" timestamp="2026-02-02T06:00:33.450000+00:00" hostname="ci-worker-04">
+    <testcase classname="tests.test_child_pipeline.TestChildPipeline" name="test_schema_migration_rollback" time="6.210">
+      <failure message="AssertionError: expected schema version 14 after rollback, got 15">tests/test_child_pipeline.py:42: in test_schema_migration_rollback
+    assert current_schema_version(db) == 14
+AssertionError: expected schema version 14 after rollback, got 15</failure>
+    </testcase>
+    <testcase classname="tests.test_child_pipeline.TestChildPipeline" name="test_webhook_signature_check" time="5.840">
+      <failure message="ValueError: invalid HMAC-SHA256 digest header">tests/test_child_pipeline.py:78: in test_webhook_signature_check
+    verify_webhook_signature(payload, headers)
+utilities/webhooks.py:31: in verify_webhook_signature
+    raise ValueError("invalid HMAC-SHA256 digest header")
+ValueError: invalid HMAC-SHA256 digest header</failure>
+    </testcase>
+    <testcase classname="tests.test_child_pipeline.TestChildPipeline" name="test_config_reload_idempotent" time="3.100" />
+    <testcase classname="tests.test_child_pipeline.TestChildPipeline" name="test_metrics_endpoint_ready" time="3.300" />
+  </testsuite>
+</testsuites>

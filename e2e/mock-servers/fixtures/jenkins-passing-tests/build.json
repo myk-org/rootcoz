@@ -1,0 +1,16 @@
+{
+  "_class": "org.jenkinsci.plugins.workflow.job.WorkflowRun",
+  "artifacts": [
+    {
+      "fileName": "test-results.xml",
+      "relativePath": "test-results.xml"
+    }
+  ],
+  "building": false,
+  "displayName": "#9",
+  "duration": 14820,
+  "fullDisplayName": "demo-team/demo-app-passing #9",
+  "number": 9,
+  "result": "SUCCESS",
+  "timestamp": 1780580708783
+}

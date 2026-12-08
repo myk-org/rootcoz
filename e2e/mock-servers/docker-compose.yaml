@@ -1,0 +1,52 @@
+# Standalone shared rootcoz-mock-servers service.
+#
+# Start with `./e2e/mock-servers/run.sh up` (exports vendor aliases from annotations.yaml).
+# Publishes ONLY 127.0.0.1:18085 for local browser OIDC/SSO logins and never writes TLS
+# keys or fixtures onto the host tree. Only public cert.pem, ca-bundle.crt, mTLS client
+# cert/key, and Kerberos krb5.conf/client.keytab enter the shared volume; server key.pem,
+# http.keytab, and oidc-signing.pem stay in container-private /run/mock-servers-tls/ (0600).
+services:
+  rootcoz-mock-servers:
+    container_name: rootcoz-mock-servers
+    build:
+      context: .
+    image: rootcoz-mock-servers:dev
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18085:18085"
+    volumes:
+      - rootcoz-mock-servers-tls:/share/tls
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "-fsS",
+          "--cacert",
+          "/share/tls/ca-bundle.crt",
+          "https://localhost:9911/__meta/health",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      default:
+        aliases:
+          # Fail-closed inert defaults: bypassed runs never shadow real vendor hosts
+          # (verified by checks/alias_off_render.py).
+          - ${MOCK_SERVERS_ALIAS_ATL_GATEWAY:-mock-servers-off-atl-gateway}
+          - ${MOCK_SERVERS_ALIAS_ATL_AUTH:-mock-servers-off-atl-auth}
+          - ${MOCK_SERVERS_ALIAS_GCS:-mock-servers-off-gcs}
+          - ${MOCK_SERVERS_ALIAS_DD_SERIES:-mock-servers-off-dd-series}
+          - ${MOCK_SERVERS_ALIAS_DD_EVENTS:-mock-servers-off-dd-events}
+          - ${MOCK_SERVERS_ALIAS_GITHUB:-mock-servers-off-github}
+
+volumes:
+  rootcoz-mock-servers-tls:
+    name: rootcoz-mock-servers-tls
+
+networks:
+  default:
+    name: rootcoz-mock-servers-net
+    external: true

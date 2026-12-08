@@ -1,0 +1,89 @@
+[
+  {
+    "id": "10101",
+    "key": "DEMO-101",
+    "self": "https://rootcoz-mock-servers:9911/jira/rest/api/3/issue/10101",
+    "fields": {
+      "summary": "Storage pool setup fails: packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'",
+      "description": {
+        "type": "doc",
+        "version": 1,
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "get_cluster_version crashes on pre-release version strings so storage pool setup fails."
+              }
+            ]
+          }
+        ]
+      },
+      "status": {"name": "Open", "id": "1"},
+      "priority": {"name": "Major", "id": "3"},
+      "issuetype": {"name": "Bug", "id": "10004"},
+      "project": {"key": "DEMO", "name": "Demo Project"},
+      "created": "2026-01-14T08:12:00.000+0000",
+      "updated": "2026-01-29T11:40:00.000+0000"
+    }
+  },
+  {
+    "id": "10102",
+    "key": "DEMO-102",
+    "self": "https://rootcoz-mock-servers:9911/jira/rest/api/3/issue/10102",
+    "fields": {
+      "summary": "syncctl lock acquisition times out during sync plan execution",
+      "description": {
+        "type": "doc",
+        "version": 1,
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "TimeoutError while waiting for the syncctl lock file; retry loop exceeds 30s."
+              }
+            ]
+          }
+        ]
+      },
+      "status": {"name": "In Progress", "id": "3"},
+      "priority": {"name": "Critical", "id": "2"},
+      "issuetype": {"name": "Bug", "id": "10004"},
+      "project": {"key": "DEMO", "name": "Demo Project"},
+      "created": "2026-01-20T06:05:00.000+0000",
+      "updated": "2026-02-01T09:15:00.000+0000"
+    }
+  },
+  {
+    "id": "10103",
+    "key": "DEMO-103",
+    "self": "https://rootcoz-mock-servers:9911/jira/rest/api/3/issue/10103",
+    "fields": {
+      "summary": "NetworkPolicy netpol-sync returns 403 Forbidden during setup",
+      "description": {
+        "type": "doc",
+        "version": 1,
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "ci-runner service account lacks create permission for networkpolicies in demo-e2e."
+              }
+            ]
+          }
+        ]
+      },
+      "status": {"name": "Closed", "id": "6"},
+      "priority": {"name": "Minor", "id": "4"},
+      "issuetype": {"name": "Bug", "id": "10004"},
+      "project": {"key": "DEMO", "name": "Demo Project"},
+      "created": "2025-12-02T12:00:00.000+0000",
+      "updated": "2026-01-05T07:30:00.000+0000"
+    }
+  }
+]

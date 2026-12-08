@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="0" failures="0" skipped="0" tests="5" time="14.820" timestamp="2026-02-02T09:15:00.000000+00:00" hostname="ci-worker-02">
+    <testcase classname="tests.test_api_smoke.TestApiSmoke" name="test_health_endpoint" time="1.110" />
+    <testcase classname="tests.test_api_smoke.TestApiSmoke" name="test_list_resources" time="2.450" />
+    <testcase classname="tests.test_api_smoke.TestApiSmoke" name="test_create_and_delete_item" time="4.320" />
+    <testcase classname="tests.test_api_smoke.TestApiSmoke" name="test_auth_token_refresh" time="3.840" />
+    <testcase classname="tests.test_api_smoke.TestApiSmoke" name="test_metrics_export" time="3.100" />
+  </testsuite>
+</testsuites>

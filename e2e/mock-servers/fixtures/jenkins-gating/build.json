@@ -1,0 +1,78 @@
+{
+  "_class": "org.jenkinsci.plugins.workflow.job.WorkflowRun",
+  "actions": [
+    {
+      "_class": "hudson.tasks.junit.TestResultAction",
+      "failCount": 1,
+      "skipCount": 1,
+      "totalCount": 7,
+      "urlName": "testReport"
+    },
+    {
+      "_class": "hudson.model.ParametersAction",
+      "parameters": [
+        {
+          "_class": "hudson.model.StringParameterValue",
+          "name": "DATA_BUNDLE_VERSION",
+          "value": "v1.2.0-11"
+        },
+        {
+          "_class": "hudson.model.StringParameterValue",
+          "name": "DATA_TIER_NAME",
+          "value": "TIER-2"
+        },
+        {
+          "_class": "hudson.model.StringParameterValue",
+          "name": "DATA_TEAM_NAME",
+          "value": "PLATFORM-NETWORK"
+        },
+        {
+          "_class": "hudson.model.StringParameterValue",
+          "name": "DATA_TESTS_JUNIT_REPORT_URL",
+          "value": "https://jenkins.example.invalid/job/demo-app-gating/11/testReport/"
+        },
+        {
+          "_class": "hudson.model.StringParameterValue",
+          "name": "DATA_TEST_DURATION",
+          "value": "00h:14m:22s"
+        },
+        {
+          "_class": "com.wangyin.parameter.WHideParameterValue",
+          "name": "TEST_CASE_NAME",
+          "value": "tier-2.demo-app-gating"
+        },
+        {
+          "_class": "com.wangyin.parameter.WHideParameterValue",
+          "name": "VERSION",
+          "value": "1.2"
+        },
+        {
+          "_class": "com.wangyin.parameter.WHideParameterValue",
+          "name": "JOB_METADATA",
+          "value": "{\"clusterRequirements\":{\"containerNetworkInterface\":\"OverlayNet\",\"infrastructure\":{\"platform\":\"bare-metal\"},\"networkStack\":\"dual\"},\"job\":\"demo-app-gating\",\"labels\":[\"gating\",\"tier-2\",\"scheduled\"],\"name\":\"[T2] Platform Network Gating\",\"normalizedJobName\":\"demo-app-gating\",\"owner\":\"ci-owner@example.invalid\",\"team\":\"Platform Network\",\"tier\":2,\"type\":\"test\",\"version\":\"1.2\"}"
+        }
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "fileName": "xunit_results.xml",
+      "relativePath": "tests/xunit_results.xml"
+    },
+    {
+      "fileName": "build-info.json",
+      "relativePath": "build-info.json"
+    },
+    {
+      "fileName": "run-info.json",
+      "relativePath": "run-info.json"
+    }
+  ],
+  "building": false,
+  "displayName": "#11",
+  "duration": 862000,
+  "fullDisplayName": "demo-app-gating #11",
+  "number": 11,
+  "result": "UNSTABLE",
+  "timestamp": 1796655248631
+}
