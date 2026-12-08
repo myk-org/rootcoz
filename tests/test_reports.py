@@ -303,6 +303,144 @@ class TestReportTotals:
                 issues["issues"][0]["url"] == "https://github.com/org/repo/issues/222"
             )
 
+    @pytest.mark.asyncio
+    async def test_review_status_progress_filters_parity_across_all_reports(
+        self, setup_test_db: Path
+    ):
+        """Issue #746: partially_reviewed, has_unreviewed, and fully_reviewed parity across all 3 report queries."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            jobs: list[tuple[str, dict[str, Any]]] = [
+                (
+                    "rep-zero",
+                    {
+                        "job_name": "rep-zero-job",
+                        "build_number": 1,
+                        "passed_count": 5,
+                        "failures": [],
+                    },
+                ),
+                (
+                    "rep-unrev",
+                    {
+                        "job_name": "rep-unrev-job",
+                        "build_number": 2,
+                        "failures": [
+                            {"test_name": "t1"},
+                            {"test_name": "t2"},
+                            {"test_name": "t3"},
+                        ],
+                    },
+                ),
+                (
+                    "rep-partial",
+                    {
+                        "job_name": "rep-partial-job",
+                        "build_number": 3,
+                        "failures": [
+                            {"test_name": "t1"},
+                            {"test_name": "t2"},
+                            {"test_name": "t3"},
+                        ],
+                    },
+                ),
+                (
+                    "rep-full",
+                    {
+                        "job_name": "rep-full-job",
+                        "build_number": 4,
+                        "failures": [{"test_name": "t1"}, {"test_name": "t2"}],
+                    },
+                ),
+            ]
+            for jid, payload in jobs:
+                await storage.save_result(
+                    job_id=jid,
+                    jenkins_url=f"https://jenkins.example.com/job/{payload['job_name']}/{payload['build_number']}/",
+                    status="completed",
+                    result=payload,
+                )
+                await storage.add_comment(
+                    job_id=jid,
+                    test_name="t1",
+                    comment=(
+                        f"GitHub Issue [GH-{payload['build_number']}]: "
+                        f"[Bug {jid}](https://github.com/org/repo/issues/{payload['build_number']})"
+                    ),
+                    username="creator",
+                )
+
+            async with storage._connect_db() as conn:
+                # Reviews: rep-partial (1/3), rep-full (2/2)
+                for jid, tname in (
+                    ("rep-partial", "t1"),
+                    ("rep-full", "t1"),
+                    ("rep-full", "t2"),
+                ):
+                    await conn.execute(
+                        "INSERT INTO failure_reviews (job_id, test_name, reviewed, username)"
+                        " VALUES (?, ?, 1, 'reviewer')",
+                        (jid, tname),
+                    )
+                # Failure history + classification override on every job so overrides query exercises filtering
+                for jid, payload in jobs:
+                    await conn.execute(
+                        "INSERT INTO failure_history"
+                        " (job_id, job_name, build_number, test_name, classification)"
+                        " VALUES (?, ?, ?, 't1', 'CODE ISSUE')",
+                        (jid, payload["job_name"], payload["build_number"]),
+                    )
+                    await conn.execute(
+                        "INSERT INTO test_classifications"
+                        " (test_name, job_name, classification, original_classification,"
+                        " created_by, job_id, visible)"
+                        " VALUES ('t1', '', 'PRODUCT BUG', 'CODE ISSUE', 'reviewer', ?, 1)",
+                        (jid,),
+                    )
+                await conn.commit()
+
+            expected_by_status = {
+                "partially_reviewed": {"rep-partial"},
+                "has_unreviewed": {"rep-unrev", "rep-partial"},
+                "fully_reviewed": {"rep-full"},
+                "not_reviewed": {"rep-unrev"},
+                "reviewed": {"rep-partial", "rep-full"},
+            }
+            # get_report_classification_overrides only counts reviewed tests (failure_reviews.reviewed = 1),
+            # so unreviewed-only jobs (rep-unrev) cannot appear in overrides details.
+            expected_overrides_by_status = {
+                "partially_reviewed": {"rep-partial"},
+                "has_unreviewed": {"rep-partial"},
+                "fully_reviewed": {"rep-full"},
+                "not_reviewed": set(),
+                "reviewed": {"rep-partial", "rep-full"},
+            }
+
+            for review_status, expected_ids in expected_by_status.items():
+                totals = await storage.get_report_totals(review_status=review_status)
+                assert {j["job_id"] for j in totals["jobs"]} == expected_ids, (
+                    "totals",
+                    review_status,
+                )
+                assert totals["total_jobs"] == len(expected_ids), review_status
+
+                overrides = await storage.get_report_classification_overrides(
+                    review_status=review_status
+                )
+                expected_override_ids = expected_overrides_by_status[review_status]
+                assert {
+                    d["job_id"] for d in overrides["details"]
+                } == expected_override_ids, ("overrides", review_status)
+                assert overrides["total"] == len(expected_override_ids), review_status
+
+                issues = await storage.get_report_issues_created(
+                    review_status=review_status
+                )
+                assert {i["job_id"] for i in issues["issues"]} == expected_ids, (
+                    "issues",
+                    review_status,
+                )
+                assert issues["total"] == len(expected_ids), review_status
+
 
 class TestReportOverrides:
     @pytest.mark.asyncio

@@ -2,13 +2,23 @@ import { describe, it, expect } from 'vitest'
 import {
   parseReviewStatus,
   REVIEW_STATUS_DESCRIPTIONS,
+  REVIEW_STATUS_LABELS,
   REVIEW_STATUS_OPTIONS,
 } from '@/lib/review-status'
 
 describe('DashboardReviewStatusFilter', () => {
-  describe('REVIEW_STATUS_DESCRIPTIONS', () => {
-    it('defines a non-empty description for every review status option', () => {
+  describe('REVIEW_STATUS_OPTIONS / LABELS / DESCRIPTIONS', () => {
+    it('defines all 6 options in triage-first order with labels and descriptions', () => {
+      expect(REVIEW_STATUS_OPTIONS).toEqual([
+        'all',
+        'has_unreviewed',
+        'not_reviewed',
+        'partially_reviewed',
+        'fully_reviewed',
+        'reviewed',
+      ])
       for (const opt of REVIEW_STATUS_OPTIONS) {
+        expect(REVIEW_STATUS_LABELS[opt]).toBeTruthy()
         expect(REVIEW_STATUS_DESCRIPTIONS[opt]).toBeTruthy()
       }
       expect(REVIEW_STATUS_DESCRIPTIONS.not_reviewed).toMatch(/0-failure/i)
@@ -27,17 +37,14 @@ describe('DashboardReviewStatusFilter', () => {
     it('returns "all" for unknown values', () => {
       expect(parseReviewStatus('bogus')).toBe('all')
       expect(parseReviewStatus('REVIEWED')).toBe('all')
+      expect(parseReviewStatus('unreviewed')).toBe('all')
       expect(parseReviewStatus('completed')).toBe('all')
       expect(parseReviewStatus('analyzed')).toBe('all')
       expect(parseReviewStatus('not_analyzed')).toBe('all')
     })
 
-    it('returns "reviewed" for "reviewed"', () => {
-      expect(parseReviewStatus('reviewed')).toBe('reviewed')
-    })
-
-    it('returns "not_reviewed" for "not_reviewed"', () => {
-      expect(parseReviewStatus('not_reviewed')).toBe('not_reviewed')
+    it.each(REVIEW_STATUS_OPTIONS)('returns %j for %j', (opt) => {
+      expect(parseReviewStatus(opt)).toBe(opt)
     })
   })
 })

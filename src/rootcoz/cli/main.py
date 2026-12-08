@@ -1004,6 +1004,13 @@ _EXCLUDE_TAG_OPTION = typer.Option(
 _SUBMITTED_BY_OPTION = typer.Option(
     [], "--submitted-by", help="Filter by submitter (can repeat, substring match)."
 )
+_REVIEW_STATUS_HELP = (
+    "Filter: all, reviewed (at least 1 saved review record), "
+    "not_reviewed (jobs with failures and no reviews yet; excludes 0-failure runs), "
+    "partially_reviewed (some, but not all, failures reviewed), "
+    "has_unreviewed (jobs with unreviewed failures remaining: not_reviewed + partially_reviewed), "
+    "fully_reviewed (all failures reviewed)."
+)
 
 
 @results_app.command("dashboard")
@@ -1015,10 +1022,7 @@ def dashboard(
     review_status: str = typer.Option(
         "all",
         "--review-status",
-        help=(
-            "Filter: all, reviewed (at least 1 saved review record), not_reviewed "
-            "(jobs with failures and no reviews yet; excludes 0-failure runs)."
-        ),
+        help=_REVIEW_STATUS_HELP,
     ),
     analysis_state: str = typer.Option(
         "",
@@ -6944,10 +6948,7 @@ _REPORT_EXCLUDE_TAGS_OPTION = typer.Option(
 _REPORT_REVIEW_STATUS_OPTION = typer.Option(
     "",
     "--review-status",
-    help=(
-        "Filter by review status: 'reviewed' (at least 1 saved review record) "
-        "or 'not_reviewed' (jobs with failures and no reviews yet; excludes 0-failure runs)."
-    ),
+    help=_REVIEW_STATUS_HELP,
 )
 _REPORT_SUBMITTED_BY_OPTION = typer.Option(
     [], "--submitted-by", help="Filter by submitter (can repeat, substring match)."

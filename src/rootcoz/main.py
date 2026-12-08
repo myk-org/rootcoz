@@ -23083,7 +23083,12 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
                 description=(
                     "Filter: all, reviewed (at least 1 saved review record), "
                     "not_reviewed (at least 1 failure and 0 reviewed failures; "
-                    "excludes zero-failure runs) (empty = all)"
+                    "excludes zero-failure runs), partially_reviewed (at least 1 "
+                    "failure with some, but not all, failures reviewed), "
+                    "has_unreviewed (at least 1 failure with unreviewed failures "
+                    "remaining; combines not_reviewed and partially_reviewed), "
+                    "fully_reviewed (at least 1 failure with all failures reviewed) "
+                    "(empty = all)"
                 )
             ),
         ] = "",

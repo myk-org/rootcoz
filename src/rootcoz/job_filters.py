@@ -78,7 +78,18 @@ VALID_ANALYSIS_STATES: frozenset[str] = frozenset(
     {ANALYSIS_STATE_SUBMITTED, ANALYSIS_STATE_ANALYZED}
 )
 VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
-    {"", "all", "reviewed", "not_reviewed"}
+    {
+        "",
+        "all",
+        "reviewed",
+        "not_reviewed",
+        "partially_reviewed",
+        "has_unreviewed",
+        "fully_reviewed",
+    }
+)
+_FAILURE_SCOPED_REVIEW_STATUSES: frozenset[str] = frozenset(
+    {"not_reviewed", "partially_reviewed", "has_unreviewed", "fully_reviewed"}
 )
 VALID_TEST_RESULTS: frozenset[str] = frozenset(
     {"", "all", "has_failures", "passed", "no_failures"}
@@ -157,10 +168,8 @@ def normalize_review_status(value: str | None) -> str:
     """Validate and normalize ``review_status`` (``""`` or ``"all"`` -> ``""``)."""
     cleaned = (value or "").strip()
     if cleaned not in VALID_REVIEW_STATUSES:
-        raise ValueError(
-            f"Invalid review_status '{cleaned}'. "
-            "Must be one of: all, not_reviewed, reviewed"
-        )
+        valid = ", ".join(sorted(v for v in VALID_REVIEW_STATUSES if v))
+        raise ValueError(f"Invalid review_status '{cleaned}'. Must be one of: {valid}")
     return "" if cleaned == "all" else cleaned
 
 
@@ -540,17 +549,71 @@ def build_status_predicate(
     return f"({' OR '.join(status_parts)})", params
 
 
+def _effective_failure_count_sql(results_alias: str) -> str:
+    """Return a SQL expression yielding total failure count across all 3 row classes.
+
+    Matches :func:`build_test_result_predicate` and ``storage.count_all_failures``:
+    - Inline TEXT JSON object: NULL-safe sum of top-level ``$.failures`` and
+      recursive ``failures`` arrays under ``$.child_job_analyses``.
+    - Pending legacy BLOB (``denorm_version < TEST_COUNTS_DENORM_VERSION``):
+      ``failure_history`` count (covers console/infra/child failures), falling
+      back to failed ``test_entries``, then ``failure_count``.
+    - Current-version non-TEXT BLOBs, NULL payloads, and non-object TEXT:
+      ``failure_count``.
+    """
+    a = _validate_sql_identifier(results_alias, allow_qualified=False)
+    v = TEST_COUNTS_DENORM_VERSION
+    rj = f"{a}.result_json"
+    text_obj = (
+        f"typeof({rj}) = 'text' AND json_valid({rj}) AND json_type({rj}) IS 'object'"
+    )
+    text_count = (
+        f"((CASE WHEN json_type({rj}, '$.failures') IS 'array'"
+        f" THEN json_array_length({rj}, '$.failures') ELSE 0 END)"
+        f" + (CASE WHEN json_type({rj}, '$.child_job_analyses') IS 'array'"
+        f" AND json_array_length({rj}, '$.child_job_analyses') > 0"
+        " THEN COALESCE("
+        f"(SELECT SUM(json_array_length(jt.value))"
+        f" FROM json_tree({rj}, '$.child_job_analyses') jt"
+        " WHERE jt.key = 'failures' AND jt.type = 'array'), 0)"
+        " ELSE 0 END))"
+    )
+    pending_blob = f"{a}.denorm_version < {v} AND typeof({rj}) = 'blob'"
+    pending_count = (
+        "COALESCE("
+        f"NULLIF((SELECT COUNT(*) FROM failure_history fh_rs WHERE fh_rs.job_id = {a}.job_id), 0), "
+        f"NULLIF((SELECT COUNT(*) FROM test_entries te_rs WHERE te_rs.job_id = {a}.job_id AND te_rs.status = 'failed'), 0), "
+        f"{a}.failure_count)"
+    )
+    return (
+        f"(CASE WHEN {text_obj} THEN {text_count}"
+        f" WHEN {pending_blob} THEN {pending_count}"
+        f" ELSE {a}.failure_count END)"
+    )
+
+
+def _reviewed_count_sql(job_id_col: str) -> str:
+    """Return a SQL scalar subquery counting reviewed failures for *job_id_col*."""
+    jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+    return (
+        f"(SELECT COUNT(*) FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1)"
+    )
+
+
 def build_review_status_predicate(
     review_status: str,
     *,
     job_id_col: str = "r.job_id",
     results_alias: str = "r",
 ) -> str:
-    """Compile review_status into an EXISTS / NOT EXISTS clause (or empty string).
+    """Compile review_status into a SQL predicate (or empty string).
 
-    ``not_reviewed`` requires at least one failure (via
-    :func:`build_test_result_predicate`) and zero reviewed failures so
-    zero-failure runs are excluded from the unreviewed queue.
+    ``reviewed`` matches any job with at least one saved review record (#136).
+    ``not_reviewed``, ``partially_reviewed``, ``has_unreviewed``, and
+    ``fully_reviewed`` require at least one failure (via
+    :func:`build_test_result_predicate`) so zero-failure runs are excluded
+    (#695, #746).
     """
     jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
     alias = _validate_sql_identifier(results_alias, allow_qualified=False)
@@ -566,6 +629,21 @@ def build_review_status_predicate(
             f"({has_failures} AND NOT EXISTS (SELECT 1 FROM failure_reviews fr_rs "
             f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1))"
         )
+    if normalized == "partially_reviewed":
+        has_failures = build_test_result_predicate("has_failures", results_alias=alias)
+        rev_cnt = _reviewed_count_sql(jid)
+        fail_cnt = _effective_failure_count_sql(alias)
+        return f"({has_failures} AND {rev_cnt} BETWEEN 1 AND ({fail_cnt}) - 1)"
+    if normalized == "has_unreviewed":
+        has_failures = build_test_result_predicate("has_failures", results_alias=alias)
+        rev_cnt = _reviewed_count_sql(jid)
+        fail_cnt = _effective_failure_count_sql(alias)
+        return f"({has_failures} AND {rev_cnt} < {fail_cnt})"
+    if normalized == "fully_reviewed":
+        has_failures = build_test_result_predicate("has_failures", results_alias=alias)
+        rev_cnt = _reviewed_count_sql(jid)
+        fail_cnt = _effective_failure_count_sql(alias)
+        return f"({has_failures} AND {rev_cnt} > 0 AND {rev_cnt} >= {fail_cnt})"
     return ""
 
 
@@ -792,7 +870,7 @@ def compile_job_filter_sql(
         or filters.submitters
         or filters.analysis_state
         or normalized_test_result
-        or normalized_review_status == "not_reviewed"
+        or normalized_review_status in _FAILURE_SCOPED_REVIEW_STATUSES
         or filters.search
     )
     needs_results_join = has_results_only_filters or (
@@ -884,9 +962,9 @@ def compile_job_filter_sql(
         conditions.append(analysis_clause)
         params.extend(analysis_params)
 
-    # review_clause for not_reviewed already embeds has_failures verbatim; skip the duplicate.
+    # review_clause for failure-scoped statuses already embeds has_failures verbatim; skip the duplicate.
     if not (
-        normalized_review_status == "not_reviewed"
+        normalized_review_status in _FAILURE_SCOPED_REVIEW_STATUSES
         and normalized_test_result == "has_failures"
     ):
         test_result_clause = build_test_result_predicate(

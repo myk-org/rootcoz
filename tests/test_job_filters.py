@@ -163,6 +163,33 @@ class TestFilterParsingAndAliases:
         with pytest.raises(ValueError, match="Invalid test_result"):
             job_filters.parse_job_filters_query(test_result="bogus")
 
+    def test_normalize_review_status(self) -> None:
+        assert job_filters.normalize_review_status(None) == ""
+        assert job_filters.normalize_review_status("") == ""
+        assert job_filters.normalize_review_status("  ") == ""
+        assert job_filters.normalize_review_status("all") == ""
+        assert job_filters.normalize_review_status(" all ") == ""
+        for val in (
+            "reviewed",
+            "not_reviewed",
+            "partially_reviewed",
+            "has_unreviewed",
+            "fully_reviewed",
+        ):
+            assert job_filters.normalize_review_status(val) == val
+            assert job_filters.normalize_review_status(f"  {val}  ") == val
+            assert (
+                job_filters.parse_job_filters_query(review_status=val).review_status
+                == val
+            )
+        with pytest.raises(ValueError) as exc_info:
+            job_filters.normalize_review_status("bogus")
+        assert str(exc_info.value) == (
+            "Invalid review_status 'bogus'. Must be one of: "
+            "all, fully_reviewed, has_unreviewed, not_reviewed, "
+            "partially_reviewed, reviewed"
+        )
+
     def test_normalize_test_result(self) -> None:
         assert job_filters.normalize_test_result(None) == ""
         assert job_filters.normalize_test_result("") == ""
@@ -570,6 +597,96 @@ class TestSQLPredicateCompilation:
         )
         assert all_compiled.results_join == ""
         assert all_compiled.conditions == []
+
+    def test_review_status_progress_predicates_join_promotion_and_dedup(self) -> None:
+        """Issue #746: SQL shape, identifier validation, join promotion, and has_failures dedup."""
+        expected_hf = job_filters.build_test_result_predicate(
+            "has_failures", results_alias="r_filter"
+        )
+        expected_rev = job_filters._reviewed_count_sql("tc.job_id")
+        expected_fail = job_filters._effective_failure_count_sql("r_filter")
+
+        assert job_filters.build_review_status_predicate(
+            "partially_reviewed", job_id_col="tc.job_id", results_alias="r_filter"
+        ) == (f"({expected_hf} AND {expected_rev} BETWEEN 1 AND ({expected_fail}) - 1)")
+        assert (
+            job_filters.build_review_status_predicate(
+                "has_unreviewed", job_id_col="tc.job_id", results_alias="r_filter"
+            )
+            == f"({expected_hf} AND {expected_rev} < {expected_fail})"
+        )
+        assert job_filters.build_review_status_predicate(
+            "fully_reviewed", job_id_col="tc.job_id", results_alias="r_filter"
+        ) == (
+            f"({expected_hf} AND {expected_rev} > 0 AND {expected_rev} >= {expected_fail})"
+        )
+
+        # Identifier validation on helper and new statuses
+        for bad_alias in ("", "1r", "r.sub", "r; DROP TABLE results", "r\n"):
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters._effective_failure_count_sql(bad_alias)
+            for status in ("partially_reviewed", "has_unreviewed", "fully_reviewed"):
+                with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                    job_filters.build_review_status_predicate(
+                        status, results_alias=bad_alias
+                    )
+
+        for status in ("partially_reviewed", "has_unreviewed", "fully_reviewed"):
+            expected_pred = job_filters.build_review_status_predicate(
+                status, job_id_col="tc.job_id", results_alias="r_filter"
+            )
+            # optional_inner promotes JOIN results
+            opt = job_filters.compile_job_filter_sql(
+                job_filters.JobFilters(review_status=status),
+                job_name_col="tc.job_name",
+                job_id_col="tc.job_id",
+                results_alias="r_filter",
+                results_join_col="tc.job_id",
+                results_join_mode="optional_inner",
+            )
+            assert (
+                "JOIN results r_filter ON r_filter.job_id = tc.job_id"
+                in opt.results_join
+            )
+            assert opt.conditions == [expected_pred]
+
+            # left_or_inner promotes LEFT JOIN -> inner JOIN
+            promoted = job_filters.compile_job_filter_sql(
+                job_filters.JobFilters(review_status=status),
+                job_name_col="r.job_name",
+                job_id_col="c.job_id",
+                results_alias="r",
+                results_join_col="c.job_id",
+                results_join_mode="left_or_inner",
+            )
+            assert promoted.results_join.strip().startswith("JOIN results r")
+
+            # Deduplication with test_result="has_failures" (including whitespace)
+            deduped = job_filters.compile_job_filter_sql(
+                job_filters.JobFilters(
+                    review_status=f"  {status}  ", test_result="  has_failures  "
+                ),
+                results_alias="r",
+            )
+            assert deduped.conditions == [
+                job_filters.build_review_status_predicate(
+                    status, job_id_col="r.job_id", results_alias="r"
+                )
+            ]
+
+            # NOT deduplicated with passed / no_failures
+            for tr in ("passed", "no_failures"):
+                combined = job_filters.compile_job_filter_sql(
+                    job_filters.JobFilters(review_status=status, test_result=tr),
+                    results_alias="r",
+                )
+                assert len(combined.conditions) == 2
+                assert combined.conditions == [
+                    job_filters.build_review_status_predicate(
+                        status, job_id_col="r.job_id", results_alias="r"
+                    ),
+                    job_filters.build_test_result_predicate(tr, results_alias="r"),
+                ]
 
 
 # ─── HTTP + DB Parity Tests across Dashboard, Reports, and Presets ──────────
@@ -2501,3 +2618,506 @@ class TestReviewStatusNotReviewed:
                 "MULTI-INDEX OR" in page_joined
                 or "SCAN r USING INDEX idx_results_created_at" in page_joined
             ), ctx_page
+
+
+class TestReviewStatusProgressFilters:
+    """Issue #746: partially_reviewed, has_unreviewed, and fully_reviewed across all row classes."""
+
+    def test_review_status_progress_e2e_all_row_classes_and_count_parity(
+        self, temp_db_path: Path
+    ) -> None:
+        from rootcoz.config import clear_db_settings_cache, clear_settings_cache
+
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "ADMIN_KEY": _ADMIN_KEY,
+            "ROOTCOZ_ENCRYPTION_KEY": "test-encryption-key-for-hmac",  # pragma: allowlist secret
+            "SECURE_COOKIES": "false",
+            "DB_PATH": str(temp_db_path),
+            "REQUIRE_APPROVAL": "false",
+        }
+
+        pad = "x" * 2048
+        v3_payloads: dict[str, dict[str, Any]] = {
+            "v3-zero-fail": {
+                "job_name": "job-v3-zero",
+                "build_number": 1,
+                "passed_count": 5,
+                "failures": [],
+                "pad": pad,
+            },
+            "v3-zero-fail-stray-rev": {
+                "job_name": "job-v3-zero-stray",
+                "build_number": 2,
+                "passed_count": 4,
+                "failures": [],
+                "pad": pad,
+            },
+            "v3-fail3-rev0": {
+                "job_name": "job-v3-f3-r0",
+                "build_number": 3,
+                "failures": [
+                    {"test_name": "t1"},
+                    {"test_name": "t2"},
+                    {"test_name": "t3"},
+                ],
+                "pad": pad,
+            },
+            "v3-fail3-rev1": {
+                "job_name": "job-v3-f3-r1",
+                "build_number": 4,
+                "failures": [
+                    {"test_name": "t1"},
+                    {"test_name": "t2"},
+                    {"test_name": "t3"},
+                ],
+                "pad": pad,
+            },
+            "v3-fail3-rev2": {
+                "job_name": "job-v3-f3-r2",
+                "build_number": 5,
+                "failures": [
+                    {"test_name": "t1"},
+                    {"test_name": "t2"},
+                    {"test_name": "t3"},
+                ],
+                "pad": pad,
+            },
+            "v3-fail3-rev3": {
+                "job_name": "job-v3-f3-r3",
+                "build_number": 6,
+                "failures": [
+                    {"test_name": "t1"},
+                    {"test_name": "t2"},
+                    {"test_name": "t3"},
+                ],
+                "pad": pad,
+            },
+            "v3-fail2-over-rev3": {
+                "job_name": "job-v3-over",
+                "build_number": 7,
+                "failures": [{"test_name": "t1"}, {"test_name": "t2"}],
+                "pad": pad,
+            },
+            "v3-fail1-rev1": {
+                "job_name": "job-v3-f1-r1",
+                "build_number": 8,
+                "failures": [{"test_name": "t1"}],
+                "pad": pad,
+            },
+            "v3-fail1-unmarked": {
+                "job_name": "job-v3-f1-unmarked",
+                "build_number": 9,
+                "failures": [{"test_name": "t1"}],
+                "pad": pad,
+            },
+        }
+        v2_blob_payloads: dict[str, dict[str, Any]] = {
+            "v2-blob-fh-console-partial": {
+                "job_name": "job-v2-fh-partial",
+                "build_number": 10,
+                "failures": [
+                    {"test_name": "t_test"},
+                    {"test_name": "console_err"},
+                ],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-1",
+                        "failures": [{"test_name": "child_fail"}],
+                    }
+                ],
+                "pad": pad,
+            },
+            "v2-blob-fh-full": {
+                "job_name": "job-v2-fh-full",
+                "build_number": 11,
+                "failures": [{"test_name": "t1"}, {"test_name": "console_err"}],
+                "pad": pad,
+            },
+            "v2-blob-te-only-partial": {
+                "job_name": "job-v2-te-partial",
+                "build_number": 12,
+                "analysis_state": "submitted",
+                "failures": [{"test_name": "t1"}, {"test_name": "t2"}],
+                "pad": pad,
+            },
+            "v2-blob-te-only-full": {
+                "job_name": "job-v2-te-full",
+                "build_number": 13,
+                "analysis_state": "submitted",
+                "failures": [{"test_name": "t1"}, {"test_name": "t2"}],
+                "pad": pad,
+            },
+        }
+        text_payloads: dict[str, dict[str, Any]] = {
+            "text-top-partial": {
+                "job_name": "job-text-top",
+                "build_number": 14,
+                "failures": [
+                    {"test_name": "t1"},
+                    {"test_name": "t2"},
+                    {"test_name": "t3"},
+                ],
+            },
+            # Missing $.failures key completely — guards NULL-safe sum
+            "text-child-only-missing-top-partial": {
+                "job_name": "job-text-child-only",
+                "build_number": 15,
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-a",
+                        "failures": [{"test_name": "c1"}, {"test_name": "c2"}],
+                    }
+                ],
+            },
+            "text-nested-failed-children-partial": {
+                "job_name": "job-text-nested-partial",
+                "build_number": 16,
+                "failures": [{"test_name": "top1"}],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-b",
+                        "failures": [],
+                        "failed_children": [
+                            {
+                                "job_name": "grandchild-b",
+                                "failures": [
+                                    {"test_name": "gc1"},
+                                    {"test_name": "gc2"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            "text-nested-failed-children-full": {
+                "job_name": "job-text-nested-full",
+                "build_number": 17,
+                "failures": [{"test_name": "top1"}],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-c",
+                        "failures": [],
+                        "failed_children": [
+                            {
+                                "job_name": "grandchild-c",
+                                "failures": [
+                                    {"test_name": "gc1"},
+                                    {"test_name": "gc2"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        all_payloads: dict[str, dict[str, Any]] = {
+            **v3_payloads,
+            **v2_blob_payloads,
+            **text_payloads,
+        }
+
+        async def _seed() -> dict[str, int]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                for jid, payload in v3_payloads.items():
+                    await storage.save_result(jid, status="completed", result=payload)
+
+                async with storage._connect_db() as db:
+                    # Verify v3 rows are stored as compressed BLOBs
+                    for jid in v3_payloads:
+                        row = await (
+                            await db.execute(
+                                "SELECT typeof(result_json) AS t, denorm_version FROM results WHERE job_id = ?",
+                                (jid,),
+                            )
+                        ).fetchone()
+                        assert row["t"] == "blob", jid
+                        assert row["denorm_version"] == storage._RESULTS_DENORM_VERSION
+
+                    # Pending legacy v2 BLOBs with stale failure_count=0
+                    for jid, payload in v2_blob_payloads.items():
+                        blob = storage._encode_result_text(json.dumps(payload))
+                        assert isinstance(blob, bytes)
+                        await db.execute(
+                            "INSERT INTO results (job_id, job_name, status, result_json,"
+                            " failure_count, passed_count, denorm_version)"
+                            " VALUES (?, ?, 'completed', ?, 0, 0, 2)",
+                            (jid, payload["job_name"], blob),
+                        )
+
+                    # v2-blob-fh-console-partial: 3 failure_history rows (incl. console+child) vs only 1 failed test_entry
+                    for tname, cjob in (
+                        ("t_test", ""),
+                        ("console_err", ""),
+                        ("child_fail", "child-1"),
+                    ):
+                        await db.execute(
+                            "INSERT INTO failure_history"
+                            " (job_id, job_name, build_number, test_name, child_job_name, child_build_number)"
+                            " VALUES ('v2-blob-fh-console-partial', 'job-v2-fh-partial', 10, ?, ?, 0)",
+                            (tname, cjob),
+                        )
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('v2-blob-fh-console-partial', 't_test', 'failed')"
+                    )
+
+                    # v2-blob-fh-full: 2 failure_history rows
+                    for tname in ("t1", "console_err"):
+                        await db.execute(
+                            "INSERT INTO failure_history"
+                            " (job_id, job_name, build_number, test_name)"
+                            " VALUES ('v2-blob-fh-full', 'job-v2-fh-full', 11, ?)",
+                            (tname,),
+                        )
+
+                    # v2-blob-te-only-partial & full: ingest-only runs (no failure_history, only test_entries)
+                    for jid in ("v2-blob-te-only-partial", "v2-blob-te-only-full"):
+                        for tname in ("t1", "t2"):
+                            await db.execute(
+                                "INSERT INTO test_entries (job_id, test_name, status)"
+                                " VALUES (?, ?, 'failed')",
+                                (jid, tname),
+                            )
+
+                    # Inline TEXT rows with stale failure_count=0 to prove JSON expression is evaluated
+                    for jid, payload in text_payloads.items():
+                        await db.execute(
+                            "INSERT INTO results (job_id, job_name, status, result_json,"
+                            " failure_count, passed_count, denorm_version)"
+                            " VALUES (?, ?, 'completed', ?, 0, 0, 2)",
+                            (jid, payload["job_name"], json.dumps(payload)),
+                        )
+
+                    # Seed failure_reviews
+                    reviews: list[tuple[str, str, int]] = [
+                        ("v3-zero-fail-stray-rev", "stray", 1),
+                        ("v3-fail3-rev1", "t1", 1),
+                        ("v3-fail3-rev2", "t1", 1),
+                        ("v3-fail3-rev2", "t2", 1),
+                        ("v3-fail3-rev3", "t1", 1),
+                        ("v3-fail3-rev3", "t2", 1),
+                        ("v3-fail3-rev3", "t3", 1),
+                        ("v3-fail2-over-rev3", "t1", 1),
+                        ("v3-fail2-over-rev3", "t2", 1),
+                        ("v3-fail2-over-rev3", "t3_extra", 1),
+                        ("v3-fail1-rev1", "t1", 1),
+                        ("v3-fail1-unmarked", "t1", 0),
+                        ("v2-blob-fh-console-partial", "t_test", 1),
+                        ("v2-blob-fh-full", "t1", 1),
+                        ("v2-blob-fh-full", "console_err", 1),
+                        ("v2-blob-te-only-partial", "t1", 1),
+                        ("v2-blob-te-only-full", "t1", 1),
+                        ("v2-blob-te-only-full", "t2", 1),
+                        ("text-top-partial", "t1", 1),
+                        ("text-child-only-missing-top-partial", "c1", 1),
+                        ("text-nested-failed-children-partial", "top1", 1),
+                        ("text-nested-failed-children-partial", "gc1", 1),
+                        ("text-nested-failed-children-full", "top1", 1),
+                        ("text-nested-failed-children-full", "gc1", 1),
+                        ("text-nested-failed-children-full", "gc2", 1),
+                    ]
+                    for jid, tname, rev in reviews:
+                        await db.execute(
+                            "INSERT INTO failure_reviews (job_id, test_name, reviewed, username)"
+                            " VALUES (?, ?, ?, 'reviewer')",
+                            (jid, tname, rev),
+                        )
+                    await db.commit()
+
+                    # Parity check: SQL _effective_failure_count_sql == storage.count_all_failures()
+                    fail_expr = job_filters._effective_failure_count_sql("r")
+                    rows = await (
+                        await db.execute(
+                            f"SELECT r.job_id, {fail_expr} AS fc FROM results r"
+                        )
+                    ).fetchall()
+                    return {row["job_id"]: row["fc"] for row in rows}
+
+        with (
+            patch.object(storage, "DB_PATH", temp_db_path),
+            patch.dict(os.environ, env, clear=True),
+        ):
+            clear_settings_cache()
+            clear_db_settings_cache()
+            from rootcoz.main import app
+
+            with TestClient(app, headers=_ADMIN_HEADERS) as client:
+                sql_counts = asyncio.run(_seed())
+
+                # Exact parity with storage.count_all_failures() across all 17 rows
+                for jid, payload in all_payloads.items():
+                    assert sql_counts[jid] == storage.count_all_failures(payload), jid
+
+                expected_not_reviewed = {
+                    "v3-fail3-rev0",
+                    "v3-fail1-unmarked",
+                }
+                expected_partially_reviewed = {
+                    "v3-fail3-rev1",
+                    "v3-fail3-rev2",
+                    "v2-blob-fh-console-partial",
+                    "v2-blob-te-only-partial",
+                    "text-top-partial",
+                    "text-child-only-missing-top-partial",
+                    "text-nested-failed-children-partial",
+                }
+                expected_has_unreviewed = (
+                    expected_not_reviewed | expected_partially_reviewed
+                )
+                expected_fully_reviewed = {
+                    "v3-fail3-rev3",
+                    "v3-fail2-over-rev3",
+                    "v3-fail1-rev1",
+                    "v2-blob-fh-full",
+                    "v2-blob-te-only-full",
+                    "text-nested-failed-children-full",
+                }
+                # #136 backward compatibility: reviewed = any job with >= 1 review record
+                expected_reviewed = (
+                    expected_partially_reviewed
+                    | expected_fully_reviewed
+                    | {"v3-zero-fail-stray-rev"}
+                )
+
+                for status_val, expected_ids in (
+                    ("all", set(all_payloads)),
+                    ("reviewed", expected_reviewed),
+                    ("not_reviewed", expected_not_reviewed),
+                    ("partially_reviewed", expected_partially_reviewed),
+                    ("has_unreviewed", expected_has_unreviewed),
+                    ("fully_reviewed", expected_fully_reviewed),
+                ):
+                    resp = client.get(
+                        "/api/dashboard/filtered",
+                        params={"review_status": status_val},
+                    )
+                    assert resp.status_code == 200, (status_val, resp.text)
+                    got_ids = {j["job_id"] for j in resp.json()["jobs"]}
+                    assert got_ids == expected_ids, status_val
+                    assert resp.json()["total"] == len(expected_ids), status_val
+
+                # Partition invariants: not_reviewed, partially_reviewed, fully_reviewed are disjoint
+                assert not (expected_not_reviewed & expected_partially_reviewed)
+                assert not (expected_not_reviewed & expected_fully_reviewed)
+                assert not (expected_partially_reviewed & expected_fully_reviewed)
+
+                # Invalid review_status -> 400
+                bad = client.get(
+                    "/api/dashboard/filtered",
+                    params={"review_status": "bogus"},
+                )
+                assert bad.status_code == 400
+
+        clear_settings_cache()
+        clear_db_settings_cache()
+
+    def test_review_status_progress_query_plans(self, temp_db_path: Path) -> None:
+        """EXPLAIN QUERY PLAN confirms MULTI-INDEX OR pre- and post-ANALYZE for new review statuses."""
+
+        async def _check_plans() -> dict[tuple[str, str, str], list[str]]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                blob_payload = storage._encode_result_text(
+                    json.dumps({"job_name": "j", "failures": [], "pad": "x" * 2048})
+                )
+                assert isinstance(blob_payload, bytes)
+                async with storage._connect_db() as db:
+                    # Selective failing distribution: 8% failing (40/500)
+                    for idx in range(500):
+                        fc = 3 if idx % 12 == 0 else 0
+                        pc = 0 if fc else 5
+                        await db.execute(
+                            "INSERT INTO results"
+                            " (job_id, status, result_json, failure_count,"
+                            " passed_count, denorm_version)"
+                            " VALUES (?, 'completed', ?, ?, ?, ?)",
+                            (
+                                f"rs-plan-job-{idx}",
+                                blob_payload,
+                                fc,
+                                pc,
+                                storage._RESULTS_DENORM_VERSION,
+                            ),
+                        )
+                        if fc:
+                            rev_n = (idx // 12) % 4  # 0, 1, 2, 3 reviews
+                            for r_i in range(rev_n):
+                                await db.execute(
+                                    "INSERT INTO failure_reviews"
+                                    " (job_id, test_name, reviewed, username)"
+                                    " VALUES (?, ?, 1, 'rev')",
+                                    (f"rs-plan-job-{idx}", f"test_f_{r_i}"),
+                                )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('rs-plan-text-0', 'completed',"
+                        ' \'{"failures": [{"test_name": "t1"}, {"test_name": "t2"}]}\', 2, 0, ?)',
+                        (storage._RESULTS_DENORM_VERSION,),
+                    )
+                    await db.execute(
+                        "INSERT INTO results"
+                        " (job_id, status, result_json, failure_count,"
+                        " passed_count, denorm_version)"
+                        " VALUES ('rs-plan-pending-blob-0', 'completed', ?, 0, 0, 2)",
+                        (blob_payload,),
+                    )
+                    await db.commit()
+
+                    statuses = (
+                        "partially_reviewed",
+                        "has_unreviewed",
+                        "fully_reviewed",
+                    )
+                    plans: dict[tuple[str, str, str], list[str]] = {}
+                    for stage in ("pre_analyze", "post_analyze"):
+                        if stage == "post_analyze":
+                            await db.execute("ANALYZE")
+                        for status in statuses:
+                            pred = job_filters.build_review_status_predicate(status)
+                            for qkind, sql in (
+                                (
+                                    "count",
+                                    f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM results r WHERE {pred}",
+                                ),
+                                (
+                                    "page",
+                                    f"EXPLAIN QUERY PLAN SELECT r.job_id FROM results r WHERE {pred} ORDER BY r.created_at DESC LIMIT 50",
+                                ),
+                            ):
+                                rows = await (await db.execute(sql)).fetchall()
+                                plans[(stage, status, qkind)] = [
+                                    row["detail"] for row in rows
+                                ]
+                    return plans
+
+        plans = asyncio.run(_check_plans())
+        for stage in ("pre_analyze", "post_analyze"):
+            for status in ("partially_reviewed", "has_unreviewed", "fully_reviewed"):
+                count_lines = plans[(stage, status, "count")]
+                count_joined = "\n".join(count_lines)
+                ctx_count = (stage, status, "count", count_joined)
+                assert not any(line.strip() == "SCAN r" for line in count_lines), (
+                    ctx_count
+                )
+                assert "MULTI-INDEX OR" in count_joined, ctx_count
+                assert "idx_results_test_counts" in count_joined, ctx_count
+                assert "idx_results_denorm_pending_v3" in count_joined, ctx_count
+                assert "idx_results_text_payload" in count_joined, ctx_count
+                assert "sqlite_autoindex_failure_reviews_1" in count_joined, ctx_count
+
+                page_lines = plans[(stage, status, "page")]
+                page_joined = "\n".join(page_lines)
+                ctx_page = (stage, status, "page", page_joined)
+                assert not any(line.strip() == "SCAN r" for line in page_lines), (
+                    ctx_page
+                )
+                assert "sqlite_autoindex_failure_reviews_1" in page_joined, ctx_page
+                assert (
+                    "MULTI-INDEX OR" in page_joined
+                    or "SCAN r USING INDEX idx_results_created_at" in page_joined
+                ), ctx_page
