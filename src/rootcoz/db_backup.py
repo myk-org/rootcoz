@@ -84,6 +84,9 @@ class DatabaseBackupArtifact:
     _take_archive_fd: Callable[[], int | None] | None = field(
         default=None, repr=False, compare=False
     )
+    _take_dir_fd: Callable[[], int | None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def open_archive_stream(self) -> BinaryIO:
         """Return a binary read stream for the staged archive.
@@ -112,8 +115,14 @@ class DatabaseBackupArtifact:
             if fd is not None:
                 with contextlib.suppress(OSError):
                     os.close(fd)
+        dir_fd = self._take_dir_fd() if self._take_dir_fd is not None else None
+        if self._take_dir_fd is not None and dir_fd is None:
+            return
         _cleanup_staging_dir(
-            self.work_dir, self._release_lock, expected_dir_id=self._dir_id
+            self.work_dir,
+            self._release_lock,
+            expected_dir_id=self._dir_id,
+            dir_fd=dir_fd,
         )
 
 
@@ -331,6 +340,25 @@ def _matches_dir_identity(
     )
 
 
+def _is_private_owned_dir(st_info: os.stat_result, euid: int) -> bool:
+    """Return True if *st_info* is a directory owned by *euid* with no group/other perms."""
+    return (
+        stat.S_ISDIR(st_info.st_mode)
+        and st_info.st_uid == euid
+        and (st_info.st_mode & 0o077) == 0
+    )
+
+
+def _is_private_owned_lock_file(st_info: os.stat_result, euid: int) -> bool:
+    """Return True if *st_info* is a private single-link regular file owned by *euid*."""
+    return (
+        stat.S_ISREG(st_info.st_mode)
+        and st_info.st_uid == euid
+        and (st_info.st_mode & 0o077) == 0
+        and st_info.st_nlink == 1
+    )
+
+
 def _seed_snapshot_fd(snap_init_fd: int) -> tuple[int, int]:
     """Seed *snap_init_fd* with a minimal 1-page SQLite image holding two random header secrets."""
     app_id = secrets.randbelow(0x7FFF_FFFE) + 1
@@ -393,17 +421,19 @@ def _cleanup_opened_staging_dir(
     release_lock: Callable[[], None] | None,
     *,
     dir_fd: int,
-    parent_fd: int,
+    parent_fd: int | None,
     entry_name: str,
     expected_dir_id: tuple[int, int],
 ) -> DeleteResult:
-    """Remove payloads via open *dir_fd*, release lock, unlink markers, and rmdir.
+    """Clear payloads and lock markers inside *dir_fd*, release lock, and rmdir.
 
     Caller retains ownership of *dir_fd* and *parent_fd*. Releasing the lock
     before unlinking lock marker files avoids NFS ``.nfs*`` silly-rename files
     that would keep *work_dir* non-empty during ``rmdir``. If any payload entry
     fails to delete, lock marker(s) remain intact so ``reclaim_abandoned_backups``
-    can retry cleanup on a later startup.
+    can retry cleanup on a later startup. When *parent_fd* is ``None``, the
+    parent-side entry check and ``rmdir`` are skipped and the skipped ``rmdir``
+    is recorded in ``DeleteResult.failed``.
     """
     try:
         payload = clear_dir_fd(
@@ -461,41 +491,44 @@ def _cleanup_opened_staging_dir(
             nbytes += marker_st.st_size
 
     if failed == 0:
-        try:
-            cur_st = os.lstat(entry_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            cur_st = None
-        except OSError as exc:
+        if parent_fd is None:
             failed += 1
-            cur_st = None
-            logger.warning(
-                "Failed to verify staging directory %s before rmdir: %s",
-                work_dir,
-                exc,
-            )
-
-        if failed == 0 and cur_st is not None:
-            if not _matches_dir_identity(cur_st, expected_dir_id):
+        else:
+            try:
+                cur_st = os.lstat(entry_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                cur_st = None
+            except OSError as exc:
                 failed += 1
+                cur_st = None
                 logger.warning(
-                    "Staging directory %s identity changed before rmdir; "
-                    "refusing to remove swapped entry",
+                    "Failed to verify staging directory %s before rmdir: %s",
                     work_dir,
+                    exc,
                 )
-            else:
-                try:
-                    os.rmdir(entry_name, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
+
+            if failed == 0 and cur_st is not None:
+                if not _matches_dir_identity(cur_st, expected_dir_id):
                     failed += 1
                     logger.warning(
-                        "Failed to remove staging directory %s: %s",
+                        "Staging directory %s identity changed before rmdir; "
+                        "refusing to remove swapped entry",
                         work_dir,
-                        exc,
                     )
                 else:
-                    entries += 1
+                    try:
+                        os.rmdir(entry_name, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        failed += 1
+                        logger.warning(
+                            "Failed to remove staging directory %s: %s",
+                            work_dir,
+                            exc,
+                        )
+                    else:
+                        entries += 1
 
     return DeleteResult(nbytes=nbytes, entries=entries, failed=failed)
 
@@ -505,23 +538,43 @@ def _cleanup_staging_dir(
     release_lock: Callable[[], None] | None,
     *,
     expected_dir_id: tuple[int, int] | None = None,
+    dir_fd: int | None = None,
 ) -> DeleteResult:
-    """Open *work_dir* and its parent safely, verify identity, and clean up."""
+    """Open *work_dir* and its parent safely, verify identity, and clean up.
+
+    If *dir_fd* is provided, this function takes ownership and always closes it.
+    """
     parent_fd: int | None = None
-    dir_fd: int | None = None
     delegated = False
     try:
+        if dir_fd is None:
+            try:
+                parent_fd = os.open(work_dir.parent, DIR_OPEN_FLAGS)
+                dir_fd = os.open(work_dir.name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return DeleteResult(0, 0)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to open staging directory %s for cleanup: %s",
+                    work_dir,
+                    exc,
+                )
+                return DeleteResult(0, 0, failed=1)
+
         try:
-            parent_fd = os.open(work_dir.parent, DIR_OPEN_FLAGS)
-            dir_fd = os.open(work_dir.name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
             st = os.fstat(dir_fd)
-        except FileNotFoundError:
-            return DeleteResult(0, 0)
         except OSError as exc:
             logger.warning(
-                "Failed to open staging directory %s for cleanup: %s",
+                "Failed to stat staging directory %s for cleanup: %s",
                 work_dir,
                 exc,
+            )
+            return DeleteResult(0, 0, failed=1)
+
+        if not stat.S_ISDIR(st.st_mode):
+            logger.warning(
+                "Staging path %s is not a directory; refusing to clean up",
+                work_dir,
             )
             return DeleteResult(0, 0, failed=1)
 
@@ -533,6 +586,19 @@ def _cleanup_staging_dir(
                 work_dir,
             )
             return DeleteResult(0, 0, failed=1)
+
+        if parent_fd is None:
+            try:
+                parent_fd = os.open(work_dir.parent, DIR_OPEN_FLAGS)
+            except OSError as exc:
+                log = logger.debug if exc.errno == errno.ENOENT else logger.warning
+                log(
+                    "Failed to open parent directory %s for staging cleanup "
+                    "(skipping rmdir, clearing payloads via pinned fd): %s",
+                    work_dir.parent,
+                    exc,
+                )
+                parent_fd = None
 
         delegated = True
         return _cleanup_opened_staging_dir(
@@ -570,9 +636,12 @@ def _reclaim_staging_entry(
 
     close_lock: Callable[[], None] | None = None
     try:
+        euid = os.geteuid()
         try:
             st = os.fstat(entry_fd)
         except OSError:
+            return (False, False)
+        if not _is_private_owned_dir(st, euid):
             return (False, False)
         if older_than is not None and st.st_mtime >= older_than:
             return (False, False)
@@ -580,7 +649,7 @@ def _reclaim_staging_entry(
             pre_lock_st = os.lstat(_STAGING_LOCK_FILENAME, dir_fd=entry_fd)
         except OSError:
             return (False, False)
-        if not stat.S_ISREG(pre_lock_st.st_mode):
+        if not _is_private_owned_lock_file(pre_lock_st, euid):
             return (False, False)
         try:
             lock_fd = os.open(_STAGING_LOCK_FILENAME, _LOCK_OPEN_FLAGS, dir_fd=entry_fd)
@@ -591,7 +660,7 @@ def _reclaim_staging_entry(
             lock_st = os.fstat(lock_fd)
         except OSError:
             return (False, False)
-        if not stat.S_ISREG(lock_st.st_mode):
+        if not _is_private_owned_lock_file(lock_st, euid):
             return (False, False)
         try:
             _flock_ex_nb(lock_fd)
@@ -608,7 +677,7 @@ def _reclaim_staging_entry(
         except OSError:
             return (False, False)
         if not (
-            stat.S_ISREG(post_lock_st.st_mode)
+            _is_private_owned_lock_file(post_lock_st, euid)
             and (post_lock_st.st_dev, post_lock_st.st_ino)
             == (lock_st.st_dev, lock_st.st_ino)
         ):
@@ -618,7 +687,10 @@ def _reclaim_staging_entry(
             cur_st = os.lstat(entry_name, dir_fd=root_fd)
         except OSError:
             return (False, False)
-        if not _matches_dir_identity(cur_st, expected_dir_id):
+        if not (
+            _matches_dir_identity(cur_st, expected_dir_id)
+            and _is_private_owned_dir(cur_st, euid)
+        ):
             return (False, False)
         if older_than is not None and cur_st.st_mtime >= older_than:
             return (False, False)
@@ -645,14 +717,15 @@ def reclaim_abandoned_backups(
 ) -> tuple[int, int]:
     """Sweep leftover ``db-backup-*`` staging directories left by crashed processes.
 
-    Only non-symlink directories whose name starts with ``db-backup-`` under
-    non-symlink root directories, containing an unlocked non-symlink regular
-    staging lock marker file, are removed. Directories missing the marker
-    (e.g. operator-created folders) or currently locked by an active worker are
-    skipped without counting toward *seen*. When *older_than* is given,
-    directories modified at or after that epoch timestamp are skipped. Returns
-    ``(reclaimed, seen)``: the number of directories fully removed and the
-    number of eligible directories attempted.
+    Only service-owned, private (no group/other permissions) non-symlink
+    directories whose name starts with ``db-backup-`` under non-symlink root
+    directories, containing an unlocked service-owned private single-link
+    regular staging lock marker file, are removed. Directories missing the
+    marker (e.g. operator-created folders) or currently locked by an active
+    worker are skipped without counting toward *seen*. When *older_than* is
+    given, directories modified at or after that epoch timestamp are skipped.
+    Returns ``(reclaimed, seen)``: the number of directories fully removed and
+    the number of eligible directories attempted.
     """
     seen_root_ids: set[tuple[int, int]] = set()
     reclaimed = 0
@@ -776,6 +849,7 @@ def create_compressed_db_backup(
             dir_fd=work_dir_fd,
         )
         release_lock = _make_fd_closer(lock_fd)
+        os.fchmod(lock_fd, 0o600)
         _flock_ex_nb(lock_fd)
         os.rename(
             _STAGING_LOCK_INIT_FILENAME,
@@ -1056,6 +1130,7 @@ def create_compressed_db_backup(
             duration_seconds,
         )
         take_archive_fd = _make_fd_taker(archive_read_fd)
+        take_dir_fd = _make_fd_taker(work_dir_fd)
         artifact = DatabaseBackupArtifact(
             work_dir=work_dir,
             archive_path=archive_path,
@@ -1067,20 +1142,28 @@ def create_compressed_db_backup(
             _release_lock=release_lock,
             _dir_id=work_dir_id,
             _take_archive_fd=take_archive_fd,
+            _take_dir_fd=take_dir_fd,
         )
         archive_read_fd = None
+        work_dir_fd = None
         return artifact
     except BaseException as exc:
         if archive_read_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(archive_read_fd)
             archive_read_fd = None
-        if work_dir_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(work_dir_fd)
-            work_dir_fd = None
+        cleanup_dir_fd = work_dir_fd
+        work_dir_fd = None
         if work_dir_id is not None:
-            _cleanup_staging_dir(work_dir, release_lock, expected_dir_id=work_dir_id)
+            _cleanup_staging_dir(
+                work_dir,
+                release_lock,
+                expected_dir_id=work_dir_id,
+                dir_fd=cleanup_dir_fd,
+            )
+        elif cleanup_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(cleanup_dir_fd)
         if _is_disk_full_error(exc) and not isinstance(exc, BackupStorageError):
             raise BackupStorageError(
                 f"Disk space exhausted during database backup: {exc}"

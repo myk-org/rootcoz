@@ -242,10 +242,14 @@ def _write_stream_atomic_dir_fd(
     payload_created = False
     published = False
     try:
-        # Omit O_NOFOLLOW so symlinked parent dirs (e.g. /tmp -> /private/tmp) work.
+        # Use O_PATH (Linux) / O_SEARCH (when available) so search-only drop-off
+        # directories work without read permission, while omitting O_NOFOLLOW so
+        # symlinked parent dirs (e.g. /tmp -> /private/tmp) work.
         parent_fd = os.open(
             parent_dir,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
+            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0),
         )
         _validate_dest_in_parent(parent_fd, dest_name, path)
         for _ in range(32):

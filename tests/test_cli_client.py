@@ -2664,3 +2664,40 @@ class TestRootCozClientDbBackup:
         assert "owner mismatch" in exc_info.value.detail.lower()
         assert not dest.exists()
         assert list(tmp_path.rglob("payload.part")) == []
+
+    def test_download_db_backup_succeeds_in_dropoff_dir_without_read_permission(
+        self, tmp_path
+    ):
+        if not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")) or os.geteuid() == 0:
+            pytest.skip("Requires O_PATH or O_SEARCH and non-root effective UID")
+
+        payload = b"\x28\xb5\x2f\xfd" + b"dropoff-backup-payload" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/zstd",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        dropoff = tmp_path / "dropoff"
+        dropoff.mkdir(mode=0o700)
+        os.chmod(dropoff, 0o300)
+        try:
+            with pytest.raises(PermissionError):
+                os.listdir(dropoff)
+
+            client = _make_client(handler)
+            written = client.admin_download_db_backup(str(dropoff / "backup.db.zst"))
+            os.chmod(dropoff, 0o700)
+
+            assert written == len(payload)
+            assert (dropoff / "backup.db.zst").read_bytes() == payload
+            assert list(dropoff.glob(".rootcoz-dl-*")) == []
+        finally:
+            os.chmod(dropoff, 0o700)
