@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="1" failures="1" skipped="0" tests="3" time="18.740" timestamp="2026-02-01T10:00:31.120000+00:00" hostname="e2e-tests">
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_create_storage_pool[fast-tier]" time="13.023">
+      <failure message="failed on setup with &quot;packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'&quot;">cluster_version = get_cluster_version(admin_client)
+utilities/versioning.py:114: in get_cluster_version
+    return Version(version_str)
+packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'</failure>
+    </testcase>
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_attach_network_policy[fast-tier]" time="4.512">
+      <error message="(403) Reason: Forbidden">kubernetes.client.exceptions.ApiException: (403) Reason: Forbidden
+networkpolicies.networking.k8s.io "netpol-sync" is forbidden</error>
+    </testcase>
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_validate_cluster_health[fast-tier]" time="1.205" />
+  </testsuite>
+</testsuites>

@@ -1,0 +1,12 @@
+Started by user ci-bot
+[Pipeline] Start of Pipeline
+[Pipeline] stage
+[Pipeline] { (Trigger Child Verification)
+[Pipeline] build (Building demo-app-child)
+Scheduling project: demo-app-child
+Starting building: demo-app-child #3
+Build demo-app-child #3 completed: FAILURE
+[Pipeline] }
+[Pipeline] End of Pipeline
+ERROR: Downstream job demo-app-child #3 failed
+Finished: FAILURE

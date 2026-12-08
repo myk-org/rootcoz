@@ -1,0 +1,7 @@
+{
+  "providers": [
+    {"provider": "anthropic", "supportsSessionApiKey": true},
+    {"provider": "google", "supportsSessionApiKey": true},
+    {"provider": "openai", "supportsSessionApiKey": true}
+  ]
+}

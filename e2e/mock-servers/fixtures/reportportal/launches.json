@@ -1,0 +1,12 @@
+[
+  {
+    "id": 41,
+    "uuid": "00000000-0000-0000-0000-000000000041",
+    "name": "demo-app-e2e-failed #5",
+    "number": 5,
+    "description": "https://jenkins.example.invalid/job/demo-app-e2e-failed/5/",
+    "status": "FAILED",
+    "startTime": "2026-02-01T10:00:00.000Z",
+    "endTime": "2026-02-01T10:24:06.000Z"
+  }
+]

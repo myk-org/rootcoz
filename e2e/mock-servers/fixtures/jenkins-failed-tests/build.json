@@ -1,0 +1,16 @@
+{
+  "_class": "org.jenkinsci.plugins.workflow.job.WorkflowRun",
+  "artifacts": [
+    {
+      "fileName": "test-results.xml",
+      "relativePath": "test-results.xml"
+    }
+  ],
+  "building": false,
+  "displayName": "#5",
+  "duration": 29220,
+  "fullDisplayName": "demo-app-e2e-failed #5",
+  "number": 5,
+  "result": "FAILURE",
+  "timestamp": 1769940002886
+}

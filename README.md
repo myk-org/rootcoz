@@ -306,6 +306,20 @@ uvx --with tox-uv tox
 
 See the [development guide](https://myk-org.github.io/rootcoz/development-and-testing.html) for full setup.
 
+### End-to-End Testing with Mock Servers
+
+Run real API, CLI, and browser E2E tests against all external integrations without external network side effects. One command brings up an isolated RootCoz container for the current worktree plus the shared `rootcoz-mock-servers` container:
+
+```bash
+./e2e/run.sh up --detach
+./e2e/run.sh check
+./e2e/run.sh down --all
+```
+
+Ephemeral ports and an `E2E_ADMIN_KEY` are written to `/tmp/rootcoz-e2e/<container>.env` (mode 600), never into the repository. The shared mock servers can also be driven on their own with `./e2e/mock-servers/run.sh up|check|test|down`.
+
+An E2E agent skill is shipped at `e2e/skills/SKILL.md` — symlink `e2e/skills` into your coding harness's skills directory (for example `ln -s "$PWD/e2e/skills" ~/.pi/agent/skills/rootcoz-e2e`) to use it directly. See [Run End-to-End Tests with Mock Servers](https://myk-org.github.io/rootcoz/run-e2e-tests-with-mock-servers.html) for full details.
+
 ## License
 
 MIT

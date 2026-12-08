@@ -1,0 +1,7 @@
+2026-02-01T10:00:31Z [e2e-tests] Running pytest -q --junitxml=/logs/artifacts/junit_01.xml
+2026-02-01T10:00:44Z FAILED tests/test_storage_sync.py::TestStorageSync::test_create_storage_pool[fast-tier]
+2026-02-01T10:00:44Z   packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'
+2026-02-01T10:00:49Z ERROR tests/test_storage_sync.py::TestStorageSync::test_attach_network_policy[fast-tier]
+2026-02-01T10:00:49Z   kubernetes.client.exceptions.ApiException: (403) Reason: Forbidden
+2026-02-01T10:00:52Z PASSED tests/test_storage_sync.py::TestStorageSync::test_validate_cluster_health[fast-tier]
+2026-02-01T10:00:52Z [e2e-tests] 1 failed, 1 passed, 1 error in 21.0s

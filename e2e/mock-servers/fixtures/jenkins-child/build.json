@@ -1,0 +1,16 @@
+{
+  "_class": "org.jenkinsci.plugins.workflow.job.WorkflowRun",
+  "artifacts": [
+    {
+      "fileName": "test-results.xml",
+      "relativePath": "test-results.xml"
+    }
+  ],
+  "building": false,
+  "displayName": "#3",
+  "duration": 18450,
+  "fullDisplayName": "demo-app-child #3",
+  "number": 3,
+  "result": "FAILURE",
+  "timestamp": 1770012015000
+}

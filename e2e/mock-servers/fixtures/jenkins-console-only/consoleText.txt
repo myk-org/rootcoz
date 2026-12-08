@@ -1,0 +1,19 @@
+Started by user ci-bot
+[Pipeline] Start of Pipeline
+[Pipeline] node
+Running on ci-worker-03 in /workspace/demo-app-console-only
+[Pipeline] stage
+[Pipeline] { (Bootstrap Environment)
++ ./scripts/provision-cluster.sh --profile=release-gate
+[bootstrap] Waiting for control plane readiness at https://cluster-03.example.invalid:6443
+[bootstrap] Control plane healthy after 18s
+[bootstrap] Pulling container image registry.example.invalid/demo/app-bundle:v1.2.0
+Error: unable to pull image "registry.example.invalid/demo/app-bundle:v1.2.0": manifest unknown
+[bootstrap] Retry 1/3 failed (exit code 125)
+[bootstrap] Retry 2/3 failed (exit code 125)
+[bootstrap] Retry 3/3 failed (exit code 125)
+FATAL: bootstrap stage failed before test execution; no JUnit report generated.
+[Pipeline] }
+[Pipeline] End of Pipeline
+ERROR: script returned exit code 125
+Finished: FAILURE

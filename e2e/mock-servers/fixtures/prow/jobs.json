@@ -1,0 +1,11 @@
+[
+  {
+    "type": "presubmit",
+    "name": "e2e-prow",
+    "job": "pull-ci-acme-org-demo-repo-main-e2e-prow",
+    "repo": "acme-org/demo-repo",
+    "branches": ["main"],
+    "state": "failure",
+    "url": "https://prow.example.invalid/view/gs/rootcoz-e2e-prow/pr-logs/pull/acme-org_demo-repo/411/pull-ci-acme-org-demo-repo-main-e2e-prow/1876543210987654321"
+  }
+]

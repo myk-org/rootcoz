@@ -1,0 +1,34 @@
+# Reusable compose overlay to attach any RootCoz stack to the single shared
+# rootcoz-mock-servers container:
+#
+#   MOCK_SERVERS_RUN_ID=e2e-my-run docker compose \
+#     -f docker-compose.yaml \
+#     -f e2e/mock-servers/docker-compose.overlay.yaml up -d
+#
+# Mounts ONLY the public cert + CA bundle volume (read-only); private key.pem never
+# enters the shared volume.
+services:
+  rootcoz:
+    environment:
+      SSL_CERT_FILE: /etc/rootcoz-mock-servers/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /etc/rootcoz-mock-servers/ca-bundle.crt
+      NODE_EXTRA_CA_CERTS: /etc/rootcoz-mock-servers/ca-bundle.crt
+      GIT_SSL_CAINFO: /etc/rootcoz-mock-servers/ca-bundle.crt
+      KRB5_CONFIG: /etc/rootcoz-mock-servers/krb5/krb5.conf
+      JENKINS_URL: https://rootcoz-mock-servers:9911/jenkins
+      JENKINS_USER: e2e
+      JENKINS_PASSWORD: ${MOCK_SERVERS_RUN_ID:-e2e-no-run}
+      JENKINS_SSL_VERIFY: "true"
+      MOCK_SERVERS_RUN_ID: ${MOCK_SERVERS_RUN_ID:-e2e-no-run}
+    volumes:
+      - rootcoz-mock-servers-tls:/etc/rootcoz-mock-servers:ro
+    networks:
+      - rootcoz-mock-servers-net
+
+volumes:
+  rootcoz-mock-servers-tls:
+    external: true
+
+networks:
+  rootcoz-mock-servers-net:
+    external: true
