@@ -59,7 +59,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Fields marked `after login: yes (restart)` are settable in Server Settings but only take effect after a server restart. `DB_PATH` and `DEBUG` remain env-only (`PUT /api/admin/settings` rejects them — they are process bootstrap with no Settings field). `ADMIN_KEY` is env-only too: it has a Settings field for read-only display, but every write path (`PUT`, persist, reset) rejects it — it is a server-only bootstrap secret, never settable at runtime.
 
-3. **Jenkins category.**
+3. **Jenkins settings (CI Sources tab, Jenkins section).**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -229,7 +229,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    The audit trail also records the events an operator needs to explain a job or an account after the fact, each as its own id: `analysis.rerun` (target `job`, details `provider`, `model`, `trigger`, and `previous_classification` when the job already had a classified failure), `auth.logout`, `comment.delete` (target `comment`, details `job_id`), and `user.tracker_token_set` / `user.tracker_token_delete` (details name the tracker — `jira` or `github` — never the token). Comment edits are not audited because no comment-edit endpoint exists, and there is no session-revocation endpoint to audit: sessions end by logging out, rotating a key, or deleting the account, and each of those is recorded.
 
-10. **Prow category.**
+10. **Prow settings (CI Sources tab, Prow section).**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -381,13 +381,13 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 
 | Env var | Setting key | Category | Runtime / Restart |
 | --- | --- | --- | --- |
-| `JENKINS_URL` | `jenkins_url` | Jenkins | runtime |
-| `JENKINS_USER` | `jenkins_user` | Jenkins | runtime (sensitive) |
-| `JENKINS_PASSWORD` | `jenkins_password` | Jenkins | runtime (sensitive) |
-| `JENKINS_SSL_VERIFY` | `jenkins_ssl_verify` | Jenkins | runtime |
-| `JENKINS_TIMEOUT` | `jenkins_timeout` | Jenkins | runtime |
-| `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `jenkins_artifacts_max_size_mb` | Jenkins | runtime |
-| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | Jenkins | runtime |
+| `JENKINS_URL` | `jenkins_url` | CI Sources | runtime |
+| `JENKINS_USER` | `jenkins_user` | CI Sources | runtime (sensitive) |
+| `JENKINS_PASSWORD` | `jenkins_password` | CI Sources | runtime (sensitive) |
+| `JENKINS_SSL_VERIFY` | `jenkins_ssl_verify` | CI Sources | runtime |
+| `JENKINS_TIMEOUT` | `jenkins_timeout` | CI Sources | runtime |
+| `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `jenkins_artifacts_max_size_mb` | CI Sources | runtime |
+| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | Analysis | runtime |
 | `AI_PROVIDER` | `ai_provider` | AI | runtime |
 | `AI_MODEL` | `ai_model` | AI | runtime |
 | `AI_CALL_TIMEOUT` | `ai_call_timeout` | AI | runtime |
@@ -467,11 +467,11 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `AUDIT_AUTH_FAILURE_MAX_PER_MINUTE` | `audit_auth_failure_max_per_minute` | Auth & Security | runtime |
 | `LOGIN_LOCKOUT_ENABLED` | `login_lockout_enabled` | Auth & Security | runtime |
 | `LOGIN_LOCKOUT_THRESHOLD` | `login_lockout_threshold` | Auth & Security | runtime |
-| `PROW_URL` | `prow_url` | Prow | runtime |
-| `GCS_BUCKET` | `gcs_bucket` | Prow | runtime |
-| `PROW_ARTIFACTS_MAX_SIZE_MB` | `prow_artifacts_max_size_mb` | Prow | runtime |
-| `PROW_ARTIFACT_MAX_FILE_SIZE_MB` | `prow_artifact_max_file_size_mb` | Prow | runtime |
-| `PROW_ARTIFACTS_MAX_OBJECTS` | `prow_artifacts_max_objects` | Prow | runtime |
+| `PROW_URL` | `prow_url` | CI Sources | runtime |
+| `GCS_BUCKET` | `gcs_bucket` | CI Sources | runtime |
+| `PROW_ARTIFACTS_MAX_SIZE_MB` | `prow_artifacts_max_size_mb` | CI Sources | runtime |
+| `PROW_ARTIFACT_MAX_FILE_SIZE_MB` | `prow_artifact_max_file_size_mb` | CI Sources | runtime |
+| `PROW_ARTIFACTS_MAX_OBJECTS` | `prow_artifacts_max_objects` | CI Sources | runtime |
 | `PUBLIC_BASE_URL` | `public_base_url` | Server | runtime |
 | `ADDITIONAL_REPOS` | `additional_repos` | Server | runtime |
 | `MAX_CONCURRENT_REPO_CLONES` | `max_concurrent_repo_clones` | Server | runtime |
@@ -482,10 +482,10 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `MAX_WORKSPACE_GRAPH_MB` | `max_workspace_graph_mb` | Repos & workspace | runtime |
 | `GRAFT_BUILD_TIMEOUT_SECONDS` | `graft_build_timeout_seconds` | Repos & workspace | runtime |
 | `MAX_CONCURRENT_GRAFT_BUILDS` | `max_concurrent_graft_builds` | Repos & workspace | runtime |
-| `WAIT_FOR_COMPLETION` | `wait_for_completion` | Server | runtime |
-| `POLL_INTERVAL_MINUTES` | `poll_interval_minutes` | Server | runtime |
-| `MAX_WAIT_MINUTES` | `max_wait_minutes` | Server | runtime |
-| `METADATA_RULES_FILE` | `metadata_rules_file` | Server | restart |
+| `WAIT_FOR_COMPLETION` | `wait_for_completion` | CI Sources | runtime |
+| `POLL_INTERVAL_MINUTES` | `poll_interval_minutes` | CI Sources | runtime |
+| `MAX_WAIT_MINUTES` | `max_wait_minutes` | CI Sources | runtime |
+| `METADATA_RULES_FILE` | `metadata_rules_file` | Dashboard | restart |
 | `TAG_FACETS` | `tag_facets` | Analysis | live |
 | `LOG_LEVEL` | `log_level` | Server | restart |
 | `LOG_MAX_BYTES` | `log_max_bytes` | Server | runtime |

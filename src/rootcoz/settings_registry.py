@@ -455,9 +455,10 @@ def _jira_visible(modes: list[str]) -> dict[str, Any]:
     return {"key": "jira_auth_mode", "in": modes}
 
 
-# Purpose-based category layout (#585): deployment-level first, then the two CI
-# sources adjacent and before what consumes their artifacts, then analysis/output,
-# then the operator-facing categories. Every Settings field lives here ONCE.
+# Purpose-based category layout (#585, #749): deployment-level and dashboard
+# first, then unified CI sources (Jenkins + Prow sections) before what consumes
+# their artifacts, then analysis/output, then the operator-facing categories.
+# Every Settings field lives here ONCE.
 _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "Server",
@@ -477,43 +478,102 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         ),
     ),
     (
-        "Jenkins",
+        "Dashboard",
         (
-            SettingSpec("jenkins_url"),
-            SettingSpec("jenkins_user", sensitive=True),
-            SettingSpec("jenkins_password", sensitive=True),
-            SettingSpec("jenkins_ssl_verify"),
-            SettingSpec("jenkins_timeout"),
-            SettingSpec("jenkins_artifacts_max_size_mb"),
+            SettingSpec(
+                "metadata_rules_file",
+                defaults_hidden=True,
+                restart_required=True,
+            ),
+        ),
+    ),
+    (
+        "CI Sources",
+        (
+            # Jenkins section (non-collapsible)
+            SettingSpec(
+                "jenkins_url",
+                section="jenkins",
+                section_label="Jenkins",
+            ),
+            SettingSpec(
+                "jenkins_user",
+                sensitive=True,
+                section="jenkins",
+                section_label="Jenkins",
+            ),
+            SettingSpec(
+                "jenkins_password",
+                sensitive=True,
+                section="jenkins",
+                section_label="Jenkins",
+            ),
+            SettingSpec(
+                "jenkins_ssl_verify",
+                section="jenkins",
+                section_label="Jenkins",
+            ),
+            SettingSpec(
+                "jenkins_timeout",
+                section="jenkins",
+                section_label="Jenkins",
+            ),
+            SettingSpec(
+                "jenkins_artifacts_max_size_mb",
+                section="jenkins",
+                section_label="Jenkins",
+            ),
             # Jenkins-only polling, beside the settings it polls with.
-            SettingSpec("wait_for_completion"),
-            SettingSpec("poll_interval_minutes"),
+            SettingSpec(
+                "wait_for_completion",
+                section="jenkins",
+                section_label="Jenkins",
+            ),
+            SettingSpec(
+                "poll_interval_minutes",
+                section="jenkins",
+                section_label="Jenkins",
+            ),
             SettingSpec(
                 "max_wait_minutes",
+                section="jenkins",
+                section_label="Jenkins",
                 value_traps={
                     "0": (
                         "0 means wait forever — the build is polled until it finishes."
                     )
                 },
             ),
-        ),
-    ),
-    (
-        "Prow",
-        (
+            # Prow section (non-collapsible)
             SettingSpec(
                 "prow_url",
                 label_override="Prow Deck URL",
+                section="prow",
+                section_label="Prow",
                 pre_validate_model=True,
             ),
             SettingSpec(
                 "gcs_bucket",
                 label_override="GCS bucket",
+                section="prow",
+                section_label="Prow",
                 pre_validate_model=True,
             ),
-            SettingSpec("prow_artifacts_max_size_mb"),
-            SettingSpec("prow_artifact_max_file_size_mb"),
-            SettingSpec("prow_artifacts_max_objects"),
+            SettingSpec(
+                "prow_artifacts_max_size_mb",
+                section="prow",
+                section_label="Prow",
+            ),
+            SettingSpec(
+                "prow_artifact_max_file_size_mb",
+                section="prow",
+                section_label="Prow",
+            ),
+            SettingSpec(
+                "prow_artifacts_max_objects",
+                section="prow",
+                section_label="Prow",
+            ),
         ),
     ),
     (
@@ -544,11 +604,6 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "max_concurrent_analyses",
                 label_override="Max concurrent analyses",
-            ),
-            SettingSpec(
-                "metadata_rules_file",
-                defaults_hidden=True,
-                restart_required=True,
             ),
             SettingSpec("tag_facets", label_override="Tag facets"),
             # The only setting BOTH sources read (jenkins_source, prow_source).

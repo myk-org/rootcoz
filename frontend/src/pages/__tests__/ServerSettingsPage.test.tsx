@@ -97,7 +97,7 @@ interface TestSetting {
 }
 
 const FIXTURE_CATEGORY_ORDER = [
-  'Server', 'Jenkins', 'Prow', 'Analysis', 'Jira', 'GitHub issues',
+  'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
   'Report Portal', 'Datadog', 'Auth & Security', 'Notifications',
   'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
 ]
@@ -162,12 +162,13 @@ const JIRA_MODES: Record<string, string[]> = {
 const baseSettings = (): TestSetting[] => [
   mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
   mk('wait_for_completion', 'Server', 'true', { type: 'boolean' }),
+  mk('metadata_rules_file', 'Dashboard', '', { restart_required: true }),
   mk('ai_provider', 'Analysis', 'gemini'),
   mk('ai_model', 'Analysis', 'gemini-2.5-pro'),
   mk('active_server_providers', 'Analysis', '', { options: ['gemini', 'openai', 'vertex-claude'] }),
-  mk('jenkins_url', 'Jenkins', 'https://jenkins.example.com'),
-  mk('jenkins_user', 'Jenkins', 'bot'),
-  mk('jenkins_password', 'Jenkins', 'secret', { sensitive: true }),
+  mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', { section: 'jenkins', section_label: 'Jenkins' }),
+  mk('jenkins_user', 'CI Sources', 'bot', { section: 'jenkins', section_label: 'Jenkins' }),
+  mk('jenkins_password', 'CI Sources', 'secret', { sensitive: true, section: 'jenkins', section_label: 'Jenkins' }),
   // Jira — jira_auth_mode (managed by the auth method selector), the five
   // shared settings, and each method's own credential/URL/SSL fields.
   mk('jira_auth_mode', 'Jira', ''),
@@ -192,7 +193,7 @@ const baseSettings = (): TestSetting[] => [
   mk('reportportal_url', 'Report Portal', 'https://rp.example.com'),
   mk('datadog_api_key', 'Datadog', '', { sensitive: true }),
   mk('enable_datadog', 'Datadog', 'false', { type: 'boolean' }),
-  mk('prow_url', 'Prow', 'https://prow.example.com'),
+  mk('prow_url', 'CI Sources', 'https://prow.example.com', { section: 'prow', section_label: 'Prow' }),
   mk('admin_key', 'Auth & Security', 'key', { sensitive: true }),
   mk('vapid_public_key', 'Notifications', 'vk'),
 ].map(s => JIRA_MODES[s.key]
@@ -227,6 +228,7 @@ function renderRouted(entry = '/admin/settings') {
  * row text (E2E-F27), so `screen.getByText('JIRA_PAT')` is no longer the way.
  */
 const row = (key: string) => document.querySelector(`[data-setting-key="${key}"]`) as HTMLElement | null
+const section = (id: string) => document.querySelector(`[data-setting-section="${id}"]`) as HTMLElement | null
 const shown = (key: string) => row(key) !== null
 const waitForRow = (key: string) => waitFor(() => expect(shown(key)).toBe(true))
 
@@ -281,7 +283,7 @@ describe('ServerSettingsPage tabs and search', () => {
     // The fixture's categories, in the shipped order (the full 14-tab strip is
     // asserted against the backend taxonomy in the #585 E2E block below).
     expect(tabs.map((t) => t.textContent)).toEqual([
-      'Server', 'Jenkins', 'Prow', 'Analysis', 'Jira', 'GitHub issues',
+      'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
       'Report Portal', 'Datadog', 'Auth & Security', 'Notifications',
     ])
 
@@ -357,7 +359,10 @@ describe('ServerSettingsPage tabs and search', () => {
         type: 'integer',
         description: 'How many days of audit events to keep on this server.',
       }),
-      mk('jenkins_url', 'Jenkins', 'https://jenkins.example.com'),
+      mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', {
+        section: 'jenkins',
+        section_label: 'Jenkins',
+      }),
     ] as never)
     renderPage()
     await waitForRow('jenkins_url')
@@ -408,10 +413,10 @@ describe('ServerSettingsPage tabs and search', () => {
     expect(shown('public_base_url')).toBe(false)
 
     // Manual tab switch updates both URL and localStorage
-    fireEvent.click(screen.getByRole('tab', { name: 'Prow' }))
-    await waitForRow('prow_url')
-    expect(router.state.location.search).toBe('?tab=Prow')
-    expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Prow')
+    fireEvent.click(screen.getByRole('tab', { name: 'Dashboard' }))
+    await waitForRow('metadata_rules_file')
+    expect(router.state.location.search).toBe('?tab=Dashboard')
+    expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Dashboard')
 
     // Switching explicitly to Server writes ?tab=Server so shared links beat recipient localStorage
     fireEvent.click(screen.getByRole('tab', { name: 'Server' }))
@@ -454,7 +459,7 @@ describe('ServerSettingsPage tabs and search', () => {
     expect(params.get('search')).toBeNull()
 
     // Clicking another tab before HIGHLIGHT_MS expires must NOT yank the admin back
-    fireEvent.click(screen.getByRole('tab', { name: 'Prow' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForRow('prow_url')
     expect(shown('admin_key')).toBe(false)
   })
@@ -464,23 +469,23 @@ describe('ServerSettingsPage tabs and search', () => {
     testIntegration.mockImplementationOnce(
       () => new Promise((r) => { resolveTest = r }),
     )
-    const { router } = renderRouted('/admin/settings?tab=Jenkins')
+    const { router } = renderRouted('/admin/settings?tab=CI+Sources')
     await waitForRow('jenkins_url')
 
-    fireEvent.click(screen.getByRole('button', { name: /Test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
 
     // Navigate away and back via router history while test is still in flight
     await act(async () => {
-      await router.navigate('/admin/settings?tab=Prow')
+      await router.navigate('/admin/settings?tab=Jira')
     })
-    await waitForRow('prow_url')
+    await waitForRow('jira_project_key')
     await act(async () => {
       await router.navigate(-1)
     })
     await waitForRow('jenkins_url')
 
     // Button must be immediately re-enabled so the returning admin can retry
-    expect(screen.getByRole('button', { name: /Test connection/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
 
     // Late test result from before navigation must be dropped
     await act(async () => {
@@ -814,7 +819,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     await openJiraTab()
     expect(get).toHaveBeenCalledTimes(1)
 
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
     await screen.findByRole('status') // success banner
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2)) // silent metadata refetch
 
@@ -846,7 +851,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
       () => new Promise<TestSetting[]>((r) => { resolveStale = r }),
     )
 
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
     await screen.findByRole('status') // success banner
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2)) // stale fetch in flight
 
@@ -966,26 +971,178 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     } as never)
     await openJiraTab()
 
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
     const banner = await screen.findByRole('status')
     expect(banner).toHaveTextContent('Connection failed')
     expect(banner).toHaveTextContent('No Jira auth method selected — choose one in Server Settings')
   })
+
+  it('supersedes an in-flight Jira test when switching auth methods so the new method is always tested', async () => {
+    mockJiraModeSettings('basic', '')
+    const resolvers: Array<(v: { ok: boolean; message: string }) => void> = []
+    testIntegration.mockImplementation(
+      () => new Promise((r) => { resolvers.push(r) }) as never,
+    )
+    await openJiraTab()
+
+    // Start a manual Jira probe for the old method (basic) and leave it in flight
+    const jiraBtn = screen.getByRole('button', { name: 'Test connection (Jira)' })
+    fireEvent.click(jiraBtn)
+    expect(testIntegration).toHaveBeenCalledTimes(1)
+    expect(jiraBtn).toBeDisabled()
+    expect(jiraBtn).toHaveAccessibleName('Testing… (Jira)')
+
+    // Switch to PAT while the first probe is still in flight — must force a fresh probe
+    chooseJiraMethod('PAT (Bearer)')
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { jira_auth_mode: 'pat' } }),
+    )
+    await waitFor(() => expect(testIntegration).toHaveBeenCalledTimes(2))
+    expect(testIntegration).toHaveBeenLastCalledWith('jira')
+
+    // Case 1: New probe (PAT) resolves first, stale probe (basic) resolves later and is ignored
+    const getCallsAfterSwitch = get.mock.calls.length
+    await act(async () => {
+      resolvers[1]({ ok: false, message: 'PAT token missing' })
+    })
+    expect(screen.getByRole('status')).toHaveTextContent('PAT token missing')
+    expect(jiraBtn).toBeEnabled()
+    expect(jiraBtn).toHaveAccessibleName('Test connection (Jira)')
+
+    await act(async () => {
+      resolvers[0]({ ok: true, message: 'Stale basic verified' })
+    })
+    expect(screen.getByRole('status')).toHaveTextContent('PAT token missing')
+    expect(screen.queryByText('Stale basic verified')).toBeNull()
+    // Any successful Jira probe still refreshes authoritative server settings
+    // so jira_verified_method never stays stale, even while the stale banner is ignored.
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(getCallsAfterSwitch + 1))
+
+    // Case 2: Stale probe resolves BEFORE the forced new probe — spinner stays active until new probe finishes
+    fireEvent.click(jiraBtn)
+    expect(testIntegration).toHaveBeenCalledTimes(3)
+    chooseJiraMethod('Atlassian service account token (ATST, Bearer)')
+    await waitFor(() => expect(testIntegration).toHaveBeenCalledTimes(4))
+
+    await act(async () => {
+      resolvers[2]({ ok: false, message: 'Stale PAT error' })
+    })
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(jiraBtn).toBeDisabled()
+
+    await act(async () => {
+      resolvers[3]({ ok: true, message: 'ATST verified' })
+    })
+    expect(screen.getByRole('status')).toHaveTextContent('ATST verified')
+    expect(jiraBtn).toBeEnabled()
+  })
+
+  it('refreshes jira_verified_method even after switching tabs or retrying a Jira probe, while ignoring stale banners', async () => {
+    const jira = mockJiraModeSettings('basic', '')
+    const resolvers: Array<(v: { ok: boolean; message: string }) => void> = []
+    testIntegration.mockImplementation(
+      () => new Promise((r) => { resolvers.push(r) }) as never,
+    )
+    await openJiraTab()
+    expect(get).toHaveBeenCalledTimes(1)
+
+    // Start Jira probe, then switch to CI Sources while it is still in flight
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
+    expect(testIntegration).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+
+    // Backend persists jira_verified_method and the in-flight probe resolves ok
+    jira.setVerified('basic')
+    await act(async () => {
+      resolvers[0]({ ok: true, message: 'Jira verified while away' })
+    })
+    // Banner stays discarded on CI Sources, but metadata still refetched
+    expect(screen.queryByRole('status')).toBeNull()
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2))
+
+    // Returning to Jira shows no stale banner, and switching away asks for confirmation
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    await waitForRow('jira_project_key')
+    expect(screen.queryByRole('status')).toBeNull()
+
+    chooseJiraMethod('PAT (Bearer)')
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog).toHaveTextContent('Switch from Email + API token to PAT (Bearer)?')
+    expect(put).not.toHaveBeenCalled()
+
+    // Confirm switching to PAT (unverified while jira_verified_method is still 'basic');
+    // this auto-starts a Jira probe (resolvers[1]).
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Switch' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { jira_auth_mode: 'pat' } }),
+    )
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(testIntegration).toHaveBeenCalledTimes(2))
+
+    // Tab round-trip + retry starts a newer probe (resolvers[2]) that supersedes resolvers[1]
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    await waitForRow('jira_project_key')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
+    expect(testIntegration).toHaveBeenCalledTimes(3)
+
+    // Superseded probe succeeds on the server (persisting jira_verified_method='pat'):
+    // its stale banner stays ignored, but settings still refresh so verification isn't missed.
+    jira.setVerified('pat')
+    await act(async () => {
+      resolvers[1]({ ok: true, message: 'Superseded Jira ok' })
+    })
+    expect(screen.queryByRole('status')).toBeNull()
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(4))
+
+    // Newer retry probe fails: banner shows the latest failure without clearing verification
+    await act(async () => {
+      resolvers[2]({ ok: false, message: 'Latest Jira failed' })
+    })
+    expect(screen.getByRole('status')).toHaveTextContent('Latest Jira failed')
+    expect(get).toHaveBeenCalledTimes(4)
+
+    // Disabling Jira must now open the confirmation dialog because PAT was verified server-side
+    const putCallsBeforeDisable = put.mock.calls.length
+    chooseJiraMethod('None — Jira disabled')
+    const disableDialog = await screen.findByRole('alertdialog')
+    expect(disableDialog).toHaveTextContent('PAT (Bearer)')
+    expect(put).toHaveBeenCalledTimes(putCallsBeforeDisable)
+  })
 })
 
 describe('ServerSettingsPage test connection buttons', () => {
-  it('renders test buttons only for the six integrable categories', async () => {
+  it('renders test buttons for the four category-level integrations and the Jenkins/Prow sections under CI Sources', async () => {
     renderPage()
     await waitForRow('public_base_url')
 
-    for (const tab of ['Jenkins', 'Jira', 'GitHub issues', 'Report Portal', 'Datadog', 'Prow']) {
+    for (const tab of ['Jira', 'GitHub issues', 'Report Portal', 'Datadog']) {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
-      expect(await screen.findByRole('button', { name: /test connection/i })).toBeInTheDocument()
+      const btn = await screen.findByRole('button', { name: `Test connection (${tab})` })
+      expect(btn).toBeInTheDocument()
+      expect(btn).toHaveTextContent('Test connection')
+      // WCAG 2.5.3 Label in Name: accessible name must begin with the visible label verbatim
+      expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
     }
-    for (const tab of ['Server', 'Analysis', 'Auth & Security', 'Notifications']) {
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    // Uniquely addressable by accessible name without scoping to a section container
+    const jenkinsBtn = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
+    const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
+    expect(jenkinsBtn).toHaveTextContent('Test connection')
+    expect(prowBtn).toHaveTextContent('Test connection')
+    expect(jenkinsBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
+    expect(prowBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
+    expect(section('jenkins')!).toContainElement(jenkinsBtn)
+    expect(section('prow')!).toContainElement(prowBtn)
+
+    for (const tab of ['Server', 'Dashboard', 'Analysis', 'Auth & Security', 'Notifications']) {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
       await waitFor(() =>
-        expect(screen.queryByRole('button', { name: /test connection/i })).toBeNull(),
+        expect(screen.queryByRole('button', { name: /^Test connection \(.+\)$/ })).toBeNull(),
       )
     }
   })
@@ -998,10 +1155,11 @@ describe('ServerSettingsPage test connection buttons', () => {
     } as never)
 
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Jenkins' }))
-    fireEvent.click(await screen.findByRole('button', { name: /test connection/i }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
 
-    const banner = await screen.findByRole('status')
+    const banner = await within(section('jenkins')!).findByRole('status')
     expect(banner).toHaveTextContent('Connection successful')
     expect(banner).toHaveTextContent('Jenkins reachable')
     expect(banner).toHaveTextContent('jenkins.example.com')
@@ -1017,7 +1175,7 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'Jira' }))
-    fireEvent.click(await screen.findByRole('button', { name: /test connection/i }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Test connection (Jira)' }))
 
     const banner = await screen.findByRole('status')
     expect(banner).toHaveTextContent('Connection failed')
@@ -1026,41 +1184,136 @@ describe('ServerSettingsPage test connection buttons', () => {
   })
 
   it('does not re-show a test banner that resolves after a tab change', async () => {
-    let resolveTest!: (value: { ok: boolean; message: string }) => void
-    testIntegration.mockReturnValueOnce(
+    let resolveJenkins!: (value: { ok: boolean; message: string }) => void
+    let resolveProw!: (value: { ok: boolean; message: string }) => void
+    testIntegration.mockImplementation((integration) => {
+      if (integration === 'jenkins') {
+        return new Promise((r) => { resolveJenkins = r }) as never
+      }
+      return new Promise((r) => { resolveProw = r }) as never
+    })
+
+    renderPage()
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Prow)' }))
+
+    // Switch tabs while both tests are still in flight
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    await act(async () => {
+      resolveJenkins({ ok: true, message: 'late jenkins success' })
+      resolveProw({ ok: false, message: 'late prow failure' })
+    })
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+
+    // Returning to the tab must not show either stale result and both buttons are re-enabled
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('runs concurrent Jenkins and Prow tests independently, blocks duplicate probes, and renders both banners in either resolution order', async () => {
+    const resolvers: Record<string, Array<(value: { ok: boolean; message: string }) => void>> = {
+      jenkins: [],
+      prow: [],
+    }
+    testIntegration.mockImplementation((integration) =>
       new Promise((r) => {
-        resolveTest = r
+        resolvers[integration].push(r)
       }) as never,
     )
 
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Jenkins' }))
-    fireEvent.click(await screen.findByRole('button', { name: /test connection/i }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
 
-    // Switch tabs while the test is still in flight
-    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
-    resolveTest({ ok: true, message: 'late success' })
-    await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+    const jenkinsBtn = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
+    const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
 
-    // Returning to the tab must not show the stale result
-    fireEvent.click(screen.getByRole('tab', { name: 'Jenkins' }))
-    expect(await screen.findByRole('button', { name: /test connection/i })).toBeEnabled()
-    expect(screen.queryByRole('status')).toBeNull()
+    // Synchronous double-click on Jenkins must only fire one probe
+    fireEvent.click(jenkinsBtn)
+    fireEvent.click(jenkinsBtn)
+    expect(testIntegration).toHaveBeenCalledTimes(1)
+    expect(testIntegration).toHaveBeenCalledWith('jenkins')
+
+    // Starting Prow while Jenkins is still in-flight keeps BOTH spinners active
+    fireEvent.click(prowBtn)
+    expect(testIntegration).toHaveBeenCalledTimes(2)
+    expect(testIntegration).toHaveBeenLastCalledWith('prow')
+    expect(jenkinsBtn).toBeDisabled()
+    expect(jenkinsBtn).toHaveTextContent('Testing…')
+    expect(jenkinsBtn).toHaveAccessibleName('Testing… (Jenkins)')
+    expect(prowBtn).toBeDisabled()
+    expect(prowBtn).toHaveTextContent('Testing…')
+    expect(prowBtn).toHaveAccessibleName('Testing… (Prow)')
+
+    // Order 1: Prow resolves first → Prow banner renders, Jenkins keeps spinning
+    await act(async () => {
+      resolvers.prow.shift()!({ ok: false, message: 'Prow timeout' })
+    })
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
+    expect(prowBtn).toBeEnabled()
+    expect(prowBtn).toHaveTextContent('Test connection')
+    expect(prowBtn).toHaveAccessibleName('Test connection (Prow)')
+    expect(jenkinsBtn).toBeDisabled()
+    expect(jenkinsBtn).toHaveTextContent('Testing…')
+
+    // Jenkins resolves second → BOTH banners are visible simultaneously
+    await act(async () => {
+      resolvers.jenkins.shift()!({ ok: true, message: 'Jenkins healthy' })
+    })
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins healthy')
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
+    expect(jenkinsBtn).toBeEnabled()
+
+    // Order 2: Re-run both concurrently, Jenkins resolves first then Prow
+    fireEvent.click(jenkinsBtn)
+    // Retesting Jenkins clears only Jenkins's banner, leaving Prow's result intact
+    expect(within(section('jenkins')!).queryByRole('status')).toBeNull()
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
+
+    fireEvent.click(prowBtn)
+    expect(jenkinsBtn).toHaveTextContent('Testing…')
+    expect(prowBtn).toHaveTextContent('Testing…')
+
+    await act(async () => {
+      resolvers.jenkins.shift()!({ ok: true, message: 'Jenkins second pass' })
+    })
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins second pass')
+    expect(jenkinsBtn).toBeEnabled()
+    expect(prowBtn).toBeDisabled()
+    expect(prowBtn).toHaveTextContent('Testing…')
+
+    await act(async () => {
+      resolvers.prow.shift()!({ ok: true, message: 'Prow recovered' })
+    })
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins second pass')
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow recovered')
+    expect(prowBtn).toBeEnabled()
   })
 
-  it('disables the test button while a field in that section is being edited', async () => {
+  it('disables only the edited section test button while a field in that section is being edited', async () => {
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
 
-    const testButton = await screen.findByRole('button', { name: /test connection/i })
-    expect(testButton).toBeEnabled()
+    const jenkinsButton = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
+    const prowButton = screen.getByRole('button', { name: 'Test connection (Prow)' })
+    expect(jenkinsButton).toBeEnabled()
+    expect(prowButton).toBeEnabled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
-    expect(screen.getByRole('button', { name: /test connection/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
 
     // Cancel editing → re-enabled
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: /test connection/i })).toBeEnabled())
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled(),
+    )
   })
 })
 
@@ -1380,7 +1633,7 @@ describe('ServerSettingsPage AI model field width (#372)', () => {
 describe('ServerSettingsPage save refetch gating', () => {
   it('keeps controls disabled until the post-save refetch resolves', async () => {
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
 
     // The post-save silent refetch stays pending until we resolve it
@@ -1435,7 +1688,7 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
 
   it('clears the cached reveal on save — row shows the fresh value without a remount, and a new reveal shows the new value', async () => {
     const revealed = mockGet({ revealed: { jenkins_password: 'decrypted-old' } })
-    await openTab('Jenkins', 'jenkins_password')
+    await openTab('CI Sources', 'jenkins_password')
 
     // Reveal → row shows the decrypted value
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
@@ -1481,7 +1734,7 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
       if (key) return new Promise<TestSetting[]>((r) => { resolveReveal = r })
       return baseSettings()
     })
-    await openTab('Jenkins', 'jenkins_password')
+    await openTab('CI Sources', 'jenkins_password')
 
     // Start the reveal — its response is deferred
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
@@ -1516,7 +1769,7 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
     const pw = settings.find((s) => s.key === 'jenkins_password')!
     pw.source = 'db'
     mockGet({ revealed: { jenkins_password: 'decrypted-old' }, base: settings }) // pragma: allowlist secret
-    await openTab('Jenkins', 'jenkins_password')
+    await openTab('CI Sources', 'jenkins_password')
 
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
     await waitFor(() =>
@@ -1553,7 +1806,7 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
     )
 
     // Save jenkins_password — an unrelated key — on another tab
-    fireEvent.click(screen.getByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_PASSWORD' }))
     fireEvent.change(screen.getByLabelText('Edit JENKINS_PASSWORD'), {
       target: { value: 'new-pass' },
@@ -1692,7 +1945,7 @@ describe('ServerSettingsPage Jira field visibility', () => {
 
     // Open an edit on a basic-method field
     fireEvent.click(screen.getByRole('button', { name: 'Edit JIRA_EMAIL' }))
-    const testButton = screen.getByRole('button', { name: /test connection/i })
+    const testButton = screen.getByRole('button', { name: 'Test connection (Jira)' })
     expect(testButton).toBeDisabled()
 
     // Switching to PAT hides JIRA_EMAIL — the edit is canceled, not stranded
@@ -2380,7 +2633,7 @@ describe('ServerSettingsPage export and import settings', () => {
     renderPage()
 
     // Reveal a sensitive value, then open its editor with a stale draft
-    fireEvent.click(await screen.findByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_password')
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
     await waitFor(() =>
@@ -2413,7 +2666,7 @@ describe('ServerSettingsPage export and import settings', () => {
     renderPage()
 
     // Open an editor on a setting the import document will not contain
-    fireEvent.click(await screen.findByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_user')
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
     fireEvent.change(screen.getByLabelText('Edit JENKINS_USER'), {
@@ -2911,7 +3164,11 @@ describe('ServerSettingsPage human labels (E2E-F27)', () => {
   it('finds a row by its env var as well as by its label', async () => {
     get.mockResolvedValue([
       mk('ai_call_timeout', 'Analysis', '600', { type: 'integer', label: 'AI call timeout' }),
-      mk('jenkins_url', 'Jenkins', 'https://jenkins.example.com', { label: 'Jenkins URL' }),
+      mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', {
+        label: 'Jenkins URL',
+        section: 'jenkins',
+        section_label: 'Jenkins',
+      }),
     ] as never)
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
@@ -3218,7 +3475,7 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
     await waitForRow('public_base_url')
     expect(statusProbeCalls()).toBe(0)
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
     expect(statusProbeCalls()).toBe(0)
 
@@ -3252,7 +3509,7 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
 
     // Leave and come straight back before the first probe resolves: the card is
     // visible again, so it must ask again instead of waiting for a manual refresh.
-    fireEvent.click(screen.getByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     fireEvent.click(screen.getByRole('tab', { name: 'Data & retention' }))
     await waitFor(() => expect(statusProbeCalls()).toBe(2))
     expect(await screen.findByText('1.0 KiB · 1 file · oldest: 1m 0s')).toBeInTheDocument()
@@ -3302,10 +3559,12 @@ describe('ServerSettingsPage descriptions as tooltips (#585)', () => {
 
   function jenkinsTimeout(): TestSetting[] {
     return [
-      mk('jenkins_timeout', 'Jenkins', '30', {
+      mk('jenkins_timeout', 'CI Sources', '30', {
         type: 'integer',
         label: 'Jenkins timeout',
         description: DESCRIPTION,
+        section: 'jenkins',
+        section_label: 'Jenkins',
       }),
     ]
   }
@@ -3352,23 +3611,25 @@ describe('ServerSettingsPage visible value traps (#585)', () => {
 
   function waitSettings(value: string): TestSetting[] {
     return [
-      mk('max_wait_minutes', 'Jenkins', value, {
+      mk('max_wait_minutes', 'CI Sources', value, {
         type: 'integer',
         label: 'Max wait (minutes)',
         description: DESCRIPTION,
+        section: 'jenkins',
+        section_label: 'Jenkins',
       }),
     ]
   }
 
-  async function openJenkinsTab() {
+  async function openCiSourcesTab() {
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForRow('max_wait_minutes')
   }
 
   it('renders the "0 waits forever" trap beside the control, not only in the tooltip', async () => {
     get.mockResolvedValue(waitSettings('0') as never)
-    await openJenkinsTab()
+    await openCiSourcesTab()
 
     // Visible without hovering anything.
     expect(row('max_wait_minutes')!.querySelector('[data-setting-trap]')?.textContent).toContain(TRAP)
@@ -3380,7 +3641,7 @@ describe('ServerSettingsPage visible value traps (#585)', () => {
 
   it('shows no trap for a real limit, and follows the value while editing', async () => {
     get.mockResolvedValue(waitSettings('30') as never)
-    await openJenkinsTab()
+    await openCiSourcesTab()
     expect(row('max_wait_minutes')!.querySelector('[data-setting-trap]')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit MAX_WAIT_MINUTES' }))
@@ -3476,7 +3737,7 @@ describe('ServerSettingsPage Jira fields by auth mode (#585)', () => {
 // Exactly the tabs _SETTINGS_CATEGORIES declares, in its order
 // (src/rootcoz/main.py) — the backend is authoritative, the page mirrors it.
 const SHIPPED_CATEGORIES = [
-  'Server', 'Jenkins', 'Prow', 'Analysis', 'Jira', 'GitHub issues',
+  'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
   'Report Portal', 'Datadog', 'Auth & Security', 'Notifications',
   'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
 ]
@@ -3506,7 +3767,7 @@ describe('ServerSettingsPage shipped tab taxonomy (#585 E2E)', () => {
     await waitForRow('ai_provider')
     expect(screen.getByTestId('server-providers-card')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
     expect(screen.queryByTestId('server-providers-card')).toBeNull()
   })
@@ -3531,7 +3792,7 @@ describe('ServerSettingsPage shipped tab taxonomy (#585 E2E)', () => {
     await waitForRow('pi_sidecar_transcripts_dir')
     expect(await screen.findByText('2.0 KiB · 3 files · oldest: 2d 0h')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Jenkins' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
     expect(screen.queryByText(/oldest:/)).toBeNull()
   })
@@ -3543,7 +3804,7 @@ describe('ServerSettingsPage shipped tab taxonomy (#585 E2E)', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: 'GitHub issues' }))
     await waitForRow('github_token')
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (GitHub issues)' }))
 
     await waitFor(() => expect(testIntegration).toHaveBeenCalledWith('github'))
     expect(await screen.findByRole('status')).toHaveTextContent('Connection successful')
@@ -4022,5 +4283,124 @@ describe('ServerSettingsPage numeric bounds validation (#723)', () => {
     fireEvent.change(input, { target: { value: '9223372036854775807' } })
     expect(within(row('results_max_rows')!).queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Save' })).not.toBeDisabled()
+  })
+})
+
+describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
+  it('shows metadata_rules_file with restart badge on the Dashboard tab and updates ?tab=Dashboard', async () => {
+    const { router } = renderRouted()
+    await waitForRow('public_base_url')
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Dashboard' }))
+    await waitForRow('metadata_rules_file')
+
+    expect(router.state.location.search).toBe('?tab=Dashboard')
+    expect(within(row('metadata_rules_file')!).getByLabelText('Restart required')).toBeInTheDocument()
+  })
+
+  it('renders Jenkins and Prow sections under CI Sources with independent test buttons, section-scoped banners, and section-scoped edit disable', async () => {
+    renderPage()
+    await waitForRow('public_base_url')
+
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+
+    const jenkinsSection = section('jenkins')!
+    const prowSection = section('prow')!
+    expect(jenkinsSection).not.toBeNull()
+    expect(prowSection).not.toBeNull()
+
+    // First non-collapsible section omits top divider when there are no ungrouped rows above it;
+    // subsequent non-collapsible sections keep the divider.
+    expect(jenkinsSection.className).not.toContain('border-t')
+    expect(prowSection.className).toContain('border-t')
+
+    expect(within(jenkinsSection).getByRole('heading', { name: 'Jenkins' })).toBeInTheDocument()
+    expect(within(prowSection).getByRole('heading', { name: 'Prow' })).toBeInTheDocument()
+
+    // Independent Test connection calls and section-scoped banners (no double horizontal margin)
+    testIntegration.mockResolvedValueOnce({ ok: true, message: 'Jenkins OK' } as never)
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
+    const jenkinsBanner = await within(jenkinsSection).findByRole('status')
+    expect(testIntegration).toHaveBeenCalledWith('jenkins')
+    expect(jenkinsBanner).toHaveTextContent('Jenkins OK')
+    expect(jenkinsBanner.className).toContain('mx-0')
+    expect(within(prowSection).queryByRole('status')).toBeNull()
+
+    testIntegration.mockResolvedValueOnce({ ok: false, message: 'Prow unreachable' } as never)
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Prow)' }))
+    const prowBanner = await within(prowSection).findByRole('status')
+    expect(testIntegration).toHaveBeenCalledWith('prow')
+    expect(prowBanner).toHaveTextContent('Prow unreachable')
+    expect(prowBanner.className).toContain('mx-0')
+    expect(within(jenkinsSection).getByRole('status')).toHaveTextContent('Jenkins OK')
+
+    // Editing a Prow setting disables only Prow's Test connection button (Jenkins stays enabled)
+    fireEvent.click(within(prowSection).getByRole('button', { name: 'Edit PROW_URL' }))
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
+
+    // Hovering disabled Prow test button surfaces the save-before-testing tooltip
+    const user = userEvent.setup()
+    await user.hover(screen.getByRole('button', { name: 'Test connection (Prow)' }).parentElement!)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Save changes before testing')
+  })
+
+  it('matches rows in CI Sources sections when searching by section_label even if description omits the section name', async () => {
+    get.mockResolvedValue([
+      mk('wait_for_completion', 'CI Sources', 'true', {
+        type: 'boolean',
+        label: 'Wait for completion',
+        description: 'Wait until the build finishes.',
+        section: 'jenkins',
+        section_label: 'Jenkins',
+      }),
+      mk('gcs_bucket', 'CI Sources', 'test-bucket', {
+        label: 'GCS bucket',
+        description: 'Bucket storing CI job logs.',
+        section: 'prow',
+        section_label: 'Prow',
+      }),
+    ] as never)
+
+    renderPage()
+    await waitForRow('wait_for_completion')
+    const search = screen.getByLabelText('Search settings')
+
+    fireEvent.change(search, { target: { value: 'jenkins' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+    expect(shown('wait_for_completion')).toBe(true)
+    expect(shown('gcs_bucket')).toBe(false)
+
+    fireEvent.change(search, { target: { value: 'prow' } })
+    await waitFor(() => expect(shown('gcs_bucket')).toBe(true))
+    expect(shown('wait_for_completion')).toBe(false)
+  })
+
+  it('resolves legacy ?tab=Jenkins, ?tab=Prow, and localStorage values to CI Sources', async () => {
+    // ?tab=Jenkins
+    const first = renderRouted('/admin/settings?tab=Jenkins')
+    await waitForRow('jenkins_url')
+    expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
+    first.unmount()
+
+    // ?tab=Prow
+    const second = renderRouted('/admin/settings?tab=Prow')
+    await waitForRow('prow_url')
+    expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
+    second.unmount()
+
+    // localStorage = 'Jenkins'
+    localStorage.setItem('rootcoz_settings_tab', 'Jenkins')
+    const third = renderRouted('/admin/settings')
+    await waitForRow('jenkins_url')
+    expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
+    third.unmount()
+
+    // localStorage = 'Prow'
+    localStorage.setItem('rootcoz_settings_tab', 'Prow')
+    renderRouted('/admin/settings')
+    await waitForRow('prow_url')
+    expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
   })
 })

@@ -105,6 +105,62 @@ def test_category_order_is_contiguous_and_emitted_in_metadata() -> None:
         assert item["category_order"] == expected_order[spec.category]
 
 
+def test_dashboard_and_ci_sources_sections_metadata() -> None:
+    """Dashboard sits after Server; Jenkins and Prow are non-collapsible CI Sources (#749)."""
+    assert settings_registry.CATEGORY_ORDER[:4] == (
+        "Server",
+        "Dashboard",
+        "CI Sources",
+        "Analysis",
+    )
+    assert "Jenkins" not in settings_registry.CATEGORY_ORDER
+    assert "Prow" not in settings_registry.CATEGORY_ORDER
+
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+
+    rules = by_key["metadata_rules_file"]
+    assert rules["category"] == "Dashboard"
+    assert rules["category_order"] == 1
+    assert rules["restart_required"] is True
+    assert "section" not in rules
+
+    jenkins_keys = (
+        "jenkins_url",
+        "jenkins_user",
+        "jenkins_password",
+        "jenkins_ssl_verify",
+        "jenkins_timeout",
+        "jenkins_artifacts_max_size_mb",
+        "wait_for_completion",
+        "poll_interval_minutes",
+        "max_wait_minutes",
+    )
+    prow_keys = (
+        "prow_url",
+        "gcs_bucket",
+        "prow_artifacts_max_size_mb",
+        "prow_artifact_max_file_size_mb",
+        "prow_artifacts_max_objects",
+    )
+    for key in jenkins_keys:
+        row = by_key[key]
+        assert row["category"] == "CI Sources", key
+        assert row["category_order"] == 2, key
+        assert row["section"] == "jenkins", key
+        assert row["section_label"] == "Jenkins", key
+        assert "section_collapsible" not in row, key
+        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    for key in prow_keys:
+        row = by_key[key]
+        assert row["category"] == "CI Sources", key
+        assert row["category_order"] == 2, key
+        assert row["section"] == "prow", key
+        assert row["section_label"] == "Prow", key
+        assert "section_collapsible" not in row, key
+        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+
 def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
 
