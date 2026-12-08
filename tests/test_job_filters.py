@@ -603,8 +603,8 @@ class TestSQLPredicateCompilation:
         expected_hf = job_filters.build_test_result_predicate(
             "has_failures", results_alias="r_filter"
         )
-        expected_rev = job_filters._reviewed_count_sql("tc.job_id")
-        expected_fail = job_filters._effective_failure_count_sql("r_filter")
+        expected_rev = job_filters.reviewed_failure_count_sql("tc.job_id", "r_filter")
+        expected_fail = job_filters.effective_failure_count_sql("r_filter")
 
         assert job_filters.build_review_status_predicate(
             "partially_reviewed", job_id_col="tc.job_id", results_alias="r_filter"
@@ -615,21 +615,29 @@ class TestSQLPredicateCompilation:
             )
             == f"({expected_hf} AND {expected_rev} < {expected_fail})"
         )
-        assert job_filters.build_review_status_predicate(
+        full_pred = job_filters.build_review_status_predicate(
             "fully_reviewed", job_id_col="tc.job_id", results_alias="r_filter"
-        ) == (
-            f"({expected_hf} AND {expected_rev} > 0 AND {expected_rev} >= {expected_fail})"
         )
+        assert full_pred == (
+            f"({expected_hf} AND {expected_rev} >= MAX(1, COALESCE({expected_fail}, 0)))"
+        )
+        # Single evaluation of reviewed_failure_count_sql (no duplicate count subquery)
+        assert full_pred.count(expected_rev) == 1
 
-        # Identifier validation on helper and new statuses
+        # Identifier validation on helpers and new statuses
         for bad_alias in ("", "1r", "r.sub", "r; DROP TABLE results", "r\n"):
             with pytest.raises(ValueError, match="Invalid SQL identifier"):
-                job_filters._effective_failure_count_sql(bad_alias)
+                job_filters.effective_failure_count_sql(bad_alias)
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters.reviewed_failure_count_sql("r.job_id", bad_alias)
             for status in ("partially_reviewed", "has_unreviewed", "fully_reviewed"):
                 with pytest.raises(ValueError, match="Invalid SQL identifier"):
                     job_filters.build_review_status_predicate(
                         status, results_alias=bad_alias
                     )
+        for bad_jid in ("", "1col", "r; DROP TABLE results", "r.a.b", "r.job_id\n"):
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters.reviewed_failure_count_sql(bad_jid, "r")
 
         for status in ("partially_reviewed", "has_unreviewed", "fully_reviewed"):
             expected_pred = job_filters.build_review_status_predicate(
@@ -2823,6 +2831,7 @@ class TestReviewStatusProgressFilters:
                 await storage.init_db()
                 for jid, payload in v3_payloads.items():
                     await storage.save_result(jid, status="completed", result=payload)
+                    await storage.populate_failure_history(jid, payload)
 
                 async with storage._connect_db() as db:
                     # Verify v3 rows are stored as compressed BLOBs
@@ -2891,44 +2900,63 @@ class TestReviewStatusProgressFilters:
                             (jid, payload["job_name"], json.dumps(payload)),
                         )
 
-                    # Seed failure_reviews
-                    reviews: list[tuple[str, str, int]] = [
-                        ("v3-zero-fail-stray-rev", "stray", 1),
-                        ("v3-fail3-rev1", "t1", 1),
-                        ("v3-fail3-rev2", "t1", 1),
-                        ("v3-fail3-rev2", "t2", 1),
-                        ("v3-fail3-rev3", "t1", 1),
-                        ("v3-fail3-rev3", "t2", 1),
-                        ("v3-fail3-rev3", "t3", 1),
-                        ("v3-fail2-over-rev3", "t1", 1),
-                        ("v3-fail2-over-rev3", "t2", 1),
-                        ("v3-fail2-over-rev3", "t3_extra", 1),
-                        ("v3-fail1-rev1", "t1", 1),
-                        ("v3-fail1-unmarked", "t1", 0),
-                        ("v2-blob-fh-console-partial", "t_test", 1),
-                        ("v2-blob-fh-full", "t1", 1),
-                        ("v2-blob-fh-full", "console_err", 1),
-                        ("v2-blob-te-only-partial", "t1", 1),
-                        ("v2-blob-te-only-full", "t1", 1),
-                        ("v2-blob-te-only-full", "t2", 1),
-                        ("text-top-partial", "t1", 1),
-                        ("text-child-only-missing-top-partial", "c1", 1),
-                        ("text-nested-failed-children-partial", "top1", 1),
-                        ("text-nested-failed-children-partial", "gc1", 1),
-                        ("text-nested-failed-children-full", "top1", 1),
-                        ("text-nested-failed-children-full", "gc1", 1),
-                        ("text-nested-failed-children-full", "gc2", 1),
+                    # Seed failure_reviews with proper child scoping matching each failure
+                    reviews: list[tuple[str, str, str, int, int]] = [
+                        ("v3-zero-fail-stray-rev", "stray", "", 0, 1),
+                        ("v3-fail3-rev1", "t1", "", 0, 1),
+                        ("v3-fail3-rev2", "t1", "", 0, 1),
+                        ("v3-fail3-rev2", "t2", "", 0, 1),
+                        ("v3-fail3-rev3", "t1", "", 0, 1),
+                        ("v3-fail3-rev3", "t2", "", 0, 1),
+                        ("v3-fail3-rev3", "t3", "", 0, 1),
+                        ("v3-fail2-over-rev3", "t1", "", 0, 1),
+                        ("v3-fail2-over-rev3", "t2", "", 0, 1),
+                        ("v3-fail2-over-rev3", "t3_extra", "", 0, 1),
+                        ("v3-fail1-rev1", "t1", "", 0, 1),
+                        ("v3-fail1-unmarked", "t1", "", 0, 0),
+                        ("v2-blob-fh-console-partial", "t_test", "", 0, 1),
+                        ("v2-blob-fh-full", "t1", "", 0, 1),
+                        ("v2-blob-fh-full", "console_err", "", 0, 1),
+                        ("v2-blob-te-only-partial", "t1", "", 0, 1),
+                        ("v2-blob-te-only-full", "t1", "", 0, 1),
+                        ("v2-blob-te-only-full", "t2", "", 0, 1),
+                        ("text-top-partial", "t1", "", 0, 1),
+                        ("text-child-only-missing-top-partial", "c1", "child-a", 0, 1),
+                        ("text-nested-failed-children-partial", "top1", "", 0, 1),
+                        (
+                            "text-nested-failed-children-partial",
+                            "gc1",
+                            "grandchild-b",
+                            0,
+                            1,
+                        ),
+                        ("text-nested-failed-children-full", "top1", "", 0, 1),
+                        (
+                            "text-nested-failed-children-full",
+                            "gc1",
+                            "grandchild-c",
+                            0,
+                            1,
+                        ),
+                        (
+                            "text-nested-failed-children-full",
+                            "gc2",
+                            "grandchild-c",
+                            0,
+                            1,
+                        ),
                     ]
-                    for jid, tname, rev in reviews:
+                    for jid, tname, cjob, cbn, rev in reviews:
                         await db.execute(
-                            "INSERT INTO failure_reviews (job_id, test_name, reviewed, username)"
-                            " VALUES (?, ?, ?, 'reviewer')",
-                            (jid, tname, rev),
+                            "INSERT INTO failure_reviews"
+                            " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                            " VALUES (?, ?, ?, ?, ?, 'reviewer')",
+                            (jid, tname, cjob, cbn, rev),
                         )
                     await db.commit()
 
-                    # Parity check: SQL _effective_failure_count_sql == storage.count_all_failures()
-                    fail_expr = job_filters._effective_failure_count_sql("r")
+                    # Parity check: SQL effective_failure_count_sql == storage.count_all_failures()
+                    fail_expr = job_filters.effective_failure_count_sql("r")
                     rows = await (
                         await db.execute(
                             f"SELECT r.job_id, {fail_expr} AS fc FROM results r"
@@ -3121,3 +3149,261 @@ class TestReviewStatusProgressFilters:
                     "MULTI-INDEX OR" in page_joined
                     or "SCAN r USING INDEX idx_results_created_at" in page_joined
                 ), ctx_page
+
+    def test_review_status_scoping_stale_reviews_and_duplicate_occurrences(
+        self, temp_db_path: Path
+    ) -> None:
+        """Stale reviews after re-analysis, child scoping, blank username, and repeated occurrences."""
+        pad = "p" * 2048
+
+        async def _check() -> dict[str, set[str]]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+
+                # 1. Re-analyzed BLOB (failure_history): old t1 reviewed, re-analysis replaced with t2 -> 0/1 reviewed
+                stale_blob_payload = {
+                    "job_name": "reanalyzed-blob",
+                    "build_number": 1,
+                    "failures": [{"test_name": "t2"}],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-blob-0of1", status="completed", result=stale_blob_payload
+                )
+                await storage.populate_failure_history(
+                    "stale-blob-0of1", stale_blob_payload
+                )
+
+                # 2. Re-analyzed BLOB (failure_history): 2 current failures (t1, t2), t1 reviewed + stale t_old reviewed -> 1/2 partial
+                stale_partial_payload = {
+                    "job_name": "reanalyzed-partial",
+                    "build_number": 2,
+                    "failures": [{"test_name": "t1"}, {"test_name": "t2"}],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-blob-1of2", status="completed", result=stale_partial_payload
+                )
+                await storage.populate_failure_history(
+                    "stale-blob-1of2", stale_partial_payload
+                )
+
+                # 3. Ingest-only submitted BLOB (test_entries only): stale review t_old vs current t_curr -> 0/1 unreviewed
+                submitted_stale_payload = {
+                    "job_name": "submitted-stale",
+                    "build_number": 3,
+                    "analysis_state": "submitted",
+                    "failures": [{"test_name": "t_curr"}],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-submitted-te",
+                    status="completed",
+                    result=submitted_stale_payload,
+                )
+
+                # 4. Inline TEXT: stale review t_old vs current t_new -> 0/1 unreviewed
+                text_stale_payload = {
+                    "job_name": "text-stale",
+                    "build_number": 4,
+                    "failures": [{"test_name": "t_new"}],
+                }
+
+                # 5. Repeated occurrences sharing 1 valid review (BLOB + failure_history) -> 2/2 fully_reviewed
+                dup_blob_payload = {
+                    "job_name": "dup-blob",
+                    "build_number": 5,
+                    "failures": [{"test_name": "t_dup"}, {"test_name": "t_dup"}],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "dup-blob-full", status="completed", result=dup_blob_payload
+                )
+                await storage.populate_failure_history(
+                    "dup-blob-full", dup_blob_payload
+                )
+
+                # 6. Repeated occurrences sharing 1 valid review (inline TEXT) -> 2/2 fully_reviewed
+                dup_text_payload = {
+                    "job_name": "dup-text",
+                    "build_number": 6,
+                    "failures": [{"test_name": "t_dup"}, {"test_name": "t_dup"}],
+                }
+
+                # 7. Child scoping: top-level review must NOT satisfy child failure -> 0/1 unreviewed
+                child_wrong_scope_payload = {
+                    "job_name": "child-wrong-scope",
+                    "build_number": 7,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 5,
+                            "failures": [{"test_name": "c1"}],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "child-wrong-scope",
+                    status="completed",
+                    result=child_wrong_scope_payload,
+                )
+                await storage.populate_failure_history(
+                    "child-wrong-scope", child_wrong_scope_payload
+                )
+
+                # 8. Child scoping: wrong build number must NOT satisfy child failure -> 0/1 unreviewed
+                child_wrong_bn_payload = {
+                    "job_name": "child-wrong-bn",
+                    "build_number": 8,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 5,
+                            "failures": [{"test_name": "c1"}],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "child-wrong-bn",
+                    status="completed",
+                    result=child_wrong_bn_payload,
+                )
+                await storage.populate_failure_history(
+                    "child-wrong-bn", child_wrong_bn_payload
+                )
+
+                # 9. Child scoping: wildcard build 0 DOES satisfy child build 5 -> 1/1 fully_reviewed
+                child_wildcard_payload = {
+                    "job_name": "child-wildcard",
+                    "build_number": 9,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 5,
+                            "failures": [{"test_name": "c1"}],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "child-wildcard-full",
+                    status="completed",
+                    result=child_wildcard_payload,
+                )
+                await storage.populate_failure_history(
+                    "child-wildcard-full", child_wildcard_payload
+                )
+
+                # 10. Child scoping: exact build 5 DOES satisfy child build 5 -> 1/1 fully_reviewed
+                child_exact_payload = {
+                    "job_name": "child-exact",
+                    "build_number": 10,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 5,
+                            "failures": [{"test_name": "c1"}],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "child-exact-full",
+                    status="completed",
+                    result=child_exact_payload,
+                )
+                await storage.populate_failure_history(
+                    "child-exact-full", child_exact_payload
+                )
+
+                # 11. Blank username (legacy incomplete review) must NOT count as reviewed -> 0/1 unreviewed
+                blank_user_payload = {
+                    "job_name": "blank-user",
+                    "build_number": 11,
+                    "failures": [{"test_name": "t1"}],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "blank-username", status="completed", result=blank_user_payload
+                )
+                await storage.populate_failure_history(
+                    "blank-username", blank_user_payload
+                )
+
+                async with storage._connect_db() as db:
+                    await db.execute(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES ('stale-submitted-te', 't_curr', 'failed')"
+                    )
+                    for jid, payload in (
+                        ("stale-text-0of1", text_stale_payload),
+                        ("dup-text-full", dup_text_payload),
+                    ):
+                        await db.execute(
+                            "INSERT INTO results"
+                            " (job_id, job_name, status, result_json, failure_count, passed_count, denorm_version)"
+                            " VALUES (?, ?, 'completed', ?, 0, 0, 2)",
+                            (jid, payload["job_name"], json.dumps(payload)),
+                        )
+
+                    review_rows = [
+                        ("stale-blob-0of1", "t1", "", 0, 1, "alice"),
+                        ("stale-blob-1of2", "t1", "", 0, 1, "alice"),
+                        ("stale-blob-1of2", "t_old", "", 0, 1, "alice"),
+                        ("stale-submitted-te", "t_old", "", 0, 1, "alice"),
+                        ("stale-text-0of1", "t_old", "", 0, 1, "alice"),
+                        ("dup-blob-full", "t_dup", "", 0, 1, "alice"),
+                        ("dup-text-full", "t_dup", "", 0, 1, "alice"),
+                        ("child-wrong-scope", "c1", "", 0, 1, "alice"),
+                        ("child-wrong-bn", "c1", "child-a", 99, 1, "alice"),
+                        ("child-wildcard-full", "c1", "child-a", 0, 1, "alice"),
+                        ("child-exact-full", "c1", "child-a", 5, 1, "alice"),
+                        ("blank-username", "t1", "", 0, 1, ""),
+                    ]
+                    await db.executemany(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                        " VALUES (?, ?, ?, ?, ?, ?)",
+                        review_rows,
+                    )
+                    await db.commit()
+
+                results_by_status: dict[str, set[str]] = {}
+                for status_val in (
+                    "partially_reviewed",
+                    "has_unreviewed",
+                    "fully_reviewed",
+                ):
+                    listing = await storage.list_results_for_dashboard_filtered(
+                        review_status=status_val, limit=0
+                    )
+                    results_by_status[status_val] = {
+                        j["job_id"] for j in listing["jobs"]
+                    }
+                return results_by_status
+
+        got = asyncio.run(_check())
+        assert got["partially_reviewed"] == {"stale-blob-1of2"}
+        assert got["fully_reviewed"] == {
+            "dup-blob-full",
+            "dup-text-full",
+            "child-wildcard-full",
+            "child-exact-full",
+        }
+        assert got["has_unreviewed"] == {
+            "stale-blob-0of1",
+            "stale-blob-1of2",
+            "stale-submitted-te",
+            "stale-text-0of1",
+            "child-wrong-scope",
+            "child-wrong-bn",
+            "blank-username",
+        }
+        # Disjointness between has_unreviewed and fully_reviewed
+        assert not (got["has_unreviewed"] & got["fully_reviewed"])

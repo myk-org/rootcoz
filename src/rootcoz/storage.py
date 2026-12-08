@@ -30,7 +30,7 @@ from contextlib import (
     suppress,
 )
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, get_args
@@ -51,6 +51,7 @@ from rootcoz.encryption import (
 from rootcoz.job_filters import (
     ANALYSIS_STATE_ANALYZED,
     ANALYSIS_STATE_SUBMITTED,
+    FAILURE_SCOPED_REVIEW_STATUSES,
     FILTER_PRESET_PAGES,  # noqa: F401
     MAX_SUBMITTED_BY_LENGTH,
     MAX_TEST_NAME_LENGTH,  # noqa: F401
@@ -60,6 +61,10 @@ from rootcoz.job_filters import (
     JobFilters,
     build_labels_filter,
     compile_job_filter_sql,
+    effective_failure_count_sql,
+    normalize_review_status,
+    normalize_test_result,
+    reviewed_failure_count_sql,
 )
 from rootcoz.job_filters import (
     build_analysis_state_predicate as _analysis_state_filter_sql,
@@ -14990,6 +14995,10 @@ async def get_report_totals(
         tag_facets=get_settings().parsed_tag_facets,
     )
     where = " WHERE " + " AND ".join(compiled.conditions) if compiled.conditions else ""
+    failure_count_expr = effective_failure_count_sql("r", include_test_entries=False)
+    reviewed_count_expr = reviewed_failure_count_sql(
+        "r.job_id", "r", include_test_entries=False
+    )
 
     async with _connect_db() as db:
         sql = f"""
@@ -15002,18 +15011,23 @@ async def get_report_totals(
                 r.denorm_version,
                 r.passed_count,
                 typeof(r.result_json) AS result_json_type,
-                COALESCE(fc.failure_count, 0) AS failure_count,
-                COALESCE(rv.reviewed_count, 0) AS reviewed_count
+                {failure_count_expr} AS failure_count,
+                {reviewed_count_expr} AS reviewed_count,
+                (CASE
+                    WHEN typeof(r.result_json) = 'blob'
+                     AND EXISTS (
+                         SELECT 1 FROM failure_reviews fr_te
+                         WHERE fr_te.job_id = r.job_id
+                           AND fr_te.reviewed = 1
+                           AND fr_te.username != ''
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM failure_history fh_te
+                         WHERE fh_te.job_id = r.job_id
+                     )
+                    THEN 1 ELSE 0 END) AS needs_te_rev_check
             FROM results r
             {compiled.meta_join}
-            LEFT JOIN (
-                SELECT job_id, COUNT(*) AS failure_count
-                FROM failure_history GROUP BY job_id
-            ) fc ON fc.job_id = r.job_id
-            LEFT JOIN (
-                SELECT job_id, COUNT(*) AS reviewed_count
-                FROM failure_reviews WHERE reviewed = 1 GROUP BY job_id
-            ) rv ON rv.job_id = r.job_id
             {where}
             ORDER BY r.created_at DESC, r.job_id DESC
         """
@@ -15024,8 +15038,8 @@ async def get_report_totals(
             rows = list(await cursor.fetchall())
 
             total_jobs = len(rows)
-            total_failures = sum(row["failure_count"] for row in rows)
-            total_reviewed = sum(row["reviewed_count"] for row in rows)
+            total_failures = sum(int(row["failure_count"] or 0) for row in rows)
+            total_reviewed = sum(int(row["reviewed_count"] or 0) for row in rows)
 
             # Slice the page before querying test_entries or reading result_json
             page_rows = rows[offset : offset + limit] if limit > 0 else rows
@@ -15033,21 +15047,30 @@ async def get_report_totals(
             # Batched covering-index query over test_entries for BLOB rows on the page
             blob_ids: list[str] = []
             pending_passed_ids: set[str] = set()
+            pending_failed_ids: set[str] = set()
             for row in page_rows:
                 if row["result_json_type"] == "blob":
                     job_id = row["job_id"]
                     blob_ids.append(job_id)
-                    if (
-                        row["denorm_version"] or 0
-                    ) < TEST_COUNTS_DENORM_VERSION and not (row["passed_count"] or 0):
-                        pending_passed_ids.add(job_id)
+                    if (row["denorm_version"] or 0) < TEST_COUNTS_DENORM_VERSION:
+                        if not (row["passed_count"] or 0):
+                            pending_passed_ids.add(job_id)
+                        if not (row["failure_count"] or 0):
+                            pending_failed_ids.add(job_id)
 
             te_counts: dict[tuple[str, str], int] = {}
             if blob_ids:
+                statuses_needed = ["skipped"]
+                if pending_passed_ids:
+                    statuses_needed.append("passed")
+                if pending_failed_ids:
+                    statuses_needed.append("failed")
                 status_filter = (
-                    "status IN ('passed', 'skipped')"
-                    if pending_passed_ids
-                    else "status = 'skipped'"
+                    "status = 'skipped'"
+                    if len(statuses_needed) == 1
+                    else "status IN ("
+                    + ", ".join(f"'{s}'" for s in statuses_needed)
+                    + ")"
                 )
                 for start in range(0, len(blob_ids), _JOB_ID_QUERY_CHUNK):
                     chunk = blob_ids[start : start + _JOB_ID_QUERY_CHUNK]
@@ -15063,6 +15086,99 @@ async def get_report_totals(
                         te_counts[(te_row["job_id"], te_row["status"])] = int(
                             te_row["cnt"]
                         )
+
+            # Reconcile pending legacy BLOB failure counts on the page
+            failure_by_id: dict[str, int] = {}
+            for row in page_rows:
+                job_id = row["job_id"]
+                fc = int(row["failure_count"] or 0)
+                if job_id in pending_failed_ids:
+                    te_failed = te_counts.get((job_id, "failed"), 0)
+                    if te_failed > 0:
+                        total_failures += te_failed - fc
+                        fc = te_failed
+                failure_by_id[job_id] = fc
+
+            # When filtered to failing runs and paginated, also reconcile off-page
+            # pending legacy BLOBs that matched via test_entries (no failure_history).
+            # shortcut: unfiltered paginated queries skip off-page test_entries lookups
+            # to preserve the #689 pagination contract; backfill_results_denorm clears
+            # pending legacy BLOBs once complete.
+            failure_filtered = (
+                normalize_test_result(effective.test_result) == "has_failures"
+                or normalize_review_status(effective.review_status)
+                in FAILURE_SCOPED_REVIEW_STATUSES
+            )
+            if failure_filtered and limit > 0:
+                page_id_set = {row["job_id"] for row in page_rows}
+                offpage_pending_fail_ids = [
+                    row["job_id"]
+                    for row in rows
+                    if row["job_id"] not in page_id_set
+                    and row["result_json_type"] == "blob"
+                    and (row["denorm_version"] or 0) < TEST_COUNTS_DENORM_VERSION
+                    and not (row["failure_count"] or 0)
+                ]
+                for start in range(
+                    0, len(offpage_pending_fail_ids), _JOB_ID_QUERY_CHUNK
+                ):
+                    chunk = offpage_pending_fail_ids[
+                        start : start + _JOB_ID_QUERY_CHUNK
+                    ]
+                    placeholders = ",".join("?" for _ in chunk)
+                    of_cursor = await db.execute(
+                        f"SELECT job_id, COUNT(*) AS cnt FROM test_entries"
+                        f" WHERE job_id IN ({placeholders}) AND status = 'failed'"
+                        f" GROUP BY job_id",
+                        chunk,
+                    )
+                    for of_row in await of_cursor.fetchall():
+                        total_failures += int(of_row["cnt"])
+
+            # Reconcile reviewed_count against failed test_entries for BLOB rows
+            # with valid reviews and no failure_history (e.g. submitted runs).
+            reviewed_by_id: dict[str, int] = {
+                row["job_id"]: int(row["reviewed_count"] or 0) for row in page_rows
+            }
+            te_rev_check_rows = [row for row in rows if row["needs_te_rev_check"]]
+            if te_rev_check_rows:
+                te_rev_ids = [row["job_id"] for row in te_rev_check_rows]
+                te_has_failed: set[str] = set()
+                te_rev_counts: dict[str, int] = {}
+                for start in range(0, len(te_rev_ids), _JOB_ID_QUERY_CHUNK):
+                    chunk = te_rev_ids[start : start + _JOB_ID_QUERY_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    tr_cursor = await db.execute(
+                        f"SELECT te.job_id,"
+                        f" COUNT(*) AS failed_cnt,"
+                        f" SUM(CASE WHEN EXISTS ("
+                        f"   SELECT 1 FROM failure_reviews fr"
+                        f"   WHERE fr.job_id = te.job_id"
+                        f"     AND fr.test_name = te.test_name"
+                        f"     AND fr.child_job_name = te.child_job_name"
+                        f"     AND fr.child_build_number IN (te.child_build_number, 0)"
+                        f"     AND fr.reviewed = 1"
+                        f"     AND fr.username != ''"
+                        f" ) THEN 1 ELSE 0 END) AS rev_cnt"
+                        f" FROM test_entries te"
+                        f" WHERE te.job_id IN ({placeholders}) AND te.status = 'failed'"
+                        f" GROUP BY te.job_id",
+                        chunk,
+                    )
+                    for tr_row in await tr_cursor.fetchall():
+                        if int(tr_row["failed_cnt"] or 0) > 0:
+                            te_has_failed.add(tr_row["job_id"])
+                            te_rev_counts[tr_row["job_id"]] = int(
+                                tr_row["rev_cnt"] or 0
+                            )
+                for row in te_rev_check_rows:
+                    job_id = row["job_id"]
+                    if job_id in te_has_failed:
+                        old_rev = int(row["reviewed_count"] or 0)
+                        new_rev = te_rev_counts[job_id]
+                        total_reviewed += new_rev - old_rev
+                        if job_id in reviewed_by_id:
+                            reviewed_by_id[job_id] = new_rev
 
             # Determine the minimal set of page rows needing result_json fetched
             passed_by_id: dict[str, int] = {}
@@ -15084,7 +15200,7 @@ async def get_report_totals(
                     )
                     passed_by_id[job_id] = resolved_passed
                     if (job_id, "skipped") in te_counts or (
-                        row["failure_count"] == 0 and resolved_passed == 0
+                        failure_by_id[job_id] == 0 and resolved_passed == 0
                     ):
                         payload_job_ids.append(job_id)
                         rj_types_by_id[job_id] = rj_type
@@ -15137,10 +15253,10 @@ async def get_report_totals(
             "job_name": row["job_name"] or row["job_id"],
             "build_number": row["build_number"],
             "build_id": row["build_id"] or "",
-            "failure_count": row["failure_count"],
+            "failure_count": failure_by_id[row["job_id"]],
             "passed_count": passed_by_id[row["job_id"]],
             "skipped_count": skipped_by_id[row["job_id"]],
-            "reviewed_count": row["reviewed_count"],
+            "reviewed_count": reviewed_by_id[row["job_id"]],
             "created_at": row["created_at"],
         }
         for row in page_rows
@@ -15165,28 +15281,53 @@ async def _count_reviewed_tests(
     *,
     filters: JobFilters,
 ) -> int:
-    """Count reviewed tests with the given canonical filters."""
+    """Count reviewed tests with the given canonical filters.
+
+    Groups ``failure_reviews`` by ``job_id`` first so job-level predicates
+    (including ``review_status`` progress subqueries) are evaluated once per
+    distinct job rather than once per individual review row.
+    """
+    date_conditions: list[str] = []
+    date_params: list[Any] = []
+    _build_date_filter(
+        "fr.updated_at",
+        filters.date_from,
+        filters.date_to,
+        date_conditions,
+        date_params,
+    )
+    date_where = (" AND " + " AND ".join(date_conditions)) if date_conditions else ""
+
+    job_filters = replace(filters, date_from="", date_to="")
     compiled = compile_job_filter_sql(
-        filters,
+        job_filters,
         job_name_col="r_res.job_name",
-        job_id_col="fr.job_id",
-        date_col="fr.updated_at",
+        job_id_col="per_job.job_id",
+        date_col="r_res.created_at",
         results_alias="r_res",
-        results_join_col="fr.job_id",
+        results_join_col="per_job.job_id",
         results_join_mode="optional_inner",
         ungrouped_label_mode="or",
         tag_facets=get_settings().parsed_tag_facets,
         include_test_name=False,
     )
-    where = (" AND " + " AND ".join(compiled.conditions)) if compiled.conditions else ""
+    job_where = (
+        (" WHERE " + " AND ".join(compiled.conditions)) if compiled.conditions else ""
+    )
     cursor = await db.execute(
         f"""
-        SELECT COUNT(*) AS cnt FROM failure_reviews fr
+        SELECT COALESCE(SUM(per_job.cnt), 0) AS cnt
+        FROM (
+            SELECT fr.job_id, COUNT(*) AS cnt
+            FROM failure_reviews fr
+            WHERE fr.reviewed = 1{date_where}
+            GROUP BY fr.job_id
+        ) per_job
         {compiled.results_join}
         {compiled.meta_join}
-        WHERE fr.reviewed = 1{where}
+        {job_where}
         """,
-        compiled.params,
+        [*date_params, *compiled.params],
     )
     return (await cursor.fetchone())["cnt"]
 
@@ -15417,13 +15558,25 @@ async def _get_analyzed_reviewed_breakdown(
       pattern-only overrides, carried-forward rows, and system users), so
       reverted overrides restore accuracy and peak memory stays bounded.
     """
+    date_conditions: list[str] = []
+    date_params: list[Any] = []
+    _build_date_filter(
+        "fr.updated_at",
+        filters.date_from,
+        filters.date_to,
+        date_conditions,
+        date_params,
+    )
+    date_where = (" AND " + " AND ".join(date_conditions)) if date_conditions else ""
+
+    job_filters = replace(filters, date_from="", date_to="")
     compiled = compile_job_filter_sql(
-        filters,
+        job_filters,
         job_name_col="r_res.job_name",
-        job_id_col="fr.job_id",
-        date_col="fr.updated_at",
+        job_id_col="per_job.job_id",
+        date_col="r_res.created_at",
         results_alias="r_res",
-        results_join_col="fr.job_id",
+        results_join_col="per_job.job_id",
         results_join_mode="inner",
         ungrouped_label_mode="or",
         tag_facets=get_settings().parsed_tag_facets,
@@ -15435,17 +15588,25 @@ async def _get_analyzed_reviewed_breakdown(
     counts_cursor = await db.execute(
         f"""
         SELECT
-            COALESCE(SUM(CASE WHEN fr.username = ? THEN 1 ELSE 0 END), 0) AS auto_reviewed,
-            COALESCE(SUM(CASE WHEN fr.username != ? THEN 1 ELSE 0 END), 0) AS human_reviewed
-        FROM failure_reviews fr
+            COALESCE(SUM(per_job.auto_reviewed), 0) AS auto_reviewed,
+            COALESCE(SUM(per_job.human_reviewed), 0) AS human_reviewed
+        FROM (
+            SELECT
+                fr.job_id,
+                SUM(CASE WHEN fr.username = ? THEN 1 ELSE 0 END) AS auto_reviewed,
+                SUM(CASE WHEN fr.username != ? THEN 1 ELSE 0 END) AS human_reviewed
+            FROM failure_reviews fr
+            WHERE fr.reviewed = 1{date_where}
+            GROUP BY fr.job_id
+        ) per_job
         {compiled.results_join}
         {compiled.meta_join}
-        WHERE fr.reviewed = 1
-          AND COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
+        WHERE COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
         """,
         [
             AI_SYSTEM_USERNAME,
             AI_SYSTEM_USERNAME,
+            *date_params,
             ANALYSIS_STATE_ANALYZED,
             *compiled.params,
         ],
@@ -15482,20 +15643,39 @@ async def _get_analyzed_reviewed_breakdown(
 
     human_cursor = await db.execute(
         f"""
+        WITH per_job AS MATERIALIZED (
+            SELECT fr.job_id
+            FROM failure_reviews fr
+            WHERE fr.reviewed = 1
+              AND fr.username != ?{date_where}
+            GROUP BY fr.job_id
+        ),
+        matching_jobs AS MATERIALIZED (
+            SELECT per_job.job_id
+            FROM per_job
+            {compiled.results_join}
+            {compiled.meta_join}
+            WHERE COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
+        )
         SELECT
             fr.job_id,
             fr.test_name,
             fr.child_job_name,
             fr.child_build_number
-        FROM failure_reviews fr
-        {compiled.results_join}
-        {compiled.meta_join}
+        FROM matching_jobs mj
+        JOIN failure_reviews fr ON fr.job_id = mj.job_id
         WHERE fr.reviewed = 1
-          AND fr.username != ?
-          AND COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
+          AND fr.username != ?{date_where}
         ORDER BY fr.job_id
         """,
-        [AI_SYSTEM_USERNAME, ANALYSIS_STATE_ANALYZED, *compiled.params],
+        [
+            AI_SYSTEM_USERNAME,
+            *date_params,
+            ANALYSIS_STATE_ANALYZED,
+            *compiled.params,
+            AI_SYSTEM_USERNAME,
+            *date_params,
+        ],
     )
     try:
         while True:

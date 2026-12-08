@@ -88,9 +88,10 @@ VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
         "fully_reviewed",
     }
 )
-_FAILURE_SCOPED_REVIEW_STATUSES: frozenset[str] = frozenset(
+FAILURE_SCOPED_REVIEW_STATUSES: frozenset[str] = frozenset(
     {"not_reviewed", "partially_reviewed", "has_unreviewed", "fully_reviewed"}
 )
+_FAILURE_SCOPED_REVIEW_STATUSES = FAILURE_SCOPED_REVIEW_STATUSES
 VALID_TEST_RESULTS: frozenset[str] = frozenset(
     {"", "all", "has_failures", "passed", "no_failures"}
 )
@@ -549,7 +550,9 @@ def build_status_predicate(
     return f"({' OR '.join(status_parts)})", params
 
 
-def _effective_failure_count_sql(results_alias: str) -> str:
+def effective_failure_count_sql(
+    results_alias: str, *, include_test_entries: bool = True
+) -> str:
     """Return a SQL expression yielding total failure count across all 3 row classes.
 
     Matches :func:`build_test_result_predicate` and ``storage.count_all_failures``:
@@ -557,7 +560,8 @@ def _effective_failure_count_sql(results_alias: str) -> str:
       recursive ``failures`` arrays under ``$.child_job_analyses``.
     - Pending legacy BLOB (``denorm_version < TEST_COUNTS_DENORM_VERSION``):
       ``failure_history`` count (covers console/infra/child failures), falling
-      back to failed ``test_entries``, then ``failure_count``.
+      back to failed ``test_entries`` (when *include_test_entries* is True),
+      then ``failure_count``.
     - Current-version non-TEXT BLOBs, NULL payloads, and non-object TEXT:
       ``failure_count``.
     """
@@ -579,10 +583,15 @@ def _effective_failure_count_sql(results_alias: str) -> str:
         " ELSE 0 END))"
     )
     pending_blob = f"{a}.denorm_version < {v} AND typeof({rj}) = 'blob'"
+    te_part = (
+        f"NULLIF((SELECT COUNT(*) FROM test_entries te_rs WHERE te_rs.job_id = {a}.job_id AND te_rs.status = 'failed'), 0), "
+        if include_test_entries
+        else ""
+    )
     pending_count = (
         "COALESCE("
         f"NULLIF((SELECT COUNT(*) FROM failure_history fh_rs WHERE fh_rs.job_id = {a}.job_id), 0), "
-        f"NULLIF((SELECT COUNT(*) FROM test_entries te_rs WHERE te_rs.job_id = {a}.job_id AND te_rs.status = 'failed'), 0), "
+        f"{te_part}"
         f"{a}.failure_count)"
     )
     return (
@@ -592,12 +601,97 @@ def _effective_failure_count_sql(results_alias: str) -> str:
     )
 
 
-def _reviewed_count_sql(job_id_col: str) -> str:
-    """Return a SQL scalar subquery counting reviewed failures for *job_id_col*."""
+def reviewed_failure_count_sql(
+    job_id_col: str,
+    results_alias: str = "r",
+    *,
+    include_test_entries: bool = True,
+) -> str:
+    """Return a SQL expression counting current failures with a valid review.
+
+    Mirrors ``main.resolve_failure_review``:
+    - Matches each current failure occurrence against ``failure_reviews`` on
+      ``(job_id, test_name, child_job_name)`` with exact or wildcard (``0``)
+      ``child_build_number``, ``reviewed = 1``, and non-empty ``username``.
+    - Stale/orphan review rows from before re-analysis are ignored, while
+      repeated occurrences sharing one valid review all count as reviewed.
+    - Short-circuits to ``0`` via PK probe when the job has no valid reviews.
+    - Resolves current failures from inline TEXT ``result_json``, else
+      ``failure_history`` (covering index ``idx_fh_job_context``), else failed
+      ``test_entries`` (when *include_test_entries* is True), falling back to
+      valid ``failure_reviews`` count only for failing compressed BLOBs lacking
+      both tables.
+    """
     jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+    a = _validate_sql_identifier(results_alias, allow_qualified=False)
+    v = TEST_COUNTS_DENORM_VERSION
+    rj = f"{a}.result_json"
+
+    has_any_review = (
+        f"EXISTS (SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1 AND fr_rs.username != '')"
+    )
+    text_obj = (
+        f"typeof({rj}) = 'text' AND json_valid({rj}) AND json_type({rj}) IS 'object'"
+    )
+    child_bn = f"MAX(0, COALESCE(CAST(json_extract({rj}, jt.path || '.build_number') AS INTEGER), 0))"
+    text_rev_count = (
+        f"((CASE WHEN json_type({rj}, '$.failures') IS 'array' THEN "
+        f"(SELECT COUNT(*) FROM json_each({rj}, '$.failures') je "
+        f"WHERE je.type = 'object' AND EXISTS ("
+        f"SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} "
+        f"AND fr_rs.test_name = COALESCE(json_extract(je.value, '$.test_name'), '') "
+        f"AND fr_rs.child_job_name = '' "
+        f"AND fr_rs.child_build_number = 0 "
+        f"AND fr_rs.reviewed = 1 AND fr_rs.username != '')) ELSE 0 END) "
+        f"+ (CASE WHEN json_type({rj}, '$.child_job_analyses') IS 'array' "
+        f"AND json_array_length({rj}, '$.child_job_analyses') > 0 THEN "
+        f"COALESCE((SELECT COUNT(*) FROM json_tree({rj}, '$.child_job_analyses') jt "
+        f"JOIN json_each(jt.value) je "
+        f"WHERE jt.key = 'failures' AND jt.type = 'array' AND je.type = 'object' "
+        f"AND EXISTS ("
+        f"SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} "
+        f"AND fr_rs.test_name = COALESCE(json_extract(je.value, '$.test_name'), '') "
+        f"AND fr_rs.child_job_name = COALESCE(json_extract({rj}, jt.path || '.job_name'), '') "
+        f"AND fr_rs.child_build_number IN ({child_bn}, 0) "
+        f"AND fr_rs.reviewed = 1 AND fr_rs.username != '')), 0) ELSE 0 END))"
+    )
+    fh_rev_count = (
+        f"(SELECT COUNT(*) FROM failure_history fh_rs "
+        f"WHERE fh_rs.job_id = {jid} AND EXISTS ("
+        f"SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = fh_rs.job_id "
+        f"AND fr_rs.test_name = fh_rs.test_name "
+        f"AND fr_rs.child_job_name = fh_rs.child_job_name "
+        f"AND fr_rs.child_build_number IN (fh_rs.child_build_number, 0) "
+        f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
+    )
+    te_branch = (
+        f" WHEN EXISTS (SELECT 1 FROM test_entries te_rs WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"
+        f" THEN (SELECT COUNT(*) FROM test_entries te_rs "
+        f"WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed' AND EXISTS ("
+        f"SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = te_rs.job_id "
+        f"AND fr_rs.test_name = te_rs.test_name "
+        f"AND fr_rs.child_job_name = te_rs.child_job_name "
+        f"AND fr_rs.child_build_number IN (te_rs.child_build_number, 0) "
+        f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
+        if include_test_entries
+        else ""
+    )
+    fallback_count = (
+        f"(CASE WHEN {a}.denorm_version >= {v} AND {a}.failure_count = 0 THEN 0 "
+        f"ELSE (SELECT COUNT(*) FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1 AND fr_rs.username != '') END)"
+    )
     return (
-        f"(SELECT COUNT(*) FROM failure_reviews fr_rs "
-        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1)"
+        f"(CASE WHEN NOT {has_any_review} THEN 0"
+        f" WHEN {text_obj} THEN {text_rev_count}"
+        f" WHEN EXISTS (SELECT 1 FROM failure_history fh_rs WHERE fh_rs.job_id = {jid}) THEN {fh_rev_count}"
+        f"{te_branch}"
+        f" ELSE {fallback_count} END)"
     )
 
 
@@ -631,19 +725,19 @@ def build_review_status_predicate(
         )
     if normalized == "partially_reviewed":
         has_failures = build_test_result_predicate("has_failures", results_alias=alias)
-        rev_cnt = _reviewed_count_sql(jid)
-        fail_cnt = _effective_failure_count_sql(alias)
+        rev_cnt = reviewed_failure_count_sql(jid, alias)
+        fail_cnt = effective_failure_count_sql(alias)
         return f"({has_failures} AND {rev_cnt} BETWEEN 1 AND ({fail_cnt}) - 1)"
     if normalized == "has_unreviewed":
         has_failures = build_test_result_predicate("has_failures", results_alias=alias)
-        rev_cnt = _reviewed_count_sql(jid)
-        fail_cnt = _effective_failure_count_sql(alias)
+        rev_cnt = reviewed_failure_count_sql(jid, alias)
+        fail_cnt = effective_failure_count_sql(alias)
         return f"({has_failures} AND {rev_cnt} < {fail_cnt})"
     if normalized == "fully_reviewed":
         has_failures = build_test_result_predicate("has_failures", results_alias=alias)
-        rev_cnt = _reviewed_count_sql(jid)
-        fail_cnt = _effective_failure_count_sql(alias)
-        return f"({has_failures} AND {rev_cnt} > 0 AND {rev_cnt} >= {fail_cnt})"
+        rev_cnt = reviewed_failure_count_sql(jid, alias)
+        fail_cnt = effective_failure_count_sql(alias)
+        return f"({has_failures} AND {rev_cnt} >= MAX(1, COALESCE({fail_cnt}, 0)))"
     return ""
 
 
