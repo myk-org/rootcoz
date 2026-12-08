@@ -1035,6 +1035,67 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     expect(screen.getByRole('status')).toHaveTextContent('ATST verified')
     expect(jiraBtn).toBeEnabled()
   })
+
+  it('refreshes jira_verified_method even after switching tabs while a Jira probe is in flight, while ignoring superseded probes', async () => {
+    const jira = mockJiraModeSettings('basic', '')
+    const resolvers: Array<(v: { ok: boolean; message: string }) => void> = []
+    testIntegration.mockImplementation(
+      () => new Promise((r) => { resolvers.push(r) }) as never,
+    )
+    await openJiraTab()
+    expect(get).toHaveBeenCalledTimes(1)
+
+    // Start Jira probe, then switch to CI Sources while it is still in flight
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
+    expect(testIntegration).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+
+    // Backend persists jira_verified_method and the in-flight probe resolves ok
+    jira.setVerified('basic')
+    await act(async () => {
+      resolvers[0]({ ok: true, message: 'Jira verified while away' })
+    })
+    // Banner stays discarded on CI Sources, but metadata still refetched
+    expect(screen.queryByRole('status')).toBeNull()
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2))
+
+    // Returning to Jira shows no stale banner, and switching away asks for confirmation
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    await waitForRow('jira_project_key')
+    expect(screen.queryByRole('status')).toBeNull()
+
+    chooseJiraMethod('PAT (Bearer)')
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog).toHaveTextContent('Switch from Email + API token to PAT (Bearer)?')
+    expect(put).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+
+    // A superseded Jira probe from before a tab round-trip must NOT trigger a refetch
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
+    expect(testIntegration).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    await waitForRow('jira_project_key')
+
+    // Start a newer probe that supersedes resolvers[1]
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
+    expect(testIntegration).toHaveBeenCalledTimes(3)
+
+    await act(async () => {
+      resolvers[1]({ ok: true, message: 'Superseded Jira ok' })
+    })
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(get).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      resolvers[2]({ ok: false, message: 'Latest Jira failed' })
+    })
+    expect(screen.getByRole('status')).toHaveTextContent('Latest Jira failed')
+    expect(get).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('ServerSettingsPage test connection buttons', () => {
