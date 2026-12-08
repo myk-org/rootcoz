@@ -645,11 +645,21 @@ export interface GreenwavePoliciesResponse {
 
 export interface GreenwaveSuggestionCandidate {
   testcase: string
+  status: 'failed' | 'missing' | 'waived' | 'passed' | 'policy'
+  score: number
   decision_context?: string
   policy_id?: string
-  status: 'failed' | 'missing' | 'policy'
-  score: number
+  in_policy?: boolean
+  matched_job?: boolean
 }
+
+export type GreenwaveRecommendationReason =
+  | 'matched_job_blocking'
+  | 'failed_gate_match'
+  | 'matched_job_passed'
+  | 'matched_job_non_policy'
+  | 'ambiguous'
+  | ''
 
 /** Response of `GET /api/results/{jobId}/greenwave-suggestions`. */
 export interface GreenwaveSuggestionsResponse {
@@ -658,6 +668,7 @@ export interface GreenwaveSuggestionsResponse {
   product_version?: string
   subject_identifier?: string
   recommended_testcase: string
+  recommendation_reason?: GreenwaveRecommendationReason
   decision_checked: boolean
   candidates: GreenwaveSuggestionCandidate[]
   error?: string

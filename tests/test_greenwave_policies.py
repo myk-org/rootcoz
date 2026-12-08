@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
@@ -626,6 +627,7 @@ class TestSuggestGreenwaveTestcases:
         assert res == {
             "configured": False,
             "recommended_testcase": "",
+            "recommendation_reason": "",
             "candidates": [],
             "decision_checked": False,
         }
@@ -685,11 +687,16 @@ class TestSuggestGreenwaveTestcases:
             "cnv.specific.network"
         ]
         assert specific["candidates"][0]["policy_id"] == "specific-cnv"
-        assert specific["recommended_testcase"] == "cnv.specific.network"
+        assert specific["candidates"][0]["in_policy"] is True
+        assert specific["candidates"][0]["matched_job"] is False
+        assert specific["recommended_testcase"] == ""
+        assert specific["recommendation_reason"] == "ambiguous"
         assert [c["testcase"] for c in fallback["candidates"]] == [
             "generic.wildcard.check"
         ]
         assert fallback["candidates"][0]["policy_id"] == "wildcard-pb"
+        assert fallback["recommended_testcase"] == ""
+        assert fallback["recommendation_reason"] == "ambiguous"
 
     @pytest.mark.asyncio
     async def test_parallel_decision_ranking_and_token_tier_tiebreakers(self):
@@ -785,7 +792,7 @@ class TestSuggestGreenwaveTestcases:
                 subject_identifier="hco-bundle-registry-container-v5.0.1.rhel9-32",
             )
 
-        assert sorted(decision_contexts_called) == ["ctx_a", "ctx_b"]
+        assert set(decision_contexts_called) == {"ctx_a", "ctx_b"}
         assert res["configured"] is True
         assert res["decision_checked"] is True
         assert all("policy_id" in c for c in res["candidates"])
@@ -803,6 +810,7 @@ class TestSuggestGreenwaveTestcases:
             ("cnv.tier-3.compute-gating", "policy", "p-ctx-a"),
         ]
         assert res["recommended_testcase"] == "cnv.tier-2.network-gating"
+        assert res["recommendation_reason"] == "failed_gate_match"
         # Verify tier-2 bonus gave tier-2.storage-gating a higher score than tier-1.smoke
         scores = {c["testcase"]: c["score"] for c in res["candidates"]}
         assert scores["cnv.tier-2.network-gating"] > scores["cnv.tier-1.storage-gating"]
@@ -845,7 +853,8 @@ class TestSuggestGreenwaveTestcases:
         assert res["candidates"][0]["status"] == "policy"
         assert res["candidates"][0]["policy_id"] == "p1"
         assert res["candidates"][0]["score"] > 0
-        assert res["recommended_testcase"] == "cnv.tier-2.network-gating"
+        assert res["recommended_testcase"] == ""
+        assert res["recommendation_reason"] == "ambiguous"
 
     @pytest.mark.asyncio
     async def test_recommended_testcase_blank_when_only_zero_score_policy_candidates(
@@ -889,6 +898,7 @@ class TestSuggestGreenwaveTestcases:
             for c in res["candidates"]
         )
         assert res["recommended_testcase"] == ""
+        assert res["recommendation_reason"] == "ambiguous"
 
     @pytest.mark.asyncio
     async def test_malformed_upstream_types_in_policies_and_decision_handled_cleanly(
@@ -983,9 +993,450 @@ class TestSuggestGreenwaveTestcases:
             ("cnv.valid.network", "failed", "valid-p"),
             ("cnv.decision.only", "missing", ""),
         ]
+        assert res["recommended_testcase"] == "cnv.valid.network"
+        assert res["recommendation_reason"] == "failed_gate_match"
+
+    @pytest.mark.parametrize(
+        ("ref_url", "job_name", "build_number", "expected"),
+        [
+            (
+                "https://jenkins.example.com/job/ci-gating-net/42/",
+                "ci-gating-net",
+                42,
+                (True, True),
+            ),
+            (
+                "https://jenkins.example.com/job/CI-Gating-Net/41/",
+                "ci-gating-net",
+                42,
+                (True, False),
+            ),
+            (
+                "https://jenkins.example.com/job/my%20encoded%20job/99/console",
+                "my encoded job",
+                99,
+                (True, True),
+            ),
+            (
+                "https://ci.example.com/pipelines/ci-gating-net",
+                "ci-gating-net",
+                42,
+                (True, False),
+            ),
+            (
+                "https://jenkins.example.com/job/ci-gating-net/42/",
+                "ci-gating-net",
+                None,
+                (True, False),
+            ),
+            (
+                "https://jenkins.example.com/job/ci-gating-net-extended/42/",
+                "ci-gating-net",
+                42,
+                (False, False),
+            ),
+            (
+                "ftp://jenkins.example.com/job/ci-gating-net/42/",
+                "ci-gating-net",
+                42,
+                (False, False),
+            ),
+            (
+                "/job/ci-gating-net/42/",
+                "ci-gating-net",
+                42,
+                (False, False),
+            ),
+            (
+                "http://[invalid/job/ci-gating-net/42/",
+                "ci-gating-net",
+                42,
+                (False, False),
+            ),
+            (
+                "https://jenkins.example.com/job/ci-gating-net/42/",
+                "   ",
+                42,
+                (False, False),
+            ),
+            # Jenkins folder jobs (interleaved /job/ and direct slash paths)
+            (
+                "https://jenkins.example.com/job/mtv-base/job/mtv-deploy-dynamic/42/",
+                "mtv-base/mtv-deploy-dynamic",
+                42,
+                (True, True),
+            ),
+            (
+                "https://jenkins.example.com/job/mtv-base/job/mtv-deploy-dynamic/41/",
+                "mtv-base/mtv-deploy-dynamic",
+                42,
+                (True, False),
+            ),
+            (
+                "https://ci.example.com/mtv-base/mtv-deploy-dynamic/42/",
+                "mtv-base/mtv-deploy-dynamic",
+                42,
+                (True, True),
+            ),
+            (
+                "https://ci.example.com/mtv-base/mtv-deploy-dynamic/41/",
+                "mtv-base/mtv-deploy-dynamic",
+                42,
+                (True, False),
+            ),
+            # Hostless and whitespace/control-char URLs rejected
+            (
+                "https:///job/ci-gating-net/42/",
+                "ci-gating-net",
+                42,
+                (False, False),
+            ),
+            (
+                "https://jenkins.example.com/job/ci-gating-net/42/\x00",
+                "ci-gating-net",
+                42,
+                (False, False),
+            ),
+            (
+                "https://jenkins.example.com/job/ci-gating-net/42/\nfoo",
+                "ci-gating-net",
+                42,
+                (False, False),
+            ),
+            (
+                "https://jenkins.example.com/job/ci-gating-net/42/",
+                "///",
+                42,
+                (False, False),
+            ),
+        ],
+    )
+    def test_ref_url_matches_job(
+        self,
+        ref_url: str,
+        job_name: str,
+        build_number: int | None,
+        expected: tuple[bool, bool],
+    ):
+        assert (
+            gw_policies._ref_url_matches_job(ref_url, job_name, build_number)
+            == expected
+        )
+
+    @pytest.mark.asyncio
+    async def test_verbose_sent_only_on_first_context_and_satisfied_requirements_parsed(
+        self,
+    ):
+        import json
+
+        policies = [
+            {
+                "id": "pol-a",
+                "decision_context": "ctx_a",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v1.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.passed-only"},
+                    {"test_case_name": "acme.gate.waived-failed"},
+                    {"test_case_name": "acme.gate.waived-missing"},
+                    {"test_case_name": "acme.gate.static-policy"},
+                ],
+            },
+            {
+                "id": "pol-b",
+                "decision_context": "ctx_b",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v1.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.passed-only"},
+                    {"test_case_name": "acme.gate.waived-plain"},
+                ],
+            },
+        ]
+        seen_payloads: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            payload = json.loads(request.read())
+            seen_payloads.append(payload)
+            if payload["decision_context"] == "ctx_a":
+                return httpx.Response(
+                    200,
+                    json={
+                        "policies_satisfied": True,
+                        "unsatisfied_requirements": [],
+                        "satisfied_requirements": [
+                            {
+                                "type": "test-result-passed",
+                                "testcase": "acme.gate.passed-only",
+                            },
+                            {
+                                "type": "test-result-failed-waived",
+                                "testcase": "acme.gate.waived-failed",
+                            },
+                            {
+                                "type": "test-result-missing-waived",
+                                "testcase": "acme.gate.waived-missing",
+                            },
+                        ],
+                        "results": [
+                            {
+                                "ref_url": "https://ci.example.com/job/some-other-job/1/",
+                                "outcome": "PASSED",
+                                "testcase": {"name": "acme.gate.passed-only"},
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": True,
+                    "unsatisfied_requirements": [],
+                    "satisfied_requirements": [
+                        {
+                            "type": "waived",
+                            "testcase": "acme.gate.waived-plain",
+                        },
+                        {
+                            "type": "test-result-passed",
+                            "testcase": "acme.gate.waived-failed",
+                        },
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="unrelated-job",
+                subject_type="product-build",
+                product_version="acme-v1.0",
+                subject_identifier="acme-v1.0-1",
+            )
+
+        by_ctx = {p["decision_context"]: p for p in seen_payloads}
+        assert by_ctx["ctx_a"].get("verbose") is True
+        assert "verbose" not in by_ctx["ctx_b"]
+        status_by_tc = {c["testcase"]: c["status"] for c in res["candidates"]}
+        assert status_by_tc == {
+            "acme.gate.passed-only": "passed",
+            "acme.gate.waived-failed": "waived",  # waived outranks passed
+            "acme.gate.waived-missing": "waived",
+            "acme.gate.waived-plain": "waived",
+            "acme.gate.static-policy": "policy",
+        }
+        assert res["recommended_testcase"] == ""
+        assert res["recommendation_reason"] == "ambiguous"
+
+    @pytest.mark.asyncio
+    async def test_ref_url_matched_job_in_policy_failed_autofills_top_candidate(self):
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.storage-suite"},
+                    {"test_case_name": "acme.gate.obscure-alpha"},
+                ],
+            }
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.storage-suite",
+                        },
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.obscure-alpha",
+                        },
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/storage-suite-runner/77/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.gate.obscure-alpha"},
+                        }
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="storage-suite-runner",
+                build_number=77,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        assert res["candidates"][0]["testcase"] == "acme.gate.obscure-alpha"
+        assert res["candidates"][0]["matched_job"] is True
+        assert res["candidates"][0]["in_policy"] is True
+        assert res["candidates"][0]["status"] == "failed"
+        assert res["recommended_testcase"] == "acme.gate.obscure-alpha"
+        assert res["recommendation_reason"] == "matched_job_blocking"
+
+    @pytest.mark.asyncio
+    async def test_ref_url_matched_job_passed_does_not_guess_unrelated_missing_gate(
+        self,
+    ):
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.network"},
+                    {"test_case_name": "acme.gate.other-missing"},
+                ],
+            }
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-missing",
+                            "testcase": "acme.gate.other-missing",
+                        }
+                    ],
+                    "satisfied_requirements": [
+                        {
+                            "type": "test-result-passed",
+                            "testcase": "acme.gate.network",
+                        }
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/network-gating/55/",
+                            "outcome": "PASSED",
+                            "testcase": {"name": "acme.gate.network"},
+                        }
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="network-gating",
+                build_number=55,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        by_tc = {c["testcase"]: c for c in res["candidates"]}
+        assert by_tc["acme.gate.network"]["matched_job"] is True
+        assert by_tc["acme.gate.network"]["in_policy"] is True
+        assert by_tc["acme.gate.network"]["status"] == "passed"
+        assert res["recommended_testcase"] == ""
+        assert res["recommendation_reason"] == "matched_job_passed"
+
+    @pytest.mark.asyncio
+    async def test_ref_url_non_policy_match_and_exact_build_preference(self):
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.unrelated-missing"},
+                ],
+            }
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-missing",
+                            "testcase": "acme.gate.unrelated-missing",
+                        }
+                    ],
+                    "results": [
+                        # Older build failed, exact build passed -> exact build wins
+                        {
+                            "ref_url": "https://ci.example.com/job/extra-non-gating/11/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.non-policy.exact-build"},
+                        },
+                        {
+                            "ref_url": "https://ci.example.com/job/extra-non-gating/12/",
+                            "outcome": "PASSED",
+                            "testcase": {"name": "acme.non-policy.exact-build"},
+                        },
+                        # Failed non-policy result from this job
+                        {
+                            "ref_url": "https://ci.example.com/job/extra-non-gating/12/",
+                            "outcome": "ERROR",
+                            "testcase": {"name": "acme.non-policy.failed-check"},
+                        },
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="extra-non-gating",
+                build_number=12,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        ordered = [
+            (c["testcase"], c["status"], c["in_policy"], c["matched_job"])
+            for c in res["candidates"]
+        ]
+        # Bucket order: failed non-policy matched_job (4) > missing in_policy (2) > passed non-policy matched_job (-2)
+        assert ordered == [
+            ("acme.non-policy.failed-check", "failed", False, True),
+            ("acme.gate.unrelated-missing", "missing", True, False),
+            ("acme.non-policy.exact-build", "passed", False, True),
+        ]
+        assert res["recommended_testcase"] == ""
+        assert res["recommendation_reason"] == "matched_job_non_policy"
 
     @pytest.mark.asyncio
     async def test_decision_probe_propagates_cancelled_error(self):
+        class _CancellingStream:
+            async def __aenter__(self) -> Self:
+                raise asyncio.CancelledError()
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
         class _CancellingClient:
             async def __aenter__(self) -> Self:
                 return self
@@ -993,8 +1444,8 @@ class TestSuggestGreenwaveTestcases:
             async def __aexit__(self, *_args: object) -> None:
                 return None
 
-            async def post(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
-                raise asyncio.CancelledError()
+            def stream(self, *_args: Any, **_kwargs: Any) -> _CancellingStream:
+                return _CancellingStream()
 
         settings = _make_settings(greenwave_policy_url=POLICY_BASE)
         with (
@@ -1013,6 +1464,819 @@ class TestSuggestGreenwaveTestcases:
                 product_version="hco-bundle-v5.0.1",
                 subject_identifier="hco-bundle-v5.0.1.rhel9-1",
             )
+
+    @pytest.mark.asyncio
+    async def test_matched_job_passed_and_non_policy_take_precedence_over_unrelated_failed_gate(
+        self,
+    ):
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.network-alpha"},
+                    {"test_case_name": "acme.gate.network-beta"},
+                ],
+            }
+        ]
+
+        # 1. matched_job_passed beats unrelated in_policy failed gate with score > 0
+        def passed_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.network-beta",
+                        }
+                    ],
+                    "satisfied_requirements": [
+                        {
+                            "type": "test-result-passed",
+                            "testcase": "acme.gate.network-alpha",
+                        }
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/network-beta-runner/10/",
+                            "outcome": "PASSED",
+                            "testcase": {"name": "acme.gate.network-alpha"},
+                        }
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(passed_handler):
+            res_passed = await suggest_greenwave_testcases(
+                settings,
+                job_name="network-beta-runner",
+                build_number=10,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+        assert res_passed["recommended_testcase"] == ""
+        assert res_passed["recommendation_reason"] == "matched_job_passed"
+
+        # 2. matched_job_non_policy beats unrelated in_policy failed gate with score > 0
+        clear_policy_cache()
+
+        def non_policy_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.network-beta",
+                        }
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/network-beta-runner/10/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.extra.non-policy-check"},
+                        }
+                    ],
+                },
+            )
+
+        with _mock_async_http(non_policy_handler):
+            res_non_policy = await suggest_greenwave_testcases(
+                settings,
+                job_name="network-beta-runner",
+                build_number=10,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+        assert res_non_policy["recommended_testcase"] == ""
+        assert res_non_policy["recommendation_reason"] == "matched_job_non_policy"
+
+    @pytest.mark.asyncio
+    async def test_ties_in_matched_job_blocking_and_failed_gate_match_return_ambiguous(
+        self,
+    ):
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.network-a"},
+                    {"test_case_name": "acme.gate.network-b"},
+                ],
+            }
+        ]
+
+        # 1. Tie in matched_job_blocking (same bucket + same score) -> ambiguous
+        def blocking_tie_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.network-a",
+                        },
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.network-b",
+                        },
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/network-suite/42/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.gate.network-a"},
+                        },
+                        {
+                            "ref_url": "https://ci.example.com/job/network-suite/42/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.gate.network-b"},
+                        },
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(blocking_tie_handler):
+            res_blocking_tie = await suggest_greenwave_testcases(
+                settings,
+                job_name="network-suite",
+                build_number=42,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+        assert res_blocking_tie["recommended_testcase"] == ""
+        assert res_blocking_tie["recommendation_reason"] == "ambiguous"
+
+        # 2. Tie in failed_gate_match (no matched_job, equal score > 0) -> ambiguous
+        clear_policy_cache()
+
+        def heuristic_tie_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.network-a",
+                        },
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.network-b",
+                        },
+                    ],
+                },
+            )
+
+        with _mock_async_http(heuristic_tie_handler):
+            res_heuristic_tie = await suggest_greenwave_testcases(
+                settings,
+                job_name="network-suite",
+                build_number=42,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+        assert res_heuristic_tie["recommended_testcase"] == ""
+        assert res_heuristic_tie["recommendation_reason"] == "ambiguous"
+
+    @pytest.mark.asyncio
+    async def test_exact_build_filtering_drops_stale_build_distinct_testcase(self):
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.stale-build-tc"},
+                    {"test_case_name": "acme.gate.exact-build-tc"},
+                ],
+            }
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.stale-build-tc",
+                        },
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.exact-build-tc",
+                        },
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/ci-runner/41/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.gate.stale-build-tc"},
+                        },
+                        {
+                            "ref_url": "https://ci.example.com/job/ci-runner/42/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.gate.exact-build-tc"},
+                        },
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="ci-runner",
+                build_number=42,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        by_tc = {c["testcase"]: c for c in res["candidates"]}
+        assert by_tc["acme.gate.exact-build-tc"]["matched_job"] is True
+        assert by_tc["acme.gate.stale-build-tc"]["matched_job"] is False
+        assert res["recommended_testcase"] == "acme.gate.exact-build-tc"
+        assert res["recommendation_reason"] == "matched_job_blocking"
+
+    @pytest.mark.asyncio
+    async def test_verbose_fallback_on_first_context_failure_or_empty_results_and_skip_when_job_empty(
+        self,
+    ):
+        policies = [
+            {
+                "id": "pol-a",
+                "decision_context": "ctx_a",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [{"test_case_name": "acme.gate.a"}],
+            },
+            {
+                "id": "pol-b",
+                "decision_context": "ctx_b",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [{"test_case_name": "acme.gate.b"}],
+            },
+            {
+                "id": "pol-c",
+                "decision_context": "ctx_c",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [{"test_case_name": "acme.gate.c"}],
+            },
+        ]
+
+        # 1. ctx_a fails (HTTP 500), ctx_b succeeds without requirements, ctx_c succeeds WITH requirements
+        #    -> single verbose fallback prefers ctx_c!
+        seen_fail: list[dict[str, Any]] = []
+
+        def fail_first_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            payload = json.loads(request.read())
+            seen_fail.append(payload)
+            ctx = payload["decision_context"]
+            if ctx == "ctx_a":
+                return httpx.Response(500, text="boom")
+            if ctx == "ctx_b":
+                return httpx.Response(
+                    200,
+                    json={
+                        "policies_satisfied": True,
+                        "unsatisfied_requirements": [],
+                        "satisfied_requirements": [],
+                    },
+                )
+            body: dict[str, Any] = {
+                "policies_satisfied": False,
+                "unsatisfied_requirements": [
+                    {"type": "test-result-failed", "testcase": "acme.gate.c"}
+                ],
+            }
+            if payload.get("verbose"):
+                body["results"] = [
+                    {
+                        "ref_url": "https://ci.example.com/job/target-job/7/",
+                        "outcome": "FAILED",
+                        "testcase": {"name": "acme.gate.c"},
+                    }
+                ]
+            return httpx.Response(200, json=body)
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(fail_first_handler):
+            res_fb = await suggest_greenwave_testcases(
+                settings,
+                job_name="target-job",
+                build_number=7,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        verbose_ctxs = [
+            p["decision_context"] for p in seen_fail if p.get("verbose") is True
+        ]
+        assert verbose_ctxs == ["ctx_a", "ctx_c"]
+        assert res_fb["recommended_testcase"] == "acme.gate.c"
+        assert res_fb["recommendation_reason"] == "matched_job_blocking"
+
+        # 2. ctx_a returns 200 with results: [], ctx_b succeeds with requirements -> fallback to ctx_b
+        clear_policy_cache()
+        seen_empty: list[dict[str, Any]] = []
+
+        def empty_results_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies[:2]})
+            payload = json.loads(request.read())
+            seen_empty.append(payload)
+            ctx = payload["decision_context"]
+            if ctx == "ctx_a":
+                return httpx.Response(
+                    200,
+                    json={
+                        "policies_satisfied": True,
+                        "unsatisfied_requirements": [],
+                        "results": [],
+                    },
+                )
+            body: dict[str, Any] = {
+                "policies_satisfied": False,
+                "unsatisfied_requirements": [
+                    {"type": "test-result-failed", "testcase": "acme.gate.b"}
+                ],
+            }
+            if payload.get("verbose"):
+                body["results"] = [
+                    {
+                        "ref_url": "https://ci.example.com/job/target-job/8/",
+                        "outcome": "FAILED",
+                        "testcase": {"name": "acme.gate.b"},
+                    }
+                ]
+            return httpx.Response(200, json=body)
+
+        with _mock_async_http(empty_results_handler):
+            res_empty = await suggest_greenwave_testcases(
+                settings,
+                job_name="target-job",
+                build_number=8,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+        assert [
+            p["decision_context"] for p in seen_empty if p.get("verbose") is True
+        ] == ["ctx_a", "ctx_b"]
+        assert res_empty["recommended_testcase"] == "acme.gate.b"
+        assert res_empty["recommendation_reason"] == "matched_job_blocking"
+
+        # 3. Empty job_name -> NEVER sends verbose: True
+        clear_policy_cache()
+        seen_no_job: list[dict[str, Any]] = []
+
+        def no_job_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies[:2]})
+            payload = json.loads(request.read())
+            seen_no_job.append(payload)
+            return httpx.Response(200, json={"unsatisfied_requirements": []})
+
+        with _mock_async_http(no_job_handler):
+            await suggest_greenwave_testcases(
+                settings,
+                job_name="",
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+        assert len(seen_no_job) == 2
+        assert all("verbose" not in p for p in seen_no_job)
+
+    @pytest.mark.asyncio
+    async def test_explicit_requirement_types_and_non_terminal_resultsdb_outcomes(self):
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.errored"},
+                    {"test_case_name": "acme.gate.excluded-ok"},
+                ],
+            }
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-errored",
+                            "testcase": "acme.gate.errored",
+                        },
+                        {
+                            "type": "invalid-gating-yaml",
+                            "testcase": "acme.ignored.invalid-yaml",
+                        },
+                        {
+                            "type": "blacklisted",
+                            "testcase": "acme.ignored.blacklisted",
+                        },
+                        {
+                            "type": "unknown-future-type",
+                            "testcase": "acme.ignored.unknown",
+                        },
+                    ],
+                    "satisfied_requirements": [
+                        {
+                            "type": "excluded",
+                            "testcase": "acme.gate.excluded-ok",
+                        },
+                        {
+                            "type": "fetched-gating-yaml",
+                            "testcase": "acme.ignored.fetched-yaml",
+                        },
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/my-job/5/",
+                            "outcome": "QUEUED",
+                            "testcase": {"name": "acme.non-policy.queued"},
+                        },
+                        {
+                            "ref_url": "https://ci.example.com/job/my-job/5/",
+                            "outcome": "RUNNING",
+                            "testcase": {"name": "acme.non-policy.running"},
+                        },
+                        {
+                            "ref_url": "https://ci.example.com/job/my-job/5/",
+                            "outcome": 12345,
+                            "testcase": {"name": "acme.non-policy.non-string"},
+                        },
+                        {
+                            "ref_url": "https://ci.example.com/job/my-job/5/",
+                            "outcome": "",
+                            "testcase": {"name": "acme.non-policy.blank"},
+                        },
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="my-job",
+                build_number=5,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        by_tc = {c["testcase"]: c for c in res["candidates"]}
+        assert set(by_tc) == {"acme.gate.errored", "acme.gate.excluded-ok"}
+        assert by_tc["acme.gate.errored"]["status"] == "failed"
+        # "excluded" in satisfied_requirements was ignored, so status remains "policy"
+        assert by_tc["acme.gate.excluded-ok"]["status"] == "policy"
+        assert all(not c["matched_job"] for c in res["candidates"])
+
+    @pytest.mark.asyncio
+    async def test_oversized_policies_raises_and_oversized_decision_fails_soft(self):
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+
+        # 1a. /policies fast-fails on Content-Length > cap
+        def cl_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Length": "999999999"},
+                content=b"{}",
+            )
+
+        with (
+            patch.object(gw_policies, "_MAX_POLICY_RESPONSE_BYTES", 64),
+            _mock_async_http(cl_handler),
+            pytest.raises(GreenwavePolicyFetchError, match="exceeded"),
+        ):
+            await inspect_greenwave_policies(settings)
+
+        # 1b. /policies enforces streamed byte cap when Content-Length is absent
+        class _ChunkedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"policies": ['
+                yield b" " * 100
+                yield b"]}"
+
+        def streamed_policies_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_ChunkedStream())
+
+        with (
+            patch.object(gw_policies, "_MAX_POLICY_RESPONSE_BYTES", 64),
+            _mock_async_http(streamed_policies_handler),
+            pytest.raises(GreenwavePolicyFetchError, match="exceeded"),
+        ):
+            await inspect_greenwave_policies(settings)
+
+        # 2. Oversized /decision fails soft (returns policy candidates, decision_checked=False)
+        clear_policy_cache()
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [{"test_case_name": "acme.gate.network"}],
+            }
+        ]
+
+        def oversized_decision_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                content=b'{"unsatisfied_requirements": [], "pad": "'
+                + (b"x" * 200)
+                + b'"}',
+            )
+
+        with (
+            patch.object(gw_policies, "_MAX_DECISION_RESPONSE_BYTES", 64),
+            _mock_async_http(oversized_decision_handler),
+        ):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="network-job",
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+        assert res["configured"] is True
+        assert res["decision_checked"] is False
+        assert [c["testcase"] for c in res["candidates"]] == ["acme.gate.network"]
+
+    @pytest.mark.asyncio
+    async def test_verbose_too_large_retries_first_context_non_verbose_and_skips_verbose_fallback(
+        self,
+    ):
+        policies = [
+            {
+                "id": "pol-a",
+                "decision_context": "ctx_a",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [{"test_case_name": "acme.gate.a"}],
+            },
+            {
+                "id": "pol-b",
+                "decision_context": "ctx_b",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [{"test_case_name": "acme.gate.b"}],
+            },
+        ]
+        seen: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            payload = json.loads(request.read())
+            seen.append(payload)
+            ctx = payload["decision_context"]
+            if ctx == "ctx_a" and payload.get("verbose"):
+                return httpx.Response(
+                    200,
+                    content=b'{"results": [], "pad": "' + (b"x" * 512) + b'"}',
+                )
+            if ctx == "ctx_a":
+                return httpx.Response(
+                    200,
+                    json={
+                        "unsatisfied_requirements": [
+                            {"type": "test-result-failed", "testcase": "acme.gate.a"}
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "unsatisfied_requirements": [
+                        {"type": "test-result-missing", "testcase": "acme.gate.b"}
+                    ]
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with (
+            patch.object(gw_policies, "_MAX_DECISION_RESPONSE_BYTES", 256),
+            _mock_async_http(handler),
+        ):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="target-job",
+                build_number=7,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        assert res["decision_checked"] is True
+        calls = [(p["decision_context"], bool(p.get("verbose"))) for p in seen]
+        assert calls.count(("ctx_a", True)) == 1
+        assert calls.count(("ctx_a", False)) == 1
+        assert calls.count(("ctx_b", False)) == 1
+        assert ("ctx_b", True) not in calls
+        by_tc = {c["testcase"]: c for c in res["candidates"]}
+        assert by_tc["acme.gate.a"]["status"] == "failed"
+        assert by_tc["acme.gate.b"]["status"] == "missing"
+
+    @pytest.mark.asyncio
+    async def test_verbose_timeout_retries_first_context_non_verbose_and_recovers_requirements(
+        self,
+    ):
+        policies = [
+            {
+                "id": "pol-a",
+                "decision_context": "ctx_a",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.a-fail"},
+                    {"test_case_name": "acme.gate.a-pass"},
+                ],
+            },
+            {
+                "id": "pol-b",
+                "decision_context": "ctx_b",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [{"test_case_name": "acme.gate.b"}],
+            },
+        ]
+        seen: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            payload = json.loads(request.read())
+            seen.append(payload)
+            ctx = payload["decision_context"]
+            if ctx == "ctx_a" and payload.get("verbose"):
+                raise httpx.ReadTimeout("timed out", request=request)
+            if ctx == "ctx_a":
+                return httpx.Response(
+                    200,
+                    json={
+                        "unsatisfied_requirements": [
+                            {
+                                "type": "test-result-failed",
+                                "testcase": "acme.gate.a-fail",
+                            }
+                        ],
+                        "satisfied_requirements": [
+                            {
+                                "type": "test-result-passed",
+                                "testcase": "acme.gate.a-pass",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(200, json={"unsatisfied_requirements": []})
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="target-job",
+                build_number=7,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        assert res["decision_checked"] is True
+        calls = [(p["decision_context"], bool(p.get("verbose"))) for p in seen]
+        assert calls.count(("ctx_a", True)) == 1
+        assert calls.count(("ctx_a", False)) == 1
+        assert calls.count(("ctx_b", False)) == 1
+        assert ("ctx_b", True) not in calls
+        by_tc = {c["testcase"]: c for c in res["candidates"]}
+        assert by_tc["acme.gate.a-fail"]["status"] == "failed"
+        assert by_tc["acme.gate.a-pass"]["status"] == "passed"
+
+    @pytest.mark.asyncio
+    async def test_matched_job_in_policy_status_policy_ranks_above_unmatched_policy(
+        self,
+    ):
+        matched_bucket = gw_policies._candidate_sort_bucket(
+            {
+                "testcase": "acme.gate.matched",
+                "status": "policy",
+                "score": 0,
+                "decision_context": "ctx_release",
+                "policy_id": "pol-gate",
+                "in_policy": True,
+                "matched_job": True,
+            }
+        )
+        unmatched_bucket = gw_policies._candidate_sort_bucket(
+            {
+                "testcase": "acme.gate.unmatched",
+                "status": "policy",
+                "score": 100,
+                "decision_context": "ctx_release",
+                "policy_id": "pol-gate",
+                "in_policy": True,
+                "matched_job": False,
+            }
+        )
+        assert matched_bucket == 1
+        assert unmatched_bucket == 0
+        assert matched_bucket > unmatched_bucket
+
+        policies = [
+            {
+                "id": "pol-gate",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.target-unrelated"},
+                    {"test_case_name": "acme.gate.matched-only"},
+                ],
+            }
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": True,
+                    "unsatisfied_requirements": [],
+                    "satisfied_requirements": [],
+                    "results": [
+                        {
+                            "ref_url": "https://ci.example.com/job/target-job/9/",
+                            "outcome": "PASSED",
+                            "testcase": {"name": "acme.gate.matched-only"},
+                        }
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="target-job",
+                build_number=9,
+                subject_type="product-build",
+                product_version="acme-v2.0",
+                subject_identifier="acme-v2.0-1",
+            )
+
+        assert [c["testcase"] for c in res["candidates"]] == [
+            "acme.gate.matched-only",
+            "acme.gate.target-unrelated",
+        ]
+        assert res["candidates"][0]["matched_job"] is True
+        assert res["candidates"][0]["status"] == "policy"
+        assert res["candidates"][1]["matched_job"] is False
+        assert res["candidates"][1]["status"] == "policy"
+        assert res["candidates"][1]["score"] > res["candidates"][0]["score"]
 
 
 def _create_viewer_and_login(client) -> None:
@@ -1230,6 +2494,65 @@ class TestGreenwavePolicyApiEndpoints:
             )
             assert body["product_version"] == "hco-bundle-registry-container-v5.0.1"
             assert body["recommended_testcase"] == "cnv-qe.tier-2.network-gating"
+            assert body["recommendation_reason"] == "failed_gate_match"
+
+            # 2b. Child build_number is forwarded so verbose ref_url matches this job
+            clear_policy_cache()
+
+            def verbose_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/policies"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "policies": [
+                                {
+                                    "id": "cnv-50",
+                                    "decision_context": "cvp_release",
+                                    "subject_type": "product-build",
+                                    "product_versions": [
+                                        "hco-bundle-registry-container-v5.0.*"
+                                    ],
+                                    "rules": [
+                                        {"test_case_name": "acme.unrelated.gate-name"}
+                                    ],
+                                }
+                            ]
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "policies_satisfied": False,
+                        "unsatisfied_requirements": [
+                            {
+                                "type": "test-result-failed",
+                                "testcase": "acme.unrelated.gate-name",
+                            }
+                        ],
+                        "results": [
+                            {
+                                "ref_url": "https://jenkins.example.com/job/cnv-5.0-network-gating/42/",
+                                "outcome": "FAILED",
+                                "testcase": {"name": "acme.unrelated.gate-name"},
+                            }
+                        ],
+                    },
+                )
+
+            with _mock_async_http(verbose_handler):
+                matched_resp = client.get(
+                    "/api/results/job-gw-1/greenwave-suggestions",
+                    params={
+                        "child_job_name": "cnv-5.0-network-gating",
+                        "child_build_number": 42,
+                    },
+                )
+            assert matched_resp.status_code == 200
+            matched_body = matched_resp.json()
+            assert matched_body["recommended_testcase"] == "acme.unrelated.gate-name"
+            assert matched_body["recommendation_reason"] == "matched_job_blocking"
+            assert matched_body["candidates"][0]["matched_job"] is True
+            assert matched_body["candidates"][0]["in_policy"] is True
 
             # 3. Unknown job -> 404; invalid child scope -> 400
             assert (
@@ -1265,8 +2588,113 @@ class TestGreenwavePolicyApiEndpoints:
             assert soft_body["product_version"] == "override-pv"
             assert soft_body["candidates"] == []
             assert soft_body["recommended_testcase"] == ""
+            assert soft_body["recommendation_reason"] == ""
             assert soft_body["decision_checked"] is False
             assert "HTTP 503" in soft_body["error"]
+
+    def test_results_greenwave_suggestions_prow_build_id_and_non_ascii_digit_safety(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "gw_prow_build_id.db"
+        env = {
+            "GREENWAVE_POLICY_URL": POLICY_BASE,
+            "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER": "acme-{tag}",
+            "GREENWAVE_DEFAULT_PRODUCT_VERSION": "acme-{ver}",
+        }
+
+        async def _seed() -> None:
+            # Prow job: build_number=0, numeric ASCII build_id
+            await storage.save_result(
+                job_id="job-prow-1",
+                jenkins_url="https://prow.example.com/view/gs/logs/prow-net-job/1894561234567890123",
+                status="completed",
+                result={
+                    "job_name": "prow-net-job",
+                    "build_number": 0,
+                    "build_id": "1894561234567890123",
+                    "tags": ["v2.0.1-1"],
+                    "failures": [],
+                },
+            )
+            # Non-ASCII Unicode digit build_id ('²'.isdigit() is True, int('²') raises ValueError)
+            await storage.save_result(
+                job_id="job-unicode-1",
+                jenkins_url="https://ci.example.com/job/unicode-job/2",
+                status="completed",
+                result={
+                    "job_name": "unicode-job",
+                    "build_number": 0,
+                    "build_id": "²",
+                    "tags": ["v2.0.1-1"],
+                    "failures": [],
+                },
+            )
+
+        policies = [
+            {
+                "id": "acme-pol",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": ["acme-v2.*"],
+                "rules": [
+                    {"test_case_name": "acme.gate.stale-prow"},
+                    {"test_case_name": "acme.gate.exact-prow"},
+                ],
+            }
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.stale-prow",
+                        },
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "acme.gate.exact-prow",
+                        },
+                    ],
+                    "results": [
+                        {
+                            "ref_url": "https://prow.example.com/view/gs/logs/prow-net-job/1894561234567890122/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.gate.stale-prow"},
+                        },
+                        {
+                            "ref_url": "https://prow.example.com/view/gs/logs/prow-net-job/1894561234567890123/",
+                            "outcome": "FAILED",
+                            "testcase": {"name": "acme.gate.exact-prow"},
+                        },
+                    ],
+                },
+            )
+
+        for client in make_app_client(db_path, env):
+            asyncio.run(_seed())
+            _create_viewer_and_login(client)
+
+            # 1. Prow numeric build_id resolves to exact build match
+            with _mock_async_http(handler):
+                prow_resp = client.get("/api/results/job-prow-1/greenwave-suggestions")
+            assert prow_resp.status_code == 200
+            prow_body = prow_resp.json()
+            assert prow_body["recommended_testcase"] == "acme.gate.exact-prow"
+            assert prow_body["recommendation_reason"] == "matched_job_blocking"
+
+            # 2. Non-ASCII digit '²' does not raise 500; passes build_number=None cleanly
+            clear_policy_cache()
+            with _mock_async_http(handler):
+                uni_resp = client.get(
+                    "/api/results/job-unicode-1/greenwave-suggestions"
+                )
+            assert uni_resp.status_code == 200
+            assert uni_resp.json()["configured"] is True
 
     def test_capabilities_exposes_greenwave_policy_configured(self, tmp_path: Path):
         db_unset = tmp_path / "caps_unset.db"

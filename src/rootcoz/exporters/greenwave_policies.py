@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
 import os
 import re
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from typing import Any, TypedDict
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -31,6 +32,7 @@ from rootcoz.config import (
 from rootcoz.exporters.base import ExporterPrerequisiteError
 from rootcoz.exporters.greenwave_auth import _scrub_exception_detail, _ssl_kwargs
 from rootcoz.exporters.greenwave_exporter import normalize_waiverdb_api_base
+from rootcoz.url_utils import has_whitespace_or_control
 from rootcoz.utils import (
     sanitize_gating_identifier,
     strip_gating_text,
@@ -53,8 +55,20 @@ _DECISION_TIMEOUT = 5.0
 #: Cap on parallel ``POST /decision`` requests per suggestion call.
 _MAX_DECISION_CONTEXTS = 10
 
+#: Maximum response body size (bytes) accepted from ``GET /policies``.
+_MAX_POLICY_RESPONSE_BYTES = 5 * 1024 * 1024
+
+#: Maximum response body size (bytes) accepted from ``POST /decision``.
+_MAX_DECISION_RESPONSE_BYTES = 5 * 1024 * 1024
+
 #: Status priority for candidate deduplication and ranking.
-_STATUS_RANK: dict[str, int] = {"failed": 2, "missing": 1, "policy": 0}
+_STATUS_RANK: dict[str, int] = {
+    "failed": 5,
+    "missing": 4,
+    "waived": 3,
+    "passed": 2,
+    "policy": 1,
+}
 
 
 class _GreenwaveCandidate(TypedDict):
@@ -63,6 +77,8 @@ class _GreenwaveCandidate(TypedDict):
     score: int
     decision_context: str
     policy_id: str
+    in_policy: bool
+    matched_job: bool
 
 
 #: Generic filler words ignored during testcase token-overlap scoring.
@@ -98,6 +114,43 @@ _policy_cache: OrderedDict[_PolicyCacheKey, tuple[float, list[dict[str, Any]]]] 
 
 class GreenwavePolicyFetchError(RuntimeError):
     """Raised when Greenwave's read-only policy endpoint cannot be queried."""
+
+
+class _ResponseTooLargeError(RuntimeError):
+    """Raised when a streamed Greenwave HTTP response exceeds its byte cap."""
+
+
+async def _stream_json(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int,
+    **kwargs: Any,
+) -> tuple[int, Any]:
+    """Stream an HTTP response with a hard byte cap and decode JSON on HTTP 200."""
+    async with client.stream(method, url, **kwargs) as response:
+        status_code = response.status_code
+        if status_code != 200:
+            return status_code, None
+        raw_cl = response.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                content_length = int(raw_cl.strip())
+            except ValueError:
+                content_length = None
+            if content_length is not None and content_length > max_bytes:
+                raise _ResponseTooLargeError(
+                    f"Response Content-Length {content_length} exceeds {max_bytes} bytes"
+                )
+        buf = bytearray()
+        async for chunk in response.aiter_bytes():
+            if len(buf) + len(chunk) > max_bytes:
+                raise _ResponseTooLargeError(
+                    f"Response body exceeded {max_bytes} bytes"
+                )
+            buf.extend(chunk)
+    return status_code, json.loads(buf)
 
 
 def clear_policy_cache() -> None:
@@ -173,29 +226,32 @@ async def _fetch_policies(settings: Settings, api_base: str) -> list[dict[str, A
     url = f"{api_base}/policies"
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            response = await client.get(url)
+            status_code, payload = await _stream_json(
+                client, "GET", url, max_bytes=_MAX_POLICY_RESPONSE_BYTES
+            )
+    except _ResponseTooLargeError as exc:
+        raise GreenwavePolicyFetchError(
+            f"Greenwave policies response exceeded {_MAX_POLICY_RESPONSE_BYTES} bytes"
+        ) from exc
     except (httpx.HTTPError, OSError) as exc:
         raise GreenwavePolicyFetchError(
             f"Failed to fetch Greenwave policies: {_scrub_exception_detail(exc, settings)}"
+        ) from exc
+    except ValueError as exc:
+        raise GreenwavePolicyFetchError(
+            "Greenwave policies endpoint returned invalid JSON"
         ) from exc
 
     logger.debug(
         "Fetched Greenwave policies from %s (HTTP %d)",
         url,
-        response.status_code,
+        status_code,
     )
 
-    if response.status_code != 200:
+    if status_code != 200:
         raise GreenwavePolicyFetchError(
-            f"Greenwave policies endpoint returned HTTP {response.status_code}"
+            f"Greenwave policies endpoint returned HTTP {status_code}"
         )
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise GreenwavePolicyFetchError(
-            "Greenwave policies endpoint returned invalid JSON"
-        ) from exc
 
     if isinstance(payload, dict) and isinstance(payload.get("policies"), list):
         raw_policies = payload["policies"]
@@ -372,6 +428,164 @@ def _score_testcase(
     return score
 
 
+def _ref_url_matches_job(
+    ref_url: str, job_name: str, build_number: int | None
+) -> tuple[bool, bool]:
+    """Match a ResultsDB ``ref_url`` path segment against *job_name* and optional *build_number*."""
+    clean_job = job_name.strip()
+    cleaned_url = ref_url.strip()
+    if not clean_job or not cleaned_url or has_whitespace_or_control(cleaned_url):
+        return False, False
+    job_parts = [p.lower() for p in clean_job.split("/") if p]
+    if not job_parts:
+        return False, False
+    try:
+        parsed = urlparse(cleaned_url)
+        _ = parsed.port
+    except ValueError:
+        return False, False
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return False, False
+    segments_lower = [
+        seg.lower() for part in parsed.path.split("/") if (seg := unquote(part))
+    ]
+    build_str = str(build_number) if build_number is not None else None
+    interleaved: list[str] | None = None
+    if len(job_parts) > 1:
+        interleaved = []
+        for idx_part, part in enumerate(job_parts):
+            if idx_part > 0:
+                interleaved.append("job")
+            interleaved.append(part)
+    matched = False
+    for idx in range(len(segments_lower)):
+        for pattern in (job_parts, interleaved):
+            if pattern is None:
+                continue
+            next_idx = idx + len(pattern)
+            if segments_lower[idx:next_idx] != pattern:
+                continue
+            matched = True
+            if (
+                build_str is not None
+                and next_idx < len(segments_lower)
+                and segments_lower[next_idx] == build_str
+            ):
+                return True, True
+    return matched, False
+
+
+def _record_decision_requirements(
+    statuses: dict[str, tuple[str, str]],
+    raw_reqs: Any,
+    *,
+    ctx: str,
+    satisfied: bool,
+) -> None:
+    """Record unsatisfied or satisfied Greenwave requirement statuses into *statuses*."""
+    if not isinstance(raw_reqs, list):
+        return
+    for req in raw_reqs:
+        if not isinstance(req, dict):
+            continue
+        req_type = req.get("type")
+        if not isinstance(req_type, str) or not req_type:
+            continue
+        if satisfied:
+            if req_type == "waived" or req_type.endswith("-waived"):
+                new_status = "waived"
+            elif req_type == "test-result-passed":
+                new_status = "passed"
+            else:
+                continue
+        else:
+            if req_type in ("test-result-failed", "test-result-errored"):
+                new_status = "failed"
+            elif req_type == "test-result-missing":
+                new_status = "missing"
+            else:
+                continue
+        raw_tc = req.get("testcase")
+        if not isinstance(raw_tc, str):
+            continue
+        tc = sanitize_gating_identifier(raw_tc)
+        if not tc:
+            continue
+        prev = statuses.get(tc)
+        if prev is None or _STATUS_RANK[new_status] > _STATUS_RANK[prev[0]]:
+            statuses[tc] = (new_status, ctx)
+
+
+def _record_verbose_results(
+    job_result_entries: dict[str, tuple[str, bool]],
+    raw_results: Any,
+    *,
+    job_name: str,
+    build_number: int | None,
+) -> None:
+    """Match verbose Greenwave ``results[]`` entries against *job_name* and *build_number*."""
+    if not job_name or not isinstance(raw_results, list):
+        return
+    for res in raw_results:
+        if not isinstance(res, dict):
+            continue
+        raw_ref_url = res.get("ref_url")
+        if not isinstance(raw_ref_url, str):
+            continue
+        matched, exact_build = _ref_url_matches_job(raw_ref_url, job_name, build_number)
+        if not matched:
+            continue
+        raw_tc_obj = res.get("testcase")
+        raw_tc_name = raw_tc_obj.get("name") if isinstance(raw_tc_obj, dict) else None
+        if not isinstance(raw_tc_name, str):
+            continue
+        tc = sanitize_gating_identifier(raw_tc_name)
+        if not tc:
+            continue
+        raw_outcome = res.get("outcome")
+        if not isinstance(raw_outcome, str):
+            continue
+        outcome = raw_outcome.strip().upper()
+        if outcome in ("FAILED", "ERROR", "NEEDS_INSPECTION"):
+            mapped_status = "failed"
+        elif outcome in ("PASSED", "INFO"):
+            mapped_status = "passed"
+        else:
+            continue
+        prev = job_result_entries.get(tc)
+        if prev is None or (exact_build, _STATUS_RANK[mapped_status]) > (
+            prev[1],
+            _STATUS_RANK[prev[0]],
+        ):
+            job_result_entries[tc] = (mapped_status, exact_build)
+
+
+def _candidate_sort_bucket(item: _GreenwaveCandidate) -> int:
+    """Rank candidates by gating priority: matched job + blocking policy first."""
+    matched_job = item["matched_job"]
+    in_policy = item["in_policy"]
+    status = item["status"]
+    if matched_job and in_policy:
+        if status == "failed":
+            return 6
+        if status == "missing":
+            return 5
+        if status in ("waived", "passed", "policy"):
+            return 1
+    if matched_job and not in_policy:
+        return 4 if status == "failed" else -2
+    if in_policy:
+        if status == "failed":
+            return 3
+        if status == "missing":
+            return 2
+        if status == "policy":
+            return 0
+        if status in ("waived", "passed"):
+            return -1
+    return -2
+
+
 async def _query_decision_contexts(
     settings: Settings,
     *,
@@ -380,13 +594,15 @@ async def _query_decision_contexts(
     subject_type: str,
     product_version: str,
     subject_identifier: str,
-) -> tuple[bool, dict[str, tuple[str, str]]]:
+    job_name: str = "",
+    build_number: int | None = None,
+) -> tuple[bool, dict[str, tuple[str, str]], dict[str, str]]:
     """Probe ``POST <api_base>/decision`` in parallel, failing soft on errors.
 
-    Returns ``(decision_checked, {testcase: (status, decision_context)})``.
+    Returns ``(decision_checked, {testcase: (status, decision_context)}, {testcase: outcome_status})``.
     """
     if not decision_contexts:
-        return False, {}
+        return False, {}, {}
 
     try:
         client_kwargs = _policy_client_kwargs(settings, timeout=_DECISION_TIMEOUT)
@@ -395,91 +611,182 @@ async def _query_decision_contexts(
             "Skipping Greenwave /decision probe due to TLS setup error: %s",
             _scrub_exception_detail(exc, settings),
         )
-        return False, {}
+        return False, {}, {}
 
     url = f"{api_base}/decision"
+    clean_job_name = strip_gating_text(job_name or "").strip()
 
     async def _probe_one(
-        client: httpx.AsyncClient, ctx: str
-    ) -> tuple[str, dict[str, Any] | None]:
-        payload = {
+        client: httpx.AsyncClient, ctx: str, *, verbose: bool
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        payload: dict[str, Any] = {
             "decision_context": ctx,
             "product_version": product_version,
             "subject_type": subject_type,
             "subject_identifier": subject_identifier,
         }
-        response = await client.post(url, json=payload)
-        if response.status_code != 200:
+        if verbose:
+            payload["verbose"] = True
+        try:
+            status_code, body = await _stream_json(
+                client,
+                "POST",
+                url,
+                max_bytes=_MAX_DECISION_RESPONSE_BYTES,
+                json=payload,
+            )
+        except _ResponseTooLargeError as exc:
+            logger.debug(
+                "Greenwave /decision probe for context '%s' exceeded size cap: %s",
+                ctx,
+                _scrub_exception_detail(exc, settings),
+            )
+            return ctx, None, "too_large"
+        except httpx.TimeoutException as exc:
+            logger.debug(
+                "Greenwave /decision probe for context '%s' timed out: %s",
+                ctx,
+                _scrub_exception_detail(exc, settings),
+            )
+            return ctx, None, "timeout"
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            logger.debug(
+                "Greenwave /decision probe for context '%s' failed: %s",
+                ctx,
+                _scrub_exception_detail(exc, settings),
+            )
+            return ctx, None, "error"
+        if status_code != 200:
             logger.debug(
                 "Greenwave /decision probe for context '%s' returned HTTP %d",
                 ctx,
-                response.status_code,
+                status_code,
             )
-            return ctx, None
-        body = response.json()
-        return ctx, body if isinstance(body, dict) else None
+            return ctx, None, "error"
+        if not isinstance(body, dict):
+            return ctx, None, "error"
+        return ctx, body, ""
 
     decision_checked = False
     statuses: dict[str, tuple[str, str]] = {}
+    job_result_entries: dict[str, tuple[str, bool]] = {}
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
             results = await asyncio.gather(
-                *(_probe_one(client, ctx) for ctx in decision_contexts),
+                *(
+                    _probe_one(client, ctx, verbose=bool(clean_job_name and idx == 0))
+                    for idx, ctx in enumerate(decision_contexts)
+                ),
                 return_exceptions=True,
             )
+
+            has_verbose_results = False
+            skip_verbose_fallback = False
+            fallback_ctx_with_reqs: str | None = None
+            fallback_ctx_any: str | None = None
+
+            for idx, item in enumerate(results):
+                if isinstance(item, BaseException):
+                    if not isinstance(item, Exception):
+                        raise item
+                    logger.debug(
+                        "Greenwave /decision probe error: %s",
+                        _scrub_exception_detail(item, settings),
+                    )
+                    continue
+                ctx, body, failure_reason = item
+                if body is None:
+                    if (
+                        clean_job_name
+                        and idx == 0
+                        and failure_reason in ("too_large", "timeout")
+                    ):
+                        skip_verbose_fallback = True
+                        retry_ctx, retry_body, _ = await _probe_one(
+                            client, ctx, verbose=False
+                        )
+                        if retry_body is not None:
+                            decision_checked = True
+                            _record_decision_requirements(
+                                statuses,
+                                retry_body.get("unsatisfied_requirements"),
+                                ctx=retry_ctx,
+                                satisfied=False,
+                            )
+                            _record_decision_requirements(
+                                statuses,
+                                retry_body.get("satisfied_requirements"),
+                                ctx=retry_ctx,
+                                satisfied=True,
+                            )
+                    continue
+                decision_checked = True
+                unsat = body.get("unsatisfied_requirements")
+                sat = body.get("satisfied_requirements")
+                _record_decision_requirements(statuses, unsat, ctx=ctx, satisfied=False)
+                _record_decision_requirements(statuses, sat, ctx=ctx, satisfied=True)
+                raw_results = body.get("results")
+                _record_verbose_results(
+                    job_result_entries,
+                    raw_results,
+                    job_name=clean_job_name,
+                    build_number=build_number,
+                )
+                if (
+                    clean_job_name
+                    and idx == 0
+                    and isinstance(raw_results, list)
+                    and len(raw_results) > 0
+                ):
+                    has_verbose_results = True
+                if idx > 0:
+                    if fallback_ctx_any is None:
+                        fallback_ctx_any = ctx
+                    has_reqs = (isinstance(unsat, list) and bool(unsat)) or (
+                        isinstance(sat, list) and bool(sat)
+                    )
+                    if has_reqs and fallback_ctx_with_reqs is None:
+                        fallback_ctx_with_reqs = ctx
+
+            fallback_ctx = fallback_ctx_with_reqs or fallback_ctx_any
+            if (
+                clean_job_name
+                and not has_verbose_results
+                and not skip_verbose_fallback
+                and fallback_ctx is not None
+            ):
+                _, fb_body, _ = await _probe_one(client, fallback_ctx, verbose=True)
+                if fb_body is not None:
+                    _record_verbose_results(
+                        job_result_entries,
+                        fb_body.get("results"),
+                        job_name=clean_job_name,
+                        build_number=build_number,
+                    )
     except (httpx.HTTPError, OSError) as exc:
         logger.debug(
             "Greenwave /decision probe client failed: %s",
             _scrub_exception_detail(exc, settings),
         )
-        return False, {}
+        return False, {}, {}
 
-    for item in results:
-        if isinstance(item, BaseException):
-            if not isinstance(item, Exception):
-                raise item
-            logger.debug(
-                "Greenwave /decision probe error: %s",
-                _scrub_exception_detail(item, settings),
-            )
-            continue
-        ctx, body = item
-        if body is None:
-            continue
-        decision_checked = True
-        raw_reqs = body.get("unsatisfied_requirements")
-        if not isinstance(raw_reqs, list):
-            continue
-        for req in raw_reqs:
-            if not isinstance(req, dict):
-                continue
-            req_type = req.get("type")
-            if not isinstance(req_type, str):
-                continue
-            if req_type == "test-result-failed":
-                new_status = "failed"
-            elif req_type == "test-result-missing":
-                new_status = "missing"
-            else:
-                continue
-            raw_tc = req.get("testcase")
-            if not isinstance(raw_tc, str):
-                continue
-            tc = sanitize_gating_identifier(raw_tc)
-            if not tc:
-                continue
-            prev = statuses.get(tc)
-            if prev is None or _STATUS_RANK[new_status] > _STATUS_RANK[prev[0]]:
-                statuses[tc] = (new_status, ctx)
-
-    return decision_checked, statuses
+    if any(exact for _, exact in job_result_entries.values()):
+        job_result_matches = {
+            tc: status for tc, (status, exact) in job_result_entries.items() if exact
+        }
+    else:
+        job_result_matches = {
+            tc: status for tc, (status, _) in job_result_entries.items()
+        }
+    return decision_checked, statuses, job_result_matches
 
 
 async def suggest_greenwave_testcases(
     settings: Settings,
     *,
     job_name: str = "",
+    build_number: int | None = None,
     tier: str = "",
     team: str = "",
     subject_type: str | None = None,
@@ -495,6 +802,7 @@ async def suggest_greenwave_testcases(
         return {
             "configured": False,
             "recommended_testcase": "",
+            "recommendation_reason": "",
             "candidates": [],
             "decision_checked": False,
         }
@@ -543,7 +851,7 @@ async def suggest_greenwave_testcases(
     else:
         matched_policies = subject_policies
 
-    candidate_map: dict[str, tuple[str, str, str]] = {}
+    candidate_map: dict[str, tuple[str, str, str, bool]] = {}
     policy_id_by_tc_ctx: dict[tuple[str, str], str] = {}
     decision_contexts_set: set[str] = set()
 
@@ -574,18 +882,25 @@ async def suggest_greenwave_testcases(
                 if tc:
                     policy_id_by_tc_ctx.setdefault((tc, ctx), policy_id)
                     if tc not in candidate_map:
-                        candidate_map[tc] = ("policy", ctx, policy_id)
+                        candidate_map[tc] = ("policy", ctx, policy_id, True)
 
     decision_checked = False
+    job_result_matches: dict[str, str] = {}
     if clean_subject_identifier and clean_product_version and decision_contexts_set:
         ordered_contexts = sorted(decision_contexts_set)[:_MAX_DECISION_CONTEXTS]
-        decision_checked, decision_statuses = await _query_decision_contexts(
+        (
+            decision_checked,
+            decision_statuses,
+            job_result_matches,
+        ) = await _query_decision_contexts(
             settings,
             api_base=api_base,
             decision_contexts=ordered_contexts,
             subject_type=clean_subject_type,
             product_version=clean_product_version,
             subject_identifier=clean_subject_identifier,
+            job_name=clean_job_name,
+            build_number=build_number,
         )
         for tc, (status, ctx) in decision_statuses.items():
             prev = candidate_map.get(tc)
@@ -593,7 +908,10 @@ async def suggest_greenwave_testcases(
                 entry_policy_id = policy_id_by_tc_ctx.get(
                     (tc, ctx), prev[2] if prev is not None else ""
                 )
-                candidate_map[tc] = (status, ctx, entry_policy_id)
+                candidate_map[tc] = (status, ctx, entry_policy_id, True)
+        for tc, job_outcome_status in job_result_matches.items():
+            if tc not in candidate_map:
+                candidate_map[tc] = (job_outcome_status, "", "", False)
 
     tier_text = f"tier-{normalized_tier}" if normalized_tier else ""
     context_tokens = _tokenize(f"{clean_job_name} {tier_text} {clean_team}")
@@ -612,12 +930,14 @@ async def suggest_greenwave_testcases(
             ),
             "decision_context": ctx,
             "policy_id": entry_policy_id,
+            "in_policy": in_policy,
+            "matched_job": tc in job_result_matches,
         }
-        for tc, (status, ctx, entry_policy_id) in candidate_map.items()
+        for tc, (status, ctx, entry_policy_id, in_policy) in candidate_map.items()
     ]
     candidates.sort(
         key=lambda item: (
-            -_STATUS_RANK[item["status"]],
+            -_candidate_sort_bucket(item),
             -item["score"],
             len(item["testcase"]),
             item["testcase"],
@@ -625,10 +945,48 @@ async def suggest_greenwave_testcases(
     )
 
     recommended_testcase = ""
-    if candidates and (
-        candidates[0]["status"] in ("failed", "missing") or candidates[0]["score"] > 0
+    recommendation_reason = ""
+    blocking_matched = [
+        c
+        for c in candidates
+        if c["matched_job"] and c["in_policy"] and c["status"] in ("failed", "missing")
+    ]
+    if blocking_matched:
+        if len(blocking_matched) == 1 or (
+            _candidate_sort_bucket(blocking_matched[0]),
+            blocking_matched[0]["score"],
+        ) > (
+            _candidate_sort_bucket(blocking_matched[1]),
+            blocking_matched[1]["score"],
+        ):
+            recommended_testcase = blocking_matched[0]["testcase"]
+            recommendation_reason = "matched_job_blocking"
+        else:
+            recommendation_reason = "ambiguous"
+    elif any(
+        c["matched_job"] and c["in_policy"] and c["status"] in ("passed", "waived")
+        for c in candidates
     ):
-        recommended_testcase = candidates[0]["testcase"]
+        recommendation_reason = "matched_job_passed"
+    elif any(c["matched_job"] and not c["in_policy"] for c in candidates):
+        recommendation_reason = "matched_job_non_policy"
+    elif not any(c["matched_job"] for c in candidates) and (
+        failed_scored := [
+            c
+            for c in candidates
+            if c["in_policy"] and c["status"] == "failed" and c["score"] > 0
+        ]
+    ):
+        if (
+            len(failed_scored) == 1
+            or failed_scored[0]["score"] > failed_scored[1]["score"]
+        ):
+            recommended_testcase = failed_scored[0]["testcase"]
+            recommendation_reason = "failed_gate_match"
+        else:
+            recommendation_reason = "ambiguous"
+    elif candidates:
+        recommendation_reason = "ambiguous"
 
     return {
         "configured": True,
@@ -636,6 +994,7 @@ async def suggest_greenwave_testcases(
         "product_version": clean_product_version,
         "subject_identifier": clean_subject_identifier,
         "recommended_testcase": recommended_testcase,
+        "recommendation_reason": recommendation_reason,
         "decision_checked": decision_checked,
         "candidates": candidates,
     }

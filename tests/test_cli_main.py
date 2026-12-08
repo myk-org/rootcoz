@@ -12094,6 +12094,7 @@ class TestGreenwavePolicyCommands:
             "subject_identifier": "hco-bundle-registry-container-v5.0.1.rhel9-32",
             "product_version": "hco-bundle-registry-container-v5.0.1",
             "recommended_testcase": "cnv-qe.tier-2.network-gating",
+            "recommendation_reason": "matched_job_blocking",
             "decision_checked": True,
             "candidates": [
                 {
@@ -12101,7 +12102,28 @@ class TestGreenwavePolicyCommands:
                     "status": "failed",
                     "score": 3,
                     "decision_context": "cvp_release",
-                }
+                    "policy_id": "cnv-50",
+                    "in_policy": True,
+                    "matched_job": True,
+                },
+                {
+                    "testcase": "cnv-qe.non-policy.extra",
+                    "status": "passed",
+                    "score": 1,
+                    "decision_context": "",
+                    "policy_id": "",
+                    "in_policy": False,
+                    "matched_job": True,
+                },
+                {
+                    "testcase": "cnv-qe.tier-1.waived-gate",
+                    "status": "waived",
+                    "score": 0,
+                    "decision_context": "cvp_release",
+                    "policy_id": "cnv-50",
+                    "in_policy": True,
+                    "matched_job": False,
+                },
             ],
         }
         mock_client.get_greenwave_suggestions.return_value = configured_payload
@@ -12132,7 +12154,19 @@ class TestGreenwavePolicyCommands:
         )
         assert "Decision checked: yes" in res.output
         assert "Recommended testcase: cnv-qe.tier-2.network-gating" in res.output
-        assert "[failed] cnv-qe.tier-2.network-gating (score=3)" in res.output
+        assert "Recommendation reason: matched_job_blocking" in res.output
+        assert (
+            "[failed] cnv-qe.tier-2.network-gating "
+            "(score=3, this job, policy=cnv-50, context=cvp_release)" in res.output
+        )
+        assert (
+            "[passed] cnv-qe.non-policy.extra (score=1, this job, not in policy)"
+            in res.output
+        )
+        assert (
+            "[waived] cnv-qe.tier-1.waived-gate "
+            "(score=0, policy=cnv-50, context=cvp_release)" in res.output
+        )
 
         # JSON output
         res_json = runner.invoke(

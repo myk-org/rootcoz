@@ -1549,13 +1549,24 @@ def results_greenwave_suggestions(
     typer.echo(
         f"Recommended testcase: {data.get('recommended_testcase', '') or '(none)'}"
     )
+    if reason := data.get("recommendation_reason"):
+        typer.echo(f"Recommendation reason: {reason}")
     candidates = data.get("candidates") or []
     if candidates:
         typer.echo(f"Candidates ({len(candidates)}):")
         for cand in candidates:
+            details = [f"score={cand.get('score', 0)}"]
+            if cand.get("matched_job"):
+                details.append("this job")
+            if not cand.get("in_policy", True):
+                details.append("not in policy")
+            if policy_id := cand.get("policy_id"):
+                details.append(f"policy={policy_id}")
+            if decision_context := cand.get("decision_context"):
+                details.append(f"context={decision_context}")
             typer.echo(
                 f"  [{cand.get('status', 'policy')}] {cand.get('testcase', '')} "
-                f"(score={cand.get('score', 0)})"
+                f"({', '.join(details)})"
             )
     else:
         typer.echo("No candidate testcases matched.")

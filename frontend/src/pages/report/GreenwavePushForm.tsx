@@ -9,7 +9,12 @@ import { composeGreenwaveCommentPreview, resolveGreenwaveDefaults, type Greenwav
 import { useReportState } from './reportState'
 import { useExporterPush } from './useExporterPush'
 import { GreenwavePushResultView } from './GreenwavePushResultView'
-import type { ExporterPushResult, GreenwaveSuggestionsResponse } from '@/types'
+import type {
+  ExporterPushResult,
+  GreenwaveRecommendationReason,
+  GreenwaveSuggestionCandidate,
+  GreenwaveSuggestionsResponse,
+} from '@/types'
 
 interface GreenwavePushFormProps {
   jobId: string
@@ -31,6 +36,89 @@ function formatMissingFields(fields: string[]): string {
 
 function stripLineBreaks(value: string): string {
   return value.replace(/[\r\n]+/g, '')
+}
+
+const SUGGESTION_BADGE_BASE =
+  'shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium'
+const THIS_JOB_BADGE_LABEL = 'This job'
+
+function getCandidateStatusBadge(
+  candidate: GreenwaveSuggestionCandidate,
+): { label: string; className: string } | null {
+  switch (candidate.status) {
+    case 'failed':
+      return {
+        label: candidate.in_policy === false ? 'Failed' : 'Failed gate',
+        className: 'border-signal-red/30 bg-signal-red/10 text-signal-red',
+      }
+    case 'missing':
+      return {
+        label: 'Missing gate',
+        className: 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber',
+      }
+    case 'waived':
+      return {
+        label: 'Waived',
+        className: 'border-signal-blue/30 bg-signal-blue/10 text-signal-blue',
+      }
+    case 'passed':
+      return {
+        label: 'Passed',
+        className: 'border-signal-green/30 bg-signal-green/10 text-signal-green',
+      }
+    default:
+      return null
+  }
+}
+
+function getCandidateSubtitle(candidate: GreenwaveSuggestionCandidate): string | null {
+  if (candidate.in_policy === false) return 'ResultsDB · not in gating policy'
+  const parts = [candidate.policy_id, candidate.decision_context].filter(Boolean)
+  return parts.length > 0 ? parts.join(' · ') : null
+}
+
+function getRecommendationBanner(
+  reason: GreenwaveRecommendationReason | undefined,
+  recommendedCandidate: GreenwaveSuggestionCandidate | undefined,
+): { text: string; className: string } | null {
+  switch (reason) {
+    case 'matched_job_blocking': {
+      const gateState = recommendedCandidate?.status === 'failed' ? 'Failed gate' : 'Missing gate'
+      const policySuffix = recommendedCandidate?.policy_id
+        ? ` · ${recommendedCandidate.policy_id}`
+        : ''
+      return {
+        text: `Auto-selected: matched this job (${gateState}${policySuffix}).`,
+        className: 'text-xs text-signal-blue',
+      }
+    }
+    case 'failed_gate_match': {
+      const policySuffix = recommendedCandidate?.policy_id
+        ? ` (${recommendedCandidate.policy_id})`
+        : ''
+      return {
+        text: `Auto-selected: matched failing gate${policySuffix}.`,
+        className: 'text-xs text-signal-blue',
+      }
+    }
+    case 'matched_job_passed':
+      return {
+        text: "This job's gating rule already passed or was waived in Greenwave — no waiver needed unless choosing another gate below.",
+        className: 'text-xs text-signal-green',
+      }
+    case 'matched_job_non_policy':
+      return {
+        text: 'This job reported testcases in ResultsDB that are not required gating rules — pick one below or choose a gating rule.',
+        className: 'text-xs text-signal-amber',
+      }
+    case 'ambiguous':
+      return {
+        text: 'No blocking gate matched this job automatically — pick a testcase below or enter one.',
+        className: 'text-xs text-text-secondary',
+      }
+    default:
+      return null
+  }
 }
 
 interface SingleLineTextareaFieldProps {
@@ -155,7 +243,10 @@ export function GreenwavePushForm({
     error: string | null
   }>({ url: '', data: null, error: null })
   const [suggestionFilter, setSuggestionFilter] = useState('')
-  const [suggestionsOpen, setSuggestionsOpen] = useState(true)
+  const [suggestionsOpenOverride, setSuggestionsOpenOverride] = useState<{
+    url: string
+    open: boolean
+  } | null>(null)
   const hasFetchedSuggestionsRef = useRef(false)
 
   useEffect(() => {
@@ -214,12 +305,19 @@ export function GreenwavePushForm({
   const filteredCandidates = useMemo(() => {
     const query = suggestionFilter.trim().toLowerCase()
     if (!query) return suggestionCandidates
-    return suggestionCandidates.filter(
-      (c) =>
-        c.testcase.toLowerCase().includes(query) ||
-        (c.policy_id ?? '').toLowerCase().includes(query) ||
-        (c.decision_context ?? '').toLowerCase().includes(query),
-    )
+    return suggestionCandidates.filter((c) => {
+      const statusLabel = getCandidateStatusBadge(c)?.label ?? ''
+      const subtitle = getCandidateSubtitle(c) ?? ''
+      return [
+        c.testcase,
+        c.policy_id ?? '',
+        c.decision_context ?? '',
+        c.status,
+        statusLabel,
+        subtitle,
+        c.matched_job ? THIS_JOB_BADGE_LABEL : '',
+      ].some((field) => field.toLowerCase().includes(query))
+    })
   }, [suggestionCandidates, suggestionFilter])
 
   // Auto-fill top policy match when the user has not manually edited testcase
@@ -228,7 +326,33 @@ export function GreenwavePushForm({
   const autoSuggestedTestcase = !hasExplicitTestcaseTemplate
     ? (activeSuggestions?.recommended_testcase?.trim() ?? '')
     : ''
-  const testcase = edits.testcase ?? (autoSuggestedTestcase || resolvedDefaults.testcase)
+  const defaultTestcase = hasExplicitTestcaseTemplate
+    ? resolvedDefaults.testcase
+    : autoSuggestedTestcase
+      ? autoSuggestedTestcase
+      : policyConfigured &&
+          (suggestionsLoading || (activeSuggestions && suggestionCandidates.length > 0))
+        ? ''
+        : resolvedDefaults.testcase
+  const testcase = edits.testcase ?? defaultTestcase
+
+  const defaultSuggestionsOpen =
+    !hasExplicitTestcaseTemplate && !autoSuggestedTestcase && suggestionCandidates.length > 0
+  const suggestionsOpen =
+    suggestionsOpenOverride?.url === suggestionsUrl
+      ? suggestionsOpenOverride.open
+      : defaultSuggestionsOpen
+
+  const recommendedCandidate = autoSuggestedTestcase
+    ? suggestionCandidates.find((c) => c.testcase === autoSuggestedTestcase)
+    : undefined
+  const recommendationBanner =
+    !suggestionsLoading &&
+    activeSuggestions &&
+    !hasExplicitTestcaseTemplate &&
+    edits.testcase === undefined
+      ? getRecommendationBanner(activeSuggestions.recommendation_reason, recommendedCandidate)
+      : null
 
   const composedCommentPreview = useMemo(
     () =>
@@ -289,13 +413,18 @@ export function GreenwavePushForm({
           />
         </div>
 
-        <SingleLineTextareaField
-          id={`${uid}-testcase`}
-          label="Testcase (required)"
-          value={testcase}
-          placeholder="e.g. ci.gating.e2e"
-          onChange={(next) => setField('testcase', next)}
-        />
+        <div className="space-y-1.5">
+          <SingleLineTextareaField
+            id={`${uid}-testcase`}
+            label="Testcase (required)"
+            value={testcase}
+            placeholder="e.g. ci.gating.e2e"
+            onChange={(next) => setField('testcase', next)}
+          />
+          {recommendationBanner && (
+            <p className={recommendationBanner.className}>{recommendationBanner.text}</p>
+          )}
+        </div>
 
         {policyConfigured && (suggestionsLoading || suggestionsError || suggestionCandidates.length > 0) && (
           <div className="space-y-1.5">
@@ -313,7 +442,9 @@ export function GreenwavePushForm({
                 <button
                   type="button"
                   aria-expanded={suggestionsOpen}
-                  onClick={() => setSuggestionsOpen((open) => !open)}
+                  onClick={() =>
+                    setSuggestionsOpenOverride({ url: suggestionsUrl, open: !suggestionsOpen })
+                  }
                   className="flex w-full items-center justify-between gap-2 text-left text-xs text-text-secondary hover:text-text-primary"
                 >
                   <span className="flex items-center gap-1 font-display uppercase tracking-wider text-[10px] text-text-tertiary">
@@ -334,7 +465,7 @@ export function GreenwavePushForm({
                       aria-label="Filter Greenwave suggestions"
                       className="h-7 px-2.5 text-xs"
                     />
-                    <div className="max-h-36 overflow-y-auto space-y-1">
+                    <div className="max-h-44 overflow-y-auto space-y-1">
                       {filteredCandidates.length === 0 ? (
                         <p className="px-1.5 py-1 text-xs text-text-tertiary">
                           No matching policy testcases.
@@ -342,28 +473,45 @@ export function GreenwavePushForm({
                       ) : (
                         filteredCandidates.map((candidate) => {
                           const isSelected = candidate.testcase === trimmedTestcase
+                          const statusBadge = getCandidateStatusBadge(candidate)
+                          const subtitle = getCandidateSubtitle(candidate)
                           return (
                             <button
                               key={`${candidate.decision_context ?? ''}:${candidate.policy_id ?? ''}:${candidate.testcase}`}
                               type="button"
                               onClick={() => setField('testcase', candidate.testcase)}
-                              className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-left transition-colors ${
+                              className={`flex w-full flex-col gap-0.5 rounded border px-2 py-1.5 text-left transition-colors ${
                                 isSelected
                                   ? 'border-border-accent bg-glow-blue'
                                   : 'border-transparent hover:bg-surface-hover'
                               }`}
                             >
-                              <span className="min-w-0 flex-1 break-all font-mono text-xs text-text-primary">
-                                {candidate.testcase}
-                              </span>
-                              {candidate.status === 'failed' && (
-                                <span className="shrink-0 rounded-full border border-signal-red/30 bg-signal-red/10 px-1.5 py-0.5 text-[10px] font-medium text-signal-red">
-                                  Failed gate
+                              <div className="flex w-full items-start justify-between gap-2">
+                                <span className="min-w-0 flex-1 break-all font-mono text-xs text-text-primary">
+                                  {candidate.testcase}
                                 </span>
-                              )}
-                              {candidate.status === 'missing' && (
-                                <span className="shrink-0 rounded-full border border-signal-amber/30 bg-signal-amber/10 px-1.5 py-0.5 text-[10px] font-medium text-signal-amber">
-                                  Missing gate
+                                {(candidate.matched_job || statusBadge) && (
+                                  <span className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                                    {candidate.matched_job && (
+                                      <span
+                                        className={`${SUGGESTION_BADGE_BASE} border-signal-blue/30 bg-signal-blue/10 text-signal-blue`}
+                                      >
+                                        {THIS_JOB_BADGE_LABEL}
+                                      </span>
+                                    )}
+                                    {statusBadge && (
+                                      <span
+                                        className={`${SUGGESTION_BADGE_BASE} ${statusBadge.className}`}
+                                      >
+                                        {statusBadge.label}
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                              {subtitle && (
+                                <span className="w-full break-all text-[11px] text-text-tertiary">
+                                  {subtitle}
                                 </span>
                               )}
                             </button>

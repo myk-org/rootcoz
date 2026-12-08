@@ -8766,7 +8766,7 @@ async def get_greenwave_suggestions(
         else []
     )
     try:
-        scoped_result, _, _ = _resolve_push_scope(
+        scoped_result, scoped_job_name, scoped_build = _resolve_push_scope(
             result_data, child_job_name, child_build_number
         )
     except ValueError as exc:
@@ -8803,14 +8803,25 @@ async def get_greenwave_suggestions(
         settings.greenwave_subject_type
     )
     effective_job_name = (
-        strip_gating_text(child_job_name or "").strip()
+        strip_gating_text(scoped_job_name or "").strip()
         or strip_gating_text(str(scoped_result.get("job_name") or "")).strip()
     )
+    raw_build = scoped_build or resolve_display_build_id(scoped_result)
+    effective_build_number: int | None = None
+    if isinstance(raw_build, int) and not isinstance(raw_build, bool) and raw_build > 0:
+        effective_build_number = raw_build
+    elif isinstance(raw_build, str):
+        cleaned_build = raw_build.strip()
+        if cleaned_build.isascii() and cleaned_build.isdigit():
+            parsed_build = int(cleaned_build)
+            if parsed_build > 0:
+                effective_build_number = parsed_build
 
     try:
         return await suggest_greenwave_testcases(
             settings,
             job_name=effective_job_name,
+            build_number=effective_build_number,
             tier=str(job_metadata.get("tier") or ""),
             team=str(job_metadata.get("team") or ""),
             subject_type=effective_subject_type,
@@ -8824,6 +8835,7 @@ async def get_greenwave_suggestions(
             "product_version": effective_product_version,
             "subject_identifier": effective_subject_identifier,
             "recommended_testcase": "",
+            "recommendation_reason": "",
             "decision_checked": False,
             "candidates": [],
             "error": str(exc),

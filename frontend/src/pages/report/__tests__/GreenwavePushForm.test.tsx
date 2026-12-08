@@ -969,6 +969,11 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
 
     await waitFor(() => expect(getSpy).toHaveBeenCalledOnce())
 
+    // While initial suggestions are loading, testcase stays blank (no raw CI job-name flash) and push stays disabled
+    expect(screen.getByText('Loading Greenwave policy testcases...')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
+
     // User enters a custom testcase while suggestions are still in flight
     fireEvent.change(screen.getByLabelText('Testcase (required)'), {
       target: { value: 'manual.user.testcase' },
@@ -1046,7 +1051,12 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
     expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
     expect(screen.getByText('Fill in testcase to push.')).toBeInTheDocument()
 
-    // Searchable policy testcase picker remains available for manual click-to-fill
+    // Searchable policy testcase picker starts collapsed under explicit template and opens on click
+    const toggleButton = screen.getByRole('button', { name: /Policy testcases \(3\)/ })
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(toggleButton)
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'true')
+
     fireEvent.change(screen.getByLabelText('Filter Greenwave suggestions'), {
       target: { value: 'network' },
     })
@@ -1112,7 +1122,8 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
 
     expect(screen.queryByText(/Policy testcases/)).toBeNull()
     expect(screen.getByText('Loading Greenwave policy testcases...')).toBeInTheDocument()
-    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('child-network')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
 
     expect(await screen.findByText('Policy testcases (1)')).toBeInTheDocument()
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue(
@@ -1126,11 +1137,60 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
 
     expect(screen.queryByText(/Policy testcases/)).toBeNull()
     expect(screen.getByText('Loading Greenwave policy testcases...')).toBeInTheDocument()
-    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('child-network')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
 
     expect(await screen.findByText('Greenwave policy lookup failed')).toBeInTheDocument()
     expect(screen.queryByText(/Policy testcases/)).toBeNull()
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue('child-network')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled()
+  })
+
+  it('keeps testcase empty and push disabled during initial suggestions fetch and falls back to resolved default when 0 candidates return', async () => {
+    let resolveSuggestions!: (value: GreenwaveSuggestionsResponse) => void
+    getSpy.mockReturnValueOnce(
+      new Promise<GreenwaveSuggestionsResponse>((resolve) => {
+        resolveSuggestions = resolve
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult({ job_name: 'raw-ci-job-name' }),
+      greenwaveTagVars: { tag: 'v4.23.0.rhel9-146', release: '4.23' },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    await waitFor(() => expect(getSpy).toHaveBeenCalledOnce())
+    expect(screen.getByText('Loading Greenwave policy testcases...')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
+
+    resolveSuggestions(
+      makeSuggestionsResponse({
+        recommended_testcase: '',
+        candidates: [],
+      }),
+    )
+
+    await waitFor(() =>
+      expect(screen.queryByText('Loading Greenwave policy testcases...')).toBeNull(),
+    )
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('raw-ci-job-name')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled()
   })
 
   it('filters candidates cleanly when policy_id or decision_context is omitted', async () => {
@@ -1198,6 +1258,76 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue('ci.with-context.testcase')
   })
 
+  it('matches rendered badge and subtitle text ("ResultsDB", "Failed gate", "This job") in the filter box', async () => {
+    getSpy.mockResolvedValueOnce(
+      makeSuggestionsResponse({
+        recommended_testcase: '',
+        candidates: [
+          {
+            testcase: 'ci.resultsdb.informational-suite',
+            status: 'failed',
+            score: 90,
+            in_policy: false,
+            matched_job: true,
+          },
+          {
+            testcase: 'ci.gating.failed-policy-suite',
+            decision_context: 'release_gate',
+            policy_id: 'main-policy',
+            status: 'failed',
+            score: 80,
+            in_policy: true,
+          },
+          {
+            testcase: 'ci.gating.missing-policy-suite',
+            decision_context: 'release_gate',
+            policy_id: 'main-policy',
+            status: 'missing',
+            score: 60,
+            in_policy: true,
+          },
+        ],
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult(),
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{build_number}',
+          testcase: '',
+          product_version: 'rhel-9',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    const filterInput = screen.getByLabelText('Filter Greenwave suggestions')
+
+    fireEvent.change(filterInput, { target: { value: 'ResultsDB' } })
+    expect(screen.getByRole('button', { name: /ci\.resultsdb\.informational-suite/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.gating\.failed-policy-suite/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /ci\.gating\.missing-policy-suite/ })).toBeNull()
+
+    fireEvent.change(filterInput, { target: { value: 'Failed gate' } })
+    expect(screen.getByRole('button', { name: /ci\.gating\.failed-policy-suite/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.resultsdb\.informational-suite/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /ci\.gating\.missing-policy-suite/ })).toBeNull()
+
+    fireEvent.change(filterInput, { target: { value: 'This job' } })
+    expect(screen.getByRole('button', { name: /ci\.resultsdb\.informational-suite/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.gating\.failed-policy-suite/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /ci\.gating\.missing-policy-suite/ })).toBeNull()
+  })
+
   it('renders searchable policy testcase picker with Failed gate and Missing gate badges, filters candidates, and fills testcase on click', async () => {
     getSpy.mockResolvedValueOnce(makeSuggestionsResponse() as never)
     const state = makeReportState({
@@ -1220,9 +1350,15 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
       </StateCtx.Provider>,
     )
 
-    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    const toggleButton = await screen.findByRole('button', { name: /Policy testcases \(3\)/ })
+    // High-confidence recommended_testcase keeps picker collapsed by default
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(toggleButton)
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'true')
+
     expect(screen.getByText('Failed gate')).toBeInTheDocument()
     expect(screen.getByText('Missing gate')).toBeInTheDocument()
+    expect(screen.getAllByText('cnv-tier2-policy · cvp_default')).toHaveLength(3)
 
     // Filter narrows the list to the network candidate
     const filterInput = screen.getByLabelText('Filter Greenwave suggestions')
@@ -1241,6 +1377,277 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
     // Non-matching filter shows empty state
     fireEvent.change(filterInput, { target: { value: 'nonexistent-testcase' } })
     expect(screen.getByText('No matching policy testcases.')).toBeInTheDocument()
+  })
+
+  it('auto-fills matched_job_blocking, renders 1-line explanation banner, keeps picker collapsed by default, and toggles cleanly', async () => {
+    getSpy.mockResolvedValueOnce(
+      makeSuggestionsResponse({
+        recommended_testcase: 'ci.gating.storage',
+        recommendation_reason: 'matched_job_blocking',
+        candidates: [
+          {
+            testcase: 'ci.gating.storage',
+            decision_context: 'release_gate',
+            policy_id: 'tier2-gating',
+            status: 'failed',
+            score: 120,
+            in_policy: true,
+            matched_job: true,
+          },
+          {
+            testcase: 'ci.gating.network',
+            decision_context: 'release_gate',
+            policy_id: 'tier2-gating',
+            status: 'missing',
+            score: 70,
+            in_policy: true,
+          },
+        ],
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult({ job_name: 'e2e-storage-job' }),
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{build_number}',
+          testcase: '',
+          product_version: 'prod-1.0',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Testcase (required)')).toHaveValue('ci.gating.storage'),
+    )
+    expect(
+      screen.getByText('Auto-selected: matched this job (Failed gate · tier2-gating).'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled()
+
+    const toggleButton = screen.getByRole('button', { name: /Policy testcases \(2\)/ })
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByLabelText('Filter Greenwave suggestions')).toBeNull()
+
+    fireEvent.click(toggleButton)
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText('This job')).toBeInTheDocument()
+    expect(screen.getByText('Failed gate')).toBeInTheDocument()
+    expect(screen.getAllByText('tier2-gating · release_gate')).toHaveLength(2)
+
+    fireEvent.click(toggleButton)
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('handles matched_job_non_policy with empty testcase, auto-opened picker, amber banner, badges, ResultsDB subtitle, and click-to-enable submit', async () => {
+    getSpy.mockResolvedValueOnce(
+      makeSuggestionsResponse({
+        recommended_testcase: '',
+        recommendation_reason: 'matched_job_non_policy',
+        candidates: [
+          {
+            testcase: 'ci.resultsdb.informational-suite',
+            status: 'failed',
+            score: 90,
+            in_policy: false,
+            matched_job: true,
+          },
+          {
+            testcase: 'ci.gating.required-suite',
+            decision_context: 'release_gate',
+            policy_id: 'main-policy',
+            status: 'missing',
+            score: 60,
+            in_policy: true,
+          },
+        ],
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult({ job_name: 'raw-ci-job-name' }),
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{build_number}',
+          testcase: '',
+          product_version: 'prod-1.0',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const banner = await screen.findByText(
+      'This job reported testcases in ResultsDB that are not required gating rules — pick one below or choose a gating rule.',
+    )
+    expect(banner).toHaveClass('text-signal-amber')
+
+    // Must NOT fall back to raw CI job name when live suggestions deliberately left recommended_testcase empty
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
+
+    // Picker auto-opens with badges & subtitles
+    expect(screen.getByRole('button', { name: /Policy testcases \(2\)/ })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    )
+    expect(screen.getByText('This job')).toBeInTheDocument()
+    expect(screen.getByText('Failed')).toBeInTheDocument()
+    expect(screen.queryByText('Failed gate')).toBeNull()
+    expect(screen.getByText('ResultsDB · not in gating policy')).toBeInTheDocument()
+    expect(screen.getByText('main-policy · release_gate')).toBeInTheDocument()
+
+    // Filter matches "this job", "not in gating policy", policy_id, and decision_context
+    const filterInput = screen.getByLabelText('Filter Greenwave suggestions')
+    fireEvent.change(filterInput, { target: { value: 'not in gating policy' } })
+    expect(screen.getByRole('button', { name: /ci\.resultsdb\.informational-suite/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.gating\.required-suite/ })).toBeNull()
+
+    fireEvent.change(filterInput, { target: { value: 'this job' } })
+    expect(screen.getByRole('button', { name: /ci\.resultsdb\.informational-suite/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.gating\.required-suite/ })).toBeNull()
+
+    fireEvent.change(filterInput, { target: { value: 'release_gate' } })
+    expect(screen.getByRole('button', { name: /ci\.gating\.required-suite/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.resultsdb\.informational-suite/ })).toBeNull()
+
+    // Clicking a candidate populates Testcase and enables Submit
+    fireEvent.click(screen.getByRole('button', { name: /ci\.gating\.required-suite/ }))
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('ci.gating.required-suite')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled()
+  })
+
+  it('handles matched_job_passed with Passed/Waived badges, green banner, auto-opened picker, and empty testcase instead of choosing an unrelated Missing gate', async () => {
+    getSpy.mockResolvedValueOnce(
+      makeSuggestionsResponse({
+        recommended_testcase: '',
+        recommendation_reason: 'matched_job_passed',
+        candidates: [
+          {
+            testcase: 'ci.gating.this-job-passed',
+            decision_context: 'release_gate',
+            policy_id: 'gate-policy',
+            status: 'passed',
+            score: 95,
+            in_policy: true,
+            matched_job: true,
+          },
+          {
+            testcase: 'ci.gating.already-waived',
+            decision_context: 'release_gate',
+            policy_id: 'gate-policy',
+            status: 'waived',
+            score: 85,
+            in_policy: true,
+          },
+          {
+            testcase: 'ci.gating.unrelated-missing',
+            decision_context: 'release_gate',
+            policy_id: 'gate-policy',
+            status: 'missing',
+            score: 50,
+            in_policy: true,
+          },
+        ],
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult({ job_name: 'passed-ci-job' }),
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{build_number}',
+          testcase: '',
+          product_version: 'prod-1.0',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const banner = await screen.findByText(
+      "This job's gating rule already passed or was waived in Greenwave — no waiver needed unless choosing another gate below.",
+    )
+    expect(banner).toHaveClass('text-signal-green')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByRole('button', { name: /Policy testcases \(3\)/ })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    )
+    expect(screen.getByText('Passed')).toBeInTheDocument()
+    expect(screen.getByText('Waived')).toBeInTheDocument()
+    expect(screen.getByText('Missing gate')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
+  })
+
+  it('never overrides an explicit GREENWAVE_DEFAULT_TESTCASE template even when recommended_testcase is empty', async () => {
+    getSpy.mockResolvedValueOnce(
+      makeSuggestionsResponse({
+        recommended_testcase: '',
+        recommendation_reason: 'matched_job_non_policy',
+        candidates: [
+          {
+            testcase: 'ci.resultsdb.other',
+            status: 'failed',
+            score: 80,
+            in_policy: false,
+            matched_job: true,
+          },
+        ],
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult({ job_name: 'job-alpha' }),
+      metadata: {
+        job_name: 'job-alpha',
+        team: 'platform',
+        tier: 'tier-1',
+        version: '1.0',
+        labels: [],
+      },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{version}-{build_number}',
+          testcase: '{team}.{tier}.{job_name}',
+          product_version: 'prod-{version}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(await screen.findByText('Policy testcases (1)')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('platform.tier-1.job-alpha')
+    expect(
+      screen.queryByText(/not required gating rules/i),
+    ).toBeNull()
   })
 
   it('displays a non-blocking note on suggestions.error while keeping manual entry and push working', async () => {
