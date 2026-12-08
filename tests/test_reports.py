@@ -758,6 +758,82 @@ class TestReportTotals:
             assert fully_rev["total_reviewed"] == 2
 
     @pytest.mark.asyncio
+    async def test_report_totals_nested_pipeline_reviewed_console_descendant(
+        self, setup_test_db: Path
+    ) -> None:
+        """Reviewed console-only leaf in a nested Jenkins pipeline counts as reviewed (8c9eabc7)."""
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            nested_payload = {
+                "job_name": "nested-pipeline",
+                "build_number": 42,
+                "failures": [],
+                "child_job_analyses": [
+                    {
+                        "job_name": "mid-stage",
+                        "build_number": 100,
+                        "failures": [],
+                        "failed_children": [
+                            {
+                                "job_name": "leaf-console",
+                                "build_number": 200,
+                                "failures": [{"test_name": "leaf-console#200"}],
+                            }
+                        ],
+                    }
+                ],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-nested-console",
+                status="completed",
+                result=nested_payload,
+            )
+            await storage.populate_failure_history("rep-nested-console", nested_payload)
+            await storage.replace_job_test_entries(
+                "rep-nested-console",
+                [],
+                [
+                    (
+                        "mid-stage",
+                        100,
+                        [
+                            {
+                                "test_name": "test_mid_junit_fail",
+                                "duration": 1.2,
+                                "status": "failed",
+                            }
+                        ],
+                    )
+                ],
+            )
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES ('rep-nested-console', 'leaf-console#200', 'leaf-console', 200, 1, 'alice')"
+                )
+                await conn.commit()
+
+            unfiltered = await storage.get_report_totals(limit=0)
+            assert unfiltered["total_jobs"] == 1
+            assert unfiltered["total_failures"] == 1
+            assert unfiltered["total_reviewed"] == 1
+            assert unfiltered["jobs"][0]["reviewed_count"] == 1
+
+            fully_rev = await storage.get_report_totals(
+                review_status="fully_reviewed", limit=0
+            )
+            assert [j["job_id"] for j in fully_rev["jobs"]] == ["rep-nested-console"]
+            assert fully_rev["total_reviewed"] == 1
+
+            has_unrev = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert has_unrev["jobs"] == []
+            assert has_unrev["total_jobs"] == 0
+
+    @pytest.mark.asyncio
     async def test_reviewed_counts_and_breakdown_group_by_job_without_quadratic_rescan(
         self, setup_test_db: Path
     ) -> None:

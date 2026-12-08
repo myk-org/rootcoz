@@ -601,6 +601,34 @@ def effective_failure_count_sql(
     )
 
 
+def failure_history_mismatch_sql(job_id_col: str) -> str:
+    """SQL ``EXISTS`` predicate true when ``failure_history`` disagrees with
+    ``test_entries`` inside any scope present in ``failure_history``.
+
+    Scoped to ``(child_job_name, child_build_number)`` pairs that exist in
+    ``failure_history`` so intermediate Jenkins pipeline scopes (which carry
+    failed ``test_entries`` while delegating analysis to descendants) never
+    invalidate a fresh descendant ``failure_history``, while stale rows
+    (missing tests or lower multiplicity in an analyzed scope) are rejected.
+    """
+    jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+    return (
+        f"EXISTS (SELECT 1 FROM test_entries te_chk"
+        f" WHERE te_chk.job_id = {jid} AND te_chk.status = 'failed'"
+        f" AND EXISTS (SELECT 1 FROM failure_history fh_scope"
+        f" WHERE fh_scope.job_id = {jid}"
+        f" AND fh_scope.child_job_name = te_chk.child_job_name"
+        f" AND fh_scope.child_build_number = te_chk.child_build_number)"
+        f" GROUP BY te_chk.child_job_name, te_chk.child_build_number, te_chk.test_name"
+        f" HAVING COUNT(*) > ("
+        f"SELECT COUNT(*) FROM failure_history fh_chk"
+        f" WHERE fh_chk.job_id = {jid}"
+        f" AND fh_chk.test_name = te_chk.test_name"
+        f" AND fh_chk.child_job_name = te_chk.child_job_name"
+        f" AND fh_chk.child_build_number = te_chk.child_build_number))"
+    )
+
+
 def reviewed_failure_count_sql(
     job_id_col: str,
     results_alias: str = "r",
@@ -673,13 +701,8 @@ def reviewed_failure_count_sql(
         f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
     )
     fh_consistent = f"{fh_count} > 0 AND ({a}.denorm_version < {v} OR {fh_count} = {a}.failure_count)"
-    te_complete_branch = ""
     te_fallback_branch = ""
     if include_test_entries:
-        te_count = (
-            f"(SELECT COUNT(*) FROM test_entries te_rs "
-            f"WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"
-        )
         te_rev_count = (
             f"(SELECT COUNT(*) FROM test_entries te_rs "
             f"WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed' AND EXISTS ("
@@ -690,23 +713,11 @@ def reviewed_failure_count_sql(
             f"AND fr_rs.child_build_number IN (te_rs.child_build_number, 0) "
             f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
         )
-        # Prefer fresh test_entries when they account for all current failures
-        # on a v3 row, and reject stale failure_history that disagrees with
-        # current test_entries (e.g. after an in-place re-analysis whose
-        # failure_history rewrite failed).
-        te_complete_branch = (
-            f" WHEN {a}.denorm_version >= {v} AND {te_count} = {a}.failure_count"
-            f" THEN {te_rev_count}"
-        )
-        fh_consistent += (
-            f" AND NOT EXISTS (SELECT 1 FROM test_entries te_chk"
-            f" WHERE te_chk.job_id = {jid} AND te_chk.status = 'failed'"
-            f" AND NOT EXISTS (SELECT 1 FROM failure_history fh_chk"
-            f" WHERE fh_chk.job_id = te_chk.job_id"
-            f" AND fh_chk.test_name = te_chk.test_name"
-            f" AND fh_chk.child_job_name = te_chk.child_job_name"
-            f" AND fh_chk.child_build_number = te_chk.child_build_number))"
-        )
+        # Reject stale failure_history that disagrees with current test_entries
+        # inside any analyzed scope (e.g. after an in-place re-analysis whose
+        # failure_history rewrite failed), without penalizing intermediate
+        # Jenkins pipeline scopes that delegate analysis to descendants.
+        fh_consistent += f" AND NOT {failure_history_mismatch_sql(jid)}"
         te_fallback_branch = (
             f" WHEN EXISTS (SELECT 1 FROM test_entries te_rs"
             f" WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"
@@ -720,7 +731,6 @@ def reviewed_failure_count_sql(
         f"(CASE WHEN NOT {has_any_review} THEN 0"
         f" WHEN {text_obj} THEN {text_rev_count}"
         f" WHEN {zero_v3_failures} THEN 0"
-        f"{te_complete_branch}"
         f" WHEN {fh_consistent} THEN {fh_rev_count}"
         f"{te_fallback_branch}"
         f" ELSE {fallback_count} END)"

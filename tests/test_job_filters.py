@@ -638,6 +638,8 @@ class TestSQLPredicateCompilation:
         for bad_jid in ("", "1col", "r; DROP TABLE results", "r.a.b", "r.job_id\n"):
             with pytest.raises(ValueError, match="Invalid SQL identifier"):
                 job_filters.reviewed_failure_count_sql(bad_jid, "r")
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters.failure_history_mismatch_sql(bad_jid)
 
         for status in ("partially_reviewed", "has_unreviewed", "fully_reviewed"):
             expected_pred = job_filters.build_review_status_predicate(
@@ -3584,3 +3586,186 @@ class TestReviewStatusProgressFilters:
             "fresh-fh-mixed": 2,
         }
         assert remaining_fh == 0
+
+    def test_nested_pipeline_reviewed_console_descendant_leaves_triage(
+        self, temp_db_path: Path
+    ) -> None:
+        """Reviewed console-only leaf under intermediate JUnit child lands in fully_reviewed (8c9eabc7)."""
+        pad = "p" * 2048
+
+        async def _check() -> tuple[dict[str, set[str]], dict[str, int]]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+
+                # Exact Qodo 8c9eabc7 shape:
+                # Intermediate child `mid-job#10` has 1 failed JUnit test entry
+                # (delegates, so `failures=[]`), while its console-only leaf
+                # `leaf-job#20` has 1 analyzed failure (`leaf-job#20`) and 0 failed test_entries.
+                # Equal count (1 == 1) with disjoint scopes must NOT substitute test_entries.
+                nested_payload = {
+                    "job_name": "top-pipeline",
+                    "build_number": 1,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "mid-job",
+                            "build_number": 10,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-job",
+                                    "build_number": 20,
+                                    "failures": [{"test_name": "leaf-job#20"}],
+                                }
+                            ],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "nested-console-leaf", status="completed", result=nested_payload
+                )
+                await storage.populate_failure_history(
+                    "nested-console-leaf", nested_payload
+                )
+                await storage.replace_job_test_entries(
+                    "nested-console-leaf",
+                    [],
+                    [
+                        (
+                            "mid-job",
+                            10,
+                            [
+                                {
+                                    "test_name": "test_intermediate_fail",
+                                    "duration": 1.0,
+                                    "status": "failed",
+                                }
+                            ],
+                        )
+                    ],
+                )
+
+                # Multi-child variant: top-level failed test_entry + intermediate failed test_entry
+                # + one JUnit leaf + one console-only leaf (both leaves reviewed -> fully_reviewed).
+                mixed_nested_payload = {
+                    "job_name": "top-pipeline-mixed",
+                    "build_number": 2,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "mid-job",
+                            "build_number": 11,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-junit",
+                                    "build_number": 21,
+                                    "failures": [{"test_name": "test_leaf_junit"}],
+                                },
+                                {
+                                    "job_name": "leaf-console",
+                                    "build_number": 22,
+                                    "failures": [{"test_name": "leaf-console#22"}],
+                                },
+                            ],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "nested-mixed-leaves",
+                    status="completed",
+                    result=mixed_nested_payload,
+                )
+                await storage.populate_failure_history(
+                    "nested-mixed-leaves", mixed_nested_payload
+                )
+                await storage.replace_job_test_entries(
+                    "nested-mixed-leaves",
+                    [
+                        {
+                            "test_name": "test_parent_fail",
+                            "duration": 0.5,
+                            "status": "failed",
+                        }
+                    ],
+                    [
+                        (
+                            "mid-job",
+                            11,
+                            [
+                                {
+                                    "test_name": "test_mid_fail",
+                                    "duration": 1.0,
+                                    "status": "failed",
+                                }
+                            ],
+                        ),
+                        (
+                            "leaf-junit",
+                            21,
+                            [
+                                {
+                                    "test_name": "test_leaf_junit",
+                                    "duration": 2.0,
+                                    "status": "failed",
+                                }
+                            ],
+                        ),
+                    ],
+                )
+
+                async with storage._connect_db() as db:
+                    await db.executemany(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                        " VALUES (?, ?, ?, ?, 1, 'alice')",
+                        [
+                            ("nested-console-leaf", "leaf-job#20", "leaf-job", 20),
+                            (
+                                "nested-mixed-leaves",
+                                "test_leaf_junit",
+                                "leaf-junit",
+                                21,
+                            ),
+                            (
+                                "nested-mixed-leaves",
+                                "leaf-console#22",
+                                "leaf-console",
+                                22,
+                            ),
+                        ],
+                    )
+                    await db.commit()
+
+                results_by_status: dict[str, set[str]] = {}
+                for status_val in (
+                    "partially_reviewed",
+                    "has_unreviewed",
+                    "fully_reviewed",
+                ):
+                    listing = await storage.list_results_for_dashboard_filtered(
+                        review_status=status_val, limit=0
+                    )
+                    results_by_status[status_val] = {
+                        j["job_id"] for j in listing["jobs"]
+                    }
+
+                totals = await storage.get_report_totals(limit=0)
+                reviewed_by_id = {
+                    j["job_id"]: j["reviewed_count"] for j in totals["jobs"]
+                }
+                return results_by_status, reviewed_by_id
+
+        got, reviewed_by_id = asyncio.run(_check())
+        assert got["fully_reviewed"] == {
+            "nested-console-leaf",
+            "nested-mixed-leaves",
+        }
+        assert got["has_unreviewed"] == set()
+        assert got["partially_reviewed"] == set()
+        assert reviewed_by_id == {
+            "nested-console-leaf": 1,
+            "nested-mixed-leaves": 2,
+        }

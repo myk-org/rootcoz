@@ -61,6 +61,7 @@ from rootcoz.job_filters import (
     build_labels_filter,
     compile_job_filter_sql,
     effective_failure_count_sql,
+    failure_history_mismatch_sql,
     reviewed_failure_count_sql,
 )
 from rootcoz.job_filters import (
@@ -15145,13 +15146,13 @@ async def get_report_totals(
             te_rev_check_rows = [row for row in rows if row["needs_te_rev_check"]]
             if te_rev_check_rows:
                 te_rev_ids = [row["job_id"] for row in te_rev_check_rows]
-                te_rev_info: dict[str, tuple[int, int, int, int]] = {}
+                te_rev_info: dict[str, tuple[int, int, int]] = {}
+                fh_mismatch_sql = failure_history_mismatch_sql("te.job_id")
                 for start in range(0, len(te_rev_ids), _JOB_ID_QUERY_CHUNK):
                     chunk = te_rev_ids[start : start + _JOB_ID_QUERY_CHUNK]
                     placeholders = ",".join("?" for _ in chunk)
                     tr_cursor = await db.execute(
                         f"SELECT te.job_id,"
-                        f" COUNT(*) AS failed_cnt,"
                         f" SUM(CASE WHEN EXISTS ("
                         f"   SELECT 1 FROM failure_reviews fr"
                         f"   WHERE fr.job_id = te.job_id"
@@ -15163,42 +15164,32 @@ async def get_report_totals(
                         f" ) THEN 1 ELSE 0 END) AS rev_cnt,"
                         f" (SELECT COUNT(*) FROM failure_history fh"
                         f"  WHERE fh.job_id = te.job_id) AS fh_cnt,"
-                        f" SUM(CASE WHEN NOT EXISTS ("
-                        f"   SELECT 1 FROM failure_history fh"
-                        f"   WHERE fh.job_id = te.job_id"
-                        f"     AND fh.test_name = te.test_name"
-                        f"     AND fh.child_job_name = te.child_job_name"
-                        f"     AND fh.child_build_number = te.child_build_number"
-                        f" ) THEN 1 ELSE 0 END) AS missing_in_fh_cnt"
+                        f" {fh_mismatch_sql} AS fh_mismatch"
                         f" FROM test_entries te"
                         f" WHERE te.job_id IN ({placeholders}) AND te.status = 'failed'"
                         f" GROUP BY te.job_id",
                         chunk,
                     )
                     for tr_row in await tr_cursor.fetchall():
-                        failed_cnt = int(tr_row["failed_cnt"] or 0)
-                        if failed_cnt > 0:
-                            te_rev_info[tr_row["job_id"]] = (
-                                failed_cnt,
-                                int(tr_row["rev_cnt"] or 0),
-                                int(tr_row["fh_cnt"] or 0),
-                                int(tr_row["missing_in_fh_cnt"] or 0),
-                            )
+                        te_rev_info[tr_row["job_id"]] = (
+                            int(tr_row["rev_cnt"] or 0),
+                            int(tr_row["fh_cnt"] or 0),
+                            int(tr_row["fh_mismatch"] or 0),
+                        )
                 for row in te_rev_check_rows:
                     job_id = row["job_id"]
                     info = te_rev_info.get(job_id)
                     if info is None:
                         continue
-                    failed_cnt, new_rev, fh_cnt, missing_in_fh_cnt = info
+                    new_rev, fh_cnt, fh_mismatch = info
                     is_v3 = (row["denorm_version"] or 0) >= TEST_COUNTS_DENORM_VERSION
                     row_fc = int(row["failure_count"] or 0)
-                    use_te = (
-                        fh_cnt == 0
-                        or (is_v3 and failed_cnt == row_fc)
-                        or (is_v3 and fh_cnt != row_fc)
-                        or missing_in_fh_cnt > 0
+                    fh_consistent = (
+                        fh_cnt > 0
+                        and (not is_v3 or fh_cnt == row_fc)
+                        and not fh_mismatch
                     )
-                    if use_te:
+                    if not fh_consistent:
                         old_rev = int(row["reviewed_count"] or 0)
                         total_reviewed += new_rev - old_rev
                         if job_id in reviewed_by_id:
