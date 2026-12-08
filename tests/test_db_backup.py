@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import json
 import os
 import re
 import sqlite3
 import stat
 import threading
+import time
 from collections.abc import Awaitable, Callable, Generator
 from compression import zstd
 from datetime import datetime, timedelta, timezone
@@ -67,15 +69,18 @@ def _make_db_backup_asgi_scope(
     headers: list[tuple[bytes, bytes]],
     *,
     spec_version: str = "2.4",
+    root_path: str = "",
 ) -> dict[str, Any]:
+    path = f"{root_path}/api/admin/db-backup"
     return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": spec_version},
         "http_version": "1.1",
         "method": "GET",
         "scheme": "http",
-        "path": "/api/admin/db-backup",
-        "raw_path": b"/api/admin/db-backup",
+        "root_path": root_path,
+        "path": path,
+        "raw_path": path.encode(),
         "query_string": b"",
         "headers": headers,
         "client": ("127.0.0.1", 12345),
@@ -571,10 +576,12 @@ class TestCreateCompressedDbBackup:
         stale_dir = root / "db-backup-stale"
         stale_dir.mkdir()
         (stale_dir / "snapshot.db").write_bytes(b"leftover")
+        (stale_dir / db_backup._STAGING_LOCK_FILENAME).write_bytes(b"")
         os.utime(stale_dir, (cutoff - 60, cutoff - 60))
 
         fresh_dir = root / "db-backup-fresh"
         fresh_dir.mkdir()
+        (fresh_dir / db_backup._STAGING_LOCK_FILENAME).write_bytes(b"")
         os.utime(fresh_dir, (cutoff + 60, cutoff + 60))
 
         unrelated_dir = root / "other-workdir"
@@ -608,12 +615,117 @@ class TestCreateCompressedDbBackup:
         symlink_root_target.mkdir()
         nested_stale = symlink_root_target / "db-backup-in-symlink-target"
         nested_stale.mkdir()
+        (nested_stale / db_backup._STAGING_LOCK_FILENAME).write_bytes(b"")
         os.utime(nested_stale, (cutoff - 60, cutoff - 60))
         symlink_root = tmp_path / "symlink-root"
         symlink_root.symlink_to(symlink_root_target)
 
         assert db_backup.reclaim_abandoned_backups([symlink_root]) == (0, 0)
         assert nested_stale.is_dir()
+
+    def test_reclaim_abandoned_backups_preserves_operator_dirs_without_regular_lock(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "staging"
+        root.mkdir()
+        cutoff = 1_700_000_000.0
+
+        # Operator folder without a staging lock file must be ignored.
+        operator_dir = root / "db-backup-operator-2026"
+        operator_dir.mkdir()
+        (operator_dir / "manual.db").write_bytes(b"operator-data")
+        os.utime(operator_dir, (cutoff - 60, cutoff - 60))
+
+        # Folder whose lock marker is a symlink must also be ignored.
+        external_lock = tmp_path / "external-lock"
+        external_lock.write_bytes(b"outside")
+        symlink_lock_dir = root / "db-backup-operator-symlink-lock"
+        symlink_lock_dir.mkdir()
+        (symlink_lock_dir / "manual.db").write_bytes(b"keep-me")
+        (symlink_lock_dir / db_backup._STAGING_LOCK_FILENAME).symlink_to(external_lock)
+        os.utime(symlink_lock_dir, (cutoff - 60, cutoff - 60))
+
+        assert db_backup.reclaim_abandoned_backups([root], older_than=cutoff) == (0, 0)
+        assert operator_dir.is_dir()
+        assert (operator_dir / "manual.db").read_bytes() == b"operator-data"
+        assert symlink_lock_dir.is_dir()
+        assert (symlink_lock_dir / "manual.db").read_bytes() == b"keep-me"
+        assert (symlink_lock_dir / db_backup._STAGING_LOCK_FILENAME).is_symlink()
+        assert external_lock.read_bytes() == b"outside"
+
+    def test_reclaim_abandoned_backups_protects_live_backup_and_reclaims_after_crash(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (1)")
+            conn.commit()
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=tmp_path)
+        try:
+            future_cutoff = time.time() + 3600
+            # Live backup holds an exclusive flock on its staging lock file.
+            assert db_backup.reclaim_abandoned_backups(
+                [tmp_path], older_than=future_cutoff
+            ) == (0, 0)
+            assert artifact.work_dir.is_dir()
+
+            # Simulate worker crash: release lock fd without deleting the staging dir.
+            assert artifact._release_lock is not None
+            artifact._release_lock()
+
+            assert db_backup.reclaim_abandoned_backups(
+                [tmp_path], older_than=future_cutoff
+            ) == (1, 1)
+            assert not artifact.work_dir.exists()
+        finally:
+            artifact.cleanup()
+
+    def test_cleanup_staging_dir_preserves_lock_on_payload_unlink_failure_for_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (1)")
+            conn.commit()
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=tmp_path)
+        real_unlink = os.unlink
+        failed_once = False
+
+        def _flaky_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+            nonlocal failed_once
+            if (
+                not failed_once
+                and os.path.basename(os.fspath(path)) == artifact.filename
+            ):
+                failed_once = True
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            if dir_fd is None:
+                real_unlink(path)
+            else:
+                real_unlink(path, dir_fd=dir_fd)
+
+        try:
+            monkeypatch.setattr(os, "unlink", _flaky_unlink)
+            artifact.cleanup()
+
+            assert failed_once is True
+            assert artifact.work_dir.is_dir()
+            assert (artifact.work_dir / db_backup._STAGING_LOCK_FILENAME).is_file()
+
+            monkeypatch.setattr(os, "unlink", real_unlink)
+            assert db_backup.reclaim_abandoned_backups(
+                [tmp_path], older_than=time.time() + 3600
+            ) == (1, 1)
+            assert not artifact.work_dir.exists()
+        finally:
+            monkeypatch.setattr(os, "unlink", real_unlink)
+            artifact.cleanup()
 
 
 # ---------------------------------------------------------------------------
@@ -1012,12 +1124,14 @@ class TestAdminDbBackupEndpoint:
         assert len(staged_dirs) == 2
         assert not staged_dirs[1].exists()
 
+    @pytest.mark.parametrize("root_path", ["", "/sub"])
     def test_single_chunk_disconnect_on_first_body_frame_audits_zero_bytes_sent(
         self,
         api_client,
         temp_db_path: Path,
         _isolate_backup_state: Path,
         monkeypatch: pytest.MonkeyPatch,
+        root_path: str,
     ) -> None:
         staged_artifacts: list[db_backup.DatabaseBackupArtifact] = []
         real_create = db_backup.create_compressed_db_backup
@@ -1046,7 +1160,9 @@ class TestAdminDbBackupEndpoint:
                 [
                     (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
                     (b"host", b"testserver"),
-                ]
+                    (b"accept-encoding", b"gzip"),
+                ],
+                root_path=root_path,
             )
 
             async def send(message: dict[str, Any]) -> None:
@@ -1453,3 +1569,122 @@ class TestAdminDbBackupEndpoint:
         )
         assert next_resp.status_code == 200
         assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+    def test_root_path_prefix_bypasses_gzip_and_audits_success(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+    ) -> None:
+        from rootcoz.main import app
+
+        status_code: int | None = None
+        response_headers: dict[bytes, bytes] = {}
+        body_chunks: list[bytes] = []
+
+        async def _drive_download() -> None:
+            nonlocal status_code
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                    (b"accept-encoding", b"gzip"),
+                ],
+                root_path="/sub",
+            )
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                    response_headers.update(
+                        (k.lower(), v) for k, v in message.get("headers", [])
+                    )
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        body_chunks.append(body)
+
+            await app(scope, _make_asgi_receive(), send)
+
+        asyncio.run(_drive_download())
+
+        body = b"".join(body_chunks)
+        assert status_code == 200
+        assert b"content-encoding" not in response_headers
+        assert response_headers[b"content-type"] == b"application/zstd"
+        assert len(body) > 0
+        assert int(response_headers[b"content-length"]) == len(body)
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+        assert db_backup.try_acquire_backup_slot() is True
+        db_backup.release_backup_slot()
+
+        events = _db_backup_audit_events()
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "success"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["compressed_bytes"] == len(body)
+        assert (
+            events[0]["details"]["bytes_sent"]
+            == events[0]["details"]["compressed_bytes"]
+        )
+
+    def test_root_path_prefix_auth_middleware_rejects_unauth_and_non_admin_consistently(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+    ) -> None:
+        from rootcoz.main import app
+
+        async def _send_request(
+            headers: list[tuple[bytes, bytes]],
+        ) -> tuple[int, dict[str, Any]]:
+            status_code: int | None = None
+            body_chunks: list[bytes] = []
+            scope = _make_db_backup_asgi_scope(headers, root_path="/sub")
+            assert scope["root_path"] == "/sub"
+            assert scope["path"] == "/sub/api/admin/db-backup"
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        body_chunks.append(body)
+
+            await app(scope, _make_asgi_receive(), send)
+            assert status_code is not None
+            return status_code, json.loads(b"".join(body_chunks))
+
+        unauth_status, unauth_body = asyncio.run(
+            _send_request([(b"host", b"testserver")])
+        )
+        assert unauth_status == 403
+        assert unauth_body == {"detail": "Admin access required"}
+        assert _db_backup_audit_events() == []
+
+        _, non_admin_key = asyncio.run(
+            storage.create_user("subpath-viewer", role="viewer")
+        )
+        non_admin_status, non_admin_body = asyncio.run(
+            _send_request(
+                [
+                    (b"authorization", f"Bearer {non_admin_key}".encode()),
+                    (b"host", b"testserver"),
+                ]
+            )
+        )
+        assert non_admin_status == 403
+        assert non_admin_body == {"detail": "Admin access required"}
+
+        events = _db_backup_audit_events()
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["actor"] == "subpath-viewer"
+        assert events[0]["outcome"] == "denied"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "admin_required"

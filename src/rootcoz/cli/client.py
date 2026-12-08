@@ -820,6 +820,23 @@ class RootCozClient:
         (and verified, when *verify_sha256_header* is provided), so an
         interrupted or corrupted transfer never leaves a partial file at *path*.
         """
+
+        def _validate_dest_path() -> None:
+            if os.path.islink(path):
+                raise OSError(errno.ELOOP, "destination is a symlink", path)
+            if os.path.isdir(path):
+                raise IsADirectoryError(
+                    errno.EISDIR, "Destination path is a directory", path
+                )
+
+        if path != "-":
+            try:
+                _validate_dest_path()
+            except OSError as exc:
+                raise RootCozError(
+                    status_code=0,
+                    detail=f"Cannot write {sanitize_terminal_text(path)}: {exc}",
+                ) from exc
         if params:
             params = {k: v for k, v in params.items() if v is not None and v != ""}
         stream_kwargs: dict[str, Any] = {"params": params}
@@ -860,8 +877,7 @@ class RootCozClient:
                 else:
                     partial: str | None = None
                     try:
-                        if os.path.islink(path):
-                            raise OSError(errno.ELOOP, "destination is a symlink", path)
+                        _validate_dest_path()
                         parent_dir = os.path.dirname(path) or "."
                         fd, partial = tempfile.mkstemp(
                             prefix=".rootcoz-dl-",
@@ -876,6 +892,7 @@ class RootCozClient:
                         with handle:
                             written = _copy_stream(response, handle, hasher=hasher)
                         _verify_stream_sha256(hasher, expected_sha256)
+                        _validate_dest_path()
                         os.replace(partial, path)
                         partial = None
                     except BaseException as exc:

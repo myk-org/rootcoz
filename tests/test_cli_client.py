@@ -2517,3 +2517,18 @@ class TestRootCozClientDbBackup:
         assert written == len(payload)
         assert target.read_bytes() == payload
         assert list(tmp_path.glob("*.part")) == []
+
+    def test_download_db_backup_rejects_directory_destination_before_request(
+        self, tmp_path, monkeypatch
+    ):
+        client = _make_client(lambda _request: httpx.Response(200))
+
+        def _fail_stream(*_args, **_kwargs):
+            raise AssertionError("server must not be called")
+
+        monkeypatch.setattr(client._client, "stream", _fail_stream)
+
+        with pytest.raises(RootCozError) as exc_info:
+            client.admin_download_db_backup(str(tmp_path))
+        assert exc_info.value.status_code == 0
+        assert "directory" in exc_info.value.detail.lower()

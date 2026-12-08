@@ -4157,9 +4157,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
             if has_valid_session and username:
                 _spawn_background(_safe_track_user(username))
 
-            if path.startswith("/api/admin/") and not is_admin:
+            app_path = _request_app_path(request.scope)
+            app_path_key = app_path if app_path == "/" else app_path.rstrip("/")
+            if app_path.startswith("/api/admin/") and not is_admin:
                 if (
-                    path_key == "/api/admin/db-backup"
+                    app_path_key == "/api/admin/db-backup"
                     and has_valid_session
                     and username
                 ):
@@ -4576,11 +4578,23 @@ async def _run_db_backup_stream_audit(
             )
 
 
+def _request_app_path(scope: dict[str, Any]) -> str:
+    """Return the ASGI request path with any configured ``root_path`` stripped."""
+    path = str(scope.get("path") or "")
+    root_path = str(scope.get("root_path") or "").rstrip("/")
+    if root_path and (path == root_path or path.startswith(root_path + "/")):
+        return path[len(root_path) :] or "/"
+    return path
+
+
 class _GZipMiddleware(GZipMiddleware):
     """Skip gzip and track outer-ASGI delivery on pre-compressed backup streams."""
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope.get("type") == "http" and scope.get("path") == "/api/admin/db-backup":
+        if (
+            scope.get("type") == "http"
+            and _request_app_path(scope) == "/api/admin/db-backup"
+        ):
             tracker = _TrackedASGITransport(receive, send)
             stream_succeeded = False
             scope[_DB_BACKUP_STREAM_AUDIT_OWNED_KEY] = True
@@ -17377,6 +17391,28 @@ _DB_BACKUP_ERROR_MAP: tuple[tuple[type[Exception], int, str, str, str, bool], ..
 )
 
 
+async def _run_shielded_off_loop_cleanup(fn: Callable[[], None], label: str) -> None:
+    """Run sync cleanup off the event loop and await completion under shielding."""
+    task = asyncio.create_task(asyncio.to_thread(fn))
+    _background_tasks.add(task)
+
+    def _done(done_task: asyncio.Task[Any]) -> None:
+        _background_tasks.discard(done_task)
+        if not done_task.cancelled():
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning("%s failed", label, exc_info=exc)
+
+    task.add_done_callback(_done)
+    with anyio.CancelScope(shield=True):
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.warning("%s wait failed", label, exc_info=True)
+
+
 class _CleanupStreamingResponse(StreamingResponse):
     """StreamingResponse that deterministically runs sync cleanup off the event loop."""
 
@@ -17404,26 +17440,9 @@ class _CleanupStreamingResponse(StreamingResponse):
             )
             stream_succeeded = True
         finally:
-            task = asyncio.create_task(asyncio.to_thread(self._on_cleanup))
-            _background_tasks.add(task)
-
-            def _done(done_task: asyncio.Task[Any]) -> None:
-                _background_tasks.discard(done_task)
-                if not done_task.cancelled():
-                    exc = done_task.exception()
-                    if exc is not None:
-                        logger.warning("Streaming response cleanup failed: %s", exc)
-
-            task.add_done_callback(_done)
-            with anyio.CancelScope(shield=True):
-                try:
-                    await asyncio.wait({task})
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    logger.warning(
-                        "Streaming response cleanup wait failed", exc_info=True
-                    )
+            await _run_shielded_off_loop_cleanup(
+                self._on_cleanup, "Streaming response cleanup"
+            )
             if track_locally and tracker is not None:
                 await _run_db_backup_stream_audit(scope, tracker, stream_succeeded)
 
@@ -17843,26 +17862,9 @@ async def download_database_backup(request: Request) -> Response:
                     finally:
                         db_backup.release_backup_slot()
 
-                def _finish_cleanup_task(task: asyncio.Task[Any]) -> None:
-                    _background_tasks.discard(task)
-                    if not task.cancelled():
-                        exc = task.exception()
-                        if exc is not None:
-                            logger.warning(
-                                "Database backup leftover cleanup failed",
-                                exc_info=exc,
-                            )
-
-                cleanup_task = asyncio.create_task(
-                    asyncio.to_thread(_cleanup_and_release)
+                await _run_shielded_off_loop_cleanup(
+                    _cleanup_and_release, "Database backup leftover cleanup"
                 )
-                _background_tasks.add(cleanup_task)
-                cleanup_task.add_done_callback(_finish_cleanup_task)
-                with (
-                    anyio.CancelScope(shield=True),
-                    contextlib.suppress(asyncio.CancelledError),
-                ):
-                    await asyncio.wait({cleanup_task})
             else:
                 db_backup.release_backup_slot()
 
