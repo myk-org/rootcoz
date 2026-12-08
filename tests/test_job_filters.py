@@ -3407,3 +3407,180 @@ class TestReviewStatusProgressFilters:
         }
         # Disjointness between has_unreviewed and fully_reviewed
         assert not (got["has_unreviewed"] & got["fully_reviewed"])
+
+    def test_stale_failure_history_never_hides_unreviewed_runs(
+        self, temp_db_path: Path
+    ) -> None:
+        """Stale failure_history after failed rewrite never hides unreviewed runs (e336ebf2)."""
+        from rootcoz import main as main_mod
+
+        pad = "p" * 2048
+
+        async def _check() -> tuple[dict[str, set[str]], dict[str, int], int]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+
+                # 1. Exact Qodo scenario: reviewed t1 replaced by unreviewed t2, stale failure_history keeps t1 (count 1 == 1)
+                p1 = {
+                    "job_name": "stale-fh-replaced",
+                    "build_number": 1,
+                    "failures": [{"test_name": "t2"}],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-fh-replaced", status="completed", result=p1
+                )
+
+                # 2. Mixed new failures (t3 + console_err, count=2) with stale failure_history {t1, t2} (same count 2!)
+                p2 = {
+                    "job_name": "stale-fh-mixed-new",
+                    "build_number": 2,
+                    "failures": [
+                        {"test_name": "t3"},
+                        {"test_name": "Console failure"},
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-fh-mixed-new", status="completed", result=p2
+                )
+
+                # 3. Multiplicity changed: fresh {t1, t2, t2} vs stale failure_history {t1, t1, t2}, only t1 reviewed -> 1/3 partial
+                p3 = {
+                    "job_name": "stale-fh-multiplicity",
+                    "build_number": 3,
+                    "failures": [
+                        {"test_name": "t1"},
+                        {"test_name": "t2"},
+                        {"test_name": "t2"},
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-fh-multiplicity", status="completed", result=p3
+                )
+
+                # 4. Re-analysis resolved all failures (failure_count=0) while stale failure_history keeps t1
+                p4 = {
+                    "job_name": "stale-fh-zero",
+                    "build_number": 4,
+                    "failures": [],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-fh-zero", status="completed", result=p4
+                )
+
+                # 5. Control: genuine fresh mixed JUnit + console run (both reviewed) -> fully_reviewed
+                p5 = {
+                    "job_name": "fresh-fh-mixed",
+                    "build_number": 5,
+                    "failures": [
+                        {"test_name": "t1"},
+                        {"test_name": "Console failure"},
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "fresh-fh-mixed", status="completed", result=p5
+                )
+                await storage.populate_failure_history("fresh-fh-mixed", p5)
+
+                async with storage._connect_db() as db:
+                    await db.executemany(
+                        "INSERT INTO failure_history"
+                        " (job_id, job_name, build_number, test_name, error_signature)"
+                        " VALUES (?, 'j', 1, ?, 'sig')",
+                        [
+                            ("stale-fh-replaced", "t1"),
+                            ("stale-fh-mixed-new", "t1"),
+                            ("stale-fh-mixed-new", "t2"),
+                            ("stale-fh-multiplicity", "t1"),
+                            ("stale-fh-multiplicity", "t1"),
+                            ("stale-fh-multiplicity", "t2"),
+                            ("stale-fh-zero", "t1"),
+                        ],
+                    )
+                    await db.executemany(
+                        "INSERT INTO test_entries (job_id, test_name, status)"
+                        " VALUES (?, ?, 'failed')",
+                        [
+                            ("stale-fh-replaced", "t2"),
+                            ("stale-fh-mixed-new", "t3"),
+                            ("stale-fh-multiplicity", "t1"),
+                            ("stale-fh-multiplicity", "t2"),
+                            ("stale-fh-multiplicity", "t2"),
+                            ("fresh-fh-mixed", "t1"),
+                        ],
+                    )
+                    await db.executemany(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                        " VALUES (?, ?, '', 0, 1, 'alice')",
+                        [
+                            ("stale-fh-replaced", "t1"),
+                            ("stale-fh-mixed-new", "t1"),
+                            ("stale-fh-mixed-new", "t2"),
+                            ("stale-fh-multiplicity", "t1"),
+                            ("stale-fh-zero", "t1"),
+                            ("fresh-fh-mixed", "t1"),
+                            ("fresh-fh-mixed", "Console failure"),
+                        ],
+                    )
+                    await db.commit()
+
+                results_by_status: dict[str, set[str]] = {}
+                for status_val in (
+                    "partially_reviewed",
+                    "has_unreviewed",
+                    "fully_reviewed",
+                ):
+                    listing = await storage.list_results_for_dashboard_filtered(
+                        review_status=status_val, limit=0
+                    )
+                    results_by_status[status_val] = {
+                        j["job_id"] for j in listing["jobs"]
+                    }
+
+                totals = await storage.get_report_totals(limit=0)
+                reviewed_by_id = {
+                    j["job_id"]: j["reviewed_count"] for j in totals["jobs"]
+                }
+
+                # Write-side guard: failed populate_failure_history clears stale rows
+                with patch.object(
+                    main_mod,
+                    "populate_failure_history",
+                    side_effect=RuntimeError("simulated insert failure"),
+                ):
+                    await main_mod._populate_failure_history_or_clear(
+                        "stale-fh-replaced", p1
+                    )
+                async with storage._connect_db() as db:
+                    remaining_fh = (
+                        await (
+                            await db.execute(
+                                "SELECT COUNT(*) FROM failure_history WHERE job_id = 'stale-fh-replaced'"
+                            )
+                        ).fetchone()
+                    )[0]
+
+                return results_by_status, reviewed_by_id, remaining_fh
+
+        got, reviewed_by_id, remaining_fh = asyncio.run(_check())
+        assert got["partially_reviewed"] == {"stale-fh-multiplicity"}
+        assert got["fully_reviewed"] == {"fresh-fh-mixed"}
+        assert got["has_unreviewed"] == {
+            "stale-fh-replaced",
+            "stale-fh-mixed-new",
+            "stale-fh-multiplicity",
+        }
+        assert not (got["has_unreviewed"] & got["fully_reviewed"])
+        assert reviewed_by_id == {
+            "stale-fh-replaced": 0,
+            "stale-fh-mixed-new": 0,
+            "stale-fh-multiplicity": 1,
+            "stale-fh-zero": 0,
+            "fresh-fh-mixed": 2,
+        }
+        assert remaining_fh == 0

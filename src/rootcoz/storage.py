@@ -51,7 +51,6 @@ from rootcoz.encryption import (
 from rootcoz.job_filters import (
     ANALYSIS_STATE_ANALYZED,
     ANALYSIS_STATE_SUBMITTED,
-    FAILURE_SCOPED_REVIEW_STATUSES,
     FILTER_PRESET_PAGES,  # noqa: F401
     MAX_SUBMITTED_BY_LENGTH,
     MAX_TEST_NAME_LENGTH,  # noqa: F401
@@ -62,8 +61,6 @@ from rootcoz.job_filters import (
     build_labels_filter,
     compile_job_filter_sql,
     effective_failure_count_sql,
-    normalize_review_status,
-    normalize_test_result,
     reviewed_failure_count_sql,
 )
 from rootcoz.job_filters import (
@@ -6581,6 +6578,17 @@ async def populate_failure_history(
         logger.info(
             f"Populated failure_history with {len(rows)} rows for job_id={job_id}"
         )
+
+
+async def delete_failure_history(job_id: str) -> None:
+    """Delete all failure_history rows for a job (e.g. after a failed rewrite)."""
+    async with _connect_db() as db:
+        await db.execute(
+            "DELETE FROM failure_history WHERE job_id = ?",
+            (job_id,),
+        )
+        await db.commit()
+    logger.debug(f"Cleared failure_history for job_id={job_id}")
 
 
 async def add_tracked_in_link(
@@ -15015,15 +15023,15 @@ async def get_report_totals(
                 {reviewed_count_expr} AS reviewed_count,
                 (CASE
                     WHEN typeof(r.result_json) = 'blob'
+                     AND NOT (
+                         r.denorm_version >= {TEST_COUNTS_DENORM_VERSION}
+                         AND r.failure_count = 0
+                     )
                      AND EXISTS (
                          SELECT 1 FROM failure_reviews fr_te
                          WHERE fr_te.job_id = r.job_id
                            AND fr_te.reviewed = 1
                            AND fr_te.username != ''
-                     )
-                     AND NOT EXISTS (
-                         SELECT 1 FROM failure_history fh_te
-                         WHERE fh_te.job_id = r.job_id
                      )
                     THEN 1 ELSE 0 END) AS needs_te_rev_check
             FROM results r
@@ -15099,17 +15107,10 @@ async def get_report_totals(
                         fc = te_failed
                 failure_by_id[job_id] = fc
 
-            # When filtered to failing runs and paginated, also reconcile off-page
-            # pending legacy BLOBs that matched via test_entries (no failure_history).
-            # shortcut: unfiltered paginated queries skip off-page test_entries lookups
-            # to preserve the #689 pagination contract; backfill_results_denorm clears
-            # pending legacy BLOBs once complete.
-            failure_filtered = (
-                normalize_test_result(effective.test_result) == "has_failures"
-                or normalize_review_status(effective.review_status)
-                in FAILURE_SCOPED_REVIEW_STATUSES
-            )
-            if failure_filtered and limit > 0:
+            # Also reconcile off-page pending legacy BLOBs (denorm_version < 3 with
+            # failure_count == 0) so total_failures is 100% page-independent across
+            # all filters, including unfiltered and reviewed requests.
+            if limit > 0:
                 page_id_set = {row["job_id"] for row in page_rows}
                 offpage_pending_fail_ids = [
                     row["job_id"]
@@ -15136,15 +15137,15 @@ async def get_report_totals(
                         total_failures += int(of_row["cnt"])
 
             # Reconcile reviewed_count against failed test_entries for BLOB rows
-            # with valid reviews and no failure_history (e.g. submitted runs).
+            # with valid reviews (covers submitted runs without failure_history
+            # and guards against stale failure_history after failed rewrites).
             reviewed_by_id: dict[str, int] = {
                 row["job_id"]: int(row["reviewed_count"] or 0) for row in page_rows
             }
             te_rev_check_rows = [row for row in rows if row["needs_te_rev_check"]]
             if te_rev_check_rows:
                 te_rev_ids = [row["job_id"] for row in te_rev_check_rows]
-                te_has_failed: set[str] = set()
-                te_rev_counts: dict[str, int] = {}
+                te_rev_info: dict[str, tuple[int, int, int, int]] = {}
                 for start in range(0, len(te_rev_ids), _JOB_ID_QUERY_CHUNK):
                     chunk = te_rev_ids[start : start + _JOB_ID_QUERY_CHUNK]
                     placeholders = ",".join("?" for _ in chunk)
@@ -15159,23 +15160,46 @@ async def get_report_totals(
                         f"     AND fr.child_build_number IN (te.child_build_number, 0)"
                         f"     AND fr.reviewed = 1"
                         f"     AND fr.username != ''"
-                        f" ) THEN 1 ELSE 0 END) AS rev_cnt"
+                        f" ) THEN 1 ELSE 0 END) AS rev_cnt,"
+                        f" (SELECT COUNT(*) FROM failure_history fh"
+                        f"  WHERE fh.job_id = te.job_id) AS fh_cnt,"
+                        f" SUM(CASE WHEN NOT EXISTS ("
+                        f"   SELECT 1 FROM failure_history fh"
+                        f"   WHERE fh.job_id = te.job_id"
+                        f"     AND fh.test_name = te.test_name"
+                        f"     AND fh.child_job_name = te.child_job_name"
+                        f"     AND fh.child_build_number = te.child_build_number"
+                        f" ) THEN 1 ELSE 0 END) AS missing_in_fh_cnt"
                         f" FROM test_entries te"
                         f" WHERE te.job_id IN ({placeholders}) AND te.status = 'failed'"
                         f" GROUP BY te.job_id",
                         chunk,
                     )
                     for tr_row in await tr_cursor.fetchall():
-                        if int(tr_row["failed_cnt"] or 0) > 0:
-                            te_has_failed.add(tr_row["job_id"])
-                            te_rev_counts[tr_row["job_id"]] = int(
-                                tr_row["rev_cnt"] or 0
+                        failed_cnt = int(tr_row["failed_cnt"] or 0)
+                        if failed_cnt > 0:
+                            te_rev_info[tr_row["job_id"]] = (
+                                failed_cnt,
+                                int(tr_row["rev_cnt"] or 0),
+                                int(tr_row["fh_cnt"] or 0),
+                                int(tr_row["missing_in_fh_cnt"] or 0),
                             )
                 for row in te_rev_check_rows:
                     job_id = row["job_id"]
-                    if job_id in te_has_failed:
+                    info = te_rev_info.get(job_id)
+                    if info is None:
+                        continue
+                    failed_cnt, new_rev, fh_cnt, missing_in_fh_cnt = info
+                    is_v3 = (row["denorm_version"] or 0) >= TEST_COUNTS_DENORM_VERSION
+                    row_fc = int(row["failure_count"] or 0)
+                    use_te = (
+                        fh_cnt == 0
+                        or (is_v3 and failed_cnt == row_fc)
+                        or (is_v3 and fh_cnt != row_fc)
+                        or missing_in_fh_cnt > 0
+                    )
+                    if use_te:
                         old_rev = int(row["reviewed_count"] or 0)
-                        new_rev = te_rev_counts[job_id]
                         total_reviewed += new_rev - old_rev
                         if job_id in reviewed_by_id:
                             reviewed_by_id[job_id] = new_rev

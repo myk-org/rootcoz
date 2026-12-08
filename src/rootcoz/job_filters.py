@@ -658,6 +658,10 @@ def reviewed_failure_count_sql(
         f"AND fr_rs.child_build_number IN ({child_bn}, 0) "
         f"AND fr_rs.reviewed = 1 AND fr_rs.username != '')), 0) ELSE 0 END))"
     )
+    zero_v3_failures = f"{a}.denorm_version >= {v} AND {a}.failure_count = 0"
+    fh_count = (
+        f"(SELECT COUNT(*) FROM failure_history fh_rs WHERE fh_rs.job_id = {jid})"
+    )
     fh_rev_count = (
         f"(SELECT COUNT(*) FROM failure_history fh_rs "
         f"WHERE fh_rs.job_id = {jid} AND EXISTS ("
@@ -668,29 +672,57 @@ def reviewed_failure_count_sql(
         f"AND fr_rs.child_build_number IN (fh_rs.child_build_number, 0) "
         f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
     )
-    te_branch = (
-        f" WHEN EXISTS (SELECT 1 FROM test_entries te_rs WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"
-        f" THEN (SELECT COUNT(*) FROM test_entries te_rs "
-        f"WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed' AND EXISTS ("
-        f"SELECT 1 FROM failure_reviews fr_rs "
-        f"WHERE fr_rs.job_id = te_rs.job_id "
-        f"AND fr_rs.test_name = te_rs.test_name "
-        f"AND fr_rs.child_job_name = te_rs.child_job_name "
-        f"AND fr_rs.child_build_number IN (te_rs.child_build_number, 0) "
-        f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
-        if include_test_entries
-        else ""
-    )
+    fh_consistent = f"{fh_count} > 0 AND ({a}.denorm_version < {v} OR {fh_count} = {a}.failure_count)"
+    te_complete_branch = ""
+    te_fallback_branch = ""
+    if include_test_entries:
+        te_count = (
+            f"(SELECT COUNT(*) FROM test_entries te_rs "
+            f"WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"
+        )
+        te_rev_count = (
+            f"(SELECT COUNT(*) FROM test_entries te_rs "
+            f"WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed' AND EXISTS ("
+            f"SELECT 1 FROM failure_reviews fr_rs "
+            f"WHERE fr_rs.job_id = te_rs.job_id "
+            f"AND fr_rs.test_name = te_rs.test_name "
+            f"AND fr_rs.child_job_name = te_rs.child_job_name "
+            f"AND fr_rs.child_build_number IN (te_rs.child_build_number, 0) "
+            f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
+        )
+        # Prefer fresh test_entries when they account for all current failures
+        # on a v3 row, and reject stale failure_history that disagrees with
+        # current test_entries (e.g. after an in-place re-analysis whose
+        # failure_history rewrite failed).
+        te_complete_branch = (
+            f" WHEN {a}.denorm_version >= {v} AND {te_count} = {a}.failure_count"
+            f" THEN {te_rev_count}"
+        )
+        fh_consistent += (
+            f" AND NOT EXISTS (SELECT 1 FROM test_entries te_chk"
+            f" WHERE te_chk.job_id = {jid} AND te_chk.status = 'failed'"
+            f" AND NOT EXISTS (SELECT 1 FROM failure_history fh_chk"
+            f" WHERE fh_chk.job_id = te_chk.job_id"
+            f" AND fh_chk.test_name = te_chk.test_name"
+            f" AND fh_chk.child_job_name = te_chk.child_job_name"
+            f" AND fh_chk.child_build_number = te_chk.child_build_number))"
+        )
+        te_fallback_branch = (
+            f" WHEN EXISTS (SELECT 1 FROM test_entries te_rs"
+            f" WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"
+            f" THEN {te_rev_count}"
+        )
     fallback_count = (
-        f"(CASE WHEN {a}.denorm_version >= {v} AND {a}.failure_count = 0 THEN 0 "
-        f"ELSE (SELECT COUNT(*) FROM failure_reviews fr_rs "
-        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1 AND fr_rs.username != '') END)"
+        f"(SELECT COUNT(*) FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1 AND fr_rs.username != '')"
     )
     return (
         f"(CASE WHEN NOT {has_any_review} THEN 0"
         f" WHEN {text_obj} THEN {text_rev_count}"
-        f" WHEN EXISTS (SELECT 1 FROM failure_history fh_rs WHERE fh_rs.job_id = {jid}) THEN {fh_rev_count}"
-        f"{te_branch}"
+        f" WHEN {zero_v3_failures} THEN 0"
+        f"{te_complete_branch}"
+        f" WHEN {fh_consistent} THEN {fh_rev_count}"
+        f"{te_fallback_branch}"
         f" ELSE {fallback_count} END)"
     )
 
