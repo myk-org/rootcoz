@@ -28,7 +28,7 @@ Use this when you already know the job ID and test name and only need to confirm
 
 2. Triage the report header before you open individual failures.
 
-   The header shows total failures, review progress, and the AI used for the run. If peer analysis was enabled, the `Peer Analysis` summary near the top also shows how many debates reached `Consensus` and how many did not.
+   The header shows total failures, review progress, and the AI used for the run. If peer analysis was enabled, the `Peer Analysis` summary near the top also shows how many debates reached `Consensus` and how many did not. The dashboard's `Review` filter narrows this list: `Has unreviewed` holds the full remaining triage queue (nothing reviewed plus partially reviewed), while `Partially reviewed` shows only the runs already in flight.
 
    If a banner reads `N failure(s) have no usable analysis`, at least one failure was stored without a classification. An answer is only accepted as an analysis when it names `CODE ISSUE`, `PRODUCT BUG`, or `INFRASTRUCTURE`; a reply that only narrates the failure is retried, and when the retries carry no classification either the failure is stored as *analysis incomplete* with the reason in `analysis_error`. The model's narration is never used as the diagnosis, so these failures have nothing to review — `Re-Analyze` in the banner re-runs the job and classifies them, and it needs `operator` or `admin`. The same count travels as `result.incomplete_count` (see [API Endpoint Reference](api-reference.html)), on dashboard rows, and in `rootcoz results incomplete` (see [CLI Command Reference](cli-reference.html)).
 

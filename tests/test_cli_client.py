@@ -464,6 +464,21 @@ class TestRootCozClientDashboard:
         client.dashboard_filtered(test_result="all")
         client.dashboard_filtered(test_result="")
 
+    @pytest.mark.parametrize(
+        "review_status",
+        ["partially_reviewed", "has_unreviewed", "fully_reviewed"],
+    )
+    def test_dashboard_filtered_review_status_progress_passthrough(
+        self, review_status: str
+    ):
+        def handler(request):
+            assert request.url.path == "/api/dashboard/filtered"
+            assert request.url.params.get("review_status") == review_status
+            return httpx.Response(200, json={"jobs": [], "total": 0})
+
+        client = _make_client(handler)
+        client.dashboard_filtered(review_status=review_status)
+
 
 class TestRootCozClientAnalyze:
     def test_analyze(self):
@@ -3821,6 +3836,30 @@ class TestReports:
             ("/api/reports/issues-created", "no_failures"),
             ("/api/reports/totals", None),
             ("/api/reports/totals", None),
+        ]
+
+    @pytest.mark.parametrize(
+        "review_status",
+        ["partially_reviewed", "has_unreviewed", "fully_reviewed"],
+    )
+    def test_report_endpoints_review_status_progress_passthrough(
+        self, review_status: str
+    ):
+        seen: list[tuple[str, str | None]] = []
+
+        def handler(request):
+            seen.append((request.url.path, request.url.params.get("review_status")))
+            return httpx.Response(200, json={})
+
+        client = _make_client(handler)
+        client.report_totals(review_status=review_status)
+        client.report_classification_overrides(review_status=review_status)
+        client.report_issues_created(review_status=review_status)
+
+        assert seen == [
+            ("/api/reports/totals", review_status),
+            ("/api/reports/classification-overrides", review_status),
+            ("/api/reports/issues-created", review_status),
         ]
 
 

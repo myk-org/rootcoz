@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -302,6 +303,860 @@ class TestReportTotals:
             assert (
                 issues["issues"][0]["url"] == "https://github.com/org/repo/issues/222"
             )
+
+    @pytest.mark.asyncio
+    async def test_review_status_progress_filters_parity_across_all_reports(
+        self, setup_test_db: Path
+    ):
+        """Issue #746: partially_reviewed, has_unreviewed, and fully_reviewed parity across all 3 report queries."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            jobs: list[tuple[str, dict[str, Any]]] = [
+                (
+                    "rep-zero",
+                    {
+                        "job_name": "rep-zero-job",
+                        "build_number": 1,
+                        "passed_count": 5,
+                        "failures": [],
+                    },
+                ),
+                (
+                    "rep-unrev",
+                    {
+                        "job_name": "rep-unrev-job",
+                        "build_number": 2,
+                        "failures": [
+                            {"test_name": "t1"},
+                            {"test_name": "t2"},
+                            {"test_name": "t3"},
+                        ],
+                    },
+                ),
+                (
+                    "rep-partial",
+                    {
+                        "job_name": "rep-partial-job",
+                        "build_number": 3,
+                        "failures": [
+                            {"test_name": "t1"},
+                            {"test_name": "t2"},
+                            {"test_name": "t3"},
+                        ],
+                    },
+                ),
+                (
+                    "rep-full",
+                    {
+                        "job_name": "rep-full-job",
+                        "build_number": 4,
+                        "failures": [{"test_name": "t1"}, {"test_name": "t2"}],
+                    },
+                ),
+            ]
+            for jid, payload in jobs:
+                await storage.save_result(
+                    job_id=jid,
+                    jenkins_url=f"https://jenkins.example.com/job/{payload['job_name']}/{payload['build_number']}/",
+                    status="completed",
+                    result=payload,
+                )
+                await storage.add_comment(
+                    job_id=jid,
+                    test_name="t1",
+                    comment=(
+                        f"GitHub Issue [GH-{payload['build_number']}]: "
+                        f"[Bug {jid}](https://github.com/org/repo/issues/{payload['build_number']})"
+                    ),
+                    username="creator",
+                )
+
+            async with storage._connect_db() as conn:
+                # Reviews: rep-partial (1/3), rep-full (2/2)
+                for jid, tname in (
+                    ("rep-partial", "t1"),
+                    ("rep-full", "t1"),
+                    ("rep-full", "t2"),
+                ):
+                    await conn.execute(
+                        "INSERT INTO failure_reviews (job_id, test_name, reviewed, username)"
+                        " VALUES (?, ?, 1, 'reviewer')",
+                        (jid, tname),
+                    )
+                # Populate full failure_history for failing jobs + classification override on every job
+                for jid, payload in jobs:
+                    for failure in payload.get("failures", []):
+                        await conn.execute(
+                            "INSERT INTO failure_history"
+                            " (job_id, job_name, build_number, test_name, classification)"
+                            " VALUES (?, ?, ?, ?, 'CODE ISSUE')",
+                            (
+                                jid,
+                                payload["job_name"],
+                                payload["build_number"],
+                                failure["test_name"],
+                            ),
+                        )
+                    await conn.execute(
+                        "INSERT INTO test_classifications"
+                        " (test_name, job_name, classification, original_classification,"
+                        " created_by, job_id, visible)"
+                        " VALUES ('t1', '', 'PRODUCT BUG', 'CODE ISSUE', 'reviewer', ?, 1)",
+                        (jid,),
+                    )
+                await conn.commit()
+
+            expected_by_status = {
+                "partially_reviewed": {"rep-partial"},
+                "has_unreviewed": {"rep-unrev", "rep-partial"},
+                "fully_reviewed": {"rep-full"},
+                "not_reviewed": {"rep-unrev"},
+                "reviewed": {"rep-partial", "rep-full"},
+            }
+            # get_report_classification_overrides only counts reviewed tests (failure_reviews.reviewed = 1),
+            # so unreviewed-only jobs (rep-unrev) cannot appear in overrides details.
+            expected_overrides_by_status = {
+                "partially_reviewed": {"rep-partial"},
+                "has_unreviewed": {"rep-partial"},
+                "fully_reviewed": {"rep-full"},
+                "not_reviewed": set(),
+                "reviewed": {"rep-partial", "rep-full"},
+            }
+
+            expected_totals_counts = {
+                "partially_reviewed": (3, 1),
+                "has_unreviewed": (6, 1),
+                "fully_reviewed": (2, 2),
+                "not_reviewed": (3, 0),
+                "reviewed": (5, 3),
+            }
+
+            for review_status, expected_ids in expected_by_status.items():
+                totals = await storage.get_report_totals(review_status=review_status)
+                assert {j["job_id"] for j in totals["jobs"]} == expected_ids, (
+                    "totals",
+                    review_status,
+                )
+                assert totals["total_jobs"] == len(expected_ids), review_status
+                exp_fails, exp_revs = expected_totals_counts[review_status]
+                assert totals["total_failures"] == exp_fails, review_status
+                assert totals["total_reviewed"] == exp_revs, review_status
+
+                overrides = await storage.get_report_classification_overrides(
+                    review_status=review_status
+                )
+                expected_override_ids = expected_overrides_by_status[review_status]
+                assert {
+                    d["job_id"] for d in overrides["details"]
+                } == expected_override_ids, ("overrides", review_status)
+                assert overrides["total"] == len(expected_override_ids), review_status
+
+                issues = await storage.get_report_issues_created(
+                    review_status=review_status
+                )
+                assert {i["job_id"] for i in issues["issues"]} == expected_ids, (
+                    "issues",
+                    review_status,
+                )
+                assert issues["total"] == len(expected_ids), review_status
+
+    @pytest.mark.asyncio
+    async def test_report_totals_failure_and_reviewed_counts_without_failure_history(
+        self, setup_test_db: Path
+    ) -> None:
+        """Reports totals match progress filters even when failure_history has no rows."""
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # 1. Submitted (ingest-only) v3 compressed BLOB: no failure_history, 2 failed test_entries,
+            #    1 matching review (t1) + 1 stale review (t_stale) -> failure_count=2, reviewed_count=1
+            submitted_payload = {
+                "job_name": "submitted-no-fh",
+                "build_number": 1,
+                "analysis_state": "submitted",
+                "failures": [{"test_name": "t1"}, {"test_name": "t2"}],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-submitted-te",
+                status="completed",
+                result=submitted_payload,
+            )
+
+            # 2. Inline TEXT run (e.g. history-write failure): no failure_history, 2 failures (top + child),
+            #    1 valid child review + 1 stale review -> failure_count=2, reviewed_count=1
+            inline_text_payload = {
+                "job_name": "text-no-fh",
+                "build_number": 2,
+                "failures": [{"test_name": "top1"}],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-x",
+                        "build_number": 7,
+                        "failures": [{"test_name": "c1"}],
+                    }
+                ],
+            }
+
+            # 3. Pending legacy v2 BLOB: no failure_history, stale failure_count=0, 2 failed test_entries, 0 reviews
+            legacy_blob = storage._encode_result_text(
+                json.dumps(
+                    {
+                        "job_name": "legacy-v2-te",
+                        "build_number": 3,
+                        "failures": [{"test_name": "l1"}, {"test_name": "l2"}],
+                        "pad": pad,
+                    }
+                )
+            )
+            assert isinstance(legacy_blob, bytes)
+
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    "UPDATE results SET created_at = '2026-03-03T10:00:00'"
+                    " WHERE job_id = 'rep-submitted-te'"
+                )
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, build_number, status, result_json,"
+                    " failure_count, passed_count, denorm_version, created_at)"
+                    " VALUES ('rep-text-no-fh', 'text-no-fh', 2, 'completed', ?, 0, 0, 2, '2026-03-02T10:00:00')",
+                    (json.dumps(inline_text_payload),),
+                )
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, build_number, status, result_json,"
+                    " failure_count, passed_count, denorm_version, created_at)"
+                    " VALUES ('rep-legacy-v2-te', 'legacy-v2-te', 3, 'completed', ?, 0, 0, 2, '2026-03-01T10:00:00')",
+                    (legacy_blob,),
+                )
+                for jid, tnames in (
+                    ("rep-submitted-te", ("t1", "t2")),
+                    ("rep-legacy-v2-te", ("l1", "l2")),
+                ):
+                    for tname in tnames:
+                        await conn.execute(
+                            "INSERT INTO test_entries (job_id, test_name, status)"
+                            " VALUES (?, ?, 'failed')",
+                            (jid, tname),
+                        )
+                await conn.executemany(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES (?, ?, ?, ?, 1, 'reviewer')",
+                    [
+                        ("rep-submitted-te", "t1", "", 0),
+                        ("rep-submitted-te", "t_stale", "", 0),
+                        ("rep-text-no-fh", "c1", "child-x", 7),
+                        ("rep-text-no-fh", "t_stale", "", 0),
+                    ],
+                )
+                await conn.commit()
+
+            totals = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert totals["total_jobs"] == 3
+            assert totals["total_failures"] == 6
+            assert totals["total_reviewed"] == 2
+            by_id = {
+                j["job_id"]: (j["failure_count"], j["reviewed_count"])
+                for j in totals["jobs"]
+            }
+            assert by_id == {
+                "rep-submitted-te": (2, 1),
+                "rep-text-no-fh": (2, 1),
+                "rep-legacy-v2-te": (2, 0),
+            }
+
+            # Paginated (limit=1, off-page pending legacy v2 BLOB): aggregate total_failures still equals 6
+            paged = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=1, offset=0
+            )
+            assert paged["total_jobs"] == 3
+            assert paged["total_failures"] == 6
+            assert paged["total_reviewed"] == 2
+            assert len(paged["jobs"]) == 1
+            assert paged["jobs"][0]["job_id"] == "rep-submitted-te"
+            assert paged["jobs"][0]["failure_count"] == 2
+            assert paged["jobs"][0]["reviewed_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_report_totals_page_independent_for_unfiltered_and_reviewed(
+        self, setup_test_db: Path
+    ) -> None:
+        """Unfiltered and review_status=reviewed totals must never shift across pages (13c7ccf9)."""
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            submitted_payload = {
+                "job_name": "page-submitted",
+                "build_number": 1,
+                "analysis_state": "submitted",
+                "failures": [{"test_name": "s1"}, {"test_name": "s2"}],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="page-job-1", status="completed", result=submitted_payload
+            )
+            inline_text_payload = {
+                "job_name": "page-text",
+                "build_number": 2,
+                "failures": [{"test_name": "tx1"}],
+            }
+            legacy_blob = storage._encode_result_text(
+                json.dumps(
+                    {
+                        "job_name": "page-legacy-v2",
+                        "build_number": 3,
+                        "failures": [{"test_name": "lg1"}, {"test_name": "lg2"}],
+                        "pad": pad,
+                    }
+                )
+            )
+            assert isinstance(legacy_blob, bytes)
+
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    "UPDATE results SET created_at = '2026-03-03T10:00:00'"
+                    " WHERE job_id = 'page-job-1'"
+                )
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, build_number, status, result_json,"
+                    " failure_count, passed_count, denorm_version, created_at)"
+                    " VALUES ('page-job-2', 'page-text', 2, 'completed', ?, 0, 0, 2, '2026-03-02T10:00:00')",
+                    (json.dumps(inline_text_payload),),
+                )
+                await conn.execute(
+                    "INSERT INTO results"
+                    " (job_id, job_name, build_number, status, result_json,"
+                    " failure_count, passed_count, denorm_version, created_at)"
+                    " VALUES ('page-job-3', 'page-legacy-v2', 3, 'completed', ?, 0, 0, 2, '2026-03-01T10:00:00')",
+                    (legacy_blob,),
+                )
+                for jid, tnames in (
+                    ("page-job-1", ("s1", "s2")),
+                    ("page-job-3", ("lg1", "lg2")),
+                ):
+                    for tname in tnames:
+                        await conn.execute(
+                            "INSERT INTO test_entries (job_id, test_name, status)"
+                            " VALUES (?, ?, 'failed')",
+                            (jid, tname),
+                        )
+                await conn.executemany(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES (?, ?, '', 0, 1, 'alice')",
+                    [
+                        ("page-job-1", "s1"),
+                        ("page-job-2", "tx1"),
+                        ("page-job-3", "lg1"),
+                    ],
+                )
+                await conn.commit()
+
+            for review_status in ("", "reviewed"):
+                unpaged = await storage.get_report_totals(
+                    review_status=review_status, limit=0
+                )
+                assert unpaged["total_jobs"] == 3
+                assert unpaged["total_failures"] == 5
+                assert unpaged["total_reviewed"] == 3
+
+                for offset, expected_job in enumerate(
+                    ("page-job-1", "page-job-2", "page-job-3")
+                ):
+                    page = await storage.get_report_totals(
+                        review_status=review_status, limit=1, offset=offset
+                    )
+                    assert page["total_jobs"] == 3, (review_status, offset)
+                    assert page["total_failures"] == 5, (review_status, offset)
+                    assert page["total_reviewed"] == 3, (review_status, offset)
+                    assert [j["job_id"] for j in page["jobs"]] == [expected_job]
+
+    @pytest.mark.asyncio
+    async def test_report_totals_stale_failure_history_does_not_inflate_reviewed_count(
+        self, setup_test_db: Path
+    ) -> None:
+        """Stale failure_history on compressed BLOBs must not hide unreviewed runs (e336ebf2)."""
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # 1. Re-analyzed v3 BLOB: reviewed t1 replaced by unreviewed t2, but stale failure_history keeps t1
+            replaced_payload = {
+                "job_name": "stale-fh-job",
+                "build_number": 1,
+                "failures": [{"test_name": "t2"}],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-stale-fh", status="completed", result=replaced_payload
+            )
+
+            # 2. Fresh mixed JUnit + console v3 BLOB: t1 in test_entries, t1 + console_err in failure_history, both reviewed
+            mixed_payload = {
+                "job_name": "mixed-fresh-fh-job",
+                "build_number": 2,
+                "failures": [
+                    {"test_name": "t1"},
+                    {"test_name": "Console log failure"},
+                ],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-mixed-fresh-fh", status="completed", result=mixed_payload
+            )
+            await storage.populate_failure_history("rep-mixed-fresh-fh", mixed_payload)
+
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    "INSERT INTO failure_history"
+                    " (job_id, job_name, build_number, test_name, error_signature)"
+                    " VALUES ('rep-stale-fh', 'stale-fh-job', 1, 't1', 'sig_old')"
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries (job_id, test_name, status)"
+                    " VALUES ('rep-stale-fh', 't2', 'failed')"
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries (job_id, test_name, status)"
+                    " VALUES ('rep-mixed-fresh-fh', 't1', 'failed')"
+                )
+                await conn.executemany(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES (?, ?, '', 0, 1, 'alice')",
+                    [
+                        ("rep-stale-fh", "t1"),
+                        ("rep-mixed-fresh-fh", "t1"),
+                        ("rep-mixed-fresh-fh", "Console log failure"),
+                    ],
+                )
+                await conn.commit()
+
+            unfiltered = await storage.get_report_totals(limit=0)
+            by_id = {
+                j["job_id"]: (j["failure_count"], j["reviewed_count"])
+                for j in unfiltered["jobs"]
+            }
+            assert by_id == {
+                "rep-stale-fh": (1, 0),
+                "rep-mixed-fresh-fh": (2, 2),
+            }
+            assert unfiltered["total_failures"] == 3
+            assert unfiltered["total_reviewed"] == 2
+
+            has_unrev = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert [j["job_id"] for j in has_unrev["jobs"]] == ["rep-stale-fh"]
+            assert has_unrev["total_failures"] == 1
+            assert has_unrev["total_reviewed"] == 0
+
+            fully_rev = await storage.get_report_totals(
+                review_status="fully_reviewed", limit=0
+            )
+            assert [j["job_id"] for j in fully_rev["jobs"]] == ["rep-mixed-fresh-fh"]
+            assert fully_rev["total_failures"] == 2
+            assert fully_rev["total_reviewed"] == 2
+
+    @pytest.mark.asyncio
+    async def test_report_totals_nested_pipeline_reviewed_console_descendant(
+        self, setup_test_db: Path
+    ) -> None:
+        """Reviewed console-only leaf in a nested Jenkins pipeline counts as reviewed (8c9eabc7)."""
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            nested_payload = {
+                "job_name": "nested-pipeline",
+                "build_number": 42,
+                "failures": [],
+                "child_job_analyses": [
+                    {
+                        "job_name": "mid-stage",
+                        "build_number": 100,
+                        "failures": [],
+                        "failed_children": [
+                            {
+                                "job_name": "leaf-console",
+                                "build_number": 200,
+                                "failures": [{"test_name": "leaf-console#200"}],
+                            }
+                        ],
+                    }
+                ],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-nested-console",
+                status="completed",
+                result=nested_payload,
+            )
+            await storage.populate_failure_history("rep-nested-console", nested_payload)
+            await storage.replace_job_test_entries(
+                "rep-nested-console",
+                [],
+                [
+                    (
+                        "mid-stage",
+                        100,
+                        [
+                            {
+                                "test_name": "test_mid_junit_fail",
+                                "duration": 1.2,
+                                "status": "failed",
+                            }
+                        ],
+                    )
+                ],
+            )
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES ('rep-nested-console', 'leaf-console#200', 'leaf-console', 200, 1, 'alice')"
+                )
+                await conn.commit()
+
+            unfiltered = await storage.get_report_totals(limit=0)
+            assert unfiltered["total_jobs"] == 1
+            assert unfiltered["total_failures"] == 1
+            assert unfiltered["total_reviewed"] == 1
+            assert unfiltered["jobs"][0]["reviewed_count"] == 1
+
+            fully_rev = await storage.get_report_totals(
+                review_status="fully_reviewed", limit=0
+            )
+            assert [j["job_id"] for j in fully_rev["jobs"]] == ["rep-nested-console"]
+            assert fully_rev["total_reviewed"] == 1
+
+            has_unrev = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert has_unrev["jobs"] == []
+            assert has_unrev["total_jobs"] == 0
+
+    @pytest.mark.asyncio
+    async def test_reviewed_counts_and_breakdown_group_by_job_without_quadratic_rescan(
+        self, setup_test_db: Path
+    ) -> None:
+        """_count_reviewed_tests and _get_analyzed_reviewed_breakdown filter per job_id once (no quadratic rescan)."""
+        from rootcoz.job_filters import JobFilters
+
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # Job 1: fully_reviewed (15 failures, all 15 reviewed: 10 human + 5 auto)
+            full_failures = [{"test_name": f"full_t_{i}"} for i in range(15)]
+            full_payload = {
+                "job_name": "job-full-many",
+                "build_number": 10,
+                "failures": full_failures,
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="perf-full", status="completed", result=full_payload
+            )
+            await storage.populate_failure_history("perf-full", full_payload)
+
+            # Job 2: partially_reviewed (10 failures, 6 reviewed: 4 human + 2 auto, 2 old-date + 4 recent-date)
+            part_failures = [{"test_name": f"part_t_{i}"} for i in range(10)]
+            part_payload = {
+                "job_name": "job-part-many",
+                "build_number": 11,
+                "failures": part_failures,
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="perf-part", status="completed", result=part_payload
+            )
+            await storage.populate_failure_history("perf-part", part_payload)
+
+            async with storage._connect_db() as conn:
+                for i in range(15):
+                    user = storage.AI_SYSTEM_USERNAME if i < 5 else "alice"
+                    await conn.execute(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, reviewed, username, updated_at)"
+                        " VALUES ('perf-full', ?, 1, ?, '2026-03-10 12:00:00')",
+                        (f"full_t_{i}", user),
+                    )
+                for i in range(6):
+                    user = storage.AI_SYSTEM_USERNAME if i < 2 else "bob"
+                    ts = "2026-01-05 12:00:00" if i < 2 else "2026-03-10 12:00:00"
+                    await conn.execute(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, reviewed, username, updated_at)"
+                        " VALUES ('perf-part', ?, 1, ?, ?)",
+                        (f"part_t_{i}", user, ts),
+                    )
+                await conn.commit()
+
+            # Verify exact counts & breakdown across review_status and date filters
+            async with storage._connect_db() as db:
+                full_flt = JobFilters(review_status="fully_reviewed")
+                assert await storage._count_reviewed_tests(db, filters=full_flt) == 15
+                full_bd = await storage._get_analyzed_reviewed_breakdown(
+                    db, filters=full_flt
+                )
+                assert full_bd["auto_reviewed"] == 5
+                assert full_bd["human_reviewed"] == 10
+
+                part_flt = JobFilters(review_status="partially_reviewed")
+                assert await storage._count_reviewed_tests(db, filters=part_flt) == 6
+                part_bd = await storage._get_analyzed_reviewed_breakdown(
+                    db, filters=part_flt
+                )
+                assert part_bd["auto_reviewed"] == 2
+                assert part_bd["human_reviewed"] == 4
+
+                # Date filter narrows counted reviews while preserving job-level progress status
+                part_recent_flt = JobFilters(
+                    review_status="partially_reviewed",
+                    date_from="2026-03-01",
+                )
+                assert (
+                    await storage._count_reviewed_tests(db, filters=part_recent_flt)
+                    == 4
+                )
+                part_recent_bd = await storage._get_analyzed_reviewed_breakdown(
+                    db, filters=part_recent_flt
+                )
+                assert part_recent_bd["auto_reviewed"] == 0
+                assert part_recent_bd["human_reviewed"] == 4
+
+                # Verify EXPLAIN QUERY PLAN groups/materializes by job_id before correlated review_status evaluation
+                captured: list[tuple[str, Any]] = []
+                orig_execute = db.execute
+
+                async def _spy_execute(sql: str, parameters: Any = ()):
+                    if "FROM failure_reviews" in sql and "GROUP BY fr.job_id" in sql:
+                        captured.append((sql, parameters))
+                    return await orig_execute(sql, parameters)
+
+                db.execute = _spy_execute  # type: ignore[method-assign]
+                try:
+                    assert (
+                        await storage._count_reviewed_tests(db, filters=full_flt) == 15
+                    )
+                    bd = await storage._get_analyzed_reviewed_breakdown(
+                        db, filters=full_flt
+                    )
+                    assert bd["human_reviewed"] == 10
+                finally:
+                    db.execute = orig_execute  # type: ignore[method-assign]
+
+                # Expect 3 queries: _count_reviewed_tests, breakdown counts_cursor, breakdown human_cursor
+                assert len(captured) == 3, len(captured)
+                for idx, (sql, params) in enumerate(captured):
+                    plan_rows = await (
+                        await db.execute(f"EXPLAIN QUERY PLAN {sql}", params)
+                    ).fetchall()
+                    plan_text = "\n".join(row["detail"] for row in plan_rows)
+                    assert (
+                        "CO-ROUTINE per_job" in plan_text
+                        or "MATERIALIZE per_job" in plan_text
+                    ), (idx, plan_text)
+                    assert "SCAN per_job" in plan_text, (idx, plan_text)
+                    if idx == 2:
+                        assert "MATERIALIZE matching_jobs" in plan_text, plan_text
+
+    @pytest.mark.asyncio
+    async def test_report_totals_new_child_scope_failure_and_large_pipeline_perf(
+        self, setup_test_db: Path
+    ) -> None:
+        """Reports catch stale child-scope history and stay fast on off-page large pipelines (1b1b3474, c984cea9)."""
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # 1. Re-analyzed job: reviewed child-a#10 replaced by unreviewed child-b#20,
+            #    stale failure_history still holds child-a#10 (equal failure_count=1).
+            swapped_payload = {
+                "job_name": "rep-child-swap",
+                "build_number": 1,
+                "failures": [],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-b",
+                        "build_number": 20,
+                        "failures": [{"test_name": "t_new_b"}],
+                    }
+                ],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-child-swap", status="completed", result=swapped_payload
+            )
+
+            # 2. Five large healthy nested pipelines (each 500 intermediate failed
+            #    test_entries absent from failure_history + 500 reviewed leaf failures).
+            for idx in range(5):
+                jid = f"rep-large-pipe-{idx}"
+                payload = {
+                    "job_name": f"rep-top-pipe-{idx}",
+                    "build_number": 10 + idx,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "mid-stage",
+                            "build_number": 100 + idx,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-console",
+                                    "build_number": 200 + idx,
+                                    "failures": [
+                                        {"test_name": f"leaf_f_{k}"} for k in range(500)
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    job_id=jid, status="completed", result=payload
+                )
+                await storage.populate_failure_history(jid, payload)
+                await storage.replace_job_test_entries(
+                    jid,
+                    [],
+                    [
+                        (
+                            "mid-stage",
+                            100 + idx,
+                            [
+                                {
+                                    "test_name": f"mid_f_{k}",
+                                    "duration": 0.1,
+                                    "status": "failed",
+                                }
+                                for k in range(500)
+                            ],
+                        )
+                    ],
+                )
+
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    "INSERT INTO failure_history"
+                    " (job_id, job_name, build_number, test_name,"
+                    " child_job_name, child_build_number, error_signature)"
+                    " VALUES ('rep-child-swap', 'rep-child-swap', 1, 't_old_a', 'child-a', 10, 'sig_old')"
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries"
+                    " (job_id, child_job_name, child_build_number, test_name, status)"
+                    " VALUES ('rep-child-swap', 'child-b', 20, 't_new_b', 'failed')"
+                )
+                reviews = [("rep-child-swap", "t_old_a", "child-a", 10)] + [
+                    (f"rep-large-pipe-{idx}", f"leaf_f_{k}", "leaf-console", 200 + idx)
+                    for idx in range(5)
+                    for k in range(500)
+                ]
+                await conn.executemany(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES (?, ?, ?, ?, 1, 'alice')",
+                    reviews,
+                )
+                await conn.commit()
+
+            # Paginated request (4 of the 5 large pipelines are off-page) must stay fast & exact
+            t0 = time.perf_counter()
+            paged = await storage.get_report_totals(limit=1, offset=0)
+            elapsed = time.perf_counter() - t0
+            assert paged["total_jobs"] == 6
+            assert paged["total_failures"] == 2501
+            assert paged["total_reviewed"] == 2500
+            assert elapsed < 1.0, (
+                f"Expected sub-second report totals, got {elapsed:.3f}s"
+            )
+
+            has_unrev = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert [j["job_id"] for j in has_unrev["jobs"]] == ["rep-child-swap"]
+            assert has_unrev["total_failures"] == 1
+            assert has_unrev["total_reviewed"] == 0
+
+            fully_rev = await storage.get_report_totals(
+                review_status="fully_reviewed", limit=0
+            )
+            assert {j["job_id"] for j in fully_rev["jobs"]} == {
+                f"rep-large-pipe-{idx}" for idx in range(5)
+            }
+            assert fully_rev["total_failures"] == 2500
+            assert fully_rev["total_reviewed"] == 2500
+
+    @pytest.mark.asyncio
+    async def test_reprocessed_compressed_mixed_run_keeps_console_and_junit_reviews_in_reports(
+        self, setup_test_db: Path
+    ):
+        """Reprocessing a compressed BLOB run with both a reviewed console failure
+        and a reviewed JUnit failure keeps 2/2 reviewed in Reports even if the
+        pre-save failure_history rewrite fails (88d5d121)."""
+        from rootcoz import main as main_mod
+
+        pad = "z" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            mixed_payload = {
+                "job_name": "rep-mixed-reprocess",
+                "build_number": 9,
+                "failures": [
+                    {"test_name": "t_junit"},
+                    {"test_name": "Console log failure"},
+                ],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-mixed-reprocess",
+                status="completed",
+                result=mixed_payload,
+            )
+            await storage.populate_failure_history("rep-mixed-reprocess", mixed_payload)
+            await storage.replace_job_test_entries(
+                "rep-mixed-reprocess",
+                [{"test_name": "t_junit", "duration": 1.0, "status": "failed"}],
+                [],
+            )
+            async with storage._connect_db() as conn:
+                await conn.executemany(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES ('rep-mixed-reprocess', ?, '', 0, 1, 'alice')",
+                    [("t_junit",), ("Console log failure",)],
+                )
+                await conn.commit()
+
+            with patch.object(
+                main_mod,
+                "populate_failure_history",
+                side_effect=RuntimeError("simulated rewrite failure"),
+            ):
+                fh_synced = await main_mod._try_populate_failure_history(
+                    "rep-mixed-reprocess", mixed_payload
+                )
+            assert fh_synced is False
+            await storage.update_status(
+                "rep-mixed-reprocess",
+                "completed",
+                mixed_payload,
+                sync_failure_history=not fh_synced,
+            )
+
+            unfiltered = await storage.get_report_totals(limit=0)
+            assert unfiltered["total_failures"] == 2
+            assert unfiltered["total_reviewed"] == 2
+            assert [(j["job_id"], j["reviewed_count"]) for j in unfiltered["jobs"]] == [
+                ("rep-mixed-reprocess", 2)
+            ]
+
+            fully_rev = await storage.get_report_totals(
+                review_status="fully_reviewed", limit=0
+            )
+            assert [j["job_id"] for j in fully_rev["jobs"]] == ["rep-mixed-reprocess"]
+
+            has_unrev = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert has_unrev["jobs"] == []
 
 
 class TestReportOverrides:
@@ -2231,12 +3086,22 @@ class TestReportTotalsPassedCount:
             plan = "\n".join(row["detail"] for row in plan_rows)
             assert "test_entries" not in plan, plan
 
-            # Traced test_entries and result_json queries must ONLY reference the 1 page job
+            # Per-page passed/skipped test_entries fallback and result_json fetches
+            # must ONLY reference the 1 page job; any off-page pending v2 BLOB lookup
+            # is strictly scoped to status = 'failed' for page-independent total_failures.
             te_traces = [s for s in traced_sql if "FROM test_entries" in s]
-            assert len(te_traces) == 1, te_traces
-            assert "legacy-newest" in te_traces[0]
-            assert "legacy-middle" not in te_traces[0]
-            assert "legacy-oldest" not in te_traces[0]
+            page_te_traces = [
+                s for s in te_traces if "'passed'" in s or "'skipped'" in s
+            ]
+            assert len(page_te_traces) == 1, page_te_traces
+            assert "legacy-newest" in page_te_traces[0]
+            assert "legacy-middle" not in page_te_traces[0]
+            assert "legacy-oldest" not in page_te_traces[0]
+            offpage_te_traces = [s for s in te_traces if s not in page_te_traces]
+            assert len(offpage_te_traces) == 1, offpage_te_traces
+            assert "status = 'failed'" in offpage_te_traces[0]
+            assert "'passed'" not in offpage_te_traces[0]
+            assert "'skipped'" not in offpage_te_traces[0]
 
             payload_traces = [
                 s for s in traced_sql if "SELECT job_id, result_json FROM results" in s

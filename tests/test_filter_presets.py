@@ -187,6 +187,42 @@ class TestFilterPresetsCRUD:
             "analysis_state": "analyzed",
         }
 
+    @pytest.mark.parametrize(
+        "review_status",
+        ["partially_reviewed", "has_unreviewed", "fully_reviewed"],
+    )
+    def test_review_status_progress_save_list_apply_round_trip(
+        self, client, review_status: str
+    ):
+        """Issue #746: new review_status values save, list, and apply cleanly on dashboard & reports."""
+        cookies = _register(client, f"u_{review_status}")
+        for page, endpoint in (
+            ("dashboard", "/api/dashboard/filtered"),
+            ("reports", "/api/reports/totals"),
+        ):
+            name = f"{page}-{review_status}"
+            create_resp = _create(
+                client,
+                cookies,
+                name=name,
+                page=page,
+                filters={"review_status": review_status},
+            )
+            assert create_resp.status_code == 201, create_resp.text
+            assert create_resp.json()["filters"] == {"review_status": review_status}
+
+            listed = client.get(
+                f"/api/user/filter-presets?page={page}", cookies=cookies
+            )
+            assert listed.status_code == 200, listed.text
+            saved = next(p for p in listed.json() if p["name"] == name)
+            assert saved["filters"] == {"review_status": review_status}
+
+            applied = client.get(
+                endpoint, params=saved["filters"], headers=_ADMIN_HEADERS
+            )
+            assert applied.status_code == 200, (page, review_status, applied.text)
+
     def test_dashboard_test_name_keys_accepted_and_mode_validated(self, client):
         """``test_name``/``test_name_mode`` are dashboard keys; a bad mode is 422."""
         cookies = _register(client, "alice")

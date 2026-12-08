@@ -376,4 +376,58 @@ describe('FilterPresetsMenu', () => {
       ),
     )
   })
+
+  it.each(['partially_reviewed', 'has_unreviewed', 'fully_reviewed'] as const)(
+    'saves, applies, and matches presets with review_status=%s without false modification',
+    async (reviewStatus) => {
+      const preset = {
+        id: 10,
+        name: `Queue ${reviewStatus}`,
+        page: 'dashboard',
+        scope: 'user' as const,
+        filters: { review_status: reviewStatus },
+        created_at: '2026-01-03T00:00:00',
+        updated_at: '2026-01-03T00:00:00',
+      }
+      apiGet.mockResolvedValue([preset])
+      apiPost.mockResolvedValue(preset)
+
+      const { rerender, onApply } = renderMenu(params({ review_status: reviewStatus }))
+      await waitFor(() => expect(apiGet).toHaveBeenCalled())
+
+      // Save current filters with the new review_status value
+      await openMenu()
+      await user.click(screen.getByTestId('filter-preset-save-as'))
+      fireEvent.change(screen.getByTestId('filter-preset-save-name'), {
+        target: { value: preset.name },
+      })
+      await user.click(screen.getByTestId('filter-preset-save-confirm'))
+      await waitFor(() =>
+        expect(apiPost).toHaveBeenCalledWith('/api/user/filter-presets', {
+          name: preset.name,
+          page: 'dashboard',
+          scope: 'user',
+          filters: { review_status: reviewStatus },
+        }),
+      )
+
+      // Exact match -> no modified indicator
+      expect(screen.queryByTestId('filter-preset-modified-dot')).toBeNull()
+
+      // Applying the preset emits the exact stored filter value
+      await openMenu()
+      await user.click(screen.getByTestId('filter-preset-10'))
+      expect(onApply).toHaveBeenCalledWith({ review_status: reviewStatus })
+
+      // Diverging review_status triggers the modified indicator
+      rerender(
+        <FilterPresetsMenu
+          page="dashboard"
+          searchParams={params({ review_status: 'reviewed' })}
+          onApply={onApply}
+        />,
+      )
+      expect(screen.getByTestId('filter-preset-modified-dot')).toBeDefined()
+    },
+  )
 })

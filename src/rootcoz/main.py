@@ -6333,6 +6333,28 @@ def _apply_cached_test_counts(
     result_data["failed_count"] = failed
 
 
+async def _try_populate_failure_history(
+    job_id: str, result_data: dict[str, Any]
+) -> bool:
+    """Populate failure_history before update_status.
+
+    Returns True when failure_history was written, False on error so the caller
+    syncs failure_history atomically inside ``update_status`` instead of
+    deleting history and publishing a completed run without it.
+    """
+    try:
+        await populate_failure_history(job_id, result_data)
+        return True
+    except Exception:
+        logger.warning(
+            "Failed to populate failure_history for job_id=%s; "
+            "retrying atomically during update_status",
+            job_id,
+            exc_info=True,
+        )
+        return False
+
+
 async def _persist_test_entries_and_cache_counts(
     job_id: str,
     source_result: CISourceResult | None,
@@ -7245,14 +7267,7 @@ async def _process_ci_source_analysis(
                 _stamp_result_metadata(result_data, source_result)
                 await _preserve_request_params(job_id, result_data)
                 await _attach_token_usage(job_id, result_data)
-                try:
-                    await populate_failure_history(job_id, result_data)
-                except Exception:
-                    logger.warning(
-                        "Failed to populate failure_history for job_id=%s",
-                        job_id,
-                        exc_info=True,
-                    )
+                fh_synced = await _try_populate_failure_history(job_id, result_data)
 
                 # Persist top-level + child-scoped test entries
                 await safe_update_progress(job_id, "saving")
@@ -7284,7 +7299,15 @@ async def _process_ci_source_analysis(
                     actor=username,
                     job_id=job_id,
                 )
-                await update_status(job_id, "completed", result_data)
+                if fh_synced:
+                    await update_status(job_id, "completed", result_data)
+                else:
+                    await update_status(
+                        job_id,
+                        "completed",
+                        result_data,
+                        sync_failure_history=True,
+                    )
                 notify_active_count_changed()
                 notify_dashboard_changed()
                 notify_job_status_changed(job_id)
@@ -7445,14 +7468,7 @@ async def _process_ci_source_analysis(
         # Populate failure history and auto-review BEFORE marking completed
         await safe_update_progress(job_id, "saving")
         logger.info("Saving analysis for job=%s", job_id)
-        try:
-            await populate_failure_history(job_id, result_data)
-        except Exception:
-            logger.warning(
-                "Failed to populate failure_history for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
+        fh_synced = await _try_populate_failure_history(job_id, result_data)
 
         # Save ALL test entries (passed/skipped/failed) to test_entries table
         _all_test_entries = source_result.test_entry_dicts()
@@ -7495,7 +7511,15 @@ async def _process_ci_source_analysis(
             job_id=job_id,
         )
 
-        await update_status(job_id, analysis_status, result_data)
+        if fh_synced:
+            await update_status(job_id, analysis_status, result_data)
+        else:
+            await update_status(
+                job_id,
+                analysis_status,
+                result_data,
+                sync_failure_history=True,
+            )
         notify_active_count_changed()
         notify_dashboard_changed()
         notify_job_status_changed(job_id)
@@ -23083,7 +23107,12 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
                 description=(
                     "Filter: all, reviewed (at least 1 saved review record), "
                     "not_reviewed (at least 1 failure and 0 reviewed failures; "
-                    "excludes zero-failure runs) (empty = all)"
+                    "excludes zero-failure runs), partially_reviewed (at least 1 "
+                    "failure with some, but not all, failures reviewed), "
+                    "has_unreviewed (at least 1 failure with unreviewed failures "
+                    "remaining; combines not_reviewed and partially_reviewed), "
+                    "fully_reviewed (at least 1 failure with all failures reviewed) "
+                    "(empty = all)"
                 )
             ),
         ] = "",

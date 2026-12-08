@@ -24,20 +24,32 @@ describe('ReviewStatusFilter', () => {
 
     await userEvent.click(trigger)
 
+    const options = await screen.findAllByRole('option')
+    expect(options).toHaveLength(6)
+    expect(options.map((el) => el.textContent)).toEqual(
+      REVIEW_STATUS_OPTIONS.map((opt) => `${REVIEW_STATUS_LABELS[opt]}${REVIEW_STATUS_DESCRIPTIONS[opt]}`),
+    )
+
     for (const opt of REVIEW_STATUS_OPTIONS) {
       const option = await screen.findByRole('option', { name: REVIEW_STATUS_LABELS[opt] })
       expect(option).toHaveAccessibleDescription(REVIEW_STATUS_DESCRIPTIONS[opt])
     }
 
-    await userEvent.click(screen.getByRole('option', { name: 'Not reviewed' }))
-    expect(onChange).toHaveBeenCalledWith('not_reviewed')
+    await userEvent.click(screen.getByRole('option', { name: 'Partially reviewed' }))
+    expect(onChange).toHaveBeenCalledWith('partially_reviewed')
   })
 
-  it('applies active border class when a non-default option is selected', () => {
-    render(<ReviewStatusFilter value="not_reviewed" onChange={vi.fn()} />)
+  it.each([
+    ['has_unreviewed', 'Has unreviewed'],
+    ['not_reviewed', 'Not reviewed'],
+    ['partially_reviewed', 'Partially reviewed'],
+    ['fully_reviewed', 'Fully reviewed'],
+    ['reviewed', 'Reviewed'],
+  ] as const)('applies active border class and label when %s is selected', (value, label) => {
+    render(<ReviewStatusFilter value={value} onChange={vi.fn()} />)
 
     const trigger = screen.getByRole('combobox', { name: 'Review status filter' })
-    expect(trigger).toHaveTextContent('Review: Not reviewed')
+    expect(trigger).toHaveTextContent(`Review: ${label}`)
     expect(trigger).toHaveClass('border-signal-blue')
   })
 })
