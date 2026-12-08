@@ -1014,8 +1014,9 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     })
     expect(screen.getByRole('status')).toHaveTextContent('PAT token missing')
     expect(screen.queryByText('Stale basic verified')).toBeNull()
-    // Stale ok result must not trigger a spurious settings refetch
-    expect(get).toHaveBeenCalledTimes(getCallsAfterSwitch)
+    // Any successful Jira probe still refreshes authoritative server settings
+    // so jira_verified_method never stays stale, even while the stale banner is ignored.
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(getCallsAfterSwitch + 1))
 
     // Case 2: Stale probe resolves BEFORE the forced new probe — spinner stays active until new probe finishes
     fireEvent.click(jiraBtn)
@@ -1036,7 +1037,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     expect(jiraBtn).toBeEnabled()
   })
 
-  it('refreshes jira_verified_method even after switching tabs while a Jira probe is in flight, while ignoring superseded probes', async () => {
+  it('refreshes jira_verified_method even after switching tabs or retrying a Jira probe, while ignoring stale banners', async () => {
     const jira = mockJiraModeSettings('basic', '')
     const resolvers: Array<(v: { ok: boolean; message: string }) => void> = []
     testIntegration.mockImplementation(
@@ -1069,32 +1070,47 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     const dialog = await screen.findByRole('alertdialog')
     expect(dialog).toHaveTextContent('Switch from Email + API token to PAT (Bearer)?')
     expect(put).not.toHaveBeenCalled()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
 
-    // A superseded Jira probe from before a tab round-trip must NOT trigger a refetch
-    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
-    expect(testIntegration).toHaveBeenCalledTimes(2)
+    // Confirm switching to PAT (unverified while jira_verified_method is still 'basic');
+    // this auto-starts a Jira probe (resolvers[1]).
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Switch' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { jira_auth_mode: 'pat' } }),
+    )
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(testIntegration).toHaveBeenCalledTimes(2))
+
+    // Tab round-trip + retry starts a newer probe (resolvers[2]) that supersedes resolvers[1]
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
     fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
     await waitForRow('jira_project_key')
 
-    // Start a newer probe that supersedes resolvers[1]
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
     expect(testIntegration).toHaveBeenCalledTimes(3)
 
+    // Superseded probe succeeds on the server (persisting jira_verified_method='pat'):
+    // its stale banner stays ignored, but settings still refresh so verification isn't missed.
+    jira.setVerified('pat')
     await act(async () => {
       resolvers[1]({ ok: true, message: 'Superseded Jira ok' })
     })
     expect(screen.queryByRole('status')).toBeNull()
-    expect(get).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(4))
 
+    // Newer retry probe fails: banner shows the latest failure without clearing verification
     await act(async () => {
       resolvers[2]({ ok: false, message: 'Latest Jira failed' })
     })
     expect(screen.getByRole('status')).toHaveTextContent('Latest Jira failed')
-    expect(get).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenCalledTimes(4)
+
+    // Disabling Jira must now open the confirmation dialog because PAT was verified server-side
+    const putCallsBeforeDisable = put.mock.calls.length
+    chooseJiraMethod('None — Jira disabled')
+    const disableDialog = await screen.findByRole('alertdialog')
+    expect(disableDialog).toHaveTextContent('PAT (Bearer)')
+    expect(put).toHaveBeenCalledTimes(putCallsBeforeDisable)
   })
 })
 

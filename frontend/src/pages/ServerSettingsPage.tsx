@@ -1412,15 +1412,14 @@ export function ServerSettingsPage() {
     })
     try {
       const result = await api.testIntegration(integration)
-      const isLatestForTarget = generation === testGenerationsRef.current[target]
       if (isCurrent()) {
         setTestResults(prev => ({ ...prev, [target]: result }))
       }
       // A successful Jira test persists jira_verified_method server-side even
-      // after a tab change discards the banner — refetch for the latest Jira
-      // probe so returning to Jira keeps the switch-confirmation gate fresh
-      // (#346), while still ignoring superseded probes or unmounted pages.
-      if (result.ok && integration === 'jira' && isLatestForTarget && mountedRef.current) {
+      // after a tab change or retry supersedes the banner — refresh settings
+      // for any successful Jira probe while mounted so the switch-confirmation
+      // gate never stays stale (#346).
+      if (result.ok && integration === 'jira' && mountedRef.current) {
         void fetchSettings(true)
       }
     } catch (err) {
