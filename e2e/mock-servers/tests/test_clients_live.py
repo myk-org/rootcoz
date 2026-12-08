@@ -860,8 +860,9 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         )
         assert prompt_resp.status_code == 200
         prompt_data = prompt_resp.json()
-        assert prompt_data["text"] == "OK"
-        assert isinstance(prompt_data.get("turnId"), int) and prompt_data["turnId"] == 1
+        assert prompt_data == {"text": "OK", "usage": {}, "stop_reason": "stop"}
+        assert "turnId" not in prompt_data
+        assert "aborted" not in prompt_data
         await asyncio.wait_for(sse_task, timeout=5.0)
 
         types = [f["type"] for f in received]
@@ -869,12 +870,13 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         assert "turn_start" in types
         assert "text_delta" in types
         assert types[-1] == "turn_end"
-        turn_id = prompt_data["turnId"]
         turn_frames = [f for f in received if f["type"] != "session"]
-        assert all(f["turnId"] == turn_id for f in turn_frames)
+        assert turn_frames[0]["turnId"] == 1
+        assert all(f["turnId"] == 1 for f in turn_frames)
         deltas = "".join(f["delta"] for f in turn_frames if f["type"] == "text_delta")
         assert deltas == "OK"
         assert turn_frames[-1]["text"] == "OK"
+        assert turn_frames[-1]["aborted"] is False
 
         # Sidecar admin & lifecycle endpoints
         refreshed = await client.post(f"{base}/models/refresh")
@@ -913,7 +915,48 @@ async def test_sidecar_fault_mount(ns: str) -> None:
             "source": "env",
         }
 
-        # Live in-flight abort must end the turn with aborted=True on both HTTP and SSE
+        # Idle abort must be a no-op and MUST NOT cancel the next prompt
+        idle_abort = await client.post(f"{base}/sessions/{sid}/abort")
+        assert idle_abort.status_code == 200
+        assert idle_abort.json() == {"aborted": True, "session_id": sid}
+
+        after_idle_events: list[dict] = []
+        after_idle_ready = asyncio.Event()
+
+        async def consume_after_idle_sse() -> None:
+            async with client.stream("GET", f"{base}/sessions/{sid}/events") as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    frame = json.loads(line.removeprefix("data: "))
+                    after_idle_events.append(frame)
+                    if frame.get("type") == "session":
+                        after_idle_ready.set()
+                    elif frame.get("type") == "turn_end":
+                        break
+
+        after_idle_sse_task = asyncio.create_task(consume_after_idle_sse())
+        await asyncio.wait_for(after_idle_ready.wait(), timeout=5.0)
+        after_idle_prompt = await client.post(
+            f"{base}/sessions/{sid}/prompt", json={"message": "after-idle-abort"}
+        )
+        assert after_idle_prompt.status_code == 200
+        assert after_idle_prompt.json() == {
+            "text": "OK",
+            "usage": {},
+            "stop_reason": "stop",
+        }
+        await asyncio.wait_for(after_idle_sse_task, timeout=2.0)
+        assert after_idle_events[-1] == {
+            "type": "turn_end",
+            "turnId": 2,
+            "text": "OK",
+            "aborted": False,
+        }
+
+        # Live in-flight abort waits for turn_start on SSE, then ends the turn with
+        # stop_reason=None on HTTP (no turnId/aborted fields) and aborted=True on SSE
         await _fail(
             client,
             ns,
@@ -922,6 +965,7 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         )
         abort_events: list[dict] = []
         abort_ready = asyncio.Event()
+        abort_turn_started = asyncio.Event()
 
         async def consume_abort_sse() -> None:
             async with client.stream("GET", f"{base}/sessions/{sid}/events") as resp:
@@ -933,6 +977,8 @@ async def test_sidecar_fault_mount(ns: str) -> None:
                     abort_events.append(frame)
                     if frame.get("type") == "session":
                         abort_ready.set()
+                    elif frame.get("type") == "turn_start":
+                        abort_turn_started.set()
                     elif frame.get("type") == "turn_end":
                         break
 
@@ -941,7 +987,7 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         prompt_task = asyncio.create_task(
             client.post(f"{base}/sessions/{sid}/prompt", json={"message": "cancel-me"})
         )
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(abort_turn_started.wait(), timeout=2.0)
         aborted = await client.post(f"{base}/sessions/{sid}/abort")
         assert aborted.status_code == 200
         assert aborted.json() == {"aborted": True, "session_id": sid}
@@ -949,15 +995,58 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         aborted_prompt = await asyncio.wait_for(prompt_task, timeout=2.0)
         assert aborted_prompt.status_code == 200
         aborted_data = aborted_prompt.json()
-        assert aborted_data["aborted"] is True
-        assert aborted_data["text"] == ""
-        assert aborted_data["turnId"] == 2
+        assert aborted_data == {"text": "", "usage": {}, "stop_reason": None}
+        assert "aborted" not in aborted_data
+        assert "turnId" not in aborted_data
         await asyncio.wait_for(abort_sse_task, timeout=2.0)
-        assert abort_events[-1]["type"] == "turn_end"
-        assert abort_events[-1]["aborted"] is True
+        assert abort_events[-1] == {
+            "type": "turn_end",
+            "turnId": 3,
+            "text": "",
+            "aborted": True,
+        }
+
+        # Abort racing with a delayed injected fault must not poison the next prompt
+        before_prompts = sum(
+            1
+            for r in (await _requests(client, ns))["requests"]
+            if r["route"] == "sidecar:prompt"
+        )
+        await _fail(
+            client,
+            ns,
+            "prompt",
+            body={
+                "status": 503,
+                "detail": "delayed fault",
+                "delay_seconds": 5.0,
+                "remaining": 1,
+            },
+        )
+        fault_prompt_task = asyncio.create_task(
+            client.post(f"{base}/sessions/{sid}/prompt", json={"message": "fault-race"})
+        )
+        for _ in range(100):
+            prompt_count = sum(
+                1
+                for r in (await _requests(client, ns))["requests"]
+                if r["route"] == "sidecar:prompt"
+            )
+            if prompt_count > before_prompts:
+                break
+            await asyncio.sleep(0.02)
+        await client.post(f"{base}/sessions/{sid}/abort")
+        fault_raced = await asyncio.wait_for(fault_prompt_task, timeout=2.0)
+        assert fault_raced.status_code == 503 and fault_raced.text == "delayed fault"
+
+        post_race = await client.post(
+            f"{base}/sessions/{sid}/prompt", json={"message": "after-fault-race"}
+        )
+        assert post_race.status_code == 200
+        assert post_race.json() == {"text": "OK", "usage": {}, "stop_reason": "stop"}
 
         # Fault injection on /sidecar/events and /sidecar/health
-        await _fail(client, ns, "/sidecar/events", mode="503")
+        await _fail(client, ns, "/sidecar/events", body={"status": 503, "remaining": 1})
         ev_fault = await client.get(f"{base}/sessions/{sid}/events")
         assert ev_fault.status_code == 503
 
@@ -990,13 +1079,39 @@ async def test_sidecar_fault_mount(ns: str) -> None:
             f"{base}/sessions/{sid}/prompt", json={"message": "will-503"}
         )
         assert faulted.status_code == 503 and faulted.text == "upstream overloaded"
+        recovered_events: list[dict] = []
+        recovered_ready = asyncio.Event()
+
+        async def consume_recovered_sse() -> None:
+            async with client.stream("GET", f"{base}/sessions/{sid}/events") as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    frame = json.loads(line.removeprefix("data: "))
+                    recovered_events.append(frame)
+                    if frame.get("type") == "session":
+                        recovered_ready.set()
+                    elif frame.get("type") == "turn_end":
+                        break
+
+        recovered_sse_task = asyncio.create_task(consume_recovered_sse())
+        await asyncio.wait_for(recovered_ready.wait(), timeout=5.0)
         recovered = await client.post(
             f"{base}/sessions/{sid}/prompt", json={"message": "retry"}
         )
         assert recovered.status_code == 200
-        assert recovered.json()["turnId"] == 3
-        assert recovered.json()["aborted"] is False
-        assert recovered.json()["text"] == "OK"
+        recovered_data = recovered.json()
+        assert recovered_data == {"text": "OK", "usage": {}, "stop_reason": "stop"}
+        assert "turnId" not in recovered_data
+        assert "aborted" not in recovered_data
+        await asyncio.wait_for(recovered_sse_task, timeout=2.0)
+        assert recovered_events[-1] == {
+            "type": "turn_end",
+            "turnId": 5,
+            "text": "OK",
+            "aborted": False,
+        }
 
         # DELETE /sessions/{id} is idempotent with existed=True then existed=False
         first_del = await client.delete(f"{base}/sessions/{sid}")

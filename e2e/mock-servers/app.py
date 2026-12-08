@@ -1460,6 +1460,7 @@ async def _sidecar_answer(
     request: Request,
     *,
     abort_event: asyncio.Event | None = None,
+    on_turn_start: Callable[[], None] | None = None,
 ) -> Any:
     state = _existing(ns)
     _record(ns, f"sidecar:{route}", request)
@@ -1473,6 +1474,9 @@ async def _sidecar_answer(
             )
         return None
     mode, detail, opts = consumed
+    status = int(mode) if str(mode).isdigit() else 500
+    if status == 200 and on_turn_start is not None:
+        on_turn_start()
     delay = float(opts.get("delay_seconds") or 0.0)
     if delay > 0:
         LOG.info(
@@ -1489,7 +1493,6 @@ async def _sidecar_answer(
                 pass
         else:
             await asyncio.sleep(delay)
-    status = int(mode) if str(mode).isdigit() else 500
     if status == 200:
         return None
     headers: dict[str, str] | None = None
@@ -1665,21 +1668,23 @@ async def sidecar_create_session(ns: str, request: Request) -> Any:
         "provider": body["provider"].strip(),
         "model": body["model"].strip(),
         "messages": [],
-        "abort_event": asyncio.Event(),
+        "in_flight": False,
+        "turn_abort": None,
     }
     return JSONResponse({"session_id": session_id}, status_code=201)
 
 
 @sidecar.delete("/{ns}/sessions/{session_id}")
 async def sidecar_delete_session(ns: str, session_id: str) -> dict[str, Any]:
-    state = _existing(ns)
-    existed = _sidecar_sessions(ns).pop(session_id, None) is not None
-    if existed:
+    _existing(ns)
+    session = _sidecar_sessions(ns).pop(session_id, None)
+    existed = session is not None
+    if session is not None:
+        turn_abort = session.get("turn_abort")
+        if isinstance(turn_abort, asyncio.Event):
+            turn_abort.set()
         _sidecar_publish(ns, session_id, None)
         _sidecar_subscribers(ns).pop(session_id, None)
-        aborted = state["objects"].get("sidecar:aborted")
-        if isinstance(aborted, set):
-            aborted.discard(session_id)
     LOG.info(
         "namespace %s: sidecar session deleted session_id=%s existed=%s",
         ns,
@@ -1731,68 +1736,82 @@ async def sidecar_abort_session(
     ns: str, session_id: str, request: Request
 ) -> dict[str, Any]:
     session = _require_sidecar_session(ns, session_id)
-    state = _existing(ns)
     _record(ns, "sidecar:/sidecar/abort", request)
     _apply_fail(ns, "/sidecar/abort", "abort")
-    state["objects"].setdefault("sidecar:aborted", set()).add(session_id)
-    abort_event = session.get("abort_event")
-    if isinstance(abort_event, asyncio.Event):
-        abort_event.set()
-    LOG.info("namespace %s: sidecar session aborted session_id=%s", ns, session_id)
+    turn_abort = session.get("turn_abort")
+    if session.get("in_flight") and isinstance(turn_abort, asyncio.Event):
+        turn_abort.set()
+        LOG.info("namespace %s: sidecar session aborted session_id=%s", ns, session_id)
+    else:
+        LOG.info(
+            "namespace %s: sidecar abort ignored on idle session session_id=%s",
+            ns,
+            session_id,
+        )
     return {"aborted": True, "session_id": session_id}
 
 
 @sidecar.post("/{ns}/sessions/{session_id}/prompt")
 async def sidecar_prompt(ns: str, session_id: str, request: Request) -> Any:
     session = _require_sidecar_session(ns, session_id)
-    abort_event = session.get("abort_event")
-    answer = await _sidecar_answer(
-        ns,
-        "prompt",
-        request,
-        abort_event=abort_event if isinstance(abort_event, asyncio.Event) else None,
-    )
-    if answer is not None:
-        return answer
-    state = _existing(ns)
-    aborted_set = state["objects"].get("sidecar:aborted")
-    was_aborted = isinstance(aborted_set, set) and session_id in aborted_set
-    if was_aborted:
-        aborted_set.discard(session_id)
-    if isinstance(abort_event, asyncio.Event):
-        abort_event.clear()
+    turn_abort = asyncio.Event()
+    session["in_flight"] = True
+    session["turn_abort"] = turn_abort
+    turn_id: int | None = None
 
-    session["turn"] += 1
-    turn_id: int = session["turn"]
-    _sidecar_publish(ns, session_id, {"type": "turn_start", "turnId": turn_id})
-    if was_aborted:
+    def _start_turn() -> None:
+        nonlocal turn_id
+        if turn_id is not None:
+            return
+        session["turn"] += 1
+        turn_id = session["turn"]
+        _sidecar_publish(ns, session_id, {"type": "turn_start", "turnId": turn_id})
+
+    try:
+        answer = await _sidecar_answer(
+            ns,
+            "prompt",
+            request,
+            abort_event=turn_abort,
+            on_turn_start=_start_turn,
+        )
+        if answer is not None:
+            return answer
+
+        _start_turn()
+        assert turn_id is not None
+        if turn_abort.is_set():
+            _sidecar_publish(
+                ns,
+                session_id,
+                {"type": "turn_end", "turnId": turn_id, "text": "", "aborted": True},
+            )
+            LOG.info(
+                "namespace %s: sidecar prompt aborted session_id=%s turn=%d",
+                ns,
+                session_id,
+                turn_id,
+            )
+            return {"text": "", "usage": {}, "stop_reason": None}
+
+        text = "OK"
+        chunks = [text[:1], text[1:]] if len(text) > 1 else [text]
+        for delta in chunks:
+            _sidecar_publish(
+                ns,
+                session_id,
+                {"type": "text_delta", "turnId": turn_id, "delta": delta},
+            )
         _sidecar_publish(
             ns,
             session_id,
-            {"type": "turn_end", "turnId": turn_id, "text": "", "aborted": True},
+            {"type": "turn_end", "turnId": turn_id, "text": text, "aborted": False},
         )
-        LOG.info(
-            "namespace %s: sidecar prompt aborted session_id=%s turn=%d",
-            ns,
-            session_id,
-            turn_id,
-        )
-        return {"text": "", "usage": {}, "turnId": turn_id, "aborted": True}
-
-    text = "OK"
-    chunks = [text[:1], text[1:]] if len(text) > 1 else [text]
-    for delta in chunks:
-        _sidecar_publish(
-            ns,
-            session_id,
-            {"type": "text_delta", "turnId": turn_id, "delta": delta},
-        )
-    _sidecar_publish(
-        ns,
-        session_id,
-        {"type": "turn_end", "turnId": turn_id, "text": text, "aborted": False},
-    )
-    return {"text": text, "usage": {}, "turnId": turn_id, "aborted": False}
+        return {"text": text, "usage": {}, "stop_reason": "stop"}
+    finally:
+        if session.get("turn_abort") is turn_abort:
+            session["in_flight"] = False
+            session["turn_abort"] = None
 
 
 # ---------------------------------------------------------------------------

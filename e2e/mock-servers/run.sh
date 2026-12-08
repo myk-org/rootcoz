@@ -57,6 +57,14 @@ run_py() {
   fi
 }
 
+compose() {
+  local compose_file="$COMPOSE_FILE"
+  (
+    unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES COMPOSE_ENV_FILES
+    docker compose -p "$CONTAINER" -f "$compose_file" "$@"
+  )
+}
+
 container_running() {
   [[ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" == "true" ]]
 }
@@ -194,7 +202,7 @@ cmd_up() {
       fi
       export_aliases "$with_github"
       local up_args=(-d --build --force-recreate)
-      docker compose -f "$COMPOSE_FILE" up "${up_args[@]}"
+      compose up "${up_args[@]}"
       wait_healthy
     fi
 
@@ -235,7 +243,7 @@ cmd_down() {
         echo "[mock-servers] stop those stacks first or re-run with --force" >&2
         return 1
       fi
-      docker compose -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || docker rm -f "$CONTAINER" >/dev/null
+      compose down --remove-orphans >/dev/null 2>&1 || docker rm -f "$CONTAINER" >/dev/null
       echo "[mock-servers] removed container $CONTAINER"
     else
       echo "[mock-servers] container $CONTAINER not present"

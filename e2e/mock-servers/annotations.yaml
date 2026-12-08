@@ -386,11 +386,11 @@ routes:
   - mount: sidecar-fault
     key: /sidecar/abort
     served: POST /sidecar-fault/{ns}/sessions/{id}/abort
-    fixture: marks session aborted and returns 200 aborted=true
+    fixture: aborts an in-flight turn (no-op when idle) and returns 200 aborted=true
   - mount: sidecar-fault
     key: prompt
     served: POST /sidecar-fault/{ns}/sessions/{id}/prompt
-    fixture: 'forced fault, ordered sequence, or {"text": "OK", "usage": {}, "turnId": ...} + SSE broadcast'
+    fixture: 'forced fault, ordered sequence, or {"text": "OK", "usage": {}, "stop_reason": "stop"} + SSE broadcast'
 
   # -- Greenwave / WaiverDB --
   - mount: greenwave

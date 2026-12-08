@@ -27,6 +27,8 @@ STATE_DIR="${XDG_RUNTIME_DIR:-${HOME}/.cache}/rootcoz-e2e"
 STATE_FILE="$STATE_DIR/${CONTAINER}.env"
 STATE_LOCK="$STATE_DIR/${CONTAINER}.lock"
 MOCK_SERVERS="rootcoz-mock-servers"
+MOCK_NETWORK="rootcoz-mock-servers-net"
+MOCK_SERVERS_LOCK="$STATE_DIR/mock-servers.lock"
 CA_BUNDLE="/etc/rootcoz-mock-servers/ca-bundle.crt"
 # Host ports this stack must never grab (dev server, mock-servers peers, dashboards, OIDC).
 RESERVED_PORTS="8700 5173 9100 8085 18085"
@@ -141,8 +143,13 @@ PY
 }
 
 unset_stack_env() {
-  # Clear shell-inherited launcher-owned variables so $STATE_FILE is authoritative.
+  # Clear shell-inherited launcher-owned and Compose override variables so
+  # $STATE_FILE and `-p "$CONTAINER"` are authoritative.
   unset \
+    COMPOSE_PROJECT_NAME \
+    COMPOSE_FILE \
+    COMPOSE_PROFILES \
+    COMPOSE_ENV_FILES \
     E2E_PROJECT_NAME \
     E2E_CONTAINER_NAME \
     E2E_UID \
@@ -167,6 +174,22 @@ acquire_lock() {
       return 0
     fi
     exec 9>&-
+  done
+}
+
+acquire_shared_mock_lock() {
+  # Hold a shared flock on fd 8 for $MOCK_SERVERS_LOCK while attaching $CONTAINER
+  # so a concurrent `down --all` (exclusive flock) cannot remove $MOCK_NETWORK first.
+  while :; do
+    if [[ -L "$MOCK_SERVERS_LOCK" ]]; then
+      die "refusing symlink lock file: $MOCK_SERVERS_LOCK"
+    fi
+    exec 8<>"$MOCK_SERVERS_LOCK"
+    flock -s 8
+    if python3 -c 'import os, sys; a = os.stat(sys.argv[1]); b = os.fstat(8); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$MOCK_SERVERS_LOCK" 2>/dev/null; then
+      return 0
+    fi
+    exec 8>&-
   done
 }
 
@@ -279,10 +302,11 @@ ensure_state_locked() {
 
 compose() {
   local env_file="$1"
+  local compose_file="$COMPOSE_FILE"
   shift
   (
     unset_stack_env
-    docker compose -f "$COMPOSE_FILE" --env-file "$env_file" "$@"
+    docker compose -p "$CONTAINER" -f "$compose_file" --env-file "$env_file" "$@"
   )
 }
 
@@ -312,6 +336,22 @@ mock_servers_running() {
   [[ "$(docker inspect --format '{{.State.Running}}' "$MOCK_SERVERS" 2>/dev/null || true)" == "true" ]]
 }
 
+mock_servers_ready() {
+  local with_github="${1:-0}"
+  docker network inspect "$MOCK_NETWORK" >/dev/null 2>&1 || return 1
+  mock_servers_running || return 1
+  local health
+  health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$MOCK_SERVERS" 2>/dev/null || true)"
+  [[ "$health" == "healthy" ]] || return 1
+  local has_gh=0
+  if docker inspect --format '{{range .NetworkSettings.Networks}}{{range .Aliases}}{{.}} {{end}}{{end}}' "$MOCK_SERVERS" 2>/dev/null \
+    | grep -qw 'api.github.com'; then
+    has_gh=1
+  fi
+  [[ "$has_gh" -eq "$with_github" ]] || return 1
+  return 0
+}
+
 retire_namespace() {
   local run_id="$1"
   [[ -n "$run_id" ]] || return 0
@@ -335,13 +375,16 @@ retire_namespace() {
 # --- commands ---------------------------------------------------------------
 
 cmd_up() {
-  local detach=1 extra=() env_passthrough=""
+  local detach=1 with_github=0 extra=() env_passthrough=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --detach) detach=1 ;;
       --watch) detach=0 ;;
       --rebuild) extra+=(--rebuild) ;;
-      --with-github) extra+=(--with-github) ;;
+      --with-github)
+        with_github=1
+        extra+=(--with-github)
+        ;;
       --env-file)
         [[ $# -ge 2 ]] || die "--env-file needs a path"
         env_passthrough="$2"
@@ -356,10 +399,8 @@ cmd_up() {
     shift
   done
 
-  # 1. Shared mock servers first: started if missing, reused when already healthy.
-  "$MOCK_SERVERS_RUN" up "${extra[@]}"
-
-  # 2-5. Serialize state creation, container startup, and namespace reset against `down`.
+  # Serialize state creation, shared mock-server pin, container startup, and
+  # namespace reset against both per-worktree `down` and shared `down --all`.
   ensure_state_dir
   (
     acquire_lock "$STATE_LOCK"
@@ -371,6 +412,21 @@ cmd_up() {
       log "loaded optional env file $env_passthrough"
     fi
 
+    # 1. Shared mock servers first, then pin the shared lock until $CONTAINER
+    # is attached to $MOCK_NETWORK so a concurrent `down --all` sees it as a peer.
+    local attempt=0
+    while :; do
+      "$MOCK_SERVERS_RUN" up "${extra[@]}"
+      acquire_shared_mock_lock
+      if mock_servers_ready "$with_github"; then
+        break
+      fi
+      exec 8>&-
+      attempt=$((attempt + 1))
+      (( attempt < 5 )) || die "shared $MOCK_SERVERS changed during startup; retry"
+      log "shared $MOCK_SERVERS changed before startup attached; retrying ($attempt/5)"
+    done
+
     log "starting $CONTAINER"
     compose "$STATE_FILE" up -d --build --wait
 
@@ -380,6 +436,7 @@ cmd_up() {
     docker exec "$CONTAINER" curl -fsS --cacert "$CA_BUNDLE" -X POST \
       "https://$MOCK_SERVERS:9911/__meta/reset?ns=$run_id" >/dev/null
     log "reset mock-servers namespace $run_id"
+    exec 8>&-
   )
 
   # 6. Parseable summary — the admin key is never echoed, only its file.
