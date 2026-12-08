@@ -115,14 +115,14 @@ That creates an active operator who can submit analyses, and one server setting 
 
    Open `Settings` in the admin sidebar. Settings are grouped into collapsible tabs, and the header reports how many settings and categories exist. Search narrows the list across all categories.
 
-   Tabs follow the task a setting configures, not the product behind it: a Jenkins-only setting sits on `Jenkins`, a Prow-only setting on `Prow`, and a setting both sources read (`get_job_artifacts`) sits with the analysis. There is no `Sources` tab and no `General` tab. Every tab name below comes from `_SETTINGS_CATEGORIES` in the server, so the page cannot drift from it.
+   Tabs follow the task a setting configures: dashboard-level rules (`metadata_rules_file`) sit on `Dashboard`, and everything the CI systems need shares one `CI Sources` tab that groups a `Jenkins` section and a `Prow` section. A setting both sources read (`get_job_artifacts`) still sits with the analysis. There is no `General` tab. Every tab name below comes from `_SETTINGS_CATEGORIES` in the server, so the page cannot drift from it.
 
    | Tab | Settings it holds |
    | --- | --- |
    | `Server` | `public_base_url`, `auto_push_exporters` — exactly these two |
-   | `Jenkins` | `jenkins_url`, `jenkins_user`, `jenkins_password`, `jenkins_ssl_verify`, `jenkins_timeout`, `jenkins_artifacts_max_size_mb`, `wait_for_completion`, `poll_interval_minutes`, `max_wait_minutes` |
-   | `Prow` | `prow_url`, `gcs_bucket`, `prow_artifacts_max_size_mb`, `prow_artifact_max_file_size_mb`, `prow_artifacts_max_objects` |
-   | `Analysis` | `ai_provider`, `ai_model`, `ai_call_timeout`, `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`, `enable_free_models`, `ambient_auth_providers`, `active_server_providers`, `record_transcripts`, `enable_auto_review`, `max_concurrent_analyses`, `metadata_rules_file`, `tag_facets`, `get_job_artifacts` |
+   | `Dashboard` | `metadata_rules_file` |
+   | `CI Sources` | Jenkins section: `jenkins_url`, `jenkins_user`, `jenkins_password`, `jenkins_ssl_verify`, `jenkins_timeout`, `jenkins_artifacts_max_size_mb`, `wait_for_completion`, `poll_interval_minutes`, `max_wait_minutes`; Prow section: `prow_url`, `gcs_bucket`, `prow_artifacts_max_size_mb`, `prow_artifact_max_file_size_mb`, `prow_artifacts_max_objects` |
+   | `Analysis` | `ai_provider`, `ai_model`, `ai_call_timeout`, `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`, `enable_free_models`, `ambient_auth_providers`, `active_server_providers`, `record_transcripts`, `enable_auto_review`, `max_concurrent_analyses`, `tag_facets`, `get_job_artifacts` |
    | `Jira` | `jira_auth_mode`, `enable_jira`, `enable_jira_issues`, `jira_project_key`, `jira_site_url`, `jira_max_results`, plus the credential rows of the selected auth method (see Jira auth modes below) |
    | `GitHub issues` | `github_token`, `feedback_repo_url`, `enable_github_issues` |
    | `Report Portal` | `reportportal_url`, `reportportal_api_token`, `reportportal_project`, `reportportal_verify_ssl`, `enable_reportportal`, `rp_push_classifications`, `rp_push_rootcoz_url`, `rp_push_tracker_links`, `rp_allow_unreviewed_push` |

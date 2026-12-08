@@ -117,14 +117,16 @@ interface ServerSetting {
    */
   visible_when?: { key: string; in: string[] }
   /**
-   * Which SSO provider owns this row, when one does. Sent by the server from the
-   * provider registry (`settings_fields`), so a provider this UI has never heard
-   * of still reaches its own section — the frontend must not enumerate providers.
+   * Logical section within a category, when one applies. Covers both
+   * non-collapsible groupings (e.g. `CI Sources` -> `Jenkins`/`Prow`, or
+   * generic SSO policy) and collapsible SSO providers sent from the server's
+   * provider registry (`settings_fields`), so an unknown provider still reaches
+   * its own section without enumerating providers in the frontend.
    */
   section?: string
-  /** Display name for that section (the provider's own label). */
+  /** Display name for that section. */
   section_label?: string
-  /** True when this section should render as a collapsible block (provider rows). */
+  /** True when this section should render as a collapsible block (SSO provider rows). */
   section_collapsible?: boolean
 }
 
@@ -142,14 +144,25 @@ interface SettingsImportResult {
   dry_run?: boolean
 }
 
-// Categories with a test-connection endpoint (category -> integration id).
+// Categories with a card-level test-connection endpoint (category -> integration id).
 const TEST_INTEGRATIONS: Record<string, string> = {
-  Jenkins: 'jenkins',
   Jira: 'jira',
   'GitHub issues': 'github',
   'Report Portal': 'reportportal',
   Datadog: 'datadog',
-  Prow: 'prow',
+}
+
+// Non-collapsible sections with a section-level test-connection endpoint (section id -> integration id).
+const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
+  jenkins: 'jenkins',
+  prow: 'prow',
+}
+
+// Legacy tab names redirected to their unified tab so existing bookmarks and
+// saved localStorage values land on the right place (#749).
+const LEGACY_TAB_ALIASES: Record<string, string> = {
+  Jenkins: 'CI Sources',
+  Prow: 'CI Sources',
 }
 
 // Sets of choices the server only knows at runtime, fetched from the endpoint
@@ -602,6 +615,39 @@ function SaveToDbButton({ saving, onClick }: { saving: boolean; onClick: () => v
   )
 }
 
+function TestConnectionButton({
+  testing,
+  disabledByEdit,
+  onClick,
+}: {
+  testing: boolean
+  disabledByEdit: boolean
+  onClick: () => void
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="inline-flex shrink-0">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            onClick={onClick}
+            disabled={testing || disabledByEdit}
+          >
+            {testing ? (
+              <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Testing…</>
+            ) : (
+              <><Zap className="mr-1 h-3 w-3" />Test connection</>
+            )}
+          </Button>
+        </span>
+      </TooltipTrigger>
+      {disabledByEdit && <TooltipContent>Save changes before testing</TooltipContent>}
+    </Tooltip>
+  )
+}
+
 // Every row is titled with its human label. The label's tooltip carries the
 // row's whole story: the description (every setting has one, #585) and the env
 // var, the operator's link to `.env` and the docs — discoverable, copyable,
@@ -802,9 +848,9 @@ export function ServerSettingsPage() {
   const [pendingJiraSwitch, setPendingJiraSwitch] = useState<JiraMethod | 'none' | null>(null)
   const [jiraModeError, setJiraModeError] = useState<string | null>(null)
 
-  // Test connection state
-  const [testingCategory, setTestingCategory] = useState<string | null>(null)
-  const [testResult, setTestResult] = useState<{ category: string; result: TestIntegrationResult } | null>(null)
+  // Test connection state (target is category name or `section:${id}`)
+  const [testingTarget, setTestingTarget] = useState<string | null>(null)
+  const [testResult, setTestResult] = useState<{ target: string; result: TestIntegrationResult } | null>(null)
 
   // Save-response warnings (e.g. the non-loopback sidecar_host trust warning).
   const [saveWarning, setSaveWarning] = useState<string | null>(null)
@@ -1245,10 +1291,11 @@ export function ServerSettingsPage() {
     // matches AUDIT_RETENTION_DAYS even though the words are not adjacent.
     const tokens = committedSearch.trim().toLowerCase().split(/\s+/).filter(Boolean)
     if (tokens.length === 0) return allGroups
-    // The category is searchable too: "audit security" finds AUDIT_RETENTION_DAYS
-    // under "Auth & Security".
+    // The category and section label are searchable too: "audit security" finds
+    // AUDIT_RETENTION_DAYS under "Auth & Security", and "jenkins"/"prow" match
+    // every row in their CI Sources section.
     const matches = (s: ServerSetting, group: string) => {
-      const text = `${s.label} ${s.key} ${s.env_var} ${s.description} ${group}`.toLowerCase()
+      const text = `${s.label} ${s.key} ${s.env_var} ${s.description} ${group} ${s.section_label ?? ''}`.toLowerCase()
       return tokens.every(token => text.includes(token))
     }
     return allGroups
@@ -1312,38 +1359,36 @@ export function ServerSettingsPage() {
     // The admin must land on a WORKING method: after a successful switch to a
     // real method, auto-run the existing Jira test for it. Disabling Jira never
     // tests; the result is surfaced, the switch itself never reverts (#346).
-    if (method && !error) void handleTestConnection('Jira')
+    if (method && !error) void handleTestConnection('Jira', TEST_INTEGRATIONS.Jira)
   }
 
   // ---- Test connection helpers ----
-  const editedCategory = state.editingKey
-    ? state.settings.find(s => s.key === state.editingKey)?.category ?? null
+  const editedSetting = state.editingKey
+    ? state.settings.find(s => s.key === state.editingKey) ?? null
     : null
   // Generation guard: a test resolving after a tab change must not re-show
   // its stale banner when the admin returns to that tab.
   const testGenerationRef = useRef(0)
 
-  async function handleTestConnection(category: string) {
-    const integration = TEST_INTEGRATIONS[category]
-    if (!integration) return
+  async function handleTestConnection(target: string, integration: string) {
     const generation = ++testGenerationRef.current
     setTestResult(null)
-    setTestingCategory(category)
+    setTestingTarget(target)
     try {
       const result = await api.testIntegration(integration)
-      if (generation === testGenerationRef.current) setTestResult({ category, result })
+      if (generation === testGenerationRef.current) setTestResult({ target, result })
       // A successful Jira test updates jira_verified_method server-side —
       // refetch so the switch-confirmation gate has current metadata (#346).
-      if (result.ok && category === 'Jira') void fetchSettings(true)
+      if (result.ok && integration === 'jira') void fetchSettings(true)
     } catch (err) {
       if (generation === testGenerationRef.current) {
         setTestResult({
-          category,
+          target,
           result: { ok: false, message: err instanceof Error ? err.message : 'Test failed' },
         })
       }
     } finally {
-      if (generation === testGenerationRef.current) setTestingCategory(null)
+      if (generation === testGenerationRef.current) setTestingTarget(null)
     }
   }
 
@@ -1365,7 +1410,10 @@ export function ServerSettingsPage() {
   // first-time admin lands on (changing that is a UX decision, not a rename).
   // Precedence: transient ?highlight= tab jump > explicit ?tab= > localStorage > Server.
   const landingTab = allGroups.find(g => g.category === 'Server') ?? allGroups[0]
-  const candidateTab = highlightTab || urlTab || storedTab
+  const rawCandidateTab = highlightTab || urlTab || storedTab
+  const candidateTab = allGroups.some(g => g.category === rawCandidateTab)
+    ? rawCandidateTab
+    : (LEGACY_TAB_ALIASES[rawCandidateTab] ?? rawCandidateTab)
   const effectiveTab = allGroups.some(g => g.category === candidateTab)
     ? candidateTab
     : landingTab?.category ?? ''
@@ -1378,7 +1426,7 @@ export function ServerSettingsPage() {
     prevEffectiveTabRef.current = effectiveTab
     testGenerationRef.current++
     setTestResult(null)
-    setTestingCategory(null)
+    setTestingTarget(null)
   }, [effectiveTab])
 
   // ---- Live transcript directory usage (transcripts card) ----
@@ -1928,16 +1976,37 @@ export function ServerSettingsPage() {
               {ungrouped.map(renderSettingRowInRow)}
             </div>
           )}
-          {Array.from(nonCollapsible.entries()).map(([id, { label: sectionLabel, rows }]) => (
-            <div key={id} className="mt-5 border-t border-border-default pt-4" data-setting-section={id}>
-              <h4 className="mb-2 text-xs font-semibold tracking-wide text-text-tertiary uppercase">
-                {sectionLabel}
-              </h4>
-              <div className="divide-y divide-border-default">
-                {rows.map(renderSettingRowInRow)}
+          {Array.from(nonCollapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
+            const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
+            const sectionTarget = `section:${id}`
+            const showDivider = ungrouped.length > 0 || index > 0
+            return (
+              <div
+                key={id}
+                className={showDivider ? 'mt-5 border-t border-border-default pt-4' : undefined}
+                data-setting-section={id}
+              >
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
+                    {sectionLabel}
+                  </h4>
+                  {sectionIntegration && (
+                    <TestConnectionButton
+                      testing={testingTarget === sectionTarget}
+                      disabledByEdit={editedSetting?.category === category && editedSetting?.section === id}
+                      onClick={() => handleTestConnection(sectionTarget, sectionIntegration)}
+                    />
+                  )}
+                </div>
+                {testResult?.target === sectionTarget && (
+                  <TestResultBanner result={testResult.result} className="mx-0 mb-3" />
+                )}
+                <div className="divide-y divide-border-default">
+                  {rows.map(renderSettingRowInRow)}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
           {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }]) => {
             const isOpen = expandedSections.has(id) || autoExpand(rows)
             const setCount = rows.filter((r) => r.is_set ?? Boolean(r.value)).length
@@ -2017,29 +2086,14 @@ export function ServerSettingsPage() {
             </span>
           </button>
           {TEST_INTEGRATIONS[category] && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex shrink-0">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-xs"
-                    onClick={() => handleTestConnection(category)}
-                    disabled={testingCategory === category || editedCategory === category}
-                  >
-                    {testingCategory === category ? (
-                      <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Testing…</>
-                    ) : (
-                      <><Zap className="mr-1 h-3 w-3" />Test connection</>
-                    )}
-                  </Button>
-                </span>
-              </TooltipTrigger>
-              {editedCategory === category && <TooltipContent>Save changes before testing</TooltipContent>}
-            </Tooltip>
+            <TestConnectionButton
+              testing={testingTarget === category}
+              disabledByEdit={editedSetting?.category === category}
+              onClick={() => handleTestConnection(category, TEST_INTEGRATIONS[category])}
+            />
           )}
         </div>
-        {testResult?.category === category && <TestResultBanner result={testResult.result} />}
+        {testResult?.target === category && <TestResultBanner result={testResult.result} />}
         {!isCollapsed && (
           <CardContent className="px-4 pb-4 pt-0">
             {category === 'Jira' && (

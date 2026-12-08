@@ -341,10 +341,40 @@ def test_sso_settings_carry_the_provider_that_owns_them(client):
         assert by_key[generic]["section_label"] == "SSO", generic
         assert "section_collapsible" not in by_key[generic], generic
 
-    # Nothing outside SSO claims a section.
+    # Non-collapsible CI Sources sub-sections (#749) — never treated as SSO providers.
+    for key in (
+        "jenkins_url",
+        "jenkins_user",
+        "jenkins_password",
+        "jenkins_ssl_verify",
+        "jenkins_timeout",
+        "jenkins_artifacts_max_size_mb",
+        "wait_for_completion",
+        "poll_interval_minutes",
+        "max_wait_minutes",
+    ):
+        assert by_key[key]["section"] == "jenkins", key
+        assert by_key[key]["section_label"] == "Jenkins", key
+        assert "section_collapsible" not in by_key[key], key
+        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    for key in (
+        "prow_url",
+        "gcs_bucket",
+        "prow_artifacts_max_size_mb",
+        "prow_artifact_max_file_size_mb",
+        "prow_artifacts_max_objects",
+    ):
+        assert by_key[key]["section"] == "prow", key
+        assert by_key[key]["section_label"] == "Prow", key
+        assert "section_collapsible" not in by_key[key], key
+        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    # Unsectioned settings carry no section metadata.
     assert "section" not in by_key["admin_key"]
     assert "section" not in by_key["ai_model"]
-    assert "section" not in by_key["jenkins_url"]
+    assert "section" not in by_key["public_base_url"]
+    assert "section" not in by_key["metadata_rules_file"]
 
 
 def test_jira_atst_setting_registration(client):
@@ -1560,12 +1590,13 @@ def test_retention_budget_env_values_the_sidecar_accepted_do_not_block_boot(
 
 # --- Server Settings reorganisation (#585) ---------------------------------
 
-# The agreed tab layout (#585): one source per tab — Jenkins-only settings on
-# the Jenkins tab, Prow-only on Prow — no "Sources" and no "General" tab, and
-# Server keeps exactly two settings.
+# The agreed tab layout (#585, #749): Server + Dashboard first, Jenkins and
+# Prow unified as non-collapsible sections under CI Sources, no "Sources" or
+# "General" tab, and Server keeps exactly two settings.
 _EXPECTED_CATEGORIES: dict[str, set[str]] = {
     "Server": {"public_base_url", "auto_push_exporters"},
-    "Jenkins": {
+    "Dashboard": {"metadata_rules_file"},
+    "CI Sources": {
         "jenkins_url",
         "jenkins_user",
         "jenkins_password",
@@ -1575,8 +1606,6 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "wait_for_completion",
         "poll_interval_minutes",
         "max_wait_minutes",
-    },
-    "Prow": {
         "prow_url",
         "gcs_bucket",
         "prow_artifacts_max_size_mb",
@@ -1596,7 +1625,6 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "record_transcripts",
         "enable_auto_review",
         "max_concurrent_analyses",
-        "metadata_rules_file",
         "tag_facets",
         # The only setting both sources read (Jenkins and Prow).
         "get_job_artifacts",
@@ -1761,7 +1789,7 @@ _JIRA_ALWAYS_VISIBLE = {
 
 
 def test_settings_categories_match_the_agreed_tabs():
-    """Every one of the 135 settings sits in its agreed tab (#585, #622)."""
+    """Every one of the 139 settings sits in its agreed tab (#585, #622, #749)."""
     actual = {
         cat: set(fields)
         for cat, fields in settings_registry.SETTINGS_CATEGORIES.items()
@@ -1771,10 +1799,13 @@ def test_settings_categories_match_the_agreed_tabs():
     assert list(settings_registry.SETTINGS_CATEGORIES) == list(_EXPECTED_CATEGORIES)
     assert "Sources" not in settings_registry.SETTINGS_CATEGORIES
     assert "General" not in settings_registry.SETTINGS_CATEGORIES
+    assert "Jenkins" not in settings_registry.SETTINGS_CATEGORIES
+    assert "Prow" not in settings_registry.SETTINGS_CATEGORIES
     assert set(settings_registry.SETTINGS_CATEGORIES["Server"]) == {
         "public_base_url",
         "auto_push_exporters",
     }
+    assert settings_registry.SETTINGS_CATEGORIES["Dashboard"] == ["metadata_rules_file"]
     assert "get_job_artifacts" in settings_registry.SETTINGS_CATEGORIES["Analysis"]
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
