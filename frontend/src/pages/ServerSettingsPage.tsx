@@ -616,10 +616,12 @@ function SaveToDbButton({ saving, onClick }: { saving: boolean; onClick: () => v
 }
 
 function TestConnectionButton({
+  targetLabel,
   testing,
   disabledByEdit,
   onClick,
 }: {
+  targetLabel: string
   testing: boolean
   disabledByEdit: boolean
   onClick: () => void
@@ -632,6 +634,7 @@ function TestConnectionButton({
             size="sm"
             variant="outline"
             className="h-7 text-xs"
+            aria-label={`Test ${targetLabel} connection`}
             onClick={onClick}
             disabled={testing || disabledByEdit}
           >
@@ -849,8 +852,8 @@ export function ServerSettingsPage() {
   const [jiraModeError, setJiraModeError] = useState<string | null>(null)
 
   // Test connection state (target is category name or `section:${id}`)
-  const [testingTarget, setTestingTarget] = useState<string | null>(null)
-  const [testResult, setTestResult] = useState<{ target: string; result: TestIntegrationResult } | null>(null)
+  const [testingTargets, setTestingTargets] = useState<Set<string>>(() => new Set())
+  const [testResults, setTestResults] = useState<Record<string, TestIntegrationResult>>({})
 
   // Save-response warnings (e.g. the non-loopback sidecar_host trust warning).
   const [saveWarning, setSaveWarning] = useState<string | null>(null)
@@ -907,7 +910,7 @@ export function ServerSettingsPage() {
   // ---- Fetch settings ----
   // silent=true skips the loading skeleton (used after save/reset: keep the
   // already-rendered content mounted so the scroll position is preserved).
-  // Generation guard (same pattern as testGenerationRef): a stale response —
+  // Generation guard (same pattern as testGenerationsRef): a stale response —
   // e.g. the Jira-test refetch resolving after a method-switch refetch —
   // must not overwrite newer settings (#346). A superseded response also
   // returns null so no caller state is fed from it — only the dispatch is
@@ -1366,29 +1369,56 @@ export function ServerSettingsPage() {
   const editedSetting = state.editingKey
     ? state.settings.find(s => s.key === state.editingKey) ?? null
     : null
-  // Generation guard: a test resolving after a tab change must not re-show
-  // its stale banner when the admin returns to that tab.
-  const testGenerationRef = useRef(0)
+  // Per-target generation counter + tab epoch: concurrent tests on the same
+  // tab (e.g. Jenkins + Prow under CI Sources) run and report independently,
+  // while any tab change invalidates all in-flight probes.
+  const testGenerationsRef = useRef<Record<string, number>>({})
+  const tabEpochRef = useRef(0)
+  const testingTargetsRef = useRef<Set<string>>(new Set())
 
   async function handleTestConnection(target: string, integration: string) {
-    const generation = ++testGenerationRef.current
-    setTestResult(null)
-    setTestingTarget(target)
+    if (testingTargetsRef.current.has(target)) return
+    testingTargetsRef.current.add(target)
+    const tabEpoch = tabEpochRef.current
+    const generation = (testGenerationsRef.current[target] ?? 0) + 1
+    testGenerationsRef.current[target] = generation
+    const isCurrent = () =>
+      tabEpoch === tabEpochRef.current && generation === testGenerationsRef.current[target]
+
+    setTestResults(prev => {
+      if (!(target in prev)) return prev
+      const next = { ...prev }
+      delete next[target]
+      return next
+    })
+    setTestingTargets(prev => {
+      const next = new Set(prev)
+      next.add(target)
+      return next
+    })
     try {
       const result = await api.testIntegration(integration)
-      if (generation === testGenerationRef.current) setTestResult({ target, result })
+      if (isCurrent()) {
+        setTestResults(prev => ({ ...prev, [target]: result }))
+      }
       // A successful Jira test updates jira_verified_method server-side —
       // refetch so the switch-confirmation gate has current metadata (#346).
       if (result.ok && integration === 'jira') void fetchSettings(true)
     } catch (err) {
-      if (generation === testGenerationRef.current) {
-        setTestResult({
-          target,
-          result: { ok: false, message: err instanceof Error ? err.message : 'Test failed' },
-        })
+      if (isCurrent()) {
+        const message = err instanceof Error ? err.message : 'Test failed'
+        setTestResults(prev => ({ ...prev, [target]: { ok: false, message } }))
       }
     } finally {
-      if (generation === testGenerationRef.current) setTestingTarget(null)
+      if (isCurrent()) {
+        testingTargetsRef.current.delete(target)
+        setTestingTargets(prev => {
+          if (!prev.has(target)) return prev
+          const next = new Set(prev)
+          next.delete(target)
+          return next
+        })
+      }
     }
   }
 
@@ -1424,9 +1454,10 @@ export function ServerSettingsPage() {
   useEffect(() => {
     if (prevEffectiveTabRef.current === effectiveTab) return
     prevEffectiveTabRef.current = effectiveTab
-    testGenerationRef.current++
-    setTestResult(null)
-    setTestingTarget(null)
+    tabEpochRef.current++
+    testingTargetsRef.current.clear()
+    setTestResults({})
+    setTestingTargets(new Set())
   }, [effectiveTab])
 
   // ---- Live transcript directory usage (transcripts card) ----
@@ -1992,14 +2023,15 @@ export function ServerSettingsPage() {
                   </h4>
                   {sectionIntegration && (
                     <TestConnectionButton
-                      testing={testingTarget === sectionTarget}
+                      targetLabel={sectionLabel}
+                      testing={testingTargets.has(sectionTarget)}
                       disabledByEdit={editedSetting?.category === category && editedSetting?.section === id}
                       onClick={() => handleTestConnection(sectionTarget, sectionIntegration)}
                     />
                   )}
                 </div>
-                {testResult?.target === sectionTarget && (
-                  <TestResultBanner result={testResult.result} className="mx-0 mb-3" />
+                {testResults[sectionTarget] && (
+                  <TestResultBanner result={testResults[sectionTarget]} className="mx-0 mb-3" />
                 )}
                 <div className="divide-y divide-border-default">
                   {rows.map(renderSettingRowInRow)}
@@ -2087,13 +2119,14 @@ export function ServerSettingsPage() {
           </button>
           {TEST_INTEGRATIONS[category] && (
             <TestConnectionButton
-              testing={testingTarget === category}
+              targetLabel={category}
+              testing={testingTargets.has(category)}
               disabledByEdit={editedSetting?.category === category}
               onClick={() => handleTestConnection(category, TEST_INTEGRATIONS[category])}
             />
           )}
         </div>
-        {testResult?.target === category && <TestResultBanner result={testResult.result} />}
+        {testResults[category] && <TestResultBanner result={testResults[category]} />}
         {!isCollapsed && (
           <CardContent className="px-4 pb-4 pt-0">
             {category === 'Jira' && (

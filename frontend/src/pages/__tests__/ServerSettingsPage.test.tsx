@@ -472,7 +472,7 @@ describe('ServerSettingsPage tabs and search', () => {
     const { router } = renderRouted('/admin/settings?tab=CI+Sources')
     await waitForRow('jenkins_url')
 
-    fireEvent.click(within(section('jenkins')!).getByRole('button', { name: /Test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Jenkins connection' }))
 
     // Navigate away and back via router history while test is still in flight
     await act(async () => {
@@ -485,7 +485,7 @@ describe('ServerSettingsPage tabs and search', () => {
     await waitForRow('jenkins_url')
 
     // Button must be immediately re-enabled so the returning admin can retry
-    expect(within(section('jenkins')!).getByRole('button', { name: /Test connection/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test Jenkins connection' })).toBeEnabled()
 
     // Late test result from before navigation must be dropped
     await act(async () => {
@@ -819,7 +819,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     await openJiraTab()
     expect(get).toHaveBeenCalledTimes(1)
 
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Jira connection' }))
     await screen.findByRole('status') // success banner
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2)) // silent metadata refetch
 
@@ -851,7 +851,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
       () => new Promise<TestSetting[]>((r) => { resolveStale = r }),
     )
 
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Jira connection' }))
     await screen.findByRole('status') // success banner
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2)) // stale fetch in flight
 
@@ -971,7 +971,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     } as never)
     await openJiraTab()
 
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Jira connection' }))
     const banner = await screen.findByRole('status')
     expect(banner).toHaveTextContent('Connection failed')
     expect(banner).toHaveTextContent('No Jira auth method selected — choose one in Server Settings')
@@ -985,17 +985,24 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     for (const tab of ['Jira', 'GitHub issues', 'Report Portal', 'Datadog']) {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
-      expect(await screen.findByRole('button', { name: /test connection/i })).toBeInTheDocument()
+      const btn = await screen.findByRole('button', { name: `Test ${tab} connection` })
+      expect(btn).toBeInTheDocument()
+      expect(btn).toHaveTextContent('Test connection')
     }
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
-    expect(within(section('jenkins')!).getByRole('button', { name: /test connection/i })).toBeInTheDocument()
-    expect(within(section('prow')!).getByRole('button', { name: /test connection/i })).toBeInTheDocument()
+    // Uniquely addressable by accessible name without scoping to a section container
+    const jenkinsBtn = screen.getByRole('button', { name: 'Test Jenkins connection' })
+    const prowBtn = screen.getByRole('button', { name: 'Test Prow connection' })
+    expect(jenkinsBtn).toHaveTextContent('Test connection')
+    expect(prowBtn).toHaveTextContent('Test connection')
+    expect(section('jenkins')!).toContainElement(jenkinsBtn)
+    expect(section('prow')!).toContainElement(prowBtn)
 
     for (const tab of ['Server', 'Dashboard', 'Analysis', 'Auth & Security', 'Notifications']) {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
       await waitFor(() =>
-        expect(screen.queryByRole('button', { name: /test connection/i })).toBeNull(),
+        expect(screen.queryByRole('button', { name: /^Test .+ connection$/ })).toBeNull(),
       )
     }
   })
@@ -1010,7 +1017,7 @@ describe('ServerSettingsPage test connection buttons', () => {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
-    fireEvent.click(within(section('jenkins')!).getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Jenkins connection' }))
 
     const banner = await within(section('jenkins')!).findByRole('status')
     expect(banner).toHaveTextContent('Connection successful')
@@ -1028,7 +1035,7 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'Jira' }))
-    fireEvent.click(await screen.findByRole('button', { name: /test connection/i }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Test Jira connection' }))
 
     const banner = await screen.findByRole('status')
     expect(banner).toHaveTextContent('Connection failed')
@@ -1037,28 +1044,112 @@ describe('ServerSettingsPage test connection buttons', () => {
   })
 
   it('does not re-show a test banner that resolves after a tab change', async () => {
-    let resolveTest!: (value: { ok: boolean; message: string }) => void
-    testIntegration.mockReturnValueOnce(
+    let resolveJenkins!: (value: { ok: boolean; message: string }) => void
+    let resolveProw!: (value: { ok: boolean; message: string }) => void
+    testIntegration.mockImplementation((integration) => {
+      if (integration === 'jenkins') {
+        return new Promise((r) => { resolveJenkins = r }) as never
+      }
+      return new Promise((r) => { resolveProw = r }) as never
+    })
+
+    renderPage()
+    fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    fireEvent.click(screen.getByRole('button', { name: 'Test Jenkins connection' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Prow connection' }))
+
+    // Switch tabs while both tests are still in flight
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    await act(async () => {
+      resolveJenkins({ ok: true, message: 'late jenkins success' })
+      resolveProw({ ok: false, message: 'late prow failure' })
+    })
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+
+    // Returning to the tab must not show either stale result and both buttons are re-enabled
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('jenkins_url')
+    expect(screen.getByRole('button', { name: 'Test Jenkins connection' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test Prow connection' })).toBeEnabled()
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('runs concurrent Jenkins and Prow tests independently, blocks duplicate probes, and renders both banners in either resolution order', async () => {
+    const resolvers: Record<string, Array<(value: { ok: boolean; message: string }) => void>> = {
+      jenkins: [],
+      prow: [],
+    }
+    testIntegration.mockImplementation((integration) =>
       new Promise((r) => {
-        resolveTest = r
+        resolvers[integration].push(r)
       }) as never,
     )
 
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
-    fireEvent.click(within(section('jenkins')!).getByRole('button', { name: /test connection/i }))
 
-    // Switch tabs while the test is still in flight
-    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
-    resolveTest({ ok: true, message: 'late success' })
-    await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+    const jenkinsBtn = screen.getByRole('button', { name: 'Test Jenkins connection' })
+    const prowBtn = screen.getByRole('button', { name: 'Test Prow connection' })
 
-    // Returning to the tab must not show the stale result
-    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
-    expect(within(section('jenkins')!).getByRole('button', { name: /test connection/i })).toBeEnabled()
-    expect(screen.queryByRole('status')).toBeNull()
+    // Synchronous double-click on Jenkins must only fire one probe
+    fireEvent.click(jenkinsBtn)
+    fireEvent.click(jenkinsBtn)
+    expect(testIntegration).toHaveBeenCalledTimes(1)
+    expect(testIntegration).toHaveBeenCalledWith('jenkins')
+
+    // Starting Prow while Jenkins is still in-flight keeps BOTH spinners active
+    fireEvent.click(prowBtn)
+    expect(testIntegration).toHaveBeenCalledTimes(2)
+    expect(testIntegration).toHaveBeenLastCalledWith('prow')
+    expect(jenkinsBtn).toBeDisabled()
+    expect(jenkinsBtn).toHaveTextContent('Testing…')
+    expect(prowBtn).toBeDisabled()
+    expect(prowBtn).toHaveTextContent('Testing…')
+
+    // Order 1: Prow resolves first → Prow banner renders, Jenkins keeps spinning
+    await act(async () => {
+      resolvers.prow.shift()!({ ok: false, message: 'Prow timeout' })
+    })
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
+    expect(prowBtn).toBeEnabled()
+    expect(prowBtn).toHaveTextContent('Test connection')
+    expect(jenkinsBtn).toBeDisabled()
+    expect(jenkinsBtn).toHaveTextContent('Testing…')
+
+    // Jenkins resolves second → BOTH banners are visible simultaneously
+    await act(async () => {
+      resolvers.jenkins.shift()!({ ok: true, message: 'Jenkins healthy' })
+    })
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins healthy')
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
+    expect(jenkinsBtn).toBeEnabled()
+
+    // Order 2: Re-run both concurrently, Jenkins resolves first then Prow
+    fireEvent.click(jenkinsBtn)
+    // Retesting Jenkins clears only Jenkins's banner, leaving Prow's result intact
+    expect(within(section('jenkins')!).queryByRole('status')).toBeNull()
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
+
+    fireEvent.click(prowBtn)
+    expect(jenkinsBtn).toHaveTextContent('Testing…')
+    expect(prowBtn).toHaveTextContent('Testing…')
+
+    await act(async () => {
+      resolvers.jenkins.shift()!({ ok: true, message: 'Jenkins second pass' })
+    })
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins second pass')
+    expect(jenkinsBtn).toBeEnabled()
+    expect(prowBtn).toBeDisabled()
+    expect(prowBtn).toHaveTextContent('Testing…')
+
+    await act(async () => {
+      resolvers.prow.shift()!({ ok: true, message: 'Prow recovered' })
+    })
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins second pass')
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow recovered')
+    expect(prowBtn).toBeEnabled()
   })
 
   it('disables only the edited section test button while a field in that section is being edited', async () => {
@@ -1066,19 +1157,19 @@ describe('ServerSettingsPage test connection buttons', () => {
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForRow('jenkins_url')
 
-    const jenkinsButton = within(section('jenkins')!).getByRole('button', { name: /test connection/i })
-    const prowButton = within(section('prow')!).getByRole('button', { name: /test connection/i })
+    const jenkinsButton = screen.getByRole('button', { name: 'Test Jenkins connection' })
+    const prowButton = screen.getByRole('button', { name: 'Test Prow connection' })
     expect(jenkinsButton).toBeEnabled()
     expect(prowButton).toBeEnabled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
-    expect(within(section('jenkins')!).getByRole('button', { name: /test connection/i })).toBeDisabled()
-    expect(within(section('prow')!).getByRole('button', { name: /test connection/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test Jenkins connection' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Test Prow connection' })).toBeEnabled()
 
     // Cancel editing → re-enabled
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     await waitFor(() =>
-      expect(within(section('jenkins')!).getByRole('button', { name: /test connection/i })).toBeEnabled(),
+      expect(screen.getByRole('button', { name: 'Test Jenkins connection' })).toBeEnabled(),
     )
   })
 })
@@ -1711,7 +1802,7 @@ describe('ServerSettingsPage Jira field visibility', () => {
 
     // Open an edit on a basic-method field
     fireEvent.click(screen.getByRole('button', { name: 'Edit JIRA_EMAIL' }))
-    const testButton = screen.getByRole('button', { name: /test connection/i })
+    const testButton = screen.getByRole('button', { name: 'Test Jira connection' })
     expect(testButton).toBeDisabled()
 
     // Switching to PAT hides JIRA_EMAIL — the edit is canceled, not stranded
@@ -3570,7 +3661,7 @@ describe('ServerSettingsPage shipped tab taxonomy (#585 E2E)', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: 'GitHub issues' }))
     await waitForRow('github_token')
-    fireEvent.click(screen.getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test GitHub issues connection' }))
 
     await waitFor(() => expect(testIntegration).toHaveBeenCalledWith('github'))
     expect(await screen.findByRole('status')).toHaveTextContent('Connection successful')
@@ -4086,7 +4177,7 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
 
     // Independent Test connection calls and section-scoped banners (no double horizontal margin)
     testIntegration.mockResolvedValueOnce({ ok: true, message: 'Jenkins OK' } as never)
-    fireEvent.click(within(jenkinsSection).getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Jenkins connection' }))
     const jenkinsBanner = await within(jenkinsSection).findByRole('status')
     expect(testIntegration).toHaveBeenCalledWith('jenkins')
     expect(jenkinsBanner).toHaveTextContent('Jenkins OK')
@@ -4094,21 +4185,21 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(within(prowSection).queryByRole('status')).toBeNull()
 
     testIntegration.mockResolvedValueOnce({ ok: false, message: 'Prow unreachable' } as never)
-    fireEvent.click(within(prowSection).getByRole('button', { name: /test connection/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Test Prow connection' }))
     const prowBanner = await within(prowSection).findByRole('status')
     expect(testIntegration).toHaveBeenCalledWith('prow')
     expect(prowBanner).toHaveTextContent('Prow unreachable')
     expect(prowBanner.className).toContain('mx-0')
-    expect(within(jenkinsSection).queryByRole('status')).toBeNull()
+    expect(within(jenkinsSection).getByRole('status')).toHaveTextContent('Jenkins OK')
 
     // Editing a Prow setting disables only Prow's Test connection button (Jenkins stays enabled)
     fireEvent.click(within(prowSection).getByRole('button', { name: 'Edit PROW_URL' }))
-    expect(within(prowSection).getByRole('button', { name: /test connection/i })).toBeDisabled()
-    expect(within(jenkinsSection).getByRole('button', { name: /test connection/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test Prow connection' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Test Jenkins connection' })).toBeEnabled()
 
     // Hovering disabled Prow test button surfaces the save-before-testing tooltip
     const user = userEvent.setup()
-    await user.hover(within(prowSection).getByRole('button', { name: /test connection/i }).parentElement!)
+    await user.hover(screen.getByRole('button', { name: 'Test Prow connection' }).parentElement!)
     expect(await screen.findByRole('tooltip')).toHaveTextContent('Save changes before testing')
   })
 
