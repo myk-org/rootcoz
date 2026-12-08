@@ -89,8 +89,8 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | Option | Purpose |
 | --- | --- |
 | `--source` | `jenkins` (default), `file`, `prow`, or `raw`. |
-| `--job-name`, `-j` | Job name. Required for `jenkins` and `prow`; optional override for `file` and `raw` (`file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`; `raw` falls back to `--name` or `raw-analysis-<id>` when omitted). |
-| `--build-number`, `-b` | Build number, or Prow build ID as a numeric string. Required for `jenkins` and `prow`. |
+| `--job-name`, `-j` | Job name, and the value exported as the `job_name` tag on Datadog events and metrics (`--name` sets only the dashboard display name). Required for `jenkins` and `prow`; optional override for `file` and `raw` (`file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`; `raw` falls back to `--name` or `raw-analysis-<id>` when omitted). |
+| `--build-number`, `-b` | Build number, or Prow build ID as a numeric string. Required for `jenkins` and `prow`. `file` and `raw` have no CI build number, so they export `build_number:0`. |
 | `--file`, `-f` | Path to a JUnit XML file. Required for `file`. |
 | `--prow-url`, `--gcs-bucket`, `--gcs-prefix` | Prow Deck URL, artifact bucket, and object prefix. `PROW_URL` and `GCS_BUCKET` also come from the environment. |
 | `--name`, `-n` | Display name on the dashboard. |
@@ -112,8 +112,8 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--wait` / `--no-wait`, `--poll-interval`, `--max-wait` | Wait for a still-running Jenkins build. |
 | `--max-concurrent` | Cap concurrent AI calls. `0` keeps the config or server default. |
 | `--failures`, `--passed-tests`, `--skipped-tests` | JSON arrays of raw test entries. Accepted only with `--source raw`; any other source rejects them with a validation error. `--source raw` requires at least one of the three. |
-| `--tag` | Categorization tag. Repeatable. |
-| `--label`, `-l` | Job metadata label merged on analyze. Repeatable, and distinct from `--tag`. |
+| `--tag` | Categorization tag. Repeatable. RootCoz-only — not forwarded to external exporters such as Datadog; use `--team`, `--tier`, and `--version` for job metadata that is exported. |
+| `--label`, `-l` | Job metadata label merged on analyze. Repeatable, and distinct from `--tag`. RootCoz-only filtering field, not forwarded to external exporters such as Datadog. |
 | `--team` | Owning team for `job_metadata.team` (≤ 64 chars). Precedence: request → `metadata-rules.yaml` → empty; never overwrites an existing non-NULL stored value. |
 | `--tier` | Service tier for `job_metadata.tier` (≤ 32 chars). Same precedence as `--team`. |
 | `--version` | Version label for `job_metadata.version` (≤ 64 chars). Same precedence as `--team`. |
