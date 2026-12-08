@@ -36,6 +36,7 @@ _BACKUP_SLEEP_SECONDS = 0.05
 _SQLITE_CONNECT_TIMEOUT_SECONDS = 60.0
 _STAGING_LOCK_FILENAME = ".rootcoz-db-backup-staging.lock"
 _STAGING_LOCK_INIT_FILENAME = ".rootcoz-db-backup-staging.lock.init"
+_STAGING_CLEANUP_MAX_FD_DEPTH = 128
 _LOCK_OPEN_FLAGS = (
     os.O_RDWR
     | getattr(os, "O_NOFOLLOW", 0)
@@ -288,6 +289,7 @@ def _cleanup_opened_staging_dir(
             dir_fd,
             work_dir,
             skip_names=(_STAGING_LOCK_FILENAME, _STAGING_LOCK_INIT_FILENAME),
+            max_depth=_STAGING_CLEANUP_MAX_FD_DEPTH,
         )
     finally:
         if release_lock is not None:

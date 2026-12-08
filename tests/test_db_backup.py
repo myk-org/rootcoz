@@ -137,6 +137,28 @@ def _stage_fake_backup_artifact(
     )
 
 
+def _patch_fake_backup_creation(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> list[db_backup.DatabaseBackupArtifact]:
+    """Monkeypatch ``create_compressed_db_backup`` to stage *size*-byte artifacts."""
+    staged_artifacts: list[db_backup.DatabaseBackupArtifact] = []
+
+    def fake_create(
+        _db_path: Path,
+        *,
+        temp_root: Path | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> db_backup.DatabaseBackupArtifact:
+        artifact = _stage_fake_backup_artifact(
+            temp_root or db_backup.rootcoz_temp_base(), size
+        )
+        staged_artifacts.append(artifact)
+        return artifact
+
+    monkeypatch.setattr(db_backup, "create_compressed_db_backup", fake_create)
+    return staged_artifacts
+
+
 # ---------------------------------------------------------------------------
 # Unit tests: rootcoz.db_backup
 # ---------------------------------------------------------------------------
@@ -2129,21 +2151,7 @@ class TestAdminDbBackupEndpoint:
         from rootcoz import main as app_main
 
         staged_size = 512 * 1024
-        staged_artifacts: list[db_backup.DatabaseBackupArtifact] = []
-
-        def fake_create(
-            _db_path: Path,
-            *,
-            temp_root: Path | None = None,
-            cancel_event: threading.Event | None = None,
-        ) -> db_backup.DatabaseBackupArtifact:
-            artifact = _stage_fake_backup_artifact(
-                temp_root or db_backup.rootcoz_temp_base(), staged_size
-            )
-            staged_artifacts.append(artifact)
-            return artifact
-
-        monkeypatch.setattr(db_backup, "create_compressed_db_backup", fake_create)
+        staged_artifacts = _patch_fake_backup_creation(monkeypatch, staged_size)
 
         inner_response_done = asyncio.Event()
         real_cleanup_call = app_main._CleanupStreamingResponse.__call__
@@ -2357,22 +2365,7 @@ class TestAdminDbBackupEndpoint:
     ) -> None:
         from rootcoz import main as app_main
 
-        staged_size = 200 * 1024
-        staged_artifacts: list[db_backup.DatabaseBackupArtifact] = []
-
-        def fake_create(
-            _db_path: Path,
-            *,
-            temp_root: Path | None = None,
-            cancel_event: threading.Event | None = None,
-        ) -> db_backup.DatabaseBackupArtifact:
-            artifact = _stage_fake_backup_artifact(
-                temp_root or db_backup.rootcoz_temp_base(), staged_size
-            )
-            staged_artifacts.append(artifact)
-            return artifact
-
-        monkeypatch.setattr(db_backup, "create_compressed_db_backup", fake_create)
+        staged_artifacts = _patch_fake_backup_creation(monkeypatch, 200 * 1024)
 
         request_frames = [
             {"type": "http.request", "body": b"chunk-1", "more_body": True},
@@ -2471,3 +2464,351 @@ class TestAdminDbBackupEndpoint:
 
         assert status_code == 403
         assert receive_calls == 0
+
+    @pytest.mark.parametrize(
+        ("scope", "expected"),
+        [
+            ({"asgi": {"version": "3.0", "spec_version": "2.4"}}, True),
+            ({"asgi": {"version": "3.0", "spec_version": "2.4.0"}}, True),
+            ({"asgi": {"version": "3.0", "spec_version": "2.5"}}, True),
+            ({"asgi": {"version": "3.0", "spec_version": "3.0"}}, True),
+            ({"asgi": {"version": "3.0", "spec_version": "3.0.1"}}, True),
+            ({"asgi": {"version": "3.0", "spec_version": "2.3"}}, False),
+            ({"asgi": {"version": "3.0", "spec_version": "2.3.9"}}, False),
+            ({"asgi": {"version": "3.0", "spec_version": "2.0"}}, False),
+            ({"asgi": {"version": "3.0", "spec_version": "2"}}, False),
+            ({}, False),
+            ({"asgi": {"version": "3.0"}}, False),
+            ({"asgi": {"version": "3.0", "spec_version": "abc"}}, False),
+            ({"asgi": {"version": "3.0", "spec_version": "-1.4"}}, False),
+        ],
+    )
+    def test_asgi_supports_send_disconnect(
+        self, scope: dict[str, Any], expected: bool
+    ) -> None:
+        from rootcoz.main import _asgi_supports_send_disconnect
+
+        assert _asgi_supports_send_disconnect(scope) is expected
+
+    def test_asgi_2_4_disconnect_after_last_payload_write_clean_trailer_audits_success(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+    ) -> None:
+        from rootcoz.main import app
+
+        content_length: int | None = None
+        delivered_bytes = 0
+        fired_disconnect = False
+        saw_empty_trailer = False
+
+        async def _drive() -> None:
+            nonlocal content_length, delivered_bytes, fired_disconnect
+            nonlocal saw_empty_trailer
+            disconnect_event = asyncio.Event()
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ],
+                spec_version="2.4",
+            )
+            receive = _make_asgi_receive(disconnect_event)
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal content_length, delivered_bytes, fired_disconnect
+                nonlocal saw_empty_trailer
+                if message["type"] == "http.response.start":
+                    headers = {k.lower(): v for k, v in message.get("headers", [])}
+                    content_length = int(headers[b"content-length"])
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    more_body = bool(message.get("more_body", False))
+                    if body:
+                        delivered_bytes += len(body)
+                        if (
+                            content_length is not None
+                            and delivered_bytes == content_length
+                        ):
+                            assert more_body is True
+                            fired_disconnect = True
+                            disconnect_event.set()
+                            # Force _read_loop() to observe http.disconnect while
+                            # _TrackedASGITransport.send() is still in flight.
+                            await asyncio.sleep(0)
+                    elif not more_body:
+                        saw_empty_trailer = True
+                        # Yield so the disconnect reader observes http.disconnect before return.
+                        await asyncio.sleep(0)
+
+            await app(scope, receive, send)
+
+            assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive())
+
+        assert content_length is not None and content_length > 0
+        assert delivered_bytes == content_length
+        assert fired_disconnect is True
+        assert saw_empty_trailer is True
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "success"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["compressed_bytes"] == content_length
+        assert (
+            events[0]["details"]["bytes_sent"]
+            == events[0]["details"]["compressed_bytes"]
+        )
+
+    @pytest.mark.parametrize(
+        "trailer_exc",
+        [
+            pytest.param(
+                ConnectionResetError("peer closed on empty trailer"),
+                id="connection-reset",
+            ),
+            pytest.param(ClientDisconnect(), id="client-disconnect"),
+        ],
+    )
+    def test_asgi_2_4_disconnect_on_empty_trailer_after_full_payload_audits_success(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        trailer_exc: Exception,
+    ) -> None:
+        from rootcoz.main import app
+
+        content_length: int | None = None
+        delivered_bytes = 0
+        fired_disconnect = False
+        raised_on_trailer = False
+
+        async def _drive() -> None:
+            nonlocal content_length, delivered_bytes, fired_disconnect
+            nonlocal raised_on_trailer
+            disconnect_event = asyncio.Event()
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ],
+                spec_version="2.4",
+            )
+            receive = _make_asgi_receive(disconnect_event)
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal content_length, delivered_bytes, fired_disconnect
+                nonlocal raised_on_trailer
+                if message["type"] == "http.response.start":
+                    headers = {k.lower(): v for k, v in message.get("headers", [])}
+                    content_length = int(headers[b"content-length"])
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    more_body = bool(message.get("more_body", False))
+                    if body:
+                        assert more_body is True
+                        delivered_bytes += len(body)
+                        if (
+                            content_length is not None
+                            and delivered_bytes == content_length
+                        ):
+                            fired_disconnect = True
+                            disconnect_event.set()
+                            # Force _read_loop() to observe http.disconnect while
+                            # _TrackedASGITransport.send() is still in flight.
+                            await asyncio.sleep(0)
+                    elif not more_body:
+                        assert content_length is not None
+                        assert delivered_bytes == content_length
+                        raised_on_trailer = True
+                        raise trailer_exc
+
+            with pytest.raises(type(trailer_exc)):
+                await app(scope, receive, send)
+
+            assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive())
+
+        assert content_length is not None and content_length > 0
+        assert delivered_bytes == content_length
+        assert fired_disconnect is True
+        assert raised_on_trailer is True
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "success"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["compressed_bytes"] == content_length
+        assert (
+            events[0]["details"]["bytes_sent"]
+            == events[0]["details"]["compressed_bytes"]
+        )
+
+    def test_asgi_2_4_send_error_during_payload_write_audits_stream_interrupted(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rootcoz.main import app
+
+        staged_size = 200 * 1024
+        staged_artifacts = _patch_fake_backup_creation(monkeypatch, staged_size)
+
+        delivered_bytes = 0
+        body_chunks_seen = 0
+        raised_on_payload = False
+
+        async def _drive() -> None:
+            nonlocal delivered_bytes, body_chunks_seen, raised_on_payload
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ],
+                spec_version="2.4",
+            )
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal delivered_bytes, body_chunks_seen, raised_on_payload
+                if message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        body_chunks_seen += 1
+                        assert message.get("more_body") is True
+                        if body_chunks_seen == 2:
+                            raised_on_payload = True
+                            raise ConnectionResetError(
+                                "peer closed during payload chunk"
+                            )
+                        delivered_bytes += len(body)
+
+            with pytest.raises((ClientDisconnect, ConnectionResetError)):
+                await app(scope, _make_asgi_receive(), send)
+
+            assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive())
+
+        assert raised_on_payload is True
+        assert body_chunks_seen == 2
+        assert len(staged_artifacts) == 1
+        assert not staged_artifacts[0].work_dir.exists()
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert [e for e in events if e["outcome"] == "success"] == []
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "failure"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "stream_interrupted"
+        assert events[0]["details"]["compressed_bytes"] == staged_size
+        assert events[0]["details"]["bytes_sent"] == delivered_bytes
+        assert (
+            events[0]["details"]["bytes_sent"]
+            < events[0]["details"]["compressed_bytes"]
+        )
+
+    def test_asgi_2_4_disconnect_during_intermediate_payload_write_audits_stream_interrupted(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rootcoz.main import app
+
+        staged_size = 256 * 1024
+        staged_artifacts = _patch_fake_backup_creation(monkeypatch, staged_size)
+
+        content_length: int | None = None
+        body_chunks_seen = 0
+        delivered_bytes = 0
+        fired_disconnect = False
+
+        async def _drive() -> None:
+            nonlocal content_length, body_chunks_seen, delivered_bytes
+            nonlocal fired_disconnect
+            disconnect_event = asyncio.Event()
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ],
+                spec_version="2.4",
+            )
+            receive = _make_asgi_receive(disconnect_event)
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal content_length, body_chunks_seen, delivered_bytes
+                nonlocal fired_disconnect
+                if message["type"] == "http.response.start":
+                    headers = {k.lower(): v for k, v in message.get("headers", [])}
+                    content_length = int(headers[b"content-length"])
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        body_chunks_seen += 1
+                        assert message.get("more_body") is True
+                        if body_chunks_seen == 1:
+                            delivered_bytes += len(body)
+                            assert content_length is not None
+                            assert delivered_bytes < content_length
+                            fired_disconnect = True
+                            disconnect_event.set()
+                            # Force _read_loop() to observe http.disconnect while
+                            # _TrackedASGITransport.send() is still in flight.
+                            await asyncio.sleep(0)
+                            return
+                        raise ConnectionResetError(
+                            "peer closed during intermediate payload write"
+                        )
+
+            try:
+                await app(scope, receive, send)
+            except ClientDisconnect, ConnectionResetError:
+                pass
+
+            assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive())
+
+        assert content_length == staged_size
+        assert fired_disconnect is True
+        assert body_chunks_seen >= 1
+        assert 0 < delivered_bytes < staged_size
+        assert len(staged_artifacts) == 1
+        assert not staged_artifacts[0].work_dir.exists()
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert [e for e in events if e["outcome"] == "success"] == []
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "failure"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "stream_interrupted"
+        assert events[0]["details"]["compressed_bytes"] == staged_size
+        assert (
+            events[0]["details"]["bytes_sent"]
+            < events[0]["details"]["compressed_bytes"]
+        )

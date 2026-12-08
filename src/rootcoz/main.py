@@ -68,6 +68,7 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError
 from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import ClientDisconnect
 
 from rootcoz import (
     ai_catalog,
@@ -4511,37 +4512,69 @@ _DB_BACKUP_STREAM_AUDIT_SCOPE_KEY = "_rootcoz_db_backup_stream_audit"
 _DB_BACKUP_STREAM_AUDIT_OWNED_KEY = "_rootcoz_db_backup_stream_audit_owned"
 
 
+def _asgi_supports_send_disconnect(scope: Mapping[str, Any]) -> bool:
+    """Return True when the ASGI scope advertises spec_version >= 2.4."""
+    asgi_info = scope.get("asgi")
+    if not isinstance(asgi_info, Mapping):
+        return False
+    spec_version = asgi_info.get("spec_version")
+    if not isinstance(spec_version, str):
+        return False
+    parts = spec_version.strip().split(".")
+    if len(parts) < 2:
+        return False
+    try:
+        parsed = tuple(int(p) for p in parts)
+    except ValueError:
+        return False
+    if any(p < 0 for p in parsed):
+        return False
+    return parsed >= (2, 4)
+
+
 class _TrackedASGITransport:
     """Track ASGI response status, delivered bytes, final frame, and pre-EOF disconnect."""
 
     __slots__ = (
+        "_asgi_send_raises_on_disconnect",
         "_cond",
         "_disconnect_seen",
         "_messages",
         "_reader_task",
         "_receive",
         "_send",
+        "_send_in_flight",
         "_terminal_exc",
         "bytes_sent",
         "disconnected_before_eof",
         "expected_content_length",
         "sent_final_frame",
         "status_code",
+        "trailer_disconnect_after_delivery",
     )
 
-    def __init__(self, receive: Any, send: Any) -> None:
+    def __init__(
+        self,
+        receive: Any,
+        send: Any,
+        *,
+        asgi_send_raises_on_disconnect: bool = False,
+    ) -> None:
         self._receive = receive
         self._send = send
+        self._asgi_send_raises_on_disconnect = asgi_send_raises_on_disconnect
         self._messages: deque[dict[str, Any]] = deque()
         self._cond = asyncio.Condition()
         self._reader_task: asyncio.Task[None] | None = None
         self._disconnect_seen = False
+        self._send_in_flight = False
         self._terminal_exc: Exception | None = None
         self.status_code: int | None = None
         self.expected_content_length: int | None = None
         self.bytes_sent = 0
         self.sent_final_frame = False
         self.disconnected_before_eof = False
+        self.trailer_disconnect_after_delivery = False
 
     @property
     def delivery_complete(self) -> bool:
@@ -4580,7 +4613,14 @@ class _TrackedASGITransport:
                 if message.get("type") == "http.disconnect":
                     async with self._cond:
                         self._disconnect_seen = True
-                        if not self.delivery_complete:
+                        # Under ASGI >= 2.4 a client disconnect after the final payload
+                        # bytes can arrive while send() is still returning (before
+                        # bytes_sent updates delivery_complete), so defer marking
+                        # disconnected_before_eof until send() settles.
+                        if not self.delivery_complete and not (
+                            self._asgi_send_raises_on_disconnect
+                            and self._send_in_flight
+                        ):
                             self.disconnected_before_eof = True
                         self._cond.notify_all()
                     return
@@ -4592,7 +4632,9 @@ class _TrackedASGITransport:
             logger.warning("Database backup transport receive failed: %s", exc)
             async with self._cond:
                 self._terminal_exc = exc
-                if not self.delivery_complete:
+                if not self.delivery_complete and not (
+                    self._asgi_send_raises_on_disconnect and self._send_in_flight
+                ):
                     self.disconnected_before_eof = True
                 self._cond.notify_all()
             return
@@ -4658,23 +4700,50 @@ class _TrackedASGITransport:
                 # Observe any pre-EOF disconnect queued right before the final
                 # frame before Uvicorn marks the response complete.
                 await asyncio.sleep(0)
-            await self._send(message)
-            if (
-                more_body
-                and self._reader_task is not None
-                and not self._disconnect_seen
-                and not self.delivery_complete
-            ):
-                # Yield so an ASGI 2.3 silent-drop disconnect during a blocked
-                # write is observed before accounting for this frame.
-                await asyncio.sleep(0)
-            if self._disconnect_seen and not self.delivery_complete:
-                self.disconnected_before_eof = True
+            if self._asgi_send_raises_on_disconnect:
+                if (
+                    self._disconnect_seen or self._terminal_exc is not None
+                ) and not self.delivery_complete:
+                    self.disconnected_before_eof = True
+                self._send_in_flight = True
+                try:
+                    await self._send(message)
+                except OSError, ClientDisconnect:
+                    if not more_body and not body and self.delivery_complete:
+                        self.trailer_disconnect_after_delivery = True
+                    else:
+                        self.disconnected_before_eof = True
+                    raise
+                except BaseException:
+                    if not self.delivery_complete:
+                        self.disconnected_before_eof = True
+                    raise
+                finally:
+                    self._send_in_flight = False
+            else:
+                await self._send(message)
+                if (
+                    more_body
+                    and self._reader_task is not None
+                    and not self._disconnect_seen
+                    and not self.delivery_complete
+                ):
+                    # Yield so an ASGI 2.3 silent-drop disconnect during a blocked
+                    # write is observed before accounting for this frame.
+                    await asyncio.sleep(0)
+                if self._disconnect_seen and not self.delivery_complete:
+                    self.disconnected_before_eof = True
             if not self.disconnected_before_eof:
                 if body:
                     self.bytes_sent += len(body)
                 if not more_body:
                     self.sent_final_frame = True
+            if (
+                self._asgi_send_raises_on_disconnect
+                and (self._disconnect_seen or self._terminal_exc is not None)
+                and not self.delivery_complete
+            ):
+                self.disconnected_before_eof = True
             return
         await self._send(message)
 
@@ -4693,7 +4762,7 @@ async def _run_db_backup_stream_audit(
     with anyio.CancelScope(shield=True):
         try:
             await audit_cb(
-                stream_succeeded
+                (stream_succeeded or tracker.trailer_disconnect_after_delivery)
                 and not tracker.disconnected_before_eof
                 and tracker.status_code == 200,
                 tracker.delivery_complete,
@@ -4735,7 +4804,11 @@ class _GZipMiddleware(GZipMiddleware):
             and scope.get("method") == "GET"
             and _request_app_path(scope) == "/api/admin/db-backup"
         ):
-            tracker = _TrackedASGITransport(receive, send)
+            tracker = _TrackedASGITransport(
+                receive,
+                send,
+                asgi_send_raises_on_disconnect=_asgi_supports_send_disconnect(scope),
+            )
             stream_succeeded = False
             scope[_DB_BACKUP_STREAM_AUDIT_OWNED_KEY] = True
             try:
@@ -17571,7 +17644,15 @@ class _CleanupStreamingResponse(StreamingResponse):
             not scope.get(_DB_BACKUP_STREAM_AUDIT_OWNED_KEY)
             and scope.get(_DB_BACKUP_STREAM_AUDIT_SCOPE_KEY) is not None
         )
-        tracker = _TrackedASGITransport(receive, send) if track_locally else None
+        tracker = (
+            _TrackedASGITransport(
+                receive,
+                send,
+                asgi_send_raises_on_disconnect=_asgi_supports_send_disconnect(scope),
+            )
+            if track_locally
+            else None
+        )
         stream_succeeded = False
         try:
             async with contextlib.AsyncExitStack() as stack:

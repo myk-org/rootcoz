@@ -33,6 +33,11 @@ from rootcoz.temp_paths import (
 )
 from rootcoz.temp_paths import logger as reaper_logger
 
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    resource = None  # type: ignore[assignment]
+
 
 async def _tick_until(coro_done: asyncio.Future[object], interval: float = 0.01) -> int:
     """Count loop ticks while ``coro_done`` is pending."""
@@ -996,8 +1001,8 @@ def test_clear_dir_fd_skips_top_level_only_and_handles_emfile(
     assert "1 directory not descended" in caplog.text
 
 
-def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, monkeypatch, caplog) -> None:
-    """``_walk_clear_dir_fd`` caps open directory FD nesting at ``_MAX_WALK_FD_DEPTH``."""
+def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, caplog) -> None:
+    """``clear_dir_fd`` caps open directory FD nesting at ``max_depth``."""
     from rootcoz import temp_paths
 
     root = tmp_path / "deep-root"
@@ -1005,13 +1010,66 @@ def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, monkeypatch, caplog) 
     deep_file.parent.mkdir(parents=True)
     deep_file.write_text("payload", encoding="utf-8")
 
-    monkeypatch.setattr(temp_paths, "_MAX_WALK_FD_DEPTH", 2)
     dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        result = temp_paths.clear_dir_fd(dir_fd, root)
+        result = temp_paths.clear_dir_fd(dir_fd, root, max_depth=2)
     finally:
         os.close(dir_fd)
 
     assert result.failed > 0
     assert "directory not descended" in caplog.text
     assert deep_file.exists()
+
+
+def test_delete_tree_removes_tree_deeper_than_128_levels(tmp_path) -> None:
+    """``delete_tree`` removes trees deeper than 128 levels when FDs are available."""
+    from rootcoz import temp_paths
+
+    cap = temp_paths._default_walk_max_fd_depth()
+    if cap is not None and cap <= 141:
+        pytest.skip(f"host RLIMIT_NOFILE cap ({cap}) <= 141")
+
+    root = tmp_path / "very-deep-root"
+    cur = root
+    for i in range(140):
+        cur = cur / f"d{i}"
+    cur.mkdir(parents=True)
+    (cur / "leaf.txt").write_text("deep-payload", encoding="utf-8")
+
+    result = temp_paths.delete_tree(root)
+
+    assert result.failed == 0
+    assert not root.exists()
+    assert result.entries >= 141
+
+
+@pytest.mark.skipif(resource is None, reason="POSIX resource module unavailable")
+@pytest.mark.parametrize(
+    ("rlimit", "expected"),
+    [
+        ("infinity", None),
+        ((0, 0), None),
+        ((16, 16), 8),
+        ((256, 256), 128),
+        ((257, 257), 128),
+        ((512, 512), 256),
+        ((1024, 1024), 512),
+    ],
+)
+def test_default_walk_max_fd_depth_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    rlimit: tuple[int, int] | str,
+    expected: int | None,
+) -> None:
+    """``_default_walk_max_fd_depth`` handles RLIMIT_NOFILE boundary values."""
+    from rootcoz import temp_paths
+
+    assert resource is not None
+    resolved = (
+        (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+        if rlimit == "infinity"
+        else rlimit
+    )
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: resolved)
+
+    assert temp_paths._default_walk_max_fd_depth() == expected
