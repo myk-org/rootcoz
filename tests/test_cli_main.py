@@ -4,6 +4,8 @@ import json
 import os
 import re
 import shlex
+import subprocess
+import sys
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any, ClassVar, Self
@@ -5885,3 +5887,28 @@ class TestAdminDbBackupCommand:
         )
         assert res.exit_code == 1
         assert "already in progress" in res.output
+
+    def test_cli_and_db_backup_import_cleanly_without_fcntl(self):
+        script = (
+            "import os, re, sys\n"
+            "sys.modules['fcntl'] = None\n"
+            "for attr in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC'):\n"
+            "    if hasattr(os, attr):\n"
+            "        delattr(os, attr)\n"
+            "import rootcoz.cli.main as cli_main\n"
+            "import rootcoz.db_backup as db_backup\n"
+            "from typer.testing import CliRunner\n"
+            "name = cli_main.default_backup_filename()\n"
+            "assert re.match(r'^rootcoz-results-\\d{8}T\\d{6}Z\\.db\\.zst$', name), name\n"
+            "res = CliRunner().invoke(cli_main.app, ['--help'])\n"
+            "assert res.exit_code == 0, res.output\n"
+            "assert db_backup.default_backup_filename().startswith('rootcoz-results-')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout

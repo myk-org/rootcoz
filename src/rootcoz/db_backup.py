@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import hashlib
 import os
 import sqlite3
@@ -15,11 +14,18 @@ import time
 from collections.abc import Callable, Iterable
 from compression import zstd
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 
 from rootcoz import get_child_logger
-from rootcoz.temp_paths import DeleteResult, delete_tree, rootcoz_temp_base
+from rootcoz.temp_paths import (
+    DIR_OPEN_FLAGS,
+    DeleteResult,
+    clear_dir_fd,
+    rootcoz_temp_base,
+)
+from rootcoz.utils import (
+    default_backup_filename as default_backup_filename,  # noqa: PLC0414
+)
 
 logger = get_child_logger(__name__)
 
@@ -29,6 +35,13 @@ _BACKUP_PAGES_PER_STEP = 1000
 _BACKUP_SLEEP_SECONDS = 0.05
 _SQLITE_CONNECT_TIMEOUT_SECONDS = 60.0
 _STAGING_LOCK_FILENAME = ".rootcoz-db-backup-staging.lock"
+_STAGING_LOCK_INIT_FILENAME = ".rootcoz-db-backup-staging.lock.init"
+_LOCK_OPEN_FLAGS = (
+    os.O_RDWR
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
 
 _backup_lock = threading.Lock()
 
@@ -63,10 +76,13 @@ class DatabaseBackupArtifact:
     _release_lock: Callable[[], None] | None = field(
         default=None, repr=False, compare=False
     )
+    _dir_id: tuple[int, int] | None = field(default=None, repr=False, compare=False)
 
     def cleanup(self) -> None:
         """Idempotently remove the staging directory and its contents."""
-        _cleanup_staging_dir(self.work_dir, self._release_lock)
+        _cleanup_staging_dir(
+            self.work_dir, self._release_lock, expected_dir_id=self._dir_id
+        )
 
 
 def try_acquire_backup_slot() -> bool:
@@ -83,10 +99,15 @@ def release_backup_slot() -> None:
         _backup_lock.release()
 
 
-def default_backup_filename(now: datetime | None = None) -> str:
-    """Build the canonical UTC timestamped archive filename."""
-    ts = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-    return f"rootcoz-results-{ts}.db.zst"
+def _flock_ex_nb(fd: int) -> None:
+    """Acquire a non-blocking exclusive advisory file lock on *fd*.
+
+    ``fcntl`` is imported lazily so ``db_backup.py`` stays importable on
+    non-POSIX/Windows platforms that lack ``fcntl``.
+    """
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _required_free_bytes(source_bytes: int) -> int:
@@ -235,117 +256,263 @@ def _make_fd_closer(fd: int) -> Callable[[], None]:
     return _close
 
 
-def _cleanup_staging_dir(
-    work_dir: Path, release_lock: Callable[[], None] | None
-) -> DeleteResult:
-    """Remove staging payloads while locked, release lock, then delete *work_dir*.
-
-    Releasing the lock before unlinking the lock marker avoids NFS ``.nfs*``
-    silly-rename files that would keep *work_dir* non-empty during ``rmdir``.
-    If any payload entry fails to delete, the lock marker is left intact so
-    ``reclaim_abandoned_backups`` can retry cleanup on a later startup.
-    """
-    dir_open_flags = (
-        os.O_RDONLY
-        | os.O_DIRECTORY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+def _matches_dir_identity(
+    st_info: os.stat_result, expected_id: tuple[int, int]
+) -> bool:
+    """Return True if *st_info* (from ``lstat``) matches the expected directory identity."""
+    return (
+        stat.S_ISDIR(st_info.st_mode)
+        and (st_info.st_dev, st_info.st_ino) == expected_id
     )
-    payload_failed = 0
-    payload_entries = 0
-    payload_bytes = 0
+
+
+def _cleanup_opened_staging_dir(
+    work_dir: Path,
+    release_lock: Callable[[], None] | None,
+    *,
+    dir_fd: int,
+    parent_fd: int,
+    entry_name: str,
+    expected_dir_id: tuple[int, int],
+) -> DeleteResult:
+    """Remove payloads via open *dir_fd*, release lock, unlink markers, and rmdir.
+
+    Caller retains ownership of *dir_fd* and *parent_fd*. Releasing the lock
+    before unlinking lock marker files avoids NFS ``.nfs*`` silly-rename files
+    that would keep *work_dir* non-empty during ``rmdir``. If any payload entry
+    fails to delete, lock marker(s) remain intact so ``reclaim_abandoned_backups``
+    can retry cleanup on a later startup.
+    """
+    try:
+        payload = clear_dir_fd(
+            dir_fd,
+            work_dir,
+            skip_names=(_STAGING_LOCK_FILENAME, _STAGING_LOCK_INIT_FILENAME),
+        )
+    finally:
+        if release_lock is not None:
+            release_lock()
+
+    if payload.failed > 0:
+        logger.warning(
+            "Staging cleanup left %d undeleted payload item(s) in %s; "
+            "keeping %s for later reclaim",
+            payload.failed,
+            work_dir,
+            _STAGING_LOCK_FILENAME,
+        )
+        return payload
+
+    nbytes = payload.nbytes
+    entries = payload.entries
+    failed = 0
+
+    for marker_name in (_STAGING_LOCK_FILENAME, _STAGING_LOCK_INIT_FILENAME):
+        try:
+            marker_st = os.lstat(marker_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failed += 1
+            logger.warning(
+                "Failed to stat staging lock %s/%s during cleanup: %s",
+                work_dir,
+                marker_name,
+                exc,
+            )
+            continue
+        try:
+            os.unlink(marker_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failed += 1
+            logger.warning(
+                "Failed to unlink staging lock %s/%s during cleanup: %s",
+                work_dir,
+                marker_name,
+                exc,
+            )
+        else:
+            entries += 1
+            nbytes += marker_st.st_size
+
+    if failed == 0:
+        try:
+            cur_st = os.lstat(entry_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            cur_st = None
+        except OSError as exc:
+            failed += 1
+            cur_st = None
+            logger.warning(
+                "Failed to verify staging directory %s before rmdir: %s",
+                work_dir,
+                exc,
+            )
+
+        if failed == 0 and cur_st is not None:
+            if not _matches_dir_identity(cur_st, expected_dir_id):
+                failed += 1
+                logger.warning(
+                    "Staging directory %s identity changed before rmdir; "
+                    "refusing to remove swapped entry",
+                    work_dir,
+                )
+            else:
+                try:
+                    os.rmdir(entry_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    failed += 1
+                    logger.warning(
+                        "Failed to remove staging directory %s: %s",
+                        work_dir,
+                        exc,
+                    )
+                else:
+                    entries += 1
+
+    return DeleteResult(nbytes=nbytes, entries=entries, failed=failed)
+
+
+def _cleanup_staging_dir(
+    work_dir: Path,
+    release_lock: Callable[[], None] | None,
+    *,
+    expected_dir_id: tuple[int, int] | None = None,
+) -> DeleteResult:
+    """Open *work_dir* and its parent safely, verify identity, and clean up."""
+    parent_fd: int | None = None
+    dir_fd: int | None = None
+    delegated = False
     try:
         try:
-            dir_fd = os.open(work_dir, dir_open_flags)
+            parent_fd = os.open(work_dir.parent, DIR_OPEN_FLAGS)
+            dir_fd = os.open(work_dir.name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            st = os.fstat(dir_fd)
         except FileNotFoundError:
             return DeleteResult(0, 0)
         except OSError as exc:
-            payload_failed += 1
             logger.warning(
                 "Failed to open staging directory %s for cleanup: %s",
                 work_dir,
                 exc,
             )
-            dir_fd = -1
-        if dir_fd >= 0:
-            try:
-                try:
-                    with os.scandir(dir_fd) as entries:
-                        names = [
-                            entry.name
-                            for entry in entries
-                            if entry.name != _STAGING_LOCK_FILENAME
-                        ]
-                except FileNotFoundError:
-                    return DeleteResult(0, 0)
-                except OSError as exc:
-                    payload_failed += 1
-                    logger.warning(
-                        "Failed to scan staging directory %s for cleanup: %s",
-                        work_dir,
-                        exc,
-                    )
-                    names = []
-                for name in names:
-                    try:
-                        child_st = os.lstat(name, dir_fd=dir_fd)
-                    except FileNotFoundError:
-                        continue
-                    except OSError as exc:
-                        payload_failed += 1
-                        logger.warning(
-                            "Failed to stat staging entry %s/%s during cleanup: %s",
-                            work_dir,
-                            name,
-                            exc,
-                        )
-                        continue
-                    if stat.S_ISDIR(child_st.st_mode):
-                        sub = delete_tree(work_dir / name)
-                        payload_bytes += sub.nbytes
-                        payload_entries += sub.entries
-                        payload_failed += sub.failed
-                    else:
-                        try:
-                            os.unlink(name, dir_fd=dir_fd)
-                        except FileNotFoundError:
-                            continue
-                        except OSError as exc:
-                            payload_failed += 1
-                            logger.warning(
-                                "Failed to unlink staging entry %s/%s during cleanup: %s",
-                                work_dir,
-                                name,
-                                exc,
-                            )
-                        else:
-                            payload_entries += 1
-                            payload_bytes += child_st.st_size
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(dir_fd)
-    finally:
-        if release_lock is not None:
-            release_lock()
-    if payload_failed > 0:
-        logger.warning(
-            "Staging cleanup left %d undeleted payload item(s) in %s; "
-            "keeping %s for later reclaim",
-            payload_failed,
+            return DeleteResult(0, 0, failed=1)
+
+        actual_dir_id = (st.st_dev, st.st_ino)
+        if expected_dir_id is not None and actual_dir_id != expected_dir_id:
+            logger.warning(
+                "Staging directory %s identity changed before cleanup; "
+                "refusing to delete swapped directory",
+                work_dir,
+            )
+            return DeleteResult(0, 0, failed=1)
+
+        delegated = True
+        return _cleanup_opened_staging_dir(
             work_dir,
-            _STAGING_LOCK_FILENAME,
+            release_lock,
+            dir_fd=dir_fd,
+            parent_fd=parent_fd,
+            entry_name=work_dir.name,
+            expected_dir_id=actual_dir_id,
         )
-        return DeleteResult(
-            nbytes=payload_bytes,
-            entries=payload_entries,
-            failed=payload_failed,
+    finally:
+        if not delegated and release_lock is not None:
+            release_lock()
+        if dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+        if parent_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
+
+
+def _reclaim_staging_entry(
+    root_fd: int,
+    root: Path,
+    entry_name: str,
+    *,
+    older_than: float | None,
+) -> tuple[bool, bool]:
+    """Attempt to reclaim one ``db-backup-*`` staging entry; return ``(reclaimed, seen)``."""
+    entry = root / entry_name
+    try:
+        entry_fd = os.open(entry_name, DIR_OPEN_FLAGS, dir_fd=root_fd)
+    except OSError:
+        return (False, False)
+
+    close_lock: Callable[[], None] | None = None
+    try:
+        try:
+            st = os.fstat(entry_fd)
+        except OSError:
+            return (False, False)
+        if older_than is not None and st.st_mtime >= older_than:
+            return (False, False)
+        try:
+            pre_lock_st = os.lstat(_STAGING_LOCK_FILENAME, dir_fd=entry_fd)
+        except OSError:
+            return (False, False)
+        if not stat.S_ISREG(pre_lock_st.st_mode):
+            return (False, False)
+        try:
+            lock_fd = os.open(_STAGING_LOCK_FILENAME, _LOCK_OPEN_FLAGS, dir_fd=entry_fd)
+        except OSError:
+            return (False, False)
+        close_lock = _make_fd_closer(lock_fd)
+        try:
+            lock_st = os.fstat(lock_fd)
+        except OSError:
+            return (False, False)
+        if not stat.S_ISREG(lock_st.st_mode):
+            return (False, False)
+        try:
+            _flock_ex_nb(lock_fd)
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+            ):
+                return (False, False)
+            logger.debug("Startup reclaim: flock failed on %s: %s", entry, exc)
+            return (False, False)
+        try:
+            post_lock_st = os.lstat(_STAGING_LOCK_FILENAME, dir_fd=entry_fd)
+        except OSError:
+            return (False, False)
+        if not (
+            stat.S_ISREG(post_lock_st.st_mode)
+            and (post_lock_st.st_dev, post_lock_st.st_ino)
+            == (lock_st.st_dev, lock_st.st_ino)
+        ):
+            return (False, False)
+        expected_dir_id = (st.st_dev, st.st_ino)
+        try:
+            cur_st = os.lstat(entry_name, dir_fd=root_fd)
+        except OSError:
+            return (False, False)
+        if not _matches_dir_identity(cur_st, expected_dir_id):
+            return (False, False)
+        if older_than is not None and cur_st.st_mtime >= older_than:
+            return (False, False)
+        result = _cleanup_opened_staging_dir(
+            entry,
+            close_lock,
+            dir_fd=entry_fd,
+            parent_fd=root_fd,
+            entry_name=entry_name,
+            expected_dir_id=expected_dir_id,
         )
-    final = delete_tree(work_dir)
-    return DeleteResult(
-        nbytes=payload_bytes + final.nbytes,
-        entries=payload_entries + final.entries,
-        failed=final.failed,
-    )
+        return (result.failed == 0, True)
+    finally:
+        if close_lock is not None:
+            close_lock()
+        with contextlib.suppress(OSError):
+            os.close(entry_fd)
 
 
 def reclaim_abandoned_backups(
@@ -364,120 +531,55 @@ def reclaim_abandoned_backups(
     ``(reclaimed, seen)``: the number of directories fully removed and the
     number of eligible directories attempted.
     """
-    seen_roots: set[Path] = set()
+    seen_root_ids: set[tuple[int, int]] = set()
     reclaimed = 0
     seen = 0
-    dir_open_flags = (
-        os.O_RDONLY
-        | os.O_DIRECTORY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    lock_open_flags = (
-        os.O_RDWR
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     for root in roots:
         try:
-            root_st = os.lstat(root)
-        except OSError:
-            continue
-        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            root_fd = os.open(root, DIR_OPEN_FLAGS)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                logger.warning(
+                    "Startup reclaim: cannot open %s for abandoned database backups: %s",
+                    root,
+                    exc,
+                )
             continue
         try:
-            resolved = root.resolve()
-        except OSError:
-            continue
-        if resolved in seen_roots:
-            continue
-        seen_roots.add(resolved)
-        try:
-            entries = sorted(root.iterdir())
-        except FileNotFoundError:
-            continue
-        except OSError:
-            logger.warning(
-                "Startup reclaim: cannot list %s for abandoned database backups",
-                root,
-                exc_info=True,
-            )
-            continue
-        for entry in entries:
-            if not entry.name.startswith("db-backup-"):
-                continue
             try:
-                entry_fd = os.open(entry, dir_open_flags)
+                root_st = os.fstat(root_fd)
             except OSError:
                 continue
-            close_lock: Callable[[], None] | None = None
+            root_id = (root_st.st_dev, root_st.st_ino)
+            if root_id in seen_root_ids:
+                continue
+            seen_root_ids.add(root_id)
             try:
-                try:
-                    st = os.fstat(entry_fd)
-                except OSError:
-                    continue
-                if older_than is not None and st.st_mtime >= older_than:
-                    continue
-                try:
-                    pre_lock_st = os.lstat(_STAGING_LOCK_FILENAME, dir_fd=entry_fd)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(pre_lock_st.st_mode):
-                    continue
-                try:
-                    lock_fd = os.open(
-                        _STAGING_LOCK_FILENAME, lock_open_flags, dir_fd=entry_fd
-                    )
-                except OSError:
-                    continue
-                close_lock = _make_fd_closer(lock_fd)
-                try:
-                    lock_st = os.fstat(lock_fd)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(lock_st.st_mode):
-                    continue
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    if isinstance(exc, BlockingIOError) or exc.errno in (
-                        errno.EAGAIN,
-                        errno.EWOULDBLOCK,
-                    ):
-                        continue
-                    logger.debug(
-                        "Startup reclaim: flock failed on %s: %s",
-                        entry,
-                        exc,
-                    )
-                    continue
-                try:
-                    cur_st = os.lstat(entry)
-                except OSError:
-                    continue
-                if (
-                    cur_st.st_ino != st.st_ino
-                    or cur_st.st_dev != st.st_dev
-                    or stat.S_ISLNK(cur_st.st_mode)
-                    or not stat.S_ISDIR(cur_st.st_mode)
-                ):
-                    continue
-                if older_than is not None and cur_st.st_mtime >= older_than:
-                    continue
-                with contextlib.suppress(OSError):
-                    os.close(entry_fd)
-                entry_fd = -1
-                seen += 1
-                result = _cleanup_staging_dir(entry, close_lock)
-                if result.failed == 0:
+                entry_names = sorted(
+                    name
+                    for name in os.listdir(root_fd)
+                    if name.startswith("db-backup-")
+                )
+            except FileNotFoundError:
+                continue
+            except OSError:
+                logger.warning(
+                    "Startup reclaim: cannot list %s for abandoned database backups",
+                    root,
+                    exc_info=True,
+                )
+                continue
+            for entry_name in entry_names:
+                entry_reclaimed, entry_seen = _reclaim_staging_entry(
+                    root_fd, root, entry_name, older_than=older_than
+                )
+                if entry_seen:
+                    seen += 1
+                if entry_reclaimed:
                     reclaimed += 1
-            finally:
-                if close_lock is not None:
-                    close_lock()
-                if entry_fd >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(entry_fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(root_fd)
     if reclaimed:
         logger.info(
             "Startup reclaim: deleted %d abandoned database backup staging dir(s)",
@@ -529,20 +631,35 @@ def create_compressed_db_backup(
         raise
 
     release_lock: Callable[[], None] | None = None
+    work_dir_id: tuple[int, int] | None = None
     try:
-        os.chmod(work_dir, 0o700)
-        lock_path = work_dir / _STAGING_LOCK_FILENAME
-        lock_fd = os.open(
-            lock_path,
-            os.O_RDWR
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
-        release_lock = _make_fd_closer(lock_fd)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        work_dir_fd = os.open(work_dir, DIR_OPEN_FLAGS)
+        try:
+            os.fchmod(work_dir_fd, 0o700)
+            work_dir_st = os.fstat(work_dir_fd)
+            work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
+            # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
+            lock_fd = os.open(
+                _STAGING_LOCK_INIT_FILENAME,
+                os.O_RDWR
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=work_dir_fd,
+            )
+            release_lock = _make_fd_closer(lock_fd)
+            _flock_ex_nb(lock_fd)
+            os.rename(
+                _STAGING_LOCK_INIT_FILENAME,
+                _STAGING_LOCK_FILENAME,
+                src_dir_fd=work_dir_fd,
+                dst_dir_fd=work_dir_fd,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(work_dir_fd)
         started = time.monotonic()
         snap_path = work_dir / "snapshot.db"
         src_uri = f"{db_path.resolve().as_uri()}?mode=rw"
@@ -658,9 +775,10 @@ def create_compressed_db_backup(
             sha256=hasher.hexdigest(),
             duration_seconds=duration_seconds,
             _release_lock=release_lock,
+            _dir_id=work_dir_id,
         )
     except BaseException as exc:
-        _cleanup_staging_dir(work_dir, release_lock)
+        _cleanup_staging_dir(work_dir, release_lock, expected_dir_id=work_dir_id)
         if _is_disk_full_error(exc) and not isinstance(exc, BackupStorageError):
             raise BackupStorageError(
                 f"Disk space exhausted during database backup: {exc}"

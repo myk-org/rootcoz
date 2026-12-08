@@ -37,14 +37,13 @@ from rootcoz.config import (
     parse_additional_repos,
     parse_peer_configs,
 )
-from rootcoz.db_backup import default_backup_filename
 from rootcoz.job_filters import FILTER_PRESET_PAGES, TEST_NAME_MODES
 from rootcoz.storage import (
     MAX_INCOMPLETE_LIST_LIMIT,
     VALID_CREDENTIAL_SOURCES,
     VALID_ROLES,
 )
-from rootcoz.utils import single_line_diagnostic
+from rootcoz.utils import default_backup_filename, single_line_diagnostic
 
 # -- App and sub-command groups -----------------------------------------------
 

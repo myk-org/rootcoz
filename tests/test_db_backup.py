@@ -19,11 +19,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+import uvicorn
 from starlette.requests import ClientDisconnect
 
 from rootcoz import db_backup, storage
-from tests.conftest import admin_login, make_app_client
+from tests.conftest import admin_login, capture_main_logs, make_app_client
 
 _FILENAME_RE = re.compile(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.zst$")
 _DISPOSITION_RE = re.compile(
@@ -111,6 +113,28 @@ def _make_asgi_receive(
         return {"type": "http.disconnect"}
 
     return receive
+
+
+def _stage_fake_backup_artifact(
+    temp_root: Path, size: int
+) -> db_backup.DatabaseBackupArtifact:
+    """Create a synthetic staged backup artifact of *size* bytes for fast multi-chunk tests."""
+    temp_root.mkdir(parents=True, exist_ok=True)
+    work_dir = temp_root / f"db-backup-fake-{time.monotonic_ns()}"
+    work_dir.mkdir(mode=0o700)
+    filename = db_backup.default_backup_filename()
+    payload = b"\x00" * size
+    archive_path = work_dir / filename
+    archive_path.write_bytes(payload)
+    return db_backup.DatabaseBackupArtifact(
+        work_dir=work_dir,
+        archive_path=archive_path,
+        filename=filename,
+        uncompressed_bytes=size,
+        compressed_bytes=size,
+        sha256=hashlib.sha256(payload).hexdigest(),
+        duration_seconds=0.001,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -727,6 +751,225 @@ class TestCreateCompressedDbBackup:
             monkeypatch.setattr(os, "unlink", real_unlink)
             artifact.cleanup()
 
+    def test_reclaim_abandoned_backups_refuses_swapped_dir_identity_toctou(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "staging"
+        root.mkdir()
+        target = root / "db-backup-toctou"
+        target.mkdir()
+        (target / db_backup._STAGING_LOCK_FILENAME).write_bytes(b"")
+        (target / "snapshot.db").write_bytes(b"stale-payload")
+
+        moved = root / "other-moved"
+        real_cleanup = db_backup._cleanup_opened_staging_dir
+        swapped = False
+
+        def _swap_before_cleanup(*args: Any, **kwargs: Any) -> Any:
+            nonlocal swapped
+            if not swapped:
+                swapped = True
+                target.rename(moved)
+                target.mkdir()
+                (target / "victim.txt").write_bytes(b"do-not-delete")
+            return real_cleanup(*args, **kwargs)
+
+        monkeypatch.setattr(
+            db_backup, "_cleanup_opened_staging_dir", _swap_before_cleanup
+        )
+
+        result = db_backup.reclaim_abandoned_backups(
+            [root], older_than=time.time() + 60
+        )
+
+        assert swapped is True
+        assert result == (0, 1)
+        assert target.is_dir()
+        assert (target / "victim.txt").read_bytes() == b"do-not-delete"
+        assert moved.is_dir()
+        assert not (moved / "snapshot.db").exists()
+        assert not (moved / db_backup._STAGING_LOCK_FILENAME).exists()
+        assert list(moved.iterdir()) == []
+
+    def test_reclaim_abandoned_backups_removes_nested_dirs_without_following_symlinks(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "staging"
+        root.mkdir()
+        external_dir = tmp_path / "external-target"
+        external_dir.mkdir()
+        (external_dir / "keep.txt").write_bytes(b"intact")
+
+        abandoned = root / "db-backup-nested"
+        abandoned.mkdir()
+        (abandoned / db_backup._STAGING_LOCK_FILENAME).write_bytes(b"")
+        nested = abandoned / "nested"
+        nested.mkdir()
+        (nested / "sub.bin").write_bytes(b"nested-payload")
+        (abandoned / "escape_link").symlink_to(external_dir)
+
+        assert db_backup.reclaim_abandoned_backups(
+            [root], older_than=time.time() + 60
+        ) == (1, 1)
+        assert not abandoned.exists()
+        assert external_dir.is_dir()
+        assert (external_dir / "keep.txt").read_bytes() == b"intact"
+
+    def test_create_backup_lock_before_publish_protects_initializing_dir_from_reclaim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (1)")
+            conn.commit()
+
+        temp_root = tmp_path / "staging"
+        temp_root.mkdir()
+        real_flock = db_backup._flock_ex_nb
+        reclaim_results: list[tuple[int, int]] = []
+        dirs_before_reclaim: list[list[Path]] = []
+        dirs_after_reclaim: list[list[Path]] = []
+
+        def _race_before_flock(fd: int) -> None:
+            if not reclaim_results:
+                dirs_before_reclaim.append(_leaked_backup_dirs(temp_root))
+                reclaim_results.append(
+                    db_backup.reclaim_abandoned_backups(
+                        [temp_root], older_than=time.time() + 60
+                    )
+                )
+                dirs_after_reclaim.append(_leaked_backup_dirs(temp_root))
+            real_flock(fd)
+
+        monkeypatch.setattr(db_backup, "_flock_ex_nb", _race_before_flock)
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=temp_root)
+        try:
+            assert reclaim_results == [(0, 0)]
+            assert len(dirs_before_reclaim[0]) == 1
+            assert dirs_after_reclaim[0] == dirs_before_reclaim[0]
+
+            assert artifact.archive_path.is_file()
+            compressed = artifact.archive_path.read_bytes()
+            assert len(compressed) == artifact.compressed_bytes
+            assert hashlib.sha256(compressed).hexdigest() == artifact.sha256
+            assert len(zstd.decompress(compressed)) == artifact.uncompressed_bytes
+
+            assert db_backup.reclaim_abandoned_backups(
+                [temp_root], older_than=time.time() + 60
+            ) == (0, 0)
+            assert artifact.work_dir.is_dir()
+        finally:
+            artifact.cleanup()
+
+        assert not artifact.work_dir.exists()
+
+    def test_create_backup_cleans_init_lock_after_rename_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
+
+        temp_root = tmp_path / "staging"
+        temp_root.mkdir()
+        real_rename = os.rename
+        lock_released_before_init_unlink: list[bool] = []
+        lock_closed = False
+        real_closer_factory = db_backup._make_fd_closer
+
+        def _tracking_closer(fd: int) -> Callable[[], None]:
+            close_fn = real_closer_factory(fd)
+
+            def _wrapped() -> None:
+                nonlocal lock_closed
+                lock_closed = True
+                close_fn()
+
+            return _wrapped
+
+        real_unlink = os.unlink
+
+        def _tracking_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+            if os.fspath(path) == db_backup._STAGING_LOCK_INIT_FILENAME:
+                lock_released_before_init_unlink.append(lock_closed)
+            if dir_fd is None:
+                real_unlink(path)
+            else:
+                real_unlink(path, dir_fd=dir_fd)
+
+        def _fail_rename(src: Any, dst: Any, **kwargs: Any) -> None:
+            if os.fspath(src) == db_backup._STAGING_LOCK_INIT_FILENAME:
+                raise OSError(errno.EIO, "Simulated rename failure")
+            real_rename(src, dst, **kwargs)
+
+        monkeypatch.setattr(db_backup, "_make_fd_closer", _tracking_closer)
+        monkeypatch.setattr(os, "unlink", _tracking_unlink)
+        monkeypatch.setattr(os, "rename", _fail_rename)
+
+        with pytest.raises(OSError, match="Simulated rename failure"):
+            db_backup.create_compressed_db_backup(db_path, temp_root=temp_root)
+
+        assert lock_released_before_init_unlink == [True]
+        assert _leaked_backup_dirs(temp_root) == []
+
+    def test_reclaim_abandoned_backups_skips_replaced_lock_inode_after_flock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "staging"
+        root.mkdir()
+        target = root / "db-backup-unlinked-lock"
+        target.mkdir()
+        lock_path = target / db_backup._STAGING_LOCK_FILENAME
+        lock_path.write_bytes(b"")
+        (target / "snapshot.db").write_bytes(b"keep-me")
+
+        real_flock = db_backup._flock_ex_nb
+        replaced = False
+
+        def _replace_lock_after_flock(fd: int) -> None:
+            nonlocal replaced
+            real_flock(fd)
+            if not replaced:
+                replaced = True
+                lock_path.unlink()
+                lock_path.write_bytes(b"replacement")
+
+        monkeypatch.setattr(db_backup, "_flock_ex_nb", _replace_lock_after_flock)
+
+        assert db_backup.reclaim_abandoned_backups(
+            [root], older_than=time.time() + 60
+        ) == (0, 0)
+        assert replaced is True
+        assert (target / "snapshot.db").read_bytes() == b"keep-me"
+
+    def test_reclaim_abandoned_backups_logs_warning_on_unexpected_root_open_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    ) -> None:
+        denied_root = tmp_path / "denied"
+        denied_root.mkdir()
+        missing_root = tmp_path / "does-not-exist"
+        real_open = os.open
+
+        def _fail_root(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if os.fspath(path) == os.fspath(denied_root):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _fail_root)
+        with capture_main_logs(caplog, logger=db_backup.logger):
+            assert db_backup.reclaim_abandoned_backups([missing_root, denied_root]) == (
+                0,
+                0,
+            )
+        assert "cannot open" in caplog.text
+        assert str(denied_root) in caplog.text
+        assert str(missing_root) not in caplog.text
+
 
 # ---------------------------------------------------------------------------
 # API endpoint tests: GET /api/admin/db-backup
@@ -1124,7 +1367,7 @@ class TestAdminDbBackupEndpoint:
         assert len(staged_dirs) == 2
         assert not staged_dirs[1].exists()
 
-    @pytest.mark.parametrize("root_path", ["", "/sub"])
+    @pytest.mark.parametrize("root_path", ["", "/sub", "/sub/"])
     def test_single_chunk_disconnect_on_first_body_frame_audits_zero_bytes_sent(
         self,
         api_client,
@@ -1570,11 +1813,13 @@ class TestAdminDbBackupEndpoint:
         assert next_resp.status_code == 200
         assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
 
+    @pytest.mark.parametrize("root_path", ["/sub", "/sub/"])
     def test_root_path_prefix_bypasses_gzip_and_audits_success(
         self,
         api_client,
         temp_db_path: Path,
         _isolate_backup_state: Path,
+        root_path: str,
     ) -> None:
         from rootcoz.main import app
 
@@ -1590,8 +1835,9 @@ class TestAdminDbBackupEndpoint:
                     (b"host", b"testserver"),
                     (b"accept-encoding", b"gzip"),
                 ],
-                root_path="/sub",
+                root_path=root_path,
             )
+            assert scope["path"] == f"{root_path}/api/admin/db-backup"
 
             async def send(message: dict[str, Any]) -> None:
                 nonlocal status_code
@@ -1688,3 +1934,540 @@ class TestAdminDbBackupEndpoint:
         assert events[0]["outcome"] == "denied"
         assert events[0]["target_id"] == temp_db_path.name
         assert events[0]["details"]["reason"] == "admin_required"
+
+    @pytest.mark.parametrize(
+        ("root_path", "path", "expected"),
+        [
+            ("/sub/", "/sub//api/admin/db-backup", "/api/admin/db-backup"),
+            ("/sub/", "/sub/api/admin/db-backup", "/sub/api/admin/db-backup"),
+            ("/sub", "/sub2/api/admin/db-backup", "/sub2/api/admin/db-backup"),
+            ("/sub", "/sub", "/"),
+            ("/sub/", "/sub/", "/"),
+            ("", "/api/admin/db-backup", "/api/admin/db-backup"),
+        ],
+    )
+    def test_request_app_path(self, root_path: str, path: str, expected: str) -> None:
+        from rootcoz.main import _request_app_path
+
+        assert _request_app_path({"root_path": root_path, "path": path}) == expected
+
+    def test_asgi_2_3_outer_disconnect_during_blocked_last_chunk_after_inner_cleanup(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rootcoz import main as app_main
+
+        inner_response_done = asyncio.Event()
+        real_cleanup_call = app_main._CleanupStreamingResponse.__call__
+
+        async def _observing_cleanup_call(
+            self: Any, scope: Any, receive: Any, send: Any
+        ) -> None:
+            try:
+                await real_cleanup_call(self, scope, receive, send)
+            finally:
+                inner_response_done.set()
+
+        monkeypatch.setattr(
+            app_main._CleanupStreamingResponse, "__call__", _observing_cleanup_call
+        )
+
+        content_length: int | None = None
+        body_chunks_seen = 0
+        disconnected = False
+
+        async def _drive_disconnect() -> None:
+            nonlocal content_length, body_chunks_seen, disconnected
+            disconnect_event = asyncio.Event()
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ],
+                spec_version="2.3",
+            )
+            receive = _make_asgi_receive(disconnect_event)
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal content_length, body_chunks_seen, disconnected
+                if disconnected:
+                    return
+                if message["type"] == "http.response.start":
+                    headers = {k.lower(): v for k, v in message.get("headers", [])}
+                    content_length = int(headers[b"content-length"])
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        body_chunks_seen += 1
+                        assert message.get("more_body") is True
+                        assert len(body) == content_length
+                        await asyncio.wait_for(inner_response_done.wait(), timeout=5.0)
+                        disconnected = True
+                        disconnect_event.set()
+                        return
+
+            await app_main.app(scope, receive, send)
+
+            assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive_disconnect())
+
+        assert inner_response_done.is_set()
+        assert disconnected is True
+        assert body_chunks_seen == 1
+        assert content_length is not None and content_length > 0
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert [e for e in events if e["outcome"] == "success"] == []
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "failure"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "stream_interrupted"
+        assert events[0]["details"]["compressed_bytes"] == content_length
+        assert events[0]["details"]["bytes_sent"] == 0
+        assert (
+            events[0]["details"]["bytes_sent"]
+            < events[0]["details"]["compressed_bytes"]
+        )
+
+    def test_uvicorn_http_1_1_downloads_keep_alive_and_close_audit_success(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+    ) -> None:
+        from rootcoz.main import app
+
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=0,
+                log_level="error",
+                lifespan="off",
+            )
+        )
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        downloaded_sizes: list[int] = []
+        try:
+            deadline = time.monotonic() + 5.0
+            while (
+                not server.started and thread.is_alive() and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert server.started, "uvicorn server failed to start"
+            port = server.servers[0].sockets[0].getsockname()[1]
+
+            with httpx.Client(
+                base_url=f"http://127.0.0.1:{port}", timeout=10.0
+            ) as client:
+                for expected_count, extra_headers in enumerate(
+                    ({}, {"Connection": "close"}), start=1
+                ):
+                    resp = client.get(
+                        "/api/admin/db-backup",
+                        headers={
+                            "Authorization": f"Bearer {_ADMIN_KEY}",
+                            **extra_headers,
+                        },
+                    )
+                    assert resp.status_code == 200
+                    body = resp.content
+                    assert len(body) > 0
+                    assert len(body) == int(resp.headers["content-length"])
+                    assert (
+                        hashlib.sha256(body).hexdigest()
+                        == resp.headers["x-backup-sha256"]
+                    )
+                    downloaded_sizes.append(len(body))
+                    # Wait for server-side post-EOF cleanup + audit to release the
+                    # single-flight backup slot before issuing the next keep-alive request.
+                    audit_deadline = time.monotonic() + 5.0
+                    while (
+                        len(_db_backup_audit_events()) < expected_count
+                        and time.monotonic() < audit_deadline
+                    ):
+                        time.sleep(0.01)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+        assert db_backup.try_acquire_backup_slot() is True
+        db_backup.release_backup_slot()
+
+        events = _db_backup_audit_events()
+        assert len(events) == 2
+        assert [
+            e for e in events if e["details"].get("reason") == "stream_interrupted"
+        ] == []
+        for event in events:
+            assert event["action"] == "admin.db_backup"
+            assert event["outcome"] == "success"
+            assert event["target_id"] == temp_db_path.name
+            assert (
+                event["details"]["bytes_sent"] == event["details"]["compressed_bytes"]
+            )
+            assert event["details"]["compressed_bytes"] in downloaded_sizes
+
+    def test_asgi_2_3_multi_chunk_disconnect_while_outer_send_blocked_and_inner_active(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rootcoz import main as app_main
+
+        staged_size = 512 * 1024
+        staged_artifacts: list[db_backup.DatabaseBackupArtifact] = []
+
+        def fake_create(
+            _db_path: Path,
+            *,
+            temp_root: Path | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> db_backup.DatabaseBackupArtifact:
+            artifact = _stage_fake_backup_artifact(
+                temp_root or db_backup.rootcoz_temp_base(), staged_size
+            )
+            staged_artifacts.append(artifact)
+            return artifact
+
+        monkeypatch.setattr(db_backup, "create_compressed_db_backup", fake_create)
+
+        inner_response_done = asyncio.Event()
+        real_cleanup_call = app_main._CleanupStreamingResponse.__call__
+
+        async def _observing_cleanup_call(
+            self: Any, scope: Any, receive: Any, send: Any
+        ) -> None:
+            try:
+                await real_cleanup_call(self, scope, receive, send)
+            finally:
+                inner_response_done.set()
+
+        monkeypatch.setattr(
+            app_main._CleanupStreamingResponse, "__call__", _observing_cleanup_call
+        )
+
+        body_chunks_seen = 0
+        inner_active_during_blocked_send = False
+
+        async def _drive_disconnect() -> None:
+            nonlocal body_chunks_seen, inner_active_during_blocked_send
+            disconnect_event = asyncio.Event()
+            chunk1_blocked = asyncio.Event()
+            unblock_send = asyncio.Event()
+            disconnected = False
+
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ],
+                spec_version="2.3",
+            )
+            receive = _make_asgi_receive(disconnect_event)
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal body_chunks_seen, disconnected
+                if disconnected:
+                    return
+                if message["type"] == "http.response.body":
+                    body_chunks_seen += 1
+                    assert message.get("more_body") is True
+                    chunk1_blocked.set()
+                    await unblock_send.wait()
+                    disconnected = True
+                    return
+
+            async def _trigger_disconnect() -> None:
+                nonlocal inner_active_during_blocked_send
+                await asyncio.wait_for(chunk1_blocked.wait(), timeout=5.0)
+                inner_active_during_blocked_send = not inner_response_done.is_set()
+                disconnect_event.set()
+                await asyncio.sleep(0)
+                unblock_send.set()
+
+            trigger_task = asyncio.create_task(_trigger_disconnect())
+            try:
+                await asyncio.wait_for(app_main.app(scope, receive, send), timeout=5.0)
+                await trigger_task
+            finally:
+                if not trigger_task.done():
+                    trigger_task.cancel()
+
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive_disconnect())
+
+        assert body_chunks_seen == 1
+        assert inner_active_during_blocked_send is True
+        assert inner_response_done.is_set()
+        assert len(staged_artifacts) == 1
+        assert not staged_artifacts[0].work_dir.exists()
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert [e for e in events if e["outcome"] == "success"] == []
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "failure"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "stream_interrupted"
+        assert events[0]["details"]["compressed_bytes"] == staged_size
+        assert (
+            events[0]["details"]["bytes_sent"]
+            < events[0]["details"]["compressed_bytes"]
+        )
+
+    def test_tracked_asgi_transport_observes_pre_eof_disconnect_before_final_frame(
+        self,
+    ) -> None:
+        from rootcoz.main import _TrackedASGITransport
+
+        async def _run() -> None:
+            disconnect_event = asyncio.Event()
+            receive = _make_asgi_receive(disconnect_event)
+            sent: list[dict[str, Any]] = []
+
+            async def downstream_send(message: dict[str, Any]) -> None:
+                sent.append(message)
+
+            async with _TrackedASGITransport(receive, downstream_send) as tracker:
+                await tracker.send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [(b"content-length", b"10")],
+                    }
+                )
+                # Let _read_loop drain the initial http.request and park on disconnect_event.
+                await asyncio.sleep(0)
+                assert tracker._disconnect_seen is False
+
+                # Fire disconnect right before the final frame (reader has not run yet).
+                disconnect_event.set()
+                assert tracker._disconnect_seen is False
+
+                await tracker.send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"0123456789",
+                        "more_body": False,
+                    }
+                )
+
+                assert tracker.disconnected_before_eof is True
+                assert tracker.delivery_complete is False
+                assert tracker.sent_final_frame is False
+                assert tracker.bytes_sent == 0
+
+            assert len(sent) == 2
+
+        asyncio.run(_run())
+
+    def test_tracked_asgi_transport_sticky_terminal_exc_fails_closed(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from rootcoz.main import _TrackedASGITransport
+
+        calls = 0
+
+        async def failing_receive() -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("boom")
+
+        async def downstream_send(message: dict[str, Any]) -> None:
+            pass
+
+        async def _run() -> None:
+            async with _TrackedASGITransport(
+                failing_receive, downstream_send
+            ) as tracker:
+                for _ in range(2):
+                    with pytest.raises(RuntimeError, match="^boom$"):
+                        await asyncio.wait_for(tracker.receive(), timeout=2.0)
+
+                assert tracker.disconnected_before_eof is True
+                assert tracker.delivery_complete is False
+
+        with capture_main_logs(caplog):
+            asyncio.run(_run())
+
+        assert calls == 1
+        assert "Database backup transport receive failed" in caplog.text
+
+    def test_tracked_asgi_transport_zero_content_length_requires_final_frame(
+        self,
+    ) -> None:
+        from rootcoz.main import _TrackedASGITransport
+
+        async def _run() -> None:
+            disconnect_event = asyncio.Event()
+            receive = _make_asgi_receive(disconnect_event)
+            sent: list[dict[str, Any]] = []
+
+            async def downstream_send(message: dict[str, Any]) -> None:
+                sent.append(message)
+
+            async with _TrackedASGITransport(receive, downstream_send) as tracker:
+                await tracker.send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [(b"content-length", b"0")],
+                    }
+                )
+                assert tracker.expected_content_length is None
+                assert tracker.delivery_complete is False
+
+                await tracker.send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"",
+                        "more_body": False,
+                    }
+                )
+                assert tracker.delivery_complete is True
+                assert tracker.disconnected_before_eof is False
+
+            assert len(sent) == 2
+
+        asyncio.run(_run())
+
+    def test_chunked_get_request_body_does_not_stall_mid_stream_disconnect(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rootcoz import main as app_main
+
+        staged_size = 200 * 1024
+        staged_artifacts: list[db_backup.DatabaseBackupArtifact] = []
+
+        def fake_create(
+            _db_path: Path,
+            *,
+            temp_root: Path | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> db_backup.DatabaseBackupArtifact:
+            artifact = _stage_fake_backup_artifact(
+                temp_root or db_backup.rootcoz_temp_base(), staged_size
+            )
+            staged_artifacts.append(artifact)
+            return artifact
+
+        monkeypatch.setattr(db_backup, "create_compressed_db_backup", fake_create)
+
+        request_frames = [
+            {"type": "http.request", "body": b"chunk-1", "more_body": True},
+            {"type": "http.request", "body": b"chunk-2", "more_body": True},
+            {"type": "http.request", "body": b"chunk-3", "more_body": True},
+            {"type": "http.request", "body": b"chunk-4", "more_body": False},
+        ]
+        request_frames_yielded = 0
+        disconnect_yielded = False
+
+        async def _drive_chunked_disconnect() -> None:
+            nonlocal request_frames_yielded, disconnect_yielded
+            disconnect_event = asyncio.Event()
+            frame_iter = iter(request_frames)
+            disconnected = False
+
+            async def receive() -> dict[str, Any]:
+                nonlocal request_frames_yielded, disconnect_yielded
+                frame = next(frame_iter, None)
+                if frame is not None:
+                    request_frames_yielded += 1
+                    return frame
+                await disconnect_event.wait()
+                disconnect_yielded = True
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal disconnected
+                if disconnected:
+                    return
+                if message["type"] == "http.response.body":
+                    assert message.get("more_body") is True
+                    disconnected = True
+                    disconnect_event.set()
+                    return
+
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                    (b"transfer-encoding", b"chunked"),
+                ],
+                spec_version="2.3",
+            )
+            await asyncio.wait_for(app_main.app(scope, receive, send), timeout=5.0)
+
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive_chunked_disconnect())
+
+        assert request_frames_yielded == 4
+        assert disconnect_yielded is True
+        assert len(staged_artifacts) == 1
+        assert not staged_artifacts[0].work_dir.exists()
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert [e for e in events if e["outcome"] == "success"] == []
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "failure"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "stream_interrupted"
+        assert (
+            events[0]["details"]["bytes_sent"]
+            < events[0]["details"]["compressed_bytes"]
+        )
+
+    def test_pre_auth_403_does_not_call_receive(
+        self,
+        api_client,
+    ) -> None:
+        from rootcoz.main import app
+
+        receive_calls = 0
+        status_code: int | None = None
+
+        async def _drive_unauth() -> None:
+            nonlocal receive_calls, status_code
+            scope = _make_db_backup_asgi_scope([(b"host", b"testserver")])
+
+            async def counting_receive() -> dict[str, Any]:
+                nonlocal receive_calls
+                receive_calls += 1
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+
+            await app(scope, counting_receive, send)
+
+        asyncio.run(_drive_unauth())
+
+        assert status_code == 403
+        assert receive_calls == 0

@@ -39,7 +39,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, Literal, NoReturn
+from typing import Annotated, Any, BinaryIO, Literal, NoReturn, Self
 from urllib.parse import quote as _urlquote
 from urllib.parse import urlparse
 
@@ -4515,10 +4515,16 @@ class _TrackedASGITransport:
     """Track ASGI response status, delivered bytes, final frame, and pre-EOF disconnect."""
 
     __slots__ = (
+        "_cond",
+        "_disconnect_seen",
+        "_messages",
+        "_reader_task",
         "_receive",
         "_send",
+        "_terminal_exc",
         "bytes_sent",
         "disconnected_before_eof",
+        "expected_content_length",
         "sent_final_frame",
         "status_code",
     )
@@ -4526,28 +4532,151 @@ class _TrackedASGITransport:
     def __init__(self, receive: Any, send: Any) -> None:
         self._receive = receive
         self._send = send
+        self._messages: deque[dict[str, Any]] = deque()
+        self._cond = asyncio.Condition()
+        self._reader_task: asyncio.Task[None] | None = None
+        self._disconnect_seen = False
+        self._terminal_exc: Exception | None = None
         self.status_code: int | None = None
+        self.expected_content_length: int | None = None
         self.bytes_sent = 0
         self.sent_final_frame = False
         self.disconnected_before_eof = False
 
+    @property
+    def delivery_complete(self) -> bool:
+        if self.disconnected_before_eof:
+            return False
+        if self.sent_final_frame:
+            return True
+        return (
+            self.expected_content_length is not None
+            and self.bytes_sent >= self.expected_content_length
+        )
+
+    def _ensure_reader(self) -> None:
+        if (
+            self._reader_task is None
+            and not self._disconnect_seen
+            and self._terminal_exc is None
+        ):
+            self._reader_task = asyncio.create_task(self._read_loop())
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
+        await self.aclose()
+
+    async def _read_loop(self) -> None:
+        try:
+            while True:
+                message = await self._receive()
+                if message.get("type") == "http.disconnect":
+                    async with self._cond:
+                        self._disconnect_seen = True
+                        if not self.delivery_complete:
+                            self.disconnected_before_eof = True
+                        self._cond.notify_all()
+                    return
+                async with self._cond:
+                    if self.status_code is None and len(self._messages) < 2:
+                        self._messages.append(message)
+                        self._cond.notify_all()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Database backup transport receive failed: %s", exc)
+            async with self._cond:
+                self._terminal_exc = exc
+                if not self.delivery_complete:
+                    self.disconnected_before_eof = True
+                self._cond.notify_all()
+            return
+
+    async def aclose(self) -> None:
+        task = self._reader_task
+        if task is None:
+            return
+        self._reader_task = None
+        if not task.done():
+            task.cancel()
+        with anyio.CancelScope(shield=True):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning(
+                    "Database backup transport reader close failed", exc_info=True
+                )
+
     async def receive(self) -> dict[str, Any]:
-        message = await self._receive()
-        if message.get("type") == "http.disconnect" and not self.sent_final_frame:
-            self.disconnected_before_eof = True
-        return message
+        self._ensure_reader()
+        async with self._cond:
+            while (
+                not self._messages
+                and not self._disconnect_seen
+                and self._terminal_exc is None
+            ):
+                await self._cond.wait()
+            if self._messages:
+                return self._messages.popleft()
+            if self._terminal_exc is not None:
+                raise self._terminal_exc
+            return {"type": "http.disconnect"}
 
     async def send(self, message: dict[str, Any]) -> None:
-        await self._send(message)
         msg_type = message.get("type")
         if msg_type == "http.response.start":
             self.status_code = message.get("status")
-        elif msg_type == "http.response.body" and not self.disconnected_before_eof:
+            for raw_name, raw_value in message.get("headers") or ():
+                if raw_name.lower() == b"content-length":
+                    try:
+                        parsed_length = int(raw_value.decode("ascii").strip())
+                    except UnicodeDecodeError, ValueError:
+                        break
+                    if parsed_length > 0:
+                        self.expected_content_length = parsed_length
+                    break
+            if self.status_code == 200:
+                self._ensure_reader()
+            await self._send(message)
+            return
+        if msg_type == "http.response.body":
+            more_body = bool(message.get("more_body", False))
             body = message.get("body", b"")
-            if body:
-                self.bytes_sent += len(body)
-            if not message.get("more_body", False):
-                self.sent_final_frame = True
+            if (
+                not more_body
+                and self._reader_task is not None
+                and not self._disconnect_seen
+                and not self.delivery_complete
+            ):
+                # Observe any pre-EOF disconnect queued right before the final
+                # frame before Uvicorn marks the response complete.
+                await asyncio.sleep(0)
+            await self._send(message)
+            if (
+                more_body
+                and self._reader_task is not None
+                and not self._disconnect_seen
+                and not self.delivery_complete
+            ):
+                # Yield so an ASGI 2.3 silent-drop disconnect during a blocked
+                # write is observed before accounting for this frame.
+                await asyncio.sleep(0)
+            if self._disconnect_seen and not self.delivery_complete:
+                self.disconnected_before_eof = True
+            if not self.disconnected_before_eof:
+                if body:
+                    self.bytes_sent += len(body)
+                if not more_body:
+                    self.sent_final_frame = True
+            return
+        await self._send(message)
 
 
 async def _run_db_backup_stream_audit(
@@ -4567,7 +4696,7 @@ async def _run_db_backup_stream_audit(
                 stream_succeeded
                 and not tracker.disconnected_before_eof
                 and tracker.status_code == 200,
-                tracker.sent_final_frame,
+                tracker.delivery_complete,
                 tracker.bytes_sent,
             )
         except asyncio.CancelledError:
@@ -4579,11 +4708,21 @@ async def _run_db_backup_stream_audit(
 
 
 def _request_app_path(scope: dict[str, Any]) -> str:
-    """Return the ASGI request path with any configured ``root_path`` stripped."""
+    """Return the ASGI request path with any configured ``root_path`` stripped.
+
+    Mirrors ``starlette._utils.get_route_path`` (preserving any trailing slash
+    on ``root_path``) so middleware path checks agree with Starlette routing,
+    except an exact ``path == root_path`` match is normalized to ``"/"``
+    (unlike ``starlette._utils.get_route_path``, which returns ``""``).
+    """
     path = str(scope.get("path") or "")
-    root_path = str(scope.get("root_path") or "").rstrip("/")
-    if root_path and (path == root_path or path.startswith(root_path + "/")):
-        return path[len(root_path) :] or "/"
+    root_path = str(scope.get("root_path") or "")
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return "/"
+    if path[len(root_path)] == "/":
+        return path[len(root_path) :]
     return path
 
 
@@ -4593,14 +4732,16 @@ class _GZipMiddleware(GZipMiddleware):
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if (
             scope.get("type") == "http"
+            and scope.get("method") == "GET"
             and _request_app_path(scope) == "/api/admin/db-backup"
         ):
             tracker = _TrackedASGITransport(receive, send)
             stream_succeeded = False
             scope[_DB_BACKUP_STREAM_AUDIT_OWNED_KEY] = True
             try:
-                await self.app(scope, tracker.receive, tracker.send)
-                stream_succeeded = True
+                async with tracker:
+                    await self.app(scope, tracker.receive, tracker.send)
+                    stream_succeeded = True
             finally:
                 scope.pop(_DB_BACKUP_STREAM_AUDIT_OWNED_KEY, None)
                 await _run_db_backup_stream_audit(scope, tracker, stream_succeeded)
@@ -17433,12 +17574,15 @@ class _CleanupStreamingResponse(StreamingResponse):
         tracker = _TrackedASGITransport(receive, send) if track_locally else None
         stream_succeeded = False
         try:
-            await super().__call__(
-                scope,
-                tracker.receive if tracker is not None else receive,
-                tracker.send if tracker is not None else send,
-            )
-            stream_succeeded = True
+            async with contextlib.AsyncExitStack() as stack:
+                if tracker is not None:
+                    await stack.enter_async_context(tracker)
+                await super().__call__(
+                    scope,
+                    tracker.receive if tracker is not None else receive,
+                    tracker.send if tracker is not None else send,
+                )
+                stream_succeeded = True
         finally:
             await _run_shielded_off_loop_cleanup(
                 self._on_cleanup, "Streaming response cleanup"
@@ -17744,8 +17888,10 @@ async def download_database_backup(request: Request) -> Response:
                             exc_info=True,
                         )
 
-        # Guarded so both generator finally and response __call__ finally can run
-        # safely without ever releasing a subsequent request's slot.
+        # Guarded so cleanup_once() is idempotent and never releases a
+        # subsequent request's slot; stream_and_cleanup closes only the file
+        # handle so the trailing more_body=False frame is not blocked behind
+        # staging directory removal.
         cleanup_lock = threading.Lock()
         cleaned_up = False
         io_lock = threading.Lock()
@@ -17764,7 +17910,7 @@ async def download_database_backup(request: Request) -> Response:
                 finally:
                     db_backup.release_backup_slot()
 
-        def _close_and_cleanup() -> None:
+        def _close_file_handle() -> None:
             nonlocal closed, fh
             with io_lock:
                 closed = True
@@ -17773,6 +17919,9 @@ async def download_database_backup(request: Request) -> Response:
                 if handle is not None:
                     with contextlib.suppress(OSError, ValueError):
                         handle.close()
+
+        def _close_and_cleanup() -> None:
+            _close_file_handle()
             cleanup_once()
 
         # Sync generator: Starlette iterates sync generators in its threadpool,
@@ -17793,7 +17942,7 @@ async def download_database_backup(request: Request) -> Response:
                         return
                     yield chunk
             finally:
-                _close_and_cleanup()
+                _close_file_handle()
 
         async def _audit_stream_outcome(
             stream_succeeded: bool, sent_final_frame: bool, bytes_sent: int

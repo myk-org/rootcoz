@@ -950,3 +950,68 @@ def test_legacy_http_tools_dump_cleanup_unlinks_regular_files_only(tmp_path) -> 
     assert secret_target.read_text(encoding="utf-8") == "keep"
     assert dir_dump.is_dir()
     assert real_dump.exists()
+
+
+def test_clear_dir_fd_skips_top_level_only_and_handles_emfile(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """``clear_dir_fd`` skips ``skip_names`` at top level only, keeps ``dir_fd`` open, and survives ``EMFILE``."""
+    from rootcoz.temp_paths import clear_dir_fd
+
+    root = tmp_path / "staging"
+    nested = root / "sub" / "deep"
+    nested.mkdir(parents=True)
+    (root / ".lock").write_bytes(b"keep-top")
+    (nested / ".lock").write_bytes(b"remove-nested")
+    (nested / "payload.bin").write_bytes(b"x" * 10)
+    emfile_dir = root / "fd-exhausted"
+    emfile_dir.mkdir()
+    (emfile_dir / "file.txt").write_bytes(b"y")
+
+    real_open = os.open
+
+    def fail_emfile(name, flags, *args, **kwargs):
+        if os.fspath(name) == emfile_dir.name:
+            raise OSError(errno.EMFILE, "Too many open files", str(name))
+        return real_open(name, flags, *args, **kwargs)
+
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(os, "open", fail_emfile)
+        result = clear_dir_fd(dir_fd, root, skip_names=(".lock",))
+        monkeypatch.undo()
+
+        # Caller-owned dir_fd must remain open.
+        assert os.fstat(dir_fd).st_ino == root.stat().st_ino
+    finally:
+        os.close(dir_fd)
+
+    assert (root / ".lock").read_bytes() == b"keep-top"
+    assert not (root / "sub").exists()
+    assert emfile_dir.is_dir()
+    assert result.nbytes == len(b"remove-nested") + 10
+    assert result.entries == 4  # nested/.lock, payload.bin, deep, sub
+    assert result.failed == 1
+    assert f"errno={errno.EMFILE}" in caplog.text
+    assert "1 directory not descended" in caplog.text
+
+
+def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, monkeypatch, caplog) -> None:
+    """``_walk_clear_dir_fd`` caps open directory FD nesting at ``_MAX_WALK_FD_DEPTH``."""
+    from rootcoz import temp_paths
+
+    root = tmp_path / "deep-root"
+    deep_file = root / "a" / "b" / "c" / "file.txt"
+    deep_file.parent.mkdir(parents=True)
+    deep_file.write_text("payload", encoding="utf-8")
+
+    monkeypatch.setattr(temp_paths, "_MAX_WALK_FD_DEPTH", 2)
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        result = temp_paths.clear_dir_fd(dir_fd, root)
+    finally:
+        os.close(dir_fd)
+
+    assert result.failed > 0
+    assert "directory not descended" in caplog.text
+    assert deep_file.exists()

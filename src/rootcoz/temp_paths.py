@@ -8,6 +8,7 @@ blocks, so a delete inline there stalls the probes (#402).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import errno
 import hashlib
@@ -18,9 +19,10 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -232,13 +234,18 @@ def _unlink_regular_in_dir(dir_fd: int, name: str) -> bool:
     return True
 
 
+DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
 def purge_legacy_http_tools_dumps(directory: Path) -> int:
     """Safely unlink all regular ``.*.rootcoz-http-tools.json`` files directly under *directory*."""
     try:
-        dir_fd = os.open(
-            directory,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        )
+        dir_fd = os.open(directory, DIR_OPEN_FLAGS)
     except FileNotFoundError:
         return 0
     except OSError as exc:
@@ -366,6 +373,194 @@ def _collapse_ancestors(paths: set[str]) -> list[str]:
     return kept
 
 
+_MAX_WALK_FD_DEPTH = 128
+
+
+@dataclass(slots=True)
+class _WalkFrame:
+    fd: int
+    display: str
+    children: Iterator[str]
+    name_in_parent: str | None
+    parent_fd: int | None
+
+
+def _record_delete_error(
+    failures: dict[int, tuple[set[str], str]], path: str, exc: OSError
+) -> None:
+    code = exc.errno or 0
+    if code == errno.ENOENT:
+        # Gone between our ``scandir`` and our ``unlink`` — a live agent
+        # deleting in its own workspace, or a second delete. Nothing is left
+        # to delete, so this is not a path the reaper failed on.
+        return
+    # The OS reason, not ``exc.strerror``: the raiser may have replaced it.
+    reason = os.strerror(code) if code else exc.strerror or type(exc).__name__
+    # Recorded as it arrives; ancestors are collapsed once, at report time.
+    failures.setdefault(code, (set(), reason))[0].add(path)
+
+
+def _finalize_delete_result(
+    size: int,
+    entries: int,
+    failures: dict[int, tuple[set[str], str]],
+    not_descended: int,
+) -> DeleteResult:
+    failed = 0
+    if failures:
+        # Formatted inline, not %-args: the values belong in the line an operator
+        # greps, and a template with them as args reads worse.
+        parts: list[str] = []
+        for code, (paths, reason) in sorted(failures.items()):
+            # Only ENOTEMPTY nests: an ancestor above a surviving entry repeats it.
+            kept = (
+                _collapse_ancestors(paths) if code == errno.ENOTEMPTY else list(paths)
+            )
+            failed += len(kept)
+            parts.append(f"errno={code} {reason}: {len(kept)} e.g. {kept[0]}")
+        detail = ", ".join(parts)
+        # A directory we could not open reads as one path otherwise, hiding the
+        # thousands of entries behind it: name that gap separately.
+        skipped = (
+            f"; {not_descended} "
+            f"director{'y' if not_descended == 1 else 'ies'} not descended"
+            if not_descended
+            else ""
+        )
+        logger.warning(f"cleanup: {failed} paths not deleted ({detail}){skipped}")
+    return DeleteResult(size, entries, failed)
+
+
+def _walk_clear_dir_fd(
+    dir_fd: int,
+    display: str,
+    skip_names: frozenset[str],
+    failures: dict[int, tuple[set[str], str]],
+) -> tuple[int, int, int, bool]:
+    """Iteratively remove entries inside *dir_fd* without closing *dir_fd*.
+
+    Returns ``(size, entries, not_descended, top_scanned)``. *skip_names* is
+    applied at the top-level *dir_fd* only, never inside subdirectories.
+    """
+    try:
+        with os.scandir(dir_fd) as it:
+            top_children = [entry.name for entry in it if entry.name not in skip_names]
+    except OSError as exc:
+        _record_delete_error(failures, display, exc)
+        return (0, 0, 1, False)
+
+    size = 0
+    entries = 0
+    not_descended = 0
+    stack: list[_WalkFrame] = [
+        _WalkFrame(
+            fd=dir_fd,
+            display=display,
+            children=iter(top_children),
+            name_in_parent=None,
+            parent_fd=None,
+        )
+    ]
+    try:
+        while stack:
+            frame = stack[-1]
+            child = next(frame.children, None)
+            if child is None:
+                stack.pop()
+                if frame.parent_fd is not None and frame.name_in_parent is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(frame.fd)
+                    try:
+                        os.rmdir(frame.name_in_parent, dir_fd=frame.parent_fd)
+                    except OSError as exc:
+                        _record_delete_error(failures, frame.display, exc)
+                    else:
+                        entries += 1
+                continue
+
+            child_display = os.path.join(frame.display, child)
+            try:
+                st = os.stat(child, dir_fd=frame.fd, follow_symlinks=False)
+            except OSError as exc:
+                _record_delete_error(failures, child_display, exc)
+                continue
+
+            if not stat.S_ISDIR(st.st_mode):
+                try:
+                    os.unlink(child, dir_fd=frame.fd)
+                except OSError as exc:
+                    _record_delete_error(failures, child_display, exc)
+                    continue
+                size += st.st_size
+                entries += 1
+                continue
+
+            if len(stack) >= _MAX_WALK_FD_DEPTH:
+                _record_delete_error(
+                    failures,
+                    child_display,
+                    OSError(errno.EMFILE, "directory walk FD depth limit exceeded"),
+                )
+                not_descended += 1
+                continue
+
+            try:
+                sub_fd = os.open(child, DIR_OPEN_FLAGS, dir_fd=frame.fd)
+            except OSError as exc:
+                _record_delete_error(failures, child_display, exc)
+                not_descended += 1
+                continue
+
+            try:
+                with os.scandir(sub_fd) as it:
+                    sub_children = [entry.name for entry in it]
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.close(sub_fd)
+                _record_delete_error(failures, child_display, exc)
+                not_descended += 1
+                continue
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(sub_fd)
+                raise
+
+            stack.append(
+                _WalkFrame(
+                    fd=sub_fd,
+                    display=child_display,
+                    children=iter(sub_children),
+                    name_in_parent=child,
+                    parent_fd=frame.fd,
+                )
+            )
+    finally:
+        for leftover in stack:
+            if leftover.parent_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(leftover.fd)
+    return (size, entries, not_descended, True)
+
+
+def clear_dir_fd(
+    dir_fd: int,
+    label: Path,
+    *,
+    skip_names: Collection[str] = (),
+) -> DeleteResult:
+    """Iteratively remove entries inside an already-open *dir_fd* without following symlinks.
+
+    Caller retains ownership of *dir_fd* (it is not closed). Entries whose names
+    appear in *skip_names* are skipped at the top level of *dir_fd* only.
+    Uses the same failure-aggregation and warning semantics as :func:`delete_tree`.
+    """
+    failures: dict[int, tuple[set[str], str]] = {}
+    size, entries, not_descended, _ = _walk_clear_dir_fd(
+        dir_fd, os.fspath(label), frozenset(skip_names), failures
+    )
+    return _finalize_delete_result(size, entries, failures, not_descended)
+
+
 def delete_tree(path: Path) -> DeleteResult:
     """Delete ``path`` in one post-order walk; return what went and what did not.
 
@@ -406,98 +601,39 @@ def delete_tree(path: Path) -> DeleteResult:
     top = os.fspath(path)
     if not os.path.lexists(top):
         return DeleteResult(0, 0)
-    size = 0
-    entries = 0
-    # errno -> (distinct paths that failed, strerror); insertion order gives the example
     failures: dict[int, tuple[set[str], str]] = {}
-    # Directories whose contents were never walked, so their entry count is unknown.
-    not_descended = 0
-
-    def record(p: str, exc: OSError) -> None:
-        code = exc.errno or 0
-        if code == errno.ENOENT:
-            # Gone between our ``scandir`` and our ``unlink`` — a live agent
-            # deleting in its own workspace, or a second delete. Nothing is left
-            # to delete, so this is not a path the reaper failed on.
-            return
-        # The OS reason, not ``exc.strerror``: the raiser may have replaced it.
-        reason = os.strerror(code) if code else exc.strerror or type(exc).__name__
-        # Recorded as it arrives; ancestors are collapsed once, at report time.
-        failures.setdefault(code, (set(), reason))[0].add(p)
-
-    def remove(name: str, parent_fd: int | None, display: str) -> None:
-        """Remove ``name`` from ``parent_fd`` (``None``: the absolute root path)."""
-        nonlocal size, entries, not_descended
-        dfd = {} if parent_fd is None else {"dir_fd": parent_fd}
+    try:
+        st = os.stat(top, follow_symlinks=False)
+    except OSError as exc:
+        _record_delete_error(failures, top, exc)
+        return _finalize_delete_result(0, 0, failures, 0)
+    if not stat.S_ISDIR(st.st_mode):
         try:
-            st = os.stat(name, follow_symlinks=False, **dfd)
+            os.unlink(top)
         except OSError as exc:
-            record(display, exc)
-            return
-        if not stat.S_ISDIR(st.st_mode):
-            try:
-                os.unlink(name, **dfd)
-            except OSError as exc:
-                record(display, exc)
-                return
-            size += st.st_size
-            entries += 1
-            return
-        try:
-            fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                **dfd,
-            )
-        except OSError as exc:
-            record(display, exc)
-            not_descended += 1
-            return
-        try:
-            try:
-                with os.scandir(fd) as it:
-                    children = [entry.name for entry in it]
-            except OSError as exc:
-                # Scanning failed on an opened directory: record it and let the
-                # parent's loop carry on, instead of unwinding the whole walk.
-                record(display, exc)
-                not_descended += 1
-                return
-            for child in children:
-                remove(child, fd, os.path.join(display, child))
-        finally:
-            os.close(fd)
-        try:
-            os.rmdir(name, **dfd)
-        except OSError as exc:
-            record(display, exc)
-            return
-        entries += 1
-
-    remove(top, None, top)
-    failed = 0
-    if failures:
-        # Formatted inline, not %-args: the values belong in the line an operator
-        # greps, and a template with them as args reads worse.
-        parts: list[str] = []
-        for code, (paths, reason) in sorted(failures.items()):
-            # Only ENOTEMPTY nests: an ancestor above a surviving entry repeats it.
-            kept = (
-                _collapse_ancestors(paths) if code == errno.ENOTEMPTY else list(paths)
-            )
-            failed += len(kept)
-            parts.append(f"errno={code} {reason}: {len(kept)} e.g. {kept[0]}")
-        detail = ", ".join(parts)
-        # A directory we could not open reads as one path otherwise, hiding the
-        # thousands of entries behind it: name that gap separately.
-        skipped = (
-            f"; {not_descended} "
-            f"director{'y' if not_descended == 1 else 'ies'} not descended"
-            if not_descended
-            else ""
+            _record_delete_error(failures, top, exc)
+            return _finalize_delete_result(0, 0, failures, 0)
+        return DeleteResult(st.st_size, 1, 0)
+    try:
+        fd = os.open(top, DIR_OPEN_FLAGS)
+    except OSError as exc:
+        _record_delete_error(failures, top, exc)
+        return _finalize_delete_result(0, 0, failures, 1)
+    try:
+        size, entries, not_descended, top_scanned = _walk_clear_dir_fd(
+            fd, top, frozenset(), failures
         )
-        logger.warning(f"cleanup: {failed} paths not deleted ({detail}){skipped}")
-    return DeleteResult(size, entries, failed)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    if top_scanned:
+        try:
+            os.rmdir(top)
+        except OSError as exc:
+            _record_delete_error(failures, top, exc)
+        else:
+            entries += 1
+    return _finalize_delete_result(size, entries, failures, not_descended)
 
 
 def _workspace_lock_path(workspace: Path) -> Path:
