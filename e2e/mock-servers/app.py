@@ -32,6 +32,7 @@ import secrets
 import shutil
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Coroutine
 from email.parser import BytesParser
 from email.policy import HTTP as EMAIL_HTTP_POLICY
@@ -102,8 +103,8 @@ for (_job, _number), _sample in BUILDS.items():
             f"{_sample}/build.json names #{_captured}, route says #{_number}"
         )
 
-# In-memory namespace state: cleared on container restart or POST /__meta/reset.
-_NAMESPACES: dict[str, dict[str, Any]] = {}
+# In-memory namespace state (LRU-ordered): cleared on container restart or POST /__meta/reset.
+_NAMESPACES: OrderedDict[str, dict[str, Any]] = OrderedDict()
 MAX_SMTP_EMAILS = 200
 _SMTP_EMAILS: list[dict[str, Any]] = []
 
@@ -151,19 +152,34 @@ def _new_ns_state() -> dict[str, Any]:
     }
 
 
-def _ensure_ns(ns: str) -> dict[str, Any]:
-    """Return namespace state, creating it (and evicting oldest past cap) if absent."""
-    _check_ns(ns)
+def _touch_ns(ns: str | None) -> dict[str, Any] | None:
+    """Return namespace state if present and refresh its LRU recency."""
+    if not ns:
+        return None
     state = _NAMESPACES.get(ns)
+    if state is not None:
+        _NAMESPACES.move_to_end(ns)
+    return state
+
+
+def _evict_lru_namespaces(keep: str) -> None:
+    """Evict least-recently-used namespaces beyond MAX_NAMESPACES, preserving ``keep``."""
+    while len(_NAMESPACES) > MAX_NAMESPACES:
+        evicted = next(iter(_NAMESPACES))
+        if evicted == keep:
+            break
+        _NAMESPACES.pop(evicted, None)
+        LOG.info("evicted LRU namespace %s (cap=%d)", evicted, MAX_NAMESPACES)
+
+
+def _ensure_ns(ns: str) -> dict[str, Any]:
+    """Return namespace state, creating it (and evicting LRU past cap) if absent."""
+    _check_ns(ns)
+    state = _touch_ns(ns)
     if state is None:
         state = _new_ns_state()
         _NAMESPACES[ns] = state
-        while len(_NAMESPACES) > MAX_NAMESPACES:
-            evicted = next(iter(_NAMESPACES))
-            if evicted == ns:
-                break
-            _NAMESPACES.pop(evicted, None)
-            LOG.info("evicted oldest namespace %s (cap=%d)", evicted, MAX_NAMESPACES)
+        _evict_lru_namespaces(ns)
     return state
 
 
@@ -188,7 +204,7 @@ def _check_ns(ns: str) -> str:
 
 def _existing(ns: str) -> dict[str, Any]:
     _check_ns(ns)
-    state = _NAMESPACES.get(ns)
+    state = _touch_ns(ns)
     if state is None:
         raise HTTPException(status_code=404, detail=f"unknown namespace: {ns}")
     return state
@@ -247,7 +263,7 @@ def _run_namespace(request: Request) -> str:
 def _consume_fail(
     ns: str | None, route: str, kind: str = ""
 ) -> tuple[str, str, dict[str, Any]] | None:
-    state = (_NAMESPACES.get(ns) if ns else None) or {}
+    state = _touch_ns(ns) or {}
     fails = state.get("fails") or {}
     matched = route if fails.get(route) else (kind if kind and fails.get(kind) else "")
     if not matched:
@@ -308,7 +324,7 @@ def _record(
     payload: bytes | None = None,
     extra: dict[str, Any] | None = None,
 ) -> None:
-    state = (_NAMESPACES.get(ns) if ns else None) or None
+    state = _touch_ns(ns)
     if state is None:
         return
     entry: dict[str, Any] = {"route": route}
@@ -521,7 +537,7 @@ async def path_ns(request: Request) -> str | None:
 
 
 def _reserve(ns: str | None, bucket: str, count: int) -> None:
-    state = (_NAMESPACES.get(ns) if ns else None) or None
+    state = _touch_ns(ns)
     if state is None:
         return
     objects = state["objects"]
@@ -630,8 +646,18 @@ async def gcs_object(
     _record(effective_ns, f"/{real_bucket}/{obj}")
     _apply_fail(effective_ns, "/gcs/object")
     path = _gcs_file(real_bucket, obj)
+    content = path.read_bytes()
+    if (
+        bucket != real_bucket
+        and path.suffix == ".txt"
+        and obj.startswith("pr-logs/directory/")
+    ):
+        text = content.decode("utf-8").replace(
+            f"gs://{real_bucket}/", f"gs://{bucket}/"
+        )
+        content = text.encode("utf-8")
     return Response(
-        content=path.read_bytes(),
+        content=content,
         media_type=MEDIA_TYPES.get(path.suffix, "application/octet-stream"),
     )
 
@@ -1428,7 +1454,13 @@ def _sidecar_publish(ns: str, session_id: str, event: dict[str, Any] | None) -> 
         q.put_nowait(event)
 
 
-async def _sidecar_answer(ns: str, route: str, request: Request) -> Any:
+async def _sidecar_answer(
+    ns: str,
+    route: str,
+    request: Request,
+    *,
+    abort_event: asyncio.Event | None = None,
+) -> Any:
     state = _existing(ns)
     _record(ns, f"sidecar:{route}", request)
     consumed = _consume_fail(ns, route)
@@ -1450,7 +1482,13 @@ async def _sidecar_answer(ns: str, route: str, request: Request) -> Any:
             delay,
             mode,
         )
-        await asyncio.sleep(delay)
+        if abort_event is not None:
+            try:
+                await asyncio.wait_for(abort_event.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(delay)
     status = int(mode) if str(mode).isdigit() else 500
     if status == 200:
         return None
@@ -1508,11 +1546,8 @@ async def sidecar_provider_status(
         "registered": True,
         "supportsSessionApiKey": bool(entry.get("supportsSessionApiKey", False)),
         "modelCount": count,
-        "authStatus": {"configured": True, "source": "mock"},
-        "authCheck": {
-            "status": "ok",
-            "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        },
+        "authStatus": {"configured": True},
+        "authCheck": {"type": "api_key"},
     }
 
 
@@ -1539,6 +1574,13 @@ async def sidecar_models_for_api_key(ns: str, request: Request) -> Any:
         raise HTTPException(status_code=400, detail="provider is required")
     if not api_key:
         raise HTTPException(status_code=400, detail="api_key is required")
+    providers = _fixture_json("sidecar", "providers.json")["providers"]
+    entry = next((p for p in providers if p.get("provider") == provider), None)
+    if entry is None or not entry.get("supportsSessionApiKey", False):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Provider {provider!r} does not support session API keys",
+        )
     models = [
         {
             "id": m["id"],
@@ -1563,7 +1605,7 @@ async def sidecar_get_recording(ns: str, request: Request) -> dict[str, Any]:
     _check_ns(ns)
     _record(ns, "sidecar:/sidecar/transcripts-recording", request)
     _apply_fail(ns, "/sidecar/transcripts-recording")
-    state = _NAMESPACES.get(ns) or {}
+    state = _touch_ns(ns) or {}
     rec = (state.get("objects") or {}).get("sidecar:recording")
     if isinstance(rec, dict):
         return dict(rec)
@@ -1623,23 +1665,28 @@ async def sidecar_create_session(ns: str, request: Request) -> Any:
         "provider": body["provider"].strip(),
         "model": body["model"].strip(),
         "messages": [],
+        "abort_event": asyncio.Event(),
     }
     return JSONResponse({"session_id": session_id}, status_code=201)
 
 
-@sidecar.get("/{ns}/sessions/{session_id}")
-async def sidecar_get_session(ns: str, session_id: str) -> dict[str, Any]:
-    session = _require_sidecar_session(ns, session_id)
-    return {"session_id": session_id, "messages": list(session["messages"])}
-
-
 @sidecar.delete("/{ns}/sessions/{session_id}")
 async def sidecar_delete_session(ns: str, session_id: str) -> dict[str, Any]:
-    _require_sidecar_session(ns, session_id)
-    _sidecar_sessions(ns).pop(session_id, None)
-    _sidecar_publish(ns, session_id, None)
-    _sidecar_subscribers(ns).pop(session_id, None)
-    return {"deleted": True}
+    state = _existing(ns)
+    existed = _sidecar_sessions(ns).pop(session_id, None) is not None
+    if existed:
+        _sidecar_publish(ns, session_id, None)
+        _sidecar_subscribers(ns).pop(session_id, None)
+        aborted = state["objects"].get("sidecar:aborted")
+        if isinstance(aborted, set):
+            aborted.discard(session_id)
+    LOG.info(
+        "namespace %s: sidecar session deleted session_id=%s existed=%s",
+        ns,
+        session_id,
+        existed,
+    )
+    return {"deleted": True, "existed": existed}
 
 
 @sidecar.get("/{ns}/sessions/{session_id}/events")
@@ -1683,11 +1730,14 @@ async def sidecar_session_events(
 async def sidecar_abort_session(
     ns: str, session_id: str, request: Request
 ) -> dict[str, Any]:
-    _require_sidecar_session(ns, session_id)
+    session = _require_sidecar_session(ns, session_id)
     state = _existing(ns)
     _record(ns, "sidecar:/sidecar/abort", request)
     _apply_fail(ns, "/sidecar/abort", "abort")
     state["objects"].setdefault("sidecar:aborted", set()).add(session_id)
+    abort_event = session.get("abort_event")
+    if isinstance(abort_event, asyncio.Event):
+        abort_event.set()
     LOG.info("namespace %s: sidecar session aborted session_id=%s", ns, session_id)
     return {"aborted": True, "session_id": session_id}
 
@@ -1695,13 +1745,41 @@ async def sidecar_abort_session(
 @sidecar.post("/{ns}/sessions/{session_id}/prompt")
 async def sidecar_prompt(ns: str, session_id: str, request: Request) -> Any:
     session = _require_sidecar_session(ns, session_id)
-    answer = await _sidecar_answer(ns, "prompt", request)
+    abort_event = session.get("abort_event")
+    answer = await _sidecar_answer(
+        ns,
+        "prompt",
+        request,
+        abort_event=abort_event if isinstance(abort_event, asyncio.Event) else None,
+    )
     if answer is not None:
         return answer
+    state = _existing(ns)
+    aborted_set = state["objects"].get("sidecar:aborted")
+    was_aborted = isinstance(aborted_set, set) and session_id in aborted_set
+    if was_aborted:
+        aborted_set.discard(session_id)
+    if isinstance(abort_event, asyncio.Event):
+        abort_event.clear()
+
     session["turn"] += 1
     turn_id: int = session["turn"]
-    text = "OK"
     _sidecar_publish(ns, session_id, {"type": "turn_start", "turnId": turn_id})
+    if was_aborted:
+        _sidecar_publish(
+            ns,
+            session_id,
+            {"type": "turn_end", "turnId": turn_id, "text": "", "aborted": True},
+        )
+        LOG.info(
+            "namespace %s: sidecar prompt aborted session_id=%s turn=%d",
+            ns,
+            session_id,
+            turn_id,
+        )
+        return {"text": "", "usage": {}, "turnId": turn_id, "aborted": True}
+
+    text = "OK"
     chunks = [text[:1], text[1:]] if len(text) > 1 else [text]
     for delta in chunks:
         _sidecar_publish(
@@ -1714,7 +1792,7 @@ async def sidecar_prompt(ns: str, session_id: str, request: Request) -> Any:
         session_id,
         {"type": "turn_end", "turnId": turn_id, "text": text, "aborted": False},
     )
-    return {"text": text, "usage": {}, "turnId": turn_id}
+    return {"text": text, "usage": {}, "turnId": turn_id, "aborted": False}
 
 
 # ---------------------------------------------------------------------------
@@ -1749,7 +1827,7 @@ async def gw_config(
 
 
 def _gw_all_waivers(ns: str) -> list[dict[str, Any]]:
-    state = _NAMESPACES.get(ns)
+    state = _touch_ns(ns)
     created = list(reversed(state["objects"].get("waivers", []))) if state else []
     return created + list(GW_WAIVERS)
 
@@ -3160,12 +3238,8 @@ async def reset(ns: str = "") -> dict[str, Any]:
     _check_ns(ns)
     created = ns not in _NAMESPACES
     _NAMESPACES[ns] = _new_ns_state()
-    while len(_NAMESPACES) > MAX_NAMESPACES:
-        evicted = next(iter(_NAMESPACES))
-        if evicted == ns:
-            break
-        _NAMESPACES.pop(evicted, None)
-        LOG.info("evicted oldest namespace %s (cap=%d)", evicted, MAX_NAMESPACES)
+    _NAMESPACES.move_to_end(ns)
+    _evict_lru_namespaces(ns)
     before = len(_SMTP_EMAILS)
     _SMTP_EMAILS[:] = [e for e in _SMTP_EMAILS if not _email_mentions_ns(e, ns)]
     cleared = before - len(_SMTP_EMAILS)

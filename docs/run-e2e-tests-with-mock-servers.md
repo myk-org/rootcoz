@@ -31,11 +31,11 @@ Bring up the whole stack for the current git worktree:
 ./e2e/run.sh up --detach
 ```
 
-This starts (or reuses) the shared `rootcoz-mock-servers` container and an isolated RootCoz container named after the worktree directory and path hash (`rootcoz-e2e-<worktree>-<hash>`), then resets that run's mock-server namespace and prints the loopback-bound UI, API, and sidecar URLs.
+This starts (or reuses) the shared `rootcoz-mock-servers` container and an isolated RootCoz container named after the worktree directory and path hash (`rootcoz-e2e-<worktree>-<hash>`), then resets that run's mock-server namespace and prints the loopback-bound UI/API URL.
 
 No manual preparation is required and nothing is written into your working tree:
 - The database lives in the per-project named Docker volume `e2e-data`; `src/` is mounted read-only and the built React UI is served directly from the image on `:8000` (zero writes into the checkout).
-- Free host ports (bound to `127.0.0.1`), an ephemeral `E2E_ADMIN_KEY`, and a Fernet `ROOTCOZ_ENCRYPTION_KEY` are generated per worktree and stored in `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (mode 600). The admin key is never printed — read it from that file when a script needs it.
+- A free host port (bound to `127.0.0.1`), an ephemeral `E2E_ADMIN_KEY`, and a Fernet `ROOTCOZ_ENCRYPTION_KEY` are generated per worktree and stored in `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (mode 600). The admin key is never printed — read it from that file when a script needs it.
 - Demo metadata rules are mounted read-only from `e2e/metadata-rules.yaml`, and Jenkins/Prow/Report Portal point at the mock servers by default (override with `--env-file <file>` or in Server Settings).
 
 Lifecycle and verification:

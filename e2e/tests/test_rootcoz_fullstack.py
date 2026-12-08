@@ -6,7 +6,6 @@ booting the stack with ``./e2e/run.sh up --detach [--with-github]``.
 Reads connection details from environment variables loaded from
 ``${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/<container>.env``:
 - ``E2E_API_PORT``
-- ``E2E_SIDECAR_PORT``
 - ``E2E_ADMIN_KEY`` (used ONLY to provision/delete throwaway users; never logged)
 - ``MOCK_SERVERS_RUN_ID``
 - ``E2E_CONTAINER_NAME``
@@ -296,13 +295,12 @@ def _walk_browser_sso_flow(
 
 
 def test_health_and_dynamic_rbac(ctx: E2EContext) -> None:
-    sidecar_port = _require_env("E2E_SIDECAR_PORT")
     with httpx.Client(timeout=15.0) as client:
         assert client.get(f"{ctx.base_url}/health").status_code == 200
-        assert client.get(f"{ctx.base_url}/api/health").status_code == 200
-        sidecar_health = client.get(f"http://127.0.0.1:{sidecar_port}/health")
-        assert sidecar_health.status_code == 200
-        assert sidecar_health.json().get("status") == "ok"
+        api_health = client.get(f"{ctx.base_url}/api/health")
+        assert api_health.status_code == 200
+        ai_check = api_health.json()["checks"]["ai_provider"]
+        assert ai_check["status"] in ("ok", "not_configured"), ai_check
 
         users_resp = client.get(
             f"{ctx.base_url}/api/admin/users",

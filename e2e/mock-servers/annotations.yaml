@@ -377,8 +377,8 @@ routes:
     fixture: clears per-namespace recording override and restores RECORD_TRANSCRIPTS env default
   - mount: sidecar-fault
     key: sessions
-    served: POST /sidecar-fault/{ns}/sessions, GET/DELETE /sidecar-fault/{ns}/sessions/{id}
-    fixture: forced fault or synthetic session_id
+    served: POST /sidecar-fault/{ns}/sessions, DELETE /sidecar-fault/{ns}/sessions/{id}
+    fixture: forced fault or synthetic session_id (DELETE is idempotent with existed flag)
   - mount: sidecar-fault
     key: /sidecar/events
     served: GET /sidecar-fault/{ns}/sessions/{id}/events

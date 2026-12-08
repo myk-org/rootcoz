@@ -27,7 +27,6 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:${E2E_API_PORT:-18700}:8000"
-      - "127.0.0.1:${E2E_SIDECAR_PORT:-19100}:9100"
     volumes:
       - e2e-data:/data
       - ../src:/app/src:ro
@@ -42,8 +41,7 @@ services:
       ROOTCOZ_ENCRYPTION_KEY: "${E2E_ENCRYPTION_KEY:?set by e2e/run.sh}"
       PUBLIC_BASE_URL: "http://localhost:${E2E_API_PORT:-18700}"
       METADATA_RULES_FILE: "/config/metadata-rules.yaml"
-      SIDECAR_HOST: "0.0.0.0"
-      SIDECAR_PORT: "9100"
+      SIDECAR_HOST: "127.0.0.1"
       SSL_CERT_FILE: "/etc/rootcoz-mock-servers/ca-bundle.crt"
       REQUESTS_CA_BUNDLE: "/etc/rootcoz-mock-servers/ca-bundle.crt"
       NODE_EXTRA_CA_CERTS: "/etc/rootcoz-mock-servers/ca-bundle.crt"
@@ -72,13 +70,9 @@ services:
     networks:
       - default
     healthcheck:
-      # Backend /health plus the in-container sidecar on 9100: keep both fast so
-      # `docker compose up --wait` returns quickly.
-      test:
-        [
-          "CMD-SHELL",
-          "curl -fsS http://localhost:8000/health && curl -fsS http://127.0.0.1:9100/health",
-        ]
+      # Backend /api/health checks the DB and the in-container sidecar on its
+      # effective (possibly DB-overridden) listener port, never pinning 9100.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/health"]
       interval: 5s
       timeout: 5s
       retries: 30

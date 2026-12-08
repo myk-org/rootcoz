@@ -129,15 +129,45 @@ with open(path, encoding="utf-8") as fh:
                 )
             continue
         encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
-        print(f"{key}={encoded}")
+        print(f"{key}\t{encoded}")
 PY
   )" || die "failed to parse env file: $file"
   local key b64 val
-  while IFS='=' read -r key b64; do
+  while IFS=$'\t' read -r key b64; do
     [[ -n "$key" ]] || continue
     val="$(printf '%s' "$b64" | base64 -d)"
     export "$key=$val"
   done <<<"$parsed"
+}
+
+unset_stack_env() {
+  # Clear shell-inherited launcher-owned variables so $STATE_FILE is authoritative.
+  unset \
+    E2E_PROJECT_NAME \
+    E2E_CONTAINER_NAME \
+    E2E_UID \
+    E2E_API_PORT \
+    E2E_UI_PORT \
+    E2E_SIDECAR_PORT \
+    E2E_ADMIN_KEY \
+    E2E_ENCRYPTION_KEY \
+    MOCK_SERVERS_RUN_ID
+}
+
+acquire_lock() {
+  # Acquire exclusive flock on fd 9, retrying if a concurrent teardown unlinked the inode.
+  local lock_path="$1"
+  while :; do
+    if [[ -L "$lock_path" ]]; then
+      die "refusing symlink lock file: $lock_path"
+    fi
+    exec 9>"$lock_path"
+    flock -x 9
+    if python3 -c 'import os, sys; a = os.stat(sys.argv[1]); b = os.fstat(9); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$lock_path" 2>/dev/null; then
+      return 0
+    fi
+    exec 9>&-
+  done
 }
 
 read_state() {
@@ -162,29 +192,26 @@ sys.exit(1)
 PY
 }
 
-alloc_ports() {
-  # Two distinct free ports (API/UI + sidecar), none of them reserved.
+alloc_port() {
+  # One free loopback host port (API/UI), none of the reserved ports.
   python3 - "$@" <<'PY'
 import socket
 import sys
 
 taken = {int(p) for p in sys.argv[1:]}
-picked = []
-while len(picked) < 2:
+while True:
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.close()
     if port not in taken:
-        taken.add(port)
-        picked.append(port)
-print(*picked)
+        print(port)
+        break
 PY
 }
 
 write_state_atomic() {
-  local api_port="$1" sidecar_port="$2"
-  local admin_key="$3" enc_key="$4" run_id="$5"
+  local api_port="$1" admin_key="$2" enc_key="$3" run_id="$4"
   local tmp
   tmp="$(mktemp "$STATE_DIR/.${CONTAINER}.env.XXXXXX")"
   chmod 600 "$tmp"
@@ -195,7 +222,6 @@ E2E_PROJECT_NAME=$CONTAINER
 E2E_CONTAINER_NAME=$CONTAINER
 E2E_UID=$(id -u)
 E2E_API_PORT=$api_port
-E2E_SIDECAR_PORT=$sidecar_port
 E2E_ADMIN_KEY=$admin_key
 E2E_ENCRYPTION_KEY=$enc_key
 MOCK_SERVERS_RUN_ID=$run_id
@@ -205,66 +231,59 @@ EOF
   chmod 600 "$STATE_FILE"
 }
 
-ensure_state() {
-  ensure_state_dir
-  (
-    flock -x 9
-    verify_state_file
+ensure_state_locked() {
+  # Caller must already hold $STATE_LOCK on fd 9.
+  verify_state_file
 
-    local admin_key="" enc_key="" run_id=""
-    local api_port="" sidecar_port=""
-    if [[ -f "$STATE_FILE" ]]; then
-      admin_key="$(read_state E2E_ADMIN_KEY)"
-      enc_key="$(read_state E2E_ENCRYPTION_KEY)"
-      run_id="$(read_state MOCK_SERVERS_RUN_ID)"
-      api_port="$(read_state E2E_API_PORT)"
-      sidecar_port="$(read_state E2E_SIDECAR_PORT)"
-    fi
+  local admin_key="" enc_key="" run_id="" api_port=""
+  if [[ -f "$STATE_FILE" ]]; then
+    admin_key="$(read_state E2E_ADMIN_KEY)"
+    enc_key="$(read_state E2E_ENCRYPTION_KEY)"
+    run_id="$(read_state MOCK_SERVERS_RUN_ID)"
+    api_port="$(read_state E2E_API_PORT)"
+  fi
 
-    local have_secrets=0
-    if [[ -n "$admin_key" && -n "$enc_key" && -n "$run_id" ]]; then
-      have_secrets=1
-    fi
+  local have_secrets=0
+  if [[ -n "$admin_key" && -n "$enc_key" && -n "$run_id" ]]; then
+    have_secrets=1
+  fi
 
-    local ports_ok=0
-    if [[ -n "$api_port" && -n "$sidecar_port" ]]; then
-      if container_running; then
-        ports_ok=1
-      else
-        ports_ok=1
-        local p
-        for p in "$api_port" "$sidecar_port"; do
-          if port_busy "$p"; then
-            log "port $p is busy — reallocating ports (preserving existing secrets)"
-            ports_ok=0
-            break
-          fi
-        done
-      fi
+  local port_ok=0
+  if [[ -n "$api_port" ]]; then
+    if container_running; then
+      port_ok=1
+    elif ! port_busy "$api_port"; then
+      port_ok=1
+    else
+      log "port $api_port is busy — reallocating port (preserving existing secrets)"
     fi
+  fi
 
-    if [[ "$have_secrets" -eq 1 && "$ports_ok" -eq 1 ]]; then
-      log "reusing state file $STATE_FILE"
-      return 0
-    fi
+  if [[ "$have_secrets" -eq 1 && "$port_ok" -eq 1 ]]; then
+    log "reusing state file $STATE_FILE"
+    return 0
+  fi
 
-    local -a ports
-    # shellcheck disable=SC2086  # RESERVED_PORTS is a deliberate word list
-    read -r -a ports <<<"$(alloc_ports $RESERVED_PORTS)"
-    if [[ "$have_secrets" -eq 0 ]]; then
-      run_id="e2e-$(date +%s)-$$"
-      admin_key="e2e-admin-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-      enc_key="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
-    fi
-    write_state_atomic "${ports[0]}" "${ports[1]}" "$admin_key" "$enc_key" "$run_id"
-    log "wrote state file $STATE_FILE (mode 600)"
-  ) 9>"$STATE_LOCK"
+  # shellcheck disable=SC2086  # RESERVED_PORTS is a deliberate word list
+  api_port="$(alloc_port $RESERVED_PORTS)"
+  if [[ "$have_secrets" -eq 0 ]]; then
+    run_id="e2e-$(date +%s)-$$"
+    admin_key="e2e-admin-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+    enc_key="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+  fi
+  write_state_atomic "$api_port" "$admin_key" "$enc_key" "$run_id"
+  log "wrote state file $STATE_FILE (mode 600)"
 }
 
 # --- compose ----------------------------------------------------------------
 
 compose() {
-  docker compose -f "$COMPOSE_FILE" --env-file "$1" "${@:2}"
+  local env_file="$1"
+  shift
+  (
+    unset_stack_env
+    docker compose -f "$COMPOSE_FILE" --env-file "$env_file" "$@"
+  )
 }
 
 env_file_for_teardown() {
@@ -278,6 +297,7 @@ env_file_for_teardown() {
   cat >"$tmp" <<EOF
 E2E_PROJECT_NAME=$CONTAINER
 E2E_CONTAINER_NAME=$CONTAINER
+E2E_UID=$(id -u)
 E2E_ADMIN_KEY=unused
 E2E_ENCRYPTION_KEY=unused
 EOF
@@ -286,6 +306,30 @@ EOF
 
 container_running() {
   [[ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" == "true" ]]
+}
+
+mock_servers_running() {
+  [[ "$(docker inspect --format '{{.State.Running}}' "$MOCK_SERVERS" 2>/dev/null || true)" == "true" ]]
+}
+
+retire_namespace() {
+  local run_id="$1"
+  [[ -n "$run_id" ]] || return 0
+  if container_running; then
+    if docker exec "$CONTAINER" curl -fsS --cacert "$CA_BUNDLE" -X DELETE \
+      "https://$MOCK_SERVERS:9911/__meta/ns?ns=$run_id" >/dev/null 2>&1; then
+      log "retired mock-servers namespace $run_id"
+      return 0
+    fi
+  fi
+  if mock_servers_running; then
+    if docker exec "$MOCK_SERVERS" curl -fsS --cacert /share/tls/ca-bundle.crt -X DELETE \
+      "https://localhost:9911/__meta/ns?ns=$run_id" >/dev/null 2>&1; then
+      log "retired mock-servers namespace $run_id"
+      return 0
+    fi
+  fi
+  log "warning: could not retire mock-servers namespace $run_id (continuing teardown)"
 }
 
 # --- commands ---------------------------------------------------------------
@@ -315,39 +359,37 @@ cmd_up() {
   # 1. Shared mock servers first: started if missing, reused when already healthy.
   "$MOCK_SERVERS_RUN" up "${extra[@]}"
 
-  # 2. Ephemeral ports + secrets, stored outside the repository.
-  ensure_state
+  # 2-5. Serialize state creation, container startup, and namespace reset against `down`.
+  ensure_state_dir
+  (
+    acquire_lock "$STATE_LOCK"
+    ensure_state_locked
 
-  # 3. Host UID so /data stays writable; optional AI env passthrough (parsed as data).
-  E2E_UID="$(id -u)"
-  export E2E_UID
-  if [[ -n "$env_passthrough" ]]; then
-    [[ -f "$env_passthrough" ]] || die "env file not found: $env_passthrough"
-    load_env_file "$env_passthrough" passthrough
-    log "loaded optional env file $env_passthrough"
-  fi
+    if [[ -n "$env_passthrough" ]]; then
+      [[ -f "$env_passthrough" ]] || die "env file not found: $env_passthrough"
+      load_env_file "$env_passthrough" passthrough
+      log "loaded optional env file $env_passthrough"
+    fi
 
-  # 4. Start this worktree's isolated RootCoz container.
-  log "starting $CONTAINER"
-  compose "$STATE_FILE" up -d --build --wait
+    log "starting $CONTAINER"
+    compose "$STATE_FILE" up -d --build --wait
 
-  local run_id
-  run_id="$(read_state MOCK_SERVERS_RUN_ID)"
+    local run_id
+    run_id="$(read_state MOCK_SERVERS_RUN_ID)"
 
-  # 5. Reset this run's mock-server namespace (requests, faults, created objects).
-  docker exec "$CONTAINER" curl -fsS --cacert "$CA_BUNDLE" -X POST \
-    "https://$MOCK_SERVERS:9911/__meta/reset?ns=$run_id" >/dev/null
-  log "reset mock-servers namespace $run_id"
+    docker exec "$CONTAINER" curl -fsS --cacert "$CA_BUNDLE" -X POST \
+      "https://$MOCK_SERVERS:9911/__meta/reset?ns=$run_id" >/dev/null
+    log "reset mock-servers namespace $run_id"
+  )
 
   # 6. Parseable summary — the admin key is never echoed, only its file.
-  local api_port sidecar_port
+  local api_port run_id
   api_port="$(read_state E2E_API_PORT)"
-  sidecar_port="$(read_state E2E_SIDECAR_PORT)"
+  run_id="$(read_state MOCK_SERVERS_RUN_ID)"
   cat <<EOF
 
 RootCoz E2E stack is up.
   UI / API URL:          http://localhost:$api_port
-  Sidecar URL:           http://localhost:$sidecar_port
   Container name:        $CONTAINER
   MOCK_SERVERS_RUN_ID:   $run_id
   State file (mode 600, contains E2E_ADMIN_KEY): $STATE_FILE
@@ -376,20 +418,22 @@ cmd_down() {
     shift
   done
 
-  local env_file tmp_file=""
-  env_file="$(env_file_for_teardown)"
-  [[ "$env_file" == "$STATE_FILE" ]] || tmp_file="$env_file"
+  ensure_state_dir
+  (
+    acquire_lock "$STATE_LOCK"
+    local run_id=""
+    run_id="$(read_state MOCK_SERVERS_RUN_ID)"
+    retire_namespace "$run_id"
 
-  log "removing $CONTAINER and its volumes"
-  compose "$env_file" down -v --remove-orphans
-  [[ -z "$tmp_file" ]] || rm -f "$tmp_file"
-  if [[ -d "$STATE_DIR" && ! -L "$STATE_DIR" && -O "$STATE_DIR" ]]; then
-    (
-      flock -x 9
-      rm -f "$STATE_FILE"
-    ) 9>"$STATE_LOCK"
-    rm -f "$STATE_LOCK"
-  fi
+    local env_file tmp_file=""
+    env_file="$(env_file_for_teardown)"
+    [[ "$env_file" == "$STATE_FILE" ]] || tmp_file="$env_file"
+
+    log "removing $CONTAINER and its volumes"
+    compose "$env_file" down -v --remove-orphans
+    [[ -z "$tmp_file" ]] || rm -f "$tmp_file"
+    rm -f "$STATE_FILE" "$STATE_LOCK"
+  )
   log "removed state file $STATE_FILE"
 
   if [[ "$all" -eq 1 ]]; then
@@ -403,7 +447,6 @@ cmd_status() {
   if container_running; then
     echo "[e2e] container: $CONTAINER (running=true, health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER"))"
     echo "[e2e] UI/API URL:  http://localhost:$(read_state E2E_API_PORT)"
-    echo "[e2e] Sidecar URL: http://localhost:$(read_state E2E_SIDECAR_PORT)"
     echo "[e2e] MOCK_SERVERS_RUN_ID: $(read_state MOCK_SERVERS_RUN_ID)"
     if [[ -f "$STATE_FILE" ]]; then
       echo "[e2e] state file: $STATE_FILE"
@@ -428,6 +471,7 @@ run_fullstack_tests() {
   fi
   log "running Layer 2 full-stack suite against $CONTAINER"
   (
+    unset_stack_env
     load_env_file "$STATE_FILE" state
     uv run --project "$REPO_ROOT" pytest \
       -c "$E2E_DIR/tests/pytest.ini" \

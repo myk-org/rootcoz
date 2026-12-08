@@ -311,6 +311,17 @@ async def test_prow_and_gcs_mounts(ns: str) -> None:
         assert ptr.status_code == 200
         assert ptr.text.strip() == f"gs://{BUCKET}/{PROW_PREFIX}"
 
+        # Namespaced bucket presubmit pointer must rewrite gs:// URI to the namespaced bucket
+        scoped_ptr = await client.get(
+            f"{gcs}/{BUCKET}--{ns}/pr-logs/directory/{PROW_JOB}/{PROW_BUILD}.txt",
+        )
+        assert scoped_ptr.status_code == 200
+        assert scoped_ptr.text.strip() == f"gs://{BUCKET}--{ns}/{PROW_PREFIX}"
+        scoped_finished = (
+            await client.get(f"{gcs}/{BUCKET}--{ns}/{PROW_PREFIX}/finished.json")
+        ).json()
+        assert scoped_finished["result"] == "FAILURE"
+
         prowjob = (
             await client.get(f"{gcs}/{BUCKET}/{PROW_PREFIX}/prowjob.json")
         ).json()
@@ -777,11 +788,20 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         }
         assert providers == {"anthropic", "google", "openai"}
 
-        # Keyless model discovery must be rejected (400), and valid requests return source
+        # Keyless and unknown-provider model discovery must be rejected (400),
+        # and valid requests return source
         keyless = await client.post(
             f"{base}/models/for-api-key", json={"provider": "anthropic"}
         )
         assert keyless.status_code == 400
+        unknown_key_models = await client.post(
+            f"{base}/models/for-api-key",
+            json={
+                "provider": "unknown-provider",
+                "api_key": "e2e-test-key",  # pragma: allowlist secret
+            },
+        )
+        assert unknown_key_models.status_code == 400
         key_models = await client.post(
             f"{base}/models/for-api-key",
             json={
@@ -813,6 +833,8 @@ async def test_sidecar_fault_mount(ns: str) -> None:
             "status": "ok",
             "sessions": 1,
         }
+        # GET /sessions/{id} is not part of pi-sidecar's API
+        assert (await client.get(f"{base}/sessions/{sid}")).status_code in (404, 405)
 
         # SSE streaming: GET /events receives session, turn_start, text_delta, turn_end during POST /prompt
         received: list[dict] = []
@@ -865,7 +887,11 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         assert ps["provider"] == "anthropic"
         assert ps["supportsSessionApiKey"] is True
         assert ps["authStatus"]["configured"] is True
-        assert ps["authCheck"]["status"] == "ok"
+        assert ps["authCheck"] is None or (
+            isinstance(ps["authCheck"], dict)
+            and set(ps["authCheck"].keys()) <= {"type", "source"}
+            and isinstance(ps["authCheck"].get("type"), str)
+        )
 
         unknown_provider = await client.get(f"{base}/models/unknown-provider/status")
         assert unknown_provider.status_code == 404
@@ -887,9 +913,48 @@ async def test_sidecar_fault_mount(ns: str) -> None:
             "source": "env",
         }
 
+        # Live in-flight abort must end the turn with aborted=True on both HTTP and SSE
+        await _fail(
+            client,
+            ns,
+            "prompt",
+            body={"status": 200, "delay_seconds": 5.0, "remaining": 1},
+        )
+        abort_events: list[dict] = []
+        abort_ready = asyncio.Event()
+
+        async def consume_abort_sse() -> None:
+            async with client.stream("GET", f"{base}/sessions/{sid}/events") as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    frame = json.loads(line.removeprefix("data: "))
+                    abort_events.append(frame)
+                    if frame.get("type") == "session":
+                        abort_ready.set()
+                    elif frame.get("type") == "turn_end":
+                        break
+
+        abort_sse_task = asyncio.create_task(consume_abort_sse())
+        await asyncio.wait_for(abort_ready.wait(), timeout=5.0)
+        prompt_task = asyncio.create_task(
+            client.post(f"{base}/sessions/{sid}/prompt", json={"message": "cancel-me"})
+        )
+        await asyncio.sleep(0.05)
         aborted = await client.post(f"{base}/sessions/{sid}/abort")
         assert aborted.status_code == 200
         assert aborted.json() == {"aborted": True, "session_id": sid}
+
+        aborted_prompt = await asyncio.wait_for(prompt_task, timeout=2.0)
+        assert aborted_prompt.status_code == 200
+        aborted_data = aborted_prompt.json()
+        assert aborted_data["aborted"] is True
+        assert aborted_data["text"] == ""
+        assert aborted_data["turnId"] == 2
+        await asyncio.wait_for(abort_sse_task, timeout=2.0)
+        assert abort_events[-1]["type"] == "turn_end"
+        assert abort_events[-1]["aborted"] is True
 
         # Fault injection on /sidecar/events and /sidecar/health
         await _fail(client, ns, "/sidecar/events", mode="503")
@@ -903,8 +968,16 @@ async def test_sidecar_fault_mount(ns: str) -> None:
 
         # Ordered sequence responses
         await _fail(client, ns, "prompt", body={"sequence": ["turn-1", "turn-2"]})
-        assert (await client.post(f"{base}/sessions/{sid}/prompt")).text == "turn-1"
-        assert (await client.post(f"{base}/sessions/{sid}/prompt")).text == "turn-2"
+        assert (
+            await client.post(
+                f"{base}/sessions/{sid}/prompt", json={"message": "seq-1"}
+            )
+        ).text == "turn-1"
+        assert (
+            await client.post(
+                f"{base}/sessions/{sid}/prompt", json={"message": "seq-2"}
+            )
+        ).text == "turn-2"
 
         # One-shot forced HTTP status + custom detail must clear after remaining=1
         await _fail(
@@ -913,23 +986,37 @@ async def test_sidecar_fault_mount(ns: str) -> None:
             "prompt",
             body={"status": 503, "detail": "upstream overloaded", "remaining": 1},
         )
-        faulted = await client.post(f"{base}/sessions/{sid}/prompt")
+        faulted = await client.post(
+            f"{base}/sessions/{sid}/prompt", json={"message": "will-503"}
+        )
         assert faulted.status_code == 503 and faulted.text == "upstream overloaded"
         recovered = await client.post(
             f"{base}/sessions/{sid}/prompt", json={"message": "retry"}
         )
-        assert recovered.status_code == 200 and recovered.json()["turnId"] == 2
+        assert recovered.status_code == 200
+        assert recovered.json()["turnId"] == 3
+        assert recovered.json()["aborted"] is False
+        assert recovered.json()["text"] == "OK"
 
-        assert (await client.delete(f"{base}/sessions/{sid}")).json()["deleted"] is True
+        # DELETE /sessions/{id} is idempotent with existed=True then existed=False
+        first_del = await client.delete(f"{base}/sessions/{sid}")
+        assert first_del.status_code == 200
+        assert first_del.json() == {"deleted": True, "existed": True}
+        repeat_del = await client.delete(f"{base}/sessions/{sid}")
+        assert repeat_del.status_code == 200
+        assert repeat_del.json() == {"deleted": True, "existed": False}
         assert (await client.get(f"{base}/health")).json() == {
             "status": "ok",
             "sessions": 0,
         }
 
-        # Deleted session must return 404 across all session endpoints
-        assert (await client.get(f"{base}/sessions/{sid}")).status_code == 404
+        # Deleted session must return 404 across live-session endpoints
         assert (await client.get(f"{base}/sessions/{sid}/events")).status_code == 404
-        assert (await client.post(f"{base}/sessions/{sid}/prompt")).status_code == 404
+        assert (
+            await client.post(
+                f"{base}/sessions/{sid}/prompt", json={"message": "after-delete"}
+            )
+        ).status_code == 404
         assert (await client.post(f"{base}/sessions/{sid}/abort")).status_code == 404
 
 

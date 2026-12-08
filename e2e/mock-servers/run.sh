@@ -17,6 +17,37 @@ CONTAINER="rootcoz-mock-servers"
 NETWORK="rootcoz-mock-servers-net"
 TLS_VOLUME="rootcoz-mock-servers-tls"
 IMAGE="rootcoz-mock-servers:dev"
+LOCK_DIR="${XDG_RUNTIME_DIR:-${HOME}/.cache}/rootcoz-e2e"
+LOCK_FILE="$LOCK_DIR/mock-servers.lock"
+
+ensure_lock_dir() {
+  if [[ -L "$LOCK_DIR" ]]; then
+    echo "[mock-servers] ERROR: refusing symlink lock directory: $LOCK_DIR" >&2
+    return 1
+  fi
+  mkdir -p "$LOCK_DIR"
+  if [[ ! -d "$LOCK_DIR" || -L "$LOCK_DIR" || ! -O "$LOCK_DIR" ]]; then
+    echo "[mock-servers] ERROR: lock directory must be a non-symlink directory owned by current user: $LOCK_DIR" >&2
+    return 1
+  fi
+  chmod 700 "$LOCK_DIR"
+}
+
+acquire_lock() {
+  ensure_lock_dir
+  while :; do
+    if [[ -L "$LOCK_FILE" ]]; then
+      echo "[mock-servers] ERROR: refusing symlink lock file: $LOCK_FILE" >&2
+      return 1
+    fi
+    exec 9>"$LOCK_FILE"
+    flock -x 9
+    if python3 -c 'import os, sys; a = os.stat(sys.argv[1]); b = os.fstat(9); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$LOCK_FILE" 2>/dev/null; then
+      return 0
+    fi
+    exec 9>&-
+  done
+}
 
 run_py() {
   if command -v uv >/dev/null 2>&1 && [[ -f "$REPO_ROOT/pyproject.toml" ]]; then
@@ -130,51 +161,50 @@ cmd_up() {
     shift
   done
 
-  if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
-    docker network create "$NETWORK" >/dev/null
-    echo "[mock-servers] created network $NETWORK"
-  fi
+  (
+    acquire_lock
 
-  local need_recreate="$rebuild"
-  if [[ "$need_recreate" -eq 0 ]] && container_running && [[ "$(container_health)" == "healthy" ]]; then
-    if [[ "$with_github" -eq 1 ]] && ! has_github_alias; then
-      need_recreate=1
-    elif [[ "$with_github" -eq 0 ]] && has_github_alias; then
-      need_recreate=1
-    else
-      echo "[mock-servers] reusing healthy $CONTAINER"
+    if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
+      docker network create "$NETWORK" >/dev/null
+      echo "[mock-servers] created network $NETWORK"
     fi
-  else
-    need_recreate=1
-  fi
 
-  if [[ "$need_recreate" -eq 1 ]]; then
-    if container_running && [[ "$force" -eq 0 ]]; then
-      local peers
-      peers="$(active_peers)"
-      if [[ -n "$peers" ]]; then
-        echo "[mock-servers] ERROR: refusing to recreate $CONTAINER while peer container(s) are attached to $NETWORK: $peers" >&2
-        echo "[mock-servers] stop those stacks first or re-run with --force" >&2
-        return 1
+    local need_recreate="$rebuild"
+    if [[ "$need_recreate" -eq 0 ]] && container_running && [[ "$(container_health)" == "healthy" ]]; then
+      if [[ "$with_github" -eq 1 ]] && ! has_github_alias; then
+        need_recreate=1
+      elif [[ "$with_github" -eq 0 ]] && has_github_alias; then
+        need_recreate=1
+      else
+        echo "[mock-servers] reusing healthy $CONTAINER"
       fi
-    fi
-    export_aliases "$with_github"
-    local up_args=(-d)
-    if [[ "$rebuild" -eq 1 ]]; then
-      up_args+=(--build --force-recreate)
     else
-      up_args+=(--build --force-recreate)
+      need_recreate=1
     fi
-    docker compose -f "$COMPOSE_FILE" up "${up_args[@]}"
-    wait_healthy
-  fi
 
-  local health_json
-  health_json="$(docker exec "$CONTAINER" curl -fsS --cacert /share/tls/ca-bundle.crt https://localhost:9911/__meta/health)"
-  echo "[mock-servers] ready: $health_json"
-  echo "[mock-servers] base URL (on $NETWORK): https://${CONTAINER}:9911"
-  echo "[mock-servers] attach a RootCoz stack with:"
-  echo "  MOCK_SERVERS_RUN_ID=e2e-local docker compose -f docker-compose.yaml -f e2e/mock-servers/docker-compose.overlay.yaml up -d"
+    if [[ "$need_recreate" -eq 1 ]]; then
+      if container_running && [[ "$force" -eq 0 ]]; then
+        local peers
+        peers="$(active_peers)"
+        if [[ -n "$peers" ]]; then
+          echo "[mock-servers] ERROR: refusing to recreate $CONTAINER while peer container(s) are attached to $NETWORK: $peers" >&2
+          echo "[mock-servers] stop those stacks first or re-run with --force" >&2
+          return 1
+        fi
+      fi
+      export_aliases "$with_github"
+      local up_args=(-d --build --force-recreate)
+      docker compose -f "$COMPOSE_FILE" up "${up_args[@]}"
+      wait_healthy
+    fi
+
+    local health_json
+    health_json="$(docker exec "$CONTAINER" curl -fsS --cacert /share/tls/ca-bundle.crt https://localhost:9911/__meta/health)"
+    echo "[mock-servers] ready: $health_json"
+    echo "[mock-servers] base URL (on $NETWORK): https://${CONTAINER}:9911"
+    echo "[mock-servers] attach a RootCoz stack with:"
+    echo "  MOCK_SERVERS_RUN_ID=e2e-local docker compose -f docker-compose.yaml -f e2e/mock-servers/docker-compose.overlay.yaml up -d"
+  )
 }
 
 cmd_down() {
@@ -194,38 +224,46 @@ cmd_down() {
     shift
   done
 
-  if docker inspect "$CONTAINER" >/dev/null 2>&1; then
-    local peers
-    peers="$(active_peers)"
-    if [[ -n "$peers" && "$force" -eq 0 ]]; then
-      echo "[mock-servers] ERROR: refusing to stop $CONTAINER while peer container(s) are attached to $NETWORK: $peers" >&2
-      echo "[mock-servers] stop those stacks first or re-run with --force" >&2
-      return 1
-    fi
-    docker compose -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || docker rm -f "$CONTAINER" >/dev/null
-    echo "[mock-servers] removed container $CONTAINER"
-  else
-    echo "[mock-servers] container $CONTAINER not present"
-  fi
+  (
+    acquire_lock
 
-  if docker volume inspect "$TLS_VOLUME" >/dev/null 2>&1; then
-    if docker volume rm "$TLS_VOLUME" >/dev/null 2>&1; then
-      echo "[mock-servers] removed volume $TLS_VOLUME"
+    if docker inspect "$CONTAINER" >/dev/null 2>&1; then
+      local peers
+      peers="$(active_peers)"
+      if [[ -n "$peers" && "$force" -eq 0 ]]; then
+        echo "[mock-servers] ERROR: refusing to stop $CONTAINER while peer container(s) are attached to $NETWORK: $peers" >&2
+        echo "[mock-servers] stop those stacks first or re-run with --force" >&2
+        return 1
+      fi
+      docker compose -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || docker rm -f "$CONTAINER" >/dev/null
+      echo "[mock-servers] removed container $CONTAINER"
     else
-      echo "[mock-servers] volume $TLS_VOLUME is still in use by another container; left intact"
+      echo "[mock-servers] container $CONTAINER not present"
     fi
-  fi
 
-  if docker network inspect "$NETWORK" >/dev/null 2>&1; then
-    local peers
-    peers="$(docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' "$NETWORK" 2>/dev/null || true)"
-    if [[ -n "${peers// /}" ]]; then
-      echo "[mock-servers] network $NETWORK still has attached container(s): ${peers% }; left intact"
-    else
-      docker network rm "$NETWORK" >/dev/null
-      echo "[mock-servers] removed network $NETWORK"
+    if docker volume inspect "$TLS_VOLUME" >/dev/null 2>&1; then
+      if docker volume rm "$TLS_VOLUME" >/dev/null 2>&1; then
+        echo "[mock-servers] removed volume $TLS_VOLUME"
+      else
+        echo "[mock-servers] volume $TLS_VOLUME is still in use by another container; left intact"
+      fi
     fi
-  fi
+
+    local leftover_peers=""
+    if docker network inspect "$NETWORK" >/dev/null 2>&1; then
+      leftover_peers="$(docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' "$NETWORK" 2>/dev/null || true)"
+      if [[ -n "${leftover_peers// /}" ]]; then
+        echo "[mock-servers] network $NETWORK still has attached container(s): ${leftover_peers% }; left intact"
+      else
+        docker network rm "$NETWORK" >/dev/null
+        echo "[mock-servers] removed network $NETWORK"
+      fi
+    fi
+
+    if [[ -z "${leftover_peers// /}" ]]; then
+      rm -f "$LOCK_FILE"
+    fi
+  )
 }
 
 cmd_status() {

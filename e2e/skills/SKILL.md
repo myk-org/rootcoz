@@ -22,7 +22,7 @@ Real end-to-end verification tests the **running product** — HTTP API, `rootco
      ```bash
      ./e2e/run.sh up --detach
      ```
-     It writes the ephemeral `E2E_ADMIN_KEY` and the loopback-only host ports to `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (mode 600, outside the repo). Never echo that key: read it from the state file in your test script instead.
+     It writes the ephemeral `E2E_ADMIN_KEY` and the loopback-only host port to `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (mode 600, outside the repo). Never echo that key: read it from the state file in your test script instead.
    - Or drive the single shared mock-servers container on its own (the RootCoz container then attaches through `e2e/mock-servers/docker-compose.overlay.yaml`):
      ```bash
      ./e2e/mock-servers/run.sh up
@@ -48,7 +48,7 @@ Real end-to-end verification tests the **running product** — HTTP API, `rootco
 
 1. **Confirm runtime health:**
    - Verify RootCoz `GET /health` and `GET /api/health` return `200`, and `rootcoz-mock-servers` `GET https://rootcoz-mock-servers:9911/__meta/health` returns `200` (from inside the RootCoz container using `--cacert /etc/rootcoz-mock-servers/ca-bundle.crt`).
-   - `./e2e/run.sh up --detach` already printed the UI/API/sidecar URLs, the container name, and `MOCK_SERVERS_RUN_ID`; `./e2e/run.sh status` reprints them.
+   - `./e2e/run.sh up --detach` already printed the UI/API URL, the container name, and `MOCK_SERVERS_RUN_ID`; `./e2e/run.sh status` reprints them.
    - Reset your run's namespace: `POST https://rootcoz-mock-servers:9911/__meta/reset?ns=$MOCK_SERVERS_RUN_ID`.
 2. **Write a falsifiable E2E plan before running:**
    - Read the diff (`git diff origin/main...HEAD`) and list every changed user-visible surface.
