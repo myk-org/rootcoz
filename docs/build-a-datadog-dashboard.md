@@ -1,6 +1,6 @@
 # Create a RootCoz Dashboard in Datadog
 
-RootCoz pushes every failed test to Datadog as an event and the failure counts as two gauge metrics. This page shows how to turn that data into one dashboard that sits next to your test runs, using the Datadog **Bits AI** prompt below.
+RootCoz pushes every failed test to Datadog as an event, the failure counts as two gauge metrics, and every push adds one count metric for the job's declared metadata. This page shows how to turn that data into one dashboard that sits next to your test runs, using the Datadog **Bits AI** prompt below.
 
 ## Prerequisites
 - RootCoz's Datadog exporter is configured: `ENABLE_DATADOG`, `DATADOG_SITE`, the API key and application key, and `DATADOG_SERVICE=<ROOTCOZ_SERVICE>`. The last one matters here: the dashboard filters RootCoz events on a `service:` tag, and the exporter only emits that tag when `DATADOG_SERVICE` is set. See [Creating Follow-Up Issues and Pushing Results](create-follow-up-issues-and-push-results.html) for the exporter settings and [Configuration Reference](configuration-reference.html) for the `DATADOG_SERVICE` and `DATADOG_ENV` values.
@@ -15,6 +15,13 @@ RootCoz pushes every failed test to Datadog as an event and the failure counts a
 - RootCoz uses the **same** job name and build number values as your tests.
 
 > **Note:** RootCoz sanitizes a value before it becomes a Datadog tag — anything outside letters, digits, `.`, `_`, `:`, and `-` becomes `_`. A job named `nightly tier1 / x86` therefore appears as `nightly_tier1___x86`, and the dashboard's RootCoz filters only match that rewritten form. Job names made of letters, digits, dots, underscores, colons, and hyphens are kept as they are.
+
+**`--source file` and `--source raw` uploads.** These two sources carry no CI build metadata, so the tags RootCoz exports are fixed:
+
+- Pass `--job-name <job>`, not only `--name`. `--name` is the dashboard display name; `--job-name` is the value exported as the `job_name:<job>` tag, so it is what matches `datadog-ci junit upload --tags job_name:<job>`. With `--source file` an omitted `--job-name` falls back to the JUnit `<testsuite name>`, and `--source raw` falls back to `--name` or `raw-analysis-<id>`.
+- Neither source has a CI build number, so RootCoz exports `build_number:0`. To correlate on `build_number` with `datadog-ci junit upload --tags build_number:<n>`, either use `--source jenkins` or `--source prow` (when RootCoz can reach the CI system), or filter the dashboard on `job_name` only.
+- `--tag` and `--label` are RootCoz-only: they categorize and filter jobs inside RootCoz and are **not** forwarded to Datadog events or metrics. Use `--team`, `--tier`, and `--version` for job metadata that reaches Datadog.
+- `rootcoz submit` only ingests: it stores the results without running the AI. Run `rootcoz analyze` instead, or follow `submit` with `rootcoz results analyze JOB_ID`, before pushing to Datadog.
 
 ### 2. Create the Dashboard
 1. In Datadog, open **Bits AI**.
@@ -47,9 +54,12 @@ My data:
 - Test attributes: @job_name, @build_number
 - CI build link: <CI_BUILD_URL>   (e.g. https://jenkins.example.com/job/{job}/{build}/)
 - RootCoz events: service:<ROOTCOZ_SERVICE>, tags job_name, build_number, tfa.classification,
-  tfa.failure_pattern, rootcoz.failure_id, rootcoz.push_id
+  tfa.failure_pattern, rootcoz.failure_id, rootcoz.push_id, reviewed_by, and team, tier, version
+  when the job declares them
 - RootCoz metrics (gauges): rootcoz.failures.classification by tfa.classification,
   rootcoz.failures.pattern by tfa.failure_pattern. Their only tags are job_name and build_number.
+- RootCoz metric (count): rootcoz.jobs.by_metadata, value 1 on every push, tagged with team, tier,
+  and version only — no job_name and no build_number.
 
 First check that this data exists and the names are correct. Tell me what's missing. Don't guess.
 
@@ -81,7 +91,10 @@ Rules:
 - RootCoz widgets (4, 7, 8): follow dashboard time (no fixed time range).
 - The rootcoz.failures.* gauges are the deduplicated counts: a gauge is overwritten on every push,
   so a re-push replaces the number instead of adding to it. Use them for the classification and
-  pattern totals. They carry no team, version, reviewer or per-failure data.
+  pattern totals. They carry no team, tier, version, reviewer or per-failure data.
+- rootcoz.jobs.by_metadata is a count: sum it with .as_count() over the time range and group it by
+  team, tier or version to count pushes. It has no job or build tag, so it never answers a
+  per-build question, and a re-push adds another point.
 - When a widget needs anything the metrics do not carry, query the RootCoz events instead and count
   distinct rootcoz.failure_id, not events: a re-push resends the same failures.
 - A re-push can re-classify the same failure. To show the current classification, filter the event
@@ -92,11 +105,30 @@ Rules:
 - Check that every widget returns data with verify_widget_data, then give me the dashboard link.
 ```
 
-## Optional: Team and Version on the RootCoz Events
+## Team, Tier, and Version on RootCoz Data
 
-RootCoz sends `job_name` and `build_number` on every event and metric, and nothing about who owns the job or which product version it tests — those values live in your CI job names, not in RootCoz. If you want `team` and `version` filters, Datadog has to add them.
+RootCoz sends `job_name` and `build_number` on every event and gauge, and adds `team`, `tier`, and `version` on top when the job declares them. Declare the metadata once in RootCoz and it reaches Datadog with no Datadog-side mapping.
 
-An administrator sets this up once. Bits AI cannot create Event pipelines.
+Declare it where the job is created — `--team`, `--tier`, and `--version` on `rootcoz analyze` or `rootcoz submit`, or in `metadata-rules.yaml`, the UI, or the API. A per-request value wins over the rules file:
+
+```bash
+rootcoz analyze --source jenkins --job-name <job> --build-number <n> \
+  --team <team> --tier <tier> --version <version>
+```
+
+RootCoz then emits:
+
+- `team:<team>`, `tier:<tier>`, and `version:<version>` on every Datadog event, next to the existing tags.
+- `team:<team>`, `tier:<tier>`, and `version:<version>` on the `rootcoz.jobs.by_metadata` count metric — one point per push, so summing it by `team` counts pushes per team.
+- Nothing at all for a dimension the job does not declare. An undeclared value is omitted, never sent empty: no `team:` tag, never `team:None`.
+
+The two `rootcoz.failures.*` gauges are deliberately not tagged with the metadata — their tag set stays `job_name` and `build_number` (plus the child scope) so the number of metric tag combinations stays bounded. Any team, tier, or version number comes from the events or from `rootcoz.jobs.by_metadata`.
+
+Metadata values are sanitized like every other tag: anything outside letters, digits, `.`, `_`, `:`, and `-` becomes `_`, and a value that sanitizes to nothing is omitted.
+
+### Optional Fallback: Derive Team and Version in Datadog
+
+Use this only when your deployment derives team and version inside Datadog instead of setting job metadata in RootCoz. It enriches **events only** — never the metrics — it applies only to events that arrive after it is saved, and it depends on a lookup table kept current. An administrator sets this up once; Bits AI cannot create Event pipelines.
 
 1. In Datadog, open **Event Management**, then **Pipelines**, and create a pipeline whose filter is `service:<ROOTCOZ_SERVICE>`. Add these processors in this order:
    1. **Remapper**: tag key `job_name` to attribute `job_name`. Keep *Preserve source* checked.
@@ -111,9 +143,7 @@ An administrator sets this up once. Bits AI cannot create Event pipelines.
 2. Keep the lookup table current. A job that is not in it gets no team. Ask Bits to refresh it from Test Optimization when new jobs appear.
 3. Add `team` and `version` template variables to the dashboard, and add `$team $version` to the RootCoz widget filters.
 
-Two limits come with this setup. A pipeline only enriches events that arrive **after** it is saved, so events pushed before that have no team and no version. And the metrics never carry these attributes, so any team- or version-filtered number has to come from events.
-
-A cleaner long-term fix is for RootCoz to send the team and the version on its events and metrics itself, which would remove the pipeline, the lookup table, and the manual push selection.
+The values a pipeline adds belong to the events it processed. They are not the RootCoz metadata tags, the `rootcoz.failures.*` gauges never carry them, and an event pushed before the pipeline was saved has neither.
 
 ## Advanced Usage
 - Always select one build. When `build_number` is `*`, the RootCoz numbers aren't reliable.
@@ -140,7 +170,7 @@ A cleaner long-term fix is for RootCoz to send the team and the version on its e
   More than one push is in the selected time range and a re-push re-classified the failure. Filter the dashboard to a single `rootcoz.push_id`.
 
 - The team or version filter returns nothing.  
-  The pipeline only enriches events that arrived after it was saved, and a job that is missing from the lookup table gets no team. The metrics never carry either attribute, so those numbers have to come from events.
+  Check that the job declares the metadata — `--team`, `--tier`, and `--version` on `rootcoz analyze`/`submit`, `metadata-rules.yaml`, the UI, or the API — and that the push ran after the declaration: tags are written at push time, and an undeclared dimension is omitted rather than sent empty. If you derive team and version in a Datadog event pipeline instead, the pipeline only enriches events that arrived after it was saved, a job missing from the lookup table gets no team, and the `rootcoz.failures.*` gauges never carry either value.
 
 - The push is refused with `409 job has N unreviewed failure(s)`.  
   Review the failures first, or set `DD_ALLOW_UNREVIEWED_PUSH=true` to push anyway. See [Creating Follow-Up Issues and Pushing Results](create-follow-up-issues-and-push-results.html).
