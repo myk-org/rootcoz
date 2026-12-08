@@ -390,7 +390,7 @@ routes:
   - mount: sidecar-fault
     key: prompt
     served: POST /sidecar-fault/{ns}/sessions/{id}/prompt
-    fixture: 'forced fault, ordered sequence, or {"text": "OK", "usage": {}, "stop_reason": "stop"} + SSE broadcast'
+    fixture: '409 while busy, forced fault, ordered sequence, or {"text": "OK", "usage": {}, "stop_reason": "stop"} + SSE broadcast'
 
   # -- Greenwave / WaiverDB --
   - mount: greenwave

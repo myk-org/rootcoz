@@ -1754,6 +1754,21 @@ async def sidecar_abort_session(
 @sidecar.post("/{ns}/sessions/{session_id}/prompt")
 async def sidecar_prompt(ns: str, session_id: str, request: Request) -> Any:
     session = _require_sidecar_session(ns, session_id)
+    if session.get("in_flight"):
+        _record(ns, "sidecar:prompt", request)
+        LOG.info(
+            "namespace %s: sidecar prompt rejected (busy) session_id=%s",
+            ns,
+            session_id,
+        )
+        return JSONResponse(
+            {
+                "error": (
+                    f"Session {session_id} is busy — concurrent prompts are not supported"
+                )
+            },
+            status_code=409,
+        )
     turn_abort = asyncio.Event()
     session["in_flight"] = True
     session["turn_abort"] = turn_abort

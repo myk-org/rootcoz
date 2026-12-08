@@ -988,6 +988,22 @@ async def test_sidecar_fault_mount(ns: str) -> None:
             client.post(f"{base}/sessions/{sid}/prompt", json={"message": "cancel-me"})
         )
         await asyncio.wait_for(abort_turn_started.wait(), timeout=2.0)
+
+        # Overlapping prompt while a turn is in flight must return 409 without
+        # opening a turn or clobbering the active turn's abort token
+        overlap = await client.post(
+            f"{base}/sessions/{sid}/prompt", json={"message": "overlapping"}
+        )
+        assert overlap.status_code == 409
+        assert "busy" in overlap.json().get("error", "").lower()
+        overlap_bad = await client.post(
+            f"{base}/sessions/{sid}/prompt",
+            content=b"{not-json",
+            headers={"content-type": "application/json"},
+        )
+        assert overlap_bad.status_code == 409
+        assert "busy" in overlap_bad.json().get("error", "").lower()
+
         aborted = await client.post(f"{base}/sessions/{sid}/abort")
         assert aborted.status_code == 200
         assert aborted.json() == {"aborted": True, "session_id": sid}
@@ -999,6 +1015,9 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         assert "aborted" not in aborted_data
         assert "turnId" not in aborted_data
         await asyncio.wait_for(abort_sse_task, timeout=2.0)
+        assert [e for e in abort_events if e.get("type") == "turn_start"] == [
+            {"type": "turn_start", "turnId": 3}
+        ]
         assert abort_events[-1] == {
             "type": "turn_end",
             "turnId": 3,
