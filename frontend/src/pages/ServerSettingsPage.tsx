@@ -634,7 +634,7 @@ function TestConnectionButton({
             size="sm"
             variant="outline"
             className="h-7 text-xs"
-            aria-label={`Test ${targetLabel} connection`}
+            aria-label={testing ? `Testing… (${targetLabel})` : `Test connection (${targetLabel})`}
             onClick={onClick}
             disabled={testing || disabledByEdit}
           >
@@ -1362,7 +1362,10 @@ export function ServerSettingsPage() {
     // The admin must land on a WORKING method: after a successful switch to a
     // real method, auto-run the existing Jira test for it. Disabling Jira never
     // tests; the result is surfaced, the switch itself never reverts (#346).
-    if (method && !error) void handleTestConnection('Jira', TEST_INTEGRATIONS.Jira)
+    // Force so a switch supersedes any stale in-flight Jira probe.
+    if (method && !error) {
+      void handleTestConnection('Jira', TEST_INTEGRATIONS.Jira, { force: true })
+    }
   }
 
   // ---- Test connection helpers ----
@@ -1376,8 +1379,12 @@ export function ServerSettingsPage() {
   const tabEpochRef = useRef(0)
   const testingTargetsRef = useRef<Set<string>>(new Set())
 
-  async function handleTestConnection(target: string, integration: string) {
-    if (testingTargetsRef.current.has(target)) return
+  async function handleTestConnection(
+    target: string,
+    integration: string,
+    options?: { force?: boolean },
+  ) {
+    if (!options?.force && testingTargetsRef.current.has(target)) return
     testingTargetsRef.current.add(target)
     const tabEpoch = tabEpochRef.current
     const generation = (testGenerationsRef.current[target] ?? 0) + 1
@@ -1400,10 +1407,10 @@ export function ServerSettingsPage() {
       const result = await api.testIntegration(integration)
       if (isCurrent()) {
         setTestResults(prev => ({ ...prev, [target]: result }))
+        // A successful Jira test updates jira_verified_method server-side —
+        // refetch so the switch-confirmation gate has current metadata (#346).
+        if (result.ok && integration === 'jira') void fetchSettings(true)
       }
-      // A successful Jira test updates jira_verified_method server-side —
-      // refetch so the switch-confirmation gate has current metadata (#346).
-      if (result.ok && integration === 'jira') void fetchSettings(true)
     } catch (err) {
       if (isCurrent()) {
         const message = err instanceof Error ? err.message : 'Test failed'
