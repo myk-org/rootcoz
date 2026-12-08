@@ -989,20 +989,25 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         )
         await asyncio.wait_for(abort_turn_started.wait(), timeout=2.0)
 
-        # Overlapping prompt while a turn is in flight must return 409 without
-        # opening a turn or clobbering the active turn's abort token
-        overlap = await client.post(
-            f"{base}/sessions/{sid}/prompt", json={"message": "overlapping"}
-        )
-        assert overlap.status_code == 409
-        assert "busy" in overlap.json().get("error", "").lower()
+        # While a turn is in flight: malformed/empty prompts fail validation
+        # with 400 (matching pi-sidecar's parse-before-store order), and a valid
+        # overlapping prompt fails with 409; none may open a turn or clobber
+        # the active turn's abort token
         overlap_bad = await client.post(
             f"{base}/sessions/{sid}/prompt",
             content=b"{not-json",
             headers={"content-type": "application/json"},
         )
-        assert overlap_bad.status_code == 409
-        assert "busy" in overlap_bad.json().get("error", "").lower()
+        assert overlap_bad.status_code == 400
+        assert "json" in overlap_bad.json().get("error", "").lower()
+        overlap_empty = await client.post(f"{base}/sessions/{sid}/prompt", json={})
+        assert overlap_empty.status_code == 400
+        assert "message" in overlap_empty.json().get("error", "").lower()
+        overlap = await client.post(
+            f"{base}/sessions/{sid}/prompt", json={"message": "overlapping"}
+        )
+        assert overlap.status_code == 409
+        assert "busy" in overlap.json().get("error", "").lower()
 
         aborted = await client.post(f"{base}/sessions/{sid}/abort")
         assert aborted.status_code == 200

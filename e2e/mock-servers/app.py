@@ -1753,6 +1753,34 @@ async def sidecar_abort_session(
 
 @sidecar.post("/{ns}/sessions/{session_id}/prompt")
 async def sidecar_prompt(ns: str, session_id: str, request: Request) -> Any:
+    _existing(ns)
+    raw_body = await request.body()
+    if not raw_body:
+        body: Any = {}
+    else:
+        try:
+            body = json.loads(raw_body)
+        except ValueError:
+            _record(ns, "sidecar:prompt", request)
+            LOG.info(
+                "namespace %s: sidecar prompt rejected (invalid JSON) session_id=%s",
+                ns,
+                session_id,
+            )
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    if (
+        not isinstance(body, dict)
+        or not isinstance(body.get("message"), str)
+        or not body["message"]
+    ):
+        _record(ns, "sidecar:prompt", request)
+        LOG.info(
+            "namespace %s: sidecar prompt rejected (missing message) session_id=%s",
+            ns,
+            session_id,
+        )
+        return JSONResponse({"error": "message is required"}, status_code=400)
+
     session = _require_sidecar_session(ns, session_id)
     if session.get("in_flight"):
         _record(ns, "sidecar:prompt", request)
