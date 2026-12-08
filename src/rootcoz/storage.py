@@ -17526,6 +17526,8 @@ def _audit_export_event_row(row: aiosqlite.Row) -> dict[str, Any]:
 # enough that a junk-username flood only rarely spends it, small enough to
 # still bound a distributed flood.
 AUDIT_GLOBAL_THROTTLE_MULTIPLIER = 10
+# Mirrors auth/base.py:RESERVED_ADMIN_USERNAME without importing auth/ from storage.
+_BOOTSTRAP_ADMIN_USERNAME = "admin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -17537,12 +17539,16 @@ class AuditThrottle:
     against existing accounts: cycling usernames cannot give an attacker a
     fresh budget per name, and no flood can erase the evidence for a real
     account — while the total stays provably bounded at ``limit * 11`` rows per
-    window however many accounts exist.
+    window however many accounts exist. When ``outcome`` is set, only rows with
+    that outcome count toward the budget and rescue checks; when ``reasons`` is
+    set, only rows whose ``details.reason`` is in that tuple count.
     """
 
     limit: int
     actions: tuple[str, ...]
     since: str
+    outcome: str | None = None
+    reasons: tuple[str, ...] | None = None
 
 
 async def _audit_throttle_decision(
@@ -17561,32 +17567,41 @@ async def _audit_throttle_decision(
     count_sql = (
         f"SELECT COUNT(*) FROM audit_events WHERE created_at >= ? AND {action_filter}"
     )
+    base_params: tuple[Any, ...] = (throttle.since, *throttle.actions)
+    if throttle.outcome is not None:
+        count_sql += " AND outcome = ?"
+        base_params = (*base_params, throttle.outcome)
+    if throttle.reasons:
+        count_sql += (
+            " AND json_extract(details, '$.reason') IN "
+            f"({', '.join('?' * len(throttle.reasons))})"
+        )
+        base_params = (*base_params, *throttle.reasons)
     for actor_filter, scope, budget in (
         (" AND actor = ?", (actor,), throttle.limit),
         ("", (), throttle.limit * AUDIT_GLOBAL_THROTTLE_MULTIPLIER),
     ):
-        cursor = await db.execute(
-            count_sql + actor_filter, (throttle.since, *throttle.actions, *scope)
-        )
+        cursor = await db.execute(count_sql + actor_filter, (*base_params, *scope))
         if (await cursor.fetchone())[0] >= budget:
             break
     else:
         return "store"
     username = _normalize_username(actor)
-    cursor = await db.execute(
-        "SELECT 1 FROM users WHERE lower(username) = ?", (username,)
-    )
-    if await cursor.fetchone() is None:
-        return "drop"
+    if username != _BOOTSTRAP_ADMIN_USERNAME:
+        cursor = await db.execute(
+            "SELECT 1 FROM users WHERE lower(username) = ?", (username,)
+        )
+        if await cursor.fetchone() is None:
+            return "drop"
     cursor = await db.execute(
         count_sql + " AND lower(actor) = ?",
-        (throttle.since, *throttle.actions, username),
+        (*base_params, username),
     )
     if (await cursor.fetchone())[0] > 0:
         return "drop"
     cursor = await db.execute(
         count_sql + " AND throttle_rescue = 1",
-        (throttle.since, *throttle.actions),
+        base_params,
     )
     return "rescue" if (await cursor.fetchone())[0] < throttle.limit else "drop"
 

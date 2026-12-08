@@ -1343,6 +1343,9 @@ async def record_audit(
     outcome: Literal["success", "failure", "denied"] = "success",
     details: dict[str, Any] | None = None,
     request: Request | None = None,
+    throttle_actions: tuple[str, ...] | None = None,
+    throttle_outcome: str | None = None,
+    throttle_reasons: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
     """Record one audited action: the ``[AUDIT]`` log line plus a DB row.
 
@@ -1371,7 +1374,13 @@ async def record_audit(
     never exceeds N×11 rows. The budget is checked in the same
     transaction as the insert, so parallel attempts cannot all pass a stale
     count. The log line above still fires, a summary line is logged per window,
-    and the drop is counted in health. Every other action is always stored.
+    and the drop is counted in health. ``throttle_actions`` controls which
+    action family is budgeted: ``None`` uses :func:`audit_throttle_actions`, a
+    non-empty tuple overrides with that family, and ``()`` disables throttling.
+    When ``throttle_outcome`` is set, throttle counts are scoped to rows with
+    that outcome. When ``throttle_reasons`` is set, counts are further scoped
+    to rows whose ``details.reason`` is in that tuple. Any action without a
+    default or explicit throttle family is always stored.
     """
     # Fully formatted on purpose: the wording is what log consumers match on.
     # ``dedup_exempt`` (see logging_context.RootcozDuplicateFilter) keeps a
@@ -1379,8 +1388,12 @@ async def record_audit(
     logger.info(f"[AUDIT] {message}", extra={"dedup_exempt": True})
     resolved_actor = actor or "anonymous"
     throttle: storage.AuditThrottle | None = None
-    family = audit_throttle_actions(action)
-    if family is not None:
+    family = (
+        throttle_actions
+        if throttle_actions is not None
+        else audit_throttle_actions(action)
+    )
+    if family:
         limit = get_settings().audit_auth_failure_max_per_minute
         if limit > 0:
             throttle = storage.AuditThrottle(
@@ -1389,6 +1402,8 @@ async def record_audit(
                 since=storage.audit_timestamp(
                     datetime.now(UTC) - timedelta(seconds=60)
                 ),
+                outcome=throttle_outcome,
+                reasons=throttle_reasons,
             )
     resolved_role = actor_role
     resolved_admin = is_admin
@@ -4048,6 +4063,12 @@ async def _resolve_user_id_safe(username: str) -> int | None:
     return int(raw_id) if isinstance(raw_id, int) else None
 
 
+_DB_BACKUP_DENIED_THROTTLE_REASONS: tuple[str, ...] = (
+    "admin_required",
+    "cross_origin",
+)
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """Require an authenticated identity on every request.
 
@@ -4162,7 +4183,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
             app_path_key = app_path if app_path == "/" else app_path.rstrip("/")
             if app_path.startswith("/api/admin/") and not is_admin:
                 if (
-                    app_path_key == "/api/admin/db-backup"
+                    request.method == "GET"
+                    and app_path_key == "/api/admin/db-backup"
                     and has_valid_session
                     and username
                 ):
@@ -4178,6 +4200,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         outcome="denied",
                         details={"reason": "admin_required"},
                         request=request,
+                        throttle_actions=("admin.db_backup",),
+                        throttle_outcome="denied",
+                        throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
                     )
                 return JSONResponse(
                     status_code=403, content={"detail": "Admin access required"}
@@ -17710,6 +17735,9 @@ async def download_database_backup(request: Request) -> Response:
         message: str,
         outcome: Literal["success", "failure", "denied"],
         details: dict[str, Any],
+        throttle_actions: tuple[str, ...] | None = None,
+        throttle_outcome: str | None = None,
+        throttle_reasons: tuple[str, ...] | None = None,
     ) -> None:
         await record_audit(
             action="admin.db_backup",
@@ -17720,6 +17748,9 @@ async def download_database_backup(request: Request) -> Response:
             outcome=outcome,
             details=details,
             request=request,
+            throttle_actions=throttle_actions,
+            throttle_outcome=throttle_outcome,
+            throttle_reasons=throttle_reasons,
         )
 
     async def _audit_best_effort(
@@ -17752,6 +17783,9 @@ async def download_database_backup(request: Request) -> Response:
             outcome="denied",
             message=f"Admin '{actor}' denied database backup (cross-origin request)",
             details={"reason": "cross_origin"},
+            throttle_actions=("admin.db_backup",),
+            throttle_outcome="denied",
+            throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
         )
         raise HTTPException(
             status_code=403,
@@ -18013,7 +18047,7 @@ async def download_database_backup(request: Request) -> Response:
                 with io_lock:
                     if closed:
                         return
-                    fh = staged.archive_path.open("rb")
+                    fh = staged.open_archive_stream()
                 while True:
                     with io_lock:
                         if closed or fh is None:

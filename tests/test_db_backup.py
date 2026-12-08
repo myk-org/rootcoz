@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import threading
@@ -24,7 +25,8 @@ import pytest
 import uvicorn
 from starlette.requests import ClientDisconnect
 
-from rootcoz import db_backup, storage
+from rootcoz import db_backup, monitoring, storage
+from rootcoz.config import clear_db_settings_cache, get_settings
 from tests.conftest import admin_login, capture_main_logs, make_app_client
 
 _FILENAME_RE = re.compile(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.zst$")
@@ -991,6 +993,216 @@ class TestCreateCompressedDbBackup:
         assert "cannot open" in caplog.text
         assert str(denied_root) in caplog.text
         assert str(missing_root) not in caplog.text
+
+    def test_open_archive_stream_is_single_use_and_fails_after_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (42)")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+
+        # Case 1: second open_archive_stream() call fails even while file remains on disk.
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+        try:
+            with artifact.open_archive_stream() as fh:
+                payload = fh.read()
+            assert len(payload) == artifact.compressed_bytes
+            assert hashlib.sha256(payload).hexdigest() == artifact.sha256
+            assert artifact.archive_path.is_file()
+
+            with pytest.raises(ValueError, match="already been opened or closed"):
+                artifact.open_archive_stream()
+        finally:
+            artifact.cleanup()
+
+        # Case 2: open_archive_stream() after cleanup() never reopens by pathname.
+        artifact_after_cleanup = db_backup.create_compressed_db_backup(
+            db_path, temp_root=staging
+        )
+        decoy_dir = artifact_after_cleanup.work_dir
+        decoy_file = artifact_after_cleanup.archive_path
+        artifact_after_cleanup.cleanup()
+        assert not decoy_dir.exists()
+
+        try:
+            decoy_dir.mkdir(parents=True, mode=0o700)
+            decoy_file.write_bytes(b"decoy-archive-data")
+            with pytest.raises(ValueError, match="already been opened or closed"):
+                artifact_after_cleanup.open_archive_stream()
+        finally:
+            shutil.rmtree(decoy_dir, ignore_errors=True)
+
+        assert _leaked_backup_dirs(staging, db_path.parent) == []
+
+    def test_choose_work_root_rejects_world_writable_non_sticky_and_accepts_group_or_sticky(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        required = 64 * 1024
+        monkeypatch.setattr(
+            os,
+            "statvfs",
+            lambda _path: SimpleNamespace(
+                f_bavail=(required * 10) // 4096, f_frsize=4096, f_flag=0
+            ),
+        )
+
+        world_primary = tmp_path / "world-writable-primary"
+        world_primary.mkdir()
+        os.chmod(world_primary, 0o777)
+        assert stat.S_IMODE(world_primary.stat().st_mode) == 0o777
+
+        world_db_dir = tmp_path / "world-writable-db-dir"
+        world_db_dir.mkdir()
+        os.chmod(world_db_dir, 0o777)
+        assert stat.S_IMODE(world_db_dir.stat().st_mode) == 0o777
+
+        # Both primary and db_path.parent are 0o777 (world-writable, non-sticky) -> rejected.
+        with pytest.raises(db_backup.BackupStorageError):
+            db_backup._choose_work_root(
+                world_db_dir / "results.db",
+                temp_root=world_primary,
+                required_bytes=required,
+            )
+
+        # Group-writable 0o770 (e.g. OpenShift PVC) is accepted as fallback and as primary.
+        group_dir = tmp_path / "group-writable"
+        group_dir.mkdir()
+        os.chmod(group_dir, 0o770)
+        assert stat.S_IMODE(group_dir.stat().st_mode) == 0o770
+
+        assert (
+            db_backup._choose_work_root(
+                group_dir / "results.db",
+                temp_root=world_primary,
+                required_bytes=required,
+            )
+            == group_dir
+        )
+        assert (
+            db_backup._choose_work_root(
+                world_db_dir / "results.db",
+                temp_root=group_dir,
+                required_bytes=required,
+            )
+            == group_dir
+        )
+
+        # Sticky world-writable 0o1777 is accepted.
+        sticky_primary = tmp_path / "sticky-world-writable"
+        sticky_primary.mkdir()
+        os.chmod(sticky_primary, 0o1777)
+        assert stat.S_IMODE(sticky_primary.stat().st_mode) == 0o1777
+
+        assert (
+            db_backup._choose_work_root(
+                world_db_dir / "results.db",
+                temp_root=sticky_primary,
+                required_bytes=required,
+            )
+            == sticky_primary
+        )
+
+    def test_cancel_event_interrupts_pragma_quick_check_and_cleans_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("PRAGMA synchronous = OFF")
+            conn.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, body TEXT)"
+            )
+            conn.execute("CREATE INDEX idx_items_label ON items (label)")
+            conn.execute("CREATE INDEX idx_items_body ON items (body)")
+            conn.execute(
+                """
+                WITH RECURSIVE cnt(x) AS (
+                    SELECT 1
+                    UNION ALL
+                    SELECT x + 1 FROM cnt WHERE x < 100000
+                )
+                INSERT INTO items (label, body)
+                SELECT printf('row-%06d', x), printf('body-%06d', x)
+                FROM cnt
+                """
+            )
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        cancel_event = threading.Event()
+        interrupt_called = threading.Event()
+        recorded_handler_calls: list[tuple[bool, int]] = []
+        progress_calls: list[int] = []
+        interrupted_errors: list[sqlite3.OperationalError] = []
+        real_connect = sqlite3.connect
+
+        class _InterruptingQuickCheckConnection(sqlite3.Connection):
+            def set_progress_handler(
+                self, handler: Callable[[], int] | None, n: int
+            ) -> None:
+                recorded_handler_calls.append((handler is not None, n))
+                if handler is not None:
+
+                    def _count_progress() -> int:
+                        progress_calls.append(1)
+                        return handler()
+
+                    super().set_progress_handler(_count_progress, n)
+                else:
+                    super().set_progress_handler(None, n)
+
+            def interrupt(self) -> None:
+                interrupt_called.set()
+                super().interrupt()
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+                if sql == "PRAGMA quick_check":
+                    # Trigger cancellation while OP_IntegrityCk is actively scanning
+                    # so cancellation must go through sqlite3_interrupt().
+                    timer = threading.Timer(0.001, cancel_event.set)
+                    timer.start()
+                    try:
+                        return super().execute(sql, *args, **kwargs)
+                    except sqlite3.OperationalError as exc:
+                        interrupted_errors.append(exc)
+                        raise
+                    finally:
+                        timer.cancel()
+                        timer.join()
+                return super().execute(sql, *args, **kwargs)
+
+        def fake_connect(
+            database: str, *args: Any, **kwargs: Any
+        ) -> sqlite3.Connection:
+            if Path(database).name == "snapshot.db":
+                kwargs["factory"] = _InterruptingQuickCheckConnection
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", fake_connect)
+
+        with pytest.raises(db_backup.BackupCancelledError):
+            db_backup.create_compressed_db_backup(
+                db_path, temp_root=staging, cancel_event=cancel_event
+            )
+
+        assert cancel_event.is_set()
+        assert interrupt_called.is_set()
+        assert len(interrupted_errors) == 1
+        assert (
+            getattr(interrupted_errors[0], "sqlite_errorcode", None)
+            == sqlite3.SQLITE_INTERRUPT
+        )
+        assert progress_calls == []
+        assert recorded_handler_calls == [
+            (True, db_backup._QUICK_CHECK_PROGRESS_STEPS),
+            (False, 0),
+        ]
+        assert _leaked_backup_dirs(staging, db_path.parent) == []
 
 
 # ---------------------------------------------------------------------------
@@ -2725,6 +2937,280 @@ class TestAdminDbBackupEndpoint:
             events[0]["details"]["bytes_sent"]
             < events[0]["details"]["compressed_bytes"]
         )
+
+    def test_streaming_reads_pinned_fd_when_staging_dir_is_swapped_after_creation(
+        self,
+        api_client,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        real_create = db_backup.create_compressed_db_backup
+        moved_dir = tmp_path / "moved-backup-dir"
+        swapped_dir: Path | None = None
+        tampered_path: Path | None = None
+        tampered_bytes = b""
+
+        def _swap_after_create(
+            db_path: Path,
+            *,
+            temp_root: Path | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> db_backup.DatabaseBackupArtifact:
+            nonlocal swapped_dir, tampered_path, tampered_bytes
+            artifact = real_create(
+                db_path, temp_root=temp_root, cancel_event=cancel_event
+            )
+            swapped_dir = artifact.work_dir
+            tampered_path = artifact.archive_path
+            tampered_bytes = b"X" * artifact.compressed_bytes
+
+            artifact.work_dir.rename(moved_dir)
+            swapped_dir.mkdir(mode=0o700)
+            tampered_path.write_bytes(tampered_bytes)
+            return artifact
+
+        monkeypatch.setattr(
+            db_backup, "create_compressed_db_backup", _swap_after_create
+        )
+
+        try:
+            resp = api_client.get(
+                "/api/admin/db-backup",
+                headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
+            )
+            assert resp.status_code == 200
+            assert swapped_dir is not None and tampered_path is not None
+            assert len(resp.content) == len(tampered_bytes)
+            assert resp.content != tampered_bytes
+            assert (
+                hashlib.sha256(resp.content).hexdigest()
+                == resp.headers["x-backup-sha256"]
+            )
+
+            restored = tmp_path / "restored-from-pinned-fd.db"
+            restored.write_bytes(zstd.decompress(resp.content))
+            with sqlite3.connect(str(restored)) as conn:
+                assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+            # Tampered replacement directory must neither be served nor deleted.
+            assert swapped_dir.is_dir()
+            assert tampered_path.read_bytes() == tampered_bytes
+        finally:
+            shutil.rmtree(moved_dir, ignore_errors=True)
+            if swapped_dir is not None:
+                shutil.rmtree(swapped_dir, ignore_errors=True)
+
+    def test_untrusted_origin_refusals_are_throttled_while_normal_audits_are_not(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(monitoring, "_audit_suppressed_auth_events", 0)
+        monkeypatch.setattr(monitoring, "_audit_auth_suppression_windows", {})
+        monkeypatch.setenv("AUDIT_AUTH_FAILURE_MAX_PER_MINUTE", "2")
+        clear_db_settings_cache()
+        assert get_settings().audit_auth_failure_max_per_minute == 2
+
+        # 3 normal Bearer downloads exceed limit=2 and must all be audited as
+        # success without consuming the outcome="denied" throttle budget.
+        api_client.cookies.clear()
+        for _ in range(3):
+            resp = api_client.get(
+                "/api/admin/db-backup",
+                headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
+            )
+            assert resp.status_code == 200
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        admin_events = [e for e in _db_backup_audit_events() if e["actor"] == "admin"]
+        assert len(admin_events) == 3
+        assert all(e["outcome"] == "success" for e in admin_events)
+
+        admin_cookies = dict(admin_login(api_client))
+        api_client.cookies.clear()
+
+        for _ in range(5):
+            resp = api_client.get("/api/admin/db-backup", cookies=admin_cookies)
+            assert resp.status_code == 403
+
+        admin_events = [e for e in _db_backup_audit_events() if e["actor"] == "admin"]
+        admin_denied = [e for e in admin_events if e["outcome"] == "denied"]
+        assert len(admin_denied) == 2
+        assert all(e["details"]["reason"] == "cross_origin" for e in admin_denied)
+        assert len([e for e in admin_events if e["outcome"] == "success"]) == 3
+
+        # Legitimate Bearer admin backup is never throttled even right after flood.
+        api_client.cookies.clear()
+        ok_resp = api_client.get(
+            "/api/admin/db-backup",
+            headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
+        )
+        assert ok_resp.status_code == 200
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        admin_events_after = [
+            e for e in _db_backup_audit_events() if e["actor"] == "admin"
+        ]
+        assert len([e for e in admin_events_after if e["outcome"] == "success"]) == 4
+        assert len([e for e in admin_events_after if e["outcome"] == "denied"]) == 2
+
+        # Non-admin viewer cookie and Bearer GET 403s share the per-actor denied
+        # throttle so a viewer cannot bypass throttling via Bearer.
+        _, viewer_key = asyncio.run(
+            storage.create_user("viewer-throttle", role="viewer")
+        )
+        viewer_cookies = dict(
+            admin_login(api_client, username="viewer-throttle", api_key=viewer_key)
+        )
+        api_client.cookies.clear()
+
+        for _ in range(5):
+            resp = api_client.get("/api/admin/db-backup", cookies=viewer_cookies)
+            assert resp.status_code == 403
+
+        api_client.cookies.clear()
+        for _ in range(2):
+            resp = api_client.get(
+                "/api/admin/db-backup",
+                headers={"Authorization": f"Bearer {viewer_key}"},
+            )
+            assert resp.status_code == 403
+
+        viewer_events = [
+            e for e in _db_backup_audit_events() if e["actor"] == "viewer-throttle"
+        ]
+        assert len(viewer_events) == 2
+        assert all(
+            e["outcome"] == "denied" and e["details"]["reason"] == "admin_required"
+            for e in viewer_events
+        )
+
+        # Non-GET requests to /api/admin/db-backup are rejected without writing
+        # admin.db_backup audit rows.
+        _, post_viewer_key = asyncio.run(
+            storage.create_user("viewer-post-denied", role="viewer")
+        )
+        api_client.cookies.clear()
+        post_resp = api_client.post(
+            "/api/admin/db-backup",
+            headers={"Authorization": f"Bearer {post_viewer_key}"},
+        )
+        assert post_resp.status_code == 403
+        assert [
+            e for e in _db_backup_audit_events() if e["actor"] == "viewer-post-denied"
+        ] == []
+
+    def test_backup_in_progress_409_does_not_consume_denied_throttle_budget(
+        self,
+        api_client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(monitoring, "_audit_suppressed_auth_events", 0)
+        monkeypatch.setattr(monitoring, "_audit_auth_suppression_windows", {})
+        monkeypatch.setenv("AUDIT_AUTH_FAILURE_MAX_PER_MINUTE", "2")
+        clear_db_settings_cache()
+        assert get_settings().audit_auth_failure_max_per_minute == 2
+
+        api_client.cookies.clear()
+        assert db_backup.try_acquire_backup_slot() is True
+        try:
+            for _ in range(3):
+                resp = api_client.get(
+                    "/api/admin/db-backup",
+                    headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
+                )
+                assert resp.status_code == 409
+        finally:
+            db_backup.release_backup_slot()
+
+        in_progress_events = [
+            e for e in _db_backup_audit_events() if e["actor"] == "admin"
+        ]
+        assert len(in_progress_events) == 3
+        assert all(
+            e["outcome"] == "denied" and e["details"]["reason"] == "backup_in_progress"
+            for e in in_progress_events
+        )
+
+        admin_cookies = dict(admin_login(api_client))
+        api_client.cookies.clear()
+        for _ in range(5):
+            resp = api_client.get("/api/admin/db-backup", cookies=admin_cookies)
+            assert resp.status_code == 403
+
+        admin_events = [e for e in _db_backup_audit_events() if e["actor"] == "admin"]
+        cross_origin_denied = [
+            e
+            for e in admin_events
+            if e["outcome"] == "denied" and e["details"]["reason"] == "cross_origin"
+        ]
+        in_progress_denied = [
+            e
+            for e in admin_events
+            if e["outcome"] == "denied"
+            and e["details"]["reason"] == "backup_in_progress"
+        ]
+        assert len(in_progress_denied) == 3
+        assert len(cross_origin_denied) == 2
+        assert len(admin_events) == 5
+
+    def test_bootstrap_admin_denied_audit_is_rescued_when_global_budget_full(
+        self,
+        api_client,
+        temp_db_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(monitoring, "_audit_suppressed_auth_events", 0)
+        monkeypatch.setattr(monitoring, "_audit_auth_suppression_windows", {})
+        monkeypatch.setenv("AUDIT_AUTH_FAILURE_MAX_PER_MINUTE", "1")
+        clear_db_settings_cache()
+        assert get_settings().audit_auth_failure_max_per_minute == 1
+
+        # Bootstrap admin has no row in the users table.
+        with sqlite3.connect(str(temp_db_path)) as conn:
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM users WHERE lower(username) = 'admin'"
+                ).fetchone()
+                is None
+            )
+
+        global_budget = 1 * storage.AUDIT_GLOBAL_THROTTLE_MULTIPLIER
+        for i in range(global_budget):
+            _, viewer_key = asyncio.run(
+                storage.create_user(f"viewer-budget-{i}", role="viewer")
+            )
+            resp = api_client.get(
+                "/api/admin/db-backup",
+                headers={"Authorization": f"Bearer {viewer_key}"},
+            )
+            assert resp.status_code == 403
+
+        assert len(_db_backup_audit_events()) == global_budget
+
+        admin_cookies = dict(admin_login(api_client))
+        api_client.cookies.clear()
+        cross_origin_resp = api_client.get(
+            "/api/admin/db-backup", cookies=admin_cookies
+        )
+        assert cross_origin_resp.status_code == 403
+
+        admin_events = [e for e in _db_backup_audit_events() if e["actor"] == "admin"]
+        assert len(admin_events) == 1
+        assert admin_events[0]["outcome"] == "denied"
+        assert admin_events[0]["details"]["reason"] == "cross_origin"
+
+        with sqlite3.connect(str(temp_db_path)) as conn:
+            row = conn.execute(
+                "SELECT throttle_rescue FROM audit_events WHERE id = ?",
+                (admin_events[0]["id"],),
+            ).fetchone()
+            assert row == (1,)
 
     def test_asgi_2_4_disconnect_during_intermediate_payload_write_audits_stream_interrupted(
         self,

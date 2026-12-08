@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 from compression import zstd
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 from rootcoz import get_child_logger
 from rootcoz.temp_paths import (
@@ -33,6 +34,7 @@ _COMPRESS_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 _MIN_FREE_HEADROOM_BYTES = 16 * 1024 * 1024  # 16 MiB safety floor
 _BACKUP_PAGES_PER_STEP = 1000
 _BACKUP_SLEEP_SECONDS = 0.05
+_QUICK_CHECK_PROGRESS_STEPS = 10_000
 _SQLITE_CONNECT_TIMEOUT_SECONDS = 60.0
 _STAGING_LOCK_FILENAME = ".rootcoz-db-backup-staging.lock"
 _STAGING_LOCK_INIT_FILENAME = ".rootcoz-db-backup-staging.lock.init"
@@ -78,9 +80,37 @@ class DatabaseBackupArtifact:
         default=None, repr=False, compare=False
     )
     _dir_id: tuple[int, int] | None = field(default=None, repr=False, compare=False)
+    _take_archive_fd: Callable[[], int | None] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def open_archive_stream(self) -> BinaryIO:
+        """Return a binary read stream for the staged archive.
+
+        Uses the pinned file descriptor captured at creation time when available,
+        preventing pathname reopening against a swapped staging directory. When
+        backed by a pinned file descriptor, it is single-use and subsequent
+        calls (or calls after ``cleanup()``) raise ``ValueError``.
+        """
+        if self._take_archive_fd is None:
+            return self.archive_path.open("rb")
+        fd = self._take_archive_fd()
+        if fd is None:
+            raise ValueError("Backup archive stream has already been opened or closed")
+        try:
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
 
     def cleanup(self) -> None:
         """Idempotently remove the staging directory and its contents."""
+        if self._take_archive_fd is not None:
+            fd = self._take_archive_fd()
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
         _cleanup_staging_dir(
             self.work_dir, self._release_lock, expected_dir_id=self._dir_id
         )
@@ -182,6 +212,12 @@ def _choose_work_root(
         if not stat.S_ISDIR(lstat_res.st_mode):
             logger.debug("Skipping backup work root %s: not a directory", candidate)
             continue
+        if (lstat_res.st_mode & 0o002) and not (lstat_res.st_mode & stat.S_ISVTX):
+            logger.debug(
+                "Skipping backup work root %s: world-writable without sticky bit",
+                candidate,
+            )
+            continue
         if is_primary and lstat_res.st_uid != uid:
             logger.debug(
                 "Skipping primary backup work root %s: uid %d != %d",
@@ -234,25 +270,37 @@ def _choose_work_root(
     )
 
 
-def _unlink_sqlite_files(snap_path: Path) -> None:
+def _unlink_sqlite_files(filename: str, *, dir_fd: int) -> None:
     """Remove the intermediate snapshot and any SQLite sidecar files."""
     for suffix in ("", "-wal", "-shm", "-journal"):
-        Path(f"{snap_path}{suffix}").unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f"{filename}{suffix}", dir_fd=dir_fd)
+
+
+def _make_fd_taker(fd: int) -> Callable[[], int | None]:
+    """Return a thread-safe single-claim callback that yields *fd* at most once."""
+    pending: int | None = fd
+    fd_lock = threading.Lock()
+
+    def _take() -> int | None:
+        nonlocal pending
+        with fd_lock:
+            claimed = pending
+            pending = None
+            return claimed
+
+    return _take
 
 
 def _make_fd_closer(fd: int) -> Callable[[], None]:
     """Return an idempotent, thread-safe callback that closes *fd* once."""
-    closed = False
-    fd_lock = threading.Lock()
+    take = _make_fd_taker(fd)
 
     def _close() -> None:
-        nonlocal closed
-        with fd_lock:
-            if closed:
-                return
-            closed = True
+        claimed = take()
+        if claimed is not None:
             with contextlib.suppress(OSError):
-                os.close(fd)
+                os.close(claimed)
 
     return _close
 
@@ -634,34 +682,32 @@ def create_compressed_db_backup(
 
     release_lock: Callable[[], None] | None = None
     work_dir_id: tuple[int, int] | None = None
+    work_dir_fd: int | None = None
+    archive_read_fd: int | None = None
     try:
         work_dir_fd = os.open(work_dir, DIR_OPEN_FLAGS)
-        try:
-            os.fchmod(work_dir_fd, 0o700)
-            work_dir_st = os.fstat(work_dir_fd)
-            work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
-            # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
-            lock_fd = os.open(
-                _STAGING_LOCK_INIT_FILENAME,
-                os.O_RDWR
-                | os.O_CREAT
-                | os.O_EXCL
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0),
-                0o600,
-                dir_fd=work_dir_fd,
-            )
-            release_lock = _make_fd_closer(lock_fd)
-            _flock_ex_nb(lock_fd)
-            os.rename(
-                _STAGING_LOCK_INIT_FILENAME,
-                _STAGING_LOCK_FILENAME,
-                src_dir_fd=work_dir_fd,
-                dst_dir_fd=work_dir_fd,
-            )
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(work_dir_fd)
+        os.fchmod(work_dir_fd, 0o700)
+        work_dir_st = os.fstat(work_dir_fd)
+        work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
+        # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
+        lock_fd = os.open(
+            _STAGING_LOCK_INIT_FILENAME,
+            os.O_RDWR
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=work_dir_fd,
+        )
+        release_lock = _make_fd_closer(lock_fd)
+        _flock_ex_nb(lock_fd)
+        os.rename(
+            _STAGING_LOCK_INIT_FILENAME,
+            _STAGING_LOCK_FILENAME,
+            src_dir_fd=work_dir_fd,
+            dst_dir_fd=work_dir_fd,
+        )
         started = time.monotonic()
         snap_path = work_dir / "snapshot.db"
         src_uri = f"{db_path.resolve().as_uri()}?mode=rw"
@@ -714,7 +760,52 @@ def create_compressed_db_backup(
                 )
 
             _check_cancelled()
-            check_rows = dst.execute("PRAGMA quick_check").fetchall()
+            quick_check_done = threading.Event()
+            watcher: threading.Thread | None = None
+            try:
+                if cancel_event is not None:
+                    dst.set_progress_handler(
+                        lambda: 1 if cancel_event.is_set() else 0,
+                        _QUICK_CHECK_PROGRESS_STEPS,
+                    )
+
+                    def _watch_quick_check_cancel() -> None:
+                        # OP_IntegrityCk runs in one VDBE op and polls sqlite3_interrupt, not the progress handler.
+                        while not quick_check_done.is_set():
+                            if cancel_event.wait(0.005):
+                                if not quick_check_done.is_set():
+                                    with contextlib.suppress(sqlite3.Error):
+                                        dst.interrupt()
+                                if quick_check_done.wait(0.005):
+                                    return
+
+                    watcher_thread = threading.Thread(
+                        target=_watch_quick_check_cancel,
+                        name="db-backup-quick-check-cancel",
+                        daemon=True,
+                    )
+                    watcher_thread.start()
+                    watcher = watcher_thread
+                check_rows = dst.execute("PRAGMA quick_check").fetchall()
+            except sqlite3.OperationalError as exc:
+                if (
+                    cancel_event is not None
+                    and cancel_event.is_set()
+                    and (
+                        getattr(exc, "sqlite_errorcode", None)
+                        == sqlite3.SQLITE_INTERRUPT
+                        or "interrupted" in str(exc).lower()
+                    )
+                ):
+                    raise BackupCancelledError("Database backup cancelled") from None
+                raise
+            finally:
+                quick_check_done.set()
+                if watcher is not None:
+                    watcher.join()
+                if cancel_event is not None:
+                    dst.set_progress_handler(None, 0)
+            _check_cancelled()
             if check_rows != [("ok",)]:
                 issues = "; ".join(
                     str(row[0]) if row else repr(row) for row in check_rows
@@ -724,7 +815,6 @@ def create_compressed_db_backup(
                     f"({len(check_rows)} issue(s)): {issues}"
                 )
 
-        uncompressed_bytes = snap_path.stat().st_size
         filename = default_backup_filename()
         archive_path = work_dir / filename
 
@@ -732,16 +822,38 @@ def create_compressed_db_backup(
         hasher = hashlib.sha256()
         compressed_bytes = 0
 
-        with snap_path.open("rb") as src_fh:
+        snap_fd = os.open(
+            "snapshot.db",
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=work_dir_fd,
+        )
+        try:
+            snap_st = os.fstat(snap_fd)
+            if not stat.S_ISREG(snap_st.st_mode):
+                raise BackupIntegrityError("Backup snapshot is not a regular file")
+            uncompressed_bytes = snap_st.st_size
+            src_fh = os.fdopen(snap_fd, "rb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(snap_fd)
+            raise
+
+        with src_fh:
             out_fd = os.open(
-                archive_path,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                filename,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
                 0o600,
+                dir_fd=work_dir_fd,
             )
             try:
                 dst_fh = os.fdopen(out_fd, "wb")
             except BaseException:
-                os.close(out_fd)
+                with contextlib.suppress(OSError):
+                    os.close(out_fd)
                 raise
             with dst_fh:
                 while raw_chunk := src_fh.read(_COMPRESS_CHUNK_BYTES):
@@ -757,8 +869,27 @@ def create_compressed_db_backup(
                     dst_fh.write(tail)
                     hasher.update(tail)
                     compressed_bytes += len(tail)
+                dst_fh.flush()
+                written_st = os.fstat(out_fd)
+                archive_read_fd = os.open(
+                    filename,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=work_dir_fd,
+                )
+                read_st = os.fstat(archive_read_fd)
+                if not (
+                    stat.S_ISREG(read_st.st_mode)
+                    and (read_st.st_dev, read_st.st_ino)
+                    == (written_st.st_dev, written_st.st_ino)
+                    and read_st.st_size == compressed_bytes
+                ):
+                    raise BackupIntegrityError(
+                        "Database backup archive identity or size changed after creation"
+                    )
 
-        _unlink_sqlite_files(snap_path)
+        _unlink_sqlite_files("snapshot.db", dir_fd=work_dir_fd)
         duration_seconds = time.monotonic() - started
 
         logger.info(
@@ -768,7 +899,8 @@ def create_compressed_db_backup(
             compressed_bytes,
             duration_seconds,
         )
-        return DatabaseBackupArtifact(
+        take_archive_fd = _make_fd_taker(archive_read_fd)
+        artifact = DatabaseBackupArtifact(
             work_dir=work_dir,
             archive_path=archive_path,
             filename=filename,
@@ -778,11 +910,26 @@ def create_compressed_db_backup(
             duration_seconds=duration_seconds,
             _release_lock=release_lock,
             _dir_id=work_dir_id,
+            _take_archive_fd=take_archive_fd,
         )
+        archive_read_fd = None
+        return artifact
     except BaseException as exc:
+        if archive_read_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(archive_read_fd)
+            archive_read_fd = None
+        if work_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(work_dir_fd)
+            work_dir_fd = None
         _cleanup_staging_dir(work_dir, release_lock, expected_dir_id=work_dir_id)
         if _is_disk_full_error(exc) and not isinstance(exc, BackupStorageError):
             raise BackupStorageError(
                 f"Disk space exhausted during database backup: {exc}"
             ) from exc
         raise
+    finally:
+        if work_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(work_dir_fd)
