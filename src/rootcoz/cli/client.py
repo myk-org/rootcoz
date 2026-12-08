@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -15,6 +16,8 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+from rootcoz.temp_paths import DIR_OPEN_FLAGS
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +157,19 @@ def _encode_attachments(paths: list[str] | None) -> list[dict[str, str]]:
     return result
 
 
+# CPython registers os.rename (not os.replace) in os.supports_dir_fd even though both wrap renameat(2).
+_DIR_FD_STAGE_OPS = (os.mkdir, os.rename, os.open, os.lstat, os.unlink, os.rmdir)
+
+
+def _supports_dir_fd_staging() -> bool:
+    """Return True when the platform supports dir_fd-anchored atomic staging."""
+    return (
+        hasattr(os, "fchmod")
+        and hasattr(os, "geteuid")
+        and all(op in os.supports_dir_fd for op in _DIR_FD_STAGE_OPS)
+    )
+
+
 def _copy_stream(
     response: httpx.Response, sink: Any, *, hasher: Any | None = None
 ) -> int:
@@ -168,6 +184,31 @@ def _copy_stream(
     return written
 
 
+def _copy_stream_to_fd(
+    response: httpx.Response, fd: int, *, hasher: Any | None = None
+) -> int:
+    """Take ownership of *fd*, stream *response* into it, and close it."""
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        return _copy_stream(response, handle, hasher=hasher)
+
+
+def _validate_dest_in_parent(parent_fd: int, dest_name: str, path: str) -> None:
+    """Reject symlinks and directories at *dest_name* relative to *parent_fd*."""
+    try:
+        st = os.lstat(dest_name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "destination is a symlink", path)
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(errno.EISDIR, "Destination path is a directory", path)
+
+
 def _verify_stream_sha256(hasher: Any | None, expected_hex: str) -> None:
     """Raise RootCozError if *hasher* digest does not match *expected_hex*."""
     if hasher is None or not expected_hex:
@@ -180,6 +221,95 @@ def _verify_stream_sha256(hasher: Any | None, expected_hex: str) -> None:
                 f"Backup checksum mismatch: expected {expected_hex}, got {actual_hex}"
             ),
         )
+
+
+def _write_stream_atomic_dir_fd(
+    response: httpx.Response,
+    path: str,
+    *,
+    hasher: Any,
+    expected_sha256: str,
+) -> int:
+    """Stream *response* into a dir_fd-pinned staging dir and atomically publish to *path*."""
+    parent_dir = os.path.dirname(path) or "."
+    dest_name = os.path.basename(path)
+    if not dest_name or dest_name in (".", ".."):
+        raise IsADirectoryError(errno.EISDIR, "Destination path is a directory", path)
+    parent_fd: int | None = None
+    stage_fd: int | None = None
+    stage_name: str | None = None
+    stage_id: tuple[int, int] | None = None
+    payload_created = False
+    published = False
+    try:
+        # Omit O_NOFOLLOW so symlinked parent dirs (e.g. /tmp -> /private/tmp) work.
+        parent_fd = os.open(
+            parent_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        _validate_dest_in_parent(parent_fd, dest_name, path)
+        for _ in range(32):
+            candidate = f".rootcoz-dl-{secrets.token_hex(8)}"
+            try:
+                os.mkdir(candidate, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                continue
+            stage_name = candidate
+            break
+        else:
+            raise FileExistsError(
+                errno.EEXIST,
+                "No usable temporary staging directory name found",
+                parent_dir,
+            )
+        stage_fd = os.open(stage_name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        stage_st = os.fstat(stage_fd)
+        if stage_st.st_uid != os.geteuid():
+            raise PermissionError(
+                errno.EACCES, "Staging directory owner mismatch", stage_name
+            )
+        stage_id = (stage_st.st_dev, stage_st.st_ino)
+        os.fchmod(stage_fd, 0o700)
+        fd = os.open(
+            "payload.part",
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=stage_fd,
+        )
+        payload_created = True
+        written = _copy_stream_to_fd(response, fd, hasher=hasher)
+        _verify_stream_sha256(hasher, expected_sha256)
+        _validate_dest_in_parent(parent_fd, dest_name, path)
+        os.replace(
+            "payload.part",
+            dest_name,
+            src_dir_fd=stage_fd,
+            dst_dir_fd=parent_fd,
+        )
+        published = True
+        return written
+    finally:
+        if stage_fd is not None:
+            if payload_created and not published:
+                with contextlib.suppress(OSError):
+                    os.unlink("payload.part", dir_fd=stage_fd)
+            with contextlib.suppress(OSError):
+                os.close(stage_fd)
+        if parent_fd is not None and stage_name is not None and stage_id is not None:
+            with contextlib.suppress(OSError):
+                cur_st = os.lstat(stage_name, dir_fd=parent_fd)
+                if (
+                    stat.S_ISDIR(cur_st.st_mode)
+                    and (cur_st.st_dev, cur_st.st_ino) == stage_id
+                ):
+                    os.rmdir(stage_name, dir_fd=parent_fd)
+        if parent_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
 
 
 class RootCozClient:
@@ -875,36 +1005,40 @@ class RootCozClient:
                         ) from exc
                     _verify_stream_sha256(hasher, expected_sha256)
                 else:
-                    partial: str | None = None
                     try:
-                        _validate_dest_path()
-                        parent_dir = os.path.dirname(path) or "."
-                        fd, partial = tempfile.mkstemp(
-                            prefix=".rootcoz-dl-",
-                            suffix=".part",
-                            dir=parent_dir,
-                        )
-                        try:
-                            handle = os.fdopen(fd, "wb")
-                        except BaseException:
-                            os.close(fd)
-                            raise
-                        with handle:
-                            written = _copy_stream(response, handle, hasher=hasher)
-                        _verify_stream_sha256(hasher, expected_sha256)
-                        _validate_dest_path()
-                        os.replace(partial, path)
-                        partial = None
-                    except BaseException as exc:
-                        if partial is not None:
-                            with contextlib.suppress(OSError):
-                                os.unlink(partial)
-                        if isinstance(exc, OSError):
-                            raise RootCozError(
-                                status_code=0,
-                                detail=f"Cannot write {sanitize_terminal_text(path)}: {exc}",
-                            ) from exc
-                        raise
+                        if _supports_dir_fd_staging():
+                            written = _write_stream_atomic_dir_fd(
+                                response,
+                                path,
+                                hasher=hasher,
+                                expected_sha256=expected_sha256,
+                            )
+                        else:
+                            partial: str | None = None
+                            try:
+                                _validate_dest_path()
+                                parent_dir = os.path.dirname(path) or "."
+                                fd, partial = tempfile.mkstemp(
+                                    prefix=".rootcoz-dl-",
+                                    suffix=".part",
+                                    dir=parent_dir,
+                                )
+                                written = _copy_stream_to_fd(
+                                    response, fd, hasher=hasher
+                                )
+                                _verify_stream_sha256(hasher, expected_sha256)
+                                _validate_dest_path()
+                                os.replace(partial, path)
+                                partial = None
+                            finally:
+                                if partial is not None:
+                                    with contextlib.suppress(OSError):
+                                        os.unlink(partial)
+                    except OSError as exc:
+                        raise RootCozError(
+                            status_code=0,
+                            detail=f"Cannot write {sanitize_terminal_text(path)}: {exc}",
+                        ) from exc
             return written
         except httpx.TimeoutException as exc:
             raise RootCozError(

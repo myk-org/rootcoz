@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import json
@@ -406,7 +407,7 @@ class TestCreateCompressedDbBackup:
         def fake_connect(
             database: str, *args: Any, **kwargs: Any
         ) -> sqlite3.Connection:
-            if Path(database).name == "snapshot.db":
+            if "immutable=1" in str(database):
                 kwargs["factory"] = _FailingCheckConnection
             return real_connect(database, *args, **kwargs)
 
@@ -1107,6 +1108,152 @@ class TestCreateCompressedDbBackup:
             == sticky_primary
         )
 
+    def test_create_backup_pins_sqlite_destination_across_pre_open_staging_dir_swap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not Path("/proc/self/fd").is_dir():
+            pytest.skip("/proc/self/fd is unavailable")
+
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            conn.execute("INSERT INTO items (id, label) VALUES (1, 'pinned-row')")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir(mode=0o700)
+        moved_dir = tmp_path / "moved-work-dir"
+        attacker_dir: Path | None = None
+        recorded_mode: int | None = None
+        real_connect = sqlite3.connect
+
+        def _swap_before_dst_connect(
+            database: str, *args: Any, **kwargs: Any
+        ) -> sqlite3.Connection:
+            nonlocal attacker_dir, recorded_mode
+            if "/proc/self/fd/" in str(database) and "/snapshot.db" in str(database):
+                work_dirs = list(staging.glob("db-backup-*"))
+                assert len(work_dirs) == 1
+                orig_work_dir = work_dirs[0]
+                orig_work_dir.rename(moved_dir)
+                orig_work_dir.mkdir()
+                os.chmod(orig_work_dir, 0o777)
+                attacker_dir = orig_work_dir
+                recorded_mode = (moved_dir / "snapshot.db").stat().st_mode & 0o777
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", _swap_before_dst_connect)
+
+        artifact: db_backup.DatabaseBackupArtifact | None = None
+        try:
+            artifact = db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+            assert attacker_dir is not None
+            assert recorded_mode == 0o600
+            assert (attacker_dir / "snapshot.db").exists() is False
+            assert list(attacker_dir.iterdir()) == []
+
+            with artifact.open_archive_stream() as fh:
+                compressed = fh.read()
+            assert len(compressed) == artifact.compressed_bytes
+            assert hashlib.sha256(compressed).hexdigest() == artifact.sha256
+
+            restored_db = tmp_path / "restored.db"
+            restored_db.write_bytes(zstd.decompress(compressed))
+            with sqlite3.connect(str(restored_db)) as conn:
+                rows = conn.execute("SELECT id, label FROM items").fetchall()
+            assert rows == [(1, "pinned-row")]
+        finally:
+            if artifact is not None:
+                artifact.cleanup()
+            shutil.rmtree(moved_dir, ignore_errors=True)
+            if attacker_dir is not None:
+                shutil.rmtree(attacker_dir, ignore_errors=True)
+
+    def test_choose_work_root_and_snapshot_target_fail_closed_on_group_writable_without_proc_fd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        required = 64 * 1024
+        monkeypatch.setattr(
+            os,
+            "statvfs",
+            lambda _path: SimpleNamespace(
+                f_bavail=(required * 10) // 4096, f_frsize=4096, f_flag=0
+            ),
+        )
+
+        real_is_dir = Path.is_dir
+        real_stat = os.stat
+
+        def _fake_is_dir(self: Path) -> bool:
+            if self == Path("/proc/self/fd"):
+                return False
+            return real_is_dir(self)
+
+        def _fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path).startswith(
+                "/proc/self/fd"
+            ):
+                raise FileNotFoundError(
+                    errno.ENOENT, "No such file or directory", os.fspath(path)
+                )
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "is_dir", _fake_is_dir)
+        monkeypatch.setattr(os, "stat", _fake_stat)
+
+        group_primary = tmp_path / "group-primary"
+        group_primary.mkdir()
+        os.chmod(group_primary, 0o770)
+        assert stat.S_IMODE(group_primary.stat().st_mode) == 0o770
+
+        group_db_dir = tmp_path / "group-db-dir"
+        group_db_dir.mkdir()
+        os.chmod(group_db_dir, 0o770)
+        assert stat.S_IMODE(group_db_dir.stat().st_mode) == 0o770
+
+        with pytest.raises(db_backup.BackupStorageError):
+            db_backup._choose_work_root(
+                group_db_dir / "results.db",
+                temp_root=group_primary,
+                required_bytes=required,
+            )
+
+        private_dir = tmp_path / "private-owner-only"
+        private_dir.mkdir()
+        os.chmod(private_dir, 0o700)
+        assert stat.S_IMODE(private_dir.stat().st_mode) == 0o700
+
+        assert (
+            db_backup._choose_work_root(
+                group_db_dir / "results.db",
+                temp_root=private_dir,
+                required_bytes=required,
+            )
+            == private_dir
+        )
+        assert (
+            db_backup._choose_work_root(
+                private_dir / "results.db",
+                temp_root=group_primary,
+                required_bytes=required,
+            )
+            == private_dir
+        )
+
+        work_dir = group_primary / "db-backup-group"
+        work_dir.mkdir(mode=0o700)
+        work_dir_fd = os.open(work_dir, db_backup.DIR_OPEN_FLAGS)
+        try:
+            work_st = os.fstat(work_dir_fd)
+            work_dir_id = (work_st.st_dev, work_st.st_ino)
+            with pytest.raises(
+                db_backup.BackupStorageError, match="group-writable without sticky bit"
+            ):
+                db_backup._snapshot_connect_target(work_dir, work_dir_fd, work_dir_id)
+        finally:
+            os.close(work_dir_fd)
+
     def test_cancel_event_interrupts_pragma_quick_check_and_cleans_up(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1179,7 +1326,7 @@ class TestCreateCompressedDbBackup:
         def fake_connect(
             database: str, *args: Any, **kwargs: Any
         ) -> sqlite3.Connection:
-            if Path(database).name == "snapshot.db":
+            if "immutable=1" in str(database):
                 kwargs["factory"] = _InterruptingQuickCheckConnection
             return real_connect(database, *args, **kwargs)
 
@@ -1203,6 +1350,146 @@ class TestCreateCompressedDbBackup:
             (False, 0),
         ]
         assert _leaked_backup_dirs(staging, db_path.parent) == []
+
+    def test_create_backup_post_connect_swap_on_wal_source_creates_zero_attacker_sidecars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not Path("/proc/self/fd").is_dir():
+            pytest.skip("/proc/self/fd is unavailable")
+
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            assert mode is not None and str(mode[0]).lower() == "wal"
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            conn.executemany(
+                "INSERT INTO items (id, label) VALUES (?, ?)",
+                [(1, "wal-row-1"), (2, "wal-row-2")],
+            )
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir(mode=0o700)
+        moved_dir = tmp_path / "moved-work-dir"
+        attacker_dir: Path | None = None
+        dst_connected = False
+        swapped = False
+        real_connect = sqlite3.connect
+
+        class _SwappingSrcConnection(sqlite3.Connection):
+            def backup(
+                self, target: sqlite3.Connection, *args: Any, **kwargs: Any
+            ) -> None:
+                nonlocal attacker_dir, swapped
+                assert dst_connected
+                work_dirs = list(staging.glob("db-backup-*"))
+                assert len(work_dirs) == 1
+                orig_work_dir = work_dirs[0]
+                orig_work_dir.rename(moved_dir)
+                orig_work_dir.mkdir()
+                os.chmod(orig_work_dir, 0o777)
+                attacker_dir = orig_work_dir
+                swapped = True
+                super().backup(target, *args, **kwargs)
+
+        def fake_connect(
+            database: str, *args: Any, **kwargs: Any
+        ) -> sqlite3.Connection:
+            nonlocal dst_connected
+            db_str = str(database)
+            if "/snapshot.db" in db_str:
+                dst_connected = True
+            elif db_path.name in db_str:
+                kwargs["factory"] = _SwappingSrcConnection
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", fake_connect)
+
+        artifact: db_backup.DatabaseBackupArtifact | None = None
+        try:
+            artifact = db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+            assert dst_connected
+            assert swapped
+            assert attacker_dir is not None
+            assert list(attacker_dir.iterdir()) == []
+
+            with artifact.open_archive_stream() as fh:
+                compressed = fh.read()
+            assert len(compressed) == artifact.compressed_bytes
+            assert hashlib.sha256(compressed).hexdigest() == artifact.sha256
+
+            restored_db = tmp_path / "restored.db"
+            restored_db.write_bytes(zstd.decompress(compressed))
+            with sqlite3.connect(str(restored_db)) as conn:
+                rows = conn.execute(
+                    "SELECT id, label FROM items ORDER BY id"
+                ).fetchall()
+            assert rows == [(1, "wal-row-1"), (2, "wal-row-2")]
+        finally:
+            if artifact is not None:
+                artifact.cleanup()
+            shutil.rmtree(moved_dir, ignore_errors=True)
+            if attacker_dir is not None:
+                shutil.rmtree(attacker_dir, ignore_errors=True)
+
+    def test_create_backup_aborts_before_backup_when_dst_fails_inode_canary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE secrets (id INTEGER PRIMARY KEY, token TEXT)")
+            conn.execute(
+                "INSERT INTO secrets (id, token) VALUES (1, 'sensitive-value')"
+            )
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir(mode=0o700)
+        decoy_db = tmp_path / "decoy.db"
+        decoy_app_id = 0x12345678
+        with contextlib.closing(sqlite3.connect(str(decoy_db))) as conn:
+            assert conn.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+            conn.execute(f"PRAGMA application_id = {decoy_app_id}")
+            conn.execute("CREATE TABLE decoy_data (id INTEGER PRIMARY KEY, val TEXT)")
+            conn.execute("INSERT INTO decoy_data (id, val) VALUES (1, 'keep-me')")
+            conn.commit()
+        original_decoy_bytes = decoy_db.read_bytes()
+        assert len(original_decoy_bytes) > 0
+
+        redirected = False
+        real_connect = sqlite3.connect
+
+        def _redirect_dst_to_decoy(
+            database: str, *args: Any, **kwargs: Any
+        ) -> sqlite3.Connection:
+            nonlocal redirected
+            if "/snapshot.db" in str(database):
+                redirected = True
+                decoy_uri = f"{decoy_db.resolve().as_uri()}?mode=rwc"
+                return real_connect(decoy_uri, *args, **kwargs)
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", _redirect_dst_to_decoy)
+
+        with pytest.raises(
+            db_backup.BackupStorageError, match="failed inode verification"
+        ):
+            db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+
+        assert redirected
+        assert _leaked_backup_dirs(staging, db_path.parent) == []
+        assert decoy_db.read_bytes() == original_decoy_bytes
+        with contextlib.closing(sqlite3.connect(str(decoy_db))) as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            assert conn.execute("PRAGMA application_id").fetchone() == (decoy_app_id,)
+            tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+            rows = conn.execute("SELECT id, val FROM decoy_data").fetchall()
+        assert tables == [("decoy_data",)]
+        assert rows == [(1, "keep-me")]
 
 
 # ---------------------------------------------------------------------------

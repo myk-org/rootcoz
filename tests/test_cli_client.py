@@ -13,6 +13,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from rootcoz.cli import client as client_mod
 from rootcoz.cli.client import RootCozClient, RootCozError
 from tests.conftest import CLI_TEST_BASE_URL as BASE_URL
 from tests.conftest import make_test_client as _make_client
@@ -2532,3 +2533,134 @@ class TestRootCozClientDbBackup:
             client.admin_download_db_backup(str(tmp_path))
         assert exc_info.value.status_code == 0
         assert "directory" in exc_info.value.detail.lower()
+
+    def test_download_db_backup_publishes_pinned_stage_payload_across_staging_dir_swap(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        real_payload = b"\x28\xb5\x2f\xfd" + b"verified-backup-payload" * 32
+        digest = hashlib.sha256(real_payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=real_payload,
+                headers={
+                    "Content-Type": "application/zstd",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        moved_stage = tmp_path / "moved-stage"
+        attacker_stage = None
+        real_verify = client_mod._verify_stream_sha256
+
+        def _verify_then_swap_stage(hasher, expected_hex: str) -> None:
+            nonlocal attacker_stage
+            real_verify(hasher, expected_hex)
+            stage_dirs = list(tmp_path.glob(".rootcoz-dl-*"))
+            assert len(stage_dirs) == 1
+            orig_stage = stage_dirs[0]
+            orig_stage.rename(moved_stage)
+            orig_stage.mkdir()
+            (orig_stage / "payload.part").write_bytes(b"ATTACKER-UNVERIFIED-DATA")
+            attacker_stage = orig_stage
+
+        monkeypatch.setattr(
+            client_mod, "_verify_stream_sha256", _verify_then_swap_stage
+        )
+
+        dest = tmp_path / "backup.db.zst"
+        client = _make_client(handler)
+        written = client.admin_download_db_backup(str(dest))
+
+        assert written == len(real_payload)
+        assert dest.read_bytes() == real_payload
+        assert attacker_stage is not None
+        assert attacker_stage.is_dir()
+        assert (attacker_stage / "payload.part").read_bytes() == (
+            b"ATTACKER-UNVERIFIED-DATA"
+        )
+        assert moved_stage.is_dir()
+        assert not (moved_stage / "payload.part").exists()
+
+    def test_download_db_backup_symlinked_parent_dir_and_no_leaked_stage_dirs(
+        self, tmp_path
+    ):
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        link_dir = tmp_path / "link"
+        link_dir.symlink_to(real_dir)
+
+        payload = b"\x28\xb5\x2f\xfd" + b"symlink-parent-backup" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/zstd",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        written = _make_client(ok_handler).admin_download_db_backup(
+            str(link_dir / "ok.db.zst")
+        )
+        assert written == len(payload)
+        assert (real_dir / "ok.db.zst").read_bytes() == payload
+        assert list(real_dir.glob(".rootcoz-dl-*")) == []
+
+        def bad_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/zstd",
+                    "X-Backup-SHA256": "0" * 64,
+                },
+            )
+
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(bad_handler).admin_download_db_backup(
+                str(link_dir / "bad.db.zst")
+            )
+        assert exc_info.value.status_code == 0
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        assert not (real_dir / "bad.db.zst").exists()
+        assert list(real_dir.glob(".rootcoz-dl-*")) == []
+
+    def test_download_db_backup_rejects_stage_dir_owner_mismatch(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        payload = b"\x28\xb5\x2f\xfd" + b"owner-mismatch-backup" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/zstd",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        fake_uid = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: fake_uid)
+
+        dest = tmp_path / "backup.db.zst"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(dest))
+
+        assert exc_info.value.status_code == 0
+        assert "owner mismatch" in exc_info.value.detail.lower()
+        assert not dest.exists()
+        assert list(tmp_path.rglob("payload.part")) == []

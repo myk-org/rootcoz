@@ -6,6 +6,7 @@ import contextlib
 import errno
 import hashlib
 import os
+import secrets
 import sqlite3
 import stat
 import tempfile
@@ -174,6 +175,31 @@ def _is_disk_full_error(exc: BaseException) -> bool:
     return False
 
 
+def _work_root_rejection_reason(
+    st_info: os.stat_result,
+    *,
+    uid: int,
+    require_private: bool,
+    require_owner: bool,
+) -> str | None:
+    """Return why a candidate staging root is unsafe, or ``None`` if acceptable."""
+    if stat.S_ISLNK(st_info.st_mode):
+        return "symlink"
+    if not stat.S_ISDIR(st_info.st_mode):
+        return "not a directory"
+    if (st_info.st_mode & 0o002) and not (st_info.st_mode & stat.S_ISVTX):
+        return "world-writable without sticky bit"
+    if (
+        require_private
+        and (st_info.st_mode & 0o020)
+        and not (st_info.st_mode & stat.S_ISVTX)
+    ):
+        return "group-writable without sticky bit"
+    if (require_private or require_owner) and st_info.st_uid != uid:
+        return f"uid {st_info.st_uid} != {uid}"
+    return None
+
+
 def _choose_work_root(
     db_path: Path,
     *,
@@ -188,6 +214,7 @@ def _choose_work_root(
     best_free = -1
     rdonly_flag = getattr(os, "ST_RDONLY", 0)
     uid = os.getuid()
+    has_proc_fd = Path("/proc/self/fd").is_dir()
 
     for candidate, is_primary in candidates:
         try:
@@ -206,25 +233,14 @@ def _choose_work_root(
             logger.debug("Skipping backup work root %s: %s", candidate, exc)
             continue
 
-        if stat.S_ISLNK(lstat_res.st_mode):
-            logger.debug("Skipping backup work root %s: symlink", candidate)
-            continue
-        if not stat.S_ISDIR(lstat_res.st_mode):
-            logger.debug("Skipping backup work root %s: not a directory", candidate)
-            continue
-        if (lstat_res.st_mode & 0o002) and not (lstat_res.st_mode & stat.S_ISVTX):
-            logger.debug(
-                "Skipping backup work root %s: world-writable without sticky bit",
-                candidate,
-            )
-            continue
-        if is_primary and lstat_res.st_uid != uid:
-            logger.debug(
-                "Skipping primary backup work root %s: uid %d != %d",
-                candidate,
-                lstat_res.st_uid,
-                uid,
-            )
+        rejection = _work_root_rejection_reason(
+            lstat_res,
+            uid=uid,
+            require_private=not has_proc_fd,
+            require_owner=is_primary,
+        )
+        if rejection is not None:
+            logger.debug("Skipping backup work root %s: %s", candidate, rejection)
             continue
 
         try:
@@ -308,11 +324,68 @@ def _make_fd_closer(fd: int) -> Callable[[], None]:
 def _matches_dir_identity(
     st_info: os.stat_result, expected_id: tuple[int, int]
 ) -> bool:
-    """Return True if *st_info* (from ``lstat``) matches the expected directory identity."""
+    """Return True if *st_info* matches the expected directory identity."""
     return (
         stat.S_ISDIR(st_info.st_mode)
         and (st_info.st_dev, st_info.st_ino) == expected_id
     )
+
+
+def _seed_snapshot_fd(snap_init_fd: int) -> tuple[int, int]:
+    """Seed *snap_init_fd* with a minimal 1-page SQLite image holding two random header secrets."""
+    app_id = secrets.randbelow(0x7FFF_FFFE) + 1
+    user_ver = secrets.randbelow(0x7FFF_FFFE) + 1
+    with contextlib.closing(sqlite3.connect(":memory:")) as mem:
+        mem.execute(f"PRAGMA application_id = {app_id}")
+        mem.execute(f"PRAGMA user_version = {user_ver}")
+        seed = mem.serialize()
+    offset = 0
+    while offset < len(seed):
+        offset += os.pwrite(snap_init_fd, seed[offset:], offset)
+    return (app_id, user_ver)
+
+
+def _snapshot_connect_target(
+    work_dir: Path, work_dir_fd: int, work_dir_id: tuple[int, int]
+) -> str:
+    """Return the SQLite path for ``snapshot.db``, preferring ``/proc/self/fd`` when available."""
+    proc_dir = f"/proc/self/fd/{work_dir_fd}"
+    try:
+        proc_st = os.stat(proc_dir)
+    except OSError:
+        proc_st = None
+    if proc_st is not None and _matches_dir_identity(proc_st, work_dir_id):
+        # /proc/self/fd/<fd>/snapshot.db follows any prior rename of work_dir_fd,
+        # while pre-backup application_id nonce verification, PRAGMA locking_mode = EXCLUSIVE,
+        # PRAGMA journal_mode = OFF, and post-backup immutable=1 verification guarantee
+        # inode identity and prevent pathname-based sidecar writes.
+        return f"{proc_dir}/snapshot.db"
+
+    try:
+        parent_st = os.lstat(work_dir.parent)
+    except OSError as exc:
+        raise BackupStorageError(
+            f"Cannot verify backup staging parent directory privacy: {exc}"
+        ) from exc
+    rejection = _work_root_rejection_reason(
+        parent_st, uid=os.getuid(), require_private=True, require_owner=True
+    )
+    if rejection is not None:
+        raise BackupStorageError(
+            f"Backup staging directory cannot be pinned via /proc/self/fd and "
+            f"parent directory is not private ({rejection})"
+        )
+    try:
+        work_st = os.lstat(work_dir)
+    except OSError as exc:
+        raise BackupStorageError(
+            f"Cannot verify backup staging directory identity: {exc}"
+        ) from exc
+    if not _matches_dir_identity(work_st, work_dir_id):
+        raise BackupStorageError(
+            "Backup staging directory identity changed before SQLite connect"
+        )
+    return str(work_dir / "snapshot.db")
 
 
 def _cleanup_opened_staging_dir(
@@ -686,9 +759,11 @@ def create_compressed_db_backup(
     archive_read_fd: int | None = None
     try:
         work_dir_fd = os.open(work_dir, DIR_OPEN_FLAGS)
-        os.fchmod(work_dir_fd, 0o700)
         work_dir_st = os.fstat(work_dir_fd)
+        if work_dir_st.st_uid != os.geteuid():
+            raise BackupStorageError("Backup staging directory owner mismatch")
         work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
+        os.fchmod(work_dir_fd, 0o700)
         # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
         lock_fd = os.open(
             _STAGING_LOCK_INIT_FILENAME,
@@ -709,185 +784,266 @@ def create_compressed_db_backup(
             dst_dir_fd=work_dir_fd,
         )
         started = time.monotonic()
-        snap_path = work_dir / "snapshot.db"
         src_uri = f"{db_path.resolve().as_uri()}?mode=rw"
 
         def _backup_progress(_status: int, _remaining: int, _total: int) -> None:
             _check_cancelled()
 
-        with contextlib.ExitStack() as stack:
-            dst = stack.enter_context(
-                contextlib.closing(sqlite3.connect(str(snap_path)))
-            )
-            with contextlib.ExitStack() as src_stack:
-                try:
-                    src = src_stack.enter_context(
-                        contextlib.closing(
-                            sqlite3.connect(
-                                src_uri,
-                                uri=True,
-                                timeout=_SQLITE_CONNECT_TIMEOUT_SECONDS,
-                                isolation_level=None,
-                            )
-                        )
-                    )
-                except sqlite3.OperationalError as exc:
-                    if not db_path.is_file():
-                        raise BackupSourceMissingError(
-                            f"Database file not found: {db_path.name}"
-                        ) from exc
-                    raise
-
-                # Pin a WAL read snapshot so concurrent commits do not restart the
-                # stepped backup in a livelock while still allowing writers through.
-                journal_mode_row = src.execute("PRAGMA journal_mode").fetchone()
-                if journal_mode_row and str(journal_mode_row[0]).lower() == "wal":
-
-                    def _rollback_src() -> None:
-                        if src.in_transaction:
-                            with contextlib.suppress(sqlite3.Error):
-                                src.execute("ROLLBACK")
-
-                    src_stack.callback(_rollback_src)
-                    src.execute("BEGIN DEFERRED")
-                    src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-
-                src.backup(
-                    dst,
-                    pages=_BACKUP_PAGES_PER_STEP,
-                    progress=_backup_progress if cancel_event is not None else None,
-                    sleep=_BACKUP_SLEEP_SECONDS,
-                )
-
-            _check_cancelled()
-            quick_check_done = threading.Event()
-            watcher: threading.Thread | None = None
-            try:
-                if cancel_event is not None:
-                    dst.set_progress_handler(
-                        lambda: 1 if cancel_event.is_set() else 0,
-                        _QUICK_CHECK_PROGRESS_STEPS,
-                    )
-
-                    def _watch_quick_check_cancel() -> None:
-                        # OP_IntegrityCk runs in one VDBE op and polls sqlite3_interrupt, not the progress handler.
-                        while not quick_check_done.is_set():
-                            if cancel_event.wait(0.005):
-                                if not quick_check_done.is_set():
-                                    with contextlib.suppress(sqlite3.Error):
-                                        dst.interrupt()
-                                if quick_check_done.wait(0.005):
-                                    return
-
-                    watcher_thread = threading.Thread(
-                        target=_watch_quick_check_cancel,
-                        name="db-backup-quick-check-cancel",
-                        daemon=True,
-                    )
-                    watcher_thread.start()
-                    watcher = watcher_thread
-                check_rows = dst.execute("PRAGMA quick_check").fetchall()
-            except sqlite3.OperationalError as exc:
-                if (
-                    cancel_event is not None
-                    and cancel_event.is_set()
-                    and (
-                        getattr(exc, "sqlite_errorcode", None)
-                        == sqlite3.SQLITE_INTERRUPT
-                        or "interrupted" in str(exc).lower()
-                    )
-                ):
-                    raise BackupCancelledError("Database backup cancelled") from None
-                raise
-            finally:
-                quick_check_done.set()
-                if watcher is not None:
-                    watcher.join()
-                if cancel_event is not None:
-                    dst.set_progress_handler(None, 0)
-            _check_cancelled()
-            if check_rows != [("ok",)]:
-                issues = "; ".join(
-                    str(row[0]) if row else repr(row) for row in check_rows
-                )
-                raise BackupIntegrityError(
-                    f"Database backup integrity check failed "
-                    f"({len(check_rows)} issue(s)): {issues}"
-                )
-
-        filename = default_backup_filename()
-        archive_path = work_dir / filename
-
-        compressor = zstd.ZstdCompressor()
-        hasher = hashlib.sha256()
-        compressed_bytes = 0
-
-        snap_fd = os.open(
+        snap_init_fd = os.open(
             "snapshot.db",
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDWR
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
             dir_fd=work_dir_fd,
         )
-        try:
-            snap_st = os.fstat(snap_fd)
-            if not stat.S_ISREG(snap_st.st_mode):
-                raise BackupIntegrityError("Backup snapshot is not a regular file")
-            uncompressed_bytes = snap_st.st_size
-            src_fh = os.fdopen(snap_fd, "rb")
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(snap_fd)
-            raise
+        with contextlib.ExitStack() as snap_stack:
 
-        with src_fh:
-            out_fd = os.open(
-                filename,
-                os.O_WRONLY
-                | os.O_CREAT
-                | os.O_EXCL
+            def _close_snap_init_fd() -> None:
+                with contextlib.suppress(OSError):
+                    os.close(snap_init_fd)
+
+            snap_stack.callback(_close_snap_init_fd)
+            snap_init_st = os.fstat(snap_init_fd)
+            snap_init_id = (snap_init_st.st_dev, snap_init_st.st_ino)
+            seed_app_id, seed_user_ver = _seed_snapshot_fd(snap_init_fd)
+
+            with contextlib.ExitStack() as backup_stack:
+                dst_target = _snapshot_connect_target(
+                    work_dir, work_dir_fd, work_dir_id
+                )
+                dst_uri = f"{Path(os.path.abspath(dst_target)).as_uri()}?mode=rw"
+                dst = backup_stack.enter_context(
+                    contextlib.closing(sqlite3.connect(dst_uri, uri=True))
+                )
+                dst.execute("PRAGMA query_only = ON")
+                try:
+                    got_app_id = dst.execute("PRAGMA application_id").fetchone()
+                    got_user_ver = dst.execute("PRAGMA user_version").fetchone()
+                except sqlite3.DatabaseError as exc:
+                    raise BackupStorageError(
+                        "Backup snapshot destination failed inode verification"
+                    ) from exc
+                if got_app_id != (seed_app_id,) or got_user_ver != (seed_user_ver,):
+                    raise BackupStorageError(
+                        "Backup snapshot destination failed inode verification"
+                    )
+                dst.execute("PRAGMA query_only = OFF")
+                dst.execute("PRAGMA locking_mode = EXCLUSIVE")
+                dst.execute("PRAGMA journal_mode = OFF")
+                write_nonce = secrets.randbelow(0x7FFF_FFFE) + 1
+                while write_nonce == seed_app_id:
+                    write_nonce = secrets.randbelow(0x7FFF_FFFE) + 1
+                dst.execute(f"PRAGMA application_id = {write_nonce}")
+                hdr = os.pread(snap_init_fd, 72, 0)
+                if (
+                    len(hdr) < 72
+                    or hdr[:16] != b"SQLite format 3\x00"
+                    or int.from_bytes(hdr[68:72], "big") != write_nonce
+                ):
+                    raise BackupStorageError(
+                        "Backup snapshot destination failed inode verification"
+                    )
+                with contextlib.ExitStack() as src_stack:
+                    try:
+                        src = src_stack.enter_context(
+                            contextlib.closing(
+                                sqlite3.connect(
+                                    src_uri,
+                                    uri=True,
+                                    timeout=_SQLITE_CONNECT_TIMEOUT_SECONDS,
+                                    isolation_level=None,
+                                )
+                            )
+                        )
+                    except sqlite3.OperationalError as exc:
+                        if not db_path.is_file():
+                            raise BackupSourceMissingError(
+                                f"Database file not found: {db_path.name}"
+                            ) from exc
+                        raise
+
+                    # Pin a WAL read snapshot so concurrent commits do not restart the
+                    # stepped backup in a livelock while still allowing writers through.
+                    journal_mode_row = src.execute("PRAGMA journal_mode").fetchone()
+                    if journal_mode_row and str(journal_mode_row[0]).lower() == "wal":
+
+                        def _rollback_src() -> None:
+                            if src.in_transaction:
+                                with contextlib.suppress(sqlite3.Error):
+                                    src.execute("ROLLBACK")
+
+                        src_stack.callback(_rollback_src)
+                        src.execute("BEGIN DEFERRED")
+                        src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+
+                    src.backup(
+                        dst,
+                        pages=_BACKUP_PAGES_PER_STEP,
+                        progress=_backup_progress if cancel_event is not None else None,
+                        sleep=_BACKUP_SLEEP_SECONDS,
+                    )
+
+            _check_cancelled()
+            proc_snap_path = f"/proc/self/fd/{snap_init_fd}"
+            try:
+                proc_snap_st = os.stat(proc_snap_path)
+            except OSError:
+                proc_snap_st = None
+            if (
+                proc_snap_st is not None
+                and stat.S_ISREG(proc_snap_st.st_mode)
+                and (proc_snap_st.st_dev, proc_snap_st.st_ino) == snap_init_id
+            ):
+                qc_uri = f"file:{proc_snap_path}?mode=ro&immutable=1"
+            else:
+                qc_uri = f"{(work_dir / 'snapshot.db').resolve().as_uri()}?mode=ro&immutable=1"
+
+            with contextlib.closing(sqlite3.connect(qc_uri, uri=True)) as qc_conn:
+                quick_check_done = threading.Event()
+                watcher: threading.Thread | None = None
+                try:
+                    if cancel_event is not None:
+                        qc_conn.set_progress_handler(
+                            lambda: 1 if cancel_event.is_set() else 0,
+                            _QUICK_CHECK_PROGRESS_STEPS,
+                        )
+
+                        def _watch_quick_check_cancel() -> None:
+                            # OP_IntegrityCk runs in one VDBE op and polls sqlite3_interrupt, not the progress handler.
+                            while not quick_check_done.is_set():
+                                if cancel_event.wait(0.005):
+                                    if not quick_check_done.is_set():
+                                        with contextlib.suppress(sqlite3.Error):
+                                            qc_conn.interrupt()
+                                    if quick_check_done.wait(0.005):
+                                        return
+
+                        watcher_thread = threading.Thread(
+                            target=_watch_quick_check_cancel,
+                            name="db-backup-quick-check-cancel",
+                            daemon=True,
+                        )
+                        watcher_thread.start()
+                        watcher = watcher_thread
+                    check_rows = qc_conn.execute("PRAGMA quick_check").fetchall()
+                except sqlite3.OperationalError as exc:
+                    if (
+                        cancel_event is not None
+                        and cancel_event.is_set()
+                        and (
+                            getattr(exc, "sqlite_errorcode", None)
+                            == sqlite3.SQLITE_INTERRUPT
+                            or "interrupted" in str(exc).lower()
+                        )
+                    ):
+                        raise BackupCancelledError(
+                            "Database backup cancelled"
+                        ) from None
+                    raise
+                finally:
+                    quick_check_done.set()
+                    if watcher is not None:
+                        watcher.join()
+                    if cancel_event is not None:
+                        qc_conn.set_progress_handler(None, 0)
+                _check_cancelled()
+                if check_rows != [("ok",)]:
+                    issues = "; ".join(
+                        str(row[0]) if row else repr(row) for row in check_rows
+                    )
+                    raise BackupIntegrityError(
+                        f"Database backup integrity check failed "
+                        f"({len(check_rows)} issue(s)): {issues}"
+                    )
+                page_count = qc_conn.execute("PRAGMA page_count").fetchone()[0]
+                page_size = qc_conn.execute("PRAGMA page_size").fetchone()[0]
+                expected_snap_bytes = int(page_count) * int(page_size)
+
+            filename = default_backup_filename()
+            archive_path = work_dir / filename
+
+            compressor = zstd.ZstdCompressor()
+            hasher = hashlib.sha256()
+            compressed_bytes = 0
+
+            snap_fd = os.open(
+                "snapshot.db",
+                os.O_RDONLY
                 | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_CLOEXEC", 0),
-                0o600,
                 dir_fd=work_dir_fd,
             )
             try:
-                dst_fh = os.fdopen(out_fd, "wb")
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(out_fd)
-                raise
-            with dst_fh:
-                while raw_chunk := src_fh.read(_COMPRESS_CHUNK_BYTES):
-                    _check_cancelled()
-                    compressed = compressor.compress(raw_chunk)
-                    if compressed:
-                        dst_fh.write(compressed)
-                        hasher.update(compressed)
-                        compressed_bytes += len(compressed)
-                _check_cancelled()
-                tail = compressor.flush()
-                if tail:
-                    dst_fh.write(tail)
-                    hasher.update(tail)
-                    compressed_bytes += len(tail)
-                dst_fh.flush()
-                written_st = os.fstat(out_fd)
-                archive_read_fd = os.open(
-                    filename,
-                    os.O_RDONLY
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_CLOEXEC", 0),
-                    dir_fd=work_dir_fd,
-                )
-                read_st = os.fstat(archive_read_fd)
+                snap_st = os.fstat(snap_fd)
+                if not stat.S_ISREG(snap_st.st_mode):
+                    raise BackupIntegrityError("Backup snapshot is not a regular file")
                 if not (
-                    stat.S_ISREG(read_st.st_mode)
-                    and (read_st.st_dev, read_st.st_ino)
-                    == (written_st.st_dev, written_st.st_ino)
-                    and read_st.st_size == compressed_bytes
+                    (snap_st.st_dev, snap_st.st_ino) == snap_init_id
+                    and snap_st.st_size == expected_snap_bytes > 0
                 ):
                     raise BackupIntegrityError(
-                        "Database backup archive identity or size changed after creation"
+                        "Backup snapshot identity or size mismatch before compression"
                     )
+                uncompressed_bytes = snap_st.st_size
+                src_fh = os.fdopen(snap_fd, "rb")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(snap_fd)
+                raise
+
+            with src_fh:
+                out_fd = os.open(
+                    filename,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=work_dir_fd,
+                )
+                try:
+                    dst_fh = os.fdopen(out_fd, "wb")
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(out_fd)
+                    raise
+                with dst_fh:
+                    while raw_chunk := src_fh.read(_COMPRESS_CHUNK_BYTES):
+                        _check_cancelled()
+                        compressed = compressor.compress(raw_chunk)
+                        if compressed:
+                            dst_fh.write(compressed)
+                            hasher.update(compressed)
+                            compressed_bytes += len(compressed)
+                    _check_cancelled()
+                    tail = compressor.flush()
+                    if tail:
+                        dst_fh.write(tail)
+                        hasher.update(tail)
+                        compressed_bytes += len(tail)
+                    dst_fh.flush()
+                    written_st = os.fstat(out_fd)
+                    archive_read_fd = os.open(
+                        filename,
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=work_dir_fd,
+                    )
+                    read_st = os.fstat(archive_read_fd)
+                    if not (
+                        stat.S_ISREG(read_st.st_mode)
+                        and (read_st.st_dev, read_st.st_ino)
+                        == (written_st.st_dev, written_st.st_ino)
+                        and read_st.st_size == compressed_bytes
+                    ):
+                        raise BackupIntegrityError(
+                            "Database backup archive identity or size changed after creation"
+                        )
 
         _unlink_sqlite_files("snapshot.db", dir_fd=work_dir_fd)
         duration_seconds = time.monotonic() - started
@@ -923,7 +1079,8 @@ def create_compressed_db_backup(
             with contextlib.suppress(OSError):
                 os.close(work_dir_fd)
             work_dir_fd = None
-        _cleanup_staging_dir(work_dir, release_lock, expected_dir_id=work_dir_id)
+        if work_dir_id is not None:
+            _cleanup_staging_dir(work_dir, release_lock, expected_dir_id=work_dir_id)
         if _is_disk_full_error(exc) and not isinstance(exc, BackupStorageError):
             raise BackupStorageError(
                 f"Disk space exhausted during database backup: {exc}"
