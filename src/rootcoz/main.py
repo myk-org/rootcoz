@@ -6336,10 +6336,15 @@ def _apply_cached_test_counts(
 
 async def _populate_failure_history_or_clear(
     job_id: str, result_data: dict[str, Any]
-) -> None:
-    """Populate failure_history, clearing stale rows if the rewrite fails."""
+) -> bool:
+    """Populate failure_history, clearing stale rows if the rewrite fails.
+
+    Returns True when failure_history was rewritten or cleared, False when both
+    failed so the caller can clear stale rows atomically inside ``update_status``.
+    """
     try:
         await populate_failure_history(job_id, result_data)
+        return True
     except Exception:
         logger.warning(
             "Failed to populate failure_history for job_id=%s",
@@ -6348,12 +6353,14 @@ async def _populate_failure_history_or_clear(
         )
         try:
             await delete_failure_history(job_id)
+            return True
         except Exception:
             logger.warning(
                 "Failed to clear stale failure_history for job_id=%s",
                 job_id,
                 exc_info=True,
             )
+            return False
 
 
 async def _persist_test_entries_and_cache_counts(
@@ -7268,7 +7275,9 @@ async def _process_ci_source_analysis(
                 _stamp_result_metadata(result_data, source_result)
                 await _preserve_request_params(job_id, result_data)
                 await _attach_token_usage(job_id, result_data)
-                await _populate_failure_history_or_clear(job_id, result_data)
+                fh_synced = await _populate_failure_history_or_clear(
+                    job_id, result_data
+                )
 
                 # Persist top-level + child-scoped test entries
                 await safe_update_progress(job_id, "saving")
@@ -7300,7 +7309,15 @@ async def _process_ci_source_analysis(
                     actor=username,
                     job_id=job_id,
                 )
-                await update_status(job_id, "completed", result_data)
+                if fh_synced:
+                    await update_status(job_id, "completed", result_data)
+                else:
+                    await update_status(
+                        job_id,
+                        "completed",
+                        result_data,
+                        clear_stale_failure_history=True,
+                    )
                 notify_active_count_changed()
                 notify_dashboard_changed()
                 notify_job_status_changed(job_id)
@@ -7461,7 +7478,7 @@ async def _process_ci_source_analysis(
         # Populate failure history and auto-review BEFORE marking completed
         await safe_update_progress(job_id, "saving")
         logger.info("Saving analysis for job=%s", job_id)
-        await _populate_failure_history_or_clear(job_id, result_data)
+        fh_synced = await _populate_failure_history_or_clear(job_id, result_data)
 
         # Save ALL test entries (passed/skipped/failed) to test_entries table
         _all_test_entries = source_result.test_entry_dicts()
@@ -7504,7 +7521,15 @@ async def _process_ci_source_analysis(
             job_id=job_id,
         )
 
-        await update_status(job_id, analysis_status, result_data)
+        if fh_synced:
+            await update_status(job_id, analysis_status, result_data)
+        else:
+            await update_status(
+                job_id,
+                analysis_status,
+                result_data,
+                clear_stale_failure_history=True,
+            )
         notify_active_count_changed()
         notify_dashboard_changed()
         notify_job_status_changed(job_id)

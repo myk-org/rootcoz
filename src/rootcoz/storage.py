@@ -4725,6 +4725,7 @@ async def update_status(
     *,
     refusal_log_level: int = logging.ERROR,
     expect_status: str | Sequence[str] | None = None,
+    clear_stale_failure_history: bool = False,
 ) -> bool:
     """Update the status of an existing analysis result.
 
@@ -4811,6 +4812,15 @@ async def update_status(
             await _sync_result_child_jobs(
                 db, job_id, payload, mark_synced=(status == "completed")
             )
+            if clear_stale_failure_history:
+                await db.execute(
+                    "DELETE FROM failure_history WHERE job_id = ?",
+                    (job_id,),
+                )
+                logger.info(
+                    "Cleared stale failure_history atomically during update_status for job_id=%s",
+                    job_id,
+                )
             await db.commit()
         await _audit_enriched_xml_omission(job_id, omitted)
         written = payload
@@ -15146,42 +15156,41 @@ async def get_report_totals(
             te_rev_check_rows = [row for row in rows if row["needs_te_rev_check"]]
             if te_rev_check_rows:
                 te_rev_ids = [row["job_id"] for row in te_rev_check_rows]
-                te_rev_info: dict[str, tuple[int, int, int]] = {}
-                fh_mismatch_sql = failure_history_mismatch_sql("te.job_id")
+                # Step 1: check failure_history consistency via PK lookup on
+                # results so healthy pipelines never scan intermediate
+                # test_entries or probe failure_reviews unnecessarily.
+                fh_mismatch_sql = failure_history_mismatch_sql("sub.job_id", "sub")
+                fh_status_by_id: dict[str, tuple[int, int]] = {}
                 for start in range(0, len(te_rev_ids), _JOB_ID_QUERY_CHUNK):
                     chunk = te_rev_ids[start : start + _JOB_ID_QUERY_CHUNK]
                     placeholders = ",".join("?" for _ in chunk)
-                    tr_cursor = await db.execute(
-                        f"SELECT te.job_id,"
-                        f" SUM(CASE WHEN EXISTS ("
-                        f"   SELECT 1 FROM failure_reviews fr"
-                        f"   WHERE fr.job_id = te.job_id"
-                        f"     AND fr.test_name = te.test_name"
-                        f"     AND fr.child_job_name = te.child_job_name"
-                        f"     AND fr.child_build_number IN (te.child_build_number, 0)"
-                        f"     AND fr.reviewed = 1"
-                        f"     AND fr.username != ''"
-                        f" ) THEN 1 ELSE 0 END) AS rev_cnt,"
-                        f" (SELECT COUNT(*) FROM failure_history fh"
-                        f"  WHERE fh.job_id = te.job_id) AS fh_cnt,"
-                        f" {fh_mismatch_sql} AS fh_mismatch"
-                        f" FROM test_entries te"
-                        f" WHERE te.job_id IN ({placeholders}) AND te.status = 'failed'"
-                        f" GROUP BY te.job_id",
+                    fh_cursor = await db.execute(
+                        f"SELECT sub.job_id,"
+                        f" sub.fh_cnt,"
+                        f" (CASE WHEN sub.fh_cnt > 0"
+                        f"   AND (sub.denorm_version < {TEST_COUNTS_DENORM_VERSION}"
+                        f"        OR sub.fh_cnt = sub.failure_count)"
+                        f"   THEN {fh_mismatch_sql} ELSE 0 END) AS fh_mismatch"
+                        f" FROM ("
+                        f"   SELECT r.job_id, r.denorm_version, r.failure_count,"
+                        f"     r.child_jobs_synced,"
+                        f"     (SELECT COUNT(*) FROM failure_history fh"
+                        f"      WHERE fh.job_id = r.job_id) AS fh_cnt"
+                        f"   FROM results r"
+                        f"   WHERE r.job_id IN ({placeholders})"
+                        f" ) sub",
                         chunk,
                     )
-                    for tr_row in await tr_cursor.fetchall():
-                        te_rev_info[tr_row["job_id"]] = (
-                            int(tr_row["rev_cnt"] or 0),
-                            int(tr_row["fh_cnt"] or 0),
-                            int(tr_row["fh_mismatch"] or 0),
+                    for fh_row in await fh_cursor.fetchall():
+                        fh_status_by_id[fh_row["job_id"]] = (
+                            int(fh_row["fh_cnt"] or 0),
+                            int(fh_row["fh_mismatch"] or 0),
                         )
+
+                stale_te_rows = []
                 for row in te_rev_check_rows:
                     job_id = row["job_id"]
-                    info = te_rev_info.get(job_id)
-                    if info is None:
-                        continue
-                    new_rev, fh_cnt, fh_mismatch = info
+                    fh_cnt, fh_mismatch = fh_status_by_id.get(job_id, (0, 0))
                     is_v3 = (row["denorm_version"] or 0) >= TEST_COUNTS_DENORM_VERSION
                     row_fc = int(row["failure_count"] or 0)
                     fh_consistent = (
@@ -15190,6 +15199,40 @@ async def get_report_totals(
                         and not fh_mismatch
                     )
                     if not fh_consistent:
+                        stale_te_rows.append(row)
+
+                # Step 2: compute reviewed_count from failed test_entries only
+                # for jobs whose failure_history is missing or stale.
+                if stale_te_rows:
+                    stale_ids = [row["job_id"] for row in stale_te_rows]
+                    te_rev_by_id: dict[str, int] = {}
+                    for start in range(0, len(stale_ids), _JOB_ID_QUERY_CHUNK):
+                        chunk = stale_ids[start : start + _JOB_ID_QUERY_CHUNK]
+                        placeholders = ",".join("?" for _ in chunk)
+                        tr_cursor = await db.execute(
+                            f"SELECT te.job_id,"
+                            f" SUM(CASE WHEN EXISTS ("
+                            f"   SELECT 1 FROM failure_reviews fr"
+                            f"   WHERE fr.job_id = te.job_id"
+                            f"     AND fr.test_name = te.test_name"
+                            f"     AND fr.child_job_name = te.child_job_name"
+                            f"     AND fr.child_build_number IN (te.child_build_number, 0)"
+                            f"     AND fr.reviewed = 1"
+                            f"     AND fr.username != ''"
+                            f" ) THEN 1 ELSE 0 END) AS rev_cnt"
+                            f" FROM test_entries te"
+                            f" WHERE te.job_id IN ({placeholders}) AND te.status = 'failed'"
+                            f" GROUP BY te.job_id",
+                            chunk,
+                        )
+                        for tr_row in await tr_cursor.fetchall():
+                            te_rev_by_id[tr_row["job_id"]] = int(tr_row["rev_cnt"] or 0)
+
+                    for row in stale_te_rows:
+                        job_id = row["job_id"]
+                        new_rev = te_rev_by_id.get(job_id)
+                        if new_rev is None:
+                            continue
                         old_rev = int(row["reviewed_count"] or 0)
                         total_reviewed += new_rev - old_rev
                         if job_id in reviewed_by_id:

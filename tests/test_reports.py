@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -956,6 +957,133 @@ class TestReportTotals:
                     assert "SCAN per_job" in plan_text, (idx, plan_text)
                     if idx == 2:
                         assert "MATERIALIZE matching_jobs" in plan_text, plan_text
+
+    @pytest.mark.asyncio
+    async def test_report_totals_new_child_scope_failure_and_large_pipeline_perf(
+        self, setup_test_db: Path
+    ) -> None:
+        """Reports catch stale child-scope history and stay fast on off-page large pipelines (1b1b3474, c984cea9)."""
+        pad = "p" * 2048
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            # 1. Re-analyzed job: reviewed child-a#10 replaced by unreviewed child-b#20,
+            #    stale failure_history still holds child-a#10 (equal failure_count=1).
+            swapped_payload = {
+                "job_name": "rep-child-swap",
+                "build_number": 1,
+                "failures": [],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-b",
+                        "build_number": 20,
+                        "failures": [{"test_name": "t_new_b"}],
+                    }
+                ],
+                "pad": pad,
+            }
+            await storage.save_result(
+                job_id="rep-child-swap", status="completed", result=swapped_payload
+            )
+
+            # 2. Five large healthy nested pipelines (each 500 intermediate failed
+            #    test_entries absent from failure_history + 500 reviewed leaf failures).
+            for idx in range(5):
+                jid = f"rep-large-pipe-{idx}"
+                payload = {
+                    "job_name": f"rep-top-pipe-{idx}",
+                    "build_number": 10 + idx,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "mid-stage",
+                            "build_number": 100 + idx,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-console",
+                                    "build_number": 200 + idx,
+                                    "failures": [
+                                        {"test_name": f"leaf_f_{k}"} for k in range(500)
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    job_id=jid, status="completed", result=payload
+                )
+                await storage.populate_failure_history(jid, payload)
+                await storage.replace_job_test_entries(
+                    jid,
+                    [],
+                    [
+                        (
+                            "mid-stage",
+                            100 + idx,
+                            [
+                                {
+                                    "test_name": f"mid_f_{k}",
+                                    "duration": 0.1,
+                                    "status": "failed",
+                                }
+                                for k in range(500)
+                            ],
+                        )
+                    ],
+                )
+
+            async with storage._connect_db() as conn:
+                await conn.execute(
+                    "INSERT INTO failure_history"
+                    " (job_id, job_name, build_number, test_name,"
+                    " child_job_name, child_build_number, error_signature)"
+                    " VALUES ('rep-child-swap', 'rep-child-swap', 1, 't_old_a', 'child-a', 10, 'sig_old')"
+                )
+                await conn.execute(
+                    "INSERT INTO test_entries"
+                    " (job_id, child_job_name, child_build_number, test_name, status)"
+                    " VALUES ('rep-child-swap', 'child-b', 20, 't_new_b', 'failed')"
+                )
+                reviews = [("rep-child-swap", "t_old_a", "child-a", 10)] + [
+                    (f"rep-large-pipe-{idx}", f"leaf_f_{k}", "leaf-console", 200 + idx)
+                    for idx in range(5)
+                    for k in range(500)
+                ]
+                await conn.executemany(
+                    "INSERT INTO failure_reviews"
+                    " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                    " VALUES (?, ?, ?, ?, 1, 'alice')",
+                    reviews,
+                )
+                await conn.commit()
+
+            # Paginated request (4 of the 5 large pipelines are off-page) must stay fast & exact
+            t0 = time.perf_counter()
+            paged = await storage.get_report_totals(limit=1, offset=0)
+            elapsed = time.perf_counter() - t0
+            assert paged["total_jobs"] == 6
+            assert paged["total_failures"] == 2501
+            assert paged["total_reviewed"] == 2500
+            assert elapsed < 1.0, (
+                f"Expected sub-second report totals, got {elapsed:.3f}s"
+            )
+
+            has_unrev = await storage.get_report_totals(
+                review_status="has_unreviewed", limit=0
+            )
+            assert [j["job_id"] for j in has_unrev["jobs"]] == ["rep-child-swap"]
+            assert has_unrev["total_failures"] == 1
+            assert has_unrev["total_reviewed"] == 0
+
+            fully_rev = await storage.get_report_totals(
+                review_status="fully_reviewed", limit=0
+            )
+            assert {j["job_id"] for j in fully_rev["jobs"]} == {
+                f"rep-large-pipe-{idx}" for idx in range(5)
+            }
+            assert fully_rev["total_failures"] == 2500
+            assert fully_rev["total_reviewed"] == 2500
 
 
 class TestReportOverrides:

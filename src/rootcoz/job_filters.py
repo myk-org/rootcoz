@@ -601,24 +601,34 @@ def effective_failure_count_sql(
     )
 
 
-def failure_history_mismatch_sql(job_id_col: str) -> str:
-    """SQL ``EXISTS`` predicate true when ``failure_history`` disagrees with
-    ``test_entries`` inside any scope present in ``failure_history``.
+def failure_history_mismatch_sql(
+    job_id_col: str, results_alias: str | None = None
+) -> str:
+    """SQL predicate true when ``failure_history`` disagrees with current state.
 
-    Scoped to ``(child_job_name, child_build_number)`` pairs that exist in
-    ``failure_history`` so intermediate Jenkins pipeline scopes (which carry
-    failed ``test_entries`` while delegating analysis to descendants) never
-    invalidate a fresh descendant ``failure_history``, while stale rows
-    (missing tests or lower multiplicity in an analyzed scope) are rejected.
+    Combines two linear-time, index-backed checks:
+    1. When *results_alias* is provided and ``child_jobs_synced = 1``, rejects
+       ``failure_history`` rows referencing a ``child_job_name`` absent from
+       ``result_child_jobs`` (covering scan on ``idx_fh_job_context`` + PK seek
+       on ``result_child_jobs``).
+    2. Drives from ``DISTINCT (child_job_name, child_build_number)`` scopes in
+       ``failure_history`` via ``CROSS JOIN`` into
+       ``idx_test_entries_job_status (job_id, child_job_name, child_build_number,
+       status)`` so intermediate Jenkins pipeline scopes absent from
+       ``failure_history`` are never scanned, while stale rows (missing tests or
+       lower multiplicity in any analyzed scope) are rejected.
     """
     jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
-    return (
-        f"EXISTS (SELECT 1 FROM test_entries te_chk"
-        f" WHERE te_chk.job_id = {jid} AND te_chk.status = 'failed'"
-        f" AND EXISTS (SELECT 1 FROM failure_history fh_scope"
-        f" WHERE fh_scope.job_id = {jid}"
-        f" AND fh_scope.child_job_name = te_chk.child_job_name"
-        f" AND fh_scope.child_build_number = te_chk.child_build_number)"
+    scope_mismatch = (
+        f"EXISTS (SELECT 1 FROM ("
+        f"SELECT DISTINCT fh_s.child_job_name, fh_s.child_build_number"
+        f" FROM failure_history fh_s WHERE fh_s.job_id = {jid}"
+        f") fh_scopes"
+        f" CROSS JOIN test_entries te_chk"
+        f" WHERE te_chk.job_id = {jid}"
+        f" AND te_chk.child_job_name = fh_scopes.child_job_name"
+        f" AND te_chk.child_build_number = fh_scopes.child_build_number"
+        f" AND te_chk.status = 'failed'"
         f" GROUP BY te_chk.child_job_name, te_chk.child_build_number, te_chk.test_name"
         f" HAVING COUNT(*) > ("
         f"SELECT COUNT(*) FROM failure_history fh_chk"
@@ -627,6 +637,20 @@ def failure_history_mismatch_sql(job_id_col: str) -> str:
         f" AND fh_chk.child_job_name = te_chk.child_job_name"
         f" AND fh_chk.child_build_number = te_chk.child_build_number))"
     )
+    if results_alias is None:
+        return scope_mismatch
+    a = _validate_sql_identifier(results_alias, allow_qualified=False)
+    stale_child_job = (
+        f"({a}.child_jobs_synced = 1 AND EXISTS ("
+        f"SELECT 1 FROM failure_history fh_cj"
+        f" WHERE fh_cj.job_id = {jid}"
+        f" AND fh_cj.child_job_name != ''"
+        f" AND NOT EXISTS ("
+        f"SELECT 1 FROM result_child_jobs rcj"
+        f" WHERE rcj.job_id = {jid}"
+        f" AND rcj.child_job_name = fh_cj.child_job_name)))"
+    )
+    return f"({stale_child_job} OR {scope_mismatch})"
 
 
 def reviewed_failure_count_sql(
@@ -713,11 +737,12 @@ def reviewed_failure_count_sql(
             f"AND fr_rs.child_build_number IN (te_rs.child_build_number, 0) "
             f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
         )
-        # Reject stale failure_history that disagrees with current test_entries
-        # inside any analyzed scope (e.g. after an in-place re-analysis whose
-        # failure_history rewrite failed), without penalizing intermediate
-        # Jenkins pipeline scopes that delegate analysis to descendants.
-        fh_consistent += f" AND NOT {failure_history_mismatch_sql(jid)}"
+        # Reject stale failure_history that references removed child jobs or
+        # disagrees with current test_entries inside any analyzed scope (e.g.
+        # after an in-place re-analysis whose failure_history rewrite failed),
+        # without penalizing intermediate Jenkins pipeline scopes that delegate
+        # analysis to descendants.
+        fh_consistent += f" AND NOT {failure_history_mismatch_sql(jid, a)}"
         te_fallback_branch = (
             f" WHEN EXISTS (SELECT 1 FROM test_entries te_rs"
             f" WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"

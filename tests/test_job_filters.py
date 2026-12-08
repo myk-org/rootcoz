@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -630,6 +631,8 @@ class TestSQLPredicateCompilation:
                 job_filters.effective_failure_count_sql(bad_alias)
             with pytest.raises(ValueError, match="Invalid SQL identifier"):
                 job_filters.reviewed_failure_count_sql("r.job_id", bad_alias)
+            with pytest.raises(ValueError, match="Invalid SQL identifier"):
+                job_filters.failure_history_mismatch_sql("r.job_id", bad_alias)
             for status in ("partially_reviewed", "has_unreviewed", "fully_reviewed"):
                 with pytest.raises(ValueError, match="Invalid SQL identifier"):
                     job_filters.build_review_status_predicate(
@@ -3769,3 +3772,353 @@ class TestReviewStatusProgressFilters:
             "nested-console-leaf": 1,
             "nested-mixed-leaves": 2,
         }
+
+    def test_new_child_scope_failures_remain_in_triage(
+        self, temp_db_path: Path
+    ) -> None:
+        """Re-analysis moving failures to a new child scope never hides them from triage (1b1b3474)."""
+        from rootcoz import main as main_mod
+
+        pad = "p" * 2048
+
+        async def _check() -> tuple[dict[str, set[str]], dict[str, int], int]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+
+                # 1. Read-side defense-in-depth: child-a#10 reviewed failure replaced by
+                #    unreviewed child-b#20 failure (equal count 1 == 1) with stale failure_history.
+                child_b_payload = {
+                    "job_name": "pipe-child-swap",
+                    "build_number": 1,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-b",
+                            "build_number": 20,
+                            "failures": [{"test_name": "t_new_b"}],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-child-swap", status="completed", result=child_b_payload
+                )
+
+                # 2. Read-side defense-in-depth: child-a#10 reviewed failure replaced by
+                #    unreviewed top-level failure (equal count 1 == 1) with stale failure_history.
+                top_new_payload = {
+                    "job_name": "pipe-child-to-top",
+                    "build_number": 2,
+                    "failures": [{"test_name": "t_new_top"}],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-child-to-top", status="completed", result=top_new_payload
+                )
+
+                # 3. Read-side defense-in-depth: nested pipeline mid-job#10 -> leaf-old#20
+                #    replaced by mid-job#10 -> leaf-new#30 (equal count 1 == 1).
+                nested_new_leaf_payload = {
+                    "job_name": "pipe-leaf-swap",
+                    "build_number": 3,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "mid-job",
+                            "build_number": 10,
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-new",
+                                    "build_number": 30,
+                                    "failures": [{"test_name": "t_leaf_new"}],
+                                }
+                            ],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "stale-leaf-swap",
+                    status="completed",
+                    result=nested_new_leaf_payload,
+                )
+
+                # 4. Write-side atomic guard: same child job name, new build number
+                #    (child-a#10 -> child-a#11) when BOTH populate_failure_history and
+                #    delete_failure_history fail; update_status clears stale history atomically.
+                old_same_child_payload = {
+                    "job_name": "pipe-same-child-build",
+                    "build_number": 4,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 10,
+                            "failures": [{"test_name": "t_old_a10"}],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                await storage.save_result(
+                    "atomic-same-child-build",
+                    status="completed",
+                    result=old_same_child_payload,
+                )
+                await storage.populate_failure_history(
+                    "atomic-same-child-build", old_same_child_payload
+                )
+
+                new_same_child_payload = {
+                    "job_name": "pipe-same-child-build",
+                    "build_number": 4,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-a",
+                            "build_number": 11,
+                            "failures": [{"test_name": "t_new_a11"}],
+                        }
+                    ],
+                    "pad": pad,
+                }
+                with (
+                    patch.object(
+                        main_mod,
+                        "populate_failure_history",
+                        side_effect=RuntimeError("simulated rewrite failure"),
+                    ),
+                    patch.object(
+                        main_mod,
+                        "delete_failure_history",
+                        side_effect=RuntimeError("simulated cleanup failure"),
+                    ),
+                ):
+                    fh_synced = await main_mod._populate_failure_history_or_clear(
+                        "atomic-same-child-build", new_same_child_payload
+                    )
+                assert fh_synced is False
+                await storage.replace_job_test_entries(
+                    "atomic-same-child-build",
+                    [],
+                    [
+                        (
+                            "child-a",
+                            11,
+                            [
+                                {
+                                    "test_name": "t_new_a11",
+                                    "duration": 1.0,
+                                    "status": "failed",
+                                }
+                            ],
+                        )
+                    ],
+                )
+                await storage.update_status(
+                    "atomic-same-child-build",
+                    "completed",
+                    new_same_child_payload,
+                    clear_stale_failure_history=not fh_synced,
+                )
+
+                async with storage._connect_db() as db:
+                    remaining_atomic_fh = (
+                        await (
+                            await db.execute(
+                                "SELECT COUNT(*) FROM failure_history"
+                                " WHERE job_id = 'atomic-same-child-build'"
+                            )
+                        ).fetchone()
+                    )[0]
+                    await db.executemany(
+                        "INSERT INTO failure_history"
+                        " (job_id, job_name, build_number, test_name,"
+                        " child_job_name, child_build_number, error_signature)"
+                        " VALUES (?, 'j', 1, ?, ?, ?, 'sig')",
+                        [
+                            ("stale-child-swap", "t_old_a", "child-a", 10),
+                            ("stale-child-to-top", "t_old_a", "child-a", 10),
+                            ("stale-leaf-swap", "t_leaf_old", "leaf-old", 20),
+                        ],
+                    )
+                    await db.executemany(
+                        "INSERT INTO test_entries"
+                        " (job_id, child_job_name, child_build_number, test_name, status)"
+                        " VALUES (?, ?, ?, ?, 'failed')",
+                        [
+                            ("stale-child-swap", "child-b", 20, "t_new_b"),
+                            ("stale-child-to-top", "", 0, "t_new_top"),
+                            ("stale-leaf-swap", "mid-job", 10, "t_mid"),
+                            ("stale-leaf-swap", "leaf-new", 30, "t_leaf_new"),
+                        ],
+                    )
+                    await db.executemany(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                        " VALUES (?, ?, ?, ?, 1, 'alice')",
+                        [
+                            ("stale-child-swap", "t_old_a", "child-a", 10),
+                            ("stale-child-to-top", "t_old_a", "child-a", 10),
+                            ("stale-leaf-swap", "t_leaf_old", "leaf-old", 20),
+                            ("atomic-same-child-build", "t_old_a10", "child-a", 10),
+                        ],
+                    )
+                    await db.commit()
+
+                results_by_status: dict[str, set[str]] = {}
+                for status_val in (
+                    "partially_reviewed",
+                    "has_unreviewed",
+                    "fully_reviewed",
+                ):
+                    listing = await storage.list_results_for_dashboard_filtered(
+                        review_status=status_val, limit=0
+                    )
+                    results_by_status[status_val] = {
+                        j["job_id"] for j in listing["jobs"]
+                    }
+
+                totals = await storage.get_report_totals(limit=0)
+                reviewed_by_id = {
+                    j["job_id"]: j["reviewed_count"] for j in totals["jobs"]
+                }
+                return results_by_status, reviewed_by_id, remaining_atomic_fh
+
+        got, reviewed_by_id, remaining_atomic_fh = asyncio.run(_check())
+        expected_ids = {
+            "stale-child-swap",
+            "stale-child-to-top",
+            "stale-leaf-swap",
+            "atomic-same-child-build",
+        }
+        assert remaining_atomic_fh == 0
+        assert got["has_unreviewed"] == expected_ids
+        assert got["fully_reviewed"] == set()
+        assert got["partially_reviewed"] == set()
+        assert reviewed_by_id == dict.fromkeys(expected_ids, 0)
+
+    def test_failure_history_mismatch_sql_linear_plan_and_large_pipeline_perf(
+        self, temp_db_path: Path
+    ) -> None:
+        """Large pipelines with many intermediate failed test_entries stay linear and fast (c984cea9)."""
+        pad = "p" * 2048
+
+        async def _check() -> tuple[dict[str, list[str]], set[str], set[str], float]:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                # 5 large pipelines x (600 intermediate failed test_entries + 500 leaf failures)
+                for idx in range(5):
+                    jid = f"large-pipe-{idx}"
+                    leaf_failures = [{"test_name": f"leaf_f_{k}"} for k in range(500)]
+                    payload = {
+                        "job_name": f"top-large-{idx}",
+                        "build_number": idx + 1,
+                        "failures": [],
+                        "child_job_analyses": [
+                            {
+                                "job_name": "mid-stage",
+                                "build_number": 100 + idx,
+                                "failures": [],
+                                "failed_children": [
+                                    {
+                                        "job_name": "leaf-console",
+                                        "build_number": 200 + idx,
+                                        "failures": leaf_failures,
+                                    }
+                                ],
+                            }
+                        ],
+                        "pad": pad,
+                    }
+                    await storage.save_result(jid, status="completed", result=payload)
+                    await storage.populate_failure_history(jid, payload)
+                    await storage.replace_job_test_entries(
+                        jid,
+                        [],
+                        [
+                            (
+                                "mid-stage",
+                                100 + idx,
+                                [
+                                    {
+                                        "test_name": f"mid_fail_{k}",
+                                        "duration": 0.1,
+                                        "status": "failed",
+                                    }
+                                    for k in range(600)
+                                ],
+                            )
+                        ],
+                    )
+                async with storage._connect_db() as db:
+                    await db.executemany(
+                        "INSERT INTO failure_reviews"
+                        " (job_id, test_name, child_job_name, child_build_number, reviewed, username)"
+                        " VALUES (?, ?, 'leaf-console', ?, 1, 'alice')",
+                        [
+                            (f"large-pipe-{idx}", f"leaf_f_{k}", 200 + idx)
+                            for idx in range(5)
+                            for k in range(500)
+                        ],
+                    )
+                    await db.commit()
+
+                    plans: dict[str, list[str]] = {}
+                    mismatch_sql = job_filters.failure_history_mismatch_sql(
+                        "r.job_id", "r"
+                    )
+                    for stage in ("pre_analyze", "post_analyze"):
+                        if stage == "post_analyze":
+                            await db.execute("ANALYZE")
+                        rows = await (
+                            await db.execute(
+                                f"EXPLAIN QUERY PLAN SELECT r.job_id FROM results r WHERE {mismatch_sql}"
+                            )
+                        ).fetchall()
+                        plans[stage] = [row["detail"] for row in rows]
+
+                t0 = time.perf_counter()
+                full_listing = await storage.list_results_for_dashboard_filtered(
+                    review_status="fully_reviewed", limit=0
+                )
+                unrev_listing = await storage.list_results_for_dashboard_filtered(
+                    review_status="has_unreviewed", limit=0
+                )
+                elapsed = time.perf_counter() - t0
+                return (
+                    plans,
+                    {j["job_id"] for j in full_listing["jobs"]},
+                    {j["job_id"] for j in unrev_listing["jobs"]},
+                    elapsed,
+                )
+
+        plans, full_ids, unrev_ids, elapsed = asyncio.run(_check())
+        for stage, lines in plans.items():
+            joined = "\n".join(lines)
+            assert (
+                "SEARCH te_chk USING INDEX idx_test_entries_job_status"
+                " (job_id=? AND child_job_name=? AND child_build_number=? AND status=?)"
+                in joined
+            ), (stage, joined)
+            assert (
+                "SEARCH rcj USING COVERING INDEX sqlite_autoindex_result_child_jobs_1"
+                " (job_id=? AND child_job_name=?)" in joined
+            ), (stage, joined)
+            assert (
+                "SEARCH fh_chk USING COVERING INDEX idx_fh_job_context"
+                " (job_id=? AND test_name=? AND child_job_name=? AND child_build_number=?)"
+                in joined
+            ), (stage, joined)
+            assert (
+                "SEARCH te_chk USING INDEX idx_test_entries_job_status (job_id=?)"
+                not in joined
+            ), (
+                stage,
+                joined,
+            )
+        assert full_ids == {f"large-pipe-{idx}" for idx in range(5)}
+        assert unrev_ids == set()
+        assert elapsed < 1.0, (
+            f"Expected sub-second linear execution, got {elapsed:.3f}s"
+        )
