@@ -34,6 +34,8 @@ def main() -> int:
         [
             "docker",
             "compose",
+            "--env-file",
+            os.devnull,
             "-f",
             "docker-compose.yaml",
             "config",

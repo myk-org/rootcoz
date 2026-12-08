@@ -16,7 +16,7 @@ One shared container (`rootcoz-mock-servers`) answers for 17 external integratio
 - **OpenShift OAuth SSO** (bare-origin on `127.0.0.1:18085` and `:9911`): `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token` (with optional PKCE S256), `/apis/user.openshift.io/v1/users/~`, and `/apis/user.openshift.io/v1/identities/{name}`
 - **GitHub REST & OAuth SSO** (host-routed `api.github.com`, opt-in via `--with-github`, plus `/github-oauth`): `/user`, `/user/emails`, search with `X-RateLimit-*` headers, issues, pull request JSON and unified diffs (`Accept: application/vnd.github.v3.diff`), releases (including `myk-org/rootcoz` for offline `/api/releases/latest`), repo contents, and OAuth code exchange
 - **Offline Git Smart-HTTP** (`/git`): build-time bare repositories (`demo-repo.git` public and `private-demo-repo.git` Basic/Bearer-authenticated) served via `git-http-backend` CGI with `.rootcoz/settings.json`, prompts, and pytest files
-- **Alerting Sinks** (`/slack` + TCP SMTP `:1025`): Slack incoming webhook (`/slack/webhook`, `/slack/webhook/{ns}`) and a pure-Python asyncio SMTP server whose received emails are inspected at `GET /__meta/emails[?ns=<ns>]`
+- **Alerting Sinks** (`/slack` + TCP SMTP `:1025`): Slack incoming webhook (`/slack/webhook`, `/slack/webhook/{ns}`) and a pure-Python asyncio SMTP server whose received emails are inspected at `GET /__meta/emails?ns=<ns>`
 - **Sidecar SSE streaming & fault injector** (`/sidecar-fault`): SSE turn event streaming (`GET /sessions/{id}/events` emitting `session`, `turn_start`, `text_delta`, `turn_end`), session `abort`, `models/refresh`, `models/{provider}/status`, `transcripts/recording` toggle/reset, and on-demand fault injection
 
 **Intentional Exemption — Web Push (`src/rootcoz/notifications.py`):** Web Push delivery (`_PublicHTTPSConnection`, lines 170–200) resolves DNS at connect time and blocks all private/non-public IPs as an SSRF defense. Because private mock-server addresses are refused by construction, Web Push is intentionally unmocked in `e2e/mock-servers/`.
@@ -31,11 +31,11 @@ Bring up the whole stack for the current git worktree:
 ./e2e/run.sh up --detach
 ```
 
-This starts (or reuses) the shared `rootcoz-mock-servers` container and an isolated RootCoz container named after the worktree directory (`rootcoz-e2e-<worktree>`), then resets that run's mock-server namespace and prints the UI, API, and sidecar URLs.
+This starts (or reuses) the shared `rootcoz-mock-servers` container and an isolated RootCoz container named after the worktree directory and path hash (`rootcoz-e2e-<worktree>-<hash>`), then resets that run's mock-server namespace and prints the loopback-bound UI, API, and sidecar URLs.
 
 No manual preparation is required and nothing is written into your working tree:
-- The database lives in the per-project named Docker volume `e2e-data`.
-- Free host ports, an ephemeral `E2E_ADMIN_KEY`, and a Fernet `ROOTCOZ_ENCRYPTION_KEY` are generated per worktree and stored in `/tmp/rootcoz-e2e/rootcoz-e2e-<worktree>.env` (mode 600). The admin key is never printed — `source` that file when a script needs it.
+- The database lives in the per-project named Docker volume `e2e-data`; `src/` is mounted read-only and the built React UI is served directly from the image on `:8000` (zero writes into the checkout).
+- Free host ports (bound to `127.0.0.1`), an ephemeral `E2E_ADMIN_KEY`, and a Fernet `ROOTCOZ_ENCRYPTION_KEY` are generated per worktree and stored in `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (mode 600). The admin key is never printed — read it from that file when a script needs it.
 - Demo metadata rules are mounted read-only from `e2e/metadata-rules.yaml`, and Jenkins/Prow/Report Portal point at the mock servers by default (override with `--env-file <file>` or in Server Settings).
 
 Lifecycle and verification:

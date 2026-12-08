@@ -2,10 +2,13 @@
 #
 # Bring it up with `./e2e/run.sh up` — never directly: run.sh allocates free host
 # ports, generates the ephemeral ADMIN_KEY / encryption key, and writes them to
-# /tmp/rootcoz-e2e/<container>.env (mode 600), which is passed as `--env-file`.
+# ${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/<container>.env (mode 600), which is
+# passed as `--env-file`.
 #
 # Zero host leftovers:
 #   * database lives in the per-project named volume `e2e-data` (removed by `down -v`)
+#   * `../src` is mounted read-only; the built React frontend lives in the container
+#     image (`/app/frontend/dist`) and is served on port 8000 alongside the API
 #   * TLS material comes read-only from the shared `rootcoz-mock-servers-tls` volume
 #     (public cert.pem + ca-bundle.crt only; the private key never leaves the
 #     mock-servers container)
@@ -23,24 +26,23 @@ services:
     user: "${E2E_UID:-1000}:0"
     restart: unless-stopped
     ports:
-      - "${E2E_API_PORT:-18700}:8000"
-      - "${E2E_UI_PORT:-15173}:5173"
-      - "${E2E_SIDECAR_PORT:-19100}:9100"
+      - "127.0.0.1:${E2E_API_PORT:-18700}:8000"
+      - "127.0.0.1:${E2E_SIDECAR_PORT:-19100}:9100"
     volumes:
       - e2e-data:/data
-      - ../src:/app/src
-      - ../frontend:/app/frontend
+      - ../src:/app/src:ro
       - ./metadata-rules.yaml:/config/metadata-rules.yaml:ro
       - mock-servers-tls:/etc/rootcoz-mock-servers:ro
     environment:
       DEV_MODE: "true"
+      PYTHONDONTWRITEBYTECODE: "1"
       SECURE_COOKIES: "false"
       LOG_LEVEL: "${E2E_LOG_LEVEL:-INFO}"
       ADMIN_KEY: "${E2E_ADMIN_KEY:?set by e2e/run.sh}"
       ROOTCOZ_ENCRYPTION_KEY: "${E2E_ENCRYPTION_KEY:?set by e2e/run.sh}"
       PUBLIC_BASE_URL: "http://localhost:${E2E_API_PORT:-18700}"
       METADATA_RULES_FILE: "/config/metadata-rules.yaml"
-      SIDECAR_HOST: "127.0.0.1"
+      SIDECAR_HOST: "0.0.0.0"
       SIDECAR_PORT: "9100"
       SSL_CERT_FILE: "/etc/rootcoz-mock-servers/ca-bundle.crt"
       REQUESTS_CA_BUNDLE: "/etc/rootcoz-mock-servers/ca-bundle.crt"
@@ -54,8 +56,8 @@ services:
       JENKINS_USER: "e2e"
       JENKINS_PASSWORD: "${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
       JENKINS_SSL_VERIFY: "true"
-      PROW_URL: "https://rootcoz-mock-servers:9911/prow"
-      GCS_BUCKET: "rootcoz-e2e-prow"
+      PROW_URL: "https://rootcoz-mock-servers:9911/prow/${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
+      GCS_BUCKET: "rootcoz-e2e-prow--${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
       ENABLE_REPORTPORTAL: "true"
       REPORTPORTAL_URL: "https://rootcoz-mock-servers:9911/reportportal"
       REPORTPORTAL_PROJECT: "DEMO"

@@ -4,8 +4,9 @@ Executed via ``./e2e/run.sh test`` (or ``./e2e/run.sh test --fullstack-only``) a
 booting the stack with ``./e2e/run.sh up --detach [--with-github]``.
 
 Reads connection details from environment variables loaded from
-``/tmp/rootcoz-e2e/<container>.env``:
+``${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/<container>.env``:
 - ``E2E_API_PORT``
+- ``E2E_SIDECAR_PORT``
 - ``E2E_ADMIN_KEY`` (used ONLY to provision/delete throwaway users; never logged)
 - ``MOCK_SERVERS_RUN_ID``
 - ``E2E_CONTAINER_NAME``
@@ -295,9 +296,13 @@ def _walk_browser_sso_flow(
 
 
 def test_health_and_dynamic_rbac(ctx: E2EContext) -> None:
+    sidecar_port = _require_env("E2E_SIDECAR_PORT")
     with httpx.Client(timeout=15.0) as client:
         assert client.get(f"{ctx.base_url}/health").status_code == 200
         assert client.get(f"{ctx.base_url}/api/health").status_code == 200
+        sidecar_health = client.get(f"http://127.0.0.1:{sidecar_port}/health")
+        assert sidecar_health.status_code == 200
+        assert sidecar_health.json().get("status") == "ok"
 
         users_resp = client.get(
             f"{ctx.base_url}/api/admin/users",
@@ -413,7 +418,9 @@ def test_admin_integration_probes(ctx: E2EContext) -> None:
             req_log = _mock_request(
                 ctx.container, "GET", "/__meta/requests", {"ns": ctx.run_id}
             )
-            assert len(req_log["requests"]) > 0
+            recorded_routes = {r["route"] for r in req_log["requests"]}
+            assert "/prow/api/jobs" in recorded_routes, recorded_routes
+            assert "/storage/v1/b/{bucket}/o" in recorded_routes, recorded_routes
         finally:
             if modified:
                 ctx.reset_settings(client, modified)

@@ -2,11 +2,11 @@
 # Zero-prep lifecycle runner for the single shared rootcoz-mock-servers container.
 #
 # Commands:
-#   up [--rebuild] [--with-github]  Start (or idempotently reuse) rootcoz-mock-servers
-#   down                            Stop & remove container, TLS volume, and network
-#   status                          Show container health, mounts, namespaces, peers
-#   check                           Run all 4 static checks
-#   test [pytest args...]           Ensure mock-servers is up and run live pytest suite
+#   up [--rebuild] [--with-github] [--force]  Start (or idempotently reuse) rootcoz-mock-servers
+#   down [--force]                            Stop & remove container, TLS volume, and network
+#   status                                    Show container health, mounts, namespaces, peers
+#   check                                     Run all 4 static checks
+#   test [pytest args...]                     Ensure mock-servers is up and run live pytest suite
 set -euo pipefail
 
 MOCK_SERVERS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,12 +39,24 @@ has_github_alias() {
     | grep -qw 'api.github.com'
 }
 
+active_peers() {
+  # Names of containers on $NETWORK other than $CONTAINER itself.
+  if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
+    return 0
+  fi
+  local raw name peers=()
+  raw="$(docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' "$NETWORK" 2>/dev/null || true)"
+  for name in $raw; do
+    [[ "$name" == "$CONTAINER" ]] && continue
+    peers+=("$name")
+  done
+  echo "${peers[*]:-}"
+}
+
 export_aliases() {
   local with_github="$1"
-  while IFS='=' read -r var val; do
-    [[ -n "$var" ]] || continue
-    export "$var=$val"
-  done < <(
+  local aliases_out
+  aliases_out="$(
     run_py - "$ANNOTATIONS" "$with_github" <<'PY'
 import sys
 import yaml
@@ -62,7 +74,19 @@ for mount in data["mounts"]:
     else:
         print(f"{var}={mount['host']}")
 PY
-  )
+  )" || {
+    echo "[mock-servers] ERROR: failed to resolve vendor aliases from $ANNOTATIONS" >&2
+    return 1
+  }
+  if [[ -z "${aliases_out// /}" ]]; then
+    echo "[mock-servers] ERROR: no vendor aliases resolved from $ANNOTATIONS" >&2
+    return 1
+  fi
+  local var val
+  while IFS='=' read -r var val; do
+    [[ -n "$var" ]] || continue
+    export "$var=$val"
+  done <<<"$aliases_out"
 }
 
 wait_healthy() {
@@ -88,12 +112,14 @@ wait_healthy() {
 cmd_up() {
   local rebuild=0
   local with_github=0
+  local force=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --rebuild) rebuild=1 ;;
       --with-github) with_github=1 ;;
+      --force) force=1 ;;
       -h|--help)
-        echo "Usage: $0 up [--rebuild] [--with-github]"
+        echo "Usage: $0 up [--rebuild] [--with-github] [--force]"
         return 0
         ;;
       *)
@@ -113,6 +139,8 @@ cmd_up() {
   if [[ "$need_recreate" -eq 0 ]] && container_running && [[ "$(container_health)" == "healthy" ]]; then
     if [[ "$with_github" -eq 1 ]] && ! has_github_alias; then
       need_recreate=1
+    elif [[ "$with_github" -eq 0 ]] && has_github_alias; then
+      need_recreate=1
     else
       echo "[mock-servers] reusing healthy $CONTAINER"
     fi
@@ -121,12 +149,21 @@ cmd_up() {
   fi
 
   if [[ "$need_recreate" -eq 1 ]]; then
+    if container_running && [[ "$force" -eq 0 ]]; then
+      local peers
+      peers="$(active_peers)"
+      if [[ -n "$peers" ]]; then
+        echo "[mock-servers] ERROR: refusing to recreate $CONTAINER while peer container(s) are attached to $NETWORK: $peers" >&2
+        echo "[mock-servers] stop those stacks first or re-run with --force" >&2
+        return 1
+      fi
+    fi
     export_aliases "$with_github"
     local up_args=(-d)
     if [[ "$rebuild" -eq 1 ]]; then
       up_args+=(--build --force-recreate)
     else
-      up_args+=(--build)
+      up_args+=(--build --force-recreate)
     fi
     docker compose -f "$COMPOSE_FILE" up "${up_args[@]}"
     wait_healthy
@@ -141,7 +178,30 @@ cmd_up() {
 }
 
 cmd_down() {
+  local force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force) force=1 ;;
+      -h|--help)
+        echo "Usage: $0 down [--force]"
+        return 0
+        ;;
+      *)
+        echo "[mock-servers] unknown option for down: $1" >&2
+        return 2
+        ;;
+    esac
+    shift
+  done
+
   if docker inspect "$CONTAINER" >/dev/null 2>&1; then
+    local peers
+    peers="$(active_peers)"
+    if [[ -n "$peers" && "$force" -eq 0 ]]; then
+      echo "[mock-servers] ERROR: refusing to stop $CONTAINER while peer container(s) are attached to $NETWORK: $peers" >&2
+      echo "[mock-servers] stop those stacks first or re-run with --force" >&2
+      return 1
+    fi
     docker compose -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || docker rm -f "$CONTAINER" >/dev/null
     echo "[mock-servers] removed container $CONTAINER"
   else
@@ -206,7 +266,9 @@ cmd_check() {
 }
 
 cmd_test() {
-  cmd_up
+  if ! (container_running && [[ "$(container_health)" == "healthy" ]]); then
+    cmd_up
+  fi
   docker run --rm \
     --network "$NETWORK" \
     -e SSL_CERT_FILE=/etc/rootcoz-mock-servers/ca-bundle.crt \
@@ -223,8 +285,9 @@ usage() {
 Usage: ./e2e/mock-servers/run.sh <command> [args]
 
 Commands:
-  up [--rebuild] [--with-github]  Build/start or reuse healthy rootcoz-mock-servers
-  down                            Remove container, shared TLS volume, and network
+  up [--rebuild] [--with-github] [--force]
+                                  Build/start or reuse healthy rootcoz-mock-servers
+  down [--force]                  Remove container, shared TLS volume, and network
   status                          Inspect container health, mounts, namespaces, peers
   check                           Run all 4 static checks
   test [pytest args...]           Run live pytest suite in an ephemeral container

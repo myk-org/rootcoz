@@ -18,11 +18,11 @@ Real end-to-end verification tests the **running product** — HTTP API, `rootco
 
 2. **Use `e2e/mock-servers/` (`rootcoz-mock-servers`) for all external integrations — zero real external writes:**
    Never write to real Jenkins, Jira, Report Portal, Datadog, Prow/GCS, Greenwave/WaiverDB, or external repositories during E2E runs.
-   - Bring up everything with one command — an isolated `rootcoz-e2e-<worktree>` container plus the shared `rootcoz-mock-servers` container — both idempotent, zero host leftovers:
+   - Bring up everything with one command — an isolated `rootcoz-e2e-<worktree>-<hash>` container plus the shared `rootcoz-mock-servers` container — both idempotent, zero host leftovers:
      ```bash
      ./e2e/run.sh up --detach
      ```
-     It writes the ephemeral `E2E_ADMIN_KEY` and the allocated host ports to `/tmp/rootcoz-e2e/rootcoz-e2e-<worktree>.env` (mode 600, outside the repo). Never echo that key: `source` the state file in your shell instead.
+     It writes the ephemeral `E2E_ADMIN_KEY` and the loopback-only host ports to `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (mode 600, outside the repo). Never echo that key: read it from the state file in your test script instead.
    - Or drive the single shared mock-servers container on its own (the RootCoz container then attaches through `e2e/mock-servers/docker-compose.overlay.yaml`):
      ```bash
      ./e2e/mock-servers/run.sh up

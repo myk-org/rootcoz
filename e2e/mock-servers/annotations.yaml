@@ -62,6 +62,8 @@ mounts:
     alias_var: null
     credentials: []
 
+  # Direct OAuth2 contract stub (Layer 1). RootCoz's GitHubProvider intentionally
+  # hardcodes public OAuth endpoints and bare web host aliasing is disallowed.
   - mount: github-oauth
     routing: path_prefix
     prefix: /github-oauth
@@ -173,7 +175,7 @@ routes:
     fixture: gcs/rootcoz-e2e-prow/ (listed from disk with pagination)
   - mount: prow
     key: /prow/api/jobs
-    served: GET /prow/api/jobs
+    served: GET /prow/api/jobs, GET /prow/{ns}/api/jobs
     fixture: prow/jobs.json
 
   # -- Jira (path prefix + Atlassian gateway + OAuth token mint) --
@@ -337,14 +339,14 @@ routes:
     fixture: validates JSON text, records payload, returns 200 ok
   - mount: slack
     key: /__meta/emails
-    served: TCP SMTP :1025 + GET /__meta/emails[?ns=<ns>] (scoped clear on POST /__meta/reset?ns=<ns>, full clear without ns)
+    served: TCP SMTP :1025 + GET /__meta/emails?ns=<ns> (scoped clear on POST /__meta/reset?ns=<ns>, DELETE /__meta/ns?ns=<ns>)
     fixture: lightweight asyncio SMTP sink
 
   # -- Sidecar fault & streaming stub --
   - mount: sidecar-fault
     key: /sidecar/health
     served: GET /sidecar-fault/{ns}/health
-    fixture: '{"status": "ok"} or forced fault'
+    fixture: '{"status": "ok", "sessions": <count>} or forced fault'
   - mount: sidecar-fault
     key: /sidecar/models
     served: GET /sidecar-fault/{ns}/models
@@ -372,7 +374,7 @@ routes:
   - mount: sidecar-fault
     key: /sidecar/transcripts-recording-reset
     served: POST /sidecar-fault/{ns}/transcripts/recording/reset
-    fixture: resets per-namespace recording override to enabled=false
+    fixture: clears per-namespace recording override and restores RECORD_TRANSCRIPTS env default
   - mount: sidecar-fault
     key: sessions
     served: POST /sidecar-fault/{ns}/sessions, GET/DELETE /sidecar-fault/{ns}/sessions/{id}

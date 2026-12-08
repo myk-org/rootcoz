@@ -32,8 +32,8 @@ Zero host setup and zero leftover files in the git working tree:
 # Inspect status, active namespaces, and connected containers
 ./e2e/mock-servers/run.sh status
 
-# Tear down container, shared TLS volume, and network
-./e2e/mock-servers/run.sh down
+# Tear down container, shared TLS volume, and network (refuses if peer stacks are attached unless --force)
+./e2e/mock-servers/run.sh down [--force]
 ```
 
 ## Attaching a RootCoz Compose Stack
@@ -63,7 +63,8 @@ strictly isolated per namespace.
   - Container-private (`0600`, never shared): `/run/mock-servers-tls/key.pem`,
     `/run/mock-servers-tls/http.keytab`, and `/run/mock-servers-tls/oidc-signing.pem`.
   - Shared read-only volume (`rootcoz-mock-servers-tls` -> `/share/tls/`): `cert.pem`,
-    `ca-bundle.crt`, `mtls/client-{cert,key}.pem`, and `krb5/{krb5.conf,client.keytab}`.
+    `ca-bundle.crt`, `mtls/client-cert.pem` (`0644`), `mtls/client-key.pem` (`0640`, `root:0`),
+    `krb5/krb5.conf` (`0644`), and `krb5/client.keytab` (`0640`, `root:0`).
 - Jenkins `testReport.json` files are derived from `junit.xml` during `docker build`
   (`derive-testreport.py`) and never written to the host tree.
 - `docker-compose.yaml` defaults every `MOCK_SERVERS_ALIAS_*` variable to an inert
@@ -71,19 +72,31 @@ strictly isolated per namespace.
 
 ## Control Plane (`https://rootcoz-mock-servers:9911/__meta/*`)
 
+The control plane is accepted **only** on internal HTTPS port `9911` (requests arriving on
+the browser-facing `:18085` HTTP port or other listeners are rejected with HTTP `403`).
+
 | Endpoint | Purpose |
 |---|---|
 | `GET /__meta/health` | Liveness, mount count, active namespace count |
 | `GET /__meta/routes` | Live route table derived from FastAPI routers |
-| `POST /__meta/reset[?ns=<ns>]` | Create or reset a run namespace (clears SMTP emails mentioning `<ns>`, or all SMTP emails when `ns` is omitted) |
+| `POST /__meta/reset?ns=<ns>` | Create or reset a run namespace and clear SMTP emails matching `<ns>` (`ns` required) |
+| `DELETE /__meta/ns?ns=<ns>` | Retire a namespace and clear its SMTP emails (`ns` required) |
 | `POST /__meta/fail?ns=<ns>&route=<key>&mode=<status>` | Inject HTTP status, delay, redirect, `remaining` count, or response `sequence` |
-| `GET /__meta/requests?ns=<ns>` | Recorded routes (credential headers hashed to `sha256:...`) and non-credential payloads |
-| `GET /__meta/emails[?ns=<ns>]` | Emails received by the built-in asyncio SMTP sink on `:1025` (optionally filtered by `ns`) |
+| `GET /__meta/requests?ns=<ns>` | Recorded routes (bounded ring buffer, credential headers hashed to `sha256:...`) and non-credential payloads |
+| `GET /__meta/emails?ns=<ns>` | Emails received by the built-in asyncio SMTP sink on `:1025` matching `<ns>` (`ns` required) |
 
-## Intentional Exemption: Web Push (`src/rootcoz/notifications.py`)
+## Intentional Design Decisions & Exemptions
 
-Web Push delivery (`src/rootcoz/notifications.py`, lines 170–200) is the one external
-protocol intentionally **not** mocked here. `_PublicHTTPSConnection` validates DNS
-resolution at connect time and refuses every non-public IP address as an SSRF defense, so
-it blocks private container-network mock hosts by construction. Keep Web Push covered by
-unit tests and never weaken `_PublicHTTPSConnection` to reach a local mock.
+- **`api.github.com` opt-in (`--with-github`) & outbound network:** By design, default runs
+  keep `api.github.com` unaliased (fail-closed, verified by `checks/alias_off_render.py`)
+  and keep `rootcoz-mock-servers-net` egress-capable so contributors can optionally run
+  with real AI provider keys via `--env-file`. Pass `--with-github` to mock `api.github.com`
+  locally.
+- **GitHub OAuth SSO (`/github-oauth`):** RootCoz's `GitHubProvider` intentionally hardcodes
+  the public GitHub OAuth endpoints (and host-aliasing the bare web domain is disallowed so
+  browser/git traffic is never hijacked). The `/github-oauth` mount exercises the OAuth2
+  contract directly in Layer 1 tests.
+- **Web Push (`src/rootcoz/notifications.py`, lines 170–200):** `_PublicHTTPSConnection`
+  validates DNS resolution at connect time and refuses every non-public IP address as an
+  SSRF defense, so it blocks private container-network mock hosts by construction. Keep Web
+  Push covered by unit tests and never weaken `_PublicHTTPSConnection` to reach a local mock.

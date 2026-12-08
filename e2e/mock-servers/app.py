@@ -46,6 +46,7 @@ import yaml
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import (
     HTMLResponse,
+    JSONResponse,
     PlainTextResponse,
     RedirectResponse,
     Response,
@@ -65,8 +66,11 @@ MOUNTS: list[dict[str, Any]] = ANNOTATIONS["mounts"]
 
 NS_PATTERN = re.compile(r"^e2e-[a-z0-9-]+$")
 CREDENTIAL_HEADER = re.compile(r"(auth|token|key|secret|cookie)", re.IGNORECASE)
+CONTROL_PORT = int(ANNOTATIONS.get("port", 9911))
 MAX_OBJECTS_PER_NS = 500
+MAX_REQUESTS_PER_NS = 500
 MAX_PAYLOADS_PER_NS = 50
+MAX_NAMESPACES = 100
 MAX_ATTACHMENT_BODY_BYTES = 20 * 1024 * 1024
 DEFAULT_REDIRECT_LOCATION = "https://redirect.example.invalid/login"
 
@@ -135,14 +139,43 @@ def record_smtp_email(mail_from: str, rcpt_to: list[str], raw_data: bytes) -> No
     )
 
 
+def _new_ns_state() -> dict[str, Any]:
+    return {
+        "fails": {},
+        "bodies": {},
+        "faults": {},
+        "sequences": {},
+        "objects": {},
+        "requests": [],
+        "payloads": [],
+    }
+
+
+def _ensure_ns(ns: str) -> dict[str, Any]:
+    """Return namespace state, creating it (and evicting oldest past cap) if absent."""
+    _check_ns(ns)
+    state = _NAMESPACES.get(ns)
+    if state is None:
+        state = _new_ns_state()
+        _NAMESPACES[ns] = state
+        while len(_NAMESPACES) > MAX_NAMESPACES:
+            evicted = next(iter(_NAMESPACES))
+            if evicted == ns:
+                break
+            _NAMESPACES.pop(evicted, None)
+            LOG.info("evicted oldest namespace %s (cap=%d)", evicted, MAX_NAMESPACES)
+    return state
+
+
 def _email_mentions_ns(entry: dict[str, Any], ns: str) -> bool:
-    """Return True when ``ns`` appears in the envelope or message data."""
-    if ns in entry.get("mail_from", ""):
+    """Return True when ``ns`` appears as a bounded token in envelope or message data."""
+    pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(ns)}(?![A-Za-z0-9_-])")
+    if pattern.search(entry.get("mail_from", "")):
         return True
-    if any(ns in rcpt for rcpt in entry.get("rcpt_to", ())):
+    if any(pattern.search(rcpt) for rcpt in entry.get("rcpt_to", ())):
         return True
     return any(
-        ns in str(entry.get(field, ""))
+        pattern.search(str(entry.get(field, "")))
         for field in ("from", "to", "subject", "body", "_raw")
     )
 
@@ -290,6 +323,7 @@ def _record(
     if extra:
         entry.update(extra)
     state["requests"].append(entry)
+    del state["requests"][:-MAX_REQUESTS_PER_NS]
     if payload is not None:
         try:
             decoded: Any = json.loads(payload)
@@ -543,6 +577,15 @@ def _gcs_file(bucket: str, obj: str) -> Path:
     return target
 
 
+def _resolve_gcs_bucket(bucket: str, query_ns: str | None) -> tuple[str, str | None]:
+    """Decode optional ``<bucket>--<ns>`` suffix so live GCS calls carry a run namespace."""
+    if "--" in bucket:
+        base_bucket, candidate = bucket.rsplit("--", 1)
+        if base_bucket and NS_PATTERN.match(candidate):
+            return base_bucket, query_ns or candidate
+    return bucket, query_ns
+
+
 gcs = APIRouter(tags=["mount:gcs"])
 
 
@@ -550,11 +593,15 @@ gcs = APIRouter(tags=["mount:gcs"])
 async def gcs_list(
     bucket: str, request: Request, ns: str | None = Depends(path_ns)
 ) -> dict[str, Any]:
-    _record(ns, "/storage/v1/b/{bucket}/o")
-    _apply_fail(ns, "/gcs/listing")
-    if not BUCKET_PATTERN.match(bucket or "") or not (GCS_HOST_ROOT / bucket).is_dir():
+    real_bucket, effective_ns = _resolve_gcs_bucket(bucket, ns)
+    _record(effective_ns, "/storage/v1/b/{bucket}/o")
+    _apply_fail(effective_ns, "/gcs/listing")
+    if (
+        not BUCKET_PATTERN.match(real_bucket or "")
+        or not (GCS_HOST_ROOT / real_bucket).is_dir()
+    ):
         raise _gcs_404(f"{bucket}/")
-    root = (GCS_HOST_ROOT / bucket).resolve()
+    root = (GCS_HOST_ROOT / real_bucket).resolve()
     params = request.query_params
     prefix = params.get("prefix", "")
     page = _int_param(params.get("pageToken"), 0)
@@ -579,9 +626,10 @@ async def gcs_list(
 async def gcs_object(
     bucket: str, obj: str, ns: str | None = Depends(path_ns)
 ) -> Response:
-    _record(ns, f"/{bucket}/{obj}")
-    _apply_fail(ns, "/gcs/object")
-    path = _gcs_file(bucket, obj)
+    real_bucket, effective_ns = _resolve_gcs_bucket(bucket, ns)
+    _record(effective_ns, f"/{real_bucket}/{obj}")
+    _apply_fail(effective_ns, "/gcs/object")
+    path = _gcs_file(real_bucket, obj)
     return Response(
         content=path.read_bytes(),
         media_type=MEDIA_TYPES.get(path.suffix, "application/octet-stream"),
@@ -593,6 +641,14 @@ prow = APIRouter(tags=["mount:prow"])
 
 @prow.get("/api/jobs")
 async def prow_jobs(ns: str | None = Depends(path_ns)) -> Any:
+    _record(ns, "/prow/api/jobs")
+    _apply_fail(ns, "/prow/api/jobs")
+    return _fixture_json("prow", "jobs.json")
+
+
+@prow.get("/{ns}/api/jobs")
+async def prow_jobs_scoped(ns: str) -> Any:
+    _check_ns(ns)
     _record(ns, "/prow/api/jobs")
     _apply_fail(ns, "/prow/api/jobs")
     return _fixture_json("prow", "jobs.json")
@@ -922,6 +978,7 @@ async def atlassian_token(request: Request) -> Any:
             "access_token": "<REDACTED>",
         },
     )
+    await _apply_fail_async(ns, "/oauth/token")
     return {
         "access_token": ns,
         "expires_in": 3600,
@@ -1341,20 +1398,41 @@ def _sidecar_subscribers(
     return state["objects"].setdefault("sidecar:subscribers", {})
 
 
+def _sidecar_sessions(ns: str) -> dict[str, dict[str, Any]]:
+    state = _NAMESPACES.get(ns)
+    if state is None:
+        return {}
+    return state["objects"].setdefault("sidecar:sessions", {})
+
+
+def _require_sidecar_session(ns: str, session_id: str) -> dict[str, Any]:
+    _existing(ns)
+    session = _sidecar_sessions(ns).get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"unknown session: {session_id}")
+    return session
+
+
+def _default_recording_enabled() -> bool:
+    return os.environ.get("RECORD_TRANSCRIPTS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def _sidecar_publish(ns: str, session_id: str, event: dict[str, Any] | None) -> None:
     queues = _sidecar_subscribers(ns).get(session_id) or ()
     for q in list(queues):
         q.put_nowait(event)
 
 
-def _sidecar_answer(ns: str, route: str, request: Request) -> Any:
-    _check_ns(ns)
-    if ns not in _NAMESPACES:
-        raise HTTPException(status_code=404, detail=f"unknown namespace: {ns}")
+async def _sidecar_answer(ns: str, route: str, request: Request) -> Any:
+    state = _existing(ns)
     _record(ns, f"sidecar:{route}", request)
-    state = _NAMESPACES[ns]
-    mode = (state["fails"] or {}).get(route)
-    if not mode:
+    consumed = _consume_fail(ns, route)
+    if consumed is None:
         pending = (state.get("sequences") or {}).get(route)
         if pending:
             LOG.info("namespace %s: sidecar %s answers sequence body", ns, route)
@@ -1362,12 +1440,31 @@ def _sidecar_answer(ns: str, route: str, request: Request) -> Any:
                 pending.pop(0), status_code=200, media_type="text/plain"
             )
         return None
+    mode, detail, opts = consumed
+    delay = float(opts.get("delay_seconds") or 0.0)
+    if delay > 0:
+        LOG.info(
+            "namespace %s: delaying sidecar %s by %.2fs before %s",
+            ns,
+            route,
+            delay,
+            mode,
+        )
+        await asyncio.sleep(delay)
     status = int(mode) if str(mode).isdigit() else 500
+    if status == 200:
+        return None
+    headers: dict[str, str] | None = None
+    if opts.get("location"):
+        headers = {"Location": str(opts["location"])}
+    elif status in {301, 302, 303, 307, 308}:
+        headers = {"Location": DEFAULT_REDIRECT_LOCATION}
     LOG.info("namespace %s: sidecar %s answers %s", ns, route, status)
     return PlainTextResponse(
-        (state["bodies"] or {}).get(route) or f"forced {mode}",
+        detail,
         status_code=status,
         media_type="text/plain",
+        headers=headers,
     )
 
 
@@ -1376,7 +1473,7 @@ async def sidecar_health(ns: str, request: Request) -> dict[str, Any]:
     _check_ns(ns)
     _record(ns, "sidecar:/sidecar/health", request)
     _apply_fail(ns, "/sidecar/health", "health")
-    return {"status": "ok"}
+    return {"status": "ok", "sessions": len(_sidecar_sessions(ns))}
 
 
 @sidecar.get("/{ns}/models")
@@ -1400,13 +1497,22 @@ async def sidecar_provider_status(
     _check_ns(ns)
     _record(ns, "sidecar:/sidecar/provider-status", request)
     _apply_fail(ns, "/sidecar/provider-status", "provider-status")
+    providers = _fixture_json("sidecar", "providers.json")["providers"]
+    entry = next((p for p in providers if p.get("provider") == provider), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"unknown provider: {provider}")
     models = _fixture_json("sidecar", "models.json")["models"]
     count = sum(1 for m in models if m.get("provider") == provider)
     return {
         "provider": provider,
         "registered": True,
+        "supportsSessionApiKey": bool(entry.get("supportsSessionApiKey", False)),
         "modelCount": count,
         "authStatus": {"configured": True, "source": "mock"},
+        "authCheck": {
+            "status": "ok",
+            "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
     }
 
 
@@ -1418,17 +1524,28 @@ async def sidecar_providers(ns: str) -> Any:
 
 @sidecar.post("/{ns}/models/for-api-key")
 async def sidecar_models_for_api_key(ns: str, request: Request) -> Any:
-    answer = _sidecar_answer(ns, "models-for-api-key", request)
+    answer = await _sidecar_answer(ns, "models-for-api-key", request)
     if answer is not None:
         return answer
     try:
-        provider = str((await request.json() or {}).get("provider") or "")
+        body = await request.json()
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be JSON") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    provider = str(body.get("provider") or "").strip()
+    api_key = str(body.get("api_key") or "").strip()
     if not provider:
         raise HTTPException(status_code=400, detail="provider is required")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="api_key is required")
     models = [
-        {"id": m["id"], "name": m.get("name") or m["id"], "provider": provider}
+        {
+            "id": m["id"],
+            "name": m.get("name") or m["id"],
+            "provider": provider,
+            "source": "listing",
+        }
         for m in _fixture_json("sidecar", "models.json")["models"]
         if m.get("provider") == provider
     ]
@@ -1450,7 +1567,7 @@ async def sidecar_get_recording(ns: str, request: Request) -> dict[str, Any]:
     rec = (state.get("objects") or {}).get("sidecar:recording")
     if isinstance(rec, dict):
         return dict(rec)
-    return {"enabled": False, "source": "env"}
+    return {"enabled": _default_recording_enabled(), "source": "env"}
 
 
 @sidecar.post("/{ns}/transcripts/recording")
@@ -1475,29 +1592,51 @@ async def sidecar_reset_recording(ns: str, request: Request) -> dict[str, Any]:
     state = _existing(ns)
     _record(ns, "sidecar:/sidecar/transcripts-recording-reset", request)
     _apply_fail(ns, "/sidecar/transcripts-recording-reset")
-    rec = {"enabled": False, "source": "env"}
-    state["objects"]["sidecar:recording"] = rec
-    LOG.info("namespace %s: sidecar recording reset to default", ns)
-    return dict(rec)
+    state["objects"].pop("sidecar:recording", None)
+    rec = {"enabled": _default_recording_enabled(), "source": "env"}
+    LOG.info(
+        "namespace %s: sidecar recording reset to env default enabled=%s",
+        ns,
+        rec["enabled"],
+    )
+    return rec
 
 
-@sidecar.post("/{ns}/sessions")
+@sidecar.post("/{ns}/sessions", status_code=201)
 async def sidecar_create_session(ns: str, request: Request) -> Any:
-    answer = _sidecar_answer(ns, "sessions", request)
+    answer = await _sidecar_answer(ns, "sessions", request)
     if answer is not None:
         return answer
-    return {"session_id": f"fault-{uuid.uuid4()}"}
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="body must be JSON") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    for field_name in ("provider", "model", "system_prompt"):
+        val = body.get(field_name)
+        if not isinstance(val, str) or not val.strip():
+            raise HTTPException(status_code=400, detail=f"{field_name} is required")
+    session_id = f"fault-{uuid.uuid4()}"
+    _sidecar_sessions(ns)[session_id] = {
+        "turn": 0,
+        "provider": body["provider"].strip(),
+        "model": body["model"].strip(),
+        "messages": [],
+    }
+    return JSONResponse({"session_id": session_id}, status_code=201)
 
 
 @sidecar.get("/{ns}/sessions/{session_id}")
 async def sidecar_get_session(ns: str, session_id: str) -> dict[str, Any]:
-    _check_ns(ns)
-    return {"session_id": session_id, "messages": []}
+    session = _require_sidecar_session(ns, session_id)
+    return {"session_id": session_id, "messages": list(session["messages"])}
 
 
 @sidecar.delete("/{ns}/sessions/{session_id}")
 async def sidecar_delete_session(ns: str, session_id: str) -> dict[str, Any]:
-    _check_ns(ns)
+    _require_sidecar_session(ns, session_id)
+    _sidecar_sessions(ns).pop(session_id, None)
     _sidecar_publish(ns, session_id, None)
     _sidecar_subscribers(ns).pop(session_id, None)
     return {"deleted": True}
@@ -1507,7 +1646,7 @@ async def sidecar_delete_session(ns: str, session_id: str) -> dict[str, Any]:
 async def sidecar_session_events(
     ns: str, session_id: str, request: Request
 ) -> StreamingResponse:
-    _existing(ns)
+    _require_sidecar_session(ns, session_id)
     _record(ns, "sidecar:/sidecar/events", request)
     _apply_fail(ns, "/sidecar/events", "events")
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -1544,6 +1683,7 @@ async def sidecar_session_events(
 async def sidecar_abort_session(
     ns: str, session_id: str, request: Request
 ) -> dict[str, Any]:
+    _require_sidecar_session(ns, session_id)
     state = _existing(ns)
     _record(ns, "sidecar:/sidecar/abort", request)
     _apply_fail(ns, "/sidecar/abort", "abort")
@@ -1554,10 +1694,12 @@ async def sidecar_abort_session(
 
 @sidecar.post("/{ns}/sessions/{session_id}/prompt")
 async def sidecar_prompt(ns: str, session_id: str, request: Request) -> Any:
-    answer = _sidecar_answer(ns, "prompt", request)
+    session = _require_sidecar_session(ns, session_id)
+    answer = await _sidecar_answer(ns, "prompt", request)
     if answer is not None:
         return answer
-    turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+    session["turn"] += 1
+    turn_id: int = session["turn"]
     text = "OK"
     _sidecar_publish(ns, session_id, {"type": "turn_start", "turnId": turn_id})
     chunks = [text[:1], text[1:]] if len(text) > 1 else [text]
@@ -1691,12 +1833,10 @@ async def _gw_create_waiver_data(
             status_code=400,
             detail={"message": "Field 'waived' is required and must be a boolean"},
         )
+    state = _ensure_ns(ns)
     _reserve(ns, "greenwave:waivers", 1)
-    state = _NAMESPACES.get(ns)
-    waivers: list[dict[str, Any]] | None = (
-        state["objects"].setdefault("waivers", []) if state is not None else None
-    )
-    waiver_id = 314000 + (len(waivers) if waivers is not None else 0) + 1
+    waivers: list[dict[str, Any]] = state["objects"].setdefault("waivers", [])
+    waiver_id = 314000 + len(waivers) + 1
     waiver = {
         "id": waiver_id,
         "subject_type": payload["subject_type"],
@@ -1714,8 +1854,7 @@ async def _gw_create_waiver_data(
         "comment": payload["comment"],
         "timestamp": "2026-02-07T14:07:13.492045",
     }
-    if waivers is not None:
-        waivers.append(waiver)
+    waivers.append(waiver)
     LOG.info(
         "greenwave: created waiver id=%d user=%s subject=%s testcase=%s",
         waiver_id,
@@ -2952,10 +3091,25 @@ ROUTERS: dict[str, APIRouter] = {
     "sidecar-fault": sidecar,
 }
 
+
+async def _require_control_port(request: Request) -> None:
+    """Restrict /__meta/* strictly to the internal HTTPS control listener (:9911)."""
+    server = request.scope.get("server")
+    if server is not None and len(server) >= 2 and server[1] != CONTROL_PORT:
+        raise HTTPException(
+            status_code=403,
+            detail=f"control plane is only available on internal HTTPS port {CONTROL_PORT}",
+        )
+
+
 app = FastAPI(
     title="rootcoz-mock-servers", docs_url=None, redoc_url=None, openapi_url=None
 )
-meta = APIRouter(prefix="/__meta", tags=["control"])
+meta = APIRouter(
+    prefix="/__meta",
+    tags=["control"],
+    dependencies=[Depends(_require_control_port)],
+)
 
 
 @meta.get("/health")
@@ -2995,33 +3149,23 @@ async def requests_state(ns: str) -> dict[str, Any]:
 
 
 @meta.get("/emails")
-async def smtp_emails(ns: str | None = None) -> dict[str, Any]:
-    if ns:
-        _check_ns(ns)
-        items = [e for e in _SMTP_EMAILS if _email_mentions_ns(e, ns)]
-    else:
-        items = list(_SMTP_EMAILS)
+async def smtp_emails(ns: str = "") -> dict[str, Any]:
+    _check_ns(ns)
+    items = [e for e in _SMTP_EMAILS if _email_mentions_ns(e, ns)]
     return {"emails": [{k: v for k, v in e.items() if k != "_raw"} for e in items]}
 
 
 @meta.post("/reset")
-async def reset(ns: str | None = None) -> dict[str, Any]:
-    if not ns:
-        cleared = len(_SMTP_EMAILS)
-        _SMTP_EMAILS.clear()
-        LOG.info("cleared all %d recorded SMTP emails", cleared)
-        return {"ns": None, "created": False, "cleared_emails": cleared}
+async def reset(ns: str = "") -> dict[str, Any]:
     _check_ns(ns)
     created = ns not in _NAMESPACES
-    _NAMESPACES[ns] = {
-        "fails": {},
-        "bodies": {},
-        "faults": {},
-        "sequences": {},
-        "objects": {},
-        "requests": [],
-        "payloads": [],
-    }
+    _NAMESPACES[ns] = _new_ns_state()
+    while len(_NAMESPACES) > MAX_NAMESPACES:
+        evicted = next(iter(_NAMESPACES))
+        if evicted == ns:
+            break
+        _NAMESPACES.pop(evicted, None)
+        LOG.info("evicted oldest namespace %s (cap=%d)", evicted, MAX_NAMESPACES)
     before = len(_SMTP_EMAILS)
     _SMTP_EMAILS[:] = [e for e in _SMTP_EMAILS if not _email_mentions_ns(e, ns)]
     cleared = before - len(_SMTP_EMAILS)
@@ -3032,6 +3176,22 @@ async def reset(ns: str | None = None) -> dict[str, Any]:
         cleared,
     )
     return {"ns": ns, "created": created}
+
+
+@meta.delete("/ns")
+async def retire_namespace(ns: str = "") -> dict[str, Any]:
+    _check_ns(ns)
+    existed = _NAMESPACES.pop(ns, None) is not None
+    before = len(_SMTP_EMAILS)
+    _SMTP_EMAILS[:] = [e for e in _SMTP_EMAILS if not _email_mentions_ns(e, ns)]
+    cleared = before - len(_SMTP_EMAILS)
+    LOG.info(
+        "namespace %s retired (existed=%s, cleared %d SMTP emails)",
+        ns,
+        existed,
+        cleared,
+    )
+    return {"ns": ns, "deleted": existed, "cleared_emails": cleared}
 
 
 @meta.post("/fail")

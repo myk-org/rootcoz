@@ -6,8 +6,8 @@
 #   - Service keytab: $TLS_KEY_DIR/http.keytab (mode 0600, private to this container,
 #                     NEVER placed in any shared volume).
 #   - KDC database:   $TLS_KEY_DIR/kdc-db/ (mode 0700, private to this container).
-#   - Shared files:   $TLS_SHARE_DIR/krb5/krb5.conf and client.keytab (mode 0644,
-#                     read-only in clients via rootcoz-mock-servers-tls).
+#   - Shared files:   $TLS_SHARE_DIR/krb5/krb5.conf (0644) and client.keytab (0640,
+#                     root:0, read-only in clients via rootcoz-mock-servers-tls).
 set -euo pipefail
 
 KEY_DIR="${TLS_KEY_DIR:-/run/mock-servers-tls}"
@@ -88,7 +88,8 @@ kdb5_util create -r EXAMPLE.TEST -s -P e2e-kdc-master >/dev/null
 
 kadmin.local -q "addprinc -randkey e2e-client@EXAMPLE.TEST" >/dev/null
 kadmin.local -q "ktadd -k ${CLIENT_KEYTAB} e2e-client@EXAMPLE.TEST" >/dev/null
-chmod 644 "$CLIENT_KEYTAB"
+chown 0:0 "$CLIENT_KEYTAB"
+chmod 640 "$CLIENT_KEYTAB"
 
 kadmin.local -q "addprinc -randkey HTTP/rootcoz-mock-servers@EXAMPLE.TEST" >/dev/null
 kadmin.local -q "ktadd -k ${HTTP_KEYTAB} HTTP/rootcoz-mock-servers@EXAMPLE.TEST" >/dev/null

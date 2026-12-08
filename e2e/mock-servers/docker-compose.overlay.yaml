@@ -19,6 +19,13 @@ services:
       JENKINS_USER: e2e
       JENKINS_PASSWORD: ${MOCK_SERVERS_RUN_ID:-e2e-no-run}
       JENKINS_SSL_VERIFY: "true"
+      PROW_URL: https://rootcoz-mock-servers:9911/prow/${MOCK_SERVERS_RUN_ID:-e2e-no-run}
+      GCS_BUCKET: rootcoz-e2e-prow--${MOCK_SERVERS_RUN_ID:-e2e-no-run}
+      REPORTPORTAL_URL: https://rootcoz-mock-servers:9911/reportportal
+      REPORTPORTAL_PROJECT: DEMO
+      REPORTPORTAL_API_TOKEN: ${MOCK_SERVERS_RUN_ID:-e2e-no-run}
+      REPORTPORTAL_VERIFY_SSL: "true"
+      TESTS_REPO_URL: https://rootcoz-mock-servers:9911/git/demo-repo.git
       MOCK_SERVERS_RUN_ID: ${MOCK_SERVERS_RUN_ID:-e2e-no-run}
     volumes:
       - rootcoz-mock-servers-tls:/etc/rootcoz-mock-servers:ro

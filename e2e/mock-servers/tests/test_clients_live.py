@@ -18,6 +18,7 @@ import smtplib
 import socket
 import ssl
 import uuid
+from collections.abc import AsyncIterator
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -91,12 +92,16 @@ async def _requests(client: httpx.AsyncClient, ns: str) -> dict:
 
 
 @pytest.fixture
-async def ns() -> str:
+async def ns() -> AsyncIterator[str]:
     run_ns = f"e2e-live-{uuid.uuid4().hex[:8]}"
     async with httpx.AsyncClient(verify=CA_CONTEXT, timeout=15.0) as client:
         data = await _reset(client, run_ns)
         assert data["ns"] == run_ns
-    return run_ns
+    try:
+        yield run_ns
+    finally:
+        async with httpx.AsyncClient(verify=CA_CONTEXT, timeout=15.0) as client:
+            await client.delete(f"{MOCK_SERVERS}/__meta/ns", params={"ns": run_ns})
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +150,21 @@ async def test_control_plane_health_routes_and_guards(ns: str) -> None:
             f"{MOCK_SERVERS}/__meta/requests", params={"ns": "e2e-does-not-exist"}
         )
         assert unknown.status_code == 404
+
+        # Control plane must be blocked on the browser-facing :18085 HTTP listener
+        for method, path in (
+            ("GET", "/__meta/health"),
+            ("GET", "/__meta/emails"),
+            ("POST", "/__meta/reset"),
+        ):
+            blocked = await client.request(
+                method, f"{MOCK_SERVERS_OPENSHIFT}{path}", params={"ns": ns}
+            )
+            assert blocked.status_code == 403
+
+        # Unscoped emails/reset must be rejected (400) so runs cannot leak/wipe peers
+        assert (await client.get(f"{MOCK_SERVERS}/__meta/emails")).status_code == 400
+        assert (await client.post(f"{MOCK_SERVERS}/__meta/reset")).status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +288,22 @@ async def test_prow_and_gcs_mounts(ns: str) -> None:
         jlist = jobs.json()
         assert isinstance(jlist, list) and jlist[0]["repo"] == "acme-org/demo-repo"
 
+        # Path-scoped Prow URL and bucket-scoped GCS name carry ns without query params
+        scoped_jobs = await client.get(f"{MOCK_SERVERS}/prow/{ns}/api/jobs")
+        assert scoped_jobs.status_code == 200
+
         gcs = "https://storage.googleapis.com"
+        scoped_listing = await client.get(
+            f"{gcs}/storage/v1/b/{BUCKET}--{ns}/o",
+            params={"prefix": f"{PROW_PREFIX}/artifacts/", "maxResults": 1},
+        )
+        assert scoped_listing.status_code == 200
+        assert len(scoped_listing.json()["items"]) == 1
+
+        req_log = await _requests(client, ns)
+        routes_hit = {r["route"] for r in req_log["requests"]}
+        assert "/prow/api/jobs" in routes_hit
+        assert "/storage/v1/b/{bucket}/o" in routes_hit
         ptr = await client.get(
             f"{gcs}/{BUCKET}/pr-logs/directory/{PROW_JOB}/{PROW_BUILD}.txt",
             params={"ns": ns},
@@ -378,6 +413,17 @@ async def test_jira_all_auth_modes_and_attachments(ns: str) -> None:
         )
 
         # OAuth token mint on auth.atlassian.com + gateway on api.atlassian.com
+        await _fail(client, ns, "/oauth/token", body={"status": 503, "remaining": 1})
+        mint_fail = await client.post(
+            "https://auth.atlassian.com/oauth/token",
+            json={
+                "grant_type": "client_credentials",
+                "client_id": "demo-client",
+                "client_secret": f"ATOA-{ns}",
+            },
+        )
+        assert mint_fail.status_code == 503
+
         minted = await client.post(
             "https://auth.atlassian.com/oauth/token",
             json={
@@ -720,7 +766,10 @@ async def test_github_opt_in_mount(ns: str) -> None:
 async def test_sidecar_fault_mount(ns: str) -> None:
     base = f"{MOCK_SERVERS}/sidecar-fault/{ns}"
     async with httpx.AsyncClient(verify=CA_CONTEXT, timeout=15.0) as client:
-        assert (await client.get(f"{base}/health")).json() == {"status": "ok"}
+        assert (await client.get(f"{base}/health")).json() == {
+            "status": "ok",
+            "sessions": 0,
+        }
 
         providers = {
             p["provider"]
@@ -728,14 +777,42 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         }
         assert providers == {"anthropic", "google", "openai"}
 
-        key_models = await client.post(
+        # Keyless model discovery must be rejected (400), and valid requests return source
+        keyless = await client.post(
             f"{base}/models/for-api-key", json={"provider": "anthropic"}
         )
+        assert keyless.status_code == 400
+        key_models = await client.post(
+            f"{base}/models/for-api-key",
+            json={
+                "provider": "anthropic",
+                "api_key": "e2e-test-key",  # pragma: allowlist secret
+            },
+        )
         assert key_models.status_code == 200
-        assert all(m["provider"] == "anthropic" for m in key_models.json()["models"])
+        assert all(
+            m["provider"] == "anthropic" and m["source"] == "listing"
+            for m in key_models.json()["models"]
+        )
 
-        sess = (await client.post(f"{base}/sessions")).json()
-        sid = sess["session_id"]
+        # Empty session request must be rejected (400); valid request returns 201
+        empty_sess = await client.post(f"{base}/sessions", json={})
+        assert empty_sess.status_code == 400
+
+        sess_resp = await client.post(
+            f"{base}/sessions",
+            json={
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "system_prompt": "You are an E2E test assistant.",
+            },
+        )
+        assert sess_resp.status_code == 201
+        sid = sess_resp.json()["session_id"]
+        assert (await client.get(f"{base}/health")).json() == {
+            "status": "ok",
+            "sessions": 1,
+        }
 
         # SSE streaming: GET /events receives session, turn_start, text_delta, turn_end during POST /prompt
         received: list[dict] = []
@@ -762,7 +839,7 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         assert prompt_resp.status_code == 200
         prompt_data = prompt_resp.json()
         assert prompt_data["text"] == "OK"
-        assert prompt_data.get("turnId")
+        assert isinstance(prompt_data.get("turnId"), int) and prompt_data["turnId"] == 1
         await asyncio.wait_for(sse_task, timeout=5.0)
 
         types = [f["type"] for f in received]
@@ -786,7 +863,12 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         assert pstatus.status_code == 200
         ps = pstatus.json()
         assert ps["provider"] == "anthropic"
+        assert ps["supportsSessionApiKey"] is True
         assert ps["authStatus"]["configured"] is True
+        assert ps["authCheck"]["status"] == "ok"
+
+        unknown_provider = await client.get(f"{base}/models/unknown-provider/status")
+        assert unknown_provider.status_code == 404
 
         rec0 = await client.get(f"{base}/transcripts/recording")
         assert rec0.status_code == 200 and rec0.json()["enabled"] is False
@@ -814,23 +896,41 @@ async def test_sidecar_fault_mount(ns: str) -> None:
         ev_fault = await client.get(f"{base}/sessions/{sid}/events")
         assert ev_fault.status_code == 503
 
-        await _fail(client, ns, "/sidecar/health", mode="503")
+        await _fail(client, ns, "/sidecar/health", body={"status": 503, "remaining": 1})
         health_fault = await client.get(f"{base}/health")
         assert health_fault.status_code == 503
+        assert (await client.get(f"{base}/health")).status_code == 200
 
         # Ordered sequence responses
         await _fail(client, ns, "prompt", body={"sequence": ["turn-1", "turn-2"]})
         assert (await client.post(f"{base}/sessions/{sid}/prompt")).text == "turn-1"
         assert (await client.post(f"{base}/sessions/{sid}/prompt")).text == "turn-2"
 
-        # Forced HTTP status + custom detail
+        # One-shot forced HTTP status + custom detail must clear after remaining=1
         await _fail(
-            client, ns, "prompt", body={"status": 503, "detail": "upstream overloaded"}
+            client,
+            ns,
+            "prompt",
+            body={"status": 503, "detail": "upstream overloaded", "remaining": 1},
         )
         faulted = await client.post(f"{base}/sessions/{sid}/prompt")
         assert faulted.status_code == 503 and faulted.text == "upstream overloaded"
+        recovered = await client.post(
+            f"{base}/sessions/{sid}/prompt", json={"message": "retry"}
+        )
+        assert recovered.status_code == 200 and recovered.json()["turnId"] == 2
 
         assert (await client.delete(f"{base}/sessions/{sid}")).json()["deleted"] is True
+        assert (await client.get(f"{base}/health")).json() == {
+            "status": "ok",
+            "sessions": 0,
+        }
+
+        # Deleted session must return 404 across all session endpoints
+        assert (await client.get(f"{base}/sessions/{sid}")).status_code == 404
+        assert (await client.get(f"{base}/sessions/{sid}/events")).status_code == 404
+        assert (await client.post(f"{base}/sessions/{sid}/prompt")).status_code == 404
+        assert (await client.post(f"{base}/sessions/{sid}/abort")).status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -1074,12 +1174,18 @@ async def test_mtls_listener_enforces_client_cert(ns: str) -> None:
     mtls_ctx.load_cert_chain(certfile=MTLS_CLIENT_CERT, keyfile=MTLS_CLIENT_KEY)
 
     async with httpx.AsyncClient(verify=mtls_ctx, timeout=15.0) as mtls_client:
-        # Works with NO Authorization header and NO ?ns= (defaults to e2e-mtls).
+        # Works with NO Authorization header and NO ?ns= (defaults to e2e-mtls) and persists on readback.
         default_resp = await mtls_client.post(
             f"{MOCK_SERVERS_MTLS}/greenwave/api/v1.0/waivers/",
             json=waiver_body,
         )
         assert default_resp.status_code == 201, default_resp.text
+        default_id = default_resp.json()["id"]
+        readback = await mtls_client.get(
+            f"{MOCK_SERVERS_MTLS}/greenwave/api/v1.0/waivers/{default_id}"
+        )
+        assert readback.status_code == 200, readback.text
+        assert readback.json()["id"] == default_id
 
         # Also records into caller's namespace when ?ns= is passed.
         scoped_resp = await mtls_client.post(
@@ -1596,60 +1702,66 @@ async def test_alerting_slack_webhook_and_smtp_sink(ns: str) -> None:
         )
         assert faulted.status_code == 500
 
-        # Real smtplib SMTP delivery to port 1025 (including namespace-scoped filtering & reset)
-        other_ns = f"e2e-other-{uuid.uuid4().hex[:8]}"
+        # Real smtplib SMTP delivery to port 1025 (including prefix-collision isolation & scoped reset)
+        other_ns = f"{ns}-2"
         await _reset(client, other_ns)
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = f"RootCoz Alert [{ns}]"
+            msg["From"] = "alerts@example.test"
+            msg["To"] = "oncall@example.test"
+            msg.set_content("Three tests failed in demo-app-e2e-failed #5.")
 
-        msg = EmailMessage()
-        msg["Subject"] = f"RootCoz Alert [{ns}]"
-        msg["From"] = "alerts@example.test"
-        msg["To"] = "oncall@example.test"
-        msg.set_content("Three tests failed in demo-app-e2e-failed #5.")
+            other_msg = EmailMessage()
+            other_msg["Subject"] = f"RootCoz Alert [{other_ns}]"
+            other_msg["From"] = "alerts@example.test"
+            other_msg["To"] = "oncall@example.test"
+            other_msg.set_content("Isolated alert for prefix-colliding namespace.")
 
-        other_msg = EmailMessage()
-        other_msg["Subject"] = f"RootCoz Alert [{other_ns}]"
-        other_msg["From"] = "alerts@example.test"
-        other_msg["To"] = "oncall@example.test"
-        other_msg.set_content("Isolated alert for sibling namespace.")
+            def _send_smtp() -> None:
+                with smtplib.SMTP("rootcoz-mock-servers", 1025, timeout=10) as smtp:
+                    smtp.login("e2e-user", ns)
+                    smtp.send_message(msg)
+                    smtp.send_message(other_msg)
 
-        def _send_smtp() -> None:
-            with smtplib.SMTP("rootcoz-mock-servers", 1025, timeout=10) as smtp:
-                smtp.login("e2e-user", ns)
-                smtp.send_message(msg)
-                smtp.send_message(other_msg)
+            await asyncio.to_thread(_send_smtp)
 
-        await asyncio.to_thread(_send_smtp)
+            emails_resp = await client.get(
+                f"{MOCK_SERVERS}/__meta/emails", params={"ns": ns}
+            )
+            assert emails_resp.status_code == 200
+            scoped_emails = emails_resp.json()["emails"]
+            assert len(scoped_emails) == 1
+            assert (
+                scoped_emails[0]["mail_from"] == "alerts@example.test"
+                and scoped_emails[0]["rcpt_to"] == ["oncall@example.test"]
+                and scoped_emails[0]["subject"] == f"RootCoz Alert [{ns}]"
+                and "demo-app-e2e-failed #5" in scoped_emails[0]["body"]
+            )
 
-        emails_resp = await client.get(
-            f"{MOCK_SERVERS}/__meta/emails", params={"ns": ns}
-        )
-        assert emails_resp.status_code == 200
-        scoped_emails = emails_resp.json()["emails"]
-        assert len(scoped_emails) == 1
-        assert (
-            scoped_emails[0]["mail_from"] == "alerts@example.test"
-            and scoped_emails[0]["rcpt_to"] == ["oncall@example.test"]
-            and scoped_emails[0]["subject"] == f"RootCoz Alert [{ns}]"
-            and "demo-app-e2e-failed #5" in scoped_emails[0]["body"]
-        )
+            # Reset with ns clears only ns's emails, leaving prefix-colliding other_ns intact
+            await _reset(client, ns)
+            cleared_ns = await client.get(
+                f"{MOCK_SERVERS}/__meta/emails", params={"ns": ns}
+            )
+            assert cleared_ns.status_code == 200 and cleared_ns.json()["emails"] == []
 
-        # Reset with ns clears only ns's emails, leaving other_ns intact
-        await _reset(client, ns)
-        cleared_ns = await client.get(
-            f"{MOCK_SERVERS}/__meta/emails", params={"ns": ns}
-        )
-        assert cleared_ns.status_code == 200 and cleared_ns.json()["emails"] == []
+            remaining_other = await client.get(
+                f"{MOCK_SERVERS}/__meta/emails", params={"ns": other_ns}
+            )
+            assert (
+                remaining_other.status_code == 200
+                and len(remaining_other.json()["emails"]) == 1
+            )
 
-        remaining_other = await client.get(
-            f"{MOCK_SERVERS}/__meta/emails", params={"ns": other_ns}
-        )
-        assert (
-            remaining_other.status_code == 200
-            and len(remaining_other.json()["emails"]) == 1
-        )
-
-        # Reset without ns clears all remaining SMTP emails
-        clear_all = await client.post(f"{MOCK_SERVERS}/__meta/reset")
-        assert clear_all.status_code == 200
-        cleared = await client.get(f"{MOCK_SERVERS}/__meta/emails")
-        assert cleared.status_code == 200 and cleared.json()["emails"] == []
+            # Scoped reset clears other_ns without affecting any concurrent peer runs
+            await _reset(client, other_ns)
+            cleared_other = await client.get(
+                f"{MOCK_SERVERS}/__meta/emails", params={"ns": other_ns}
+            )
+            assert (
+                cleared_other.status_code == 200
+                and cleared_other.json()["emails"] == []
+            )
+        finally:
+            await client.delete(f"{MOCK_SERVERS}/__meta/ns", params={"ns": other_ns})

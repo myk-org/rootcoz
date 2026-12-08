@@ -108,8 +108,10 @@ keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
 EXT
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmp_ckey" 2>/dev/null
-  # Mode 0644 so non-root client containers (reading :ro volume) can present the mTLS client key.
-  chmod 644 "$tmp_ckey"
+  # Mode 0640 (root:0) so RootCoz client containers (running in GID 0) can present the
+  # mTLS client key without exposing it world-readable.
+  chown 0:0 "$tmp_ckey"
+  chmod 640 "$tmp_ckey"
   openssl req -new -key "$tmp_ckey" -subj "/CN=rootcoz-e2e-client" -out "$tmp_ccsr" 2>/dev/null
   openssl x509 -req -sha256 -days 3650 -in "$tmp_ccsr" \
     -CA "$CERT" -CAkey "$KEY" -CAserial "${KEY_DIR}/ca.srl" -CAcreateserial \
@@ -120,7 +122,9 @@ EXT
   rm -f "$tmp_ccsr" "$tmp_cext"
   echo "[tls] wrote $CLIENT_CERT + $CLIENT_KEY (CN=rootcoz-e2e-client, clientAuth)"
 fi
-chmod 644 "$CLIENT_KEY" "$CLIENT_CERT"
+chown 0:0 "$CLIENT_KEY"
+chmod 640 "$CLIENT_KEY"
+chmod 644 "$CLIENT_CERT"
 
 # Generate container-private 2048-bit RSA signing key for RS256 OIDC JWTs.
 if [[ -s "$OIDC_KEY" ]]; then

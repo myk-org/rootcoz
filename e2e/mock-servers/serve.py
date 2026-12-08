@@ -33,6 +33,7 @@ TLS_LISTENERS = (9911, 443)
 MTLS_PORT = 9912
 OIDC_HTTP_PORT = 18085
 SMTP_PORT = 1025
+MAX_SMTP_DATA_BYTES = 1024 * 1024  # 1 MiB cap per message
 TLS_CERT_FILE = os.environ.get("TLS_CERT_FILE", "/share/tls/cert.pem")
 TLS_KEY_FILE = os.environ.get("TLS_KEY_FILE", "/run/mock-servers-tls/key.pem")
 _SMTP_ADDR_RE = re.compile(r"<([^>]*)>")
@@ -98,6 +99,8 @@ async def _handle_smtp_client(
             elif cmd == "DATA":
                 await send("354 End data with <CR><LF>.<CR><LF>")
                 chunks: list[bytes] = []
+                total_bytes = 0
+                oversized = False
                 while True:
                     data_line = await reader.readline()
                     if not data_line:
@@ -107,11 +110,26 @@ async def _handle_smtp_client(
                         break
                     if data_line.startswith(b".."):
                         data_line = data_line[1:]
-                    chunks.append(data_line)
-                record_smtp_email(mail_from, list(rcpt_to), b"".join(chunks))
+                    if not oversized:
+                        total_bytes += len(data_line)
+                        if total_bytes > MAX_SMTP_DATA_BYTES:
+                            oversized = True
+                            chunks.clear()
+                        else:
+                            chunks.append(data_line)
+                mail_from_cur, rcpt_to_cur = mail_from, list(rcpt_to)
                 mail_from = ""
                 rcpt_to = []
-                await send("250 OK")
+                if oversized:
+                    LOG.warning(
+                        "smtp: rejected oversized message (>%d bytes) from=%s",
+                        MAX_SMTP_DATA_BYTES,
+                        mail_from_cur,
+                    )
+                    await send("552 Message size exceeds fixed maximum message size")
+                else:
+                    record_smtp_email(mail_from_cur, rcpt_to_cur, b"".join(chunks))
+                    await send("250 OK")
             elif cmd == "RSET":
                 mail_from = ""
                 rcpt_to = []
