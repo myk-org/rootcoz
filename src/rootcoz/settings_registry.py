@@ -42,7 +42,7 @@ from rootcoz.auth.sso.oidc import OIDCProvider
 from rootcoz.config import (
     DEFAULT_USER_ROLES,
     GREENWAVE_AUTH_MODES,
-    GREENWAVE_KNOWN_CLASSIFICATIONS,
+    GREENWAVE_DISCOVERY_HINT,
     JIRA_AUTH_MODES,
     Settings,
     atlassian_cloud_id_error,
@@ -64,6 +64,7 @@ from rootcoz.config import (
     remove_from_db_settings_cache,
     safe_parse_repo_ref,
     update_db_settings_cache,
+    validate_greenwave_krb5_component,
     validate_greenwave_url,
 )
 from rootcoz.encryption import (
@@ -74,6 +75,7 @@ from rootcoz.encryption import (
     strip_sensitive_from_response,
 )
 from rootcoz.exporters.datadog import DATADOG_SITES, normalize_datadog_site
+from rootcoz.exporters.greenwave_policies import clear_policy_cache
 from rootcoz.logging_context import enable_log_file
 from rootcoz.prow_validation import normalize_prow_url
 from rootcoz.tag_facets import (
@@ -717,6 +719,14 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     ),
                     SettingSpec("greenwave_url"),
                     SettingSpec(
+                        "greenwave_policy_url",
+                        hint=(
+                            "Optional Greenwave API base URL for read-only "
+                            "policy and gating decision auto-discovery "
+                            "(e.g. https://greenwave.example.com)."
+                        ),
+                    ),
+                    SettingSpec(
                         "greenwave_api_token",
                         sensitive=True,
                         visible_when=_mode_visible("greenwave_auth_mode", ["bearer"]),
@@ -778,21 +788,20 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         visible_when=_mode_visible("greenwave_auth_mode", ["sso"]),
                     ),
                     SettingSpec(
-                        "greenwave_waivable_classifications",
-                        options=tuple(sorted(GREENWAVE_KNOWN_CLASSIFICATIONS)),
-                        multiple=True,
-                        allow_custom=True,
-                    ),
-                    SettingSpec(
                         "greenwave_subject_type",
                         empty_override_forbidden=True,
+                        hint=(
+                            "WaiverDB subject type for the gated artifact. "
+                            f"{GREENWAVE_DISCOVERY_HINT}"
+                        ),
                     ),
                     SettingSpec(
                         "greenwave_tag_pattern",
                         hint=(
                             "Optional regex matched against job tags (first match wins) "
                             "to expose {tag} and named capture groups (e.g. (?P<release>...)) "
-                            "to GREENWAVE_DEFAULT_* templates."
+                            "to GREENWAVE_DEFAULT_* templates. When unset, a built-in "
+                            "build-tag pattern extracts {tag} and {ver} automatically."
                         ),
                     ),
                     SettingSpec(
@@ -800,11 +809,15 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         hint=(
                             "Template for default subject_identifier. "
                             "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}, {tag}, plus named groups from "
+                            "{tier}, {version}, {tag}, {ver} (from built-in "
+                            "build-tag extraction when GREENWAVE_TAG_PATTERN "
+                            "is unset, or from a custom GREENWAVE_TAG_PATTERN "
+                            "match), plus named groups from "
                             "GREENWAVE_TAG_PATTERN. Configured templates fail "
                             "closed (HTTP 422) on unresolved placeholders; only "
                             "when unset falls back to matched tag, then "
-                            "<job_name>-<build_number> or <job_name>."
+                            "<job_name>-<build_number> or <job_name>. "
+                            f"{GREENWAVE_DISCOVERY_HINT}"
                         ),
                     ),
                     SettingSpec(
@@ -812,10 +825,14 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         hint=(
                             "Template for default testcase. Placeholders: "
                             "{job_name}, {build_number}, {team}, {tier}, "
-                            "{version}, {tag}, plus named groups from "
-                            "GREENWAVE_TAG_PATTERN. Configured templates fail "
-                            "closed (HTTP 422) on unresolved placeholders; only "
-                            "when unset falls back to scoped job_name."
+                            "{version}, {tag}, {ver} (from built-in build-tag "
+                            "extraction when GREENWAVE_TAG_PATTERN is unset, "
+                            "or from a custom GREENWAVE_TAG_PATTERN match), "
+                            "plus named groups from GREENWAVE_TAG_PATTERN. "
+                            "Configured templates fail closed (HTTP 422) on "
+                            "unresolved placeholders; only when unset falls "
+                            "back to scoped job_name. "
+                            f"{GREENWAVE_DISCOVERY_HINT}"
                         ),
                     ),
                     SettingSpec(
@@ -823,20 +840,28 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         hint=(
                             "Template for default product_version. "
                             "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}, {tag}, plus named groups from "
+                            "{tier}, {version}, {tag}, {ver} (from built-in "
+                            "build-tag extraction when GREENWAVE_TAG_PATTERN "
+                            "is unset, or from a custom GREENWAVE_TAG_PATTERN "
+                            "match), plus named groups from "
                             "GREENWAVE_TAG_PATTERN. Configured templates fail "
                             "closed (HTTP 422) on unresolved placeholders; only "
                             "when unset falls back to job_metadata.version "
-                            "(HTTP 422 if unavailable)."
+                            "(HTTP 422 if unavailable). "
+                            f"{GREENWAVE_DISCOVERY_HINT}"
                         ),
                     ),
                     SettingSpec(
                         "greenwave_default_waiver_comment",
                         hint=(
-                            "Optional template for extra note appended to the "
-                            "base RootCoz WaiverDB comment when waiver_comment "
-                            "is omitted. Placeholders: {job_name}, "
-                            "{build_number}, {team}, {tier}, {version}, {tag}, "
+                            "Optional template for extra note appended on a "
+                            "new line below the 3-line base RootCoz WaiverDB "
+                            "comment when waiver_comment is omitted. Supports "
+                            "multi-line text (\\n preserved). Placeholders: "
+                            "{job_name}, {build_number}, {team}, {tier}, "
+                            "{version}, {tag}, {ver} (from built-in build-tag "
+                            "extraction when GREENWAVE_TAG_PATTERN is unset, "
+                            "or from a custom GREENWAVE_TAG_PATTERN match), "
                             "plus named groups from GREENWAVE_TAG_PATTERN. "
                             "Leave empty (or pass explicit blank on push) to "
                             "send only the base comment."
@@ -1184,6 +1209,9 @@ LOG_FILE_SETTINGS: frozenset[str] = frozenset(
 )
 JIRA_VERIFIED_INVALIDATING_KEYS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.jira_verified_invalidating
+)
+GREENWAVE_POLICY_CACHE_INVALIDATING_KEYS: frozenset[str] = frozenset(
+    {"greenwave_policy_url", "greenwave_verify_ssl", "greenwave_ca_bundle"}
 )
 SIDECAR_BRIDGE_SETTINGS: tuple[str, ...] = tuple(
     key
@@ -2062,6 +2090,16 @@ _GREENWAVE_TOKEN_SETTING_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# Kerberos SPN components validated on every explicit write (PUT/import/persist)
+# so malformed values are refused at save time while legacy env vars never
+# crash Settings() startup.
+_GREENWAVE_KRB5_COMPONENT_KEYS: frozenset[str] = frozenset(
+    {
+        "greenwave_krb5_realm",
+        "greenwave_krb5_service",
+    }
+)
+
 
 def _effective_proposed_settings(
     settings_updates: dict[str, Any],
@@ -2335,6 +2373,18 @@ async def validate_settings_updates(
         # `greenwave_enabled`, the exporters capability list and the Test
         # connection button all name the missing fields.
 
+    if "greenwave_policy_url" in settings_updates:
+        raw_policy_url = settings_updates.get("greenwave_policy_url")
+        if isinstance(raw_policy_url, str):
+            try:
+                validate_greenwave_url(
+                    raw_policy_url.strip() or None,
+                    "GREENWAVE_POLICY_URL",
+                    allow_http=True,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+
     # A bearer token THIS update writes must be a header value the transport
     # can carry — in EVERY mode.
     # The value outlives the save, so an unusable token saved while its mode is
@@ -2353,6 +2403,16 @@ async def validate_settings_updates(
                 errors.append(token_err)
             else:
                 settings_updates[token_key] = stripped
+
+    for krb5_key in sorted(_GREENWAVE_KRB5_COMPONENT_KEYS & set(settings_updates)):
+        raw_val = settings_updates.get(krb5_key)
+        if isinstance(raw_val, str):
+            try:
+                cleaned = validate_greenwave_krb5_component(raw_val, krb5_key.upper())
+            except ValueError as exc:
+                errors.append(str(exc))
+            else:
+                settings_updates[krb5_key] = cleaned or ""
 
     # Auto-push requires auto-review.  The Settings model only warns
     # (raising there would hard-fail env-var startups and, via
@@ -2479,6 +2539,9 @@ async def save_settings_to_db(
             logger.warning("Failed to clear jira_verified_method", exc_info=True)
 
     update_db_settings_cache(normalized_updates)
+
+    if settings_updates.keys() & GREENWAVE_POLICY_CACHE_INVALIDATING_KEYS:
+        clear_policy_cache()
 
     if settings_updates.keys() & LOG_FILE_SETTINGS:
         active_hooks.apply_log_file()
@@ -2679,6 +2742,8 @@ async def reset_setting(
                 status_code=404, detail=f"Setting '{key}' has no DB override"
             )
         remove_from_db_settings_cache([key])
+        if key in GREENWAVE_POLICY_CACHE_INVALIDATING_KEYS:
+            clear_policy_cache()
         if key in LOG_FILE_SETTINGS:
             active_hooks.apply_log_file()
         content: dict[str, Any] = {"reset": key}

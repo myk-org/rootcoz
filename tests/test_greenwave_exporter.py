@@ -18,7 +18,6 @@ from pydantic import ValidationError
 from rootcoz.config import (
     Settings,
     greenwave_scheme_error,
-    parse_greenwave_waivable_classifications,
     validate_greenwave_tag_pattern,
     validate_greenwave_url_structure,
 )
@@ -406,9 +405,10 @@ class TestGreenwaveSettings:
     def test_defaults_are_waiverdb_ready(self):
         settings = _make_settings()
         assert settings.greenwave_url == WAIVERDB_URL
+        assert settings.greenwave_policy_url is None
         assert settings.greenwave_subject_type == "product-build"
-        assert settings.greenwave_waivable_classifications == ""
-        assert settings.greenwave_waivable_set == frozenset()
+        assert "greenwave_waivable_classifications" not in Settings.model_fields
+        assert not hasattr(settings, "greenwave_waivable_set")
         assert settings.greenwave_tag_pattern == ""
         assert settings.greenwave_default_subject_identifier == ""
         assert settings.greenwave_default_testcase == ""
@@ -434,6 +434,19 @@ class TestGreenwaveSettings:
         assert settings.greenwave_default_testcase == "{team}.{tier}.{job_name}"
         assert settings.greenwave_default_product_version == "product-{version}"
         assert settings.greenwave_default_waiver_comment == ""
+        subject_type_desc = (
+            Settings.model_fields["greenwave_subject_type"].description or ""
+        )
+        assert "/api/v1.0/policies" in subject_type_desc
+        assert "/api/v1.0/permissions" in subject_type_desc
+
+        tag_pattern_desc = (
+            Settings.model_fields["greenwave_tag_pattern"].description or ""
+        )
+        assert "{tag}" in tag_pattern_desc
+        assert "{ver}" in tag_pattern_desc
+        assert "built-in build-tag" in tag_pattern_desc
+
         for field_name in (
             "greenwave_default_subject_identifier",
             "greenwave_default_testcase",
@@ -441,21 +454,32 @@ class TestGreenwaveSettings:
             "greenwave_default_waiver_comment",
         ):
             desc = Settings.model_fields[field_name].description or ""
-            for var in GREENWAVE_TEMPLATE_VARS:
+            for var in (*GREENWAVE_TEMPLATE_VARS, "ver"):
                 assert f"{{{var}}}" in desc
+            assert "built-in build-tag extraction" in desc
             if field_name == "greenwave_default_subject_identifier":
                 assert "fail closed" in desc
                 assert "Only when unset falls back" in desc
+                assert "built-in or GREENWAVE_TAG_PATTERN" in desc
                 assert "<job_name>-<build_number>" in desc
+                assert "/api/v1.0/policies" in desc
+                assert "/api/v1.0/permissions" in desc
             elif field_name == "greenwave_default_testcase":
                 assert "fail closed" in desc
                 assert "Only when unset falls back" in desc
                 assert "job_name" in desc
+                assert "/api/v1.0/policies" in desc
+                assert "/api/v1.0/permissions" in desc
             elif field_name == "greenwave_default_product_version":
                 assert "fail closed" in desc
                 assert "Only when unset falls back" in desc
                 assert "job_metadata.version" in desc
+                assert "/api/v1.0/policies" in desc
+                assert "/api/v1.0/permissions" in desc
             else:
+                assert "new line below the 3-line base RootCoz WaiverDB comment" in desc
+                assert "multi-line" in desc
+                assert "\\n preserved" in desc
                 assert "base RootCoz comment" in desc
 
     @pytest.mark.parametrize(
@@ -720,33 +744,6 @@ class TestGreenwaveSchemeError:
                 assert "GREENWAVE_URL" in message
 
 
-class TestGreenwaveWaivableParsing:
-    """parse_greenwave_waivable_classifications behaviour."""
-
-    def test_empty_and_none(self):
-        assert parse_greenwave_waivable_classifications(None) == frozenset()
-        assert parse_greenwave_waivable_classifications("") == frozenset()
-
-    def test_uppercased_and_trimmed(self):
-        parsed = parse_greenwave_waivable_classifications(
-            "infrastructure, product bug ,"
-        )
-        assert parsed == frozenset({"INFRASTRUCTURE", "PRODUCT BUG"})
-
-    def test_unrecognized_warns_only_when_enabled(self):
-        with patch("rootcoz.config.logger") as mock_logger:
-            parsed = parse_greenwave_waivable_classifications(
-                "MYSTERY", warn_unrecognized=True
-            )
-            assert parsed == frozenset({"MYSTERY"})
-            assert mock_logger.warning.called
-
-    def test_unrecognized_silent_by_default(self):
-        with patch("rootcoz.config.logger") as mock_logger:
-            parse_greenwave_waivable_classifications("MYSTERY")
-            assert not mock_logger.warning.called
-
-
 class TestGreenwaveHelpers:
     """Pure helper functions in greenwave_exporter and utils."""
 
@@ -818,10 +815,9 @@ class TestGreenwaveHelpers:
             extra_comment="note \x1b[31mred\x1b[0m \x1b]0;title\x07ok",
         )
         assert comment == (
-            "Pushed by: alice. "
-            "Reviewed by: rev1, rev2. "
-            "Reviewed in RootCoz (red-job #42). "
-            "Classification: INFRASTRUCTURE. "
+            "Pushed by: alice. Reviewed by: rev1, rev2.\n"
+            "Reviewed in RootCoz (red-job #42).\n"
+            "Classification: INFRASTRUCTURE.\n"
             "note red ok"
         )
         for residue in ("[31m", "[0m", "]0;title", "\x1b"):
@@ -829,21 +825,115 @@ class TestGreenwaveHelpers:
             assert residue not in build_number
             assert residue not in comment
 
-    def test_sanitize_gating_free_text_collapses_multiline_preserving_urls(self):
+    @pytest.mark.parametrize(
+        ("report_url", "job_name", "build_number", "extra_comment", "expected"),
+        [
+            pytest.param(
+                "https://rootcoz.example.com/results/job-123",
+                "my-job",
+                "42",
+                "",
+                (
+                    "Pushed by: alice. Reviewed by: bob.\n"
+                    "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+                    "Classification: PRODUCT BUG."
+                ),
+                id="base-3-line-with-report-url-no-trailing-newline",
+            ),
+            pytest.param(
+                "",
+                "nightly-job",
+                "77",
+                "   \n\u200b\t ",
+                (
+                    "Pushed by: alice. Reviewed by: bob.\n"
+                    "Reviewed in RootCoz (nightly-job #77).\n"
+                    "Classification: PRODUCT BUG."
+                ),
+                id="base-3-line-job-and-build-blank-extra",
+            ),
+            pytest.param(
+                "",
+                "nightly-job",
+                "",
+                "",
+                (
+                    "Pushed by: alice. Reviewed by: bob.\n"
+                    "Reviewed in RootCoz (nightly-job).\n"
+                    "Classification: PRODUCT BUG."
+                ),
+                id="base-3-line-job-only",
+            ),
+            pytest.param(
+                "",
+                "",
+                "",
+                "",
+                (
+                    "Pushed by: alice. Reviewed by: bob.\n"
+                    "Reviewed in RootCoz.\n"
+                    "Classification: PRODUCT BUG."
+                ),
+                id="base-3-line-bare-fallback",
+            ),
+            pytest.param(
+                "https://rootcoz.example.com/results/job-123",
+                "my-job",
+                "42",
+                "  First\tline\r\nSecond line\n\n\nThird paragraph  \n",
+                (
+                    "Pushed by: alice. Reviewed by: bob.\n"
+                    "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+                    "Classification: PRODUCT BUG.\n"
+                    "First line\n"
+                    "Second line\n\n"
+                    "Third paragraph"
+                ),
+                id="multiline-extra-with-paragraph-break",
+            ),
+        ],
+    )
+    def test_compose_waiver_comment_3_line_base_and_multiline_extra(
+        self,
+        report_url: str,
+        job_name: str,
+        build_number: str,
+        extra_comment: str,
+        expected: str,
+    ):
+        ctx = _make_context(
+            [_failure("test_a", "PRODUCT BUG")],
+            job_name=job_name,
+            build_number=build_number,
+            report_url=report_url,
+            pushed_by="alice",
+        )
+        comment = _compose_waiver_comment(
+            ctx,
+            reviewers=["bob"],
+            classifications=["PRODUCT BUG"],
+            extra_comment=extra_comment,
+        )
+        assert comment == expected
+        assert not comment.endswith("\n")
+
+    def test_sanitize_gating_free_text_preserves_multiline_and_urls(self):
         from rootcoz.utils import sanitize_gating_free_text
 
         pr_url = "https://github.com/RedHatQE/openshift-virtualization-tests/pull/7084"
         jira_url = "https://redhat.atlassian.net/browse/CNV-99405"
         raw = (
             "Wait for cluster to converge\n"
-            "    its status on tier-2\r\n"
+            "    its status on tier-2\r\n\n\n"
             f'\tpipelines: "network-gating" fix ({pr_url})\n'
-            f"  tracked in: {jira_url}"
+            f"  tracked in: {jira_url}\n"
         )
         sanitized = sanitize_gating_free_text(raw)
         assert sanitized == (
-            "Wait for cluster to converge its status on tier-2 "
-            f'pipelines: "network-gating" fix ({pr_url}) tracked in: {jira_url}'
+            "Wait for cluster to converge\n"
+            "its status on tier-2\n\n"
+            f'pipelines: "network-gating" fix ({pr_url})\n'
+            f"tracked in: {jira_url}"
         )
         assert "convergeits" not in sanitized
         assert "tier-2pipelines" not in sanitized
@@ -856,6 +946,7 @@ class TestGreenwaveHelpers:
             ("alert \x1b[31mred\x1b[0m \x1b]0;title\x07text", "alert red text"),
             ("ok\u200b\u00ad\u202e\ufeff\x00\x7f value", "ok value"),
             ("line1\u2028line2\u2029line3", "line1 line2 line3"),
+            ("first\n\x1b]0;cross\nline\x07second", "first\nsecond"),
             ("", None),
             (None, None),
             ("   \n\t\r\n  ", None),
@@ -1053,10 +1144,11 @@ class TestGreenwaveExporterPush:
         assert result.success is True
         assert len(calls) == 1
         assert calls[0][1]["comment"] == (
-            "Pushed by: bob. Reviewed by: alice. "
-            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Pushed by: bob. Reviewed by: alice.\n"
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
             "Classification: PRODUCT BUG."
         )
+        assert not calls[0][1]["comment"].endswith("\n")
         assert "Template note" not in calls[0][1]["comment"]
         assert "CNV-99" not in calls[0][1]["comment"]
 
@@ -1078,23 +1170,26 @@ class TestGreenwaveExporterPush:
             result = _run_push(exporter_no_tpl, ctx)
         assert result.success is True
         assert calls[0][1]["comment"] == (
-            "Pushed by: bob. Reviewed by: alice. "
-            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+            "Pushed by: bob. Reviewed by: alice.\n"
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
             "Classification: PRODUCT BUG."
         )
+        assert not calls[0][1]["comment"].endswith("\n")
         assert "Tracked in" not in calls[0][1]["comment"]
 
-        # With template: rendered template appended after base sentence with single space.
+        # With template: rendered template appended on a new line below base comment.
         exporter_with_tpl = self._make_exporter(
-            GREENWAVE_DEFAULT_WAIVER_COMMENT="Auto note for {job_name}",
+            GREENWAVE_DEFAULT_WAIVER_COMMENT="Auto note for {job_name}\n\nVerified safe",
         )
         with _mock_waiver_http() as calls:
             result = _run_push(exporter_with_tpl, ctx)
         assert result.success is True
         assert calls[0][1]["comment"] == (
-            "Pushed by: bob. Reviewed by: alice. "
-            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
-            "Classification: PRODUCT BUG. Auto note for cnv-gating"
+            "Pushed by: bob. Reviewed by: alice.\n"
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+            "Classification: PRODUCT BUG.\n"
+            "Auto note for cnv-gating\n\n"
+            "Verified safe"
         )
 
     def test_push_missing_all_three_required_fields_names_every_one(self):
@@ -1195,9 +1290,9 @@ class TestGreenwaveExporterPush:
             "waived": True,
             "product_version": DEFAULT_PRODUCT_VERSION,
             "comment": (
-                "Pushed by: ysegev. Reviewed by: ysegev. "
-                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
-                f"Classification: PRODUCT BUG. {DEFAULT_COMMENT}"
+                "Pushed by: ysegev. Reviewed by: ysegev.\n"
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+                f"Classification: PRODUCT BUG.\n{DEFAULT_COMMENT}"
             ),
         }
 
@@ -1214,7 +1309,8 @@ class TestGreenwaveExporterPush:
                     "openshift-virtualization-tests/pull/7084"
                 ),
                 (
-                    'Known "tier-2" pipelines flake; fix in '
+                    'Known "tier-2"\n'
+                    "pipelines flake; fix in\n"
                     "https://github.com/RedHatQE/"
                     "openshift-virtualization-tests/pull/7084"
                 ),
@@ -1225,12 +1321,12 @@ class TestGreenwaveExporterPush:
                 "jpeimer",
                 (
                     "Non-blocking regression tracked in\r\n"
-                    "\thttps://redhat.atlassian.net/browse/CNV-99405\n"
-                    "  safe to ship for 4.23"
+                    "\thttps://redhat.atlassian.net/browse/CNV-99405\n\n\n"
+                    "  safe to ship for 4.23\n"
                 ),
                 (
-                    "Non-blocking regression tracked in "
-                    "https://redhat.atlassian.net/browse/CNV-99405 "
+                    "Non-blocking regression tracked in\n"
+                    "https://redhat.atlassian.net/browse/CNV-99405\n\n"
                     "safe to ship for 4.23"
                 ),
                 id="jpeimer-jira-url-multiline",
@@ -1244,7 +1340,7 @@ class TestGreenwaveExporterPush:
         raw_comment: str,
         expected_comment_body: str,
     ):
-        """Multi-line CNV waiver comments collapse cleanly without breaking URLs."""
+        """Multi-line CNV waiver comments preserve line/paragraph breaks and URLs."""
         exporter = self._make_exporter()
         with _mock_waiver_http() as calls:
             result = _run_push(
@@ -1259,13 +1355,15 @@ class TestGreenwaveExporterPush:
         assert result.success is True
         assert len(calls) == 1
         comment = calls[0][1]["comment"]
-        assert "\n" not in comment
         assert "\r" not in comment
+        assert "\t" not in comment
         assert "  " not in comment
+        assert "\n\n\n" not in comment
+        assert not comment.endswith("\n")
         assert comment == (
-            f"Pushed by: {actor}. Reviewed by: {reviewer}. "
-            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
-            f"Classification: PRODUCT BUG. {expected_comment_body}"
+            f"Pushed by: {actor}. Reviewed by: {reviewer}.\n"
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+            f"Classification: PRODUCT BUG.\n{expected_comment_body}"
         )
 
     def test_push_multi_failure_aggregates_classifications_and_reviewers(self):
@@ -1293,9 +1391,9 @@ class TestGreenwaveExporterPush:
         assert result.details["waived"] == 1
         assert len(calls) == 1
         assert calls[0][1]["comment"] == (
-            "Pushed by: alice. Reviewed by: alice, bob. "
-            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
-            "Classification: INFRASTRUCTURE, PRODUCT BUG. "
+            "Pushed by: alice. Reviewed by: alice, bob.\n"
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+            "Classification: INFRASTRUCTURE, PRODUCT BUG.\n"
             "All 3 failures triaged and non-blocking"
         )
 
@@ -1314,9 +1412,9 @@ class TestGreenwaveExporterPush:
             )
         assert result.success is True
         assert calls[0][1]["comment"] == (
-            "Pushed by: rootcoz. Reviewed by: alice. "
-            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
-            "Classification: UNCLASSIFIED. Approved by release lead"
+            "Pushed by: rootcoz. Reviewed by: alice.\n"
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+            "Classification: UNCLASSIFIED.\nApproved by release lead"
         )
 
     @pytest.mark.parametrize(
@@ -1434,12 +1532,13 @@ class TestGreenwaveExporterPush:
             result = _run_push(exporter, ctx)
         assert result.success is True
         expected = (
-            f"Pushed by: alice. Reviewed by: bob. {expected_source_ref}. "
+            f"Pushed by: alice. Reviewed by: bob.\n{expected_source_ref}.\n"
             "Classification: INFRASTRUCTURE."
         )
         if extra_comment:
-            expected = f"{expected} {extra_comment}"
+            expected = f"{expected}\n{extra_comment}"
         assert calls[0][1]["comment"] == expected
+        assert not calls[0][1]["comment"].endswith("\n")
         assert "Tracked in" not in calls[0][1]["comment"]
         assert "CNV-99" not in calls[0][1]["comment"]
 
@@ -1476,57 +1575,50 @@ class TestGreenwaveExporterPush:
         assert result.success is True
         assert calls[0][1]["subject_type"] == "product-build"
 
-    def test_push_default_empty_waivable_allows_non_blocking_product_bug(self):
-        """Empty GREENWAVE_WAIVABLE_CLASSIFICATIONS allows waiving PRODUCT BUG."""
+    @pytest.mark.parametrize(
+        "classification",
+        ["PRODUCT BUG", "CODE ISSUE", "INFRASTRUCTURE", "CUSTOM CLASS"],
+    )
+    def test_push_allows_any_human_reviewed_classification(self, classification: str):
+        """Human-reviewed failures of ANY classification (including PRODUCT BUG) are waivable."""
         exporter = self._make_exporter()
         with _mock_waiver_http() as calls:
             result = _run_push(
                 exporter,
                 _make_context(
-                    [_failure("test_a", "PRODUCT BUG")],
+                    [_failure("test_a", classification)],
                     reviewed_by={"test_a": "jpeimer"},
                 ),
             )
         assert result.success is True
         assert result.details["waived"] == 1
         assert len(calls) == 1
+        assert f"Classification: {classification}." in calls[0][1]["comment"]
 
-    def test_push_waivable_allow_list_permits_listed_and_blocks_unlisted(self):
-        """Non-empty GREENWAVE_WAIVABLE_CLASSIFICATIONS blocks unlisted classes."""
-        exporter = self._make_exporter(
-            GREENWAVE_WAIVABLE_CLASSIFICATIONS="INFRASTRUCTURE,CODE ISSUE"
-        )
-        # Listed classification succeeds.
-        with _mock_waiver_http() as ok_calls:
-            ok = _run_push(
-                exporter,
-                _make_context(
-                    [_failure("test_a", "CODE ISSUE")],
-                    reviewed_by={"test_a": "alice"},
-                ),
-            )
-        assert ok.success is True
-        assert ok.details["waived"] == 1
-        assert len(ok_calls) == 1
-
-        # Unlisted classification is blocked before any HTTP call.
-        with _mock_waiver_http() as blocked_calls:
-            blocked = _run_push(
+    def test_push_allows_mixed_human_reviewed_classifications_including_product_bug(
+        self,
+    ):
+        """Mixed human-reviewed failures (including PRODUCT BUG) submit one waiver."""
+        exporter = self._make_exporter()
+        with _mock_waiver_http() as calls:
+            result = _run_push(
                 exporter,
                 _make_context(
                     [
                         _failure("test_a", "INFRASTRUCTURE"),
                         _failure("test_b", "PRODUCT BUG"),
+                        _failure("test_c", "CODE ISSUE"),
                     ],
-                    reviewed_by={"test_a": "alice", "test_b": "alice"},
+                    reviewed_by={"test_a": "alice", "test_b": "bob", "test_c": "alice"},
                 ),
             )
-        assert blocked.success is False
-        assert blocked.message == "Greenwave waiver blocked"
-        assert blocked.details["waived"] == 0
-        assert blocked.details["skipped"] == 2
-        assert blocked.details["errors"] == ["1 non-waivable failure(s)"]
-        assert blocked_calls == []
+        assert result.success is True
+        assert result.details["waived"] == 1
+        assert len(calls) == 1
+        assert (
+            "Classification: INFRASTRUCTURE, PRODUCT BUG, CODE ISSUE."
+            in calls[0][1]["comment"]
+        )
 
     @pytest.mark.parametrize(
         ("failures", "reviewed_by", "expected_fragment"),
@@ -1837,17 +1929,12 @@ class TestGreenwaveEffectiveClassificationOverrides:
 
     @staticmethod
     def _make_exporter(**env_overrides: str) -> GreenwaveExporter:
-        return GreenwaveExporter(
-            _make_settings(
-                GREENWAVE_WAIVABLE_CLASSIFICATIONS="INFRASTRUCTURE",
-                **env_overrides,
-            )
-        )
+        return GreenwaveExporter(_make_settings(**env_overrides))
 
-    def test_override_to_non_waivable_blocks_waiver(self):
-        """INFRASTRUCTURE overridden to PRODUCT BUG is blocked when list is set."""
+    def test_override_to_product_bug_remains_waivable_with_override_in_comment(self):
+        """INFRASTRUCTURE overridden to PRODUCT BUG is waivable and records PRODUCT BUG."""
         exporter = self._make_exporter()
-        with _mock_waiver_http() as calls:
+        with _mock_waiver_http(response_json={"id": 200}) as calls:
             result = _run_push(
                 exporter,
                 _make_context(
@@ -1856,13 +1943,13 @@ class TestGreenwaveEffectiveClassificationOverrides:
                     effective_classifications={("test_a", "", 0): "PRODUCT BUG"},
                 ),
             )
-        assert result.success is False
-        assert result.message == "Greenwave waiver blocked"
-        assert result.details["waived"] == 0
-        assert any("non-waivable" in e for e in result.details["errors"])
-        assert calls == []
+        assert result.success is True
+        assert result.details["waived"] == 1
+        assert result.details["details"]["waiver_ids"] == [200]
+        assert len(calls) == 1
+        assert "Classification: PRODUCT BUG." in calls[0][1]["comment"]
 
-    def test_override_makes_failure_waivable(self):
+    def test_override_from_product_bug_records_override_in_comment(self):
         """PRODUCT BUG overridden to INFRASTRUCTURE: waiver filed with override."""
         exporter = self._make_exporter()
         with _mock_waiver_http(response_json={"id": 201}) as calls:
@@ -1894,9 +1981,9 @@ class TestGreenwaveEffectiveClassificationOverrides:
         assert "Classification: INFRASTRUCTURE." in calls[0][1]["comment"]
 
     def test_child_scope_build_zero_override_applies_to_a_concrete_build(self):
-        """Wildcard build-0 child override blocks concrete build 7."""
+        """Wildcard build-0 child override applies to concrete build 7."""
         exporter = self._make_exporter()
-        with _mock_waiver_http() as calls:
+        with _mock_waiver_http(response_json={"id": 202}) as calls:
             result = _run_push(
                 exporter,
                 _make_context(
@@ -1907,10 +1994,10 @@ class TestGreenwaveEffectiveClassificationOverrides:
                     child_build_number=7,
                 ),
             )
-        assert result.success is False
-        assert result.message == "Greenwave waiver blocked"
-        assert any("non-waivable" in e for e in result.details["errors"])
-        assert calls == []
+        assert result.success is True
+        assert result.details["waived"] == 1
+        assert len(calls) == 1
+        assert "Classification: PRODUCT BUG." in calls[0][1]["comment"]
 
     def test_child_scope_override_wins_over_root(self):
         """A child-scoped failure uses the child's override, not the root's."""
@@ -1919,7 +2006,7 @@ class TestGreenwaveEffectiveClassificationOverrides:
             ("test_a", "child-a", 7): "PRODUCT BUG",
         }
         exporter = self._make_exporter()
-        with _mock_waiver_http() as calls:
+        with _mock_waiver_http(response_json={"id": 203}) as calls:
             child_result = _run_push(
                 exporter,
                 _make_context(
@@ -1938,13 +2025,11 @@ class TestGreenwaveEffectiveClassificationOverrides:
                     effective_classifications=overrides,
                 ),
             )
-        assert child_result.success is False
-        assert child_result.message == "Greenwave waiver blocked"
-        assert any("non-waivable" in e for e in child_result.details["errors"])
+        assert child_result.success is True
         assert root_result.success is True
-        assert root_result.details["waived"] == 1
-        assert len(calls) == 1
-        assert "Classification: INFRASTRUCTURE." in calls[0][1]["comment"]
+        assert len(calls) == 2
+        assert "Classification: PRODUCT BUG." in calls[0][1]["comment"]
+        assert "Classification: INFRASTRUCTURE." in calls[1][1]["comment"]
 
 
 class TestBuildExportContextEffectiveClassifications:
@@ -2455,7 +2540,7 @@ class TestGreenwaveExporterEndpoints:
                 assert kwargs["product_version"] == DEFAULT_PRODUCT_VERSION
                 assert kwargs["testcase"] == DEFAULT_TESTCASE
                 assert kwargs["waiver_comment"] == (
-                    f'Known "tier-2" pipelines ({pr_url})'
+                    f'Known "tier-2"\npipelines ({pr_url})'
                 )
 
                 resp_blank = client.post(
@@ -2675,10 +2760,11 @@ class TestGreenwaveExporterEndpoints:
             assert len(env.recorded_calls) == 1
             _, payload = env.recorded_calls[0]
             assert payload["comment"] == (
-                "Pushed by: admin. Reviewed by: reviewer. "
-                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                "Pushed by: admin. Reviewed by: reviewer.\n"
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
                 "Classification: PRODUCT BUG."
             )
+            assert not payload["comment"].endswith("\n")
             assert "Server note" not in payload["comment"]
 
     def test_push_endpoint_omitted_waiver_comment_uses_template_and_generic_fallbacks(
@@ -2709,9 +2795,9 @@ class TestGreenwaveExporterEndpoints:
             assert payload["testcase"] == "cnv-net-gating"
             assert payload["product_version"] == "4.23.0"
             assert payload["comment"] == (
-                "Pushed by: admin. Reviewed by: reviewer. "
-                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
-                "Classification: PRODUCT BUG. Server note for cnv-net-gating"
+                "Pushed by: admin. Reviewed by: reviewer.\n"
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+                "Classification: PRODUCT BUG.\nServer note for cnv-net-gating"
             )
 
     def test_push_endpoint_post_validation_refusal_audits_resolved_fields(
@@ -2869,8 +2955,8 @@ class TestGreenwaveExporterEndpoints:
             assert payload["testcase"] == "cnv-net-gating"
             assert payload["product_version"] == "4.23.0"
             assert payload["comment"] == (
-                "Pushed by: admin. Reviewed by: reviewer. "
-                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                "Pushed by: admin. Reviewed by: reviewer.\n"
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
                 "Classification: PRODUCT BUG."
             )
 
@@ -2986,8 +3072,8 @@ class TestGreenwaveExporterEndpoints:
             assert payload["testcase"] == "cnv-qe.tier-2.cnv-net-gating"
             assert payload["product_version"] == "cnv-4.23.0"
             assert payload["comment"] == (
-                "Pushed by: admin. Reviewed by: reviewer. "
-                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
+                "Pushed by: admin. Reviewed by: reviewer.\n"
+                "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
                 "Classification: PRODUCT BUG."
             )
             assert "Tracked in" not in payload["comment"]
@@ -4132,6 +4218,127 @@ class TestGreenwaveTemplateAndDefaults:
             r"v(?P<release>\d+\.\d+\.\d+)",
         ) == {"tag": "build-v4.22.14-rc1", "release": "4.22.14"}
 
+    @pytest.mark.parametrize("pattern", [None, "", "   "])
+    @pytest.mark.parametrize(
+        ("tags", "expected"),
+        [
+            (
+                ["v5.0.1.rhel9-32"],
+                {"tag": "v5.0.1.rhel9-32", "ver": "v5.0.1"},
+            ),
+            (
+                ["v4.12.40-21"],
+                {"tag": "v4.12.40-21", "ver": "v4.12.40"},
+            ),
+            (
+                ["1.2.3-4.el9"],
+                {"tag": "1.2.3-4.el9", "ver": "1.2.3"},
+            ),
+            (
+                [
+                    "ruthn",
+                    "timer trigger",
+                    "generic webhook trigger",
+                    "re-analyze",
+                    "4.22",
+                    "v5.0.1.rhel9-32",
+                ],
+                {"tag": "v5.0.1.rhel9-32", "ver": "v5.0.1"},
+            ),
+            (
+                [
+                    "ruthn",
+                    "timer trigger",
+                    "generic webhook trigger",
+                    "re-analyze",
+                    "4.22",
+                ],
+                {},
+            ),
+        ],
+    )
+    def test_extract_greenwave_tag_vars_builtin_default_pattern(
+        self, pattern: str | None, tags: list[str], expected: dict[str, str]
+    ):
+        """Built-in build-tag pattern extracts {tag} and {ver} when GREENWAVE_TAG_PATTERN is unset/blank."""
+        assert extract_greenwave_tag_vars(tags, pattern) == expected
+
+    def test_extract_greenwave_tag_vars_custom_pattern_wins_without_builtin_fallback(
+        self,
+    ):
+        """Explicit custom GREENWAVE_TAG_PATTERN wins and does not fall back to the built-in pattern."""
+        custom = r"^release-(?P<rel>\d+\.\d+)$"
+        # Custom pattern matches its own tag
+        assert extract_greenwave_tag_vars(
+            ["v5.0.1.rhel9-32", "release-4.23"], custom
+        ) == {"tag": "release-4.23", "rel": "4.23"}
+        # When custom pattern does NOT match, returns {} (no fallback to built-in)
+        assert extract_greenwave_tag_vars(["v5.0.1.rhel9-32"], custom) == {}
+
+    def test_resolve_defaults_uses_builtin_tag_pattern_when_unset(self):
+        """Templates referencing {tag} and {ver} resolve automatically without GREENWAVE_TAG_PATTERN."""
+        settings = _make_settings(
+            GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="hco-bundle-registry-container-{tag}",
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="hco-bundle-registry-container-{ver}",
+        )
+        assert settings.greenwave_tag_pattern == ""
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            tags=["ruthn", "timer trigger", "v5.0.1.rhel9-32"],
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        defaults = resolve_greenwave_defaults(ctx, settings=settings)
+        assert (
+            defaults["subject_identifier"]
+            == "hco-bundle-registry-container-v5.0.1.rhel9-32"
+        )
+        assert defaults["product_version"] == "hco-bundle-registry-container-v5.0.1"
+
+    def test_get_result_exposes_builtin_greenwave_tag_vars_when_pattern_unset(
+        self, tmp_path
+    ):
+        """GET /results/{job_id} extracts greenwave_tag_vars via built-in pattern when GREENWAVE_TAG_PATTERN is unset."""
+        from rootcoz import storage
+        from tests.conftest import admin_login, make_app_client
+
+        settings = _make_settings()
+        assert settings.greenwave_tag_pattern == ""
+        db_path = tmp_path / "builtin_tag_vars.db"
+        with patch.object(storage, "DB_PATH", db_path):
+            asyncio.run(storage.init_db())
+            for client in make_app_client(db_path):
+                admin_login(client)
+                with (
+                    patch("rootcoz.main.get_settings", return_value=settings),
+                    patch(
+                        "rootcoz.main.get_result",
+                        new_callable=AsyncMock,
+                        return_value={
+                            "job_id": "job-builtin-tags",
+                            "status": "completed",
+                            "result": {
+                                "job_name": "cnv-pipe",
+                                "tags": [
+                                    "ruthn",
+                                    "timer trigger",
+                                    "4.22",
+                                    "v5.0.1.rhel9-32",
+                                ],
+                                "failures": [],
+                            },
+                        },
+                    ),
+                ):
+                    resp = client.get("/results/job-builtin-tags")
+                assert resp.status_code == 200
+                assert resp.json()["greenwave_tag_vars"] == {
+                    "tag": "v5.0.1.rhel9-32",
+                    "ver": "v5.0.1",
+                }
+
     def test_extract_greenwave_tag_vars_strips_url_userinfo_before_capture(self):
         """Embedded URL credentials are stripped BEFORE regex matching so capture groups never leak secrets."""
         cred_tag = "https://user:secret@host/v1.2.3"  # pragma: allowlist secret
@@ -4423,9 +4630,9 @@ class TestGreenwaveTemplateAndDefaults:
         assert len(calls) == 1
         sent_comment = calls[0][1]["comment"]
         assert sent_comment == (
-            "Pushed by: alice. Reviewed by: alice. "
-            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. "
-            "Classification: INFRASTRUCTURE. See https://tracker.example/1"
+            "Pushed by: alice. Reviewed by: alice.\n"
+            "Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.\n"
+            "Classification: INFRASTRUCTURE.\nSee https://tracker.example/1"
         )
         assert "user:secret" not in sent_comment
         assert "secret" not in sent_comment

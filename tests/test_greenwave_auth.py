@@ -1,16 +1,21 @@
 """Unit tests for the Greenwave auth strategies (issue #183).
 
-The kerberos tests use a FAKE ``spnego`` module (no KDC in CI); the OIDC
-tests use ``httpx.MockTransport``. No test ever needs a real Kerberos or
-OIDC infrastructure.
+The kerberos tests use FAKE ``spnego`` and ``gssapi`` modules (no KDC in CI);
+the OIDC tests use ``httpx.MockTransport``. No test ever needs a real Kerberos
+or OIDC infrastructure.
 """
 
 import asyncio
 import base64
+import gc
+import logging
 import os
 import ssl
 import sys
+import threading
+import types
 import warnings
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
@@ -22,6 +27,7 @@ from pydantic import SecretStr
 
 from rootcoz.config import (
     Settings,
+    greenwave_krb5_component_error,
     greenwave_method_missing_fields,
     greenwave_scheme_error,
     greenwave_token_shape_error,
@@ -31,10 +37,12 @@ from rootcoz.exporters.base import ExporterPrerequisiteError
 from rootcoz.exporters.greenwave_auth import (
     GreenwaveAuthError,
     UserSSOGreenwaveTokens,
+    _kerberos_hostname,
     build_greenwave_auth,
     scrub_greenwave_paths,
 )
 from tests.conftest import (
+    capture_main_logs,
     failing_spnego_module,
     fake_spnego_module,
     fresh_spnego_record,
@@ -472,13 +480,153 @@ class TestOidcMode:
         assert "not-a-real-secret" not in str(excinfo.value)
 
 
-def _kerberos_settings() -> Settings:
-    return _settings(
-        greenwave_url=WAIVERDB_URL,
-        greenwave_auth_mode="kerberos",
-        greenwave_keytab_path="/secrets/rootcoz.keytab",
-        greenwave_keytab_principal="rootcoz@EXAMPLE.COM",
-    )
+def _kerberos_settings(**overrides: Any) -> Settings:
+    base: dict[str, Any] = {
+        "greenwave_url": WAIVERDB_URL,
+        "greenwave_auth_mode": "kerberos",
+        "greenwave_keytab_path": "/secrets/rootcoz.keytab",
+        "greenwave_keytab_principal": "rootcoz@EXAMPLE.COM",
+    }
+    base.update(overrides)
+    return _settings(**base)
+
+
+def _fresh_gssapi_record() -> dict[str, Any]:
+    return {
+        "oids": [],
+        "names": [],
+        "credentials": [],
+        "ccache_names": [],
+        "contexts": [],
+        "steps": [],
+    }
+
+
+def _fake_gssapi_module(
+    record: dict[str, Any],
+    *,
+    creds_error: Exception | None = None,
+    context_error: Exception | None = None,
+    step_error: Exception | None = None,
+    on_credentials: Callable[[], None] | None = None,
+    on_context: Callable[[], None] | None = None,
+    on_step: Callable[[], None] | None = None,
+) -> types.ModuleType:
+    """Fake ``gssapi`` module recording SPNEGO OID, names, creds, and steps."""
+
+    class NameType:
+        kerberos_principal = object()
+
+    class OID:
+        def __init__(self, seq: str) -> None:
+            self.seq = seq
+
+        @classmethod
+        def from_int_seq(cls, seq: str) -> Any:
+            oid = cls(seq)
+            record["oids"].append(oid)
+            return oid
+
+    class Name:
+        def __init__(self, base: str, *, name_type: Any = None) -> None:
+            self.base = base
+            self.name_type = name_type
+            record["names"].append(self)
+
+    class Credentials:
+        def __init__(
+            self,
+            *,
+            name: Any = None,
+            mechs: Any = None,
+            usage: str | None = None,
+            store: dict[str, str] | None = None,
+        ) -> None:
+            if store and "ccache" in store:
+                record["ccache_names"].append(store["ccache"])
+            if on_credentials is not None:
+                on_credentials()
+            if creds_error is not None:
+                raise creds_error
+            self.name = name
+            self.mechs = mechs
+            self.usage = usage
+            self.store = store
+            record["credentials"].append(self)
+
+    class SecurityContext:
+        def __init__(
+            self,
+            *,
+            name: Any = None,
+            creds: Any = None,
+            mech: Any = None,
+            usage: str | None = None,
+        ) -> None:
+            if on_context is not None:
+                on_context()
+            if context_error is not None:
+                raise context_error
+            self.name = name
+            self.creds = creds
+            self.mech = mech
+            self.usage = usage
+            self.__DEFER_STEP_ERRORS__ = True
+            record["contexts"].append(self)
+
+        def step(self, in_token: bytes | None) -> bytes:
+            record["steps"].append(in_token)
+            if on_step is not None:
+                on_step()
+            if step_error is not None:
+                raise step_error
+            return b"gssapi-token-" + (in_token or b"")
+
+    module = types.ModuleType("gssapi")
+    module.NameType = NameType  # type: ignore[attr-defined]
+    module.OID = OID  # type: ignore[attr-defined]
+    module.Name = Name  # type: ignore[attr-defined]
+    module.Credentials = Credentials  # type: ignore[attr-defined]
+    module.SecurityContext = SecurityContext  # type: ignore[attr-defined]
+    return module
+
+
+def _fake_krb5_module(
+    record: dict[str, Any],
+    *,
+    error: Exception | None = None,
+    destroy_error: Exception | None = None,
+    on_destroy: Callable[[], None] | None = None,
+) -> types.ModuleType:
+    """Fake ``krb5`` module recording memory ccache resolution and destruction."""
+    kctx = object()
+    cc = object()
+    record["kctx"] = kctx
+    record["cc"] = cc
+    record["calls"] = []
+
+    def init_context() -> object:
+        record["calls"].append(("init_context",))
+        if error is not None:
+            raise error
+        return kctx
+
+    def cc_resolve(ctx: object, name: bytes) -> object:
+        record["calls"].append(("cc_resolve", ctx, name))
+        return cc
+
+    def cc_destroy(ctx: object, cache: object) -> None:
+        record["calls"].append(("cc_destroy", ctx, cache))
+        if on_destroy is not None:
+            on_destroy()
+        if destroy_error is not None:
+            raise destroy_error
+
+    module = types.ModuleType("krb5")
+    module.init_context = init_context  # type: ignore[attr-defined]
+    module.cc_resolve = cc_resolve  # type: ignore[attr-defined]
+    module.cc_destroy = cc_destroy  # type: ignore[attr-defined]
+    return module
 
 
 class TestKerberosMode:
@@ -496,7 +644,7 @@ class TestKerberosMode:
                 )
             return httpx.Response(200, json={})
 
-        with patch.dict(sys.modules, {"spnego": fake}):
+        with patch.dict(sys.modules, {"spnego": fake, "gssapi": None}):
             strategy = build_greenwave_auth(_kerberos_settings())
             assert strategy.mode == "kerberos"
             # The keytab reaches GSSAPI through the explicit credential, never
@@ -511,37 +659,580 @@ class TestKerberosMode:
             b"client-token-" + base64.b64decode(server_token)
         ).decode()
         assert seen == ["", f"Negotiate {expected}"]
-        # The SPN is service/host@realm-from-principal; the keytab and
-        # principal reach GSSAPI through the KerberosKeytab credential.
+        # Unset GREENWAVE_KRB5_REALM passes the bare host to spnego.client even
+        # when the client principal carries @EXAMPLE.COM — MIT krb5 escapes a
+        # second @ in GSS_C_NT_HOSTBASED_SERVICE into the hostname.
         assert len(record["client_kwargs"]) == 1
         spn_kwargs = record["client_kwargs"][0]
         assert spn_kwargs["protocol"] == "negotiate"
         assert spn_kwargs["service"] == "HTTP"
-        assert spn_kwargs["hostname"] == "waiverdb.example.com@EXAMPLE.COM"
+        assert spn_kwargs["hostname"] == "waiverdb.example.com"
+        assert "@" not in spn_kwargs["hostname"]
+        assert isinstance(spn_kwargs["username"], fake.KerberosKeytab)
+        assert record["keytabs"] == [("/secrets/rootcoz.keytab", "rootcoz@EXAMPLE.COM")]
+
+    @pytest.mark.parametrize(
+        ("configured_service", "expected_service"),
+        [("HTTPS", "HTTPS"), ("   ", "HTTP")],
+    )
+    async def test_custom_service_with_unset_realm_passes_bare_hostname(
+        self, configured_service: str, expected_service: str
+    ):
+        record = fresh_spnego_record()
+        fake = fake_spnego_module(record)
+        settings = _kerberos_settings(greenwave_krb5_service=configured_service)
+
+        with patch.dict(sys.modules, {"spnego": fake, "gssapi": None}):
+            strategy = build_greenwave_auth(settings)
+            response = await _get_with(strategy.auth, _negotiate_handler())
+
+        assert response.status_code == 200
+        spn_kwargs = record["client_kwargs"][0]
+        assert spn_kwargs["protocol"] == "negotiate"
+        assert spn_kwargs["service"] == expected_service
+        assert spn_kwargs["hostname"] == "waiverdb.example.com"
+        assert "@" not in spn_kwargs["hostname"]
+        assert isinstance(spn_kwargs["username"], fake.KerberosKeytab)
         assert record["keytabs"] == [("/secrets/rootcoz.keytab", "rootcoz@EXAMPLE.COM")]
 
     async def test_explicit_service_realm_overrides_the_principal_realm(self):
-        """GREENWAVE_KRB5_REALM pins the SERVICE realm.
+        """GREENWAVE_KRB5_REALM pins the SERVICE realm via gssapi kerberos_principal.
 
-        The realm of the client principal is not necessarily the realm the
-        service principal lives in; an explicit knob keeps that decision out
-        of the keytab filename/principal.
+        ``pyspnego`` always constructs hostbased names (``service@host``) where
+        MIT krb5 escapes ``@REALM`` into the hostname, so explicit realm pinning
+        builds a SPNEGO ``gssapi.SecurityContext`` directly.
         """
-        record = fresh_spnego_record()
-        fake = fake_spnego_module(record)
-        settings = _settings(
-            greenwave_url=WAIVERDB_URL,
-            greenwave_auth_mode="kerberos",
-            greenwave_keytab_path="/secrets/rootcoz.keytab",
-            greenwave_keytab_principal="rootcoz@EXAMPLE.COM",
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(record)
+        krb5_record: dict[str, Any] = {}
+        fake_krb5 = _fake_krb5_module(krb5_record)
+        server_token = base64.b64encode(b"server-challenge").decode()
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers.get("Authorization", ""))
+            if len(seen) == 1:
+                return httpx.Response(
+                    401, headers={"WWW-Authenticate": f"Negotiate {server_token}"}
+                )
+            return httpx.Response(200, json={})
+
+        settings = _kerberos_settings(greenwave_krb5_realm="SERVICE.EXAMPLE.COM")
+        with patch.dict(
+            sys.modules, {"gssapi": fake, "spnego": None, "krb5": fake_krb5}
+        ):
+            strategy = build_greenwave_auth(settings)
+            assert os.environ.get("KRB5_CLIENT_KTNAME") is None
+            response = await _get_with(strategy.auth, handler)
+
+        assert response.status_code == 200
+        assert strategy.spnego_exchange_completed is True
+        expected = base64.b64encode(b"gssapi-token-server-challenge").decode()
+        assert seen == ["", f"Negotiate {expected}"]
+
+        assert len(record["oids"]) == 1
+        spnego_oid = record["oids"][0]
+        assert spnego_oid.seq == "1.3.6.1.5.5.2"
+
+        assert len(record["names"]) == 2
+        client_name, target_name = record["names"]
+        assert client_name.base == "rootcoz@EXAMPLE.COM"
+        assert client_name.name_type is fake.NameType.kerberos_principal
+        assert target_name.base == "HTTP/waiverdb.example.com@SERVICE.EXAMPLE.COM"
+        assert target_name.name_type is fake.NameType.kerberos_principal
+
+        assert len(record["credentials"]) == 1
+        creds = record["credentials"][0]
+        assert creds.name is client_name
+        assert creds.mechs == [spnego_oid]
+        assert creds.usage == "initiate"
+        assert set(creds.store) == {"client_keytab", "ccache"}
+        assert creds.store["client_keytab"] == "/secrets/rootcoz.keytab"
+        assert creds.store["ccache"].startswith("MEMORY:rootcoz-")
+
+        assert len(record["contexts"]) == 1
+        ctx = record["contexts"][0]
+        assert ctx.name is target_name
+        assert ctx.creds is creds
+        assert ctx.mech is spnego_oid
+        assert ctx.usage == "initiate"
+        assert ctx.__DEFER_STEP_ERRORS__ is False
+        assert record["steps"] == [b"server-challenge"]
+
+        assert krb5_record["calls"] == [
+            ("init_context",),
+            (
+                "cc_resolve",
+                krb5_record["kctx"],
+                creds.store["ccache"].encode("utf-8"),
+            ),
+            ("cc_destroy", krb5_record["kctx"], krb5_record["cc"]),
+        ]
+
+    async def test_explicit_service_realm_honors_custom_service(self):
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(record)
+        settings = _kerberos_settings(
+            greenwave_krb5_realm="SERVICE.EXAMPLE.COM",
+            greenwave_krb5_service="waiverdb",
+        )
+        with patch.dict(sys.modules, {"gssapi": fake, "spnego": None}):
+            strategy = build_greenwave_auth(settings)
+            response = await _get_with(strategy.auth, _negotiate_handler())
+
+        assert response.status_code == 200
+        _, target_name = record["names"]
+        assert target_name.base == "waiverdb/waiverdb.example.com@SERVICE.EXAMPLE.COM"
+        assert target_name.name_type is fake.NameType.kerberos_principal
+
+    async def test_explicit_service_realm_continuation_exchange_completes(self):
+        """Multi-step Negotiate continuation steps the same gssapi context."""
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(record)
+        first = base64.b64encode(b"challenge-one").decode()
+        second = base64.b64encode(b"challenge-two").decode()
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers.get("Authorization", ""))
+            if len(seen) == 1:
+                return httpx.Response(
+                    401, headers={"WWW-Authenticate": f"Negotiate {first}"}
+                )
+            if len(seen) == 2:
+                return httpx.Response(
+                    401, headers={"WWW-Authenticate": f"Negotiate {second}"}
+                )
+            return httpx.Response(200, json={})
+
+        settings = _kerberos_settings(greenwave_krb5_realm="SERVICE.EXAMPLE.COM")
+        with patch.dict(sys.modules, {"gssapi": fake, "spnego": None}):
+            strategy = build_greenwave_auth(settings)
+            response = await _get_with(strategy.auth, handler)
+
+        assert response.status_code == 200
+        assert strategy.spnego_exchange_completed is True
+        assert len(record["contexts"]) == 1
+        assert record["steps"] == [b"challenge-one", b"challenge-two"]
+        expected = base64.b64encode(b"gssapi-token-challenge-two").decode()
+        assert seen[-1] == f"Negotiate {expected}"
+
+    @pytest.mark.parametrize("fail_at", ["credentials", "step"])
+    async def test_explicit_service_realm_gssapi_error_scrubs_paths(self, fail_at: str):
+        """GSSAPI errors on the pinned-realm path scrub keytab and cert paths."""
+        keytab = "/secrets/rootcoz.keytab"
+        cert = "/certs/client.pem"
+        err = RuntimeError(f"cannot open keytab {keytab} (cert {cert})")
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(
+            record,
+            creds_error=err if fail_at == "credentials" else None,
+            step_error=err if fail_at == "step" else None,
+        )
+        settings = _kerberos_settings(
+            greenwave_keytab_path=keytab,
+            greenwave_client_cert=cert,
             greenwave_krb5_realm="SERVICE.EXAMPLE.COM",
         )
-        with patch.dict(sys.modules, {"spnego": fake}):
+        with (
+            patch.dict(sys.modules, {"gssapi": fake, "spnego": None}),
+            pytest.raises(GreenwaveAuthError) as excinfo,
+        ):
             strategy = build_greenwave_auth(settings)
             await _get_with(strategy.auth, _negotiate_handler())
 
-        assert record["client_kwargs"][0]["hostname"] == (
-            "waiverdb.example.com@SERVICE.EXAMPLE.COM"
+        message = str(excinfo.value)
+        assert "cannot open keytab" in message
+        assert "<keytab>" in message
+        assert "<client-cert>" in message
+        assert keytab not in message
+        assert cert not in message
+
+    @pytest.mark.parametrize("fail_at", ["credentials", "context", "step"])
+    async def test_explicit_service_realm_destroys_memory_ccache_on_errors(
+        self, fail_at: str
+    ):
+        """Per-request MEMORY ccache is destroyed on Credentials/Context/step errors."""
+        err = RuntimeError(f"boom at {fail_at}")
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(
+            record,
+            creds_error=err if fail_at == "credentials" else None,
+            context_error=err if fail_at == "context" else None,
+            step_error=err if fail_at == "step" else None,
+        )
+        krb5_record: dict[str, Any] = {}
+        fake_krb5 = _fake_krb5_module(krb5_record)
+        settings = _kerberos_settings(greenwave_krb5_realm="SERVICE.EXAMPLE.COM")
+        with (
+            patch.dict(
+                sys.modules, {"gssapi": fake, "spnego": None, "krb5": fake_krb5}
+            ),
+            pytest.raises(GreenwaveAuthError, match=f"boom at {fail_at}"),
+        ):
+            strategy = build_greenwave_auth(settings)
+            await _get_with(strategy.auth, _negotiate_handler())
+
+        assert len(record["ccache_names"]) == 1
+        ccache_name = record["ccache_names"][0]
+        assert ccache_name.startswith("MEMORY:rootcoz-")
+        assert krb5_record["calls"] == [
+            ("init_context",),
+            ("cc_resolve", krb5_record["kctx"], ccache_name.encode("utf-8")),
+            ("cc_destroy", krb5_record["kctx"], krb5_record["cc"]),
+        ]
+
+    @pytest.mark.parametrize("krb5_mode", ["missing", "raises"])
+    @pytest.mark.parametrize("auth_fails", [False, True])
+    async def test_ccache_cleanup_failure_never_masks_auth_outcome(
+        self, krb5_mode: str, auth_fails: bool
+    ):
+        """Missing or failing krb5 cleanup never overrides auth success or errors."""
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(
+            record,
+            step_error=RuntimeError("step failed") if auth_fails else None,
+        )
+        krb5_mod = (
+            None
+            if krb5_mode == "missing"
+            else _fake_krb5_module({}, error=RuntimeError("krb5 cleanup boom"))
+        )
+        settings = _kerberos_settings(greenwave_krb5_realm="SERVICE.EXAMPLE.COM")
+        with patch.dict(
+            sys.modules, {"gssapi": fake, "spnego": None, "krb5": krb5_mod}
+        ):
+            strategy = build_greenwave_auth(settings)
+            if auth_fails:
+                with pytest.raises(GreenwaveAuthError) as excinfo:
+                    await _get_with(strategy.auth, _negotiate_handler())
+                assert "step failed" in str(excinfo.value)
+                assert "krb5 cleanup boom" not in str(excinfo.value)
+            else:
+                response = await _get_with(strategy.auth, _negotiate_handler())
+                assert response.status_code == 200
+                assert strategy.spnego_exchange_completed is True
+
+    async def test_ccache_destroy_failure_scrubs_paths_in_debug_log(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """Debug log on krb5.cc_destroy failure scrubs keytab and cert paths."""
+        keytab = "/secrets/rootcoz.keytab"
+        cert = "/certs/client.pem"
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(record)
+        krb5_record: dict[str, Any] = {}
+        fake_krb5 = _fake_krb5_module(
+            krb5_record,
+            destroy_error=RuntimeError(f"{keytab} ({cert}) boom"),
+        )
+        settings = _kerberos_settings(
+            greenwave_keytab_path=keytab,
+            greenwave_client_cert=cert,
+            greenwave_krb5_realm="SERVICE.EXAMPLE.COM",
+        )
+        with (
+            capture_main_logs(
+                caplog, logging.DEBUG, "rootcoz.exporters.greenwave_auth"
+            ),
+            patch.dict(
+                sys.modules, {"gssapi": fake, "spnego": None, "krb5": fake_krb5}
+            ),
+        ):
+            strategy = build_greenwave_auth(settings)
+            response = await _get_with(strategy.auth, _negotiate_handler())
+
+        assert response.status_code == 200
+        assert krb5_record["calls"][-1][0] == "cc_destroy"
+        assert "<keytab>" in caplog.text
+        assert "<client-cert>" in caplog.text
+        assert keytab not in caplog.text
+        assert cert not in caplog.text
+
+    @pytest.mark.parametrize("cancel_at", ["credentials", "context"])
+    async def test_mid_setup_cancellation_destroys_ccache_after_worker_finishes(
+        self, cancel_at: str
+    ):
+        """Cancelling async_auth_flow mid-setup destroys the orphan MEMORY ccache."""
+        entered = threading.Event()
+        release = threading.Event()
+        destroyed = threading.Event()
+
+        def block() -> None:
+            entered.set()
+            assert release.wait(timeout=5)
+
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(
+            record,
+            on_credentials=block if cancel_at == "credentials" else None,
+            on_context=block if cancel_at == "context" else None,
+        )
+        krb5_record: dict[str, Any] = {}
+        fake_krb5 = _fake_krb5_module(krb5_record, on_destroy=destroyed.set)
+        settings = _kerberos_settings(greenwave_krb5_realm="SERVICE.EXAMPLE.COM")
+        with patch.dict(
+            sys.modules, {"gssapi": fake, "spnego": None, "krb5": fake_krb5}
+        ):
+            strategy = build_greenwave_auth(settings)
+            task = asyncio.create_task(_get_with(strategy.auth, _negotiate_handler()))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert krb5_record["calls"] == []
+                release.set()
+                assert await asyncio.to_thread(destroyed.wait, 5)
+            finally:
+                release.set()
+
+        assert len(record["ccache_names"]) == 1
+        ccache_name = record["ccache_names"][0]
+        assert ccache_name.startswith("MEMORY:rootcoz-")
+        assert krb5_record["calls"] == [
+            ("init_context",),
+            ("cc_resolve", krb5_record["kctx"], ccache_name.encode("utf-8")),
+            ("cc_destroy", krb5_record["kctx"], krb5_record["cc"]),
+        ]
+
+    async def test_mid_step_cancellation_waits_for_step_before_destroying_ccache(self):
+        """Cancelling mid-step defers krb5.cc_destroy until context.step finishes."""
+        entered = threading.Event()
+        release = threading.Event()
+        destroyed = threading.Event()
+
+        def block_step() -> None:
+            entered.set()
+            assert release.wait(timeout=5)
+
+        record = _fresh_gssapi_record()
+        fake = _fake_gssapi_module(record, on_step=block_step)
+        krb5_record: dict[str, Any] = {}
+        fake_krb5 = _fake_krb5_module(krb5_record, on_destroy=destroyed.set)
+        settings = _kerberos_settings(greenwave_krb5_realm="SERVICE.EXAMPLE.COM")
+        with patch.dict(
+            sys.modules, {"gssapi": fake, "spnego": None, "krb5": fake_krb5}
+        ):
+            strategy = build_greenwave_auth(settings)
+            task = asyncio.create_task(_get_with(strategy.auth, _negotiate_handler()))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                # Let any erroneously immediate cleanup callback run before asserting.
+                await asyncio.sleep(0)
+                assert krb5_record["calls"] == []
+                assert not destroyed.is_set()
+                release.set()
+                assert await asyncio.to_thread(destroyed.wait, 5)
+            finally:
+                release.set()
+
+        assert len(record["ccache_names"]) == 1
+        ccache_name = record["ccache_names"][0]
+        assert ccache_name.startswith("MEMORY:rootcoz-")
+        assert krb5_record["calls"] == [
+            ("init_context",),
+            ("cc_resolve", krb5_record["kctx"], ccache_name.encode("utf-8")),
+            ("cc_destroy", krb5_record["kctx"], krb5_record["cc"]),
+        ]
+
+    async def test_mid_step_cancellation_on_pyspnego_swallows_step_error(self):
+        """Cancelling mid-step on the default pyspnego path never leaks unretrieved errors."""
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        class _BlockingFailingContext:
+            def step(self, in_token: bytes | None) -> bytes:
+                entered.set()
+                try:
+                    assert release.wait(timeout=5)
+                    raise RuntimeError("/secrets/rootcoz.keytab KDC failure")
+                finally:
+                    finished.set()
+
+        fake = fake_spnego_module(fresh_spnego_record())
+        fake.client = lambda **kwargs: _BlockingFailingContext()  # type: ignore[attr-defined]
+        loop = asyncio.get_running_loop()
+        loop_exceptions: list[dict[str, Any]] = []
+        previous_handler = loop.get_exception_handler()
+        baseline_tasks = set(asyncio.all_tasks(loop))
+        loop.set_exception_handler(lambda _loop, ctx: loop_exceptions.append(ctx))
+        try:
+            with patch.dict(sys.modules, {"spnego": fake, "gssapi": None}):
+                strategy = build_greenwave_auth(_kerberos_settings())
+                task = asyncio.create_task(
+                    _get_with(strategy.auth, _negotiate_handler())
+                )
+                assert await asyncio.to_thread(entered.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                release.set()
+                assert await asyncio.to_thread(finished.wait, 5)
+                for _ in range(50):
+                    if asyncio.all_tasks(loop).issubset(baseline_tasks):
+                        break
+                    await asyncio.sleep(0.01)
+                assert asyncio.all_tasks(loop).issubset(baseline_tasks)
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                    gc.collect()
+        finally:
+            release.set()
+            loop.set_exception_handler(previous_handler)
+
+        assert loop_exceptions == []
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_field"),
+        [
+            ({"greenwave_krb5_realm": "A@B"}, "GREENWAVE_KRB5_REALM"),
+            ({"greenwave_krb5_realm": "A/B"}, "GREENWAVE_KRB5_REALM"),
+            ({"greenwave_krb5_service": "HTTP@evil"}, "GREENWAVE_KRB5_SERVICE"),
+            ({"greenwave_url": "https://host\\/api"}, "greenwave_url hostname"),
+        ],
+    )
+    def test_greenwave_enabled_parity_with_krb5_component_error(
+        self,
+        overrides: dict[str, Any],
+        expected_field: str,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """Invalid Kerberos SPN components disable greenwave_enabled and warn when enabled."""
+        settings = _kerberos_settings(**overrides)
+        err = greenwave_krb5_component_error(settings, "kerberos")
+        assert err is not None
+        assert expected_field in err
+        assert settings.greenwave_enabled is False
+
+        explicit_settings = _kerberos_settings(enable_greenwave=True, **overrides)
+        with capture_main_logs(caplog, logging.WARNING, "rootcoz.config"):
+            assert explicit_settings.greenwave_enabled is False
+        assert any(
+            "enable_greenwave is True" in rec.message and expected_field in rec.message
+            for rec in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {
+                "greenwave_krb5_realm": "SERVICE.EXAMPLE.COM",
+                "greenwave_krb5_service": "waiverdb",
+                "enable_greenwave": True,
+            },
+        ],
+    )
+    def test_greenwave_enabled_true_for_valid_krb5_components(
+        self, overrides: dict[str, Any]
+    ):
+        """Valid Kerberos SPN components pass greenwave_krb5_component_error and enable exporter."""
+        settings = _kerberos_settings(**overrides)
+        assert greenwave_krb5_component_error(settings, "kerberos") is None
+        assert settings.greenwave_enabled is True
+
+    async def test_whitespace_only_realm_normalizes_to_none_and_uses_spnego(self):
+        """Whitespace-only GREENWAVE_KRB5_REALM falls back to bare-host spnego."""
+        record = fresh_spnego_record()
+        fake = fake_spnego_module(record)
+        settings = _kerberos_settings(greenwave_krb5_realm="   \t  ")
+        assert settings.greenwave_krb5_realm is None
+
+        with patch.dict(sys.modules, {"spnego": fake, "gssapi": None}):
+            strategy = build_greenwave_auth(settings)
+            response = await _get_with(strategy.auth, _negotiate_handler())
+
+        assert response.status_code == 200
+        assert len(record["client_kwargs"]) == 1
+        assert record["client_kwargs"][0]["hostname"] == "waiverdb.example.com"
+        assert record["client_kwargs"][0]["service"] == "HTTP"
+
+    @pytest.mark.parametrize(
+        "bad_realm",
+        ["A@B", "A/B", "REALM\\X", "A B", "REALM\x00", "REALM\u200b"],
+    )
+    def test_invalid_krb5_realm_rejected(self, bad_realm: str):
+        settings = _kerberos_settings(greenwave_krb5_realm=bad_realm)
+        with pytest.raises(ExporterPrerequisiteError, match="GREENWAVE_KRB5_REALM"):
+            build_greenwave_auth(settings)
+
+    @pytest.mark.parametrize(
+        "bad_service",
+        [
+            "HTTP/evil@REALM",
+            "HTTP@evil",
+            "HTTP\\X",
+            "HT TP",
+            "HTTP\x00",
+            "HTTP\u200b",
+        ],
+    )
+    def test_invalid_krb5_service_rejected(self, bad_service: str):
+        settings = _kerberos_settings(greenwave_krb5_service=bad_service)
+        with pytest.raises(ExporterPrerequisiteError, match="GREENWAVE_KRB5_SERVICE"):
+            build_greenwave_auth(settings)
+
+    async def test_missing_gssapi_with_explicit_realm_is_a_configuration_error(self):
+        settings = _kerberos_settings(greenwave_krb5_realm="SERVICE.EXAMPLE.COM")
+        with (
+            patch.dict(sys.modules, {"gssapi": None}),
+            pytest.raises(ExporterPrerequisiteError) as excinfo,
+        ):
+            build_greenwave_auth(settings)
+        message = str(excinfo.value)
+        assert "gssapi" in message
+        assert "rootcoz[kerberos]" in message
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "",
+            "   ",
+            "https://",
+            "https:///api/v1.0/waivers/",
+            "/api/v1.0/waivers/",
+            "https://[invalid-ipv6",
+            "https://host\n/api",
+            "https://host\t/api",
+            "https://host\x00/api",
+            "https://host\u200b/api",
+            "https://bad host/api",
+            "https://host\\/api",
+        ],
+    )
+    def test_kerberos_hostname_rejects_missing_or_invalid_host(self, bad_url: str):
+        with pytest.raises(
+            ExporterPrerequisiteError, match="valid GREENWAVE_URL hostname"
+        ):
+            _kerberos_hostname(bad_url)
+
+    @pytest.mark.parametrize(
+        "bad_host",
+        ["host@evil", "host/evil", "host\\evil", "host\x00evil"],
+    )
+    def test_kerberos_hostname_rejects_spn_delimiters_in_parsed_host(
+        self, bad_host: str
+    ):
+        with (
+            patch(
+                "rootcoz.config.urlsplit",
+                return_value=types.SimpleNamespace(hostname=bad_host),
+            ),
+            pytest.raises(
+                ExporterPrerequisiteError, match="valid GREENWAVE_URL hostname"
+            ),
+        ):
+            _kerberos_hostname("https://waiverdb.example.com/api")
+
+    def test_kerberos_hostname_extracts_bare_host(self):
+        assert (
+            _kerberos_hostname("https://WaiverDB.Example.COM:8443/api/v1.0/")
+            == "waiverdb.example.com"
         )
 
     async def test_no_realm_leaves_the_spn_to_krb5_conf(self):

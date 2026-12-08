@@ -131,10 +131,23 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     }
     assert "value_traps" not in by_key["jenkins_timeout"]
 
+    assert "greenwave_waivable_classifications" not in by_key
+    assert by_key["greenwave_policy_url"]["section"] == "greenwave"
+    assert by_key["greenwave_policy_url"]["sensitive"] is False
+    assert by_key["greenwave_policy_url"]["restart_required"] is False
+    assert "policy" in by_key["greenwave_policy_url"]["hint"].lower()
+
     assert by_key["greenwave_tag_pattern"]["section"] == "greenwave"
     assert by_key["greenwave_tag_pattern"]["sensitive"] is False
     assert by_key["greenwave_tag_pattern"]["restart_required"] is False
-    assert "{tag}" in by_key["greenwave_tag_pattern"]["hint"]
+    tag_pattern_hint = by_key["greenwave_tag_pattern"]["hint"]
+    assert "{tag}" in tag_pattern_hint
+    assert "{ver}" in tag_pattern_hint
+    assert "built-in build-tag" in tag_pattern_hint
+
+    subject_type_hint = by_key["greenwave_subject_type"]["hint"]
+    assert "/api/v1.0/policies" in subject_type_hint
+    assert "/api/v1.0/permissions" in subject_type_hint
 
     for key in (
         "greenwave_default_subject_identifier",
@@ -153,13 +166,19 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
             "{tier}",
             "{version}",
             "{tag}",
+            "{ver}",
         ):
             assert var in hint
+        assert "built-in build-tag extraction" in hint
         if key == "greenwave_default_waiver_comment":
-            assert "base RootCoz WaiverDB comment" in hint
+            assert "new line below the 3-line base RootCoz WaiverDB comment" in hint
+            assert "multi-line" in hint
+            assert "\\n preserved" in hint
         else:
             assert "fail closed" in hint
             assert "only when unset" in hint
+            assert "/api/v1.0/policies" in hint
+            assert "/api/v1.0/permissions" in hint
 
 
 # ---------------------------------------------------------------------------
@@ -912,3 +931,72 @@ async def test_greenwave_subject_type_rejects_blank_and_invisible_writes(
         {"greenwave_subject_type": "  compose\u200b "}, "alice", hooks=hooks
     )
     assert get_settings().greenwave_subject_type == "compose"
+
+
+@pytest.mark.asyncio
+async def test_validate_settings_updates_validates_greenwave_krb5_components(
+    registry_db,
+) -> None:
+    """Reject SPN delimiters/whitespace/control chars in krb5 realm and service."""
+    hooks, _ = _recording_hooks()
+
+    valid = {
+        "greenwave_krb5_realm": "  IPA.REDHAT.COM  ",
+        "greenwave_krb5_service": "  HTTP  ",
+    }
+    assert await settings_registry.validate_settings_updates(valid, hooks=hooks) == []
+    assert valid == {
+        "greenwave_krb5_realm": "IPA.REDHAT.COM",
+        "greenwave_krb5_service": "HTTP",
+    }
+
+    clearing = {"greenwave_krb5_realm": "", "greenwave_krb5_service": ""}
+    assert (
+        await settings_registry.validate_settings_updates(clearing, hooks=hooks) == []
+    )
+    assert clearing == {"greenwave_krb5_realm": "", "greenwave_krb5_service": ""}
+
+    for key in ("greenwave_krb5_realm", "greenwave_krb5_service"):
+        for bad in ("A@B", "A/B", "A\\B", "A B", "A\x00B", "A\u200bB"):
+            errs = await settings_registry.validate_settings_updates(
+                {key: bad}, hooks=hooks
+            )
+            assert len(errs) == 1
+            assert key.upper() in errs[0]
+
+
+@pytest.mark.asyncio
+async def test_validate_settings_updates_validates_greenwave_policy_url(
+    registry_db,
+) -> None:
+    """GREENWAVE_POLICY_URL accepts https, loopback http, and blank clearing; rejects unsafe URLs."""
+    hooks, _ = _recording_hooks()
+
+    for valid_url in (
+        "https://greenwave.example.com",
+        "https://greenwave.example.com/api/v1.0",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080/api/v1.0",
+        "",
+        "   ",
+    ):
+        assert (
+            await settings_registry.validate_settings_updates(
+                {"greenwave_policy_url": valid_url}, hooks=hooks
+            )
+            == []
+        )
+
+    for bad_url in (
+        "http://greenwave.internal:8080",
+        "https://user:pass@greenwave.example.com",  # pragma: allowlist secret
+        "https://greenwave.example.com?token=abc",
+        "https://greenwave.example.com#section",
+        "ftp://greenwave.example.com",
+        "not-a-url",
+    ):
+        errs = await settings_registry.validate_settings_updates(
+            {"greenwave_policy_url": bad_url}, hooks=hooks
+        )
+        assert errs
+        assert all("GREENWAVE_POLICY_URL" in e for e in errs)

@@ -4875,3 +4875,103 @@ class TestRootCozClientTagFacets:
         assert json.loads(sent["settings"]["tag_facets"]) == facets
         assert calls[1][0] == "DELETE"
         assert calls[1][1] == "/api/admin/settings/tag_facets"
+
+
+class TestRootCozClientGreenwavePolicies:
+    def test_get_greenwave_policies_with_and_without_params(self):
+        requests: list[tuple[str, str, dict[str, str]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(
+                (request.method, request.url.path, dict(request.url.params))
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "policy_url": "https://greenwave.example.com/api/v1.0",
+                    "matched_policies": 2,
+                    "total_policies": 3,
+                    "subject_types": ["product-build"],
+                    "product_version_patterns": [
+                        "hco-bundle-registry-container-v5.0.*"
+                    ],
+                    "testcases": ["cnv-qe.tier-2.network-gating"],
+                    "suggested_defaults": {
+                        "greenwave_subject_type": "product-build",
+                        "greenwave_default_subject_identifier": (
+                            "hco-bundle-registry-container-{tag}"
+                        ),
+                        "greenwave_default_product_version": (
+                            "hco-bundle-registry-container-{ver}"
+                        ),
+                        "greenwave_default_testcase": "",
+                    },
+                },
+            )
+
+        client = _make_client(handler)
+        default_data = client.get_greenwave_policies()
+        filtered_data = client.get_greenwave_policies(
+            query="hco-bundle", policy_url="https://gw.example.com"
+        )
+        assert default_data["matched_policies"] == 2
+        assert filtered_data["matched_policies"] == 2
+        assert requests == [
+            ("GET", "/api/admin/greenwave/policies", {}),
+            (
+                "GET",
+                "/api/admin/greenwave/policies",
+                {"query": "hco-bundle", "policy_url": "https://gw.example.com"},
+            ),
+        ]
+
+    def test_get_greenwave_suggestions_with_scope_overrides_and_encoding(self):
+        requests: list[tuple[str, str, dict[str, str]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            raw_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+            requests.append((request.method, raw_path, dict(request.url.params)))
+            return httpx.Response(
+                200,
+                json={
+                    "configured": True,
+                    "subject_type": "product-build",
+                    "subject_identifier": "hco-bundle-registry-container-v5.0.1.rhel9-32",
+                    "product_version": "hco-bundle-registry-container-v5.0.1",
+                    "recommended_testcase": "cnv-qe.tier-2.network-gating",
+                    "decision_checked": True,
+                    "candidates": [
+                        {
+                            "testcase": "cnv-qe.tier-2.network-gating",
+                            "status": "failed",
+                            "score": 3,
+                            "decision_context": "cvp_release",
+                        }
+                    ],
+                },
+            )
+
+        client = _make_client(handler)
+        minimal = client.get_greenwave_suggestions("job/with space")
+        scoped = client.get_greenwave_suggestions(
+            "job-123",
+            child_job_name="child-net",
+            child_build_number=42,
+            subject_identifier="subj-1",
+            product_version="pv-1",
+        )
+        assert minimal["recommended_testcase"] == "cnv-qe.tier-2.network-gating"
+        assert scoped["decision_checked"] is True
+        assert requests == [
+            ("GET", "/api/results/job%2Fwith%20space/greenwave-suggestions", {}),
+            (
+                "GET",
+                "/api/results/job-123/greenwave-suggestions",
+                {
+                    "child_job_name": "child-net",
+                    "child_build_number": "42",
+                    "subject_identifier": "subj-1",
+                    "product_version": "pv-1",
+                },
+            ),
+        ]

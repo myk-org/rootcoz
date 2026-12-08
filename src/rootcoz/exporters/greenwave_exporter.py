@@ -17,10 +17,8 @@ Push flow:
    Validate the 3 required gating-identity fields before any HTTP call.
 2. Verify the scope has failures and that reviewer data is available.
 3. Verify whole-push eligibility across every failure in scope: zero malformed
-   entries, every failure reviewed by a human (never
-   ``storage.AI_SYSTEM_USERNAME``), and — when
-   ``GREENWAVE_WAIVABLE_CLASSIFICATIONS`` is non-empty — every failure's
-   effective classification is listed.
+   entries and every failure reviewed by a human (never
+   ``storage.AI_SYSTEM_USERNAME``).
 4. Submit one ``POST <waiver_api_base>/waivers/`` request with the RootCoz
    attribution comment (and optional extra ``waiver_comment`` appended).
 
@@ -39,6 +37,7 @@ from pydantic import ValidationError
 
 from rootcoz import get_child_logger
 from rootcoz.config import (
+    DEFAULT_GREENWAVE_TAG_PATTERN,
     GREENWAVE_RESERVED_TAG_GROUPS,
     GREENWAVE_TAG_PATTERN_MAX_LENGTH,
     GREENWAVE_TEMPLATE_VARS,  # noqa: F401
@@ -96,19 +95,20 @@ def _compile_greenwave_tag_pattern(pattern: str) -> re.Pattern[str] | None:
 
 def extract_greenwave_tag_vars(
     tags: Sequence[str] | None,
-    pattern: str | None,
+    pattern: str | None = None,
 ) -> dict[str, str]:
     """Extract ``tag`` and named capture groups from the first matching job tag.
 
-    Returns ``{}`` when *pattern* or *tags* is empty/invalid or no tag matches.
-    Uses ``re.search`` so anchored ``^...$`` patterns match whole tags while
-    unanchored patterns match substrings. Reserved built-in names are skipped.
+    When *pattern* is unset or blank, falls back to the built-in
+    :data:`DEFAULT_GREENWAVE_TAG_PATTERN`. When an explicit *pattern* is
+    configured, only that pattern is used (no fallback on mismatch/invalid).
+    Returns ``{}`` when *tags* is empty or no tag matches. Uses ``re.search``
+    so anchored ``^...$`` patterns match whole tags while unanchored patterns
+    match substrings. Reserved built-in names are skipped.
     """
-    if not pattern or not tags:
+    if not tags:
         return {}
-    cleaned_pattern = pattern.strip()
-    if not cleaned_pattern:
-        return {}
+    cleaned_pattern = (pattern or "").strip() or DEFAULT_GREENWAVE_TAG_PATTERN
     compiled = _compile_greenwave_tag_pattern(cleaned_pattern)
     if compiled is None:
         return {}
@@ -275,7 +275,7 @@ def _compose_waiver_comment(
     classifications: Sequence[str],
     extra_comment: str = "",
 ) -> str:
-    """Compose the WaiverDB comment with RootCoz attribution and optional note."""
+    """Compose the 3-line WaiverDB comment with optional multi-line note below."""
     actor = strip_gating_text(context.pushed_by or "").strip() or "rootcoz"
     reviewers_str = ", ".join(
         dict.fromkeys(
@@ -305,13 +305,12 @@ def _compose_waiver_comment(
     else:
         source_ref = "Reviewed in RootCoz"
     base_comment = (
-        f"Pushed by: {actor}. "
-        f"Reviewed by: {reviewers_str}. "
-        f"{source_ref}. "
+        f"Pushed by: {actor}. Reviewed by: {reviewers_str}.\n"
+        f"{source_ref}.\n"
         f"Classification: {classifications_str}."
     )
     cleaned_extra = sanitize_gating_free_text(extra_comment) or ""
-    raw_comment = f"{base_comment} {cleaned_extra}" if cleaned_extra else base_comment
+    raw_comment = f"{base_comment}\n{cleaned_extra}" if cleaned_extra else base_comment
     return sanitize_gating_free_text(raw_comment) or base_comment
 
 
@@ -452,7 +451,6 @@ class GreenwaveExporter(Exporter):
         )
         self._path_placeholders = _greenwave_file_path_placeholders(settings)
         self._waiver_api_base = normalize_waiverdb_api_base(settings.greenwave_url)
-        self._waivable_classifications = settings.greenwave_waivable_set
         self._subject_type = normalize_greenwave_subject_type(
             settings.greenwave_subject_type
         )
@@ -592,7 +590,6 @@ class GreenwaveExporter(Exporter):
         malformed_count = 0
         unreviewed_count = 0
         ai_reviewed_count = 0
-        non_waivable_count = 0
         classifications: list[str] = []
         reviewers: list[str] = []
 
@@ -621,12 +618,6 @@ class GreenwaveExporter(Exporter):
             else:
                 reviewers.append(reviewer)
 
-            if (
-                self._waivable_classifications
-                and classification not in self._waivable_classifications
-            ):
-                non_waivable_count += 1
-
         block_reasons: list[str] = []
         if malformed_count:
             block_reasons.append(f"{malformed_count} malformed/uncoercible failure(s)")
@@ -636,8 +627,6 @@ class GreenwaveExporter(Exporter):
             block_reasons.append(
                 f"{ai_reviewed_count} {AI_SYSTEM_USERNAME}-reviewed failure(s)"
             )
-        if non_waivable_count:
-            block_reasons.append(f"{non_waivable_count} non-waivable failure(s)")
 
         if block_reasons:
             return ExporterResult(

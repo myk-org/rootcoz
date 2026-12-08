@@ -985,12 +985,41 @@ class TestGreenwaveAuthMode:
             "greenwave_outcome_map",
             "greenwave_product_version",
             "greenwave_sso_waiver_audience",
+            "greenwave_waivable_classifications",
         ):
             assert removed not in Settings.model_fields
         defaults = Settings(_env_file=None)
+        assert not hasattr(defaults, "greenwave_waivable_set")
         assert defaults.greenwave_subject_type == "product-build"
-        assert defaults.greenwave_waivable_classifications == ""
-        assert defaults.greenwave_waivable_set == frozenset()
+        assert defaults.greenwave_policy_url is None
+
+    def test_greenwave_policy_url_validation(self) -> None:
+        """GREENWAVE_POLICY_URL strips whitespace, accepts http(s), rejects unsafe URLs."""
+        https_cfg = Settings(
+            _env_file=None,
+            greenwave_policy_url="  https://greenwave.example.com/api/v1.0  ",
+        )
+        assert (
+            https_cfg.greenwave_policy_url == "https://greenwave.example.com/api/v1.0"
+        )
+
+        http_cfg = Settings(
+            _env_file=None,
+            greenwave_policy_url="http://greenwave.internal:8080",
+        )
+        assert http_cfg.greenwave_policy_url == "http://greenwave.internal:8080"
+
+        blank_cfg = Settings(_env_file=None, greenwave_policy_url="   ")
+        assert blank_cfg.greenwave_policy_url is None
+
+        for bad in (
+            "https://user:pass@greenwave.example.com",  # pragma: allowlist secret
+            "https://greenwave.example.com?token=abc",
+            "https://greenwave.example.com#frag",
+            "ftp://greenwave.example.com",
+        ):
+            with pytest.raises(ValueError, match="GREENWAVE_POLICY_URL"):
+                Settings(_env_file=None, greenwave_policy_url=bad)
 
     @pytest.mark.parametrize("blank", ["", "   ", "\u200b", " \u200b\t "])
     def test_blank_subject_type_db_override_restores_default(
@@ -1025,6 +1054,26 @@ class TestGreenwaveAuthMode:
             get_settings().greenwave_subject_type
             == config.DEFAULT_GREENWAVE_SUBJECT_TYPE
         )
+
+    def test_greenwave_template_descriptions_document_ver_and_builtin_tag_extraction(
+        self,
+    ) -> None:
+        """Settings descriptions document {ver} and built-in build-tag extraction."""
+        tag_desc = Settings.model_fields["greenwave_tag_pattern"].description or ""
+        assert "{tag}" in tag_desc
+        assert "{ver}" in tag_desc
+        assert "built-in build-tag" in tag_desc
+
+        for field_name in (
+            "greenwave_default_subject_identifier",
+            "greenwave_default_testcase",
+            "greenwave_default_product_version",
+            "greenwave_default_waiver_comment",
+        ):
+            desc = Settings.model_fields[field_name].description or ""
+            assert "{tag}" in desc, field_name
+            assert "{ver}" in desc, field_name
+            assert "built-in build-tag extraction" in desc, field_name
 
 
 class TestGitHubIssuesSettings:

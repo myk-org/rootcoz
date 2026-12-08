@@ -1,14 +1,23 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { api, ApiError } from '@/lib/api'
 import { StateCtx, initialState, type ReportState } from '../reportState'
 import { GreenwavePushForm } from '../GreenwavePushForm'
-import type { AnalysisResult, Capabilities, ExporterPushResult, FailureAnalysis, JobMetadata } from '@/types'
+import type {
+  AnalysisResult,
+  Capabilities,
+  ExporterPushResult,
+  FailureAnalysis,
+  GreenwaveSuggestionsResponse,
+  JobMetadata,
+} from '@/types'
 
 /* ------------------------------------------------------------------ */
 /*  Mocks / helpers                                                    */
 /* ------------------------------------------------------------------ */
 
+const getSpy = vi.spyOn(api, 'get')
 const postSpy = vi.spyOn(api, 'post')
 
 let mockUsername = 'alice'
@@ -91,17 +100,9 @@ function fillAllFields({
   fireEvent.change(screen.getByLabelText(/waiver comment/i), { target: { value: comment } })
 }
 
-function approve() {
-  fireEvent.click(screen.getByRole('checkbox'))
-}
-
-function readyToPush(overrides?: Parameters<typeof fillAllFields>[0]) {
-  fillAllFields(overrides)
-  approve()
-}
-
 beforeEach(() => {
   mockUsername = 'alice'
+  getSpy.mockReset()
   postSpy.mockReset()
   postSpy.mockResolvedValue({
     success: true,
@@ -138,13 +139,121 @@ describe('GreenwavePushForm', () => {
     expect(screen.queryByText(/^Comment:/i)).toBeNull()
 
     expect(screen.getByText('WaiverDB comment preview')).toBeDefined()
-    expect(screen.getByTestId('greenwave-comment-preview')).toHaveTextContent(
-      'Pushed by: alice. Reviewed by: <reviewer>. Reviewed in RootCoz. Classification: UNCLASSIFIED.',
+    expect(screen.getByTestId('greenwave-comment-preview').textContent).toBe(
+      [
+        'Pushed by: alice. Reviewed by: <reviewer>.',
+        'Reviewed in RootCoz.',
+        'Classification: UNCLASSIFIED.',
+      ].join('\n'),
     )
-    expect(screen.getByText('I approve the waiver details above.')).toBeDefined()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
   })
 
-  it('renders live composed WaiverDB comment preview with username, classifications, reviewers, and appends optional note live', () => {
+  it('renders Testcase and Product version as stacked 2-row scrollable textareas and strips CR/LF line breaks', async () => {
+    const user = userEvent.setup()
+    renderForm()
+
+    for (const label of ['Testcase (required)', 'Product version (required)']) {
+      const field = screen.getByLabelText(label)
+      expect(field.tagName).toBe('TEXTAREA')
+      expect(field).toHaveAttribute('rows', '2')
+      expect(field).toHaveClass('overflow-y-auto')
+      expect(field.closest('[class*="grid-cols"]')).toBeNull()
+
+      await user.click(field)
+      await user.type(field, 'alpha{Enter}beta')
+      expect(field).toHaveValue('alphabeta')
+
+      await user.clear(field)
+      await user.paste('line1\r\nline2\nline3\r')
+      expect(field).toHaveValue('line1line2line3')
+    }
+  })
+
+  it('leaves untouched pre-filled textareas unlocked for late resolvedDefaults updates on Enter or no-op newline paste', async () => {
+    const user = userEvent.setup()
+    const initial = makeReportState({
+      result: makeResult(),
+      metadata: {
+        job_name: 'cnv-e2e-tier2',
+        team: 'cnv-qe',
+        tier: 'tier-2',
+        version: '4.18',
+        labels: [],
+      },
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'hco-{version}-{build_number}',
+          testcase: '{team}.{tier}.{job_name}',
+          product_version: 'ocp-{version}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    const { rerender } = render(
+      <StateCtx.Provider value={initial}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(pushButton).toHaveProperty('disabled', false)
+
+    for (const [label, initialValue] of [
+      ['Testcase (required)', 'cnv-qe.tier-2.cnv-e2e-tier2'],
+      ['Product version (required)', 'ocp-4.18'],
+    ] as const) {
+      const field = screen.getByLabelText(label) as HTMLTextAreaElement
+      expect(field).toHaveValue(initialValue)
+
+      await user.click(field)
+      await user.keyboard('{Enter}')
+      expect(field).toHaveValue(initialValue)
+      expect(pushButton).toHaveProperty('disabled', false)
+
+      await user.paste('\r\n')
+      expect(field).toHaveValue(initialValue)
+      expect(pushButton).toHaveProperty('disabled', false)
+
+      field.setSelectionRange(0, field.value.length)
+      await user.paste(`${initialValue}\r\n`)
+      expect(field).toHaveValue(initialValue)
+      expect(pushButton).toHaveProperty('disabled', false)
+    }
+
+    const updated = makeReportState({
+      result: makeResult(),
+      metadata: {
+        job_name: 'cnv-e2e-tier2',
+        team: 'cnv-qe',
+        tier: 'tier-2',
+        version: '4.19',
+        labels: [],
+      },
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'hco-{version}-{build_number}',
+          testcase: 'updated.{tier}.{job_name}',
+          product_version: 'ocp-{version}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    rerender(
+      <StateCtx.Provider value={updated}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('updated.tier-2.cnv-e2e-tier2')
+    expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.19')
+  })
+
+  it('renders live multi-line WaiverDB comment preview with username, classifications, reviewers, and appends multi-line optional note live', () => {
     mockUsername = 'rnetser'
     const state = makeReportState({
       result: makeResult({
@@ -185,23 +294,26 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('cnv-4.23')
     expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
 
-    const basePreview =
-      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz: https://rootcoz.example.com/results/job-1. Classification: PRODUCT BUG, INFRASTRUCTURE.'
+    const basePreview = [
+      'Pushed by: rnetser. Reviewed by: dana.',
+      'Reviewed in RootCoz: https://rootcoz.example.com/results/job-1.',
+      'Classification: PRODUCT BUG, INFRASTRUCTURE.',
+    ].join('\n')
     const preview = screen.getByTestId('greenwave-comment-preview')
-    expect(preview).toHaveTextContent(basePreview)
+    expect(preview.textContent).toBe(basePreview)
     // Preview must not echo subject_identifier, testcase, or product_version
     expect(preview.textContent).not.toContain('hco-bundle-registry-container-v4.23.0.rhel9-146')
     expect(preview.textContent).not.toContain('cnv-qe.test')
     expect(preview.textContent).not.toContain('cnv-4.23')
 
-    // Typing an optional note appends it live to the preview
+    // Typing a multi-line optional note appends it on a new line preserving intentional line & paragraph breaks
     fireEvent.change(screen.getByLabelText(/waiver comment/i), {
-      target: { value: 'Known flake\nin CNV-999' },
+      target: { value: '\r\nKnown flake\r\nin CNV-999\n\n\nSecond paragraph\n' },
     })
-    expect(preview).toHaveTextContent(`${basePreview} Known flake in CNV-999`)
+    expect(preview.textContent).toBe(`${basePreview}\nKnown flake\nin CNV-999\n\nSecond paragraph`)
   })
 
-  it('pre-fills editable defaults from report context and server templates on mount', () => {
+  it('pre-fills editable defaults from report context and server templates on mount and enables push directly', () => {
     const metadata: JobMetadata = {
       job_name: 'cnv-e2e-tier2',
       team: 'cnv-qe',
@@ -234,12 +346,11 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.18')
     expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
 
-    // Approval still gates submission even when all 3 required fields are pre-filled (with empty optional comment)
+    // Push is enabled directly once the 3 required fields are pre-filled (no approval checkbox)
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
+    expect(screen.queryByText(/approve the waiver details/i)).toBeNull()
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
-    expect(pushButton).toHaveProperty('disabled', true)
-    expect(screen.getByText('Approve the waiver details above to push.')).toBeDefined()
-
-    approve()
     expect(pushButton).toHaveProperty('disabled', false)
   })
 
@@ -337,7 +448,6 @@ describe('GreenwavePushForm', () => {
     )
 
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
-    approve()
     expect(pushButton).toHaveProperty('disabled', false)
 
     for (const [label, fieldName, restoreValue] of [
@@ -352,7 +462,6 @@ describe('GreenwavePushForm', () => {
       expect(hint.textContent).not.toMatch(/waiver comment/i)
 
       fireEvent.change(screen.getByLabelText(label), { target: { value: restoreValue } })
-      approve()
       expect(pushButton).toHaveProperty('disabled', false)
     }
   })
@@ -496,15 +605,12 @@ describe('GreenwavePushForm', () => {
 
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
     expect(pushButton).toHaveProperty('disabled', true)
-    approve()
-    expect(pushButton).toHaveProperty('disabled', true)
     expect(
       screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
     ).toBeDefined()
 
-    // Filling the 3 required fields and approving enables Push to Greenwave
+    // Filling the 3 required fields directly enables Push to Greenwave
     fillAllFields({ comment: '' })
-    approve()
     expect(pushButton).toHaveProperty('disabled', false)
     unmount()
 
@@ -533,17 +639,12 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('4.23')
   })
 
-  it('blocks push until the 3 required fields are filled and approved, allowing empty optional waiver comment', async () => {
+  it('blocks push until the 3 required fields are filled and enables push directly with empty optional waiver comment', async () => {
     renderForm()
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
 
-    expect(pushButton).toHaveProperty('disabled', true)
-    expect(
-      screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
-    ).toBeDefined()
-
-    // Approving with missing required fields still blocks push
-    approve()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
     expect(pushButton).toHaveProperty('disabled', true)
     expect(
       screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
@@ -555,13 +656,8 @@ describe('GreenwavePushForm', () => {
     expect(pushButton).toHaveProperty('disabled', true)
     expect(screen.getByText('Fill in product version to push.')).toBeDefined()
 
-    // Filling the 3rd required field with empty waiver comment switches the reason to approval
+    // Filling the 3rd required field with empty waiver comment enables Push directly and sends explicit waiver_comment=
     fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: 'pv-1' } })
-    expect(pushButton).toHaveProperty('disabled', true)
-    expect(screen.getByText('Approve the waiver details above to push.')).toBeDefined()
-
-    // Approving unlocks the push button and sends explicit waiver_comment=
-    approve()
     expect(pushButton).toHaveProperty('disabled', false)
     expect(screen.queryByText(/to push\./i)).toBeNull()
 
@@ -596,20 +692,22 @@ describe('GreenwavePushForm', () => {
       </StateCtx.Provider>,
     )
 
-    const basePreview =
-      'Pushed by: alice. Reviewed by: dana. Reviewed in RootCoz: https://rootcoz.example.com/results/job-1. Classification: PRODUCT BUG.'
+    const basePreview = [
+      'Pushed by: alice. Reviewed by: dana.',
+      'Reviewed in RootCoz: https://rootcoz.example.com/results/job-1.',
+      'Classification: PRODUCT BUG.',
+    ].join('\n')
     const preview = screen.getByTestId('greenwave-comment-preview')
 
     expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('Template note')
-    expect(preview).toHaveTextContent(`${basePreview} Template note`)
+    expect(preview.textContent).toBe(`${basePreview}\nTemplate note`)
 
     // Clearing the pre-filled comment strips the extra text from the live preview
     fireEvent.change(screen.getByLabelText('Waiver comment (optional)'), { target: { value: '' } })
-    expect(preview).toHaveTextContent(basePreview)
+    expect(preview.textContent).toBe(basePreview)
     expect(preview.textContent).not.toContain('Template note')
 
-    // Approving and pushing still works and sends explicit waiver_comment= to suppress backend template
-    approve()
+    // Pushing still works directly and sends explicit waiver_comment= to suppress backend template
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
     expect(pushButton).toHaveProperty('disabled', false)
     fireEvent.click(pushButton)
@@ -623,32 +721,20 @@ describe('GreenwavePushForm', () => {
 
   it('rejects whitespace-only values for every required field', () => {
     renderForm()
-    fillAllFields({ subject: '   ', testcase: 'tc-1', productVersion: 'pv-1', comment: '' })
-    approve()
-    expect(screen.getByRole('button', { name: /push to greenwave/i })).toHaveProperty('disabled', true)
-    expect(screen.getByText('Fill in subject identifier to push.')).toBeDefined()
-  })
-
-  it('voids approval when any of the 4 inputs is edited', () => {
-    renderForm()
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
-    readyToPush()
-    expect(pushButton).toHaveProperty('disabled', false)
 
-    for (const [label, value] of [
-      [/subject identifier/i, 'other-nvr'],
-      [/testcase/i, 'other.testcase'],
-      [/product version/i, 'other-version'],
-      [/waiver comment/i, 'edited reason'],
+    for (const [overrides, fieldName] of [
+      [{ subject: '   ', testcase: 'tc-1', productVersion: 'pv-1', comment: '' }, 'subject identifier'],
+      [{ subject: 'nvr-1', testcase: '   ', productVersion: 'pv-1', comment: '' }, 'testcase'],
+      [{ subject: 'nvr-1', testcase: 'tc-1', productVersion: '   ', comment: '' }, 'product version'],
     ] as const) {
-      fireEvent.change(screen.getByLabelText(label), { target: { value } })
+      fillAllFields(overrides)
       expect(pushButton).toHaveProperty('disabled', true)
-      approve()
-      expect(pushButton).toHaveProperty('disabled', false)
+      expect(screen.getByText(`Fill in ${fieldName} to push.`)).toBeDefined()
     }
   })
 
-  it('voids approval and updates preview when live report classifications or reviews change', () => {
+  it('updates multi-line preview when live report classifications or reviews change', () => {
     const baseState = makeReportState({
       result: makeResult({ failures: [makeFailure('test-a')] }),
       classifications: {},
@@ -672,17 +758,19 @@ describe('GreenwavePushForm', () => {
     )
 
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
-    const checkbox = screen.getByRole('checkbox')
     const preview = screen.getByTestId('greenwave-comment-preview')
 
-    expect(preview).toHaveTextContent(
-      'Pushed by: alice. Reviewed by: dana. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG. Known flake',
+    expect(preview.textContent).toBe(
+      [
+        'Pushed by: alice. Reviewed by: dana.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: PRODUCT BUG.',
+        'Known flake',
+      ].join('\n'),
     )
-    approve()
-    expect(checkbox).toHaveAttribute('data-state', 'checked')
     expect(pushButton).toHaveProperty('disabled', false)
 
-    // Live SSE classification change updates preview and voids approval
+    // Live SSE classification change updates preview
     const updatedClassification = makeReportState({
       ...baseState,
       classifications: { 'test-a': 'INFRASTRUCTURE' },
@@ -692,15 +780,14 @@ describe('GreenwavePushForm', () => {
         <GreenwavePushForm jobId="job-1" />
       </StateCtx.Provider>,
     )
-    expect(preview).toHaveTextContent(
-      'Pushed by: alice. Reviewed by: dana. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: INFRASTRUCTURE. Known flake',
+    expect(preview.textContent).toBe(
+      [
+        'Pushed by: alice. Reviewed by: dana.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: INFRASTRUCTURE.',
+        'Known flake',
+      ].join('\n'),
     )
-    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
-    expect(pushButton).toHaveProperty('disabled', true)
-
-    // Re-approving enables Push again, then a live review change voids it
-    approve()
-    expect(checkbox).toHaveAttribute('data-state', 'checked')
     expect(pushButton).toHaveProperty('disabled', false)
 
     const updatedReviews = makeReportState({
@@ -714,52 +801,20 @@ describe('GreenwavePushForm', () => {
         <GreenwavePushForm jobId="job-1" />
       </StateCtx.Provider>,
     )
-    expect(preview).toHaveTextContent(
-      'Pushed by: alice. Reviewed by: erin. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: INFRASTRUCTURE. Known flake',
+    expect(preview.textContent).toBe(
+      [
+        'Pushed by: alice. Reviewed by: erin.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: INFRASTRUCTURE.',
+        'Known flake',
+      ].join('\n'),
     )
-    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
-    expect(pushButton).toHaveProperty('disabled', true)
-  })
-
-  it('voids approval when jobId, childJobName, or childBuildNumber changes while mounted', () => {
-    const { rerender } = render(
-      <GreenwavePushForm jobId="job-1" childJobName="child-a" childBuildNumber={5} />,
-    )
-
-    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
-    const checkbox = screen.getByRole('checkbox')
-
-    readyToPush()
-    expect(checkbox).toHaveAttribute('data-state', 'checked')
     expect(pushButton).toHaveProperty('disabled', false)
-
-    // Changing jobId alone (same fields & same composed preview without public_base_url) voids approval
-    rerender(<GreenwavePushForm jobId="job-2" childJobName="child-a" childBuildNumber={5} />)
-    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
-    expect(pushButton).toHaveProperty('disabled', true)
-
-    // Re-approve, then change childJobName -> voids approval
-    approve()
-    expect(checkbox).toHaveAttribute('data-state', 'checked')
-    expect(pushButton).toHaveProperty('disabled', false)
-
-    rerender(<GreenwavePushForm jobId="job-2" childJobName="child-b" childBuildNumber={5} />)
-    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
-    expect(pushButton).toHaveProperty('disabled', true)
-
-    // Re-approve, then change childBuildNumber -> voids approval
-    approve()
-    expect(checkbox).toHaveAttribute('data-state', 'checked')
-    expect(pushButton).toHaveProperty('disabled', false)
-
-    rerender(<GreenwavePushForm jobId="job-2" childJobName="child-b" childBuildNumber={6} />)
-    expect(checkbox).toHaveAttribute('data-state', 'unchecked')
-    expect(pushButton).toHaveProperty('disabled', true)
   })
 
   it('sends all 4 trimmed fields on push', async () => {
     renderForm()
-    readyToPush({
+    fillAllFields({
       subject: '  my-nvr-1.0  ',
       testcase: '  custom.tc.name  ',
       productVersion: '  rhel-9.4  ',
@@ -779,7 +834,7 @@ describe('GreenwavePushForm', () => {
       new ApiError(422, 'Unprocessable Entity', { detail: 'product_version is required' }),
     )
     renderForm()
-    readyToPush()
+    fillAllFields()
     fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('product_version is required')
@@ -789,7 +844,7 @@ describe('GreenwavePushForm', () => {
   it('calls onPushed with the result after a successful roundtrip', async () => {
     const onPushed = vi.fn()
     renderForm({ onPushed })
-    readyToPush()
+    fillAllFields()
     fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
 
     await waitFor(() => expect(onPushed).toHaveBeenCalledOnce())
@@ -805,23 +860,503 @@ describe('GreenwavePushForm', () => {
     postSpy.mockRejectedValueOnce(new ApiError(502, 'Bad Gateway', { detail: 'upstream down' }))
     const onPushed = vi.fn()
     renderForm({ onPushed })
-    readyToPush()
+    fillAllFields()
     fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
 
     await waitFor(() => expect(onPushed).toHaveBeenCalledOnce())
     expect(onPushed).toHaveBeenCalledWith(null)
   })
+})
 
-  it('cannot re-send the same approved payload after a success', async () => {
-    renderForm()
-    readyToPush()
-    fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1))
+describe('GreenwavePushForm live policy testcase suggestions', () => {
+  function makeSuggestionsResponse(
+    overrides: Partial<GreenwaveSuggestionsResponse> = {},
+  ): GreenwaveSuggestionsResponse {
+    return {
+      configured: true,
+      recommended_testcase: 'cnv-qe.product-build.tier-2.storage',
+      decision_checked: true,
+      candidates: [
+        {
+          testcase: 'cnv-qe.product-build.tier-2.storage',
+          decision_context: 'cvp_default',
+          policy_id: 'cnv-tier2-policy',
+          status: 'failed',
+          score: 100,
+        },
+        {
+          testcase: 'cnv-qe.product-build.tier-2.network',
+          decision_context: 'cvp_default',
+          policy_id: 'cnv-tier2-policy',
+          status: 'missing',
+          score: 80,
+        },
+        {
+          testcase: 'cnv-qe.product-build.tier-2.compute',
+          decision_context: 'cvp_default',
+          policy_id: 'cnv-tier2-policy',
+          status: 'policy',
+          score: 50,
+        },
+      ],
+      ...overrides,
+    }
+  }
+
+  it('fetches suggestions with scope, subject_identifier, and product_version and auto-fills recommended_testcase when no template is pinned', async () => {
+    getSpy.mockResolvedValueOnce(makeSuggestionsResponse() as never)
+    const state = makeReportState({
+      result: makeResult({ job_name: 'parent-pipeline', build_number: 10 }),
+      greenwaveTagVars: { tag: 'v4.23.0.rhel9-146', release: '4.23' },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" childJobName="child-storage" childBuildNumber={7} />
+      </StateCtx.Provider>,
+    )
 
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: /push to greenwave/i })).toHaveProperty('disabled', true),
+      expect(getSpy).toHaveBeenCalledWith(
+        '/api/results/job-1/greenwave-suggestions?child_job_name=child-storage&child_build_number=7&subject_identifier=hco-bundle-registry-container-v4.23.0.rhel9-146&product_version=cnv-4.23',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
     )
-    fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
-    expect(postSpy).toHaveBeenCalledTimes(1)
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Testcase (required)')).toHaveValue(
+        'cnv-qe.product-build.tier-2.storage',
+      ),
+    )
+  })
+
+  it('does not overwrite testcase when user already typed before suggestions resolve', async () => {
+    let resolveSuggestions!: (value: GreenwaveSuggestionsResponse) => void
+    getSpy.mockReturnValueOnce(
+      new Promise<GreenwaveSuggestionsResponse>((resolve) => {
+        resolveSuggestions = resolve
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult(),
+      greenwaveTagVars: { tag: 'v4.23.0.rhel9-146', release: '4.23' },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    await waitFor(() => expect(getSpy).toHaveBeenCalledOnce())
+
+    // User enters a custom testcase while suggestions are still in flight
+    fireEvent.change(screen.getByLabelText('Testcase (required)'), {
+      target: { value: 'manual.user.testcase' },
+    })
+
+    resolveSuggestions(makeSuggestionsResponse())
+
+    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('manual.user.testcase')
+  })
+
+  it('does not overwrite testcase when an explicit GREENWAVE_DEFAULT_TESTCASE template resolved', async () => {
+    getSpy.mockResolvedValueOnce(makeSuggestionsResponse() as never)
+    const state = makeReportState({
+      result: makeResult(),
+      metadata: {
+        job_name: 'cnv-e2e-tier2',
+        team: 'cnv-qe',
+        tier: 'tier-2',
+        version: '4.23',
+        labels: [],
+      },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-{version}-{build_number}',
+          testcase: '{team}.{tier}.{job_name}',
+          product_version: 'cnv-{version}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('cnv-qe.tier-2.cnv-e2e-tier2')
+  })
+
+  it('fails closed when explicit GREENWAVE_DEFAULT_TESTCASE cannot resolve even with recommended_testcase, while keeping picker usable', async () => {
+    getSpy.mockResolvedValueOnce(makeSuggestionsResponse() as never)
+    const state = makeReportState({
+      result: makeResult(),
+      metadata: {
+        job_name: 'cnv-e2e-tier2',
+        team: null,
+        tier: 'tier-2',
+        version: '4.23',
+        labels: [],
+      },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-{version}-{build_number}',
+          testcase: '{team}.{job_name}',
+          product_version: 'cnv-{version}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    // Explicit template with missing {team} fails closed instead of auto-filling recommended_testcase
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
+    expect(screen.getByText('Fill in testcase to push.')).toBeInTheDocument()
+
+    // Searchable policy testcase picker remains available for manual click-to-fill
+    fireEvent.change(screen.getByLabelText('Filter Greenwave suggestions'), {
+      target: { value: 'network' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /cnv-qe\.product-build\.tier-2\.network/ }))
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue(
+      'cnv-qe.product-build.tier-2.network',
+    )
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled()
+  })
+
+  it('clears stale suggestions and recommended_testcase when scope or product_version changes or a follow-up fetch fails', async () => {
+    getSpy
+      .mockResolvedValueOnce(makeSuggestionsResponse() as never)
+      .mockResolvedValueOnce(
+        makeSuggestionsResponse({
+          recommended_testcase: 'cnv-qe.product-build.tier-2.network',
+          candidates: [
+            {
+              testcase: 'cnv-qe.product-build.tier-2.network',
+              decision_context: 'cvp_default',
+              policy_id: 'cnv-tier2-policy',
+              status: 'failed',
+              score: 95,
+            },
+          ],
+        }) as never,
+      )
+      .mockRejectedValueOnce(
+        new ApiError(502, 'Bad Gateway', { detail: 'Greenwave policy lookup failed' }),
+      )
+
+    const state = makeReportState({
+      result: makeResult({ job_name: 'parent-pipeline', build_number: 10 }),
+      greenwaveTagVars: { tag: 'v4.23.0.rhel9-146', release: '4.23' },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    const { rerender } = render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" childJobName="child-storage" childBuildNumber={7} />
+      </StateCtx.Provider>,
+    )
+
+    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue(
+      'cnv-qe.product-build.tier-2.storage',
+    )
+
+    // Changing child scope immediately drops stale candidates & recommended_testcase while refetching
+    rerender(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" childJobName="child-network" childBuildNumber={8} />
+      </StateCtx.Provider>,
+    )
+
+    expect(screen.queryByText(/Policy testcases/)).toBeNull()
+    expect(screen.getByText('Loading Greenwave policy testcases...')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('child-network')
+
+    expect(await screen.findByText('Policy testcases (1)')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue(
+      'cnv-qe.product-build.tier-2.network',
+    )
+
+    // Changing product_version immediately clears stale suggestions; a failed follow-up fetch must not resurrect them
+    fireEvent.change(screen.getByLabelText('Product version (required)'), {
+      target: { value: 'cnv-4.24' },
+    })
+
+    expect(screen.queryByText(/Policy testcases/)).toBeNull()
+    expect(screen.getByText('Loading Greenwave policy testcases...')).toBeInTheDocument()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('child-network')
+
+    expect(await screen.findByText('Greenwave policy lookup failed')).toBeInTheDocument()
+    expect(screen.queryByText(/Policy testcases/)).toBeNull()
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('child-network')
+  })
+
+  it('filters candidates cleanly when policy_id or decision_context is omitted', async () => {
+    getSpy.mockResolvedValueOnce(
+      makeSuggestionsResponse({
+        recommended_testcase: '',
+        candidates: [
+          {
+            testcase: 'ci.minimal.testcase',
+            status: 'policy',
+            score: 40,
+          },
+          {
+            testcase: 'ci.with-policy.testcase',
+            policy_id: 'only-policy-id',
+            status: 'failed',
+            score: 80,
+          },
+          {
+            testcase: 'ci.with-context.testcase',
+            decision_context: 'only_decision_ctx',
+            status: 'missing',
+            score: 60,
+          },
+        ],
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult(),
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'pkg-{build_number}',
+          testcase: '',
+          product_version: 'rhel-9',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    const filterInput = screen.getByLabelText('Filter Greenwave suggestions')
+
+    fireEvent.change(filterInput, { target: { value: 'minimal' } })
+    expect(screen.getByRole('button', { name: /ci\.minimal\.testcase/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.with-policy\.testcase/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /ci\.with-context\.testcase/ })).toBeNull()
+
+    fireEvent.change(filterInput, { target: { value: 'only-policy-id' } })
+    expect(screen.getByRole('button', { name: /ci\.with-policy\.testcase/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.minimal\.testcase/ })).toBeNull()
+
+    fireEvent.change(filterInput, { target: { value: 'only_decision_ctx' } })
+    expect(screen.getByRole('button', { name: /ci\.with-context\.testcase/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /ci\.with-policy\.testcase/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /ci\.with-context\.testcase/ }))
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('ci.with-context.testcase')
+  })
+
+  it('renders searchable policy testcase picker with Failed gate and Missing gate badges, filters candidates, and fills testcase on click', async () => {
+    getSpy.mockResolvedValueOnce(makeSuggestionsResponse() as never)
+    const state = makeReportState({
+      result: makeResult(),
+      greenwaveTagVars: { tag: 'v4.23.0.rhel9-146', release: '4.23' },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
+    expect(screen.getByText('Failed gate')).toBeInTheDocument()
+    expect(screen.getByText('Missing gate')).toBeInTheDocument()
+
+    // Filter narrows the list to the network candidate
+    const filterInput = screen.getByLabelText('Filter Greenwave suggestions')
+    fireEvent.change(filterInput, { target: { value: 'network' } })
+
+    expect(screen.getByRole('button', { name: /cnv-qe\.product-build\.tier-2\.network/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /cnv-qe\.product-build\.tier-2\.storage/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /cnv-qe\.product-build\.tier-2\.compute/ })).toBeNull()
+
+    // Clicking a candidate fills Testcase (required)
+    fireEvent.click(screen.getByRole('button', { name: /cnv-qe\.product-build\.tier-2\.network/ }))
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue(
+      'cnv-qe.product-build.tier-2.network',
+    )
+
+    // Non-matching filter shows empty state
+    fireEvent.change(filterInput, { target: { value: 'nonexistent-testcase' } })
+    expect(screen.getByText('No matching policy testcases.')).toBeInTheDocument()
+  })
+
+  it('displays a non-blocking note on suggestions.error while keeping manual entry and push working', async () => {
+    getSpy.mockResolvedValueOnce(
+      makeSuggestionsResponse({
+        recommended_testcase: '',
+        decision_checked: false,
+        candidates: [],
+        error: 'Greenwave decision lookup timed out; enter testcase manually.',
+      }) as never,
+    )
+
+    const state = makeReportState({
+      result: makeResult(),
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    expect(
+      await screen.findByText('Greenwave decision lookup timed out; enter testcase manually.'),
+    ).toBeInTheDocument()
+
+    // Manual entry + push still works
+    fillAllFields({
+      subject: 'hco-bundle-v4.23',
+      testcase: 'manual.policy.testcase',
+      productVersion: 'cnv-4.23',
+      comment: 'manual waiver',
+    })
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+    expect(pushButton).toHaveProperty('disabled', false)
+    fireEvent.click(pushButton)
+
+    await waitFor(() =>
+      expect(postSpy).toHaveBeenCalledWith(
+        '/results/job-1/push/greenwave?subject_identifier=hco-bundle-v4.23&waiver_comment=manual+waiver&product_version=cnv-4.23&testcase=manual.policy.testcase',
+      ),
+    )
+  })
+
+  it('does not call /greenwave-suggestions when greenwave_policy_configured is false or omitted', async () => {
+    for (const capabilities of [
+      makeCapabilities({ greenwave_policy_configured: false }),
+      makeCapabilities(),
+    ]) {
+      const state = makeReportState({
+        result: makeResult(),
+        capabilities,
+      })
+
+      const { unmount } = render(
+        <StateCtx.Provider value={state}>
+          <GreenwavePushForm jobId="job-1" />
+        </StateCtx.Provider>,
+      )
+
+      expect(screen.queryByText(/Policy testcases/i)).toBeNull()
+      expect(getSpy).not.toHaveBeenCalled()
+      unmount()
+    }
+  })
+
+  it('sends explicit empty subject_identifier and product_version params when cleared', async () => {
+    getSpy.mockResolvedValue(makeSuggestionsResponse() as never)
+    const state = makeReportState({
+      result: makeResult(),
+      greenwaveTagVars: { tag: 'v4.23.0.rhel9-146', release: '4.23' },
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'cnv-{release}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    await waitFor(() =>
+      expect(getSpy).toHaveBeenCalledWith(
+        '/api/results/job-1/greenwave-suggestions?subject_identifier=hco-bundle-registry-container-v4.23.0.rhel9-146&product_version=cnv-4.23',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    )
+
+    fireEvent.change(screen.getByLabelText('Subject identifier (required)'), {
+      target: { value: '' },
+    })
+    fireEvent.change(screen.getByLabelText('Product version (required)'), {
+      target: { value: '' },
+    })
+
+    await waitFor(() =>
+      expect(getSpy).toHaveBeenLastCalledWith(
+        '/api/results/job-1/greenwave-suggestions?subject_identifier=&product_version=',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    )
   })
 })

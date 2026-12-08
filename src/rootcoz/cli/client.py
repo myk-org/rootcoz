@@ -1530,6 +1530,51 @@ class RootCozClient:
             params["child_build_number"] = str(child_build_number)
         return self._request("GET", f"/api/results/{job_id}/tests", params=params)
 
+    def get_greenwave_suggestions(
+        self,
+        job_id: str,
+        child_job_name: str | None = None,
+        child_build_number: int | None = None,
+        subject_identifier: str | None = None,
+        product_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Get Greenwave testcase suggestions for a job.
+
+        GET /api/results/{job_id}/greenwave-suggestions
+        """
+        params: dict[str, Any] = {}
+        if child_job_name is not None:
+            params["child_job_name"] = child_job_name
+        if child_build_number is not None:
+            params["child_build_number"] = str(child_build_number)
+        if subject_identifier is not None:
+            params["subject_identifier"] = subject_identifier
+        if product_version is not None:
+            params["product_version"] = product_version
+        return self._request(
+            "GET",
+            f"/api/results/{quote(job_id, safe='')}/greenwave-suggestions",
+            params=params or None,
+        )
+
+    def get_greenwave_policies(
+        self,
+        query: str = "",
+        policy_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect Greenwave gating policies and suggested defaults (admin).
+
+        GET /api/admin/greenwave/policies
+        """
+        params: dict[str, Any] = {}
+        if query:
+            params["query"] = query
+        if policy_url is not None:
+            params["policy_url"] = policy_url
+        return self._request(
+            "GET", "/api/admin/greenwave/policies", params=params or None
+        )
+
     def get_full_result(
         self,
         job_id: str,
@@ -2056,8 +2101,9 @@ class RootCozClient:
                 ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``,
                 or ``<job_name>`` (HTTP 422 if empty). Explicit blank (``""``)
                 returns HTTP 422.
-            waiver_comment: Optional extra note appended to the base RootCoz
-                WaiverDB comment; when omitted (``None``), uses
+            waiver_comment: Optional extra note appended on a new line below
+                the 3-line base RootCoz WaiverDB comment (preserves intentional
+                ``\\n`` line breaks); when omitted (``None``), uses
                 ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` if configured and resolved
                 (otherwise sends only the base comment), while explicit blank
                 (``""``) suppresses the template and sends only the base

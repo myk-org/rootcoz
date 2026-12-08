@@ -145,6 +145,7 @@ from rootcoz.config import (
     jira_availability,
     jira_unavailable_reason,
     normalize_greenwave_auth_mode,
+    normalize_greenwave_subject_type,
     normalize_jira_auth_mode,
     parse_peer_configs,
     parse_repo_ref,
@@ -223,6 +224,12 @@ from rootcoz.exporters.greenwave_exporter import (
     GreenwaveExporter,
     extract_greenwave_tag_vars,
     normalize_waiverdb_api_base,
+    resolve_greenwave_defaults,
+)
+from rootcoz.exporters.greenwave_policies import (
+    GreenwavePolicyFetchError,
+    inspect_greenwave_policies,
+    suggest_greenwave_testcases,
 )
 from rootcoz.exporters.reportportal import (
     INVALID_STORED_FAILURES,
@@ -8720,6 +8727,109 @@ async def get_job_tests(
     return data
 
 
+@app.get(
+    "/api/results/{job_id}/greenwave-suggestions",
+    operation_id="getGreenwaveSuggestions",
+)
+async def get_greenwave_suggestions(
+    job_id: str,
+    _job_bound: None = Depends(_bind_job_id),
+    child_job_name: str | None = Query(
+        default=None,
+        description="Optional child job name for scoped Greenwave suggestions.",
+    ),
+    child_build_number: int | None = Query(
+        default=None,
+        description="Optional child build number for scoped Greenwave suggestions.",
+    ),
+    subject_identifier: str | None = Query(
+        default=None,
+        description="Optional override for Greenwave subject_identifier.",
+    ),
+    product_version: str | None = Query(
+        default=None,
+        description="Optional override for Greenwave product_version.",
+    ),
+    settings: Settings = _SETTINGS_DEP,
+) -> dict[str, Any]:
+    """Suggest Greenwave gating testcases for a job (viewer+, fail-soft)."""
+    stored = await get_result(job_id)
+    if not stored or not stored.get("result"):
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    result_data = stored["result"]
+    parent_job_name = str(result_data.get("job_name") or "")
+    raw_root_tags = result_data.get("tags")
+    root_tags = (
+        [t for t in raw_root_tags if isinstance(t, str)]
+        if isinstance(raw_root_tags, list)
+        else []
+    )
+    try:
+        scoped_result, _, _ = _resolve_push_scope(
+            result_data, child_job_name, child_build_number
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_metadata = await _resolve_effective_job_metadata(
+        child_job_name, parent_job_name, settings=settings
+    )
+    context = ExportContext(
+        job_id=job_id,
+        job_name=str(scoped_result.get("job_name") or ""),
+        build_number=str(resolve_display_build_id(scoped_result)),
+        jenkins_url="",
+        failures=[],
+        report_url="",
+        child_job_name=child_job_name,
+        child_build_number=child_build_number,
+        job_metadata=job_metadata,
+        tags=root_tags,
+    )
+    defaults = resolve_greenwave_defaults(context, settings=settings)
+
+    effective_subject_identifier = (
+        (sanitize_gating_identifier(subject_identifier) or "")
+        if subject_identifier is not None
+        else (defaults.get("subject_identifier") or "")
+    )
+    effective_product_version = (
+        (sanitize_gating_identifier(product_version) or "")
+        if product_version is not None
+        else (defaults.get("product_version") or "")
+    )
+    effective_subject_type = normalize_greenwave_subject_type(
+        settings.greenwave_subject_type
+    )
+    effective_job_name = (
+        strip_gating_text(child_job_name or "").strip()
+        or strip_gating_text(str(scoped_result.get("job_name") or "")).strip()
+    )
+
+    try:
+        return await suggest_greenwave_testcases(
+            settings,
+            job_name=effective_job_name,
+            tier=str(job_metadata.get("tier") or ""),
+            team=str(job_metadata.get("team") or ""),
+            subject_type=effective_subject_type,
+            product_version=effective_product_version,
+            subject_identifier=effective_subject_identifier,
+        )
+    except (GreenwavePolicyFetchError, ExporterPrerequisiteError) as exc:
+        return {
+            "configured": bool(settings.greenwave_policy_url),
+            "subject_type": effective_subject_type,
+            "product_version": effective_product_version,
+            "subject_identifier": effective_subject_identifier,
+            "recommended_testcase": "",
+            "decision_checked": False,
+            "candidates": [],
+            "error": str(exc),
+        }
+
+
 @app.get("/api/results/{job_id}/full", operation_id="getJobResultFull")
 async def get_job_result_full(
     response: Response,
@@ -11442,6 +11552,7 @@ def _build_capabilities(settings: Settings) -> dict[str, Any]:
         "exporters": _available_exporters(settings),
         "reportportal_project": settings.reportportal_project or "",
         "public_base_url": public_base_url or "",
+        "greenwave_policy_configured": bool(settings.greenwave_policy_url),
         "greenwave_defaults": {
             "subject_identifier": sanitize_gating_identifier(
                 settings.greenwave_default_subject_identifier
@@ -14937,24 +15048,34 @@ async def push_to_exporter(
             "Artifact/build identifier (e.g. build NVR). For Greenwave "
             "WaiverDB pushes, when omitted resolves from "
             "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER when configured (supporting "
-            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, plus "
-            "named capture groups from GREENWAVE_TAG_PATTERN; fails closed with "
-            "HTTP 422 if any placeholder is unresolved). Only when that "
-            "template is unset falls back to a matched GREENWAVE_TAG_PATTERN "
-            "tag, <job_name>-<build_number>, or <job_name>; explicit blank or "
-            "unresolved values fail with HTTP 422."
+            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
+            "{ver} from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
+            "placeholder is unresolved). Only when that template is unset "
+            "falls back to a matched build tag (built-in or "
+            "GREENWAVE_TAG_PATTERN), <job_name>-<build_number>, or "
+            "<job_name>; explicit blank or unresolved values fail with HTTP "
+            "422."
         ),
     ),
     waiver_comment: str | None = Query(
         default=None,
         description=(
-            "Optional extra note appended to the base RootCoz WaiverDB comment "
-            "(which always records pusher, reviewers, report/job reference, and "
-            "classifications). When omitted, uses "
-            "GREENWAVE_DEFAULT_WAIVER_COMMENT if configured (sending only the "
-            "base comment when unset or unresolved); pass an explicit blank "
-            '("") to suppress GREENWAVE_DEFAULT_WAIVER_COMMENT and send only '
-            "the base comment. Neither omitted nor blank returns HTTP 422."
+            "Optional extra note appended on a new line below the 3-line base "
+            "RootCoz WaiverDB comment (which always records pusher, reviewers, "
+            "report/job reference, and classifications). Supports multi-line "
+            "text (\\n preserved). When omitted, uses "
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT if configured (supporting "
+            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
+            "{ver} from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN; sending only the base comment when unset "
+            'or unresolved); pass an explicit blank ("") to suppress '
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT and send only the base comment. "
+            "Neither omitted nor blank returns HTTP 422."
         ),
     ),
     product_version: str | None = Query(
@@ -14963,11 +15084,14 @@ async def push_to_exporter(
             "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
             "Greenwave WaiverDB pushes, when omitted resolves from "
             "GREENWAVE_DEFAULT_PRODUCT_VERSION when configured (supporting "
-            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, plus "
-            "named capture groups from GREENWAVE_TAG_PATTERN; fails closed with "
-            "HTTP 422 if any placeholder is unresolved). Only when that "
-            "template is unset falls back to job_metadata.version; explicit "
-            "blank or missing values fail with HTTP 422."
+            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
+            "{ver} from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
+            "placeholder is unresolved). Only when that template is unset "
+            "falls back to job_metadata.version; explicit blank or missing "
+            "values fail with HTTP 422."
         ),
     ),
     testcase: str | None = Query(
@@ -14975,11 +15099,14 @@ async def push_to_exporter(
         description=(
             "Existing failed gating testcase name to waive in WaiverDB. For "
             "Greenwave WaiverDB pushes, when omitted resolves from "
-            "GREENWAVE_DEFAULT_TESTCASE when configured (supporting {job_name}, "
-            "{build_number}, {team}, {tier}, {version}, {tag}, plus named "
-            "capture groups from GREENWAVE_TAG_PATTERN; fails closed with HTTP "
-            "422 if any placeholder is unresolved). Only when that template is "
-            "unset falls back to the scoped job_name; explicit blank or empty "
+            "GREENWAVE_DEFAULT_TESTCASE when configured (supporting "
+            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
+            "{ver} from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
+            "placeholder is unresolved). Only when that template is unset "
+            "falls back to the scoped job_name; explicit blank or empty "
             "values fail with HTTP 422."
         ),
     ),
@@ -15374,8 +15501,9 @@ async def _build_export_context(
         child_job_name: Optional child job name for scoped push.
         child_build_number: Optional child build number.
         pushed_by: Username of the user who triggered the push.
-        waiver_comment: Optional extra note appended to the base RootCoz
-            WaiverDB comment. ``None`` uses ``GREENWAVE_DEFAULT_WAIVER_COMMENT``
+        waiver_comment: Optional extra note appended on a new line below the
+            3-line base RootCoz WaiverDB comment (multi-line text with ``\\n``
+            preserved). ``None`` uses ``GREENWAVE_DEFAULT_WAIVER_COMMENT``
             when configured and resolved (otherwise sends only the base
             comment); explicit ``""`` suppresses the template and sends only
             the base comment (neither returns HTTP 422).
@@ -23749,6 +23877,37 @@ async def test_integration_connection(
         else tester(get_settings())
     )
     return await _finish_integration_test(key, principal.username, probe)
+
+
+@app.get("/api/admin/greenwave/policies", operation_id="getGreenwavePolicies")
+async def get_greenwave_policies(
+    request: Request,
+    query: str = Query(
+        default="",
+        description=(
+            "Optional case-insensitive substring filter across policy id, "
+            "decision_context, product_versions, and test_case_name."
+        ),
+    ),
+    policy_url: str | None = Query(
+        default=None,
+        description=(
+            "Optional Greenwave API base URL override to inspect before "
+            "saving GREENWAVE_POLICY_URL."
+        ),
+    ),
+    settings: Settings = _SETTINGS_DEP,
+) -> dict[str, Any]:
+    """Inspect Greenwave gating policies and synthesize suggested defaults (admin)."""
+    _require_admin(request)
+    try:
+        return await inspect_greenwave_policies(
+            settings, query=query, policy_url=policy_url
+        )
+    except ExporterPrerequisiteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GreenwavePolicyFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 #: Integrations a caller may test against their OWN saved credential row.

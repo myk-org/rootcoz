@@ -30,7 +30,7 @@ from rootcoz.url_utils import (
     mask_stored_url,
     validate_http_url,
 )
-from rootcoz.utils import normalize_identifier
+from rootcoz.utils import normalize_identifier, strip_gating_text
 from rootcoz.vapid import get_vapid_config
 
 logger = get_child_logger(__name__)
@@ -105,19 +105,90 @@ MAX_CONCURRENT_GRAFT_BUILDS_CEILING = 16
 # outright because there is no env value to promote.
 DB_ONLY_SETTINGS = frozenset({"jira_auth_mode", "greenwave_auth_mode"})
 
-#: Canonical rootcoz classifications — used to warn about unrecognized
-#: ``GREENWAVE_WAIVABLE_CLASSIFICATIONS`` entries at startup.
-GREENWAVE_KNOWN_CLASSIFICATIONS = frozenset(
-    {"PRODUCT BUG", "CODE ISSUE", "INFRASTRUCTURE"}
+#: Built-in ReDoS-safe build-tag regex used when ``GREENWAVE_TAG_PATTERN`` is unset.
+DEFAULT_GREENWAVE_TAG_PATTERN = (
+    r"^(?P<ver>v?\d+\.\d+\.\d+)(?:\.[A-Za-z0-9]+)?-\d+(?:\.[A-Za-z0-9_]+)?$"
 )
 
 #: Default WaiverDB subject type when ``GREENWAVE_SUBJECT_TYPE`` is unset/blank.
 DEFAULT_GREENWAVE_SUBJECT_TYPE = "product-build"
 
+#: Shared discovery hint for Greenwave/WaiverDB policy and permission endpoints.
+GREENWAVE_DISCOVERY_HINT = (
+    "Discover your deployment's exact subject_type, product_versions "
+    "patterns, and test_case_name values via read-only "
+    "GET <greenwave-url>/api/v1.0/policies and "
+    "GET <waiverdb-url>/api/v1.0/permissions."
+)
+
 
 def normalize_greenwave_subject_type(value: str | None) -> str:
     """Normalize ``greenwave_subject_type``; blank/invisible values restore the default."""
     return normalize_identifier(value) or DEFAULT_GREENWAVE_SUBJECT_TYPE
+
+
+_GREENWAVE_KRB5_FORBIDDEN_CHARS = frozenset({"@", "/", "\\"})
+
+
+def validate_greenwave_krb5_component(value: str | None, field_name: str) -> str | None:
+    """Validate a Kerberos SPN component (service, hostname, or realm).
+
+    Strips leading/trailing whitespace and returns ``None`` when blank.
+    Rejects Kerberos principal delimiters (``@``, ``/``, ``\\``), internal
+    whitespace, ASCII control characters, and Unicode invisible/non-printable
+    characters so one setting cannot inject extra principal components or a
+    realm override into ``service/hostname@REALM``.
+
+    Raises:
+        ValueError: When a non-empty value contains forbidden characters.
+    """
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if (
+        any(ch in _GREENWAVE_KRB5_FORBIDDEN_CHARS for ch in cleaned)
+        or has_whitespace_or_control(cleaned)
+        or strip_gating_text(cleaned) != cleaned
+    ):
+        raise ValueError(
+            f"Invalid {field_name}: must not contain '@', '/', '\\', "
+            "whitespace, or control/invisible characters"
+        )
+    return cleaned
+
+
+def extract_greenwave_krb5_hostname(url: str) -> str:
+    """Extract and validate the bare Kerberos target hostname from *url*.
+
+    Strips leading/trailing whitespace, rejects blank or whitespace/control-
+    bearing URLs, parses the hostname via :func:`urllib.parse.urlsplit`
+    (catching malformed IPv6 URLs), and validates the bare hostname with
+    :func:`validate_greenwave_krb5_component`.
+
+    Raises:
+        ValueError: When *url* has no valid hostname or contains forbidden
+            SPN/control characters.
+    """
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("Invalid greenwave_url hostname: URL must not be empty")
+    if has_whitespace_or_control(cleaned):
+        raise ValueError(
+            "Invalid greenwave_url hostname: must not contain '@', '/', '\\', "
+            "whitespace, or control/invisible characters"
+        )
+    try:
+        host = (urlsplit(cleaned).hostname or "").strip()
+    except ValueError as exc:
+        raise ValueError("Invalid greenwave_url hostname: malformed URL") from exc
+    if not host:
+        raise ValueError("Invalid greenwave_url hostname: URL has no hostname")
+    validated = validate_greenwave_krb5_component(host, "greenwave_url hostname")
+    if not validated:
+        raise ValueError("Invalid greenwave_url hostname: URL has no hostname")
+    return validated
 
 
 #: Maximum allowed length for ``GREENWAVE_TAG_PATTERN``.
@@ -674,32 +745,6 @@ def validate_greenwave_tag_pattern(value: str) -> str:
     return cleaned
 
 
-def parse_greenwave_waivable_classifications(
-    raw: str | None, *, warn_unrecognized: bool = False
-) -> frozenset[str]:
-    """Parse ``GREENWAVE_WAIVABLE_CLASSIFICATIONS`` into an uppercase set.
-
-    Comma-separated, whitespace-trimmed, case-insensitive (values are
-    uppercased to match rootcoz classifications).
-    """
-    if raw is None or not raw.strip():
-        return frozenset()
-    parsed: set[str] = set()
-    for item in raw.split(","):
-        item = item.strip().upper()
-        if not item:
-            continue
-        if warn_unrecognized and item not in GREENWAVE_KNOWN_CLASSIFICATIONS:
-            logger.warning(
-                "GREENWAVE_WAIVABLE_CLASSIFICATIONS contains unrecognized "
-                "classification %r (known: %s)",
-                item,
-                ", ".join(sorted(GREENWAVE_KNOWN_CLASSIFICATIONS)),
-            )
-        parsed.add(item)
-    return frozenset(parsed)
-
-
 def validate_greenwave_url_structure(
     value: str | None,
     env_name: str,
@@ -917,6 +962,37 @@ def greenwave_token_shape_error(settings: Settings, mode: str) -> str | None:
     if secret is None:
         return None
     return invalid_bearer_token_error("greenwave_api_token", secret.get_secret_value())
+
+
+def greenwave_krb5_component_error(settings: Settings, mode: str) -> str | None:
+    """Why configured Kerberos SPN components cannot be used, or ``None`` when valid.
+
+    Readiness predicate consulted by :attr:`Settings.greenwave_enabled` so an
+    exporter whose Kerberos SPN settings (realm, service, or target hostname)
+    would be rejected at the push boundary is not advertised as enabled.
+
+    Args:
+        settings: Effective settings.
+        mode: Normalised auth mode (only ``kerberos`` is checked).
+
+    Returns:
+        A human-readable reason, or ``None`` when every configured Kerberos
+        SPN component is valid.
+    """
+    if mode != "kerberos":
+        return None
+    try:
+        validate_greenwave_krb5_component(
+            settings.greenwave_krb5_realm, "GREENWAVE_KRB5_REALM"
+        )
+        validate_greenwave_krb5_component(
+            settings.greenwave_krb5_service, "GREENWAVE_KRB5_SERVICE"
+        )
+        if settings.greenwave_url:
+            extract_greenwave_krb5_hostname(settings.greenwave_url)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def _split_outside_brackets(raw: str) -> list[str]:
@@ -2193,6 +2269,14 @@ class Settings(BaseSettings):
             "or https://waiverdb.example.com/api/v1.0)."
         ),
     )
+    greenwave_policy_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional Greenwave API base URL for read-only policy and gating "
+            "decision auto-discovery (e.g. https://greenwave.example.com "
+            "or https://greenwave.example.com/api/v1.0)."
+        ),
+    )
     greenwave_api_token: SecretStr | None = Field(
         default=None,
         description="WaiverDB bearer auth token (bearer auth mode).",
@@ -2236,9 +2320,11 @@ class Settings(BaseSettings):
     greenwave_krb5_realm: str | None = Field(
         default=None,
         description=(
-            "Kerberos service realm for the SPN (e.g. 'EXAMPLE.COM'). Unset "
-            "uses the keytab principal's realm; leave both unset to resolve "
-            "the realm from krb5.conf [domain_realm]."
+            "Optional Kerberos service realm override for cross-realm SPN "
+            "pinning (e.g. 'EXAMPLE.COM'). Unset lets krb5.conf resolve the "
+            "service realm via hostbased service HTTP@host; setting "
+            "GREENWAVE_KRB5_REALM pins the exact Kerberos service principal "
+            "HTTP/host@REALM."
         ),
     )
     greenwave_krb5_service: str = Field(
@@ -2279,18 +2365,11 @@ class Settings(BaseSettings):
             "refreshed Red Hat SSO access token directly)."
         ),
     )
-    greenwave_waivable_classifications: str = Field(
-        default="",
-        description=(
-            "Optional comma-separated list of classifications allowed to be "
-            "waived (e.g. 'INFRASTRUCTURE,CODE ISSUE'), matched "
-            "case-insensitively. Empty allows any human-reviewed "
-            "classification to be waived."
-        ),
-    )
     greenwave_subject_type: str = Field(
         default=DEFAULT_GREENWAVE_SUBJECT_TYPE,
-        description="WaiverDB subject type for the gated artifact.",
+        description=(
+            f"WaiverDB subject type for the gated artifact. {GREENWAVE_DISCOVERY_HINT}"
+        ),
     )
     greenwave_tag_pattern: str = Field(
         default="",
@@ -2298,7 +2377,8 @@ class Settings(BaseSettings):
             "Optional regex matched against job tags (first match wins) to "
             "populate {tag} and any named capture groups (e.g. "
             "^release-(?P<release>\\d+\\.\\d+\\.\\d+)(?:-\\d+)?$) for "
-            "GREENWAVE_DEFAULT_* templates."
+            "GREENWAVE_DEFAULT_* templates. When unset, a built-in build-tag "
+            "pattern extracts {tag} and {ver} automatically."
         ),
     )
     greenwave_default_subject_identifier: str = Field(
@@ -2306,11 +2386,15 @@ class Settings(BaseSettings):
         description=(
             "Optional template for the default Greenwave WaiverDB "
             "subject_identifier. Supports {job_name}, {build_number}, "
-            "{team}, {tier}, {version}, {tag}, plus any named capture group "
-            "from GREENWAVE_TAG_PATTERN. When configured, unresolved "
-            "placeholders fail closed (HTTP 422). Only when unset falls back "
-            "to a matched GREENWAVE_TAG_PATTERN tag, then "
-            "<job_name>-<build_number> or <job_name>."
+            "{team}, {tier}, {version}, {tag}, {ver} (from built-in "
+            "build-tag extraction when GREENWAVE_TAG_PATTERN is unset, or "
+            "from a custom GREENWAVE_TAG_PATTERN match), plus any named "
+            "capture group from GREENWAVE_TAG_PATTERN. When configured, "
+            "unresolved placeholders fail closed (HTTP 422). Only when unset "
+            "falls back to a matched build tag (built-in or "
+            "GREENWAVE_TAG_PATTERN), then <job_name>-<build_number> or "
+            "<job_name>. "
+            f"{GREENWAVE_DISCOVERY_HINT}"
         ),
     )
     greenwave_default_testcase: str = Field(
@@ -2318,9 +2402,13 @@ class Settings(BaseSettings):
         description=(
             "Optional template for the default Greenwave WaiverDB testcase. "
             "Supports {job_name}, {build_number}, {team}, {tier}, {version}, "
-            "{tag}, plus any named capture group from GREENWAVE_TAG_PATTERN. "
-            "When configured, unresolved placeholders fail closed (HTTP 422). "
-            "Only when unset falls back to the scoped job_name."
+            "{tag}, {ver} (from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset, or from a custom "
+            "GREENWAVE_TAG_PATTERN match), plus any named capture group from "
+            "GREENWAVE_TAG_PATTERN. When configured, unresolved placeholders "
+            "fail closed (HTTP 422). Only when unset falls back to the scoped "
+            "job_name. "
+            f"{GREENWAVE_DISCOVERY_HINT}"
         ),
     )
     greenwave_default_product_version: str = Field(
@@ -2328,21 +2416,28 @@ class Settings(BaseSettings):
         description=(
             "Optional template for the default Greenwave WaiverDB "
             "product_version. Supports {job_name}, {build_number}, {team}, "
-            "{tier}, {version}, {tag}, plus any named capture group from "
+            "{tier}, {version}, {tag}, {ver} (from built-in build-tag "
+            "extraction when GREENWAVE_TAG_PATTERN is unset, or from a custom "
+            "GREENWAVE_TAG_PATTERN match), plus any named capture group from "
             "GREENWAVE_TAG_PATTERN. When configured, unresolved placeholders "
             "fail closed (HTTP 422). Only when unset falls back to "
-            "job_metadata.version (HTTP 422 if unavailable)."
+            "job_metadata.version (HTTP 422 if unavailable). "
+            f"{GREENWAVE_DISCOVERY_HINT}"
         ),
     )
     greenwave_default_waiver_comment: str = Field(
         default="",
         description=(
-            "Optional template for an extra note appended to the base "
-            "RootCoz WaiverDB comment when waiver_comment is omitted. "
-            "Supports {job_name}, {build_number}, {team}, {tier}, {version}, "
-            "{tag}, plus any named capture group from GREENWAVE_TAG_PATTERN. "
-            "When empty or unresolved, or when a push passes an explicit "
-            'blank waiver_comment (""), only the base RootCoz comment is sent.'
+            "Optional template for an extra note appended on a new line below "
+            "the 3-line base RootCoz WaiverDB comment when waiver_comment is "
+            "omitted. Supports multi-line text (\\n preserved) and "
+            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
+            "{ver} (from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset, or from a custom "
+            "GREENWAVE_TAG_PATTERN match), plus any named capture group from "
+            "GREENWAVE_TAG_PATTERN. When empty or unresolved, or when a push "
+            'passes an explicit blank waiver_comment (""), only the base '
+            "RootCoz comment is sent."
         ),
     )
     greenwave_verify_ssl: bool = Field(
@@ -2884,10 +2979,12 @@ class Settings(BaseSettings):
             "reportportal_url",
             "reportportal_project",
             "greenwave_url",
+            "greenwave_policy_url",
             "greenwave_oidc_token_url",
             "greenwave_oidc_client_id",
             "greenwave_keytab_path",
             "greenwave_keytab_principal",
+            "greenwave_krb5_realm",
             "greenwave_client_cert",
             "greenwave_client_key",
             "greenwave_ca_bundle",
@@ -2907,6 +3004,9 @@ class Settings(BaseSettings):
         # unvalidatable — get_settings() then falls back to env-only and
         # every database override is lost (credentials, roles, allow lists).
         validate_greenwave_url_structure(self.greenwave_url, "GREENWAVE_URL")
+        validate_greenwave_url_structure(
+            self.greenwave_policy_url, "GREENWAVE_POLICY_URL"
+        )
         # The OIDC token endpoint receives the client secret on every push
         # and its response supplies the bearer token, so its HTTPS-only
         # scheme rule is likewise enforced at the write path and at the auth
@@ -2996,10 +3096,6 @@ class Settings(BaseSettings):
                 "disabled — auto-push will not run; enable ENABLE_AUTO_REVIEW "
                 "or clear AUTO_PUSH_EXPORTERS"
             )
-        # Warn once at startup about unrecognized waivable classifications.
-        parse_greenwave_waivable_classifications(
-            self.greenwave_waivable_classifications, warn_unrecognized=True
-        )
         return self
 
     @model_validator(mode="after")
@@ -3234,14 +3330,12 @@ class Settings(BaseSettings):
             if self.enable_greenwave is True:
                 logger.warning("enable_greenwave is True but %s", token_error)
             return False
+        krb5_error = greenwave_krb5_component_error(self, mode)
+        if krb5_error:
+            if self.enable_greenwave is True:
+                logger.warning("enable_greenwave is True but %s", krb5_error)
+            return False
         return True
-
-    @property
-    def greenwave_waivable_set(self) -> frozenset[str]:
-        """Parsed ``GREENWAVE_WAIVABLE_CLASSIFICATIONS`` (uppercase set)."""
-        return parse_greenwave_waivable_classifications(
-            self.greenwave_waivable_classifications
-        )
 
 
 # Atlassian account IDs look like "712020:f0a60b32-\u2026" (digits:uuid) —

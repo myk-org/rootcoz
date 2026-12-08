@@ -44,8 +44,9 @@ const RAW_URL_FORBIDDEN_RE = /[\x00-\x1f\x7f\p{Cc}\p{Cf}\u2028\u2029]/u
 // Any whitespace or control/format character — rejected before WHATWG URL parsing can strip/encode it.
 // eslint-disable-next-line no-control-regex
 const URL_WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1f\x7f\p{Cc}\p{Cf}]/u
-// Whitespace (including CR/LF/TAB/NEL/LS/PS) collapsed in free-text gating comments.
-const FREE_TEXT_WHITESPACE_RE = /[\s\u0085]+/g
+// Horizontal whitespace (spaces, tabs, Unicode spaces, etc. — excluding LF/CR/BOM)
+// collapsed per line in free-text gating comments while preserving intentional `\n`.
+const HORIZONTAL_WHITESPACE_RE = /(?:[^\S\n\r\ufeff]|\u0085)+/gu
 // Path-breaking / URL-delimiter characters forbidden in a single /results/<jobId> segment.
 const JOB_ID_FORBIDDEN_RE = /[/?#\\@%]/
 // http(s):// and git:// URLs in free text / gating identifiers (mirrors backend _URL_IN_TEXT).
@@ -83,15 +84,33 @@ function sanitizeGatingIdentifier(value: string | null | undefined): string {
   return cleaned ? stripUrlUserinfoInText(cleaned) : ''
 }
 
-function sanitizeGatingFreeText(value: string | null | undefined): string {
-  if (!value) return ''
-  const normalized = value
-    .replace(ANSI_SEQUENCE_RE, ' ')
-    .replace(FREE_TEXT_WHITESPACE_RE, ' ')
+function sanitizeGatingFreeTextLine(line: string): string {
+  // Collapse horizontal whitespace (e.g. tabs) before stripping Cc so words never glue together.
+  const normalized = line
+    .replace(HORIZONTAL_WHITESPACE_RE, ' ')
     .replace(CONTROL_AND_INVISIBLE_RE, '')
     .replace(/ +/g, ' ')
     .trim()
   return normalized ? stripUrlUserinfoInText(normalized) : ''
+}
+
+function sanitizeGatingFreeText(value: string | null | undefined): string {
+  if (!value) return ''
+  // Strip ANSI CSI/OSC sequences before splitting so cross-line OSC sequences leave no residue.
+  const stripped = value.replace(ANSI_SEQUENCE_RE, '')
+  const lines: string[] = []
+  for (const rawLine of stripped.replace(/\r\n?/g, '\n').split('\n')) {
+    const cleaned = sanitizeGatingFreeTextLine(rawLine)
+    if (cleaned) {
+      lines.push(cleaned)
+    } else if (lines.length > 0 && lines[lines.length - 1] !== '') {
+      lines.push('')
+    }
+  }
+  if (lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  return lines.join('\n')
 }
 
 function parseStrictHttpUrl(raw: string): URL | null {
@@ -404,9 +423,12 @@ export function composeGreenwaveCommentPreview({
         ? `Reviewed in RootCoz (${job_name} #${build_number})`
         : `Reviewed in RootCoz (${job_name})`
       : 'Reviewed in RootCoz'
-  const baseComment = `Pushed by: ${actor}. Reviewed by: ${reviewersStr}. ${sourceRef}. Classification: ${classificationsStr}.`
+  const baseComment = [
+    `Pushed by: ${actor}. Reviewed by: ${reviewersStr}.`,
+    `${sourceRef}.`,
+    `Classification: ${classificationsStr}.`,
+  ].join('\n')
   const extraComment = sanitizeGatingFreeText(comment)
-  const rawComment = extraComment ? `${baseComment} ${extraComment}` : baseComment
-
+  const rawComment = extraComment ? `${baseComment}\n${extraComment}` : baseComment
   return sanitizeGatingFreeText(rawComment) || baseComment
 }

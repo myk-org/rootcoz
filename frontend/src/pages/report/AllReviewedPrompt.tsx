@@ -386,7 +386,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
               ) : greenwaveOffered ? (
                 <>
                   <p className="text-xs text-text-tertiary">
-                    Enter and approve the WaiverDB details below before pushing.
+                    Review the WaiverDB details below before pushing.
                   </p>
                   {(result.child_job_analyses ?? []).length > 0 && (
                     <p className="text-xs text-text-tertiary">

@@ -842,7 +842,7 @@ describe('composeGreenwaveCommentPreview', () => {
       public_base_url: 'https://rootcoz.example.com///',
     })
 
-    // Base sentence without extra comment (no Tracked-in clause, no <comment> placeholder)
+    // Base 3-line attribution without extra comment (no Tracked-in clause, no <comment> placeholder)
     expect(
       composeGreenwaveCommentPreview({
         username: 'rnetser',
@@ -851,10 +851,14 @@ describe('composeGreenwaveCommentPreview', () => {
         reviews,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: alice, bob. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. Classification: PRODUCT BUG, CODE ISSUE.',
+      [
+        'Pushed by: rnetser. Reviewed by: alice, bob.',
+        'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.',
+        'Classification: PRODUCT BUG, CODE ISSUE.',
+      ].join('\n'),
     )
 
-    // Optional extra comment appended with a single space and normalized internal whitespace
+    // Optional extra comment appended on a new line, preserving intentional line breaks while trimming per line
     expect(
       composeGreenwaveCommentPreview({
         username: 'rnetser',
@@ -864,18 +868,67 @@ describe('composeGreenwaveCommentPreview', () => {
         reviews,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: alice, bob. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. Classification: PRODUCT BUG, CODE ISSUE. Known flake tracked in CNV-42',
+      [
+        'Pushed by: rnetser. Reviewed by: alice, bob.',
+        'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.',
+        'Classification: PRODUCT BUG, CODE ISSUE.',
+        'Known flake',
+        'tracked in CNV-42',
+      ].join('\n'),
     )
   })
 
-  it('omits trailing note cleanly when comment is blank, whitespace-only, or undefined', () => {
+  it('normalizes multi-line user comments while preserving intentional line and paragraph breaks', () => {
     const result = makeResult({ failures: [makeFailure('test_alpha')] })
     const capabilities = makeCapabilities({ public_base_url: 'https://rootcoz.example.com' })
     const reviews = { test_alpha: mkReview('alice') }
-    const expected =
-      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123. Classification: PRODUCT BUG.'
+    const base = [
+      'Pushed by: rnetser. Reviewed by: alice.',
+      'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.',
+      'Classification: PRODUCT BUG.',
+    ].join('\n')
 
-    for (const comment of [undefined, null, '', '   \n\t  ']) {
+    // Preserves single \n and \n\n paragraph breaks, normalizes \r\n and \r, trims leading/trailing blank lines,
+    // collapses 3+ newlines (including whitespace-only lines) to 2, and collapses horizontal whitespace per line.
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        comment:
+          '\r\n  \n  Line   one\twith\u00a0spaces\r\nLine two\r\r\r   \n\n\nParagraph   two\n\n  \r\n',
+        result,
+        capabilities,
+        reviews,
+      }),
+    ).toBe(`${base}\nLine one with spaces\nLine two\n\nParagraph two`)
+
+    // Strips ANSI CSI/OSC sequences, bidi/control chars, and URL userinfo per line while keeping paragraph breaks
+    const sanitized = composeGreenwaveCommentPreview({
+      username: 'rnetser',
+      comment:
+        '\x1b[31mSee https://user:secret@host/a\x1b[0m\u202e\r\n\x00\x07\n\x1b]0;title\x07git://u:p@host/repo\x7f\ncontact me@example.com', // pragma: allowlist secret
+      result,
+      capabilities,
+      reviews,
+    })
+    expect(sanitized).toBe(
+      `${base}\nSee https://host/a\n\ngit://host/repo\ncontact me@example.com`,
+    )
+    for (const forbidden of ['[31m', ']0;title', 'user:secret', 'u:p@', '\u202e', '\r', '\x00', '\x07', '\x1b', '\x7f']) {
+      expect(sanitized).not.toContain(forbidden)
+    }
+  })
+
+  it('omits trailing note cleanly when comment is blank, whitespace-only, control-only, or undefined', () => {
+    const result = makeResult({ failures: [makeFailure('test_alpha')] })
+    const capabilities = makeCapabilities({ public_base_url: 'https://rootcoz.example.com' })
+    const reviews = { test_alpha: mkReview('alice') }
+    const expected = [
+      'Pushed by: rnetser. Reviewed by: alice.',
+      'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123.',
+      'Classification: PRODUCT BUG.',
+    ].join('\n')
+
+    for (const comment of [undefined, null, '', '   \n\t  ', '\r\n\n   \r\n', '\x1b[31m\x1b[0m\n\u202e']) {
       const preview = composeGreenwaveCommentPreview({
         username: 'rnetser',
         comment,
@@ -899,7 +952,11 @@ describe('composeGreenwaveCommentPreview', () => {
         reviews,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG.',
+      [
+        'Pushed by: rnetser. Reviewed by: alice.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: PRODUCT BUG.',
+      ].join('\n'),
     )
 
     // Prow build_id preferred over build_number: 0
@@ -914,7 +971,11 @@ describe('composeGreenwaveCommentPreview', () => {
         reviews,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #2072664659076321280). Classification: PRODUCT BUG.',
+      [
+        'Pushed by: rnetser. Reviewed by: alice.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #2072664659076321280).',
+        'Classification: PRODUCT BUG.',
+      ].join('\n'),
     )
 
     // Job without build_number (build_number: 0, no build_id)
@@ -929,7 +990,11 @@ describe('composeGreenwaveCommentPreview', () => {
         reviews,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2). Classification: PRODUCT BUG.',
+      [
+        'Pushed by: rnetser. Reviewed by: alice.',
+        'Reviewed in RootCoz (cnv-e2e-tier2).',
+        'Classification: PRODUCT BUG.',
+      ].join('\n'),
     )
 
     // Non-http(s) public_base_url is rejected and falls back cleanly
@@ -941,12 +1006,20 @@ describe('composeGreenwaveCommentPreview', () => {
         reviews,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG.',
+      [
+        'Pushed by: rnetser. Reviewed by: alice.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: PRODUCT BUG.',
+      ].join('\n'),
     )
 
     // No result/job_name -> bare "Reviewed in RootCoz"
     expect(composeGreenwaveCommentPreview({})).toBe(
-      'Pushed by: rootcoz. Reviewed by: <reviewer>. Reviewed in RootCoz. Classification: UNCLASSIFIED.',
+      [
+        'Pushed by: rootcoz. Reviewed by: <reviewer>.',
+        'Reviewed in RootCoz.',
+        'Classification: UNCLASSIFIED.',
+      ].join('\n'),
     )
   })
 
@@ -996,7 +1069,11 @@ describe('composeGreenwaveCommentPreview', () => {
         childBuildNumber: 5,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5. Classification: PRODUCT BUG.',
+      [
+        'Pushed by: rnetser. Reviewed by: dana.',
+        'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5.',
+        'Classification: PRODUCT BUG.',
+      ].join('\n'),
     )
 
     // Nested child with public_base_url -> ancestry-qualified child anchor hash
@@ -1011,7 +1088,12 @@ describe('composeGreenwaveCommentPreview', () => {
         childBuildNumber: 11,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: erin. Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5--child-child%2Fnested%20job-11. Classification: PRODUCT BUG. Nested note',
+      [
+        'Pushed by: rnetser. Reviewed by: erin.',
+        'Reviewed in RootCoz: https://rootcoz.example.com/results/job-123#child-child-parent-5--child-child%2Fnested%20job-11.',
+        'Classification: PRODUCT BUG.',
+        'Nested note',
+      ].join('\n'),
     )
 
     // Child without public_base_url uses child job name + child build number
@@ -1024,7 +1106,11 @@ describe('composeGreenwaveCommentPreview', () => {
         childBuildNumber: 5,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz (child-parent #5). Classification: PRODUCT BUG.',
+      [
+        'Pushed by: rnetser. Reviewed by: dana.',
+        'Reviewed in RootCoz (child-parent #5).',
+        'Classification: PRODUCT BUG.',
+      ].join('\n'),
     )
 
     // Child with omitted/0 childBuildNumber never inherits parent build_number
@@ -1037,7 +1123,11 @@ describe('composeGreenwaveCommentPreview', () => {
           childBuildNumber,
         }),
       ).toBe(
-        'Pushed by: rnetser. Reviewed by: <reviewer>. Reviewed in RootCoz (child-parent). Classification: UNCLASSIFIED.',
+        [
+          'Pushed by: rnetser. Reviewed by: <reviewer>.',
+          'Reviewed in RootCoz (child-parent).',
+          'Classification: UNCLASSIFIED.',
+        ].join('\n'),
       )
     }
   })
@@ -1061,7 +1151,11 @@ describe('composeGreenwaveCommentPreview', () => {
         },
       }),
     ).toBe(
-      'Pushed by: rootcoz. Reviewed by: <reviewer>. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: INFRASTRUCTURE, PRODUCT BUG.',
+      [
+        'Pushed by: rootcoz. Reviewed by: <reviewer>.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: INFRASTRUCTURE, PRODUCT BUG.',
+      ].join('\n'),
     )
   })
 
@@ -1084,11 +1178,20 @@ describe('composeGreenwaveCommentPreview', () => {
         result: makeResult({ failures: [unclassifiedFailure] }),
       }),
     ).toBe(
-      'Pushed by: alice. Reviewed by: <reviewer>. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: UNCLASSIFIED. Manual override',
+      [
+        'Pushed by: alice. Reviewed by: <reviewer>.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: UNCLASSIFIED.',
+        'Manual override',
+      ].join('\n'),
     )
 
     expect(composeGreenwaveCommentPreview({})).toBe(
-      'Pushed by: rootcoz. Reviewed by: <reviewer>. Reviewed in RootCoz. Classification: UNCLASSIFIED.',
+      [
+        'Pushed by: rootcoz. Reviewed by: <reviewer>.',
+        'Reviewed in RootCoz.',
+        'Classification: UNCLASSIFIED.',
+      ].join('\n'),
     )
   })
 
@@ -1133,7 +1236,12 @@ describe('composeGreenwaveCommentPreview', () => {
         childBuildNumber: 7,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: dana, erin. Reviewed in RootCoz (child-storage #7). Classification: CODE ISSUE. Child flake',
+      [
+        'Pushed by: rnetser. Reviewed by: dana, erin.',
+        'Reviewed in RootCoz (child-storage #7).',
+        'Classification: CODE ISSUE.',
+        'Child flake',
+      ].join('\n'),
     )
   })
 
@@ -1171,7 +1279,12 @@ describe('composeGreenwaveCommentPreview', () => {
         },
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: <reviewer>. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG. Root flake',
+      [
+        'Pushed by: rnetser. Reviewed by: <reviewer>.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: PRODUCT BUG.',
+        'Root flake',
+      ].join('\n'),
     )
 
     // Child scope: empty exact override falls through to wildcard; whitespace exact + empty wildcard falls through to stored
@@ -1190,7 +1303,12 @@ describe('composeGreenwaveCommentPreview', () => {
         childBuildNumber: 7,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: <reviewer>. Reviewed in RootCoz (child-storage #7). Classification: INFRASTRUCTURE, CODE ISSUE. Child flake',
+      [
+        'Pushed by: rnetser. Reviewed by: <reviewer>.',
+        'Reviewed in RootCoz (child-storage #7).',
+        'Classification: INFRASTRUCTURE, CODE ISSUE.',
+        'Child flake',
+      ].join('\n'),
     )
   })
 
@@ -1224,11 +1342,16 @@ describe('composeGreenwaveCommentPreview', () => {
         childBuildNumber: 7,
       }),
     ).toBe(
-      'Pushed by: rnetser. Reviewed by: erin. Reviewed in RootCoz (child-storage #7). Classification: PRODUCT BUG. Child flake',
+      [
+        'Pushed by: rnetser. Reviewed by: erin.',
+        'Reviewed in RootCoz (child-storage #7).',
+        'Classification: PRODUCT BUG.',
+        'Child flake',
+      ].join('\n'),
     )
   })
 
-  it('strips ANSI CSI/OSC sequences, newlines, control/bidi chars, and URL userinfo across actor, reviewers, job_name, and extraComment without breaking prose emails', () => {
+  it('strips ANSI CSI/OSC sequences, control/bidi chars, and URL userinfo across actor, reviewers, job_name, and extraComment while preserving extraComment line breaks and prose emails', () => {
     const result = makeResult({
       job_name: '\x1b[31mcnv-e2e\x1b[0m\n\r\x00\u202e-tier2\x1b]0;title\x07',
       build_number: 42,
@@ -1247,17 +1370,26 @@ describe('composeGreenwaveCommentPreview', () => {
     })
 
     expect(preview).toBe(
-      'Pushed by: rnetser. Reviewed by: dana. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG. Check https://host/path & git://host/repo contact me@example.com',
+      [
+        'Pushed by: rnetser. Reviewed by: dana.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: PRODUCT BUG.',
+        'Check https://host/path & git://host/repo',
+        'contact me@example.com',
+      ].join('\n'),
     )
-    for (const forbidden of ['[31m', ']0;title', 'user:secret', 'u:p@', '\u202e', '\r', '\n', '\x00', '\x07', '\x1b', '\x7f']) {
+    for (const forbidden of ['[31m', ']0;title', 'user:secret', 'u:p@', '\u202e', '\r', '\x00', '\x07', '\x1b', '\x7f']) {
       expect(preview).not.toContain(forbidden)
     }
   })
 
   it('falls back cleanly when public_base_url has control/whitespace/query/fragment/backslash chars or job_id is invalid/path-breaking, and strips userinfo from public_base_url', () => {
     const reviews = { test_alpha: mkReview('alice') }
-    const expectedFallback =
-      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz (cnv-e2e-tier2 #42). Classification: PRODUCT BUG.'
+    const expectedFallback = [
+      'Pushed by: rnetser. Reviewed by: alice.',
+      'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+      'Classification: PRODUCT BUG.',
+    ].join('\n')
 
     const invalidBaseUrls = [
       'https://example.com\n/evil',
@@ -1287,7 +1419,11 @@ describe('composeGreenwaveCommentPreview', () => {
       reviews,
     })
     expect(credPreview).toBe(
-      'Pushed by: rnetser. Reviewed by: alice. Reviewed in RootCoz: https://example.com/results/job-123. Classification: PRODUCT BUG.',
+      [
+        'Pushed by: rnetser. Reviewed by: alice.',
+        'Reviewed in RootCoz: https://example.com/results/job-123.',
+        'Classification: PRODUCT BUG.',
+      ].join('\n'),
     )
     expect(credPreview).not.toContain('user:secret')
 
@@ -1315,5 +1451,79 @@ describe('composeGreenwaveCommentPreview', () => {
         }),
       ).toBe(expectedFallback)
     }
+  })
+
+  it('strips cross-line ANSI OSC sequences without leaving residue', () => {
+    const result = makeResult({ failures: [makeFailure('test_alpha')] })
+    const reviews = { test_alpha: mkReview('alice') }
+
+    const preview = composeGreenwaveCommentPreview({
+      username: 'rnetser',
+      comment: 'before\x1b]0;title\nspanning-line\x07after\nnext',
+      result,
+      reviews,
+    })
+
+    expect(preview).toBe(
+      [
+        'Pushed by: rnetser. Reviewed by: alice.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: PRODUCT BUG.',
+        'beforeafter',
+        'next',
+      ].join('\n'),
+    )
+    expect(preview).not.toContain(']0;title')
+    expect(preview).not.toContain('spanning-line')
+  })
+
+  it('collapses control whitespace (\\x0b, \\x0c, \\u0085) to single spaces without gluing words', () => {
+    const result = makeResult({ failures: [makeFailure('test_alpha')] })
+    const reviews = { test_alpha: mkReview('alice') }
+
+    expect(
+      composeGreenwaveCommentPreview({
+        username: 'rnetser',
+        comment: 'foo\x0bbar\x0cbaz\u0085qux',
+        result,
+        reviews,
+      }),
+    ).toBe(
+      [
+        'Pushed by: rnetser. Reviewed by: alice.',
+        'Reviewed in RootCoz (cnv-e2e-tier2 #42).',
+        'Classification: PRODUCT BUG.',
+        'foo bar baz qux',
+      ].join('\n'),
+    )
+  })
+
+  it('collapses repeated ASCII and Unicode spaces across actor, reviewer, job_name, and classification while preserving 3-line structure', () => {
+    const result = makeResult({
+      job_name: 'cnv   \u00a0  e2e',
+      build_number: 42,
+      failures: [
+        {
+          ...makeFailure('test_alpha'),
+          analysis: {
+            ...makeFailure('test_alpha').analysis,
+            classification: 'product   \u00a0  bug',
+          },
+        },
+      ],
+    })
+    const reviews = { test_alpha: mkReview('bob  \u00a0\u00a0  jones') }
+
+    const preview = composeGreenwaveCommentPreview({
+      username: 'alice   \u00a0  smith',
+      result,
+      reviews,
+    })
+
+    expect(preview.split('\n')).toEqual([
+      'Pushed by: alice smith. Reviewed by: bob jones.',
+      'Reviewed in RootCoz (cnv e2e #42).',
+      'Classification: PRODUCT BUG.',
+    ])
   })
 })

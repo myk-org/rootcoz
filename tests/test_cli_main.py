@@ -5409,14 +5409,17 @@ class TestPushCommand:
 
         subject_help = " ".join(help_by_option["subject_identifier"].split())
         assert "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER" in subject_help
+        assert "{tag}, {ver} from built-in build-tag extraction" in subject_help
         assert "failing closed with HTTP 422" in subject_help
         assert "only when that template is unset" in subject_help
+        assert "matched build tag (built-in or GREENWAVE_TAG_PATTERN)" in subject_help
         assert "GREENWAVE_TAG_PATTERN" in subject_help
         assert "<job_name>-<build_number>" in subject_help
         assert "Greenwave pushes" in subject_help
 
         pv_help = " ".join(help_by_option["product_version"].split())
         assert "resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION" in pv_help
+        assert "{tag}, {ver} from built-in build-tag extraction" in pv_help
         assert "failing closed with HTTP 422" in pv_help
         assert "only when that template is unset" in pv_help
         assert "job_metadata.version" in pv_help
@@ -5424,6 +5427,7 @@ class TestPushCommand:
 
         tc_help = " ".join(help_by_option["testcase"].split())
         assert "resolves from GREENWAVE_DEFAULT_TESTCASE" in tc_help
+        assert "{tag}, {ver} from built-in build-tag extraction" in tc_help
         assert "failing closed with HTTP 422" in tc_help
         assert "only when that template is unset" in tc_help
         assert "scoped job_name" in tc_help
@@ -5431,11 +5435,14 @@ class TestPushCommand:
 
         comment_help = " ".join(help_by_option["waiver_comment"].split())
         assert (
-            "Optional extra note appended to the base RootCoz WaiverDB comment"
-            in comment_help
+            "Optional extra note appended on a new line below the 3-line base "
+            "RootCoz WaiverDB comment" in comment_help
         )
+        assert "multi-line" in comment_help
+        assert "\\n preserved" in comment_help
         assert "greenwave_waiver_comment from config.toml" in comment_help
         assert "GREENWAVE_DEFAULT_WAIVER_COMMENT" in comment_help
+        assert "{tag}, {ver} from built-in build-tag extraction" in comment_help
         assert "suppress defaults and send only the base comment" in comment_help
 
         plugin_help = help_by_option["plugin"]
@@ -5447,8 +5454,8 @@ class TestPushCommand:
         assert "GREENWAVE_TAG_PATTERN" in client_doc
         assert "job_metadata.version" in client_doc
         assert (
-            "Optional extra note appended to the base RootCoz WaiverDB comment"
-            in client_doc
+            "Optional extra note appended on a new line below the 3-line base "
+            "RootCoz WaiverDB comment" in client_doc
         )
 
     def test_push(self, mock_client):
@@ -12016,3 +12023,157 @@ class TestTagFacetsCLI:
         res = runner.invoke(app, ["admin", "tag-facets", "reset"])
         assert res.exit_code == 0, res.output
         mock_client.admin_reset_tag_facets.assert_called_once()
+
+
+class TestGreenwavePolicyCommands:
+    def test_admin_greenwave_policies_text_and_json(self, mock_client):
+        payload = {
+            "policy_url": "https://greenwave.example.com/api/v1.0",
+            "query": "hco-bundle",
+            "matched_policies": 2,
+            "total_policies": 5,
+            "subject_types": ["product-build"],
+            "product_version_patterns": ["hco-bundle-registry-container-v5.0.*"],
+            "testcases": ["cnv-qe.tier-2.network-gating"],
+            "suggested_defaults": {
+                "greenwave_subject_type": "product-build",
+                "greenwave_default_subject_identifier": (
+                    "hco-bundle-registry-container-{tag}"
+                ),
+                "greenwave_default_product_version": (
+                    "hco-bundle-registry-container-{ver}"
+                ),
+                "greenwave_default_testcase": "",
+            },
+        }
+        mock_client.get_greenwave_policies.return_value = payload
+
+        res = runner.invoke(
+            app,
+            [
+                "admin",
+                "greenwave",
+                "policies",
+                "--query",
+                "hco-bundle",
+                "--policy-url",
+                "https://greenwave.example.com",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        mock_client.get_greenwave_policies.assert_called_once_with(
+            query="hco-bundle", policy_url="https://greenwave.example.com"
+        )
+        assert "Policy URL: https://greenwave.example.com/api/v1.0" in res.output
+        assert "Matched policies: 2 / 5" in res.output
+        assert "cnv-qe.tier-2.network-gating" in res.output
+        assert "greenwave_default_testcase: (blank)" in res.output
+
+        mock_client.get_greenwave_policies.reset_mock()
+        res_json = runner.invoke(app, ["admin", "greenwave", "policies", "--json"])
+        assert res_json.exit_code == 0, res_json.output
+        assert json.loads(res_json.output) == payload
+        mock_client.get_greenwave_policies.assert_called_once_with(
+            query="", policy_url=None
+        )
+
+    def test_admin_greenwave_policies_error(self, mock_client):
+        mock_client.get_greenwave_policies.side_effect = RootCozError(
+            "Invalid GREENWAVE_POLICY_URL"
+        )
+        res = runner.invoke(app, ["admin", "greenwave", "policies"])
+        assert res.exit_code == 1
+        assert "Invalid GREENWAVE_POLICY_URL" in res.output
+
+    def test_results_greenwave_suggestions_configured_unconfigured_and_json(
+        self, mock_client
+    ):
+        configured_payload = {
+            "configured": True,
+            "subject_type": "product-build",
+            "subject_identifier": "hco-bundle-registry-container-v5.0.1.rhel9-32",
+            "product_version": "hco-bundle-registry-container-v5.0.1",
+            "recommended_testcase": "cnv-qe.tier-2.network-gating",
+            "decision_checked": True,
+            "candidates": [
+                {
+                    "testcase": "cnv-qe.tier-2.network-gating",
+                    "status": "failed",
+                    "score": 3,
+                    "decision_context": "cvp_release",
+                }
+            ],
+        }
+        mock_client.get_greenwave_suggestions.return_value = configured_payload
+
+        res = runner.invoke(
+            app,
+            [
+                "results",
+                "greenwave-suggestions",
+                "job-123",
+                "--child-job",
+                "child-net",
+                "--child-build",
+                "42",
+                "--subject-identifier",
+                "subj-override",
+                "--product-version",
+                "pv-override",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        mock_client.get_greenwave_suggestions.assert_called_once_with(
+            "job-123",
+            child_job_name="child-net",
+            child_build_number=42,
+            subject_identifier="subj-override",
+            product_version="pv-override",
+        )
+        assert "Decision checked: yes" in res.output
+        assert "Recommended testcase: cnv-qe.tier-2.network-gating" in res.output
+        assert "[failed] cnv-qe.tier-2.network-gating (score=3)" in res.output
+
+        # JSON output
+        res_json = runner.invoke(
+            app, ["results", "greenwave-suggestions", "job-123", "--json"]
+        )
+        assert res_json.exit_code == 0, res_json.output
+        assert json.loads(res_json.output) == configured_payload
+
+        # Unconfigured server message
+        mock_client.get_greenwave_suggestions.return_value = {
+            "configured": False,
+            "recommended_testcase": "",
+            "candidates": [],
+            "decision_checked": False,
+        }
+        res_unconf = runner.invoke(app, ["results", "greenwave-suggestions", "job-123"])
+        assert res_unconf.exit_code == 0, res_unconf.output
+        assert "not configured" in res_unconf.output
+
+        # Fail-soft warning message when server returned an upstream error
+        mock_client.get_greenwave_suggestions.return_value = {
+            "configured": True,
+            "subject_type": "product-build",
+            "subject_identifier": "",
+            "product_version": "",
+            "recommended_testcase": "",
+            "decision_checked": False,
+            "candidates": [],
+            "error": "Greenwave policies endpoint returned HTTP 503",
+        }
+        res_warn = runner.invoke(app, ["results", "greenwave-suggestions", "job-123"])
+        assert res_warn.exit_code == 0, res_warn.output
+        assert (
+            "Warning: Greenwave policies endpoint returned HTTP 503" in res_warn.output
+        )
+        assert "No candidate testcases matched." in res_warn.output
+
+    def test_results_greenwave_suggestions_error(self, mock_client):
+        mock_client.get_greenwave_suggestions.side_effect = RootCozError(
+            "Job not found"
+        )
+        res = runner.invoke(app, ["results", "greenwave-suggestions", "missing-job"])
+        assert res.exit_code == 1
+        assert "Job not found" in res.output

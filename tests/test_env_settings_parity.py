@@ -11,7 +11,6 @@ from fastapi.testclient import TestClient
 from rootcoz import main, monitoring, settings_registry, storage, transcripts
 from rootcoz.config import (
     GREENWAVE_AUTH_MODES,
-    GREENWAVE_KNOWN_CLASSIFICATIONS,
     JIRA_AUTH_MODES,
     RESULTS_RETENTION_DAYS_MAX,
     SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS,
@@ -2106,7 +2105,7 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "greenwave_basic_user",
         "greenwave_basic_password",
         "greenwave_sso_audience",
-        "greenwave_waivable_classifications",
+        "greenwave_policy_url",
         "greenwave_subject_type",
         "greenwave_tag_pattern",
         "greenwave_default_subject_identifier",
@@ -2257,13 +2256,13 @@ _GREENWAVE_ALWAYS_VISIBLE = {
     "enable_greenwave",
     "greenwave_auth_mode",
     "greenwave_url",
+    "greenwave_policy_url",
     "greenwave_subject_type",
     "greenwave_tag_pattern",
     "greenwave_default_subject_identifier",
     "greenwave_default_testcase",
     "greenwave_default_product_version",
     "greenwave_default_waiver_comment",
-    "greenwave_waivable_classifications",
     "greenwave_verify_ssl",
     # A private CA is deployment trust config for EVERY mode, not just mtls
     # (Qodo #46): hiding it outside mtls left a pinned-CA deployment unable
@@ -2531,13 +2530,8 @@ def test_every_required_greenwave_mode_setting_is_reachable_in_the_ui():
                 )
 
 
-def test_setting_choices_include_greenwave_waivable_classifications(client):
-    """The pickers' source of truth is pinned, including the multi-select.
-
-    ``greenwave_waivable_classifications`` is a comma-separated list of the
-    known rootcoz classifications — listed as one picker with custom values
-    allowed, because a deployment may classify failures its own way.
-    """
+def test_setting_choices_and_greenwave_policy_url_setting(client):
+    """The pickers' source of truth is pinned and greenwave_policy_url replaces waivable_classifications."""
     assert set(settings_registry.SETTING_CHOICES) == {
         "default_user_role",
         "jira_auth_mode",
@@ -2547,25 +2541,18 @@ def test_setting_choices_include_greenwave_waivable_classifications(client):
         "auto_push_exporters",
         "ambient_auth_providers",
         "allowed_users",
-        "greenwave_waivable_classifications",
     }
-    expected = {
-        "options": sorted(GREENWAVE_KNOWN_CLASSIFICATIONS),
-        "multiple": True,
-        "allow_custom": True,
-    }
-    assert (
-        settings_registry.SETTING_CHOICES["greenwave_waivable_classifications"]
-        == expected
-    )
+    assert "greenwave_waivable_classifications" not in settings_registry.SETTING_CHOICES
     by_key = {
         item["key"]: item
         for item in client.get("/api/admin/settings", headers=_admin_headers()).json()
     }
-    entry = by_key["greenwave_waivable_classifications"]
-    assert entry["options"] == expected["options"]
-    assert entry["multiple"] is True
-    assert entry["allow_custom"] is True
+    assert "greenwave_waivable_classifications" not in by_key
+    entry = by_key["greenwave_policy_url"]
+    assert entry["section"] == "greenwave"
+    assert entry["sensitive"] is False
+    assert entry["restart_required"] is False
+    assert entry.get("visible_when") is None
 
 
 def test_switching_jira_auth_mode_keeps_the_other_modes_secret(client):

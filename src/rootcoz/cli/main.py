@@ -95,6 +95,9 @@ admin_models_app = typer.Typer(help="Manage AI models.", no_args_is_help=True)
 admin_server_providers_app = typer.Typer(
     help="Manage server AI provider keys.", no_args_is_help=True
 )
+admin_greenwave_app = typer.Typer(
+    help="Inspect Greenwave gating policies.", no_args_is_help=True
+)
 
 metadata_app = typer.Typer(help="Manage job metadata.", no_args_is_help=True)
 failure_app = typer.Typer(
@@ -127,6 +130,7 @@ admin_app.add_typer(admin_settings_app, name="settings")
 admin_app.add_typer(admin_tag_facets_app, name="tag-facets")
 admin_app.add_typer(admin_models_app, name="models")
 admin_app.add_typer(admin_server_providers_app, name="server-providers")
+admin_app.add_typer(admin_greenwave_app, name="greenwave")
 
 # -- Global state managed via app callback ------------------------------------
 
@@ -1495,6 +1499,66 @@ def results_tests(
     if has_more:
         remaining = total - len(entries) - offset
         typer.echo(f"\n  ... {remaining} more (use --offset {offset + limit})")
+
+
+@results_app.command("greenwave-suggestions")
+def results_greenwave_suggestions(
+    job_id: str = typer.Argument(help="Job ID to get Greenwave suggestions for."),
+    child_job_name: str | None = typer.Option(
+        None, "--child-job", help="Optional child job name."
+    ),
+    child_build_number: int | None = typer.Option(
+        None, "--child-build", help="Optional child build number."
+    ),
+    subject_identifier: str | None = typer.Option(
+        None, "--subject-identifier", help="Optional subject_identifier override."
+    ),
+    product_version: str | None = typer.Option(
+        None, "--product-version", help="Optional product_version override."
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Suggest matching Greenwave gating testcases for a job."""
+    _set_json(json_output)
+    try:
+        client = _get_client()
+        data = client.get_greenwave_suggestions(
+            job_id,
+            child_job_name=child_job_name,
+            child_build_number=child_build_number,
+            subject_identifier=subject_identifier,
+            product_version=product_version,
+        )
+    except RootCozError as err:
+        _handle_error(err)
+
+    if _state.get("json"):
+        print_output(data, columns=[], as_json=True)
+        return
+
+    if not data.get("configured"):
+        typer.echo("Greenwave policy discovery is not configured on the server.")
+        return
+
+    if data.get("error"):
+        typer.echo(f"Warning: {data['error']}")
+    typer.echo(f"Subject type: {data.get('subject_type', '')}")
+    typer.echo(f"Subject identifier: {data.get('subject_identifier', '') or '(none)'}")
+    typer.echo(f"Product version: {data.get('product_version', '') or '(none)'}")
+    typer.echo(f"Decision checked: {'yes' if data.get('decision_checked') else 'no'}")
+    typer.echo(
+        f"Recommended testcase: {data.get('recommended_testcase', '') or '(none)'}"
+    )
+    candidates = data.get("candidates") or []
+    if candidates:
+        typer.echo(f"Candidates ({len(candidates)}):")
+        for cand in candidates:
+            typer.echo(
+                f"  [{cand.get('status', 'policy')}] {cand.get('testcase', '')} "
+                f"(score={cand.get('score', 0)})"
+            )
+    else:
+        typer.echo("No candidate testcases matched.")
 
 
 @results_app.command("full")
@@ -3839,20 +3903,31 @@ def push_cmd(
         help=(
             "Artifact/build identifier (e.g. build NVR). For Greenwave pushes, "
             "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER when set "
-            "(failing closed with HTTP 422 if a placeholder is unresolved); "
-            "only when that template is unset falls back to a matched "
-            "GREENWAVE_TAG_PATTERN tag, <job_name>-<build_number>, or "
-            "<job_name> (HTTP 422 if blank or empty)."
+            "(supporting {job_name}, {build_number}, {team}, {tier}, {version}, "
+            "{tag}, {ver} from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 if a "
+            "placeholder is unresolved); only when that template is unset "
+            "falls back to a matched build tag (built-in or "
+            "GREENWAVE_TAG_PATTERN), <job_name>-<build_number>, or <job_name> "
+            "(HTTP 422 if blank or empty)."
         ),
     ),
     waiver_comment: str | None = typer.Option(
         None,
         "--waiver-comment",
         help=(
-            "Optional extra note appended to the base RootCoz WaiverDB comment. "
-            "When omitted, uses greenwave_waiver_comment from config.toml, then "
-            "server GREENWAVE_DEFAULT_WAIVER_COMMENT if configured; pass blank "
-            '("") to suppress defaults and send only the base comment.'
+            "Optional extra note appended on a new line below the 3-line base "
+            "RootCoz WaiverDB comment (supports multi-line text with \\n "
+            "preserved). When omitted, uses greenwave_waiver_comment from "
+            "config.toml, then server GREENWAVE_DEFAULT_WAIVER_COMMENT if "
+            "configured (supporting {job_name}, {build_number}, {team}, "
+            "{tier}, {version}, {tag}, {ver} from built-in build-tag "
+            "extraction when GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            'GREENWAVE_TAG_PATTERN); pass blank ("") to suppress defaults and '
+            "send only the base comment."
         ),
     ),
     product_version: str | None = typer.Option(
@@ -3861,9 +3936,14 @@ def push_cmd(
         help=(
             "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
             "Greenwave pushes, resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION "
-            "when set (failing closed with HTTP 422 if a placeholder is "
-            "unresolved); only when that template is unset falls back to "
-            "job_metadata.version (HTTP 422 if unavailable or explicitly blank)."
+            "when set (supporting {job_name}, {build_number}, {team}, {tier}, "
+            "{version}, {tag}, {ver} from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 if a "
+            "placeholder is unresolved); only when that template is unset "
+            "falls back to job_metadata.version (HTTP 422 if unavailable or "
+            "explicitly blank)."
         ),
     ),
     testcase: str | None = typer.Option(
@@ -3872,9 +3952,14 @@ def push_cmd(
         help=(
             "Existing failed gating testcase name to waive in WaiverDB. For "
             "Greenwave pushes, resolves from GREENWAVE_DEFAULT_TESTCASE when "
-            "set (failing closed with HTTP 422 if a placeholder is unresolved); "
-            "only when that template is unset falls back to the scoped job_name "
-            "(HTTP 422 if empty or explicitly blank)."
+            "set (supporting {job_name}, {build_number}, {team}, {tier}, "
+            "{version}, {tag}, {ver} from built-in build-tag extraction when "
+            "GREENWAVE_TAG_PATTERN is unset or from a custom "
+            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+            "GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 if a "
+            "placeholder is unresolved); only when that template is unset "
+            "falls back to the scoped job_name (HTTP 422 if empty or "
+            "explicitly blank)."
         ),
     ),
     json_output: bool = _JSON_OPTION,
@@ -5576,6 +5661,55 @@ def admin_server_providers_remove(
             f" (selected: {', '.join(warnings.get('selected_models', [])) or 'none'};"
             f" free: {', '.join(warnings.get('free_models', [])) or 'none'})"
         )
+
+
+@admin_greenwave_app.command("policies")
+def admin_greenwave_policies(
+    query: str = typer.Option(
+        "",
+        "--query",
+        help="Case-insensitive substring filter across Greenwave policies.",
+    ),
+    policy_url: str | None = typer.Option(
+        None,
+        "--policy-url",
+        help="Optional Greenwave API base URL override to inspect before saving.",
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Inspect Greenwave gating policies and synthesize suggested defaults."""
+    _set_json(json_output)
+    try:
+        client = _get_client()
+        data = client.get_greenwave_policies(query=query, policy_url=policy_url)
+    except RootCozError as err:
+        _handle_error(err)
+
+    if _state.get("json"):
+        print_output(data, columns=[], as_json=True)
+        return
+
+    typer.echo(f"Policy URL: {data.get('policy_url', '')}")
+    typer.echo(
+        f"Matched policies: {data.get('matched_policies', 0)} / "
+        f"{data.get('total_policies', 0)}"
+    )
+    subject_types = data.get("subject_types") or []
+    typer.echo(f"Subject types: {', '.join(subject_types) or '(none)'}")
+    pv_patterns = data.get("product_version_patterns") or []
+    typer.echo(
+        f"Product version patterns ({len(pv_patterns)}): "
+        f"{', '.join(pv_patterns) or '(none)'}"
+    )
+    testcases = data.get("testcases") or []
+    typer.echo(f"Testcases ({len(testcases)}):")
+    for tc in testcases:
+        typer.echo(f"  - {tc}")
+    suggested = data.get("suggested_defaults") or {}
+    if suggested:
+        typer.echo("Suggested defaults:")
+        for key, val in suggested.items():
+            typer.echo(f"  {key}: {val or '(blank)'}")
 
 
 # -- Token Usage (Admin) ------------------------------------------------------

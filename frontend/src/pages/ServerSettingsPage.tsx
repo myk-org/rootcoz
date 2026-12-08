@@ -65,7 +65,7 @@ import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
 import { parseTagFacetsJson, serializeTagFacets } from '@/lib/tagFacets'
-import type { AiModelsResponse, ServerStatusDisk, TagFacet } from '@/types'
+import type { AiModelsResponse, GreenwavePoliciesResponse, ServerStatusDisk, TagFacet } from '@/types'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -835,6 +835,14 @@ export function ServerSettingsPage() {
   const [jiraModeError, setJiraModeError] = useState<string | null>(null)
   const [greenwaveModeError, setGreenwaveModeError] = useState<string | null>(null)
 
+  // Greenwave policy defaults import
+  const [greenwavePolicyQuery, setGreenwavePolicyQuery] = useState('')
+  const [greenwavePoliciesLoading, setGreenwavePoliciesLoading] = useState(false)
+  const [greenwavePoliciesError, setGreenwavePoliciesError] = useState<string | null>(null)
+  const [greenwavePolicies, setGreenwavePolicies] = useState<GreenwavePoliciesResponse | null>(null)
+  const [greenwavePoliciesApplied, setGreenwavePoliciesApplied] = useState<string | null>(null)
+  const greenwavePolicyGenRef = useRef(0)
+
   // Test connection state
   const [testingCategory, setTestingCategory] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<{ category: string; result: TestIntegrationResult } | null>(null)
@@ -1378,6 +1386,71 @@ export function ServerSettingsPage() {
   // unset or 'none' disables the exporter, so no credential field renders then.
   const greenwaveAuthSetting = state.settings.find(s => s.key === 'greenwave_auth_mode')
   const persistedGreenwaveMethod = parseGreenwaveMethod(greenwaveAuthSetting?.value)
+  const editingGreenwavePolicyUrl = state.editingKey === 'greenwave_policy_url'
+  const effectiveGreenwavePolicyUrl = (
+    editingGreenwavePolicyUrl ? state.editValue : settingValue('greenwave_policy_url')
+  ).trim()
+
+  const suggestedGreenwaveEntries = useMemo(() => {
+    if (!greenwavePolicies) return [] as [string, string][]
+    const sd = greenwavePolicies.suggested_defaults
+    return (
+      [
+        ['greenwave_subject_type', sd.greenwave_subject_type],
+        ['greenwave_default_subject_identifier', sd.greenwave_default_subject_identifier],
+        ['greenwave_default_product_version', sd.greenwave_default_product_version],
+        ['greenwave_default_testcase', sd.greenwave_default_testcase],
+      ] as [string, string][]
+    ).filter(([, value]) => Boolean(value?.trim()))
+  }, [greenwavePolicies])
+
+  async function handleFetchGreenwavePolicies() {
+    if (!effectiveGreenwavePolicyUrl || greenwavePoliciesLoading) return
+    const generation = ++greenwavePolicyGenRef.current
+    setGreenwavePoliciesLoading(true)
+    setGreenwavePoliciesError(null)
+    setGreenwavePoliciesApplied(null)
+    try {
+      const params = new URLSearchParams()
+      const trimmedQuery = greenwavePolicyQuery.trim()
+      if (trimmedQuery) params.set('query', trimmedQuery)
+      params.set('policy_url', effectiveGreenwavePolicyUrl)
+      const data = await api.get<GreenwavePoliciesResponse>(
+        `/api/admin/greenwave/policies?${params.toString()}`,
+      )
+      if (generation !== greenwavePolicyGenRef.current) return
+      setGreenwavePolicies(data)
+    } catch (err) {
+      if (generation !== greenwavePolicyGenRef.current) return
+      const msg = err instanceof ApiError
+        ? extractApiDetail(err) ?? `Failed to fetch Greenwave policies (${err.status})`
+        : err instanceof Error
+          ? err.message
+          : 'Failed to fetch Greenwave policies'
+      setGreenwavePoliciesError(msg)
+      setGreenwavePolicies(null)
+    } finally {
+      if (generation === greenwavePolicyGenRef.current) {
+        setGreenwavePoliciesLoading(false)
+      }
+    }
+  }
+
+  async function handleApplyGreenwaveDefaults() {
+    if (suggestedGreenwaveEntries.length === 0 || state.saving) return
+    setGreenwavePoliciesError(null)
+    setGreenwavePoliciesApplied(null)
+    const updates = Object.fromEntries(
+      suggestedGreenwaveEntries.map(([key, value]) => [key, value.trim()]),
+    )
+    const errMsg = await saveSettings(updates, { keepEditor: editingGreenwavePolicyUrl })
+    if (errMsg) {
+      setGreenwavePoliciesError(errMsg)
+      return
+    }
+    const count = suggestedGreenwaveEntries.length
+    setGreenwavePoliciesApplied(`Applied ${count} suggested ${count === 1 ? 'default' : 'defaults'}.`)
+  }
 
   async function handleGreenwaveMethodChange(method: GreenwaveMethod) {
     // 'none' never tests (no credentials to test), and neither does an
@@ -2187,6 +2260,102 @@ export function ServerSettingsPage() {
                         placeholder="Not set — exporter disabled"
                         onSelect={(value) => void handleGreenwaveMethodChange(value as GreenwaveMethod)}
                       />
+                    )}
+                    {id === 'greenwave' && (!committedSearch || rows.some(r => r.key === 'greenwave_policy_url')) && (
+                      <div className="mb-3 space-y-2 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5">
+                        <div className="text-xs font-semibold text-text-secondary">
+                          Import defaults from Greenwave
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Input
+                            value={greenwavePolicyQuery}
+                            onChange={(e) => setGreenwavePolicyQuery(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && effectiveGreenwavePolicyUrl && !greenwavePoliciesLoading) {
+                                e.preventDefault()
+                                void handleFetchGreenwavePolicies()
+                              }
+                            }}
+                            placeholder="Project or policy filter (e.g. my-product, release)"
+                            aria-label="Project or policy filter"
+                            className="h-8 max-w-md flex-1 text-xs"
+                            disabled={greenwavePoliciesLoading || state.saving}
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 text-xs"
+                            disabled={!effectiveGreenwavePolicyUrl || greenwavePoliciesLoading || state.saving}
+                            onClick={() => void handleFetchGreenwavePolicies()}
+                          >
+                            {greenwavePoliciesLoading ? (
+                              <>
+                                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                                Fetching...
+                              </>
+                            ) : (
+                              'Fetch defaults'
+                            )}
+                          </Button>
+                        </div>
+                        {!effectiveGreenwavePolicyUrl && (
+                          <p className="text-xs text-text-tertiary">
+                            Set a Greenwave policy URL below to fetch suggested defaults.
+                          </p>
+                        )}
+                        {greenwavePoliciesError && (
+                          <p role="alert" className="flex items-center gap-1.5 text-xs text-signal-red">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            {greenwavePoliciesError}
+                          </p>
+                        )}
+                        {greenwavePolicies && (
+                          <div className="space-y-2 rounded border border-border-muted bg-surface-card px-2.5 py-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs text-text-secondary">
+                                Matched {greenwavePolicies.matched_policies}{' '}
+                                {greenwavePolicies.matched_policies === 1 ? 'policy' : 'policies'} ·{' '}
+                                {greenwavePolicies.testcases.length}{' '}
+                                {greenwavePolicies.testcases.length === 1 ? 'testcase' : 'testcases'}
+                              </span>
+                              {suggestedGreenwaveEntries.length > 0 && (
+                                <Button
+                                  size="sm"
+                                  className="h-7 text-xs"
+                                  disabled={state.saving || greenwavePoliciesLoading}
+                                  onClick={() => void handleApplyGreenwaveDefaults()}
+                                >
+                                  {state.saving ? (
+                                    <>
+                                      <Loader2 className="mr-1.5 h-3 w-3 animate-spin" />
+                                      Applying...
+                                    </>
+                                  ) : (
+                                    'Apply suggested defaults'
+                                  )}
+                                </Button>
+                              )}
+                            </div>
+                            {suggestedGreenwaveEntries.length > 0 && (
+                              <dl className="grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-2">
+                                {suggestedGreenwaveEntries.map(([key, val]) => (
+                                  <div key={key} className="min-w-0">
+                                    <dt className="text-xs text-text-secondary" title={key}>
+                                      {state.settings.find(s => s.key === key)?.label ?? key}
+                                    </dt>
+                                    <dd className="truncate font-mono text-text-primary" title={val}>
+                                      {val}
+                                    </dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            )}
+                          </div>
+                        )}
+                        {greenwavePoliciesApplied && (
+                          <p className="text-xs text-signal-green">{greenwavePoliciesApplied}</p>
+                        )}
+                      </div>
                     )}
                     {rows.length > 0 && (
                       <div className="divide-y divide-border-default">

@@ -146,7 +146,7 @@ function formPushButton(): HTMLButtonElement {
   return screen.getAllByRole('button', { name: 'Push to Greenwave' }).at(-1) as HTMLButtonElement
 }
 
-function fillAndApprove({
+function fillForm({
   subject = 'my-nvr-1.0',
   testcase = 'cnv-qe.test',
   productVersion = 'v4.23.0',
@@ -156,7 +156,6 @@ function fillAndApprove({
   fireEvent.change(screen.getByLabelText(/testcase/i), { target: { value: testcase } })
   fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: productVersion } })
   fireEvent.change(screen.getByLabelText(/waiver comment/i), { target: { value: comment } })
-  fireEvent.click(screen.getByRole('checkbox'))
 }
 
 beforeEach(() => {
@@ -218,17 +217,17 @@ describe('GreenwaveButton', () => {
     expect(postSpy).not.toHaveBeenCalled()
   })
 
-  it('blocks submit and shows an inline reason when required fields are blank (never listing waiver comment)', async () => {
+  it('blocks submit without rendering an approval checkbox and shows an inline reason when required fields are blank', async () => {
     renderButton()
     await openConfirmDialog()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
     expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
     expect(
       screen.getByText(
         'Optional — see the WaiverDB comment preview below; any text you enter is appended to it.',
       ),
     ).toBeDefined()
-
-    fireEvent.click(screen.getByRole('checkbox'))
 
     expect(formPushButton()).toHaveProperty('disabled', true)
     expect(
@@ -237,10 +236,12 @@ describe('GreenwaveButton', () => {
     expect(postSpy).not.toHaveBeenCalled()
   })
 
-  it('allows approving and pushing when optional waiver comment is empty and sends waiver_comment=', async () => {
+  it('enables push directly once required fields are filled even when optional waiver comment is empty and sends waiver_comment=', async () => {
     renderButton()
     await openConfirmDialog()
-    fillAndApprove({
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
+    fillForm({
       subject: 'my-package-1.0',
       testcase: 'cnv.tc.1',
       productVersion: 'rhel-9',
@@ -256,10 +257,10 @@ describe('GreenwaveButton', () => {
     })
   })
 
-  it('posts all 4 WaiverDB parameters when filled and approved', async () => {
+  it('posts all 4 WaiverDB parameters when filled', async () => {
     renderButton()
     await openConfirmDialog()
-    fillAndApprove({
+    fillForm({
       subject: 'my-package-1.0',
       testcase: 'cnv.tc.1',
       productVersion: 'rhel-9',
@@ -277,7 +278,7 @@ describe('GreenwaveButton', () => {
   it('renders waived count and waiver IDs on a successful push', async () => {
     renderButton()
     await openConfirmDialog()
-    fillAndApprove()
+    fillForm()
     fireEvent.click(formPushButton())
 
     await waitFor(() => {
@@ -292,7 +293,7 @@ describe('GreenwaveButton', () => {
     postSpy.mockResolvedValue({ success: true, message: 'No waivable failures', waived: 0 } as never)
     renderButton()
     await openConfirmDialog()
-    fillAndApprove()
+    fillForm()
     fireEvent.click(formPushButton())
 
     await waitFor(() => {
@@ -308,7 +309,7 @@ describe('GreenwaveButton', () => {
     )
     renderButton()
     await openConfirmDialog()
-    fillAndApprove()
+    fillForm()
     fireEvent.click(formPushButton())
 
     await waitFor(() => {

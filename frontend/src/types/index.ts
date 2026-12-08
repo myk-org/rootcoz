@@ -592,6 +592,7 @@ export interface ResultResponse {
       product_version: string
       waiver_comment: string
     }
+    greenwave_policy_configured?: boolean
     public_base_url?: string
   }
 }
@@ -621,6 +622,45 @@ export interface ExporterPushResult {
   errors?: string[]
   launch_id?: number | null
   details?: Record<string, unknown>
+}
+
+// -- Greenwave policies & suggestions -------------------------------
+
+/** Response of `GET /api/admin/greenwave/policies`. */
+export interface GreenwavePoliciesResponse {
+  policy_url: string
+  query: string
+  matched_policies: number
+  total_policies: number
+  subject_types: string[]
+  product_version_patterns: string[]
+  testcases: string[]
+  suggested_defaults: {
+    greenwave_subject_type: string
+    greenwave_default_subject_identifier: string
+    greenwave_default_product_version: string
+    greenwave_default_testcase: string
+  }
+}
+
+export interface GreenwaveSuggestionCandidate {
+  testcase: string
+  decision_context?: string
+  policy_id?: string
+  status: 'failed' | 'missing' | 'policy'
+  score: number
+}
+
+/** Response of `GET /api/results/{jobId}/greenwave-suggestions`. */
+export interface GreenwaveSuggestionsResponse {
+  configured: boolean
+  subject_type?: string
+  product_version?: string
+  subject_identifier?: string
+  recommended_testcase: string
+  decision_checked: boolean
+  candidates: GreenwaveSuggestionCandidate[]
+  error?: string
 }
 
 // -- Report Portal --------------------------------------------------

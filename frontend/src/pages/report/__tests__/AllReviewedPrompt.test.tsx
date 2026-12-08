@@ -1194,7 +1194,9 @@ describe('AllReviewedPrompt session reset', () => {
 
     // The dialog stays open (Greenwave still on offer) with the outcome shown.
     await waitFor(() => expect(screen.getByRole('status')).toBeDefined())
-    expect(screen.getByRole('checkbox')).toBeDefined()
+    expect(screen.getByText('Review the WaiverDB details below before pushing.')).toBeDefined()
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+    expect(screen.queryByRole('checkbox')).toBeNull()
 
     // Next session: the stale outcome must not survive — it would replace the
     // Yes/No buttons with a dead "… updated." line.
@@ -1238,7 +1240,7 @@ describe('AllReviewedPrompt greenwave section', () => {
     )
   }
 
-  it('offers the greenwave form with optional waiver comment and allows pushing with empty comment', async () => {
+  it('offers the greenwave form without an approval checkbox, shows review copy, and allows pushing directly with empty comment', async () => {
     mockPost.mockResolvedValueOnce({
       success: true,
       message: 'Waiver submitted',
@@ -1248,8 +1250,11 @@ describe('AllReviewedPrompt greenwave section', () => {
     renderWithExporters(GREENWAVE_ONLY)
     await waitFor(() => {
       expect(screen.getByText('Push the reviewed failures to Greenwave')).toBeDefined()
-      expect(screen.getByRole('checkbox')).toBeDefined()
+      expect(screen.getByText('Review the WaiverDB details below before pushing.')).toBeDefined()
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
     })
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
     // No event exporter to answer — the Close action is the only exit.
     expect(screen.queryByRole('button', { name: 'Yes' })).toBeNull()
 
@@ -1261,10 +1266,12 @@ describe('AllReviewedPrompt greenwave section', () => {
     ).toBeDefined()
 
     // Generic defaults pre-fill subject_identifier (test-job-1) and testcase (test-job);
-    // filling only product_version leaves waiver comment empty and allows pushing.
-    fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: 'rhel-9' } })
-    fireEvent.click(screen.getByRole('checkbox'))
+    // push is disabled until product_version is filled, then enables directly with empty comment.
     const pushBtn = screen.getByRole('button', { name: /push to greenwave/i })
+    expect(pushBtn).toHaveProperty('disabled', true)
+    expect(screen.getByText('Fill in product version to push.')).toBeDefined()
+
+    fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: 'rhel-9' } })
     expect(pushBtn).toHaveProperty('disabled', false)
     fireEvent.click(pushBtn)
 
@@ -1298,6 +1305,8 @@ describe('AllReviewedPrompt greenwave section', () => {
     )
     // Nothing to offer: no approval checkbox, no push form.
     expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
+    expect(screen.queryByText('Review the WaiverDB details below before pushing.')).toBeNull()
   })
 })
 
@@ -1338,7 +1347,7 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     )
   }
 
-  /** Fill the required WaiverDB fields (plus optional comment), approve, and push. */
+  /** Fill the required WaiverDB fields (plus optional comment) and push. */
   function pushToGreenwave() {
     fireEvent.change(screen.getByLabelText(/subject identifier/i), {
       target: { value: 'my-nvr-1.0' },
@@ -1352,7 +1361,6 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     fireEvent.change(screen.getByLabelText(/waiver comment/i), {
       target: { value: 'known flake' },
     })
-    fireEvent.click(screen.getByRole('checkbox'))
     fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
   }
 
@@ -1365,7 +1373,9 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     )
 
     const { rerender } = render(prompt('job-1'))
-    await waitFor(() => expect(screen.getByRole('checkbox')).toBeDefined())
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined(),
+    )
     pushToGreenwave()
 
     // Navigate while the push is still in flight. The next report's prompt
@@ -1377,13 +1387,16 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
         new CustomEvent('rootcoz:review-changed', { detail: { jobId: 'job-2' } }),
       )
     })
-    await waitFor(() => expect(screen.getByRole('checkbox')).toBeDefined())
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined(),
+    )
 
     await act(async () => {
       settle({ success: true, message: 'pushed', pushed: 2, waived: 2, skipped: 0 })
     })
 
-    expect(screen.getByRole('checkbox')).toBeDefined()
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+    expect(screen.queryByRole('checkbox')).toBeNull()
     expect(screen.queryByText(/Greenwave push completed/)).toBeNull()
   })
 
@@ -1396,7 +1409,9 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     )
 
     render(prompt('job-1'))
-    await waitFor(() => expect(screen.getByRole('checkbox')).toBeDefined())
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined(),
+    )
     pushToGreenwave()
 
     // Dismiss the prompt while the push is in flight, then start a new
@@ -1407,14 +1422,17 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
         new CustomEvent('rootcoz:review-changed', { detail: { jobId: 'job-1' } }),
       )
     })
-    await waitFor(() => expect(screen.getByRole('checkbox')).toBeDefined())
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined(),
+    )
 
     await act(async () => {
       settle({ success: true, message: 'pushed', pushed: 2, waived: 2, skipped: 0 })
     })
 
     // The live session's form must survive: it was never pushed.
-    expect(screen.getByRole('checkbox')).toBeDefined()
+    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+    expect(screen.queryByRole('checkbox')).toBeNull()
     expect(screen.queryByText(/Greenwave push completed/)).toBeNull()
   })
 })
@@ -1455,7 +1473,9 @@ describe('AllReviewedPrompt keeps the greenwave offer after an event push', () =
     await waitFor(() => {
       expect(screen.getByRole('status')).toBeDefined()
       // The Greenwave offer survives the Report Portal answer.
-      expect(screen.getByRole('checkbox')).toBeDefined()
+      expect(screen.getByText('Review the WaiverDB details below before pushing.')).toBeDefined()
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+      expect(screen.queryByRole('checkbox')).toBeNull()
       expect(screen.getByText('Push the reviewed failures to Greenwave')).toBeDefined()
     })
   })

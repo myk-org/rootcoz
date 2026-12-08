@@ -129,9 +129,11 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 #:   reach a gating system (e.g. actor usernames, job/scope names).
 #: * :func:`sanitize_gating_identifier` — normalizes an optional gating
 #:   identifier and strips embedded URL userinfo, returning ``None`` when blank.
-#: * :func:`sanitize_gating_free_text` — collapses whitespace/newlines, strips
-#:   ANSI plus invisible/bidi chars, and strips embedded URL userinfo for
-#:   free-text gating fields (WaiverDB comments), returning ``None`` when blank.
+#: * :func:`sanitize_gating_free_text` — preserves intentional ``\n`` line
+#:   breaks (normalizing ``\r\n``/``\r``, collapsing horizontal whitespace per
+#:   line, and capping blank runs at one paragraph break), strips ANSI plus
+#:   invisible/bidi chars, and strips embedded URL userinfo for free-text
+#:   gating fields (WaiverDB comments), returning ``None`` when blank.
 #: * ``rootcoz.url_utils.strip_nonprintable`` — keeps only printable code
 #:   points (ordinary spaces are printable and kept; tabs, newlines and other
 #:   non-printables are dropped): a one-line display value, not free text.
@@ -185,8 +187,9 @@ def strip_gating_text(value: str) -> str:
     characters are removed.
 
     For free-text gating fields (WaiverDB comments), use
-    :func:`sanitize_gating_free_text` instead so line breaks and whitespace
-    runs collapse cleanly to single spaces.
+    :func:`sanitize_gating_free_text` instead so intentional ``\\n`` line
+    breaks are preserved while horizontal whitespace, excess blank lines,
+    ANSI sequences, invisible/bidi characters, and URL userinfo are cleaned.
 
     ``strip_invisible_chars`` already covers ASCII ``Cc``/DEL (every ASCII
     control char categorises as ``Cc``) plus ``Cf``/``Cs``/``Co``/``Cn``, so it
@@ -197,18 +200,43 @@ def strip_gating_text(value: str) -> str:
     return strip_invisible_chars(_ANSI_SEQUENCE_RE.sub("", value))
 
 
-def normalize_gating_free_text(value: str | None) -> str | None:
-    """Normalize optional free-form gating text, returning ``None`` when blank.
+#: Non-CR/LF ``Cc`` whitespace characters (HT, VT, FF, NEL) that
+#: :func:`strip_invisible_chars` would otherwise drop instead of collapsing to spaces.
+_GATING_CC_WHITESPACE_RE = re.compile(r"[\t\x0b\x0c\x85]+")
 
-    Collapses line breaks and runs of whitespace into single ASCII spaces
-    (so multi-line analysis details or pasted waiver comments never glue
-    words together across newlines), strips ANSI sequences and
-    non-printable characters, and removes Unicode invisible/bidi
-    characters (``Cc``/``Cf``/``Cs``/``Co``/``Cn``).
+
+def normalize_gating_free_text(value: str | None) -> str | None:
+    """Normalize optional multi-line free-form gating text, or ``None`` when blank.
+
+    Preserves intentional ``\\n`` line breaks (WaiverDB supports multi-line
+    comments): strips ANSI CSI/OSC sequences once on the full input, normalizes
+    ``\\r\\n`` and ``\\r`` to ``\\n``, strips ASCII/Unicode invisible/bidi
+    characters (``Cc``/``Cf``/``Cs``/``Co``/``Cn``) per line via
+    :func:`strip_invisible_chars`, collapses horizontal whitespace runs to a
+    single ASCII space and trims each line, drops leading/trailing empty lines,
+    collapses 2+ consecutive empty lines to at most one blank paragraph break
+    (``\\n\\n``), and rejoins with ``"\\n"``.
     """
     if not value:
         return None
-    return strip_gating_text(single_line_diagnostic(value)) or None
+    # Strip ANSI CSI/OSC sequences before splitting so an OSC sequence spanning
+    # a newline cannot leave printable residue on either line.
+    cleaned_text = _ANSI_SEQUENCE_RE.sub("", value)
+    normalized_lines: list[str] = []
+    for raw_line in cleaned_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        # Replace non-CR/LF Cc whitespace (HT, VT, FF, NEL) before
+        # strip_invisible_chars so they collapse to spaces instead of gluing
+        # words (ANSI sequences were already stripped once above).
+        cleaned_line = " ".join(
+            strip_invisible_chars(_GATING_CC_WHITESPACE_RE.sub(" ", raw_line)).split()
+        )
+        if cleaned_line:
+            normalized_lines.append(cleaned_line)
+        elif normalized_lines and normalized_lines[-1] != "":
+            normalized_lines.append("")
+    if normalized_lines and normalized_lines[-1] == "":
+        normalized_lines.pop()
+    return "\n".join(normalized_lines) or None
 
 
 def normalize_identifier(value: str | None) -> str | None:
@@ -230,6 +258,14 @@ def sanitize_gating_identifier(value: str | None) -> str | None:
 
 
 def sanitize_gating_free_text(value: str | None) -> str | None:
-    """Normalize gating free text, then strip any embedded URL userinfo."""
+    """Normalize multi-line gating free text and strip embedded URL userinfo.
+
+    Preserves intentional ``\\n`` line breaks via
+    :func:`normalize_gating_free_text`, strips userinfo from embedded
+    ``http(s)://`` and ``git://`` URLs, and re-normalizes so any whitespace
+    or blank-line artifacts are cleaned before reaching WaiverDB.
+    """
     normalized = normalize_gating_free_text(value)
-    return strip_url_userinfo_in_text(normalized) if normalized else None
+    if not normalized:
+        return None
+    return normalize_gating_free_text(strip_url_userinfo_in_text(normalized))

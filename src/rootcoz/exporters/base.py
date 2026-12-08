@@ -83,8 +83,9 @@ class ExportContext:
             matched ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``,
             or ``<job_name>`` (HTTP 422 if empty); explicit ``""`` fails
             validation (HTTP 422).
-        waiver_comment: Optional extra human note appended to the base
-            RootCoz WaiverDB comment. ``None`` resolves from
+        waiver_comment: Optional extra human note appended on a new line below
+            the 3-line base RootCoz WaiverDB comment (preserves intentional
+            ``\\n`` line breaks). ``None`` resolves from
             ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` if configured and resolved
             (otherwise omitted); explicit ``""`` suppresses the template and
             sends only the base comment (never raises HTTP 422).
