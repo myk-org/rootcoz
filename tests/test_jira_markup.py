@@ -806,6 +806,96 @@ class TestInlinesAndSecurity:
         ipv6_wiki = text_to_jira_wiki(ipv6_md)
         assert ipv6_wiki == "[host|https://[::1]/d?f%5B0%5D=a%7Cb]"
 
+    def test_escaped_credentialed_bracketed_url_strips_userinfo(self) -> None:
+        # The `\[` before the bracketed URL stays literal, but the URL behind it
+        # still goes through userinfo stripping before it becomes a link.
+        md = r"\[https://user:secret@example.com/path]"  # pragma: allowlist secret
+        wiki = text_to_jira_wiki(md)
+        assert "user:secret" not in wiki
+        assert "secret" not in wiki
+        assert wiki == r"\[https://example.com/path|https://example.com/path]"
+
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        adf_str = str(adf)
+        assert "user:secret" not in adf_str
+        assert "secret" not in adf_str
+        assert _adf_text_nodes(adf) == [
+            {"type": "text", "text": "\\"},
+            {
+                "type": "text",
+                "text": "https://example.com/path",
+                "marks": [
+                    {"type": "link", "attrs": {"href": "https://example.com/path"}}
+                ],
+            },
+        ]
+
+    def test_roundtrip_wiki_link_label_with_backslash_before_pipe(self) -> None:
+        # A label containing `\|` is escaped to `\\|` on the way out, so the
+        # wiki output re-parses as one link; the Markdown form round-trips
+        # through the exact same node.
+        for md in (
+            r"[a\|b](https://example.com)",
+            r"[a\\|b|https://example.com]",
+        ):
+            wiki = text_to_jira_wiki(md)
+            assert wiki == r"[a\\|b|https://example.com]"
+            adf = text_to_adf(md)
+            _assert_valid_adf(adf)
+            assert _adf_text_nodes(adf) == [
+                {
+                    "type": "text",
+                    "text": r"a\|b",
+                    "marks": [
+                        {"type": "link", "attrs": {"href": "https://example.com"}}
+                    ],
+                }
+            ]
+
+    def test_paired_backslashes_and_url_labeled_wiki_links(self) -> None:
+        # Even backslash counts before `[` stay literal text while the link
+        # behind them still resolves; an escaped bracket before a URL-labeled
+        # link keeps wiki_text precedence over bare_url.
+        md = r"\\[label|https://example.com]"
+        wiki = text_to_jira_wiki(md)
+        assert wiki == r"\\[label|https://example.com]"
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert _adf_text_nodes(adf) == [
+            {"type": "text", "text": r"\\"},
+            {
+                "type": "text",
+                "text": "label",
+                "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
+            },
+        ]
+
+        table_md = (
+            "| H1 | H2 |\n| --- | --- |\n" + r"| \\[label|https://example.com] | ok |"
+        )
+        assert r"\\[label|https://example.com]" in text_to_jira_wiki(table_md)
+        table_adf = text_to_adf(table_md)
+        _assert_valid_adf(table_adf)
+        assert {
+            "type": "text",
+            "text": "label",
+            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
+        } in _adf_text_nodes(table_adf)
+
+        url_md = r"\[https://label.example/path|https://dest.example]"
+        assert text_to_jira_wiki(url_md) == url_md
+        url_adf = text_to_adf(url_md)
+        _assert_valid_adf(url_adf)
+        assert _adf_text_nodes(url_adf) == [
+            {"type": "text", "text": "\\"},
+            {
+                "type": "text",
+                "text": "https://label.example/path",
+                "marks": [{"type": "link", "attrs": {"href": "https://dest.example"}}],
+            },
+        ]
+
     def test_unsafe_links_degrade_to_plain_text(self) -> None:
         for md in (
             "[click](javascript:alert(1))",
@@ -888,6 +978,11 @@ class TestAdversarialPerformance:
             "**a " * 5000,
             "[a" * 5000,
             "[a](http://x" * 2000,
+            r"\[" * 5000,
+            r"\\[" * 5000,
+            r"\\\[" * 5000,
+            r"[\[" * 5000,
+            r"\[" * 5000 + "|unclosed",
             "> " * 100 + "deep",
             "\n".join(f"{'  ' * i}- item" for i in range(1000)),
         ],
@@ -895,11 +990,13 @@ class TestAdversarialPerformance:
     def test_adversarial_inputs_complete_quickly_without_recursion_error(
         self, payload: str
     ) -> None:
-        t0 = time.monotonic()
+        t0 = time.process_time()
         wiki = text_to_jira_wiki(payload)
         adf = text_to_adf(payload)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.5, f"Too slow ({elapsed:.3f}s) for adversarial payload"
+        elapsed = time.process_time() - t0
+        assert elapsed < 0.5, (
+            f"Too slow ({elapsed:.3f}s CPU time) for adversarial payload"
+        )
         assert isinstance(wiki, str)
         _assert_valid_adf(adf)
 
@@ -915,11 +1012,13 @@ class TestAdversarialPerformance:
     )
     def test_adversarial_table_rows_stay_linear(self, row: str) -> None:
         md = f"| Col1 | Col2 |\n| --- | --- |\n{row}"
-        t0 = time.monotonic()
+        t0 = time.process_time()
         wiki = text_to_jira_wiki(md)
         adf = text_to_adf(md)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.5, f"Too slow ({elapsed:.3f}s) for adversarial table row"
+        elapsed = time.process_time() - t0
+        assert elapsed < 0.5, (
+            f"Too slow ({elapsed:.3f}s CPU time) for adversarial table row"
+        )
         assert isinstance(wiki, str)
         _assert_valid_adf(adf)
         assert adf["content"][0]["type"] == "table"
