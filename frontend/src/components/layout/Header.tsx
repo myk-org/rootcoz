@@ -69,7 +69,7 @@ export function Header({
             <Tooltip>
               <TooltipTrigger asChild>
                 <a
-                  href="https://myk-org.github.io/rootcoz/"
+                  href="/guide/"
                   target="_blank"
                   rel="noopener noreferrer"
                   className={TEXT_BUTTON_CLASS}

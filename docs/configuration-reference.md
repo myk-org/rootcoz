@@ -566,6 +566,7 @@ These are read straight from the process environment and have no `Settings` fiel
 | `CLOUDSDK_CONFIG` | unset | gcloud config directory for the Vertex credential mount (`/gcloud-credentials` in the chart) |
 | `PI_SIDECAR_AGENT_DIR` | unset | Sidecar agent dir for custom providers and settings (see below) |
 | `ROOTCOZ_BUILD_COMMIT`, `ROOTCOZ_BUILD_REF`, `ROOTCOZ_BUILD_BUILT_AT` | empty | Which build this image is — see [Build identity](#build-identity) |
+| `ROOTCOZ_DOCS_SITE_DIR` | `/usr/share/rootcoz/docs-site` | Override directory for the built static documentation site served **publicly without authentication** at `/guide/`. If unset or not an existing directory, falls back to `/usr/share/rootcoz/docs-site`; when neither exists (such as local dev from source), `/guide/` and `/guide/index.html` redirect (`302`) to `https://myk-org.github.io/rootcoz/` and other doc subpaths return `404` |
 
 #### Build identity
 
