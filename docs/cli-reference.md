@@ -89,11 +89,12 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | Option | Purpose |
 | --- | --- |
 | `--source` | `jenkins` (default), `file`, `prow`, or `raw`. |
-| `--job-name`, `-j` | Job name, and the value exported as the `job_name` tag on Datadog events and metrics (`--name` sets only the dashboard display name). Required for `jenkins` and `prow`; optional override for `file` and `raw` (`file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`; `raw` falls back to `--name` or `raw-analysis-<id>` when omitted). |
-| `--build-number`, `-b` | Build number, or Prow build ID as a numeric string. Required for `jenkins` and `prow`. `file` and `raw` have no CI build number, so they export `build_number:0`. |
+| `--job-name`, `-j` | Stable pipeline job name used for history, auto-review, metadata, and the `job_name` tag on Datadog events and metrics (kept separate from the `--name` UI display name). Required for `jenkins` and `prow`; optional override for `file` and `raw` (`file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`; `raw` falls back to `--name` or `raw-analysis-<id>` when omitted). |
+| `--build-number`, `-b` | Build number (positive integer for `jenkins`, `file`, or `raw`), or Prow build ID as a numeric string. Required for `jenkins` and `prow`; optional for `file` and `raw` (defaults to `0` when omitted). |
+| `--build-url`, `--ci-build-url` | Optional CI build URL (`http://` or `https://`, up to 2,048 characters; credentials, query strings, and fragments stripped) for `file` and `raw` uploads. Shown as the CI build link in RootCoz and in Datadog events. |
 | `--file`, `-f` | Path to a JUnit XML file. Required for `file`. |
 | `--prow-url`, `--gcs-bucket`, `--gcs-prefix` | Prow Deck URL, artifact bucket, and object prefix. `PROW_URL` and `GCS_BUCKET` also come from the environment. |
-| `--name`, `-n` | Display name on the dashboard. |
+| `--name`, `-n` | Human-readable display name shown in the UI (kept separate from `--job-name`). |
 | `--provider`, `--model` | Exact provider ID and model to use. |
 | `--jira` / `--no-jira` | Enable or disable Jira integration for this run. |
 | `--jenkins-url`, `--jenkins-user`, `--jenkins-password` | Jenkins credentials. `JENKINS_URL`, `JENKINS_USER`, `JENKINS_PASSWORD`. |
@@ -112,7 +113,7 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--wait` / `--no-wait`, `--poll-interval`, `--max-wait` | Wait for a still-running Jenkins build. |
 | `--max-concurrent` | Cap concurrent AI calls. `0` keeps the config or server default. |
 | `--failures`, `--passed-tests`, `--skipped-tests` | JSON arrays of raw test entries. Accepted only with `--source raw`; any other source rejects them with a validation error. `--source raw` requires at least one of the three. |
-| `--tag` | Categorization tag. Repeatable. RootCoz-only — not forwarded to external exporters such as Datadog; use `--team`, `--tier`, and `--version` for job metadata that is exported. |
+| `--tag` | Categorization tag. Repeatable. User-provided tags are also sanitized and forwarded to Datadog events (`KEY=VALUE` becomes `key:value`; reserved taxonomy keys such as `job_name`, `build_number`, `team`, `tier`, `version`, `tfa.*`, and `rootcoz.*` are skipped). Use `--team`, `--tier`, and `--version` for structured metadata dimensions exported on both events and `rootcoz.jobs.by_metadata`. |
 | `--label`, `-l` | Job metadata label merged on analyze. Repeatable, and distinct from `--tag`. RootCoz-only filtering field, not forwarded to external exporters such as Datadog. |
 | `--team` | Owning team for `job_metadata.team` (≤ 64 chars). Precedence: request → `metadata-rules.yaml` → empty; never overwrites an existing non-NULL stored value. |
 | `--tier` | Service tier for `job_metadata.tier` (≤ 32 chars). Same precedence as `--team`. |

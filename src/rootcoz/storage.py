@@ -8270,6 +8270,9 @@ def _parse_dashboard_row(
         )
     if result_data:
         entry["job_name"] = result_data.get("job_name", "")
+        display_name = result_data.get("display_name") or ""
+        if display_name:
+            entry["display_name"] = display_name
         if "build_number" in result_data:
             entry["build_number"] = result_data["build_number"]
         if result_data.get("build_id"):

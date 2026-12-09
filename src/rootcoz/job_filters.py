@@ -1071,10 +1071,11 @@ def compile_job_filter_sql(
 
     if filters.search:
         conditions.append(
-            f"({results_alias}.job_id LIKE ? OR {results_alias}.job_name LIKE ?)"
+            f"({results_alias}.job_id LIKE ? OR {results_alias}.job_name LIKE ? "
+            f"OR {results_alias}.display_name LIKE ?)"
         )
         like_param = f"%{filters.search}%"
-        params.extend([like_param, like_param])
+        params.extend([like_param, like_param, like_param])
 
     status_clause, status_params = build_status_predicate(
         effective_statuses, results_alias=results_alias

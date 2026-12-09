@@ -11801,6 +11801,125 @@ class TestTagFacetsCLI:
         assert res.exit_code == 0, res.output
         mock_client.admin_reset_tag_facets.assert_called_once()
 
+    @pytest.mark.parametrize("url_flag", ["--build-url", "--ci-build-url"])
+    def test_submit_file_forwards_build_number_and_build_url(
+        self, mock_client, tmp_path, url_flag
+    ):
+        xml_file = tmp_path / "junit.xml"
+        xml_file.write_text("<testsuite name='s'/>", encoding="utf-8")
+        mock_client.submit_file.return_value = {"job_id": "j-1", "status": "queued"}
+
+        res = runner.invoke(
+            app,
+            [
+                "submit",
+                "--source",
+                "file",
+                "--file",
+                str(xml_file),
+                "--name",
+                "suite-8.3.3-ga-direct",
+                "--job-name",
+                "suite",
+                "--build-number",
+                "310",
+                url_flag,
+                "https://u:p@ci.example.com/job/suite/310/",  # pragma: allowlist secret
+                "--tag",
+                "REPOSITORY=ga",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        mock_client.submit_file.assert_called_once()
+        kwargs = mock_client.submit_file.call_args.kwargs
+        assert kwargs["name"] == "suite-8.3.3-ga-direct"
+        assert kwargs["job_name"] == "suite"
+        assert kwargs["build_number"] == 310
+        assert kwargs["build_url"] == "https://ci.example.com/job/suite/310/"
+        assert kwargs["tags"] == ["REPOSITORY=ga"]
+
+    def test_analyze_raw_forwards_build_number_and_build_url(self, mock_client):
+        mock_client.analyze.return_value = {"job_id": "j-2", "status": "queued"}
+        res = runner.invoke(
+            app,
+            [
+                "analyze",
+                "--source",
+                "raw",
+                "--failures",
+                '[{"test_name":"t1","error_message":"boom"}]',
+                "--name",
+                "raw-8.3.3",
+                "--job-name",
+                "raw-suite",
+                "--build-number",
+                "42",
+                "--ci-build-url",
+                "https://ci.example.com/job/raw-suite/42/",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        kwargs = mock_client.analyze.call_args.kwargs
+        assert kwargs["type"] == "raw"
+        assert kwargs["name"] == "raw-8.3.3"
+        assert kwargs["job_name"] == "raw-suite"
+        assert kwargs["build_number"] == 42
+        assert kwargs["build_url"] == "https://ci.example.com/job/raw-suite/42/"
+
+    def test_file_raw_rejects_invalid_build_number_and_build_url(
+        self, mock_client, tmp_path
+    ):
+        xml_file = tmp_path / "junit.xml"
+        xml_file.write_text("<testsuite/>", encoding="utf-8")
+
+        for bad_num in ("0", "-3", "abc", str(2**53)):
+            res = runner.invoke(
+                app,
+                [
+                    "submit",
+                    "--source",
+                    "file",
+                    "--file",
+                    str(xml_file),
+                    "--build-number",
+                    bad_num,
+                ],
+            )
+            assert res.exit_code == 1
+            mock_client.submit_file.assert_not_called()
+
+        res_url = runner.invoke(
+            app,
+            [
+                "submit",
+                "--source",
+                "file",
+                "--file",
+                str(xml_file),
+                "--build-url",
+                "javascript:alert(1)",
+            ],
+        )
+        assert res_url.exit_code == 1
+        mock_client.submit_file.assert_not_called()
+
+        res_jenkins = runner.invoke(
+            app,
+            [
+                "submit",
+                "--source",
+                "jenkins",
+                "--job-name",
+                "j1",
+                "--build-number",
+                "5",
+                "--build-url",
+                "https://ci.example.com/job/j1/5/",
+            ],
+        )
+        assert res_jenkins.exit_code == 1
+        mock_client.submit.assert_not_called()
+
 
 class TestAdminSupportChatCLI:
     def test_support_chat_config_and_init(self, mock_client):

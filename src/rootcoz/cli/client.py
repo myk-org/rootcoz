@@ -1150,8 +1150,9 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        build_url: str = "",
     ) -> None:
-        """Attach optional display/metadata fields to an analyze/submit payload."""
+        """Attach optional display/metadata/build fields to an analyze/submit payload."""
         if name:
             body["name"] = name
         if tags:
@@ -1164,11 +1165,31 @@ class RootCozClient:
             body["tier"] = tier
         if version:
             body["version"] = version
+        if build_url:
+            body["build_url"] = build_url
+
+    @staticmethod
+    def _validate_positive_build_number(
+        build_number: int | None, *, required_for: str = ""
+    ) -> int | None:
+        """Validate a positive JS/SQLite-safe build number."""
+        from rootcoz.config import MAX_SAFE_BUILD_NUMBER
+
+        if build_number is None:
+            if required_for:
+                raise ValueError(f"build_number must be positive for {required_for}")
+            return None
+        if isinstance(build_number, bool) or build_number <= 0:
+            suffix = f" for {required_for}" if required_for else ""
+            raise ValueError(f"build_number must be positive{suffix}")
+        if build_number > MAX_SAFE_BUILD_NUMBER:
+            raise ValueError(f"build_number must be at most {MAX_SAFE_BUILD_NUMBER}")
+        return build_number
 
     def analyze(
         self,
         job_name: str | None = None,
-        build_number: int = 0,
+        build_number: int | None = None,
         *,
         name: str = "",
         tags: list[str] | None = None,
@@ -1176,6 +1197,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        build_url: str = "",
         endpoint: str = "/analyze",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1187,7 +1209,8 @@ class RootCozClient:
         Args:
             job_name: Jenkins job name (required when type=jenkins) or optional
                 explicit job name (when type=raw).
-            build_number: Jenkins build number (when type=jenkins).
+            build_number: Jenkins build number (required when type=jenkins) or
+                optional positive build number (when type=raw).
             name: Display name for this analysis on the dashboard.
             tags: Optional list of tags for categorization.
             labels: Optional job-side labels to merge into
@@ -1195,6 +1218,7 @@ class RootCozClient:
             team: Optional owning team for ``job_metadata.team``.
             tier: Optional service tier for ``job_metadata.tier``.
             version: Optional version label for ``job_metadata.version``.
+            build_url: Optional CI build URL (for type=raw).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields (type, prow_job_name, build_id, etc.).
 
@@ -1206,9 +1230,11 @@ class RootCozClient:
         if body["type"] == "jenkins":
             if not job_name:
                 raise ValueError("job_name is required for Jenkins analysis")
-            if build_number <= 0:
-                raise ValueError("build_number must be positive for Jenkins analysis")
-            body["build_number"] = build_number
+            body["build_number"] = self._validate_positive_build_number(
+                build_number, required_for="Jenkins analysis"
+            )
+        elif body["type"] == "raw" and build_number is not None:
+            body["build_number"] = self._validate_positive_build_number(build_number)
         if job_name is not None and body["type"] in ("jenkins", "raw"):
             body["job_name"] = job_name
         self._apply_optional_analysis_fields(
@@ -1219,6 +1245,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            build_url=build_url,
         )
         return self._request(
             "POST",
@@ -1230,7 +1257,7 @@ class RootCozClient:
     def submit(
         self,
         job_name: str | None = None,
-        build_number: int = 0,
+        build_number: int | None = None,
         *,
         name: str = "",
         tags: list[str] | None = None,
@@ -1238,6 +1265,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        build_url: str = "",
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue CI ingest without AI. POST /submit"""
@@ -1250,6 +1278,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            build_url=build_url,
             endpoint="/submit",
             **kwargs,
         )
@@ -1260,6 +1289,8 @@ class RootCozClient:
         *,
         name: str = "",
         job_name: str = "",
+        build_number: int | None = None,
+        build_url: str = "",
         tags: list[str] | None = None,
         labels: list[str] | None = None,
         team: str = "",
@@ -1274,6 +1305,8 @@ class RootCozClient:
             raw_xml: JUnit XML content as a string.
             name: Display name for this analysis on the dashboard.
             job_name: Optional explicit job name (overrides JUnit ``<testsuite name>``).
+            build_number: Optional positive CI build number.
+            build_url: Optional CI build URL (http/https).
             tags: Optional list of tags for categorization.
             labels: Optional job-side labels to merge into
                 ``job_metadata.labels``.
@@ -1291,6 +1324,8 @@ class RootCozClient:
         body["raw_xml"] = raw_xml
         if job_name:
             body["job_name"] = job_name
+        if build_number is not None:
+            body["build_number"] = self._validate_positive_build_number(build_number)
         self._apply_optional_analysis_fields(
             body,
             name=name,
@@ -1299,6 +1334,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            build_url=build_url,
         )
         return self._request(
             "POST",
@@ -1313,6 +1349,8 @@ class RootCozClient:
         *,
         name: str = "",
         job_name: str = "",
+        build_number: int | None = None,
+        build_url: str = "",
         tags: list[str] | None = None,
         labels: list[str] | None = None,
         team: str = "",
@@ -1325,6 +1363,8 @@ class RootCozClient:
             raw_xml,
             name=name,
             job_name=job_name,
+            build_number=build_number,
+            build_url=build_url,
             tags=tags,
             labels=labels,
             team=team,

@@ -88,7 +88,12 @@ from rootcoz.storage import (
     PATTERN_CLASSIFICATIONS,
     PRIMARY_CLASSIFICATIONS,
 )
-from rootcoz.url_utils import sanitize_http_href, strip_url_userinfo_in_text
+from rootcoz.url_utils import (
+    MAX_BUILD_URL_LENGTH,
+    sanitize_http_href,
+    strip_url_credentials_in_text,
+    strip_url_userinfo_in_text,
+)
 
 logger = get_child_logger(__name__)
 
@@ -207,6 +212,35 @@ _SCOPE_CONSOLE = "console"
 # minus. Every other character (spaces, most punctuation) is replaced
 # with an underscore.
 _TAG_INVALID_CHARS = re.compile(r"[^A-Za-z0-9_.:-]")
+
+#: Datadog caps individual tags at 200 characters.
+_TAG_MAX_LENGTH = 200
+
+#: Datadog v2 Events API enforces at most 100 tags per event.
+_MAX_EVENT_TAGS = 100
+
+#: Tag key characters (no colons inside the key itself).
+_TAG_KEY_INVALID_CHARS = re.compile(r"[^a-z0-9_.-]")
+
+#: Matches an HTTP(S) or Git scheme anywhere in a user tag.
+_TAG_URL_SCHEME_RE = re.compile(r"(?:https?|git)://", re.IGNORECASE)
+
+#: Structured tag keys owned by RootCoz; user ``--tag`` entries must not
+#: spoof or shadow them.
+_RESERVED_USER_TAG_KEYS: frozenset[str] = frozenset(
+    {
+        "service",
+        "env",
+        "job_name",
+        "build_number",
+        "child_job_name",
+        "child_build_number",
+        "pushed_by",
+        "reviewed_by",
+        *JOB_METADATA_DIMENSIONS,
+    }
+)
+_RESERVED_USER_TAG_PREFIXES: tuple[str, ...] = ("tfa.", "rootcoz.")
 
 # Markdown control syntax that can inject links, autolinks, code spans, or
 # bypass escaping in Datadog ``%%%`` Markdown event blocks.
@@ -565,6 +599,109 @@ def sanitize_tag_value(value: str) -> str:
     return sanitized or "unknown"
 
 
+def _starts_with_ascii_letter(value: str) -> bool:
+    """Return True when *value* begins with a lowercase ASCII letter."""
+    return bool(value) and "a" <= value[0] <= "z"
+
+
+def _is_reserved_user_tag(name: str) -> bool:
+    """Return True when *name* collides with RootCoz's structured tag taxonomy."""
+    return name in _RESERVED_USER_TAG_KEYS or name.startswith(
+        _RESERVED_USER_TAG_PREFIXES
+    )
+
+
+def _strip_tag_url_credentials(text: str) -> str:
+    """Strip credentials from any URL in a user tag, even across spaces or quotes.
+
+    ``strip_url_credentials_in_text`` stops at whitespace and quotes, which
+    would leave trailing query tokens or spaced userinfo intact in a pasted URL.
+    Here we first run that pass, then fail closed on any remaining scheme by
+    dropping everything from the first ``?`` or ``#`` onward and stripping any
+    ``userinfo@`` prefix inside the authority regardless of spaces/quotes.
+    """
+    cleaned = strip_url_credentials_in_text(text)
+    match = _TAG_URL_SCHEME_RE.search(cleaned)
+    if not match:
+        return cleaned
+    prefix = cleaned[: match.end()]
+    rest = cleaned[match.end() :]
+    for sep in ("?", "#"):
+        idx = rest.find(sep)
+        if idx != -1:
+            rest = rest[:idx]
+    slash_idx = rest.find("/")
+    if slash_idx == -1:
+        authority, path = rest, ""
+    else:
+        authority, path = rest[:slash_idx], rest[slash_idx:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[-1]
+    return prefix + authority + path
+
+
+def sanitize_user_tag(raw: str) -> str | None:
+    """Sanitize a user-provided job tag for Datadog events.
+
+    Accepts ``key=value``, ``key:value``, or bare ``tag`` strings:
+    - Strips embedded URL credentials (userinfo, query, fragment) first,
+      including across whitespace or quotes in pasted URLs.
+    - Converts ``key=value`` (the common ``--tag KEY=VALUE`` form) to
+      Datadog's ``key:value`` facet syntax.
+    - Lowercases and replaces disallowed characters with underscores.
+    - Ensures tags start with an ASCII letter, never end with a colon,
+      and never exceed 200 characters.
+    - Drops keys or bare tags that collide with RootCoz's structured taxonomy
+      (``job_name``, ``build_number``, ``team``/``tier``/``version``,
+      ``service``, ``env``, ``pushed_by``, ``reviewed_by``, ``tfa.*``,
+      ``rootcoz.*``).
+    - Returns ``None`` when the input cannot form a valid Datadog tag.
+    """
+    if not isinstance(raw, str):
+        return None
+    cleaned = _strip_tag_url_credentials(raw).strip()
+    if not cleaned:
+        return None
+
+    eq_idx = cleaned.find("=")
+    colon_idx = cleaned.find(":")
+    if eq_idx != -1 and (colon_idx == -1 or eq_idx < colon_idx):
+        raw_key, raw_val = cleaned[:eq_idx], cleaned[eq_idx + 1 :]
+        has_pair = True
+    elif colon_idx != -1:
+        raw_key, raw_val = cleaned[:colon_idx], cleaned[colon_idx + 1 :]
+        has_pair = True
+    else:
+        raw_key, raw_val = cleaned, ""
+        has_pair = False
+
+    if has_pair:
+        key = _TAG_KEY_INVALID_CHARS.sub("_", raw_key.lower()).strip("_")
+        if not key or _is_reserved_user_tag(key):
+            return None
+        if not _starts_with_ascii_letter(key):
+            key = f"t_{key}"
+        val = _TAG_INVALID_CHARS.sub("_", raw_val.lower()).strip("_").rstrip(":")
+        if not val:
+            return None
+        if len(key) >= _TAG_MAX_LENGTH - 1:
+            return None
+        tag = f"{key}:{val}"[:_TAG_MAX_LENGTH].rstrip(":_")
+        if ":" not in tag or not tag.split(":", 1)[1]:
+            return None
+        return tag
+
+    bare = _TAG_KEY_INVALID_CHARS.sub("_", raw_key.lower()).strip("_")
+    if not bare or _is_reserved_user_tag(bare):
+        return None
+    if not _starts_with_ascii_letter(bare):
+        bare = f"tag:{bare}"
+    bare = bare[:_TAG_MAX_LENGTH].rstrip(":_")
+    if ":" in bare and not bare.split(":", 1)[1]:
+        return None
+    return bare or None
+
+
 def _tag_label(value: str) -> str:
     """Render a classification value as a Datadog tag value.
 
@@ -883,6 +1020,25 @@ class DatadogExporter(Exporter):
         reviewer = context.reviewed_by.get(test_name, "")
         if reviewer:
             tags.append(f"reviewed_by:{sanitize_tag_value(reviewer)}")
+        if context.tags:
+            seen = {t.lower() for t in tags}
+            dropped_for_limit = 0
+            for raw_tag in context.tags:
+                dd_tag = sanitize_user_tag(raw_tag)
+                if dd_tag and dd_tag not in seen:
+                    if len(tags) >= _MAX_EVENT_TAGS:
+                        dropped_for_limit += 1
+                        continue
+                    seen.add(dd_tag)
+                    tags.append(dd_tag)
+            if dropped_for_limit:
+                logger.warning(
+                    "Datadog event for job=%s capped user tags at %d total tags "
+                    "(%d extra tag(s) omitted)",
+                    context.job_id,
+                    _MAX_EVENT_TAGS,
+                    dropped_for_limit,
+                )
         return tags
 
     def _build_event(
@@ -955,12 +1111,15 @@ class DatadogExporter(Exporter):
                 lines.append(
                     f"- **RootCoz report:** [analysis {_escape_md_inline(context.job_id)}]({safe_report_url})"
                 )
-        if context.jenkins_url:
-            safe_jenkins_url = _md_link_url(context.jenkins_url)
-            if safe_jenkins_url:
-                lines.append(
-                    f"- **CI build:** [build #{safe_build_number}]({safe_jenkins_url})"
+        if context.build_url:
+            safe_build_url = _md_link_url(context.build_url)
+            if safe_build_url and len(safe_build_url) <= MAX_BUILD_URL_LENGTH:
+                link_label = (
+                    f"build #{safe_build_number}"
+                    if safe_build_number and safe_build_number != "0"
+                    else "CI build"
                 )
+                lines.append(f"- **CI build:** [{link_label}]({safe_build_url})")
         if self._push_tracker_links:
             seen_urls: set[str] = set()
             for link in context.tracked_in_links.get(test_name, []):

@@ -2615,3 +2615,166 @@ class TestMarkdownAndUrlHardening:
             )
             == 1
         )
+
+
+class TestUserTagForwardingAndBuildIdentity:
+    """Issue #759: user --tag forwarding/sanitization and file/raw build identity."""
+
+    def test_sanitize_user_tag_formats_key_value_and_bare_tags(self):
+        from rootcoz.exporters.datadog import sanitize_user_tag
+
+        assert sanitize_user_tag("REPOSITORY=ga") == "repository:ga"
+        assert sanitize_user_tag("APP_VERSION=8.3.3") == "app_version:8.3.3"
+        assert sanitize_user_tag("OCP_SRC=4.16") == "ocp_src:4.16"
+        assert sanitize_user_tag("key:val") == "key:val"
+        assert sanitize_user_tag("FOO BAR=baz qux!") == "foo_bar:baz_qux"
+        assert sanitize_user_tag("regression") == "regression"
+        assert sanitize_user_tag("4.16") == "tag:4.16"
+        assert sanitize_user_tag("123=abc") == "t_123:abc"
+
+    def test_sanitize_user_tag_strips_url_credentials_and_enforces_limits(self):
+        from rootcoz.exporters.datadog import _TAG_MAX_LENGTH, sanitize_user_tag
+
+        cleaned = sanitize_user_tag(
+            "repo=https://alice:s3cr3t@git.example.com/org/repo?token=tok123#frag"  # pragma: allowlist secret
+        )
+        assert cleaned is not None
+        assert "alice" not in cleaned
+        assert "s3cr3t" not in cleaned
+        assert "tok123" not in cleaned
+        assert cleaned.startswith("repo:https:")
+
+        # Pasted URLs with whitespace or quotes inside userinfo/query must not leak secrets.
+        spaced_query = sanitize_user_tag(
+            'repo=https://alice:p w@git.example.com/org/repo?token="sec ret_999" tail'  # pragma: allowlist secret
+        )
+        assert spaced_query is not None
+        for leaked in ("alice", "p_w", "sec", "ret_999", "tail"):
+            assert leaked not in spaced_query
+
+        long_tag = sanitize_user_tag("k=" + "a" * 300)
+        assert long_tag is not None
+        assert len(long_tag) == _TAG_MAX_LENGTH
+        assert not long_tag.endswith(":")
+
+        # Trailing colons and empty keys/values are rejected or cleaned safely.
+        assert sanitize_user_tag("key=val:") == "key:val"
+        assert sanitize_user_tag("empty=") is None
+        assert sanitize_user_tag("=onlyval") is None
+        assert sanitize_user_tag("foo:") is None
+        assert sanitize_user_tag("!!!") is None
+        assert sanitize_user_tag("   ") is None
+
+    @pytest.mark.parametrize(
+        "spoofed",
+        [
+            "job_name=other",
+            "build_number=999",
+            "team=evil",
+            "tier=critical",
+            "version=0.0",
+            "service=other",
+            "env=prod",
+            "pushed_by=admin",
+            "reviewed_by=admin",
+            "tfa.classification=flaky",
+            "tfa.stage=manual",
+            "rootcoz.push_id=fake",
+            "child_job_name=x",
+            "child_build_number=1",
+            # Bare reserved names and prefixes must also be blocked.
+            "job_name",
+            "team",
+            "service",
+            "tfa.stage",
+            "rootcoz.push_id",
+        ],
+    )
+    def test_sanitize_user_tag_blocks_reserved_taxonomy_keys(self, spoofed: str):
+        from rootcoz.exporters.datadog import sanitize_user_tag
+
+        assert sanitize_user_tag(spoofed) is None
+
+    def test_event_forwards_user_tags_and_build_identity_without_polluting_metrics(
+        self,
+    ):
+        context = _context(
+            job_name="cli-suite",
+            build_number="310",
+            jenkins_url="https://ci.example.com/job/cli-suite/310/",
+            job_metadata={"team": "platform", "tier": "tier1", "version": "8.3.3"},
+            tags=[
+                "REPOSITORY=ga",
+                "APP_VERSION=8.3.3",
+                "OCP_SRC=4.16",
+                "smoke",
+                "repository:ga",  # duplicate after normalization
+                "job_name=spoofed",  # reserved — dropped
+                "team=spoofed",  # reserved — dropped
+            ],
+        )
+        exporter = _exporter(service="rootcoz", env="ci")
+        event = exporter._build_event(context, _failure())
+        tags = _attributes(event)["tags"]
+        assert "job_name:cli-suite" in tags
+        assert "build_number:310" in tags
+        assert "team:platform" in tags
+        assert "tier:tier1" in tags
+        assert "version:8.3.3" in tags
+        assert "repository:ga" in tags
+        assert tags.count("repository:ga") == 1
+        assert "app_version:8.3.3" in tags
+        assert "ocp_src:4.16" in tags
+        assert "smoke" in tags
+        assert "job_name:spoofed" not in tags
+        assert "team:spoofed" not in tags
+
+        msg = _message(event)
+        assert (
+            "- **CI build:** [build #310](https://ci.example.com/job/cli-suite/310/)"
+            in msg
+        )
+
+        # Metrics must remain bounded — no user tags on any series.
+        series = exporter._build_series(context, timestamp=1700000000)
+        for entry in series:
+            for user_tag in (
+                "repository:ga",
+                "app_version:8.3.3",
+                "ocp_src:4.16",
+                "smoke",
+            ):
+                assert user_tag not in entry["tags"]
+
+    def test_event_includes_ci_build_link_when_build_number_is_zero(self):
+        context = _context(
+            job_name="cli-suite",
+            build_number="0",
+            jenkins_url="https://ci.example.com/runs/abc",
+        )
+        msg = _message(_exporter()._build_event(context, _failure()))
+        assert "- **CI build:** [CI build](https://ci.example.com/runs/abc)" in msg
+
+    def test_event_caps_total_tags_at_datadog_limit_and_omits_oversized_build_link(
+        self,
+    ):
+        from rootcoz.exporters.datadog import _MAX_EVENT_TAGS
+
+        many_tags = [f"k{i}=v{i}" for i in range(150)]
+        oversized_url = "https://ci.example.com/" + "x" * 2100
+        context = _context(
+            job_name="cli-suite",
+            build_number="310",
+            jenkins_url=oversized_url,
+            tags=many_tags,
+        )
+        event = _exporter(service="rootcoz", env="ci")._build_event(
+            context, _failure(details="Important root cause diagnosis text.")
+        )
+        tags = _attributes(event)["tags"]
+        assert len(tags) == _MAX_EVENT_TAGS
+        assert "job_name:cli-suite" in tags
+        assert "build_number:310" in tags
+        msg = _message(event)
+        assert "CI build" not in msg
+        assert "Important root cause diagnosis text." in msg

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -1192,5 +1192,40 @@ describe('DashboardPage URL state persistence (page, per_page, view)', () => {
     resolveReturn({ jobs: [job({ job_id: 'job-21', job_name: 'job-21' })], total: 40 })
     await waitFor(() => expect(screen.getByText('2 / 2')).toBeInTheDocument())
     expect(screen.getByTestId('location-probe').textContent).toBe('/?page=2')
+  })
+
+  it('renders separate display_name and stable job_name while grouping by stable job_name (#759)', async () => {
+    const runs = [
+      job({
+        job_id: 'j-310',
+        job_name: 'cli-suite',
+        display_name: 'cli-suite-8.3.3-ga-direct',
+        build_number: 310,
+      }),
+      job({
+        job_id: 'j-311',
+        job_name: 'cli-suite',
+        display_name: 'cli-suite-8.3.4-stage-indirect',
+        build_number: 311,
+      }),
+    ]
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) return Promise.resolve({ jobs: runs, total: 2 })
+      return Promise.resolve([])
+    })
+
+    renderPage('/', ['/?view=flat'])
+    expect(await screen.findByRole('link', { name: 'Open cli-suite-8.3.3-ga-direct #310' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open cli-suite-8.3.4-stage-indirect #311' })).toBeInTheDocument()
+    expect(screen.getAllByText('cli-suite')).toHaveLength(2)
+
+    // Switch to grouped view: both runs stay grouped under stable job_name 'cli-suite'.
+    cleanup()
+    renderPage('/', ['/?view=grouped'])
+    const groupBtn = await screen.findByRole('button', { name: /cli-suite.*2 runs/i })
+    await userEvent.click(groupBtn)
+    expect(await screen.findByRole('link', { name: 'Open cli-suite-8.3.3-ga-direct #310' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open cli-suite-8.3.4-stage-indirect #311' })).toBeInTheDocument()
   })
 })

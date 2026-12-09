@@ -153,3 +153,17 @@ export function resolveBuildDisplayId(data?: BuildIdSource | null): string | nul
   if (bn === undefined || bn === null || bn === '' || bn === 0 || bn === '0') return null
   return String(bn)
 }
+
+type JobDisplayNameSource = {
+  display_name?: string | null
+  job_name?: string | null
+  job_id?: string | null
+}
+
+/** Human-readable job name for UI headings and tables (prefers display_name over stable job_name). */
+export function resolveJobDisplayName(
+  data?: JobDisplayNameSource | null,
+  fallback = '',
+): string {
+  return data?.display_name || data?.job_name || data?.job_id || fallback
+}

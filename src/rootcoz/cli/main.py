@@ -31,6 +31,7 @@ from rootcoz.cli.config import (
 )
 from rootcoz.cli.output import print_output
 from rootcoz.config import (
+    MAX_SAFE_BUILD_NUMBER,
     RESULTS_RETENTION_DAYS_MAX,
     SQLITE_INT_MAX,
     parse_additional_repos,
@@ -1908,8 +1909,17 @@ def analyze(
         "--build-number",
         "-b",
         help=(
-            "Build number (Jenkins) or Prow build ID as numeric string "
-            "(required for jenkins and prow sources)."
+            "Build number (Jenkins; optional positive integer for file/raw) "
+            "or Prow build ID as numeric string (required for jenkins and prow sources)."
+        ),
+    ),
+    build_url: str = typer.Option(
+        "",
+        "--build-url",
+        "--ci-build-url",
+        help=(
+            "Optional CI build URL for file/raw uploads (http:// or https://; "
+            "linked in RootCoz UI and Datadog events)."
         ),
     ),
     xml_file: str = typer.Option(
@@ -2106,6 +2116,11 @@ def analyze(
         "--ai-call-timeout": ai_call_timeout,
     }
     jenkins_build_number = 0
+    file_or_raw_build_number: int | None = None
+    clean_build_url = ""
+    build_number_explicit = (
+        ctx.get_parameter_source("build_number") == ParameterSource.COMMANDLINE
+    )
     if source == "jenkins":
         try:
             jenkins_build_number = int(build_number)
@@ -2123,6 +2138,41 @@ def analyze(
             jenkins_artifacts_max_size_mb
         )
         _positive_int_fields["--jenkins-timeout"] = jenkins_timeout
+    elif source in ("file", "raw") and (build_number or build_number_explicit):
+        try:
+            file_or_raw_build_number = int(build_number)
+        except ValueError:
+            typer.echo(
+                "Error: --build-number must be a positive integer.",
+                err=True,
+            )
+            raise typer.Exit(1) from None
+        if (
+            file_or_raw_build_number <= 0
+            or file_or_raw_build_number > MAX_SAFE_BUILD_NUMBER
+        ):
+            typer.echo(
+                f"Error: --build-number must be between 1 and {MAX_SAFE_BUILD_NUMBER}.",
+                err=True,
+            )
+            raise typer.Exit(1)
+
+    if build_url:
+        if source not in ("file", "raw"):
+            typer.echo(
+                "Error: --build-url is only supported for --source file and --source raw.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        from rootcoz.url_utils import normalize_build_url
+
+        try:
+            clean_build_url = (
+                normalize_build_url(build_url, field_name="--build-url") or ""
+            )
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from None
     for flag_name, flag_value in _positive_int_fields.items():
         if flag_value is not None and flag_value <= 0:
             typer.echo(f"Error: {flag_name} must be greater than 0.", err=True)
@@ -2256,7 +2306,9 @@ def analyze(
             post = client.submit if ingest_only else client.analyze
             data = post(
                 job_name=job_name if (job_name or job_name_explicit) else None,
+                build_number=file_or_raw_build_number,
                 name=name,
+                build_url=clean_build_url,
                 type="raw",
                 **extras,
             )
@@ -2281,7 +2333,14 @@ def analyze(
                 typer.echo(f"Error: cannot read XML file '{xml_file}': {exc}", err=True)
                 raise typer.Exit(1) from None
             post_file = client.submit_file if ingest_only else client.analyze_file
-            data = post_file(raw_xml, name=name, job_name=job_name, **extras)
+            data = post_file(
+                raw_xml,
+                name=name,
+                job_name=job_name,
+                build_number=file_or_raw_build_number,
+                build_url=clean_build_url,
+                **extras,
+            )
     except RootCozError as err:
         _handle_error(err)
 

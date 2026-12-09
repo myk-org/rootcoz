@@ -344,7 +344,8 @@ class TestSQLPredicateCompilation:
         assert "JOIN results r_filter ON r_filter.job_id = tc.job_id" in (
             opt_search.results_join
         )
-        assert opt_search.params == ["%ocp%", "%ocp%"]
+        assert "r_filter.display_name LIKE ?" in " ".join(opt_search.conditions)
+        assert opt_search.params == ["%ocp%", "%ocp%", "%ocp%"]
 
         # Issues query uses LEFT JOIN when unfiltered, inner JOIN when filtered
         issues_empty = job_filters.compile_job_filter_sql(

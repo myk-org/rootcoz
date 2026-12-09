@@ -26,6 +26,7 @@ from pydantic_core.core_schema import SerializerFunctionWrapHandler
 from rootcoz import get_child_logger
 from rootcoz.config import (
     JENKINS_ARTIFACTS_MAX_SIZE_MB_MAX,
+    MAX_SAFE_BUILD_NUMBER,
     atlassian_cloud_id_error,
     jira_site_url_error,
     validate_tests_repo_url,
@@ -40,7 +41,11 @@ from rootcoz.prow_validation import (
 )
 from rootcoz.repository import RESERVED_REPO_NAMES
 from rootcoz.url_utils import (
+    MAX_BUILD_URL_LENGTH,
     mask_stored_url,
+    normalize_build_url,
+    sanitize_http_href,
+    strip_url_credentials,
     strip_url_userinfo,
     validate_http_url,
     validate_public_https_url,
@@ -1055,7 +1060,11 @@ class AnalysisResult(BaseModel):
 
     job_id: str = Field(description="Unique identifier for the analysis job")
     job_name: str = Field(default="", description="CI job name")
-    build_number: int = Field(default=0, description="CI build number (Jenkins)")
+    display_name: str = Field(
+        default="",
+        description="Human-readable display name (defaults to job_name when unset)",
+    )
+    build_number: int = Field(default=0, description="CI build number")
     build_id: str = Field(
         default="",
         description="Prow build ID as numeric string (exceeds JS MAX_SAFE_INTEGER)",
@@ -1130,7 +1139,17 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
     )
     build_number: int | None = Field(
         default=None,
-        description="Build number to analyze (required for type=jenkins)",
+        description=(
+            "Build number to analyze (required for type=jenkins; "
+            "optional positive integer for type=file or type=raw)"
+        ),
+    )
+    build_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional CI build URL (http:// or https://; "
+            "supported for type=file and type=raw)"
+        ),
     )
 
     # File-specific fields (required when type="file")
@@ -1208,6 +1227,33 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
     def _validate_gcs_prefix(cls, v: object) -> str:
         return normalize_gcs_prefix(v)
 
+    @field_validator("build_number", mode="before")
+    @classmethod
+    def _reject_bool_build_number(cls, v: object, info: ValidationInfo) -> object:
+        if isinstance(v, bool):
+            if _is_stored_replay(info):
+                return None
+            raise ValueError("build_number must be an integer")
+        return v
+
+    @field_validator("build_url", mode="before")
+    @classmethod
+    def _validate_build_url(cls, v: object, info: ValidationInfo) -> object:
+        # Never echo raw input in errors; /analyze, /submit, and
+        # _mask_pydantic_error also redact rejected build_url values.
+        if v is None:
+            return None
+        if _is_stored_replay(info):
+            if not isinstance(v, str):
+                return None
+            cleaned = sanitize_http_href(strip_url_credentials(v))
+            if not cleaned or len(cleaned) > MAX_BUILD_URL_LENGTH:
+                return None
+            return cleaned
+        if not isinstance(v, str):
+            return v
+        return normalize_build_url(v, field_name="build_url")
+
     @field_validator("prow_url", mode="before")
     @classmethod
     def _validate_prow_url(cls, v: object, info: ValidationInfo) -> str:
@@ -1218,11 +1264,17 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
     @model_validator(mode="after")
     def _validate_by_type(self, info: ValidationInfo) -> UnifiedAnalyzeRequest:
         """Validate required fields based on analysis type."""
+        stored_replay = _is_stored_replay(info)
         if self.type == "jenkins":
             if not self.job_name:
                 raise ValueError("job_name is required for type=jenkins")
             if self.build_number is None:
                 raise ValueError("build_number is required for type=jenkins")
+            if self.build_url and not stored_replay:
+                raise ValueError(
+                    "build_url is only supported for type=file and type=raw "
+                    "(derived automatically for type=jenkins)"
+                )
             if self.passed_tests is not None or self.skipped_tests is not None:
                 raise ValueError(
                     "passed_tests/skipped_tests cannot be provided for type=jenkins "
@@ -1231,8 +1283,17 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
         elif self.type == "file":
             if not self.raw_xml:
                 raise ValueError("raw_xml is required for type=file")
-            if self.job_name is not None and not _is_stored_replay(info):
+            if self.job_name is not None and not stored_replay:
                 self.job_name = validate_file_job_name(self.job_name)
+            if self.build_number is not None and (
+                self.build_number <= 0 or self.build_number > MAX_SAFE_BUILD_NUMBER
+            ):
+                if stored_replay:
+                    self.build_number = None
+                else:
+                    raise ValueError(
+                        f"build_number must be between 1 and {MAX_SAFE_BUILD_NUMBER}"
+                    )
             if self.failures is not None:
                 raise ValueError(
                     "failures cannot be provided for type=file (use type=raw)"
@@ -1243,8 +1304,17 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
                     "(extracted from source automatically)"
                 )
         elif self.type == "raw":
-            if self.job_name is not None and not _is_stored_replay(info):
+            if self.job_name is not None and not stored_replay:
                 self.job_name = validate_file_job_name(self.job_name)
+            if self.build_number is not None and (
+                self.build_number <= 0 or self.build_number > MAX_SAFE_BUILD_NUMBER
+            ):
+                if stored_replay:
+                    self.build_number = None
+                else:
+                    raise ValueError(
+                        f"build_number must be between 1 and {MAX_SAFE_BUILD_NUMBER}"
+                    )
             has_failures = bool(self.failures)
             has_passed = bool(self.passed_tests)
             has_skipped = bool(self.skipped_tests)
@@ -1262,6 +1332,11 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
                 raise ValueError("prow_job_name is required for type=prow")
             if not self.build_id:
                 raise ValueError("build_id is required for type=prow")
+            if self.build_url and not stored_replay:
+                raise ValueError(
+                    "build_url is only supported for type=file and type=raw "
+                    "(derived automatically for type=prow)"
+                )
             if self.passed_tests is not None or self.skipped_tests is not None:
                 raise ValueError(
                     "passed_tests/skipped_tests cannot be provided for type=prow "
