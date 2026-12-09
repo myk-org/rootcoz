@@ -766,7 +766,14 @@ async def test_lowered_free_cap_retires_open_chat_session_and_reinit_without_fla
         status="completed",
         thinking_level="high",
     )
-    await storage.save_ai_session_source("sess-high", "freeuser", "openai", "server")
+    await storage.save_ai_session_source(
+        "sess-high",
+        "freeuser",
+        "openai",
+        "server",
+        thinking_level="high",
+        backup_models_locked=True,
+    )
 
     runtime = main._chat_runtime
     # Re-init omitting thinking_level (None) reuses existing high session (no 409)
@@ -789,6 +796,22 @@ async def test_lowered_free_cap_retires_open_chat_session_and_reinit_without_fla
     monkeypatch.setenv("FREE_MODELS_MAX_THINKING_LEVEL", "off")
     clear_settings_cache()
     assert await runtime.available_chat_session("job-cap", "freeuser") is None
+
+    # Pre-upgrade legacy session (backup_models_locked=False) is ALSO retired
+    # by available_chat_session so Start creates a replacement without deleting history
+    await storage.add_chat_message(
+        job_id="job-legacy",
+        role="assistant",
+        content="",
+        username="freeuser",
+        ai_provider="openai",
+        ai_model="o3",
+        session_id="sess-legacy",
+        status="completed",
+        thinking_level="off",
+    )
+    await storage.save_ai_session_source("sess-legacy", "freeuser", "openai", "server")
+    assert await runtime.available_chat_session("job-legacy", "freeuser") is None
     clear_settings_cache()
 
 

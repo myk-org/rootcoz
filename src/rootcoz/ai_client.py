@@ -2527,10 +2527,23 @@ async def _remember_session_source(
     provider: str,
     account_id: int | None,
     expected_generation: int | None = None,
+    *,
+    thinking_level: str | None = None,
+    backup_models_locked: bool | None = None,
 ) -> None:
     """Persist server ownership or discard a session with no valid owner."""
     from rootcoz.storage import AiSessionCollisionError, save_ai_session_source
 
+    persisted_thinking = (
+        thinking_level
+        if thinking_level is not None
+        else (get_session_thinking_level(session_id) or "")
+    )
+    persisted_locked = (
+        backup_models_locked
+        if backup_models_locked is not None
+        else _is_session_backup_locked(session_id)
+    )
     try:
         await save_ai_session_source(
             session_id,
@@ -2540,8 +2553,8 @@ async def _remember_session_source(
             account_id,
             bootstrap_admin=account_id is None,
             expected_generation=expected_generation,
-            thinking_level=get_session_thinking_level(session_id) or "",
-            backup_models_locked=_is_session_backup_locked(session_id),
+            thinking_level=persisted_thinking,
+            backup_models_locked=persisted_locked,
         )
     except AiSessionCollisionError:
         # The sidecar returned an ID already owned by another session.
@@ -3067,9 +3080,10 @@ async def _call_ai(
     persistence stays with ``call_ai``'s ``_remember_session_source``.
     """
     once = bool(kwargs.pop("once", False))
+    created_meta: list[tuple[str, bool]] = []
 
     async def create(client: SidecarClient) -> str:
-        return await _create_sidecar_session_raw(
+        sid = await _create_sidecar_session_raw(
             client,
             provider=ai_provider,
             model=ai_model,
@@ -3084,8 +3098,18 @@ async def _call_ai(
             max_thinking_level=kwargs.get("max_thinking_level"),
             disable_backup_models=True,
         )
+        # Snapshot creation-time cap metadata immediately before the prompt runs
+        # so cache eviction during a slow prompt cannot drop backup-lock proof.
+        created_meta.append(
+            (
+                get_session_thinking_level(sid)
+                or normalize_thinking_level(kwargs.get("thinking_level")),
+                True,
+            )
+        )
+        return sid
 
-    return await _run_session_prompt(
+    result = await _run_session_prompt(
         prompt,
         ai_provider=ai_provider,
         ai_model=ai_model,
@@ -3098,6 +3122,9 @@ async def _call_ai(
         ai_call_timeout=kwargs.get("ai_call_timeout"),
         should_abort=should_abort,
     )
+    if created_meta:
+        result._created_thinking_level, result._created_backup_locked = created_meta[-1]
+    return result
 
 
 async def _fail_closed_on_rotation(
@@ -3188,6 +3215,22 @@ async def _resolve_session_cap_meta(
         _remember_session_thinking_level(session_id, db_level, backup_locked=db_locked)
         return db_level, db_locked
     return None, db_locked
+
+
+async def is_session_allowed_under_free_cap(
+    session_id: str | None,
+    ceiling: str,
+) -> bool:
+    """Single source of truth for whether *session_id* may resume under *ceiling*.
+
+    Shared by ``call_ai`` and ``ChatRuntime.available_chat_session`` so Start
+    and Send never disagree on legacy, over-cap, or backup-unlocked sessions.
+    """
+    active_session_thinking, backup_locked = await _resolve_session_cap_meta(session_id)
+    if active_session_thinking is None or not backup_locked:
+        return False
+    cap = normalize_thinking_level(ceiling)
+    return THINKING_LEVELS.index(active_session_thinking) <= THINKING_LEVELS.index(cap)
 
 
 async def _resolve_persisted_session_thinking(session_id: str | None) -> str | None:
@@ -3395,32 +3438,21 @@ async def call_ai(
             )
         kwargs["should_abort"] = should_abort
     ceiling = await free_model_thinking_ceiling(username, source)
-    if session_id and ceiling is not None:
-        # Fail closed when a resumed session under a free-model cap cannot be
-        # verified both within the cap AND created with backup failover disabled
-        # (checked in memory and backed by ai_session_sources so evictions and
-        # restarts never break valid free chats).
-        active_session_thinking, backup_locked = await _resolve_session_cap_meta(
-            session_id
+    if (
+        session_id
+        and ceiling is not None
+        and not await is_session_allowed_under_free_cap(session_id, ceiling)
+    ):
+        logger.info(
+            "AI session refused under free cap=%s: session=%s",
+            ceiling,
+            session_id,
         )
-        if (
-            active_session_thinking is None
-            or not backup_locked
-            or THINKING_LEVELS.index(active_session_thinking)
-            > THINKING_LEVELS.index(ceiling)
-        ):
-            logger.info(
-                "AI session refused under free cap=%s: session=%s level=%s backup_locked=%s",
-                ceiling,
-                session_id,
-                active_session_thinking,
-                backup_locked,
-            )
-            return AIResult(
-                success=False,
-                text=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
-                error=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
-            )
+        return AIResult(
+            success=False,
+            text=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
+            error=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
+        )
     effective_thinking = await effective_thinking_level_for_call(
         username, provider, model, source, requested_thinking
     )
@@ -3480,8 +3512,20 @@ async def call_ai(
         session_id=session_id,
     )
     if not session_id and result.session_id and user_key is None:
+        created_level = (
+            getattr(result, "_created_thinking_level", None)
+            or get_session_thinking_level(result.session_id)
+            or result.thinking_level
+            or effective_thinking
+        )
+        created_locked = bool(getattr(result, "_created_backup_locked", True))
         await _remember_session_source(
-            result.session_id, provider, account_id, pre_server_gen
+            result.session_id,
+            provider,
+            account_id,
+            pre_server_gen,
+            thinking_level=created_level,
+            backup_models_locked=created_locked,
         )
     return result
 

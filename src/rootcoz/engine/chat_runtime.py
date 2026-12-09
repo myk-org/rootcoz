@@ -1850,14 +1850,16 @@ class ChatRuntime:
         )
         if source == "server":
             ceiling = await ai_client.free_model_thinking_ceiling(username, "server")
-            if ceiling is not None and (
-                ai_client.THINKING_LEVELS.index(session_thinking)
-                > ai_client.THINKING_LEVELS.index(ceiling)
+            if (
+                ceiling is not None
+                and not await ai_client.is_session_allowed_under_free_cap(
+                    active["session_id"], ceiling
+                )
             ):
                 logger.info(
-                    "Chat session retired for user=%s: thinking_level=%s exceeds lowered cap=%s",
+                    "Chat session retired for user=%s: session=%s ineligible under free cap=%s",
                     username,
-                    session_thinking,
+                    active["session_id"],
                     ceiling,
                 )
                 return None
