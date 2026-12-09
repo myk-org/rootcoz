@@ -352,6 +352,16 @@ describe('SearchableMultiSelect disabled', () => {
       expectedOnEnter: ['linux'],
       expectedAfterArrowDown: null,
     },
+    {
+      name: 'does not select a different-case sibling when the exact typed spelling is disabled',
+      options: [
+        { value: 'Linux', disabled: true, hint: 'assigned elsewhere' },
+        { value: 'linux' },
+      ],
+      query: 'Linux',
+      expectedOnEnter: null,
+      expectedAfterArrowDown: ['linux'],
+    },
   ])('$name', ({ options, query, expectedOnEnter, expectedAfterArrowDown }) => {
     const onChange = vi.fn()
     render(

@@ -257,6 +257,7 @@ interface PageState {
   saving: boolean
   saveError: string | null
   refreshError: string | null
+  resetError: string | null
   resettingKey: string | null
   revealedKeys: Set<string>
   revealedValues: Record<string, string>
@@ -282,6 +283,8 @@ type PageAction =
   | { type: 'REFRESH_ERROR'; error: string }
   | { type: 'CLEAR_REFRESH_ERROR' }
   | { type: 'RESET_START'; key: string }
+  | { type: 'RESET_ERROR'; error: string }
+  | { type: 'CLEAR_RESET_ERROR' }
   | { type: 'RESET_DONE' }
   | { type: 'REVEAL_VALUE'; key: string; value: string; generation: number }
   | { type: 'HIDE_VALUE'; key: string }
@@ -316,13 +319,13 @@ function reducer(state: PageState, action: PageAction): PageState {
     case 'SET_EDIT_VALUE':
       return { ...state, editValue: action.value }
     case 'SAVE_START':
-      return { ...state, saving: true, saveError: null }
+      return { ...state, saving: true, saveError: null, resetError: null }
     case 'SAVE_SUCCESS':
       // keepEditor: a Jira method switch saves auth mode without touching the
       // field being edited — an editor on a field still visible under the new
       // method keeps its draft across the switch (#346).
-      if (action.keepEditor) return { ...state, saving: false }
-      return { ...state, saving: false, editingKey: null, editValue: '' }
+      if (action.keepEditor) return { ...state, saving: false, resetError: null }
+      return { ...state, saving: false, editingKey: null, editValue: '', resetError: null }
     case 'SAVE_ERROR':
       return { ...state, saving: false, saveError: action.error }
     case 'REFRESH_ERROR':
@@ -330,7 +333,11 @@ function reducer(state: PageState, action: PageAction): PageState {
     case 'CLEAR_REFRESH_ERROR':
       return { ...state, refreshError: null }
     case 'RESET_START':
-      return { ...state, resettingKey: action.key }
+      return { ...state, resettingKey: action.key, resetError: null }
+    case 'RESET_ERROR':
+      return { ...state, resettingKey: null, resetError: action.error }
+    case 'CLEAR_RESET_ERROR':
+      return { ...state, resetError: null }
     case 'RESET_DONE':
       return { ...state, resettingKey: null }
     case 'REVEAL_VALUE': {
@@ -388,6 +395,7 @@ const initialState: PageState = {
   saving: false,
   saveError: null,
   refreshError: null,
+  resetError: null,
   resettingKey: null,
   revealedKeys: new Set(),
   revealedValues: {},
@@ -1299,7 +1307,9 @@ export function ServerSettingsPage() {
 
   const validateSupportChatSelection = useCallback(
     (provider: string, model: string): string | null => {
-      if (!aiCatalogLoaded) return null
+      if (!aiCatalogLoaded) {
+        return 'AI model catalog has not loaded yet. Refresh providers and try again.'
+      }
       const options = visibleModels(
         aiProviders,
         provider,
@@ -1374,23 +1384,23 @@ export function ServerSettingsPage() {
       const msg = err instanceof ApiError
         ? extractApiDetail(err) ?? `Reset failed (${err.status})`
         : 'Failed to reset setting'
-      dispatch({ type: 'REFRESH_ERROR', error: msg })
+      dispatch({ type: 'RESET_ERROR', error: msg })
     } finally {
       dispatch({ type: 'RESET_DONE' })
     }
   }
 
   const cancelSupportChatEnable = useCallback(() => {
-    if (state.saving) return
+    if (state.saving || state.resettingKey) return
     setSupportChatEnabling(false)
     supportChatEditor.resetDrafts()
-  }, [state.saving, supportChatEditor])
+  }, [state.saving, state.resettingKey, supportChatEditor])
 
   // ---- Boolean toggle (save immediately, except enabling Support Chat without a pair) ----
   // keepEditor for the lockout switch: the threshold editor it is about to
   // disable must keep the number the admin already typed (E2E-F34).
   async function handleBooleanToggle(key: string, currentValue: string) {
-    if (state.saving) return
+    if (state.saving || state.resettingKey) return
     if (key === 'enable_support_chat') {
       if (supportChatEnabling) {
         cancelSupportChatEnable()
@@ -1757,6 +1767,7 @@ export function ServerSettingsPage() {
   function handleTabChange(tab: string) {
     setHighlightTab('')
     setHighlighted('')
+    dispatch({ type: 'CLEAR_RESET_ERROR' })
     setStoredTab(tab)
     // Always write ?tab= explicitly (including Server) so a shared link opens
     // the chosen tab even when the recipient's localStorage remembers another.
@@ -1933,7 +1944,7 @@ export function ServerSettingsPage() {
             onCancel={editor.cancelProviderEdit}
             onSave={() => editor.saveProvider(editor.providerValue)}
             onReset={() => handleReset(setting.key)}
-            saving={state.saving}
+            saving={state.saving || Boolean(state.resettingKey)}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -1970,7 +1981,7 @@ export function ServerSettingsPage() {
             onCancel={editor.cancelModelEdit}
             onSave={() => editor.saveModel(editor.modelValue)}
             onReset={() => handleReset(setting.key)}
-            saving={state.saving}
+            saving={state.saving || Boolean(state.resettingKey)}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -2299,7 +2310,7 @@ export function ServerSettingsPage() {
           <div role="status" className="flex items-center gap-2 pb-2 text-xs text-signal-amber">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>Select a provider and model below and click Save to enable Support Chat.</span>
-            <Button size="sm" variant="ghost" disabled={state.saving} onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
+            <Button size="sm" variant="ghost" disabled={state.saving || Boolean(state.resettingKey)} onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
               Cancel
             </Button>
           </div>
@@ -2625,6 +2636,9 @@ export function ServerSettingsPage() {
         )}
         {state.refreshError && (
           <p role="alert" className="text-center text-signal-red text-sm py-2">{state.refreshError}</p>
+        )}
+        {state.resetError && (
+          <p role="alert" className="text-center text-signal-red text-sm py-2">{state.resetError}</p>
         )}
 
         {/* Save-response warnings (e.g. sidecar_host trust warning) */}
@@ -3510,6 +3524,7 @@ function SettingRow({
             <div className="flex items-center gap-2">
               <Switch
                 checked={setting.value === 'true'}
+                disabled={disabled || saving}
                 onCheckedChange={() => onBooleanToggle()}
                 aria-label={`Toggle ${setting.env_var}`}
               />

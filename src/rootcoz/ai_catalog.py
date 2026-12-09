@@ -180,6 +180,20 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
         ai_client.logger.warning("Unable to load key-scoped server provider models")
 
     friendly_catalog = ai_client.build_friendly_catalog(catalog)
+    # Pi resolves any model already in its runtime catalog before checking
+    # key-scoped listing limits, so union live catalog IDs into the declared
+    # set for flagged providers.
+    if declared_session_models:
+        effective_declared_session_models = {
+            prov_lower: set(ids) for prov_lower, ids in declared_session_models.items()
+        }
+        for prov, entries in friendly_catalog.items():
+            if prov.lower() in effective_declared_session_models:
+                effective_declared_session_models[prov.lower()].update(
+                    entry["id"] for entry in entries if entry.get("id")
+                )
+    else:
+        effective_declared_session_models = declared_session_models
     live_reasoning: dict[tuple[str, str], bool] = {
         (prov.lower(), entry["id"]): entry["reasoning"]
         for prov, entries in friendly_catalog.items()
@@ -210,7 +224,9 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                 }
             )
         for entry in entries:
-            ai_client._mark_session_support(provider, entry, declared_session_models)
+            ai_client._mark_session_support(
+                provider, entry, effective_declared_session_models
+            )
         return entries
 
     seen_catalog_providers: set[str] = set()
@@ -329,7 +345,10 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                     target = pairs[pair]
                 if listing:
                     ai_client._mark_session_support(
-                        provider, entry, declared_session_models, mark_on=target
+                        provider,
+                        entry,
+                        effective_declared_session_models,
+                        mark_on=target,
                     )
                 usable.add(pair)
             status[provider]["model_count"] = len(usable)

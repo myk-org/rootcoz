@@ -4695,9 +4695,10 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     },
   )
 
-  it('survives prototype-key providers before catalog load and keeps Save locked if a concurrent model refresh fails (#771)', async () => {
+  it('survives prototype-key providers before catalog load, blocks unloaded Support Chat saves, and keeps Save locked if a concurrent model refresh fails (#771)', async () => {
     const user = userEvent.setup()
-    // Empty plain-object catalog + prototype-key provider ("constructor") must not crash
+    // Empty plain-object catalog + prototype-key provider ("constructor") must not crash,
+    // and saving Support Chat while catalog is unloaded is refused before any PUT.
     catalog = { providers: {}, providerStatus: {}, providerKeys: [], loaded: false }
     const settings = [
       mk('enable_support_chat', 'Server', 'true', {
@@ -4732,20 +4733,43 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       return [] as never
     })
 
-    renderRouted('/admin/settings?tab=Server')
+    const { unmount } = renderRouted('/admin/settings?tab=Server')
     await waitForRow('support_chat_provider')
     const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
     expect(within(providerRow).getByText('constructor')).toBeInTheDocument()
 
-    // Start saving support_chat_model while triggering a failing refresh -> Save & Cancel stay locked,
-    // and the refresh failure renders independently without overwriting a save error!
+    // Unloaded catalog blocks Support Chat Save without calling PUT
+    const modelRowBefore = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+    await user.click(within(modelRowBefore).getByRole('button', { name: 'Configure model' }))
+    await user.click(within(modelRowBefore).getByRole('button', { name: 'Save' }))
+    expect(put).not.toHaveBeenCalled()
+    expect(screen.getByText(/catalog has not loaded yet/i)).toBeInTheDocument()
+    unmount()
+
+    // Once catalog loads, start saving while triggering a failing refresh -> Save & Cancel stay locked,
+    // switch is disabled, and the refresh failure renders independently without overwriting a save error!
+    catalog = {
+      providers: {
+        constructor: [
+          { id: 'm1', name: 'M1', provider: 'constructor', credential_sources: ['server'], verified: true },
+        ],
+      },
+      providerStatus: {},
+      providerKeys: ['constructor'],
+      originalIds: { constructor: 'constructor' },
+      loaded: true,
+    }
+    renderRouted('/admin/settings?tab=Server')
+    await waitForRow('support_chat_model')
     const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
     await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
     const saveBtn = within(modelRow).getByRole('button', { name: 'Save' })
     const cancelBtn = within(modelRow).getByRole('button', { name: 'Cancel' })
+    const enableRow = document.querySelector('[data-setting-key="enable_support_chat"]') as HTMLElement
     await user.click(saveBtn)
     expect(saveBtn).toBeDisabled()
     expect(cancelBtn).toBeDisabled()
+    expect(within(enableRow).getByRole('switch')).toBeDisabled()
 
     await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
     await waitFor(() => expect(screen.getByText('Failed to refresh AI models')).toBeInTheDocument())

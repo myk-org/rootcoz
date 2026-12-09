@@ -2252,10 +2252,11 @@ class PersistSettingResult:
 
 @dataclass(frozen=True)
 class ResetSettingResult:
-    """Outcome of resetting one DB setting override."""
+    """Outcome of resetting one (or paired) DB setting override."""
 
     content: dict[str, Any]
     tag_facet_changes: list[dict[str, Any]]
+    deleted_keys: list[str]
 
 
 @dataclass(frozen=True)
@@ -2523,7 +2524,7 @@ async def reset_setting(
             status_code=400, detail=f"Server-only setting (env var only): {key}"
         )
 
-    async def _run() -> dict[str, Any]:
+    async def _run() -> tuple[dict[str, Any], list[str]]:
         keys_to_delete = [key]
         if key in _SUPPORT_CHAT_PAIR_KEYS:
             db_settings = await storage.get_server_settings()
@@ -2569,17 +2570,19 @@ async def reset_setting(
                         pair_error = None
                 if pair_error:
                     raise HTTPException(status_code=400, detail=pair_error)
-        deleted = await storage.delete_server_setting(key, deleted_by=username)
-        if not deleted:
+        deleted_keys = await storage.delete_server_settings_batch(
+            keys_to_delete, deleted_by=username
+        )
+        if key not in deleted_keys:
             raise HTTPException(
                 status_code=404, detail=f"Setting '{key}' has no DB override"
             )
-        for extra_key in keys_to_delete[1:]:
-            await storage.delete_server_setting(extra_key, deleted_by=username)
-        remove_from_db_settings_cache(keys_to_delete)
+        remove_from_db_settings_cache(deleted_keys)
         if key in LOG_FILE_SETTINGS:
             active_hooks.apply_log_file()
         content: dict[str, Any] = {"reset": key}
+        if len(deleted_keys) > 1:
+            content["reset_keys"] = deleted_keys
         if key == "record_transcripts" or key in SIDECAR_BRIDGE_SETTINGS:
             synced = await apply_transcript_recording_setting(hooks=active_hooks)
             if not synced and key == "record_transcripts":
@@ -2591,16 +2594,20 @@ async def reset_setting(
                     )
                 ]
         active_hooks.broadcast_change()
-        return content
+        return content, deleted_keys
 
     async with settings_mutation_lock():
-        content, facet_changes = await _run_with_tag_facets_lock(
+        (content, deleted_keys), facet_changes = await _run_with_tag_facets_lock(
             key == "tag_facets",
             _run,
             on_tag_facet_changes=on_tag_facet_changes,
         )
 
-    return ResetSettingResult(content=content, tag_facet_changes=facet_changes)
+    return ResetSettingResult(
+        content=content,
+        tag_facet_changes=facet_changes,
+        deleted_keys=deleted_keys,
+    )
 
 
 def _transform_additional_repos(

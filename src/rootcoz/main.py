@@ -17097,9 +17097,10 @@ async def refresh_ai_models(request: Request) -> dict[str, Any]:
         update_model_catalog(models)
         catalog = build_friendly_catalog(models)
         # A forced refresh also re-reads every deployment-credential listing
-        # (#372): the admin asked for live models, and a custom provider keyed
-        # from the deployment env has no stored key to refresh.
+        # (#372) AND stored server-key provider listings so permission drift
+        # on server keys is picked up by the provider/model pickers immediately.
         deployment_counts = await capture_deployment_provider_listings(force=True)
+        await capture_stored_server_provider_listings()
         logger.info(
             "Model refresh complete: %d models available across %d provider(s)",
             len(models),
@@ -20748,6 +20749,51 @@ async def _clear_stale_deployment_listings(
     return cleared
 
 
+async def capture_stored_server_provider_listings() -> dict[str, int]:
+    """Best-effort re-capture of key-scoped model listings for stored server keys.
+
+    Mirrors ``refresh_server_provider_models`` across all key-capable stored
+    server credentials when an admin triggers a global catalog refresh: keeps
+    existing captured rows on transient failure and binds every write to the
+    credential generation read before discovery so concurrent rotations win.
+    """
+    try:
+        stored_rows = await storage.list_server_ai_providers()
+    except sqlite3.Error, OSError:
+        logger.warning("Unable to list stored server providers during catalog refresh")
+        return {}
+    if not stored_rows:
+        return {}
+    key_capable = _key_capable_ids(await supported_key_providers())
+    counts: dict[str, int] = {}
+    for row in stored_rows:
+        provider = row.get("provider")
+        if not provider or provider.lower() not in key_capable:
+            continue
+        try:
+            key, generation = await storage.get_server_ai_credential_with_generation(
+                provider
+            )
+            if not key or generation is None:
+                continue
+            discovery = await _discover_key_scoped_models(provider, key)
+            models, _status = await _capture_key_scoped_models(
+                provider,
+                key,
+                discovery=discovery,
+                keep_on_failure=True,
+                generation=generation,
+            )
+            counts[provider] = len(models)
+        except Exception:
+            logger.warning(
+                "Best-effort server-key model refresh failed for provider=%s",
+                provider,
+                exc_info=True,
+            )
+    return counts
+
+
 async def capture_deployment_provider_listings(
     *,
     force: bool = False,
@@ -22448,20 +22494,22 @@ async def reset_admin_setting(request: Request, key: str) -> JSONResponse:
         hooks=_settings_hooks(),
         on_tag_facet_changes=_tag_facet_audit_hook(actor=username, request=request),
     )
+    deleted_keys = result.deleted_keys or [key]
     logger.info(
-        "Admin setting reset: key=%s, by=%s",
-        key,
+        "Admin setting reset: keys=%s, by=%s",
+        deleted_keys,
         auth_principal.get_principal(request).username,
     )
-    await record_audit(
-        action="settings.reset",
-        actor=username,
-        message=f"Admin setting reset: key={key}, by={auth_principal.get_principal(request).username}",
-        target_type="setting",
-        target_id=key,
-        details=_audit_setting_details(key),
-        request=request,
-    )
+    for reset_key in deleted_keys:
+        await record_audit(
+            action="settings.reset",
+            actor=username,
+            message=f"Admin setting reset: key={reset_key}, by={auth_principal.get_principal(request).username}",
+            target_type="setting",
+            target_id=reset_key,
+            details=_audit_setting_details(reset_key),
+            request=request,
+        )
     return JSONResponse(content=result.content)
 
 

@@ -1737,14 +1737,26 @@ def test_support_chat_settings_reset_and_import_invariants(
     assert resp.status_code == expected_status, resp.text
 
     # When disabled, resetting either provider or model clears both DB overrides atomically
+    # AND records settings.reset audit entries for both keys.
     if path == "/api/admin/settings/enable_support_chat":
         reset_pair = client.delete(
             "/api/admin/settings/support_chat_provider", headers=_admin_headers()
         )
         assert reset_pair.status_code == 200, reset_pair.text
+        assert reset_pair.json()["reset_keys"] == [
+            "support_chat_provider",
+            "support_chat_model",
+        ]
         db_vals = asyncio.run(storage.get_server_settings())
         assert "support_chat_provider" not in db_vals
         assert "support_chat_model" not in db_vals
+        audit_page = asyncio.run(storage.list_audit_events(limit=50))
+        audited_targets = {
+            row["target_id"]
+            for row in audit_page["events"]
+            if row["action"] == "settings.reset"
+        }
+        assert {"support_chat_provider", "support_chat_model"} <= audited_targets
 
         # Legacy half-configured env setup can always be turned OFF via PUT
         monkeypatch.setenv("ENABLE_SUPPORT_CHAT", "true")

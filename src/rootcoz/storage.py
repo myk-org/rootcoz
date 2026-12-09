@@ -14440,26 +14440,45 @@ async def set_server_setting(key: str, value: str, updated_by: str = "") -> None
     await set_server_settings_batch({key: value}, updated_by)
 
 
-async def delete_server_setting(key: str, deleted_by: str = "") -> bool:
-    """Delete a server setting override (reset to env/default). Records history."""
+async def delete_server_settings_batch(
+    keys: Sequence[str], deleted_by: str = ""
+) -> list[str]:
+    """Delete one or more server setting overrides atomically and record history.
+
+    Returns the keys that actually existed and were deleted, in input order.
+    """
+    unique_keys = list(dict.fromkeys(keys))
+    if not unique_keys:
+        return []
+    placeholders = ",".join("?" for _ in unique_keys)
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT value FROM server_settings WHERE key = ?", (key,)
+            f"SELECT key, value FROM server_settings WHERE key IN ({placeholders})",
+            tuple(unique_keys),
         )
-        row = await cursor.fetchone()
-        if not row:
-            return False
-
-        previous_value = row["value"]
+        existing = {row["key"]: row["value"] for row in await cursor.fetchall()}
+        deleted_keys = [k for k in unique_keys if k in existing]
+        if not deleted_keys:
+            return []
+        for k in deleted_keys:
+            await db.execute(
+                """INSERT INTO server_settings_history (key, value, previous_value, action, changed_by)
+                   VALUES (?, '', ?, 'reset', ?)""",
+                (k, existing[k], deleted_by),
+            )
+        del_placeholders = ",".join("?" for _ in deleted_keys)
         await db.execute(
-            """INSERT INTO server_settings_history (key, value, previous_value, action, changed_by)
-               VALUES (?, '', ?, 'reset', ?)""",
-            (key, previous_value, deleted_by),
+            f"DELETE FROM server_settings WHERE key IN ({del_placeholders})",
+            tuple(deleted_keys),
         )
-        await db.execute("DELETE FROM server_settings WHERE key = ?", (key,))
         await db.commit()
-    logger.info("Server setting reset: key=%s, by=%s", key, deleted_by)
-    return True
+    logger.info("Server setting reset: keys=%s, by=%s", deleted_keys, deleted_by)
+    return deleted_keys
+
+
+async def delete_server_setting(key: str, deleted_by: str = "") -> bool:
+    """Delete a server setting override (reset to env/default). Records history."""
+    return bool(await delete_server_settings_batch([key], deleted_by=deleted_by))
 
 
 async def delete_server_settings(keys: Collection[str]) -> list[str]:
