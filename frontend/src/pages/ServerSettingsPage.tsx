@@ -122,15 +122,15 @@ interface ServerSetting {
   visible_when?: { key: string; in: string[] }
   /**
    * Logical section within a category, when one applies. Covers both
-   * non-collapsible groupings (e.g. `CI Sources` -> `Jenkins`/`Prow`, or
-   * generic SSO policy) and collapsible SSO providers sent from the server's
-   * provider registry (`settings_fields`), so an unknown provider still reaches
-   * its own section without enumerating providers in the frontend.
+   * non-collapsible groupings (e.g. generic SSO policy, Support Chat) and
+   * collapsible sections (e.g. `CI Sources` -> `Jenkins`/`Prow`, and SSO
+   * providers sent from the server's provider registry), so an unknown section
+   * still renders without enumerating providers in the frontend.
    */
   section?: string
   /** Display name for that section. */
   section_label?: string
-  /** True when this section should render as a collapsible block (SSO provider rows). */
+  /** True when this section should render as a collapsible block, collapsed by default. */
   section_collapsible?: boolean
 }
 
@@ -156,17 +156,17 @@ const TEST_INTEGRATIONS: Record<string, string> = {
   Datadog: 'datadog',
 }
 
-// Non-collapsible sections with a section-level test-connection endpoint (section id -> integration id).
+// Sections with a section-level test-connection endpoint (section id -> integration id).
 const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
   jenkins: 'jenkins',
   prow: 'prow',
 }
 
-// Legacy tab names redirected to their unified tab so existing bookmarks and
-// saved localStorage values land on the right place (#749).
-const LEGACY_TAB_ALIASES: Record<string, string> = {
-  Jenkins: 'CI Sources',
-  Prow: 'CI Sources',
+// Legacy tab names redirected to their unified tab and target section so
+// existing bookmarks and saved localStorage values land on the right place (#749, #769).
+const LEGACY_TAB_ALIASES: Record<string, { tab: string; section: string }> = {
+  Jenkins: { tab: 'CI Sources', section: 'jenkins' },
+  Prow: { tab: 'CI Sources', section: 'prow' },
 }
 
 // Sets of choices the server only knows at runtime, fetched from the endpoint
@@ -1489,12 +1489,32 @@ export function ServerSettingsPage() {
   // Precedence: transient ?highlight= tab jump > explicit ?tab= > localStorage > Server.
   const landingTab = allGroups.find(g => g.category === 'Server') ?? allGroups[0]
   const rawCandidateTab = highlightTab || urlTab || storedTab
-  const candidateTab = allGroups.some(g => g.category === rawCandidateTab)
-    ? rawCandidateTab
-    : (LEGACY_TAB_ALIASES[rawCandidateTab] ?? rawCandidateTab)
+  const matchedLegacyAlias = allGroups.some(g => g.category === rawCandidateTab)
+    ? undefined
+    : LEGACY_TAB_ALIASES[rawCandidateTab]
+  const candidateTab = matchedLegacyAlias?.tab ?? rawCandidateTab
   const effectiveTab = allGroups.some(g => g.category === candidateTab)
     ? candidateTab
     : landingTab?.category ?? ''
+
+  // Auto-expand the targeted collapsible section once when landing via a legacy
+  // ?tab=Jenkins / ?tab=Prow deep link or saved tab preference (#769).
+  const appliedLegacyAliasRef = useRef('')
+  useEffect(() => {
+    if (!matchedLegacyAlias) {
+      appliedLegacyAliasRef.current = ''
+      return
+    }
+    if (highlighted || state.settings.length === 0) return
+    if (appliedLegacyAliasRef.current === rawCandidateTab) return
+    appliedLegacyAliasRef.current = rawCandidateTab
+    setExpandedSections((prev) => {
+      if (prev.has(matchedLegacyAlias.section)) return prev
+      const next = new Set(prev)
+      next.add(matchedLegacyAlias.section)
+      return next
+    })
+  }, [matchedLegacyAlias, rawCandidateTab, highlighted, state.settings.length])
 
   // Invalidate in-flight connection tests and release testing state on ANY
   // tab change — manual clicks AND Back/Forward URL navigations alike.
@@ -2119,6 +2139,28 @@ export function ServerSettingsPage() {
         Boolean(committedSearch) ||
         (!!highlighted && rows.some((r) => r.key === highlighted))
 
+      const renderSectionTestButton = (id: string, sectionLabel: string) => {
+        const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
+        if (!sectionIntegration) return null
+        const sectionTarget = `section:${id}`
+        return (
+          <TestConnectionButton
+            targetLabel={sectionLabel}
+            testing={testingTargets.has(sectionTarget)}
+            disabledByEdit={editedSetting?.category === category && editedSetting?.section === id}
+            onClick={() => handleTestConnection(sectionTarget, sectionIntegration)}
+          />
+        )
+      }
+
+      const renderSectionTestBanner = (id: string) => {
+        const result = testResults[`section:${id}`]
+        return result ? <TestResultBanner result={result} className="mx-0 mb-3" /> : null
+      }
+
+      const hasAboveCollapsible = ungrouped.length > 0 || nonCollapsible.size > 0
+      const isSsoProviderCategory = category === 'Auth & Security'
+
       return (
         <>
           {ungrouped.length > 0 && (
@@ -2127,8 +2169,6 @@ export function ServerSettingsPage() {
             </div>
           )}
           {Array.from(nonCollapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
-            const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
-            const sectionTarget = `section:${id}`
             const showDivider = ungrouped.length > 0 || index > 0
             return (
               <div
@@ -2140,25 +2180,16 @@ export function ServerSettingsPage() {
                   <h4 className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
                     {sectionLabel}
                   </h4>
-                  {sectionIntegration && (
-                    <TestConnectionButton
-                      targetLabel={sectionLabel}
-                      testing={testingTargets.has(sectionTarget)}
-                      disabledByEdit={editedSetting?.category === category && editedSetting?.section === id}
-                      onClick={() => handleTestConnection(sectionTarget, sectionIntegration)}
-                    />
-                  )}
+                  {renderSectionTestButton(id, sectionLabel)}
                 </div>
-                {testResults[sectionTarget] && (
-                  <TestResultBanner result={testResults[sectionTarget]} className="mx-0 mb-3" />
-                )}
+                {renderSectionTestBanner(id)}
                 <div className="divide-y divide-border-default">
                   {rows.map(renderSettingRowInRow)}
                 </div>
               </div>
             )
           })}
-          {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }]) => {
+          {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
             const isOpen = expandedSections.has(id) || autoExpand(rows)
             const setCount = rows.filter((r) => r.is_set ?? Boolean(r.value)).length
             const badgeClass =
@@ -2173,36 +2204,56 @@ export function ServerSettingsPage() {
                 : setCount > 0
                   ? `Partial (${setCount}/${rows.length})`
                   : 'Not configured'
+            const containerClass = hasAboveCollapsible
+              ? 'mt-4'
+              : index > 0
+                ? 'mt-4 border-t border-border-default pt-4'
+                : undefined
 
             return (
-              <div key={id} className="mt-4" data-sso-provider={id}>
-                <button
-                  type="button"
-                  aria-expanded={isOpen}
-                  className="flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-surface-hover"
-                  onClick={() =>
-                    setExpandedSections((prev) => {
-                      const next = new Set(prev)
-                      if (next.has(id)) next.delete(id)
-                      else next.add(id)
-                      return next
-                    })
-                  }
-                >
-                  {isOpen ? (
-                    <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
-                  ) : (
-                    <ChevronRight className="h-4 w-4 shrink-0 text-text-tertiary" />
-                  )}
-                  <span className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
-                    {sectionLabel}
-                  </span>
-                  <span
-                    className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+              <div
+                key={id}
+                className={containerClass}
+                data-setting-section={id}
+                data-sso-provider={isSsoProviderCategory ? id : undefined}
+              >
+                <div className="flex w-full items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-surface-hover"
+                    onClick={() =>
+                      setExpandedSections((prev) => {
+                        const next = new Set(prev)
+                        if (next.has(id)) next.delete(id)
+                        else next.add(id)
+                        return next
+                      })
+                    }
                   >
-                    {badgeText}
-                  </span>
-                </button>
+                    {isOpen ? (
+                      <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 shrink-0 text-text-tertiary" />
+                    )}
+                    <span className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
+                      {sectionLabel}
+                    </span>
+                    {isSsoProviderCategory ? (
+                      <span
+                        className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+                      >
+                        {badgeText}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-text-tertiary">
+                        ({rows.length} {rows.length === 1 ? 'setting' : 'settings'})
+                      </span>
+                    )}
+                  </button>
+                  {renderSectionTestButton(id, sectionLabel)}
+                </div>
+                {renderSectionTestBanner(id)}
                 {isOpen && (
                   <div className="divide-y divide-border-default">
                     {rows.map(renderSettingRowInRow)}
