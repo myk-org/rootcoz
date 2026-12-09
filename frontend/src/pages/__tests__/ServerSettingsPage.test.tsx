@@ -456,8 +456,8 @@ describe('ServerSettingsPage tabs and search', () => {
     await waitFor(() => {
       const params = new URLSearchParams(router.state.location.search)
       expect(params.get('search')).toBe('jenkins_url')
+      expect(shown('jenkins_url')).toBe(true)
     })
-    await waitForRow('jenkins_url')
   })
 
   it('preserves ?tab= and localStorage when ?highlight= jumps tabs, clears ?search=, and lets manual clicks or URL changes leave the highlighted tab', async () => {
