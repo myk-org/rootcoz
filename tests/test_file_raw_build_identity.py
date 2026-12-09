@@ -77,7 +77,27 @@ class TestFileRawBuildIdentityValidation:
         assert req.build_url == "https://ci.example.com/job/cli-suite/310/"
 
     @pytest.mark.parametrize("source_type", ["file", "raw"])
-    @pytest.mark.parametrize("bad_build", [0, -1, -99, True, False])
+    def test_build_url_strips_query_and_fragment_and_enforces_length_cap(
+        self, source_type: str
+    ) -> None:
+        base: dict = {"type": source_type}
+        if source_type == "file":
+            base["raw_xml"] = SAMPLE_XML
+        else:
+            base["failures"] = SAMPLE_FAILURES
+
+        req = UnifiedAnalyzeRequest(
+            **base,
+            build_url="https://user:pass@ci.example.com/job/cli-suite/310/?token=secret#frag",  # pragma: allowlist secret
+        )
+        assert req.build_url == "https://ci.example.com/job/cli-suite/310/"
+
+        oversized = "https://ci.example.com/" + "a" * 2100
+        with pytest.raises(ValidationError, match="2048"):
+            UnifiedAnalyzeRequest(**base, build_url=oversized)
+
+    @pytest.mark.parametrize("source_type", ["file", "raw"])
+    @pytest.mark.parametrize("bad_build", [0, -1, -99, True, False, 2**63, 2**64])
     def test_rejects_non_positive_or_bool_build_number(
         self, source_type: str, bad_build: object
     ) -> None:
@@ -145,6 +165,25 @@ class TestFileRawBuildIdentityValidation:
         )
         assert req.build_number is None
         assert req.build_url is None
+
+        # Non-string stored build_url and out-of-range stored build_number also degrade cleanly.
+        req_bad_types = UnifiedAnalyzeRequest.model_validate(
+            {
+                "type": "file",
+                "raw_xml": SAMPLE_XML,
+                "build_number": 2**63,
+                "build_url": ["not", "a", "string"],
+            },
+            context={"stored_replay": True},
+        )
+        assert req_bad_types.build_number is None
+        assert req_bad_types.build_url is None
+
+        # Unicode superscript digits or huge stored digit strings degrade cleanly in CISource.
+        assert FileSource._normalize_build_number("²") is None
+        assert FileSource._normalize_build_number("9" * 5000) is None
+        assert FileSource._normalize_build_number(str(2**63)) is None
+        assert FileSource._normalize_build_number("310") == 310
 
         jenkins_replay = UnifiedAnalyzeRequest.model_validate(
             {
@@ -447,3 +486,47 @@ class TestFileRawEndToEndIdentityAndExport:
         assert all(
             r["job_name"] == "stable-pipeline-suite" for r in history["recent_runs"]
         )
+
+    def test_submit_422_redacts_rejected_schemeless_build_url(
+        self, test_client
+    ) -> None:
+        resp = test_client.post(
+            "/submit",
+            json={
+                "type": "file",
+                "raw_xml": SAMPLE_XML,
+                "build_url": "ci.example.com/job/a/1?token=super_secret_tok_999",  # pragma: allowlist secret
+            },
+        )
+        assert resp.status_code == 422
+        assert "super_secret_tok_999" not in resp.text
+
+    def test_child_export_context_does_not_inherit_parent_build_url(self) -> None:
+        result_data = {
+            "job_name": "parent-pipeline",
+            "build_number": 100,
+            "build_url": "https://ci.example.com/job/parent/100/",
+            "child_job_analyses": [
+                {
+                    "job_name": "child-job",
+                    "build_number": 7,
+                    "failures": [{"test_name": "t1", "analysis": {}}],
+                }
+            ],
+        }
+        ctx = asyncio.run(
+            _build_export_context(
+                job_id="job-child-test",
+                result_data=result_data,
+                settings=Settings(),
+                child_job_name="child-job",
+                child_build_number=7,
+                pushed_by="alice",
+                fetch_history=False,
+                fetch_tracked_in_links=False,
+                build_url="https://ci.example.com/job/parent/100/",
+            )
+        )
+        assert ctx.job_name == "child-job"
+        assert ctx.build_number == "7"
+        assert ctx.build_url == ""

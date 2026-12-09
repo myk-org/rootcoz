@@ -2644,6 +2644,14 @@ class TestUserTagForwardingAndBuildIdentity:
         assert "tok123" not in cleaned
         assert cleaned.startswith("repo:https:")
 
+        # Pasted URLs with whitespace or quotes inside userinfo/query must not leak secrets.
+        spaced_query = sanitize_user_tag(
+            'repo=https://alice:p w@git.example.com/org/repo?token="sec ret_999" tail'  # pragma: allowlist secret
+        )
+        assert spaced_query is not None
+        for leaked in ("alice", "p_w", "sec", "ret_999", "tail"):
+            assert leaked not in spaced_query
+
         long_tag = sanitize_user_tag("k=" + "a" * 300)
         assert long_tag is not None
         assert len(long_tag) == _TAG_MAX_LENGTH
@@ -2674,6 +2682,12 @@ class TestUserTagForwardingAndBuildIdentity:
             "rootcoz.push_id=fake",
             "child_job_name=x",
             "child_build_number=1",
+            # Bare reserved names and prefixes must also be blocked.
+            "job_name",
+            "team",
+            "service",
+            "tfa.stage",
+            "rootcoz.push_id",
         ],
     )
     def test_sanitize_user_tag_blocks_reserved_taxonomy_keys(self, spoofed: str):
@@ -2740,3 +2754,27 @@ class TestUserTagForwardingAndBuildIdentity:
         )
         msg = _message(_exporter()._build_event(context, _failure()))
         assert "- **CI build:** [CI build](https://ci.example.com/runs/abc)" in msg
+
+    def test_event_caps_total_tags_at_datadog_limit_and_omits_oversized_build_link(
+        self,
+    ):
+        from rootcoz.exporters.datadog import _MAX_EVENT_TAGS
+
+        many_tags = [f"k{i}=v{i}" for i in range(150)]
+        oversized_url = "https://ci.example.com/" + "x" * 2100
+        context = _context(
+            job_name="cli-suite",
+            build_number="310",
+            jenkins_url=oversized_url,
+            tags=many_tags,
+        )
+        event = _exporter(service="rootcoz", env="ci")._build_event(
+            context, _failure(details="Important root cause diagnosis text.")
+        )
+        tags = _attributes(event)["tags"]
+        assert len(tags) == _MAX_EVENT_TAGS
+        assert "job_name:cli-suite" in tags
+        assert "build_number:310" in tags
+        msg = _message(event)
+        assert "CI build" not in msg
+        assert "Important root cause diagnosis text." in msg

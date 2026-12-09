@@ -91,7 +91,7 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--source` | `jenkins` (default), `file`, `prow`, or `raw`. |
 | `--job-name`, `-j` | Stable pipeline job name used for history, auto-review, metadata, and the `job_name` tag on Datadog events and metrics (kept separate from the `--name` UI display name). Required for `jenkins` and `prow`; optional override for `file` and `raw` (`file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`; `raw` falls back to `--name` or `raw-analysis-<id>` when omitted). |
 | `--build-number`, `-b` | Build number (positive integer for `jenkins`, `file`, or `raw`), or Prow build ID as a numeric string. Required for `jenkins` and `prow`; optional for `file` and `raw` (defaults to `0` when omitted). |
-| `--build-url`, `--ci-build-url` | Optional CI build URL (`http://` or `https://`, credentials stripped) for `file` and `raw` uploads. Shown as the CI build link in RootCoz and in Datadog events. |
+| `--build-url`, `--ci-build-url` | Optional CI build URL (`http://` or `https://`, up to 2,048 characters; credentials, query strings, and fragments stripped) for `file` and `raw` uploads. Shown as the CI build link in RootCoz and in Datadog events. |
 | `--file`, `-f` | Path to a JUnit XML file. Required for `file`. |
 | `--prow-url`, `--gcs-bucket`, `--gcs-prefix` | Prow Deck URL, artifact bucket, and object prefix. `PROW_URL` and `GCS_BUCKET` also come from the environment. |
 | `--name`, `-n` | Human-readable display name shown in the UI (kept separate from `--job-name`). |

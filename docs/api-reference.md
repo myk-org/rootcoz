@@ -131,7 +131,7 @@ The shared body accepts the server defaults as per-request overrides:
 | --- | --- |
 | `type` | `jenkins`, `file`, `raw`, or `prow` |
 | `job_name`, `build_number` | Jenkins job and build (both required for `jenkins`). Both are also optional for `file` and `raw`: `job_name` sets the stable pipeline identity (history, auto-review, metadata, and Datadog correlation — `file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`, and `raw` falls back to `name` or `raw-analysis-<id>`), and `build_number` accepts any positive integer |
-| `build_url` | Optional CI build URL (`http://` or `https://`, userinfo stripped) for `file` and `raw` uploads; linked in the UI and Datadog events. Rejected for `jenkins` and `prow`, which derive the URL from CI |
+| `build_url` | Optional CI build URL (`http://` or `https://`, up to 2,048 characters; credentials, query strings, and fragments stripped) for `file` and `raw` uploads; linked in the UI and Datadog events. Rejected for `jenkins` and `prow`, which derive the URL from CI |
 | `raw_xml`, `failures`, `passed_tests`, `skipped_tests` | File and raw sources |
 | `prow_job_name`, `build_id`, `gcs_prefix` | Prow build identity and artifact prefix |
 | `prow_url`, `gcs_bucket` | Prow server defaults, overridable per request |

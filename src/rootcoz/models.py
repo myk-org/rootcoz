@@ -26,6 +26,7 @@ from pydantic_core.core_schema import SerializerFunctionWrapHandler
 from rootcoz import get_child_logger
 from rootcoz.config import (
     JENKINS_ARTIFACTS_MAX_SIZE_MB_MAX,
+    SQLITE_INT_MAX,
     atlassian_cloud_id_error,
     jira_site_url_error,
     validate_tests_repo_url,
@@ -40,8 +41,11 @@ from rootcoz.prow_validation import (
 )
 from rootcoz.repository import RESERVED_REPO_NAMES
 from rootcoz.url_utils import (
+    MAX_BUILD_URL_LENGTH,
     mask_stored_url,
+    normalize_build_url,
     sanitize_http_href,
+    strip_url_credentials,
     strip_url_userinfo,
     validate_http_url,
     validate_public_https_url,
@@ -1232,22 +1236,21 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
             raise ValueError("build_number must be an integer")
         return v
 
-    @field_validator("build_url", mode="after")
+    @field_validator("build_url", mode="before")
     @classmethod
-    def _validate_build_url(cls, v: str | None, info: ValidationInfo) -> str | None:
+    def _validate_build_url(cls, v: object, info: ValidationInfo) -> object:
         if v is None:
             return None
         if _is_stored_replay(info):
-            return sanitize_http_href(v) or None
-        validated = validate_http_url(
-            v, field_name="build_url", allowed_schemes=("http", "https")
-        )
-        if not validated:
-            return None
-        cleaned = sanitize_http_href(strip_url_userinfo(validated))
-        if not cleaned:
-            raise ValueError("build_url must be a valid http:// or https:// URL")
-        return cleaned
+            if not isinstance(v, str):
+                return None
+            cleaned = sanitize_http_href(strip_url_credentials(v))
+            if not cleaned or len(cleaned) > MAX_BUILD_URL_LENGTH:
+                return None
+            return cleaned
+        if not isinstance(v, str):
+            return v
+        return normalize_build_url(v, field_name="build_url")
 
     @field_validator("prow_url", mode="before")
     @classmethod
@@ -1280,11 +1283,15 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
                 raise ValueError("raw_xml is required for type=file")
             if self.job_name is not None and not stored_replay:
                 self.job_name = validate_file_job_name(self.job_name)
-            if self.build_number is not None and self.build_number <= 0:
+            if self.build_number is not None and (
+                self.build_number <= 0 or self.build_number > SQLITE_INT_MAX
+            ):
                 if stored_replay:
                     self.build_number = None
                 else:
-                    raise ValueError("build_number must be greater than 0")
+                    raise ValueError(
+                        f"build_number must be between 1 and {SQLITE_INT_MAX}"
+                    )
             if self.failures is not None:
                 raise ValueError(
                     "failures cannot be provided for type=file (use type=raw)"
@@ -1297,11 +1304,15 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
         elif self.type == "raw":
             if self.job_name is not None and not stored_replay:
                 self.job_name = validate_file_job_name(self.job_name)
-            if self.build_number is not None and self.build_number <= 0:
+            if self.build_number is not None and (
+                self.build_number <= 0 or self.build_number > SQLITE_INT_MAX
+            ):
                 if stored_replay:
                     self.build_number = None
                 else:
-                    raise ValueError("build_number must be greater than 0")
+                    raise ValueError(
+                        f"build_number must be between 1 and {SQLITE_INT_MAX}"
+                    )
             has_failures = bool(self.failures)
             has_passed = bool(self.passed_tests)
             has_skipped = bool(self.skipped_tests)

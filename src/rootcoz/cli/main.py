@@ -2146,8 +2146,11 @@ def analyze(
                 err=True,
             )
             raise typer.Exit(1) from None
-        if file_or_raw_build_number <= 0:
-            typer.echo("Error: --build-number must be greater than 0.", err=True)
+        if file_or_raw_build_number <= 0 or file_or_raw_build_number > SQLITE_INT_MAX:
+            typer.echo(
+                f"Error: --build-number must be between 1 and {SQLITE_INT_MAX}.",
+                err=True,
+            )
             raise typer.Exit(1)
 
     if build_url:
@@ -2157,29 +2160,15 @@ def analyze(
                 err=True,
             )
             raise typer.Exit(1)
-        from rootcoz.url_utils import (
-            sanitize_http_href,
-            strip_url_userinfo,
-            validate_http_url,
-        )
+        from rootcoz.url_utils import normalize_build_url
 
         try:
-            validated_url = validate_http_url(
-                build_url,
-                field_name="--build-url",
-                allowed_schemes=("http", "https"),
+            clean_build_url = (
+                normalize_build_url(build_url, field_name="--build-url") or ""
             )
         except ValueError as exc:
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(1) from None
-        if validated_url:
-            clean_build_url = sanitize_http_href(strip_url_userinfo(validated_url))
-            if not clean_build_url:
-                typer.echo(
-                    "Error: --build-url must be a valid http:// or https:// URL",
-                    err=True,
-                )
-                raise typer.Exit(1)
     for flag_name, flag_value in _positive_int_fields.items():
         if flag_value is not None and flag_value <= 0:
             typer.echo(f"Error: {flag_name} must be greater than 0.", err=True)
@@ -2313,7 +2302,7 @@ def analyze(
             post = client.submit if ingest_only else client.analyze
             data = post(
                 job_name=job_name if (job_name or job_name_explicit) else None,
-                build_number=file_or_raw_build_number or 0,
+                build_number=file_or_raw_build_number,
                 name=name,
                 build_url=clean_build_url,
                 type="raw",

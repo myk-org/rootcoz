@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rootcoz import get_child_logger
+from rootcoz.config import SQLITE_INT_MAX
 from rootcoz.engine.core import get_failure_signature, get_legacy_signature
 from rootcoz.models import (
     AdditionalRepo,
@@ -27,7 +28,11 @@ from rootcoz.models import (
     FailureAnalysis,
 )
 from rootcoz.temp_paths import cleanup_off_loop, delete_tree
-from rootcoz.url_utils import sanitize_http_href
+from rootcoz.url_utils import (
+    MAX_BUILD_URL_LENGTH,
+    sanitize_http_href,
+    strip_url_credentials,
+)
 
 INGEST_COMPLETE_SUMMARY = (
     "CI results have been collected and stored. AI analysis has not run. "
@@ -313,22 +318,31 @@ class CISource(ABC):
 
     @staticmethod
     def _normalize_build_number(value: Any) -> int | None:
-        """Return a positive integer build number, or ``None``."""
+        """Return a positive SQLite-safe integer build number, or ``None``."""
         if isinstance(value, bool) or value is None:
             return None
         if isinstance(value, int):
-            return value if value > 0 else None
+            return value if 0 < value <= SQLITE_INT_MAX else None
         if isinstance(value, str):
             stripped = value.strip()
-            if stripped.isdigit():
-                parsed = int(stripped)
-                return parsed if parsed > 0 else None
+            # SQLITE_INT_MAX is 19 digits; ASCII check rejects Unicode digits
+            # that pass str.isdigit() but fail int(), and length cap avoids
+            # Python's int-conversion DoS limit on malformed stored strings.
+            if stripped.isascii() and stripped.isdigit() and len(stripped) <= 20:
+                try:
+                    parsed = int(stripped)
+                except ValueError:
+                    return None
+                return parsed if 0 < parsed <= SQLITE_INT_MAX else None
         return None
 
     @staticmethod
     def _normalize_build_url(value: Any) -> str:
-        """Return a sanitized http(s) build URL without userinfo, or ``""``."""
-        return sanitize_http_href(value) if isinstance(value, str) else ""
+        """Return a sanitized, credential-free http(s) build URL, or ``""``."""
+        if not isinstance(value, str):
+            return ""
+        cleaned = sanitize_http_href(strip_url_credentials(value))
+        return cleaned if cleaned and len(cleaned) <= MAX_BUILD_URL_LENGTH else ""
 
     @staticmethod
     def _extract_job_name(body: Any) -> str | None:

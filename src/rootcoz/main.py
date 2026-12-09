@@ -2239,7 +2239,7 @@ def _reconstruct_from_params(
             or result_data.get("build_url")
             or result_data.get("jenkins_url")
         )
-        if stored_build_url:
+        if isinstance(stored_build_url, str) and stored_build_url:
             unified_fields["build_url"] = stored_build_url
 
     # Rule 2 of #562: a stored malformed URL must degrade, never raise here.
@@ -4257,6 +4257,7 @@ _BODY_LOGGING_SKIP_PATHS = frozenset(
         "/api/feedback/preview",
         "/api/feedback/create",
         "/analyze",
+        "/submit",
         # Chat text is not structurally secret, so key-based masking misses a
         # pasted credential — the same reason the chat prefix is skipped.
         "/api/chat-issue",
@@ -5992,7 +5993,7 @@ async def _finish_ci_ingest(
         analysis_state=analysis_state,
     )
     result_data = analysis_result.model_dump(mode="json")
-    result_data["job_name"] = display_name
+    result_data["job_name"] = metadata_job_name
     result_data["display_name"] = display_name
     _stamp_result_metadata(result_data, source_result)
     child_job_analyses: list[Any] = []
@@ -6563,7 +6564,7 @@ async def _analyze_failures_or_exit(
             )
             fail_data = fail_result.model_dump(mode="json")
             fail_data["error"] = fail_result.summary
-            fail_data["job_name"] = display_name
+            fail_data["job_name"] = metadata_job_name
             fail_data["display_name"] = display_name
             _stamp_result_metadata(fail_data, source_result)
             await _preserve_request_params(job_id, fail_data)
@@ -6594,7 +6595,7 @@ async def _analyze_failures_or_exit(
             )
             result_data = analysis_result.model_dump(mode="json")
             result_data["error"] = analysis_result.summary
-            result_data["job_name"] = display_name
+            result_data["job_name"] = metadata_job_name
             result_data["display_name"] = display_name
             _stamp_result_metadata(result_data, source_result)
             await _preserve_request_params(job_id, result_data)
@@ -6611,7 +6612,7 @@ async def _analyze_failures_or_exit(
             summary="No test failures found and no console output to analyze.",
         )
         result_data = analysis_result.model_dump(mode="json")
-        result_data["job_name"] = display_name
+        result_data["job_name"] = metadata_job_name
         result_data["display_name"] = display_name
         _stamp_result_metadata(result_data, source_result)
         await _preserve_request_params(job_id, result_data)
@@ -6737,7 +6738,7 @@ async def _analyze_failures_or_exit(
         )
         fail_data = fail_result.model_dump(mode="json")
         fail_data["error"] = fail_result.summary
-        fail_data["job_name"] = display_name
+        fail_data["job_name"] = metadata_job_name
         fail_data["display_name"] = display_name
         if child_job_analyses:
             fail_data["child_job_analyses"] = [
@@ -6886,7 +6887,9 @@ async def _process_ci_source_analysis(
     repo_path: Path | None = None
     source: CISource | None = None  # set after source creation; used by cleanup
     source_result = None  # set after source.fetch(); used by _stamp_source_warnings
-    metadata_job_name = display_name  # updated from source_result.identity after fetch
+    metadata_job_name = (
+        body.job_name or body.prow_job_name or display_name
+    )  # updated from source_result.identity after fetch
     extra_labels = body.labels or None
     explicit_metadata = _extract_explicit_metadata(body)
 
@@ -6910,7 +6913,7 @@ async def _process_ci_source_analysis(
             pre_fetch_error = await source.pre_fetch(job_id)
             if pre_fetch_error:
                 fail_data = {
-                    "job_name": display_name,
+                    "job_name": metadata_job_name,
                     "display_name": display_name,
                     "error": pre_fetch_error,
                     "analysis_state": _analysis_state_for_ingest(ingest_only),
@@ -7200,7 +7203,7 @@ async def _process_ci_source_analysis(
                     )
                     result_data = fail_result.model_dump(mode="json")
                     result_data["error"] = summary
-                    result_data["job_name"] = display_name
+                    result_data["job_name"] = metadata_job_name
                     result_data["display_name"] = display_name
                     result_data["child_job_analyses"] = [
                         c.model_dump(mode="json") for c in child_job_analyses
@@ -7273,7 +7276,7 @@ async def _process_ci_source_analysis(
                     failures=[],
                 )
                 result_data = analysis_result.model_dump(mode="json")
-                result_data["job_name"] = display_name
+                result_data["job_name"] = metadata_job_name
                 result_data["display_name"] = display_name
                 result_data["child_job_analyses"] = [
                     c.model_dump(mode="json") for c in child_job_analyses
@@ -7476,7 +7479,7 @@ async def _process_ci_source_analysis(
                 job_id,
                 result_data["failed_analysis_groups"],
             )
-        result_data["job_name"] = display_name
+        result_data["job_name"] = metadata_job_name
         result_data["display_name"] = display_name
         if child_job_analyses:
             result_data["child_job_analyses"] = [
@@ -7584,7 +7587,7 @@ async def _process_ci_source_analysis(
         fail_data["error"] = fail_result.summary
         _stamp_result_metadata(fail_data, source_result)
         await _preserve_request_params(job_id, fail_data)
-        fail_data.setdefault("job_name", display_name)
+        fail_data.setdefault("job_name", metadata_job_name)
         fail_data.setdefault("display_name", display_name)
 
         # Attach token usage even on failure
@@ -14865,7 +14868,7 @@ async def _build_export_context(
             str(
                 result_data.get("build_url")
                 or result_data.get("jenkins_url")
-                or build_url
+                or ("" if child_job_name else build_url)
                 or ""
             )
         ),

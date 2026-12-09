@@ -322,6 +322,42 @@ def strip_url_userinfo_in_text(text: str) -> str:
     return _URL_IN_TEXT.sub(lambda match: strip_url_userinfo(match.group(0)), text)
 
 
+#: Maximum accepted length for caller-supplied CI build URLs (matches Web Push
+#: endpoint bound and keeps Datadog event links well inside the 4,000-char body).
+MAX_BUILD_URL_LENGTH = 2048
+
+
+def normalize_build_url(
+    value: str | None,
+    *,
+    field_name: str = "build_url",
+) -> str | None:
+    """Validate and normalize an optional CI build URL (http/https).
+
+    Single source of truth shared by ``UnifiedAnalyzeRequest`` and the CLI:
+    - ``None`` or blank/whitespace-only string normalizes to ``None``.
+    - Rejects non-HTTP(S) schemes, whitespace/control chars, and malformed URLs.
+    - Strips embedded credentials, query strings, and fragments so signed or
+      token-bearing URLs never leak into storage, API responses, or exports.
+    - Enforces :data:`MAX_BUILD_URL_LENGTH`.
+    """
+    if value is None:
+        return None
+    validated = validate_http_url(
+        value, field_name=field_name, allowed_schemes=("http", "https")
+    )
+    if not validated:
+        return None
+    cleaned = sanitize_http_href(strip_url_credentials(validated))
+    if not cleaned:
+        raise ValueError(f"{field_name} must be a valid http:// or https:// URL")
+    if len(cleaned) > MAX_BUILD_URL_LENGTH:
+        raise ValueError(
+            f"{field_name} must be at most {MAX_BUILD_URL_LENGTH} characters"
+        )
+    return cleaned
+
+
 def strip_url_credentials_in_text(text: str) -> str:
     """Strip userinfo, query, and fragment from every http(s)/git URL in text."""
     if not text:

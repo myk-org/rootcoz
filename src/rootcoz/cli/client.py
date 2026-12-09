@@ -1168,10 +1168,28 @@ class RootCozClient:
         if build_url:
             body["build_url"] = build_url
 
+    @staticmethod
+    def _validate_positive_build_number(
+        build_number: int | None, *, required_for: str = ""
+    ) -> int | None:
+        """Validate a positive SQLite-safe build number."""
+        from rootcoz.config import SQLITE_INT_MAX
+
+        if build_number is None:
+            if required_for:
+                raise ValueError(f"build_number must be positive for {required_for}")
+            return None
+        if isinstance(build_number, bool) or build_number <= 0:
+            suffix = f" for {required_for}" if required_for else ""
+            raise ValueError(f"build_number must be positive{suffix}")
+        if build_number > SQLITE_INT_MAX:
+            raise ValueError(f"build_number must be at most {SQLITE_INT_MAX}")
+        return build_number
+
     def analyze(
         self,
         job_name: str | None = None,
-        build_number: int = 0,
+        build_number: int | None = None,
         *,
         name: str = "",
         tags: list[str] | None = None,
@@ -1212,13 +1230,11 @@ class RootCozClient:
         if body["type"] == "jenkins":
             if not job_name:
                 raise ValueError("job_name is required for Jenkins analysis")
-            if isinstance(build_number, bool) or build_number <= 0:
-                raise ValueError("build_number must be positive for Jenkins analysis")
-            body["build_number"] = build_number
-        elif body["type"] == "raw" and build_number:
-            if isinstance(build_number, bool) or build_number <= 0:
-                raise ValueError("build_number must be positive")
-            body["build_number"] = build_number
+            body["build_number"] = self._validate_positive_build_number(
+                build_number, required_for="Jenkins analysis"
+            )
+        elif body["type"] == "raw" and build_number is not None:
+            body["build_number"] = self._validate_positive_build_number(build_number)
         if job_name is not None and body["type"] in ("jenkins", "raw"):
             body["job_name"] = job_name
         self._apply_optional_analysis_fields(
@@ -1241,7 +1257,7 @@ class RootCozClient:
     def submit(
         self,
         job_name: str | None = None,
-        build_number: int = 0,
+        build_number: int | None = None,
         *,
         name: str = "",
         tags: list[str] | None = None,
@@ -1309,9 +1325,7 @@ class RootCozClient:
         if job_name:
             body["job_name"] = job_name
         if build_number is not None:
-            if isinstance(build_number, bool) or build_number <= 0:
-                raise ValueError("build_number must be positive")
-            body["build_number"] = build_number
+            body["build_number"] = self._validate_positive_build_number(build_number)
         self._apply_optional_analysis_fields(
             body,
             name=name,

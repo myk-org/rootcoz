@@ -4813,6 +4813,20 @@ class TestRootCozClientTagFacets:
         with pytest.raises(ValueError, match="build_number must be positive"):
             client.analyze(
                 type="raw",
+                build_number=0,
+                failures=[{"test_name": "t1", "error_message": "boom"}],
+            )
+        with pytest.raises(ValueError, match="build_number must be positive"):
+            client.analyze(
+                type="raw",
+                build_number=False,
+                failures=[{"test_name": "t1", "error_message": "boom"}],
+            )
+        with pytest.raises(ValueError, match="build_number must be positive"):
+            client.analyze(
+                type="raw",
                 build_number=-5,
                 failures=[{"test_name": "t1", "error_message": "boom"}],
             )
+        with pytest.raises(ValueError, match="build_number must be at most"):
+            client.analyze_file("<testsuite/>", build_number=2**63)
