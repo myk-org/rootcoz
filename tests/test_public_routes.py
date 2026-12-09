@@ -80,6 +80,11 @@ def test_the_sso_surfaces_stay_public() -> None:
         assert doc_path in AGENTS, f"{doc_path} is public but not named in AGENTS.md"
 
 
+@pytest.fixture
+def _public_client(temp_db_path: Path):
+    yield from make_app_client(temp_db_path)
+
+
 @pytest.mark.parametrize(
     ("method", "path"),
     [
@@ -91,11 +96,10 @@ def test_the_sso_surfaces_stay_public() -> None:
     ],
 )
 def test_a_public_sso_route_answers_without_a_session(
-    temp_db_path: Path, method: str, path: str
+    _public_client, method: str, path: str
 ) -> None:
     """Exempted SSO routes reach their handlers anonymously (never rejected with 401)."""
-    with next(make_app_client(temp_db_path)) as client:
-        resp = client.request(method, path, follow_redirects=False)
+    resp = _public_client.request(method, path, follow_redirects=False)
     assert resp.status_code != 401, f"{method} {path} unexpectedly required auth"
 
 

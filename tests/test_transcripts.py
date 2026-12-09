@@ -492,28 +492,37 @@ class TestRuntimeSync:
             monkeypatch.setenv("ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS", raw)
         assert transcripts_module.deployment_record_transcripts() is expected
 
-    def test_entrypoint_capture_idiom_preserves_deployment_value(self, env_bridge):
-        entrypoint = Path("entrypoint.sh").read_text()
+    def test_entrypoint_captures_deployment_before_bridge(self):
+        """The capture export must precede the bridge sourcing in entrypoint.sh."""
+        entrypoint = (Path(__file__).resolve().parents[1] / "entrypoint.sh").read_text()
         capture = entrypoint.index("ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS=")
         source = entrypoint.index(". /data/pi-sidecar/env")
         assert capture < source
 
+    def test_entrypoint_capture_idiom_preserves_deployment_value(self, env_bridge):
+        """Executing the shipped entrypoint.sh capture + bridge block keeps the deployment value."""
+        entrypoint = (Path(__file__).resolve().parents[1] / "entrypoint.sh").read_text()
+        start = entrypoint.index("export ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS=")
+        end = entrypoint.index("fi", entrypoint.index(". /data/pi-sidecar/env")) + 2
+        shipped_block = entrypoint[start:end].replace(
+            "/data/pi-sidecar/env", str(env_bridge)
+        )
         write_transcript_env_bridge(True)
         res = subprocess.run(
             [
                 "/bin/sh",
                 "-c",
                 (
-                    "RECORD_TRANSCRIPTS=false; "
-                    'export ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS="${RECORD_TRANSCRIPTS:-}"; '
-                    f". {env_bridge} && printf '%s' \"$ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS\""
+                    "RECORD_TRANSCRIPTS=false\n"
+                    f"{shipped_block}\n"
+                    'printf "%s:%s" "$ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS" "$RECORD_TRANSCRIPTS"'
                 ),
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res.returncode == 0 and res.stdout == "false"
+        assert res.returncode == 0 and res.stdout == "false:true"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("fail", "expected"), [(False, True), (True, None)])
