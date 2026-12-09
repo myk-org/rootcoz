@@ -20,12 +20,14 @@ from pi_sidecar_client import (
 from rootcoz import get_child_logger
 from rootcoz.ai_client import (
     ANALYSIS_BUILTIN_TOOLS,
+    DEFAULT_THINKING_LEVEL,
     AIResult,
     _sanitize_diagnostic,
     _scrub_answer,
     call_ai,
     call_ai_once,
     format_ai_diagnostic,
+    normalize_thinking_level,
 )
 from rootcoz.engine.chat import analysis_http_tools
 from rootcoz.engine.core import (
@@ -621,6 +623,7 @@ async def analyze_failure_group_with_peers(
     auth_header: str = "",
     all_groups: dict[str, list[FailedTest]] | None = None,
     system_prompt: str | None = None,
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> list[FailureAnalysis]:
     """Analyze a failure group using multi-AI peer consensus.
 
@@ -687,6 +690,7 @@ async def analyze_failure_group_with_peers(
             auth_header=auth_header,
             all_groups=all_groups,
             system_prompt=resolved_system_prompt,
+            ai_thinking_level=ai_thinking_level,
         )
     except AnalysisIncompleteError as exc:
         # The main model narrated instead of answering. That is not a reason to
@@ -939,6 +943,11 @@ async def analyze_failure_group_with_peers(
                         )
                     )
                     last_prompt_chars = len(attempt_prompt)
+                    peer_thinking = normalize_thinking_level(
+                        config.thinking_level
+                        if config.thinking_level is not None
+                        else ai_thinking_level
+                    )
                     peer_kwargs: dict[str, Any] = {
                         "ai_provider": config.ai_provider,
                         "ai_model": config.ai_model,
@@ -949,6 +958,7 @@ async def analyze_failure_group_with_peers(
                     if not use_session:
                         peer_kwargs["tools"] = list(ANALYSIS_BUILTIN_TOOLS)
                         peer_kwargs["system_prompt"] = resolved_system_prompt
+                        peer_kwargs["thinking_level"] = peer_thinking
                         if additional_repos:
                             peer_kwargs["extra_allowed_dirs"] = tuple(
                                 additional_repos.values()
@@ -1231,6 +1241,7 @@ async def analyze_failure_group_with_peers(
                     "ai_call_timeout": ai_call_timeout,
                     "tools": list(ANALYSIS_BUILTIN_TOOLS),
                     "system_prompt": resolved_system_prompt,
+                    "thinking_level": normalize_thinking_level(ai_thinking_level),
                 }
                 if additional_repos:
                     rev_kwargs["extra_allowed_dirs"] = tuple(additional_repos.values())

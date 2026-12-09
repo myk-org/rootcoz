@@ -81,8 +81,10 @@ from rootcoz import (
 )
 from rootcoz import transcripts as sidecar_transcripts
 from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
     SESSION_REFUSAL_MARKER,
     RejectedUserKeyError,
+    _catalog_model_reasoning,
     _setup_usage_recorder,
     ai_user_id,
     ai_username,
@@ -92,6 +94,7 @@ from rootcoz.ai_client import (
     format_ai_diagnostic,
     list_models,
     normalize_provider,
+    normalize_thinking_level,
     registered_provider_ids,
     supported_key_providers,
     update_model_catalog,
@@ -2105,6 +2108,7 @@ _ANALYSIS_SETTINGS_FIELDS = (
     "issue_prompt",
     "tests_repo_url",
     "tests_repo_token",
+    "ai_thinking_level",
     "peer_analysis_max_rounds",
     "enable_jira",
     "jira_project_key",
@@ -2188,6 +2192,7 @@ def _reconstruct_from_params(
         "name": params.get("original_name") or params.get("name") or None,
         "ai_provider": params.get("ai_provider", ""),
         "ai_model": params.get("ai_model", ""),
+        "ai_thinking_level": params.get("ai_thinking_level") or None,
         "wait_for_completion": params.get("wait_for_completion", True),
         "poll_interval_minutes": params.get("poll_interval_minutes", 2),
         "max_wait_minutes": params.get("max_wait_minutes", 0),
@@ -4845,6 +4850,7 @@ def _merge_settings(body: BaseAnalysisRequest, settings: Settings) -> Settings:
         "jira_max_results",
         "atlassian_oauth_cloud_id",
         "jira_site_url",
+        "ai_thinking_level",
         "ai_call_timeout",
         "max_concurrent_ai_calls",
         "enable_jira",
@@ -5779,7 +5785,7 @@ def _build_base_request_params(
         "ai_provider": ai_provider,
         "ai_model": ai_model,
         "peer_ai_configs": [
-            c.model_dump() if hasattr(c, "model_dump") else c
+            c.model_dump(exclude_none=True) if hasattr(c, "model_dump") else c
             for c in (peer_ai_configs_resolved or [])
         ],
         "additional_repos": [
@@ -5845,6 +5851,11 @@ def _apply_base_analysis_overrides(
     # Only persist explicitly submitted tokens — never the server deployment
     # default. Chat sessions must not inherit GITHUB_TOKEN from job params.
     params["github_token"] = body.github_token if body.github_token is not None else ""
+    params["ai_thinking_level"] = normalize_thinking_level(
+        body.ai_thinking_level
+        if body.ai_thinking_level is not None
+        else merged.ai_thinking_level
+    )
     params["ai_call_timeout"] = (
         body.ai_call_timeout
         if body.ai_call_timeout is not None
@@ -6540,6 +6551,7 @@ async def _run_per_group_analysis(
     auth_header: str,
     peer_ai_configs: list[Any] | None = None,
     peer_analysis_max_rounds: int = 3,
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> list[Any]:
     """Run per-group analysis with parallel execution.
 
@@ -6579,6 +6591,7 @@ async def _run_per_group_analysis(
             max_concurrent_ai_calls=max_concurrent_ai_calls,
             auth_header=auth_header,
             all_groups=groups,
+            ai_thinking_level=ai_thinking_level,
         )
 
     coroutines: list[Coroutine[Any, Any, Any]] = [
@@ -6672,6 +6685,7 @@ async def _analyze_failures_or_exit(
             max_concurrent_ai_calls=merged.max_concurrent_ai_calls,
             auth_header=auth_header,
             call_type="console",
+            ai_thinking_level=merged.ai_thinking_level,
         )
         if not success:
             logger.error("Console-only analysis failed: %s", error_text)
@@ -6782,6 +6796,7 @@ async def _analyze_failures_or_exit(
             max_concurrent_ai_calls=merged.max_concurrent_ai_calls,
             peer_ai_configs=peer_ai_configs,
             peer_analysis_max_rounds=merged.peer_analysis_max_rounds,
+            ai_thinking_level=merged.ai_thinking_level,
         )
     except (RuntimeError, ValueError, OSError, TypeError) as exc:
         from rootcoz.engine.chat import safe_exception_frames
@@ -6810,6 +6825,7 @@ async def _analyze_failures_or_exit(
                 additional_repos=cloned_repos or None,
                 max_concurrent_ai_calls=merged.max_concurrent_ai_calls,
                 auth_header=auth_header,
+                ai_thinking_level=merged.ai_thinking_level,
             )
         except (RuntimeError, ValueError, OSError, TypeError) as fallback_exc:
             logger.error(
@@ -7190,6 +7206,7 @@ async def _process_ci_source_analysis(
                 merged,
                 ai_provider=ai_provider,
                 ai_model=ai_model,
+                ai_thinking_level=merged.ai_thinking_level,
                 peer_ai_configs=peer_ai_configs,
                 additional_repos=additional_repos_list,
             )
@@ -7587,6 +7604,7 @@ async def _process_ci_source_analysis(
             summary=summary,
             ai_provider=ai_provider,
             ai_model=ai_model,
+            ai_thinking_level=merged.ai_thinking_level,
             failures=all_analyses,
             enriched_xml=enriched_xml,
             cross_failure_patterns=cross_failure_patterns,
@@ -7615,6 +7633,20 @@ async def _process_ci_source_analysis(
 
         # Attach token usage summary before persisting
         await _attach_token_usage(job_id, result_data)
+        # Reconcile reported ai_thinking_level with what pi-sidecar actually applied
+        # (e.g. non-reasoning models clamped to "off" or free-model caps).
+        recorded_primary_thinking = next(
+            (
+                call.get("thinking_level")
+                for call in (result_data.get("token_usage") or {}).get("calls", [])
+                if call.get("call_type") == "primary" and call.get("thinking_level")
+            ),
+            "",
+        )
+        if recorded_primary_thinking:
+            result_data["ai_thinking_level"] = recorded_primary_thinking
+        elif _catalog_model_reasoning(ai_provider, ai_model) is False:
+            result_data["ai_thinking_level"] = DEFAULT_THINKING_LEVEL
 
         # Populate failure history and auto-review BEFORE marking completed
         await safe_update_progress(job_id, "saving")
@@ -8937,6 +8969,7 @@ async def _reanalyze_failure_background(
     *,
     user_id: int | None = None,
     is_admin: bool = False,
+    ai_thinking_level: str | None = None,
 ) -> None:
     """Background task: re-analyze a single failure in-place."""
     job_id_var.set(job_id)
@@ -9044,6 +9077,8 @@ async def _reanalyze_failure_background(
             shim_data["ai_provider"] = ai_provider
         if ai_model:
             shim_data["ai_model"] = ai_model
+        if ai_thinking_level is not None:
+            shim_data["ai_thinking_level"] = ai_thinking_level
         if ai_call_timeout is not None:
             shim_data["ai_call_timeout"] = ai_call_timeout
         if peer_ai_configs is not None:
@@ -9058,18 +9093,25 @@ async def _reanalyze_failure_background(
             shim_data, context={"stored_replay": True}
         )
         try:
+            # Never pass the parent job_id (a single-failure rerun must not mutate
+            # the parent job's stored request_params) and pass a fresh copy of
+            # Settings (overlay mutates its input in place).
             effective = await resolve_repo_analysis_settings(
-                job_id,
+                None,
                 tests_cloned_path,
                 shim,
-                get_settings(),
+                get_settings().model_copy(),
                 ai_provider=ai_provider,
                 ai_model=ai_model,
+                ai_thinking_level=ai_thinking_level,
                 peer_ai_configs=peer_ai_configs,
                 additional_repos=additional_repos_list,
             )
             ai_provider = effective.ai_provider
             ai_model = effective.ai_model
+            effective_thinking_level = getattr(
+                effective, "ai_thinking_level", DEFAULT_THINKING_LEVEL
+            )
             peer_ai_configs = effective.peer_ai_configs
             additional_repos_list = effective.additional_repos
             # Request-tier values win; effective mirrors shim for these fields
@@ -9212,6 +9254,7 @@ async def _reanalyze_failure_background(
                 additional_repos=cloned_repos or None,
                 max_concurrent_ai_calls=max_concurrent_ai_calls,
                 auth_header=auth_header,
+                ai_thinking_level=effective_thinking_level,
             )
 
         if not analyses:
@@ -9440,10 +9483,13 @@ async def re_analyze_failure(
         # Resolve settings: parent defaults + overrides from request body
         ai_provider = decrypted_params.get("ai_provider", "")
         ai_model = decrypted_params.get("ai_model", "")
+        ai_thinking_level = decrypted_params.get("ai_thinking_level")
         if overrides.ai_provider is not None:
             ai_provider = overrides.ai_provider
         if overrides.ai_model is not None:
             ai_model = overrides.ai_model
+        if "ai_thinking_level" in overrides.model_fields_set:
+            ai_thinking_level = overrides.ai_thinking_level
 
         ai_call_timeout = decrypted_params.get("ai_call_timeout")
         if overrides.ai_call_timeout is not None:
@@ -9623,6 +9669,7 @@ async def re_analyze_failure(
                 child_build_number=match.get("child_build_number", 0),
                 user_id=ai_user_id.get(),
                 is_admin=bool(auth_principal.get_principal(request).is_admin),
+                ai_thinking_level=ai_thinking_level,
             )
         )
         _background_tasks.add(task)
@@ -23755,6 +23802,7 @@ Respond with ONLY a JSON object:
             ai_model=ai_model,
             ai_call_timeout=None,
             tools=[],
+            thinking_level=DEFAULT_THINKING_LEVEL,
             # An error-bearing turn is usable only when it already is the JSON
             # object this endpoint parses.
             accept_turn=lambda text: extract_json_dict(text) is not None,

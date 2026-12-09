@@ -896,6 +896,7 @@ async def run_console_only_analysis(
     peer_analysis_max_rounds: int = 3,
     max_concurrent_ai_calls: int = 3,
     system_prompt: str | None = None,
+    ai_thinking_level: str = "off",
 ) -> tuple[bool, list[FailureAnalysis], str]:
     """Run console-only AI analysis when no structured test failures exist."""
     from rootcoz.engine.core import (
@@ -935,6 +936,7 @@ async def run_console_only_analysis(
             max_concurrent_ai_calls=max_concurrent_ai_calls,
             auth_header=auth_header,
             system_prompt=system_prompt,
+            ai_thinking_level=ai_thinking_level,
         )
         return True, results, ""
     except AnalysisIncompleteError as exc:

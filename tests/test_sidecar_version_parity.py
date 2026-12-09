@@ -100,3 +100,15 @@ def test_sidecar_requirement_floor_drops_orchestrator_config_bloat() -> None:
             f"{source} requires {requirement!r}, below the 5.1.1 floor that drops "
             "the pi-orchestrator-config / onnxruntime dependency chain"
         )
+
+
+def test_sidecar_requirement_floor_supports_thinking_level() -> None:
+    """Both manifests must require >=7.2.0 (thinking_level + reasoning capability)."""
+    for requirement, source in (
+        (_npm_requirement(), "sidecar-helper/package.json"),
+        (_pypi_requirement(), "pyproject.toml"),
+    ):
+        assert _floor(requirement) >= (7, 2, 0), (
+            f"{source} requires {requirement!r}, below the 7.2.0 floor that ships "
+            "thinking_level and model reasoning metadata"
+        )

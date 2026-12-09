@@ -198,6 +198,7 @@ class ChatPreparation:
 
     pair: tuple[str, str]
     task: asyncio.Task[Any]
+    thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL
 
 
 @dataclass
@@ -557,6 +558,7 @@ class ChatModeAdapter(ABC):
         pinned_credential_source: str,
         on_delta: Callable[[str], None],
         on_warning: Callable[[str], None],
+        thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL,
     ) -> tuple[bool, str, str | None]: ...
 
     async def verify_post_ai_access(
@@ -746,6 +748,7 @@ class JobChatAdapter(ChatModeAdapter):
         pinned_credential_source: str,
         on_delta: Callable[[str], None],
         on_warning: Callable[[str], None],
+        thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL,
     ) -> tuple[bool, str, str | None]:
         return await chat_engine.chat_with_ai(
             job_id=self.conversation_id,
@@ -767,6 +770,7 @@ class JobChatAdapter(ChatModeAdapter):
             on_delta=on_delta,
             on_warning=on_warning,
             pinned_credential_source=pinned_credential_source,
+            thinking_level=thinking_level,
         )
 
     def after_turn_completed(self, runtime: ChatRuntime, workspace: Path) -> None:
@@ -872,6 +876,7 @@ class AdminChatAdapter(ChatModeAdapter):
         pinned_credential_source: str,
         on_delta: Callable[[str], None],
         on_warning: Callable[[str], None],
+        thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL,
     ) -> tuple[bool, str, str | None]:
         return await chat_engine.admin_chat_with_ai(
             message=message,
@@ -886,6 +891,7 @@ class AdminChatAdapter(ChatModeAdapter):
             on_delta=on_delta,
             on_warning=on_warning,
             pinned_credential_source=pinned_credential_source,
+            thinking_level=thinking_level,
         )
 
     async def verify_post_ai_access(
@@ -897,6 +903,24 @@ class AdminChatAdapter(ChatModeAdapter):
             )
             return "Admin access required"
         return None
+
+
+def _support_chat_fingerprint(
+    allow_writes: bool, thinking_level: str
+) -> tuple[str, ...]:
+    """Canonical session-reuse fingerprint for Support Chat."""
+    normalized = ai_client.normalize_thinking_level(thinking_level)
+    return ("support_chat", f"writes:{int(allow_writes)}", f"thinking:{normalized}")
+
+
+def _thinking_level_from_fingerprint(
+    fingerprint: tuple[str, ...], fallback: str
+) -> str:
+    """Extract the thinking level encoded in a Support Chat fingerprint."""
+    for item in fingerprint:
+        if item.startswith("thinking:"):
+            return ai_client.normalize_thinking_level(item.removeprefix("thinking:"))
+    return ai_client.normalize_thinking_level(fallback)
 
 
 class SupportChatAdapter(ChatModeAdapter):
@@ -958,15 +982,18 @@ class SupportChatAdapter(ChatModeAdapter):
             )
 
         allow_writes = bool(settings.support_chat_allow_writes)
-        desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
+        support_thinking = ai_client.normalize_thinking_level(
+            settings.support_chat_thinking_level
+        )
+        desired_fp = _support_chat_fingerprint(allow_writes, support_thinking)
 
         active_sid = session_id
         known_fp = (
             runtime.chat_session_tracker_targets.get(active_sid) if active_sid else None
         )
         # Never resume a session whose in-memory token was evicted/restarted or
-        # whose write-mode fingerprint no longer matches — rebuild BEFORE call_ai
-        # so streaming, abort targeting, and session_version stay exact.
+        # whose write-mode / thinking-level fingerprint no longer matches — rebuild
+        # BEFORE call_ai so streaming, abort targeting, and session_version stay exact.
         needs_fresh = (
             not active_sid
             or known_fp != desired_fp
@@ -978,11 +1005,15 @@ class SupportChatAdapter(ChatModeAdapter):
                 selection, allow_writes = await runtime._resolve_support_chat_selection(
                     username
                 )
-                desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
+                support_thinking = ai_client.normalize_thinking_level(
+                    runtime.host.get_settings().support_chat_thinking_level
+                )
+                desired_fp = _support_chat_fingerprint(allow_writes, support_thinking)
                 active_sid = await runtime._create_and_persist_support_session(
                     username,
                     selection,
                     allow_writes,
+                    thinking_level=support_thinking,
                     previous_session_id=session_id,
                 )
             except HTTPException as exc:
@@ -1089,6 +1120,7 @@ class SupportChatAdapter(ChatModeAdapter):
         pinned_credential_source: str,
         on_delta: Callable[[str], None],
         on_warning: Callable[[str], None],
+        thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL,
     ) -> tuple[bool, str, str | None]:
         allow_writes = bool(prepared.extra.get("allow_writes", False))
         replay_history = bool(prepared.extra.get("replay_history", False))
@@ -1105,6 +1137,10 @@ class SupportChatAdapter(ChatModeAdapter):
                 and runtime.get_chat_abort_signal(lock_key).is_set()
             )
 
+        effective_thinking = _thinking_level_from_fingerprint(
+            prepared.tool_fingerprint, thinking_level
+        )
+
         async def _rebuild_lost_session() -> str | None:
             if _is_aborted():
                 return None
@@ -1114,6 +1150,7 @@ class SupportChatAdapter(ChatModeAdapter):
                 cwd=workspace,
                 allow_writes=allow_writes,
                 custom_tools=prepared.custom_tools,
+                thinking_level=effective_thinking,
             )
             if not rebuilt:
                 return None
@@ -1127,6 +1164,7 @@ class SupportChatAdapter(ChatModeAdapter):
                 support_chat.rebind_support_session_token(session_id, rebuilt)
             self._active_session_id = rebuilt
             if runtime is not None and username:
+                runtime.remember_chat_session_tools(rebuilt, prepared.tool_fingerprint)
                 runtime.active_turn_session_ids[lock_key] = rebuilt
                 new_version = runtime.chat_session_version(
                     SUPPORT_CHAT_JOB_ID, username, rebuilt
@@ -1155,6 +1193,7 @@ class SupportChatAdapter(ChatModeAdapter):
             replay_history=replay_history,
             rebuild_session_fn=_rebuild_lost_session,
             should_abort=_is_aborted,
+            thinking_level=effective_thinking,
         )
 
     async def verify_post_ai_access(
@@ -1806,11 +1845,74 @@ class ChatRuntime:
         except ValueError, LookupError, OSError:
             logger.debug("Chat session unavailable for user=%s", username)
             return None
-        return {
+        session_thinking = ai_client.normalize_thinking_level(
+            active.get("thinking_level")
+        )
+        if source == "server":
+            ceiling = await ai_client.free_model_thinking_ceiling(
+                username, "server", raise_on_error=True
+            )
+            if (
+                ceiling is not None
+                and not await ai_client.is_session_allowed_under_free_cap(
+                    active["session_id"], ceiling, raise_on_error=True
+                )
+            ):
+                logger.info(
+                    "Chat session retired for user=%s: session=%s ineligible under free cap=%s",
+                    username,
+                    active["session_id"],
+                    ceiling,
+                )
+                return None
+        payload = {
             "ai_provider": active["ai_provider"],
             "ai_model": active["ai_model"],
             "credential_source": source,
         }
+        if session_thinking != ai_client.DEFAULT_THINKING_LEVEL:
+            payload["thinking_level"] = session_thinking
+        return payload
+
+    async def _check_chat_thinking_level(
+        self,
+        conversation_id: str,
+        username: str,
+        ai_provider: str,
+        ai_model: str,
+        credential_source: str,
+        raw_thinking_level: str | None,
+    ) -> None:
+        """Reject explicit thinking_level changes on an already-active chat session.
+
+        Omitting ``thinking_level`` (``None``) reuses the active session cleanly,
+        and repeating the same request when pi-sidecar clamped the level (e.g.
+        non-reasoning model or unsupported upper tier) does not trigger a 409.
+        """
+        if raw_thinking_level is None:
+            return
+        active_row = await storage.get_latest_chat_session(conversation_id, username)
+        active_thinking = ai_client.normalize_thinking_level(
+            (active_row or {}).get("thinking_level")
+        )
+        stored_requested = (active_row or {}).get("requested_thinking_level") or ""
+        requested_thinking = await ai_client.effective_thinking_level_for_call(
+            username,
+            ai_provider,
+            ai_model,
+            credential_source,
+            raw_thinking_level,
+        )
+        if requested_thinking == active_thinking:
+            return
+        if stored_requested and requested_thinking == stored_requested:
+            return
+        if (
+            active_thinking == ai_client.DEFAULT_THINKING_LEVEL
+            and ai_client._catalog_model_reasoning(ai_provider, ai_model) is False
+        ):
+            return
+        raise HTTPException(status_code=409, detail=_CHAT_PAIR_CONFLICT_DETAIL)
 
     async def current_chat_choice(
         self, job_id: str, username: str
@@ -2136,6 +2238,8 @@ class ChatRuntime:
         session_id: str | None,
         credential_generation: int | None,
         tool_fingerprint: tuple[str, ...],
+        thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL,
+        requested_thinking_level: str | None = None,
     ) -> str | None:
         if not session_id:
             return session_id
@@ -2150,6 +2254,8 @@ class ChatRuntime:
             session_id=session_id,
             status="completed",
             credential_generation=credential_generation,
+            thinking_level=thinking_level,
+            requested_thinking_level=requested_thinking_level or "",
         )
         if not saved:
             await self._call_discard_unsaved_ai_session(
@@ -2178,6 +2284,14 @@ class ChatRuntime:
         selection = await self._call_validate_chat_selection(body, username)
         ai_provider, ai_model = selection.as_pair()
         credential_source = selection.credential_source
+        raw_thinking = getattr(body, "thinking_level", None)
+        thinking_level = await ai_client.effective_thinking_level_for_call(
+            username,
+            ai_provider,
+            ai_model,
+            credential_source,
+            raw_thinking,
+        )
         existing_session_id, _ = await self._call_check_chat_session_choice(
             job_id,
             username,
@@ -2186,6 +2300,15 @@ class ChatRuntime:
             credential_source,
             allow_empty=True,
         )
+        if existing_session_id:
+            await self._check_chat_thinking_level(
+                job_id,
+                username,
+                ai_provider,
+                ai_model,
+                credential_source,
+                raw_thinking,
+            )
 
         self.raise_if_chat_job_deleted(job_id)
         workspace = await self._call_enter_chat_workspace(job_id, username, "Chat init")
@@ -2243,6 +2366,12 @@ class ChatRuntime:
                 settings=settings,
             )
             self.raise_if_chat_job_deleted(job_id)
+            previous_row = await storage.get_latest_chat_session(job_id, username)
+            previous_session_id = (
+                previous_row["session_id"]
+                if previous_row and previous_row.get("session_id")
+                else None
+            )
             if not await self.available_chat_session(job_id, username):
                 custom_tools: list[dict[str, Any]] = []
                 issue_repos = self.host.job_issue_repo_slugs(decrypted_params)[1]
@@ -2306,12 +2435,16 @@ class ChatRuntime:
                         issue_repos=tuple(sorted(issue_repos)),
                         tracker_unavailable=tracker_unavailable,
                         pinned_credential_source=credential_source,
+                        thinking_level=thinking_level,
                     )
                 if job_id in self.chat_jobs_deleting and session_id:
                     await self._call_discard_unsaved_ai_session(
                         session_id, username, ai_provider
                     )
                 self.raise_if_chat_job_deleted(job_id)
+                applied_thinking = (
+                    ai_client.get_session_thinking_level(session_id) or thinking_level
+                )
                 session_id = await self._persist_init_session(
                     conversation_id=job_id,
                     username=username,
@@ -2322,7 +2455,15 @@ class ChatRuntime:
                     tool_fingerprint=self.chat_tool_fingerprint(
                         tracker_targets, custom_tools
                     ),
+                    thinking_level=applied_thinking,
+                    requested_thinking_level=thinking_level,
                 )
+                if (
+                    session_id
+                    and previous_session_id
+                    and previous_session_id != session_id
+                ):
+                    await self._revoke_superseded_chat_session(previous_session_id)
                 welcome_text = chat_engine.build_welcome_message(
                     job_name=result_data.get("job_name", "unknown"),
                     build_number=self.host.resolve_display_build_id(result_data),
@@ -2478,9 +2619,12 @@ class ChatRuntime:
         """Start preparing a job chat workspace in the background with handshake."""
         key = f"{job_id}:{username}"
         pair = (ai_client.public_provider_name(body.ai_provider), body.ai_model)
+        thinking_level = ai_client.normalize_thinking_level(
+            getattr(body, "thinking_level", None)
+        )
         live = self.chat_prep_tasks.get(key)
         if live is not None and not live.task.done():
-            if live.pair != pair:
+            if live.pair != pair or live.thinking_level != thinking_level:
                 raise HTTPException(status_code=409, detail=_CHAT_PAIR_CONFLICT_DETAIL)
             return {"ready": False, "preparing": self.live_chat_prep_phase(key)}
 
@@ -2490,7 +2634,9 @@ class ChatRuntime:
         task = self.host.spawn_background(
             self.run_chat_preparation(job_id, username, body, handshake)
         )
-        self.chat_prep_tasks[key] = ChatPreparation(pair=pair, task=task)
+        self.chat_prep_tasks[key] = ChatPreparation(
+            pair=pair, task=task, thinking_level=thinking_level
+        )
         task.add_done_callback(
             partial(self.settle_chat_preparation, job_id, username, handshake)
         )
@@ -2523,6 +2669,14 @@ class ChatRuntime:
             selection = await self._call_validate_chat_selection(body, username)
             ai_provider, ai_model = selection.as_pair()
             credential_source = selection.credential_source
+            raw_thinking = getattr(body, "thinking_level", None)
+            thinking_level = await ai_client.effective_thinking_level_for_call(
+                username,
+                ai_provider,
+                ai_model,
+                credential_source,
+                raw_thinking,
+            )
             session_id, _ = await self._call_check_chat_session_choice(
                 ADMIN_CHAT_JOB_ID,
                 username,
@@ -2531,6 +2685,15 @@ class ChatRuntime:
                 credential_source,
                 allow_empty=True,
             )
+            if session_id:
+                await self._check_chat_thinking_level(
+                    ADMIN_CHAT_JOB_ID,
+                    username,
+                    ai_provider,
+                    ai_model,
+                    credential_source,
+                    raw_thinking,
+                )
             workspace = await self._call_enter_chat_workspace(
                 ADMIN_CHAT_JOB_ID, username, "Admin chat init"
             )
@@ -2541,6 +2704,14 @@ class ChatRuntime:
                         ADMIN_CHAT_JOB_ID, username
                     ),
                 )
+            previous_row = await storage.get_latest_chat_session(
+                ADMIN_CHAT_JOB_ID, username
+            )
+            previous_session_id = (
+                previous_row["session_id"]
+                if previous_row and previous_row.get("session_id")
+                else None
+            )
             if not await self.available_chat_session(ADMIN_CHAT_JOB_ID, username):
                 custom_tools: list[dict[str, Any]] = []
                 settings = self.host.get_settings()
@@ -2591,11 +2762,15 @@ class ChatRuntime:
                             custom_tools=custom_tools,
                             tracker_unavailable=tracker_unavailable,
                             pinned_credential_source=credential_source,
+                            thinking_level=thinking_level,
                         )
                     except SessionCreationRefused as exc:
                         raise HTTPException(status_code=422, detail=str(exc)) from None
                     except httpx.HTTPStatusError as exc:
                         raise chat_start_sidecar_error(exc) from None
+                applied_thinking = (
+                    ai_client.get_session_thinking_level(session_id) or thinking_level
+                )
                 session_id = await self._persist_init_session(
                     conversation_id=ADMIN_CHAT_JOB_ID,
                     username=username,
@@ -2604,7 +2779,15 @@ class ChatRuntime:
                     session_id=session_id,
                     credential_generation=credential_generation,
                     tool_fingerprint=tracker_targets,
+                    thinking_level=applied_thinking,
+                    requested_thinking_level=thinking_level,
                 )
+                if (
+                    session_id
+                    and previous_session_id
+                    and previous_session_id != session_id
+                ):
+                    await self._revoke_superseded_chat_session(previous_session_id)
         logger.info("Admin chat init: workspace=%s, session=%s", workspace, session_id)
         if session_id:
             self._call_notify_chat_changed(ADMIN_CHAT_JOB_ID, username=username)
@@ -2619,11 +2802,15 @@ class ChatRuntime:
             settings.support_chat_provider
         )
         model = (settings.support_chat_model or "").strip()
+        thinking_level = ai_client.normalize_thinking_level(
+            settings.support_chat_thinking_level
+        )
         return {
             "enabled": bool(settings.enable_support_chat),
             "configured": bool(provider and model),
             "provider": provider,
             "model": model,
+            "thinking_level": thinking_level,
             "allow_writes": bool(settings.support_chat_allow_writes),
         }
 
@@ -2679,6 +2866,14 @@ class ChatRuntime:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return selection, bool(settings.support_chat_allow_writes)
 
+    async def _revoke_superseded_chat_session(self, old_session_id: str | None) -> None:
+        """Tombstone and delete a superseded chat sidecar session."""
+        if not old_session_id:
+            return
+        self.chat_session_tracker_targets.pop(old_session_id, None)
+        await storage.revoke_ai_session_source(old_session_id)
+        await self._call_revoke_ai_sessions([old_session_id])
+
     async def _revoke_superseded_support_session(
         self, old_session_id: str | None
     ) -> None:
@@ -2686,9 +2881,7 @@ class ChatRuntime:
         if not old_session_id:
             return
         support_chat.revoke_support_session_token(old_session_id)
-        self.chat_session_tracker_targets.pop(old_session_id, None)
-        await storage.revoke_ai_session_source(old_session_id)
-        await self._call_revoke_ai_sessions([old_session_id])
+        await self._revoke_superseded_chat_session(old_session_id)
 
     async def _create_and_persist_support_session(
         self,
@@ -2696,11 +2889,13 @@ class ChatRuntime:
         selection: ai_catalog.ResolvedAiSelection,
         allow_writes: bool,
         *,
+        thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL,
         previous_session_id: str | None = None,
     ) -> str:
         """Create and persist a fresh Support Chat sidecar session with bound tools."""
         cwd = support_chat.ensure_support_chat_cwd()
         ai_provider, ai_model = selection.as_pair()
+        effective_thinking = ai_client.normalize_thinking_level(thinking_level)
         session_token = support_chat.mint_support_session_token(
             username=username,
             allow_writes=allow_writes,
@@ -2720,6 +2915,7 @@ class ChatRuntime:
                     cwd=cwd,
                     allow_writes=allow_writes,
                     custom_tools=custom_tools,
+                    thinking_level=effective_thinking,
                 )
             except SessionCreationRefused as exc:
                 support_chat.discard_support_session_token(session_token)
@@ -2733,6 +2929,9 @@ class ChatRuntime:
         if not session_id:
             support_chat.discard_support_session_token(session_token)
             return ""
+        applied_thinking = (
+            ai_client.get_session_thinking_level(session_id) or effective_thinking
+        )
         support_chat.bind_support_session_token(session_token, session_id)
         persisted = await self._persist_init_session(
             conversation_id=SUPPORT_CHAT_JOB_ID,
@@ -2741,7 +2940,10 @@ class ChatRuntime:
             ai_model=ai_model,
             session_id=session_id,
             credential_generation=credential_generation,
-            tool_fingerprint=("support_chat", f"writes:{int(allow_writes)}"),
+            tool_fingerprint=_support_chat_fingerprint(
+                allow_writes, effective_thinking
+            ),
+            thinking_level=applied_thinking,
         )
         if not persisted:
             support_chat.revoke_support_session_token(session_id)
@@ -2750,57 +2952,89 @@ class ChatRuntime:
             await self._revoke_superseded_support_session(previous_session_id)
         return persisted
 
+    async def _ensure_support_chat_session(
+        self,
+        username: str,
+        *,
+        log_auto_init: bool = False,
+    ) -> tuple[str, ai_catalog.ResolvedAiSelection, bool, str]:
+        """Resolve live Support Chat settings and reuse or recreate the session.
+
+        Caller MUST hold ``self.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}")``.
+        """
+        selection, allow_writes = await self._resolve_support_chat_selection(username)
+        ai_provider, ai_model = selection.as_pair()
+        support_thinking = ai_client.normalize_thinking_level(
+            self.host.get_settings().support_chat_thinking_level
+        )
+        active = await self.available_chat_session(SUPPORT_CHAT_JOB_ID, username)
+        latest = await storage.get_latest_chat_session(SUPPORT_CHAT_JOB_ID, username)
+        existing_fp = (
+            self.chat_session_tracker_targets.get(latest["session_id"])
+            if latest
+            else None
+        )
+        desired_fp = _support_chat_fingerprint(allow_writes, support_thinking)
+        needs_reinit = (
+            not active
+            or not latest
+            or (active["ai_provider"], active["ai_model"]) != (ai_provider, ai_model)
+            or active.get("credential_source") != "server"
+            or existing_fp != desired_fp
+            or not support_chat.has_support_session_token(latest["session_id"])
+        )
+        if needs_reinit or latest is None:
+            if log_auto_init:
+                logger.info(
+                    "Support chat: auto-initializing session for user=%s (%s/%s, thinking=%s, writes=%s)",
+                    username,
+                    ai_provider,
+                    ai_model,
+                    support_thinking,
+                    allow_writes,
+                )
+            session_id = await self._create_and_persist_support_session(
+                username,
+                selection,
+                allow_writes,
+                thinking_level=support_thinking,
+                previous_session_id=latest["session_id"] if latest else None,
+            )
+        else:
+            session_id = latest["session_id"]
+        return session_id, selection, allow_writes, support_thinking
+
     async def init_support_chat(self, username: str) -> dict[str, Any]:
         """Initialize or reuse Support Chat session from live server Settings."""
         async with self.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"):
-            selection, allow_writes = await self._resolve_support_chat_selection(
-                username
-            )
-            ai_provider, ai_model = selection.as_pair()
-            active = await self.available_chat_session(SUPPORT_CHAT_JOB_ID, username)
-            latest = await storage.get_latest_chat_session(
-                SUPPORT_CHAT_JOB_ID, username
-            )
-            existing_fp = (
-                self.chat_session_tracker_targets.get(latest["session_id"])
-                if latest
-                else None
-            )
-            desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
-            needs_reinit = (
-                not active
-                or not latest
-                or (active["ai_provider"], active["ai_model"])
-                != (ai_provider, ai_model)
-                or active.get("credential_source") != "server"
-                or existing_fp != desired_fp
-                or not support_chat.has_support_session_token(latest["session_id"])
-            )
-            if needs_reinit or latest is None:
-                session_id = await self._create_and_persist_support_session(
-                    username,
-                    selection,
-                    allow_writes,
-                    previous_session_id=latest["session_id"] if latest else None,
-                )
-            else:
-                session_id = latest["session_id"]
+            (
+                session_id,
+                selection,
+                allow_writes,
+                support_thinking,
+            ) = await self._ensure_support_chat_session(username)
+        ai_provider, ai_model = selection.as_pair()
 
         logger.info(
-            "Support chat init: user=%s provider=%s model=%s allow_writes=%s session=%s",
+            "Support chat init: user=%s provider=%s model=%s thinking_level=%s allow_writes=%s session=%s",
             username,
             ai_provider,
             ai_model,
+            support_thinking,
             allow_writes,
             session_id,
         )
         if session_id:
             self._call_notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
+        applied_thinking = (
+            ai_client.get_session_thinking_level(session_id) or support_thinking
+        )
         return {
             "ready": True,
             "session_id": session_id,
             "ai_provider": ai_provider,
             "ai_model": ai_model,
+            "thinking_level": applied_thinking,
             "allow_writes": allow_writes,
             "active_session_version": self.chat_session_version(
                 SUPPORT_CHAT_JOB_ID, username, session_id or None
@@ -2818,42 +3052,13 @@ class ChatRuntime:
         """Queue a Support Chat message, auto-reinitializing if settings changed."""
         adapter = SupportChatAdapter()
         async with self.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"):
-            selection, allow_writes = await self._resolve_support_chat_selection(
-                username
-            )
+            (
+                _,
+                selection,
+                _,
+                _,
+            ) = await self._ensure_support_chat_session(username, log_auto_init=True)
             ai_provider, ai_model = selection.as_pair()
-            active = await self.available_chat_session(SUPPORT_CHAT_JOB_ID, username)
-            latest = await storage.get_latest_chat_session(
-                SUPPORT_CHAT_JOB_ID, username
-            )
-            existing_fp = (
-                self.chat_session_tracker_targets.get(latest["session_id"])
-                if latest
-                else None
-            )
-            desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
-            if (
-                not active
-                or not latest
-                or (active["ai_provider"], active["ai_model"])
-                != (ai_provider, ai_model)
-                or active.get("credential_source") != "server"
-                or existing_fp != desired_fp
-                or not support_chat.has_support_session_token(latest["session_id"])
-            ):
-                logger.info(
-                    "Support chat: auto-initializing session for user=%s (%s/%s, writes=%s)",
-                    username,
-                    ai_provider,
-                    ai_model,
-                    allow_writes,
-                )
-                await self._create_and_persist_support_session(
-                    username,
-                    selection,
-                    allow_writes,
-                    previous_session_id=latest["session_id"] if latest else None,
-                )
 
             user_msg_id, assistant_msg_id = await storage.add_chat_message_pair(
                 job_id=SUPPORT_CHAT_JOB_ID,
@@ -2996,6 +3201,14 @@ class ChatRuntime:
                 ai_model,
                 credential_source,
             )
+            await self._check_chat_thinking_level(
+                conversation_id,
+                username,
+                ai_provider,
+                ai_model,
+                credential_source,
+                getattr(body, "thinking_level", None),
+            )
             notice = await adapter.issue_blocked_notice(
                 self, message=body.message, username=username
             )
@@ -3115,6 +3328,16 @@ class ChatRuntime:
                                     ai_model,
                                     credential_source,
                                 )
+                                active_session_row = (
+                                    await storage.get_latest_chat_session(
+                                        conversation_id, username
+                                    )
+                                )
+                                session_thinking_level = (
+                                    ai_client.normalize_thinking_level(
+                                        (active_session_row or {}).get("thinking_level")
+                                    )
+                                )
 
                                 credential_generation = (
                                     await self._credential_generation_for_source(
@@ -3197,6 +3420,15 @@ class ChatRuntime:
 
                                 if prepared.override_session_id is not None:
                                     last_session_id = prepared.override_session_id
+                                    session_thinking_level = (
+                                        ai_client.get_session_thinking_level(
+                                            last_session_id
+                                        )
+                                        or _thinking_level_from_fingerprint(
+                                            prepared.tool_fingerprint,
+                                            session_thinking_level,
+                                        )
+                                    )
 
                                 # A resumed session keeps its creation-time tools, so
                                 # rebuild when the tool/graph fingerprint changed.
@@ -3254,6 +3486,7 @@ class ChatRuntime:
                                     conversation_id, username, assistant_msg_id
                                 ),
                                 on_warning=turn_warnings.append,
+                                thinking_level=session_thinking_level,
                             )
                             turn_elapsed = _time.monotonic() - turn_started
 
@@ -3359,6 +3592,13 @@ class ChatRuntime:
                             self.remember_chat_session_tools(
                                 new_session_id, prepared.tool_fingerprint
                             )
+                            persisted_thinking_level = (
+                                ai_client.get_session_thinking_level(new_session_id)
+                                or _thinking_level_from_fingerprint(
+                                    prepared.tool_fingerprint,
+                                    session_thinking_level,
+                                )
+                            )
                             saved = await storage.complete_chat_message_if_generation(
                                 assistant_msg_id,
                                 content=response_text,
@@ -3367,6 +3607,7 @@ class ChatRuntime:
                                 session_id=new_session_id or "",
                                 credential_generation=credential_generation,
                                 server_source=credential_source == "server",
+                                thinking_level=persisted_thinking_level,
                             )
                             if not saved:
                                 await self.discard_unsaved_chat_response(

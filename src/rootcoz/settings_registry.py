@@ -36,6 +36,8 @@ from pydantic_core import InitErrorDetails
 from rootcoz import ai_client, get_child_logger, storage
 from rootcoz import transcripts as sidecar_transcripts
 from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
+    THINKING_LEVELS,
     normalize_provider,
     parse_ambient_auth_provider_ids,
 )
@@ -503,6 +505,17 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 visible_when={"key": "enable_support_chat", "in": ["true"]},
             ),
             SettingSpec(
+                "support_chat_thinking_level",
+                label_override="Support chat thinking level",
+                defaults_hidden=True,
+                options=THINKING_LEVELS,
+                pre_validate_model=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
                 "support_chat_allow_writes",
                 defaults_hidden=True,
                 section="support_chat",
@@ -616,6 +629,12 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         (
             SettingSpec("ai_provider", label_override="AI provider"),
             SettingSpec("ai_model", label_override="AI model"),
+            SettingSpec(
+                "ai_thinking_level",
+                label_override="AI thinking level",
+                options=THINKING_LEVELS,
+                pre_validate_model=True,
+            ),
             SettingSpec("ai_call_timeout", label_override="AI call timeout"),
             SettingSpec(
                 "max_concurrent_ai_calls",
@@ -626,6 +645,12 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "enable_free_models",
                 label_override="Enable free AI models",
+            ),
+            SettingSpec(
+                "free_models_max_thinking_level",
+                label_override="Free models max thinking level",
+                options=THINKING_LEVELS,
+                pre_validate_model=True,
             ),
             SettingSpec(
                 "ambient_auth_providers",
@@ -1091,6 +1116,7 @@ SUPPORT_CHAT_GOVERNANCE_SETTINGS: frozenset[str] = frozenset(
         "support_chat_allow_writes",
         "support_chat_provider",
         "support_chat_model",
+        "support_chat_thinking_level",
     }
 )
 SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
@@ -1929,6 +1955,16 @@ def normalize_setting_override(key: str, value: str) -> str:
     """Normalize persisted setting overrides whose blank values coerce to a fixed default."""
     if key == "feedback_repo_url":
         return normalize_feedback_repo_url(value)
+    if (
+        key
+        in (
+            "ai_thinking_level",
+            "free_models_max_thinking_level",
+            "support_chat_thinking_level",
+        )
+        and not value.strip()
+    ):
+        return DEFAULT_THINKING_LEVEL
     return value
 
 
@@ -1985,6 +2021,12 @@ async def validate_settings_updates(
         )
     ):
         errors.append(f"Duplicate additional repo names: {', '.join(dupes)}")
+
+    if settings_updates.get("peer_ai_configs"):
+        try:
+            parse_peer_configs(str(settings_updates["peer_ai_configs"]))
+        except ValueError as exc:
+            errors.append(f"peer_ai_configs: {exc}")
 
     cloud_id = settings_updates.get("atlassian_oauth_cloud_id")
     if cloud_id and (cloud_id_error := atlassian_cloud_id_error(str(cloud_id))):

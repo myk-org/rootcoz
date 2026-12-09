@@ -1,6 +1,7 @@
 import { Input } from '@/components/ui/input'
 import { FieldLabel } from '@/components/shared/FieldLabel'
 import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
+import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
 import { allowsUnverified, analysisProviderIds, usableModels, useProviderCatalog } from '@/lib/providerCatalog'
 import { useAuth } from '@/lib/auth'
 import { toIntInRange } from '@/lib/utils'
@@ -18,6 +19,8 @@ interface PeerConfigListProps {
   forceServer?: boolean
   /** Row-specific add label (Server Settings names the field it adds). */
   addLabel?: string
+  /** Effective primary thinking level shown in the peer's "Inherit primary" option. */
+  primaryThinkingLevel?: string
 }
 
 export function PeerConfigList({
@@ -27,6 +30,7 @@ export function PeerConfigList({
   setMaxRounds,
   forceServer = false,
   addLabel = 'Add Peer',
+  primaryThinkingLevel = 'off',
 }: PeerConfigListProps) {
   const { canUseServerProviders, canUseFreeProviders } = useAuth()
   const { providers, providerStatus } = useProviderCatalog()
@@ -83,6 +87,20 @@ export function PeerConfigList({
                 onChange={(val) => updatePeer(peer.id, { ai_model: val })}
                 forceServer={forceServer}
                 label={`Peer ${i + 1} model`}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <FieldLabel>Thinking Level</FieldLabel>
+              <ThinkingLevelPicker
+                value={peer.thinking_level ?? ''}
+                onChange={(val) =>
+                  updatePeer(peer.id, { thinking_level: val || undefined })
+                }
+                provider={peer.ai_provider}
+                model={peer.ai_model}
+                allowInherit
+                inheritLabel={`Inherit primary (${primaryThinkingLevel || 'off'})`}
+                label={`Peer ${i + 1} thinking level`}
               />
             </div>
           </div>

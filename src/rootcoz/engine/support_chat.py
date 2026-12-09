@@ -1348,6 +1348,7 @@ async def init_support_chat_session(
     cwd: Path,
     allow_writes: bool,
     custom_tools: list[dict[str, Any]] | None = None,
+    thinking_level: str | None = None,
 ) -> str | None:
     """Create a Support Chat sidecar session with ``tools=[]`` and server credentials."""
     system_prompt = build_support_system_prompt(
@@ -1365,6 +1366,7 @@ async def init_support_chat_session(
         builtin_tools=(),
         pinned_credential_source="server",
         force_credential_source=True,
+        thinking_level=thinking_level,
     )
 
 
@@ -1384,6 +1386,7 @@ async def support_chat_with_ai(
     replay_history: bool = False,
     rebuild_session_fn: Callable[[], Awaitable[str | None]] | None = None,
     should_abort: Callable[[], bool] | None = None,
+    thinking_level: str = chat_engine.DEFAULT_THINKING_LEVEL,
 ) -> tuple[bool, str, str | None]:
     """Run one Support Chat turn with ``tools=[]``, isolated cwd, and server credentials."""
 
@@ -1415,4 +1418,5 @@ async def support_chat_with_ai(
         replay_history=replay_history,
         rebuild_session_fn=rebuild_session_fn,
         should_abort=should_abort,
+        thinking_level=thinking_level,
     )

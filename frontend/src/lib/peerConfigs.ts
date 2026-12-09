@@ -1,0 +1,88 @@
+import type { AiConfig } from '@/types'
+
+export const THINKING_LEVELS = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const
+
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number]
+
+const THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVELS)
+
+export type PeerConfigRow = AiConfig & { id: string }
+
+function splitOutsideBrackets(raw: string): string[] {
+  const parts: string[] = []
+  let current = ''
+  let depth = 0
+  for (const ch of raw) {
+    if (ch === '[') { depth++; current += ch }
+    else if (ch === ']') { depth--; current += ch }
+    else if (ch === ',' && depth === 0) { parts.push(current); current = '' }
+    else { current += ch }
+  }
+  if (current) parts.push(current)
+  return parts
+}
+
+function splitThinkingSuffix(rest: string): { model: string; thinkingLevel?: ThinkingLevel } {
+  const marker = ':thinking='
+  const lastClose = rest.lastIndexOf(']')
+  const searchStart = lastClose >= 0 ? lastClose + 1 : 0
+  const idx = rest.indexOf(marker, searchStart)
+  if (idx < 0) {
+    return { model: rest.trim() }
+  }
+  const model = rest.slice(0, idx).trim()
+  const rawLevel = rest.slice(idx + marker.length).trim().toLowerCase()
+  if (THINKING_LEVEL_SET.has(rawLevel)) {
+    return { model, thinkingLevel: rawLevel as ThinkingLevel }
+  }
+  return { model }
+}
+
+export function parsePeerConfigString(raw: string): PeerConfigRow[] {
+  if (!raw || !raw.trim()) return []
+  const result: PeerConfigRow[] = []
+  for (const entry of splitOutsideBrackets(raw)) {
+    const trimmed = entry.trim()
+    if (!trimmed.includes(':')) continue
+    const colonIdx = trimmed.indexOf(':')
+    const ai_provider = trimmed.slice(0, colonIdx).trim()
+    const { model: ai_model, thinkingLevel } = splitThinkingSuffix(trimmed.slice(colonIdx + 1))
+    if (!ai_provider || !ai_model) continue
+    result.push({
+      id: crypto.randomUUID(),
+      ai_provider,
+      ai_model,
+      ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+    })
+  }
+  return result
+}
+
+export function serializePeerConfigs(configs: Array<Pick<AiConfig, 'ai_provider' | 'ai_model' | 'thinking_level'>>): string {
+  return configs
+    .filter((c) => c.ai_provider && c.ai_model)
+    .map((c) => {
+      const base = `${c.ai_provider}:${c.ai_model}`
+      const level = c.thinking_level?.trim().toLowerCase()
+      return level && THINKING_LEVEL_SET.has(level) ? `${base}:thinking=${level}` : base
+    })
+    .join(',')
+}
+
+export function toPeerApiPayload(
+  configs: Array<Pick<AiConfig, 'ai_provider' | 'ai_model' | 'thinking_level'>>,
+): AiConfig[] {
+  return configs.map(({ ai_provider, ai_model, thinking_level }) => ({
+    ai_provider,
+    ai_model,
+    ...(thinking_level?.trim() ? { thinking_level: thinking_level.trim().toLowerCase() } : {}),
+  }))
+}

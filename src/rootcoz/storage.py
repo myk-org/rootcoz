@@ -2991,6 +2991,9 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "ai_token_usage", "cost_partial", "INTEGER NOT NULL DEFAULT 0"
         )
+        await _migrate_add_column(
+            db, "ai_token_usage", "thinking_level", "TEXT NOT NULL DEFAULT ''"
+        )
         await db.execute("""
             CREATE TABLE IF NOT EXISTS ai_session_sources (
                 session_id TEXT PRIMARY KEY,
@@ -3008,6 +3011,15 @@ async def init_db() -> None:
         # no backfill exists and a legacy row resumes exactly as before.
         await _migrate_add_column(
             db, "ai_session_sources", "server_credential_generation", "INTEGER"
+        )
+        await _migrate_add_column(
+            db, "ai_session_sources", "thinking_level", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _migrate_add_column(
+            db,
+            "ai_session_sources",
+            "backup_models_locked",
+            "INTEGER NOT NULL DEFAULT 0",
         )
         await _migrate_add_column(db, "ai_session_sources", "claim_token", "TEXT")
         await _migrate_add_column(
@@ -3160,9 +3172,13 @@ async def init_db() -> None:
                 model TEXT NOT NULL,
                 name TEXT,
                 capabilities TEXT,
+                reasoning INTEGER,
                 PRIMARY KEY (provider, model)
             )
         """)
+        await _migrate_add_column(
+            db, "server_provider_key_models", "reasoning", "INTEGER"
+        )
         # Credential versioning and capture status (#350 r2) for pre-existing
         # installs — fresh databases get both columns in CREATE TABLE above.
         await _migrate_add_column(
@@ -3209,6 +3225,15 @@ async def init_db() -> None:
         )
         await _migrate_add_column(
             db, "chat_messages", "session_revoked", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _migrate_add_column(
+            db, "chat_messages", "thinking_level", "TEXT NOT NULL DEFAULT 'off'"
+        )
+        await _migrate_add_column(
+            db,
+            "chat_messages",
+            "requested_thinking_level",
+            "TEXT NOT NULL DEFAULT ''",
         )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_chat_messages_job_user_status "
@@ -11062,7 +11087,7 @@ async def list_server_provider_key_models() -> list[dict[str, Any]]:
     """
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT provider, model, name, capabilities"
+            "SELECT provider, model, name, capabilities, reasoning"
             " FROM server_provider_key_models ORDER BY provider, model"
         )
         rows = []
@@ -11076,6 +11101,10 @@ async def list_server_provider_key_models() -> list[dict[str, Any]]:
                 )
             except ValueError, TypeError:
                 entry["capabilities"] = None
+            raw_reasoning = entry.get("reasoning")
+            entry["reasoning"] = (
+                bool(raw_reasoning) if raw_reasoning is not None else None
+            )
             rows.append(entry)
         return rows
 
@@ -11177,7 +11206,7 @@ async def set_server_provider_key_models(
         if deduped:
             await db.executemany(
                 "INSERT INTO server_provider_key_models"
-                " (provider, model, name, capabilities) VALUES (?, ?, ?, ?)",
+                " (provider, model, name, capabilities, reasoning) VALUES (?, ?, ?, ?, ?)",
                 [
                     (
                         provider,
@@ -11185,6 +11214,9 @@ async def set_server_provider_key_models(
                         entry.get("name") or model,
                         json.dumps(entry["capabilities"])
                         if isinstance(entry.get("capabilities"), dict)
+                        else None,
+                        int(entry["reasoning"])
+                        if isinstance(entry.get("reasoning"), bool)
                         else None,
                     )
                     for model, entry in sorted(deduped.items())
@@ -12542,6 +12574,8 @@ async def create_ai_session_with_source(
     source: str,
     delete: Callable[[str], Awaitable[None]] | None = None,
     expected_generation: int | None = None,
+    *,
+    get_thinking_meta: Callable[[str], tuple[str, bool]] | None = None,
 ) -> str:
     """Create outside the write lock, then persist only the selected key's generation."""
     if source == "user" and expected_generation is None:
@@ -12555,6 +12589,9 @@ async def create_ai_session_with_source(
             await db.execute("SELECT id FROM users WHERE username = ?", (username,))
         ).fetchone()
     session_id = await create()
+    thinking_level, backup_models_locked = (
+        get_thinking_meta(session_id) if get_thinking_meta is not None else ("", False)
+    )
     active_collision = False
 
     async def _insert() -> None:
@@ -12606,9 +12643,9 @@ async def create_ai_session_with_source(
             cursor = await db.execute(
                 "INSERT INTO ai_session_sources "
                 "(session_id, username, provider, credential_source, credential_generation, "
-                "server_credential_generation) "
+                "server_credential_generation, thinking_level, backup_models_locked) "
                 "VALUES (?, ?, ?, ?, (SELECT COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) "
-                "FROM users WHERE username = ?), ?) "
+                "FROM users WHERE username = ?), ?, ?, ?) "
                 "ON CONFLICT(session_id) DO NOTHING",
                 (
                     session_id,
@@ -12618,6 +12655,8 @@ async def create_ai_session_with_source(
                     provider,
                     username,
                     expected_generation if source == "server" else None,
+                    thinking_level or "",
+                    1 if backup_models_locked else 0,
                 ),
             )
             if not cursor.rowcount:
@@ -12656,6 +12695,8 @@ async def save_ai_session_source(
     *,
     bootstrap_admin: bool = False,
     expected_generation: int | None = None,
+    thinking_level: str = "",
+    backup_models_locked: bool = False,
 ) -> None:
     """Remember the source of a sidecar session, never its key.
 
@@ -12714,9 +12755,9 @@ async def save_ai_session_source(
             cursor = await db.execute(
                 "INSERT INTO ai_session_sources "
                 "(session_id, username, provider, credential_source, credential_generation, "
-                "server_credential_generation) "
+                "server_credential_generation, thinking_level, backup_models_locked) "
                 "VALUES (?, ?, ?, ?, (SELECT COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) "
-                "FROM users WHERE username = ?), ?) "
+                "FROM users WHERE username = ?), ?, ?, ?) "
                 "ON CONFLICT(session_id) DO NOTHING",
                 (
                     session_id,
@@ -12726,6 +12767,8 @@ async def save_ai_session_source(
                     provider,
                     username,
                     expected_generation if source == "server" else None,
+                    thinking_level or "",
+                    1 if backup_models_locked else 0,
                 ),
             )
             if not cursor.rowcount:
@@ -12735,6 +12778,26 @@ async def save_ai_session_source(
     # A session whose source row is lost to a lock is unusable to every later
     # turn, so a contended ``BEGIN IMMEDIATE`` is retried, not reported.
     await _retry_contended(_insert)
+
+
+async def get_ai_session_thinking_meta(
+    session_id: str,
+) -> tuple[str | None, bool]:
+    """Return persisted ``(thinking_level, backup_models_locked)`` for *session_id*."""
+    if not session_id:
+        return None, False
+    async with _connect_db() as db:
+        row = await (
+            await db.execute(
+                "SELECT thinking_level, backup_models_locked "
+                "FROM ai_session_sources WHERE session_id = ?",
+                (session_id,),
+            )
+        ).fetchone()
+        if not row:
+            return None, False
+        level = str(row["thinking_level"]) if row["thinking_level"] else None
+        return level, bool(row["backup_models_locked"])
 
 
 async def delete_revoked_ai_session(
@@ -13446,6 +13509,7 @@ async def record_token_usage(
     session_id: str = "",
     username: str = "",
     user_id: int | None = None,
+    thinking_level: str = "",
 ) -> str:
     """Record a single AI call's token usage. Returns the record ID.
 
@@ -13489,8 +13553,8 @@ async def record_token_usage(
             "cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, duration_ms, "
             "prompt_chars, response_chars, credential_source, username, user_id, "
             "error_signature, child_job_name, child_build_number, failure_id, "
-            "usage_attempt, success, error_signature_v2, cost_partial, session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "usage_attempt, success, error_signature_v2, cost_partial, session_id, thinking_level) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record_id,
                 job_id,
@@ -13518,6 +13582,7 @@ async def record_token_usage(
                 error_signature_v2 if call_type in ("primary", "reanalysis") else None,
                 int(bool(cost_partial)),
                 session_id,
+                thinking_level,
             ),
         )
         await db.commit()
@@ -14453,14 +14518,16 @@ async def add_chat_message(
     session_id: str = "",
     status: str = "completed",
     credential_generation: int | None = None,
+    thinking_level: str = "off",
+    requested_thinking_level: str = "",
 ) -> int:
     """Add a chat message and return its id, or zero if credentials rotated."""
 
     async def _insert() -> int:
         async with _connect_db() as db:
             cursor = await db.execute(
-                "INSERT INTO chat_messages (job_id, role, content, username, ai_provider, ai_model, session_id, status) "
-                "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS "
+                "INSERT INTO chat_messages (job_id, role, content, username, ai_provider, ai_model, session_id, status, thinking_level, requested_thinking_level) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS "
                 "(SELECT 1 FROM users WHERE username = ? "
                 "AND COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) = ?)",
                 (
@@ -14472,6 +14539,8 @@ async def add_chat_message(
                     ai_model,
                     session_id,
                     status,
+                    thinking_level or "off",
+                    requested_thinking_level or "",
                     credential_generation,
                     username,
                     ai_provider,
@@ -14609,10 +14678,18 @@ async def _latest_chat_session_on(
     """Latest Start row on an open connection, or None when none is usable."""
     row = await (
         await db.execute(
-            "SELECT ai_provider, ai_model, session_id FROM chat_messages "
-            "WHERE job_id = ? AND username = ? AND role = 'assistant' "
-            "AND (session_id != '' OR session_revoked = 1) "
-            "ORDER BY id DESC LIMIT 1",
+            "SELECT m.ai_provider, m.ai_model, m.session_id, m.thinking_level, "
+            "CASE WHEN m.requested_thinking_level != '' THEN m.requested_thinking_level "
+            "ELSE COALESCE("
+            "(SELECT r.requested_thinking_level FROM chat_messages r "
+            "WHERE r.session_id = m.session_id "
+            "AND r.requested_thinking_level != '' "
+            "ORDER BY r.id DESC LIMIT 1), ''"
+            ") END AS requested_thinking_level "
+            "FROM chat_messages m "
+            "WHERE m.job_id = ? AND m.username = ? AND m.role = 'assistant' "
+            "AND (m.session_id != '' OR m.session_revoked = 1) "
+            "ORDER BY m.id DESC LIMIT 1",
             (job_id, username),
         )
     ).fetchone()
@@ -14662,6 +14739,21 @@ async def get_latest_chat_session(job_id: str, username: str) -> dict[str, Any] 
     """Return the latest Start, or None when its credential was revoked."""
     async with _connect_db() as db:
         return await _latest_chat_session_on(db, job_id, username)
+
+
+async def get_chat_session_thinking_level(session_id: str) -> str | None:
+    """Return the persisted thinking_level for a chat session_id, if known."""
+    if not session_id:
+        return None
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT thinking_level FROM chat_messages "
+            "WHERE session_id = ? AND thinking_level != '' "
+            "ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        )
+        row = await cursor.fetchone()
+        return str(row["thinking_level"]) if row and row["thinking_level"] else None
 
 
 async def count_chat_messages(job_id: str, username: str = "") -> int:
@@ -15144,6 +15236,7 @@ async def complete_chat_message_if_generation(
     session_id: str,
     credential_generation: int | None,
     server_source: bool = False,
+    thinking_level: str | None = None,
 ) -> bool:
     """Complete a pending reply only while its credentials, grant and admin role are current."""
     from rootcoz.config import get_settings
@@ -15155,7 +15248,8 @@ async def complete_chat_message_if_generation(
     async with _connect_db() as db:
         cursor = await db.execute(
             "UPDATE chat_messages SET content = ?, status = 'completed', "
-            "ai_provider = ?, ai_model = ?, session_id = ? "
+            "ai_provider = ?, ai_model = ?, session_id = ?, "
+            "thinking_level = COALESCE(?, thinking_level) "
             "WHERE id = ? AND status = 'pending' "
             "AND NOT EXISTS (SELECT 1 FROM users "
             "WHERE username = chat_messages.username "
@@ -15180,6 +15274,7 @@ async def complete_chat_message_if_generation(
                 ai_provider,
                 ai_model,
                 session_id,
+                thinking_level,
                 msg_id,
                 int(server_source),
                 credential_generation,
