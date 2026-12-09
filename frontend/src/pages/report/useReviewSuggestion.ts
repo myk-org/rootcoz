@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef } from 'react'
 import { api } from '@/lib/api'
-import { completeAiPairOverride, useAiSelection } from '@/lib/providerCatalog'
+import { completeAiPairOverride } from '@/lib/providerCatalog'
 import { useReportState, useReportDispatch } from '@/pages/report/reportState'
 import { reviewKey } from '@/lib/reviewKey'
 import { putReviewed, scopedReviewState } from './failureUpdates'
@@ -14,13 +14,20 @@ interface UseReviewSuggestionOptions {
   testName: string
   childJobName?: string
   childBuildNumber?: number
+  aiProvider?: string
+  aiModel?: string
 }
 
-export function useReviewSuggestion({ jobId, testName, childJobName, childBuildNumber }: UseReviewSuggestionOptions) {
+export function useReviewSuggestion({
+  jobId,
+  testName,
+  childJobName,
+  childBuildNumber,
+  aiProvider = '',
+  aiModel = '',
+}: UseReviewSuggestionOptions) {
   const { reviews } = useReportState()
   const dispatch = useReportDispatch()
-  // The user's remembered pair; empty = backend falls back to settings then the job's params.
-  const { aiProvider, aiModel } = useAiSelection()
   const [showSuggestion, setShowSuggestion] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)

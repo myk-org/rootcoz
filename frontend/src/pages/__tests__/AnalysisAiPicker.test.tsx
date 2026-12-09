@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
@@ -415,22 +416,30 @@ describe('new analysis stored default (#591)', () => {
     await waitFor(() => expect(post).toHaveBeenCalledWith('/analyze', expect.objectContaining({ ai_provider: 'openai', ai_model: 'gpt' })))
   })
 
-  it('submits the server default when the remembered pair is the empty one', async () => {
+  it.each([
+    ['remembered chat pair', { provider: 'claude', model: 'sonnet' }],
+    ['empty remembered pair', { provider: '', model: '' }],
+  ])('always starts from the server default regardless of %s and never writes lastAiPair', async (_label, stored) => {
     setup()
-    // "Server default" picked on another surface is remembered as an empty pair: no
-    // override, not "no selection" — the form runs the server default with no tests repo.
-    writeLastAiPair('alice', { provider: '', model: '' })
+    writeLastAiPair('alice', stored)
     const user = userEvent.setup()
     render(<MemoryRouter><NewAnalysisPage /></MemoryRouter>)
     await user.click(await screen.findByRole('button', { name: 'AI Configuration' }))
-    // What will run is what the picker shows: the pair the server default resolves to.
     expect(await screen.findByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt')
+    expect(screen.getByRole('combobox', { name: 'AI Provider' })).toHaveTextContent(/OpenAI/i)
+
+    // Overriding on New Analysis submits the override without mutating lastAiPair.
+    await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
+    await user.click(await screen.findByRole('option', { name: 'Claude · Server' }))
+    await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
+    await user.click(await screen.findByRole('option', { name: /sonnet.*Server/i }))
+    expect(readLastAiPair('alice')?.pair).toEqual(stored)
+
     await user.click(screen.getByRole('button', { name: 'Paste XML' }))
     await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
-    const submit = screen.getByRole('button', { name: 'Submit Analysis' })
-    expect(submit).toBeEnabled()
-    await user.click(submit)
-    await waitFor(() => expect(post).toHaveBeenCalledWith('/analyze', expect.objectContaining({ ai_provider: 'openai', ai_model: 'gpt' })))
+    await user.click(screen.getByRole('button', { name: 'Submit Analysis' }))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/analyze', expect.objectContaining({ ai_provider: 'claude', ai_model: 'sonnet' })))
+    expect(readLastAiPair('alice')?.pair).toEqual(stored)
   })
 
   it('lets a pick from the catalog replace an unserved stored default', async () => {
@@ -453,21 +462,20 @@ describe('new analysis stored default (#591)', () => {
 })
 
 describe('commit signal', () => {
-  it('stores a typed model id only on blur, not per keystroke', async () => {
+  it('reports a typed model id as final on blur, not per keystroke', async () => {
     setup()
+    const onCommit = vi.fn()
+    function Stateful() {
+      const [value, setValue] = useState('')
+      return <AnalysisModelSelect provider="openrouter" value={value} onChange={setValue} onCommit={onCommit} forceServer={false} />
+    }
     const user = userEvent.setup()
-    render(<MemoryRouter><NewAnalysisPage /></MemoryRouter>)
-    await user.click(await screen.findByRole('button', { name: 'AI Configuration' }))
-    await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
-    await user.click(screen.getByRole('option', { name: 'OpenRouter · User' }))
-    const model = screen.getByRole('combobox', { name: 'AI Model' })
-    await user.type(model, 'my-model')
+    render(<Stateful />)
+    await user.type(await screen.findByRole('combobox', { name: 'AI Model' }), 'my-model')
     // The value is still a draft: a stored prefix would be a wrong remembered pair.
-    expect(readLastAiPair('alice')?.pair).not.toEqual({
-      provider: 'openrouter',
-      model: 'my-model',
-    })
+    expect(onCommit).not.toHaveBeenCalled()
     await user.tab()
-    expect(readLastAiPair('alice')?.pair).toEqual({ provider: 'openrouter', model: 'my-model' })
+    expect(onCommit).toHaveBeenCalledTimes(1)
+    expect(onCommit).toHaveBeenCalledWith('my-model')
   })
 })
