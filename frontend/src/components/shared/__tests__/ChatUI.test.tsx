@@ -1815,7 +1815,7 @@ it('ChatPage renders display_name and build number in header', async () => {
       },
     }
     : path.startsWith('/api/ai-models')
-      ? { providers: { openai: [{ id: 'gpt', provider: 'openai', name: 'GPT', credential_sources: 'user' }] } }
+      ? { providers: { openai: [{ id: 'gpt', provider: 'openai', name: 'GPT', credential_sources: ['user'] }] } }
       : { messages: [], total: 0 })
   render(
     <MemoryRouter initialEntries={['/chat/job-759']}>
