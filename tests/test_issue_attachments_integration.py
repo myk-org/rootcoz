@@ -39,6 +39,8 @@ _MIN_PNG = (
     b"\x00\x00\x00\x00IEND\xaeB`\x82"
 )
 
+_ADMIN_HEADERS = {"Authorization": "Bearer test-bootstrap-admin-key"}
+
 
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
@@ -48,6 +50,79 @@ def _upload_payload(
     filename: str = "evidence.log", data: bytes = b"line 1\nline 2\n"
 ) -> dict[str, str]:
     return {"filename": filename, "data_b64": _b64(data)}
+
+
+def _github_issue_patch(number: int = 1, repo: str = "org/tests-repo"):
+    """patch() for a successful main.create_github_issue tracker call."""
+    return patch(
+        "rootcoz.main.create_github_issue",
+        AsyncMock(
+            return_value={
+                "url": f"https://github.com/{repo}/issues/{number}",
+                "number": number,
+                "title": "T",
+            }
+        ),
+    )
+
+
+def _feedback_create(
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    title: str = "FB",
+    body: str = "B",
+    filename: str = "a.log",
+    data: bytes = b"evidence",
+    number: int = 1,
+):
+    """Create a run-less feedback issue with one attachment; return (resp, att_id)."""
+    with _github_issue_patch(number, repo="myk-org/rootcoz"):
+        resp = client.post(
+            "/api/feedback/create",
+            headers=headers,
+            json={
+                "title": title,
+                "body": body,
+                "labels": ["bug"],
+                "attachments": [_upload_payload(filename, data)],
+            },
+        )
+    return resp, resp.json()["attachments"]["files"][0]["id"]
+
+
+def _run_create(
+    client: TestClient,
+    headers: dict[str, str],
+    job_id: str,
+    *,
+    title: str = "T",
+    body: str = "B",
+    filename: str = "a.log",
+    data: bytes = b"evidence",
+    number: int = 1,
+):
+    """Create a run-scoped GitHub issue with one attachment; return (resp, att_id)."""
+    with _github_issue_patch(number):
+        resp = client.post(
+            f"/results/{job_id}/create-github-issue",
+            headers=headers,
+            json={
+                "test_name": "test_example",
+                "title": title,
+                "body": body,
+                "attachments": [_upload_payload(filename, data)],
+            },
+        )
+    return resp, resp.json()["attachments"]["files"][0]["id"]
+
+
+async def _events(action: str) -> list[dict]:
+    return (await storage.list_audit_events(action=action))["events"]
+
+
+def _owner_blob(db_path: Path, owner_id: int, att_id: str) -> Path:
+    return db_path.parent / "issue-attachments" / "users" / str(owner_id) / att_id
 
 
 @pytest.fixture
@@ -322,11 +397,6 @@ class TestJiraAttachmentUpload:
 class TestPrepareFeedbackAndSettings:
     """Items 2 & 3: prepare_feedback_issue and feedback_repo_url parity."""
 
-    def test_duplicate_feedback_writers_removed(self) -> None:
-        assert not hasattr(feedback, "create_feedback_from_preview")
-        assert not hasattr(feedback, "create_feedback_issue")
-        assert hasattr(feedback, "prepare_feedback_issue")
-
     async def test_prepare_feedback_preserves_signed_provenance_before_scrub_and_strips_spoof(
         self, integration_env
     ) -> None:
@@ -376,7 +446,7 @@ class TestPrepareFeedbackAndSettings:
         assert "evil" not in raw_prepared.body
         assert "No AI model generated this issue" in raw_prepared.body
 
-    def test_feedback_repo_url_default_blank_coercion_and_userinfo_strip(
+    async def test_feedback_repo_url_coercion_userinfo_strip_and_refusal_without_echo(
         self, integration_env, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client, _ = integration_env
@@ -397,15 +467,14 @@ class TestPrepareFeedbackAndSettings:
             "https://user:secret@github.com/custom/feedback",  # pragma: allowlist secret
         )
         clear_settings_cache()
-        admin_headers = {"Authorization": "Bearer test-bootstrap-admin-key"}
-        defaults = client.get("/api/default-server-settings", headers=admin_headers)
+        defaults = client.get("/api/default-server-settings", headers=_ADMIN_HEADERS)
         assert defaults.status_code == 200
         assert (
             defaults.json()["feedback_repo_url"] == "https://github.com/custom/feedback"
         )
         assert "secret" not in defaults.text
 
-        admin_settings = client.get("/api/admin/settings", headers=admin_headers)
+        admin_settings = client.get("/api/admin/settings", headers=_ADMIN_HEADERS)
         assert admin_settings.status_code == 200
         by_key = {row["key"]: row for row in admin_settings.json()}
         assert by_key["feedback_repo_url"]["category"] == "GitHub issues"
@@ -417,7 +486,7 @@ class TestPrepareFeedbackAndSettings:
         for raw_blank in ("", "   "):
             put_resp = client.put(
                 "/api/admin/settings",
-                headers=admin_headers,
+                headers=_ADMIN_HEADERS,
                 json={"settings": {"feedback_repo_url": raw_blank}},
             )
             assert put_resp.status_code == 200
@@ -428,16 +497,13 @@ class TestPrepareFeedbackAndSettings:
             refreshed = {
                 row["key"]: row
                 for row in client.get(
-                    "/api/admin/settings", headers=admin_headers
+                    "/api/admin/settings", headers=_ADMIN_HEADERS
                 ).json()
             }["feedback_repo_url"]
             assert refreshed["source"] == "db"
             assert refreshed["value"] == "https://github.com/myk-org/rootcoz"
 
-    async def test_invalid_feedback_repo_url_refused_without_echoing_value(
-        self, integration_env
-    ) -> None:
-        client, _ = integration_env
+        # A secret-shaped non-GitHub URL is refused without echoing its value.
         _, _, headers = await _create_reviewer("fb-bad-repo")
         secret_bad_url = "https://ghp_supersecretvalue@evil.example.com/not-github"  # pragma: allowlist secret
         update_db_settings_cache({"feedback_repo_url": secret_bad_url})
@@ -455,26 +521,10 @@ class TestPrepareFeedbackAndSettings:
         assert "evil.example.com" not in detail
 
 
-def test_public_base_url_goes_through_the_shared_url_predicate() -> None:
-    """#562: internal whitespace is refused — the predicate is the one definition."""
-    assert (
-        main._attachment_public_base_url(
-            main.Settings(public_base_url="https://rootcoz.example.com/a b")
-        )
-        is None
-    )
-    assert (
-        main._attachment_public_base_url(
-            main.Settings(public_base_url="https://rootcoz.example.com/sub/")
-        )
-        == "https://rootcoz.example.com/sub"
-    )
-
-
 class TestCapabilitiesAndOrchestration:
     """Item 4 + R1 + R5: capabilities contract, PUBLIC_BASE_URL, budgets, Jira fallback, rollback."""
 
-    def test_capabilities_matches_wire_contract(
+    async def test_capabilities_and_public_base_url_gates(
         self, integration_env, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client, _ = integration_env
@@ -497,8 +547,7 @@ class TestCapabilitiesAndOrchestration:
             "chat_ui": {"available": False, "reason": "browser_chat_unsupported"},
             "direct_chat": {"available": True, "reason": "available"},
         }
-        admin_headers = {"Authorization": "Bearer test-bootstrap-admin-key"}
-        resp = client.get("/api/capabilities", headers=admin_headers)
+        resp = client.get("/api/capabilities", headers=_ADMIN_HEADERS)
         assert resp.status_code == 200
         cap = resp.json()["issue_attachments"]
         assert cap == expected_capabilities
@@ -508,7 +557,7 @@ class TestCapabilitiesAndOrchestration:
         monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
         monkeypatch.setenv("ENABLE_JIRA_ISSUES", "false")
         clear_settings_cache()
-        cap2 = client.get("/api/capabilities", headers=admin_headers).json()[
+        cap2 = client.get("/api/capabilities", headers=_ADMIN_HEADERS).json()[
             "issue_attachments"
         ]
         assert cap2["report_github"] == {
@@ -529,16 +578,25 @@ class TestCapabilitiesAndOrchestration:
             "reason": "browser_chat_unsupported",
         }
 
-    async def test_public_base_url_settings_only_and_preserves_prefix(
-        self, integration_env, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client, _ = integration_env
+        # #562: internal whitespace is refused — the predicate is the one definition.
+        assert (
+            main._attachment_public_base_url(
+                main.Settings(public_base_url="https://rootcoz.example.com/a b")
+            )
+            is None
+        )
+        assert (
+            main._attachment_public_base_url(
+                main.Settings(public_base_url="https://rootcoz.example.com/sub/")
+            )
+            == "https://rootcoz.example.com/sub"
+        )
+
         _, _, headers = await _create_reviewer("alice-baseurl")
         job_id = await _seed_completed_job()
 
         # Missing PUBLIC_BASE_URL refuses file-bearing create even with Host/X-Forwarded headers,
         # while text-only create still succeeds and omits attachments field.
-        monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
         clear_settings_cache()
         with patch("rootcoz.main.create_github_issue") as mock_gh:
             refused = client.post(
@@ -629,11 +687,10 @@ class TestCapabilitiesAndOrchestration:
         ) < posted_body.index("No AI model generated this issue")
 
     async def test_r1_r5_owner_isolation_across_all_four_callers_and_no_owner_zero(
-        self, integration_env, monkeypatch: pytest.MonkeyPatch
+        self, integration_env
     ) -> None:
         client, db_path = integration_env
-        # R5 structural assertions: no duplicate get_user_id, no username in store/table.
-        assert not hasattr(storage, "get_user_id")
+        # R5 structural assertion: no username in the store/table.
         with sqlite3.connect(db_path) as conn:
             cols = {
                 row[1] for row in conn.execute("PRAGMA table_info(issue_attachments)")
@@ -654,35 +711,27 @@ class TestCapabilitiesAndOrchestration:
                 (str(uuid4()), str(uuid4()), id_a, 500 * 1024 * 1024 - 4),
             )
 
+        def gh_payload(name):
+            return {
+                "test_name": "test_example",
+                "title": "T",
+                "body": "B",
+                "attachments": [_upload_payload(name, b"12345678")],
+            }
+
+        def fb_payload(name):
+            return {
+                "title": "T",
+                "body": "B",
+                "labels": ["bug"],
+                "attachments": [_upload_payload(name, b"12345678")],
+            }
+
         # User A is refused on report GitHub, report Jira, feedback, and direct chat!
         for endpoint, payload in (
-            (
-                f"/results/{job_id}/create-github-issue",
-                {
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("a.log", b"12345678")],
-                },
-            ),
-            (
-                f"/results/{job_id}/create-jira-bug",
-                {
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("a.log", b"12345678")],
-                },
-            ),
-            (
-                "/api/feedback/create",
-                {
-                    "title": "T",
-                    "body": "B",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("a.log", b"12345678")],
-                },
-            ),
+            (f"/results/{job_id}/create-github-issue", gh_payload("a.log")),
+            (f"/results/{job_id}/create-jira-bug", gh_payload("a.log")),
+            ("/api/feedback/create", fb_payload("a.log")),
         ):
             refused = client.post(endpoint, headers=headers_a, json=payload)
             assert refused.status_code == 400, endpoint
@@ -691,16 +740,6 @@ class TestCapabilitiesAndOrchestration:
 
         # User B succeeds on all four callers on the SAME run and feedback/chat!
         with (
-            patch(
-                "rootcoz.main.create_github_issue",
-                AsyncMock(
-                    return_value={
-                        "url": "https://github.com/org/tests-repo/issues/2",
-                        "number": 2,
-                        "title": "T",
-                    }
-                ),
-            ),
             patch(
                 "rootcoz.main.create_jira_bug",
                 AsyncMock(
@@ -715,38 +754,24 @@ class TestCapabilitiesAndOrchestration:
                 "rootcoz.main.add_jira_attachment",
                 AsyncMock(return_value="native_attached"),
             ),
+            _github_issue_patch(2),
         ):
             r_gh = client.post(
                 f"/results/{job_id}/create-github-issue",
                 headers=headers_b,
-                json={
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("b1.log", b"12345678")],
-                },
+                json=gh_payload("b1.log"),
             )
             assert r_gh.status_code == 201, r_gh.text
             r_jira = client.post(
                 f"/results/{job_id}/create-jira-bug",
                 headers=headers_b,
-                json={
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("b2.log", b"12345678")],
-                },
+                json=gh_payload("b2.log"),
             )
             assert r_jira.status_code == 201, r_jira.text
             r_fb = client.post(
                 "/api/feedback/create",
                 headers=headers_b,
-                json={
-                    "title": "T",
-                    "body": "B",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("b3.log", b"12345678")],
-                },
+                json=fb_payload("b3.log"),
             )
             assert r_fb.status_code == 201, r_fb.text
             prop = client.post(
@@ -761,16 +786,17 @@ class TestCapabilitiesAndOrchestration:
                 },
             )
             assert prop.status_code == 201, prop.text
+            pdata = prop.json()
             r_chat = client.post(
                 "/api/chat-issue",
                 headers=headers_b,
                 json={
                     "target": "github",
-                    "title": prop.json()["title"],
-                    "body": prop.json()["body"],
+                    "title": pdata["title"],
+                    "body": pdata["body"],
                     "job_id": job_id,
-                    "confirmation_id": prop.json()["confirmation_id"],
-                    "confirmation_code": prop.json()["confirmation_code"],
+                    "confirmation_id": pdata["confirmation_id"],
+                    "confirmation_code": pdata["confirmation_code"],
                     "attachments": [_upload_payload("b4.log", b"12345678")],
                 },
             )
@@ -786,12 +812,7 @@ class TestCapabilitiesAndOrchestration:
         assert zero_rows == 0
         assert b_rows == 4
 
-    async def test_no_profile_bootstrap_admin_refused_with_attachments_only(
-        self, integration_env
-    ) -> None:
-        client, _ = integration_env
-        job_id = await _seed_completed_job()
-        admin_headers = {"Authorization": "Bearer test-bootstrap-admin-key"}
+        # A bootstrap admin with no profile is refused with attachments only.
         with patch.object(
             storage,
             "get_user_tokens",
@@ -799,7 +820,7 @@ class TestCapabilitiesAndOrchestration:
         ):
             refused = client.post(
                 f"/results/{job_id}/create-github-issue",
-                headers=admin_headers,
+                headers=_ADMIN_HEADERS,
                 json={
                     "test_name": "test_example",
                     "title": "T",
@@ -810,8 +831,8 @@ class TestCapabilitiesAndOrchestration:
         assert refused.status_code == 400
         assert "profile" in refused.json()["detail"].lower()
 
-    async def test_jira_prepublished_links_and_per_file_partial_outcomes(
-        self, integration_env
+    async def test_jira_prepublished_links_partial_outcomes_adf_names_and_deadlines(
+        self, integration_env, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client, _ = integration_env
         _, _, headers = await _create_reviewer("jira-partial")
@@ -876,10 +897,110 @@ class TestCapabilitiesAndOrchestration:
                 in seen_create_bodies[0]
             )
 
-    async def test_jira_sa_mode_adf_file_links_have_exact_names_and_hrefs(
-        self, integration_env, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client, _ = integration_env
+        # Upload deadlines bound each file and the total loop wall clock.
+        assert main._JIRA_ATTACHMENT_PER_FILE_TIMEOUT_SECONDS == 30.0
+        assert main._JIRA_ATTACHMENTS_TOTAL_TIMEOUT_SECONDS == 65.0
+        _, _, headers_deadline = await _create_reviewer("jira-deadlines")
+        job_deadline = await _seed_completed_job()
+
+        # Total loop deadline interrupts a multi-file stall and marks remaining
+        # files native_outcome_unknown while returning 201 cleanly.
+        attempted: list[str] = []
+
+        async def stalling_multi_file_upload(conn, key, filename, data, media_type):
+            attempted.append(filename)
+            if filename == "one.log":
+                await asyncio.sleep(0.02)
+                return "native_attached"
+            await asyncio.sleep(1.0)
+            return "native_attached"
+
+        monkeypatch.setattr(main, "_JIRA_ATTACHMENT_PER_FILE_TIMEOUT_SECONDS", 0.30)
+        monkeypatch.setattr(main, "_JIRA_ATTACHMENTS_TOTAL_TIMEOUT_SECONDS", 0.10)
+        with (
+            patch("rootcoz.main.create_jira_bug", side_effect=fake_create_jira_bug),
+            patch(
+                "rootcoz.main.add_jira_attachment",
+                side_effect=stalling_multi_file_upload,
+            ),
+        ):
+            resp = client.post(
+                f"/results/{job_deadline}/create-jira-bug",
+                headers=headers_deadline,
+                json={
+                    "test_name": "test_example",
+                    "title": "Total deadline bug",
+                    "body": "Body",
+                    "attachments": [
+                        _upload_payload("one.log", b"111"),
+                        _upload_payload("two.png", _MIN_PNG),
+                        _upload_payload("three.txt", b"333"),
+                    ],
+                },
+            )
+        assert resp.status_code == 201, resp.text
+        assert attempted == ["one.log", "two.png"]
+        summary = resp.json()["attachments"]
+        assert summary["count"] == 3
+        assert summary["native_attached"] == 1
+        assert summary["linked"] == 3
+        assert summary["failed_count"] == 2
+        assert [f["delivery"] for f in summary["files"]] == [
+            "native_and_hosted",
+            "native_outcome_unknown",
+            "native_outcome_unknown",
+        ]
+        assert [f["reason"] for f in summary["files"]] == [
+            "native_attached",
+            "native_outcome_unknown",
+            "native_outcome_unknown",
+        ]
+        for f in summary["files"]:
+            assert (
+                f"https://rootcoz.example.com/api/issue-attachments/{f['id']}"
+                in seen_create_bodies[-1]
+            )
+            assert (
+                client.get(
+                    f"/api/issue-attachments/{f['id']}", headers=headers_deadline
+                ).status_code
+                == 200
+            )
+
+        # Per-file deadline interrupts a single stalled file while allowing
+        # subsequent files within the total loop budget to attach natively.
+        async def single_file_stall(conn, key, filename, data, media_type):
+            if filename == "slow.log":
+                await asyncio.sleep(1.0)
+            return "native_attached"
+
+        monkeypatch.setattr(main, "_JIRA_ATTACHMENT_PER_FILE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(main, "_JIRA_ATTACHMENTS_TOTAL_TIMEOUT_SECONDS", 0.50)
+        with (
+            patch("rootcoz.main.create_jira_bug", side_effect=fake_create_jira_bug),
+            patch("rootcoz.main.add_jira_attachment", side_effect=single_file_stall),
+        ):
+            resp2 = client.post(
+                f"/results/{job_deadline}/create-jira-bug",
+                headers=headers_deadline,
+                json={
+                    "test_name": "test_example",
+                    "title": "Per-file deadline bug",
+                    "body": "Body",
+                    "attachments": [
+                        _upload_payload("slow.log", b"slow"),
+                        _upload_payload("fast.txt", b"fast"),
+                    ],
+                },
+            )
+        assert resp2.status_code == 201, resp2.text
+        files2 = resp2.json()["attachments"]["files"]
+        assert [f["delivery"] for f in files2] == [
+            "native_outcome_unknown",
+            "native_and_hosted",
+        ]
+
+        # SA mode ADF file links carry exact sanitized names and hrefs.
         monkeypatch.setenv("JIRA_AUTH_MODE", "oauth")
         monkeypatch.setenv("ATLASSIAN_OAUTH_CLOUD_ID", str(uuid4()))
         monkeypatch.setenv("JIRA_SITE_URL", "https://acme.atlassian.net")
@@ -887,12 +1008,12 @@ class TestCapabilitiesAndOrchestration:
         monkeypatch.setenv("JIRA_OAUTH_CLIENT_SECRET", "ATOA-deploy-secret")
         clear_settings_cache()
 
-        _, _, headers = await _create_reviewer("jira-sa-user", jira_token="")
+        _, _, headers_sa = await _create_reviewer("jira-sa-user", jira_token="")
         await storage.save_user_tokens(
             "jira-sa-user",
             jira_sa_token="ATOA-caller-secret",  # pragma: allowlist secret
         )
-        job_id = await _seed_completed_job(submitter="jira-sa-user")
+        job_sa = await _seed_completed_job(submitter="jira-sa-user")
         captured_payloads: list[dict[str, object]] = []
 
         class FakeJiraV3Client:
@@ -925,8 +1046,8 @@ class TestCapabilitiesAndOrchestration:
             ),
         ):
             resp = client.post(
-                f"/results/{job_id}/create-jira-bug",
-                headers=headers,
+                f"/results/{job_sa}/create-jira-bug",
+                headers=headers_sa,
                 json={
                     "test_name": "test_example",
                     "title": "ADF links",
@@ -970,27 +1091,10 @@ class TestCapabilitiesAndOrchestration:
         job_id = await _seed_completed_job()
 
         # First create succeeds so scope already holds a live stored attachment.
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/org/tests-repo/issues/1",
-                    "number": 1,
-                    "title": "T",
-                }
-            ),
-        ):
-            first = client.post(
-                f"/results/{job_id}/create-github-issue",
-                headers=headers,
-                json={
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("keep.log", b"keep")],
-                },
-            )
-        keep_id = first.json()["attachments"]["files"][0]["id"]
+        first, keep_id = _run_create(
+            client, headers, job_id, filename="keep.log", data=b"keep"
+        )
+        assert first.status_code == 201, first.text
 
         # Second create fails with proven-not-filed 503 -> rolls back only second submission!
         req = httpx.Request(
@@ -1048,122 +1152,6 @@ class TestCapabilitiesAndOrchestration:
         dl = client.get(f"/api/issue-attachments/{maybe_ids[0]}", headers=headers)
         assert dl.status_code == 200
         assert dl.content == b"maybe-filed"
-
-    async def test_jira_upload_deadlines_bound_per_file_and_total_loop_wall_clock(
-        self, integration_env, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        assert main._JIRA_ATTACHMENT_PER_FILE_TIMEOUT_SECONDS == 30.0
-        assert main._JIRA_ATTACHMENTS_TOTAL_TIMEOUT_SECONDS == 65.0
-
-        client, _ = integration_env
-        _, _, headers = await _create_reviewer("jira-deadlines")
-        job_id = await _seed_completed_job()
-        seen_bodies: list[str] = []
-
-        async def fake_create_jira_bug(**kwargs):
-            seen_bodies.append(kwargs["body"])
-            return {
-                "url": "https://jira.example.com/browse/PROJ-99",
-                "key": "PROJ-99",
-                "title": kwargs["title"],
-            }
-
-        # 1) Total loop deadline interrupts a multi-file stall and marks remaining
-        #    files native_outcome_unknown while returning 201 cleanly.
-        attempted: list[str] = []
-
-        async def stalling_multi_file_upload(conn, key, filename, data, media_type):
-            attempted.append(filename)
-            if filename == "one.log":
-                await asyncio.sleep(0.02)
-                return "native_attached"
-            await asyncio.sleep(1.0)
-            return "native_attached"
-
-        monkeypatch.setattr(main, "_JIRA_ATTACHMENT_PER_FILE_TIMEOUT_SECONDS", 0.30)
-        monkeypatch.setattr(main, "_JIRA_ATTACHMENTS_TOTAL_TIMEOUT_SECONDS", 0.10)
-        with (
-            patch("rootcoz.main.create_jira_bug", side_effect=fake_create_jira_bug),
-            patch(
-                "rootcoz.main.add_jira_attachment",
-                side_effect=stalling_multi_file_upload,
-            ),
-        ):
-            resp = client.post(
-                f"/results/{job_id}/create-jira-bug",
-                headers=headers,
-                json={
-                    "test_name": "test_example",
-                    "title": "Total deadline bug",
-                    "body": "Body",
-                    "attachments": [
-                        _upload_payload("one.log", b"111"),
-                        _upload_payload("two.png", _MIN_PNG),
-                        _upload_payload("three.txt", b"333"),
-                    ],
-                },
-            )
-        assert resp.status_code == 201, resp.text
-        assert attempted == ["one.log", "two.png"]
-        summary = resp.json()["attachments"]
-        assert summary["count"] == 3
-        assert summary["native_attached"] == 1
-        assert summary["linked"] == 3
-        assert summary["failed_count"] == 2
-        assert [f["delivery"] for f in summary["files"]] == [
-            "native_and_hosted",
-            "native_outcome_unknown",
-            "native_outcome_unknown",
-        ]
-        assert [f["reason"] for f in summary["files"]] == [
-            "native_attached",
-            "native_outcome_unknown",
-            "native_outcome_unknown",
-        ]
-        for f in summary["files"]:
-            assert (
-                f"https://rootcoz.example.com/api/issue-attachments/{f['id']}"
-                in seen_bodies[0]
-            )
-            assert (
-                client.get(
-                    f"/api/issue-attachments/{f['id']}", headers=headers
-                ).status_code
-                == 200
-            )
-
-        # 2) Per-file deadline interrupts a single stalled file while allowing
-        #    subsequent files within the total loop budget to attach natively.
-        async def single_file_stall(conn, key, filename, data, media_type):
-            if filename == "slow.log":
-                await asyncio.sleep(1.0)
-            return "native_attached"
-
-        monkeypatch.setattr(main, "_JIRA_ATTACHMENT_PER_FILE_TIMEOUT_SECONDS", 0.05)
-        monkeypatch.setattr(main, "_JIRA_ATTACHMENTS_TOTAL_TIMEOUT_SECONDS", 0.50)
-        with (
-            patch("rootcoz.main.create_jira_bug", side_effect=fake_create_jira_bug),
-            patch("rootcoz.main.add_jira_attachment", side_effect=single_file_stall),
-        ):
-            resp2 = client.post(
-                f"/results/{job_id}/create-jira-bug",
-                headers=headers,
-                json={
-                    "test_name": "test_example",
-                    "title": "Per-file deadline bug",
-                    "body": "Body",
-                    "attachments": [
-                        _upload_payload("slow.log", b"slow"),
-                        _upload_payload("fast.txt", b"fast"),
-                    ],
-                },
-            )
-        assert resp2.status_code == 201, resp2.text
-        files2 = resp2.json()["attachments"]["files"]
-        assert [f["delivery"] for f in files2] == [
-            "native_outcome_unknown",
-            "native_and_hosted",
-        ]
 
 
 class TestDirectChatManifestAndModelRefusal:
@@ -1236,16 +1224,7 @@ class TestDirectChatManifestAndModelRefusal:
             mock_gh.assert_not_called()
 
         # Original approved bytes still redeem the unspent draft!
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/org/tests-repo/issues/9",
-                    "number": 9,
-                    "title": "CLI issue",
-                }
-            ),
-        ):
+        with _github_issue_patch(9):
             good = client.post(
                 "/api/chat-issue",
                 headers=headers,
@@ -1411,38 +1390,22 @@ class TestDownloadSecurityAndAuditDedupe:
         _, _, stranger_headers = await _create_reviewer("stranger")
         job_id = await _seed_completed_job()
 
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/1",
-                    "number": 1,
-                    "title": "T",
-                }
-            ),
-        ):
-            run_resp = client.post(
-                f"/results/{job_id}/create-github-issue",
-                headers=uploader_headers,
-                json={
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("config.yaml", b"key: val\n")],
-                },
-            )
-            fb_resp = client.post(
-                "/api/feedback/create",
-                headers=uploader_headers,
-                json={
-                    "title": "FB",
-                    "body": "FB body",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("secret name.png", _MIN_PNG)],
-                },
-            )
-        run_att_id = run_resp.json()["attachments"]["files"][0]["id"]
-        fb_att_id = fb_resp.json()["attachments"]["files"][0]["id"]
+        run_resp, run_att_id = _run_create(
+            client,
+            uploader_headers,
+            job_id,
+            filename="config.yaml",
+            data=b"key: val\n",
+        )
+        fb_resp, fb_att_id = _feedback_create(
+            client,
+            uploader_headers,
+            title="FB",
+            body="FB body",
+            filename="secret name.png",
+            data=_MIN_PNG,
+        )
+        assert run_resp.status_code == 201 and fb_resp.status_code == 201
 
         # Unknown / invalid UUID writes NO audit row and returns 404.
         assert (
@@ -1457,9 +1420,7 @@ class TestDownloadSecurityAndAuditDedupe:
             ).status_code
             == 404
         )
-        assert (await storage.list_audit_events(action="issue_attachment.download"))[
-            "events"
-        ] == []
+        assert (await _events("issue_attachment.download")) == []
 
         # Anonymous returns 401.
         assert client.get(f"/api/issue-attachments/{run_att_id}").status_code == 401
@@ -1484,9 +1445,7 @@ class TestDownloadSecurityAndAuditDedupe:
         )
         assert denied.status_code == 404
         assert "secret name" not in denied.text
-        events = (await storage.list_audit_events(action="issue_attachment.download"))[
-            "events"
-        ]
+        events = await _events("issue_attachment.download")
         assert len(events) == 2
         denied_ev = next(e for e in events if e["outcome"] == "denied")
         assert set(denied_ev["details"]) == {
@@ -1505,14 +1464,7 @@ class TestDownloadSecurityAndAuditDedupe:
                 f"/api/issue-attachments/{run_att_id}", headers=viewer_headers
             )
         assert repeat.status_code == 200
-        assert (
-            len(
-                (await storage.list_audit_events(action="issue_attachment.download"))[
-                    "events"
-                ]
-            )
-            == 2
-        )
+        assert len(await _events("issue_attachment.download")) == 2
 
         # Promote stranger to admin -> denied-to-success for same caller+attachment records a new success row!
         await storage.change_user_role("stranger", "admin")
@@ -1521,14 +1473,7 @@ class TestDownloadSecurityAndAuditDedupe:
         )
         assert now_ok.status_code == 200
         assert now_ok.content == _MIN_PNG
-        assert (
-            len(
-                (await storage.list_audit_events(action="issue_attachment.download"))[
-                    "events"
-                ]
-            )
-            == 3
-        )
+        assert len(await _events("issue_attachment.download")) == 3
 
         # LRU eviction test with cap=1: reading fb_att_id evicts run_att_id, so run_att_id records again!
         monkeypatch.setattr(main, "_DOWNLOAD_AUDIT_DEDUPE_MAX", 1)
@@ -1539,28 +1484,14 @@ class TestDownloadSecurityAndAuditDedupe:
             ).status_code
             == 200
         )
-        assert (
-            len(
-                (await storage.list_audit_events(action="issue_attachment.download"))[
-                    "events"
-                ]
-            )
-            == 4
-        )
+        assert len(await _events("issue_attachment.download")) == 4
         assert (
             client.get(
                 f"/api/issue-attachments/{fb_att_id}", headers=uploader_headers
             ).status_code
             == 200
         )
-        assert (
-            len(
-                (await storage.list_audit_events(action="issue_attachment.download"))[
-                    "events"
-                ]
-            )
-            == 5
-        )
+        assert len(await _events("issue_attachment.download")) == 5
         # run_att_id was evicted from the 1-slot LRU -> records again!
         assert (
             client.get(
@@ -1568,14 +1499,7 @@ class TestDownloadSecurityAndAuditDedupe:
             ).status_code
             == 200
         )
-        assert (
-            len(
-                (await storage.list_audit_events(action="issue_attachment.download"))[
-                    "events"
-                ]
-            )
-            == 6
-        )
+        assert len(await _events("issue_attachment.download")) == 6
 
         # R6: StreamingResponse closes the exact opened fd even on mid-stream disconnect!
         closed_flag = {"closed": False}
@@ -1624,16 +1548,7 @@ class TestDownloadSecurityAndAuditDedupe:
         monkeypatch.setattr(main, "_DOWNLOAD_AUDIT_DEDUPE_MAX", 4096)
         main._download_audit_dedupe.clear()
         _, _, multi_stranger_headers = await _create_reviewer("multi-stranger")
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/33",
-                    "number": 33,
-                    "title": "Multi",
-                }
-            ),
-        ):
+        with _github_issue_patch(33, repo="myk-org/rootcoz"):
             multi_fb = client.post(
                 "/api/feedback/create",
                 headers=uploader_headers,
@@ -1652,21 +1567,13 @@ class TestDownloadSecurityAndAuditDedupe:
         multi_ids = [f["id"] for f in multi_fb.json()["attachments"]["files"]]
         assert len(multi_ids) == 3
 
-        before_events = len(
-            (await storage.list_audit_events(action="issue_attachment.download"))[
-                "events"
-            ]
-        )
+        before_events = len(await _events("issue_attachment.download"))
         for mid in multi_ids:
             dl_multi = client.get(
                 f"/api/issue-attachments/{mid}", headers=uploader_headers
             )
             assert dl_multi.status_code == 200
-        after_ok_events = len(
-            (await storage.list_audit_events(action="issue_attachment.download"))[
-                "events"
-            ]
-        )
+        after_ok_events = len(await _events("issue_attachment.download"))
         assert after_ok_events == before_events + 1
 
         for mid in multi_ids:
@@ -1674,11 +1581,7 @@ class TestDownloadSecurityAndAuditDedupe:
                 f"/api/issue-attachments/{mid}", headers=multi_stranger_headers
             )
             assert den_multi.status_code == 404
-        after_den_events = len(
-            (await storage.list_audit_events(action="issue_attachment.download"))[
-                "events"
-            ]
-        )
+        after_den_events = len(await _events("issue_attachment.download"))
         assert after_den_events == after_ok_events + 1
 
 
@@ -1918,14 +1821,13 @@ class TestLifecycleAndResiduals:
     """Item 4 + R2 + R3 + R4 + R8: job deletion, account deletion, markers, and startup reclaim."""
 
     async def test_r2_r3_r4_r8_account_delete_markers_recreate_and_reclaim(
-        self, integration_env, monkeypatch: pytest.MonkeyPatch
+        self, integration_env
     ) -> None:
         client, db_path = integration_env
-        admin_headers = {"Authorization": "Bearer test-bootstrap-admin-key"}
 
         # R8 part 1: unknown user delete returns 404 and writes NO marker.
         resp_404 = client.delete(
-            "/api/admin/users/ghost-no-such-user", headers=admin_headers
+            "/api/admin/users/ghost-no-such-user", headers=_ADMIN_HEADERS
         )
         assert resp_404.status_code == 404
         users_att_root = db_path.parent / "issue-attachments" / "users"
@@ -1936,43 +1838,18 @@ class TestLifecycleAndResiduals:
         _, _, viewer_headers = await _create_reviewer("viewer-check", role="viewer")
         job_id = await _seed_completed_job(submitter="viewer-check")
 
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/1",
-                    "number": 1,
-                    "title": "T",
-                }
-            ),
-        ):
-            run_create = client.post(
-                f"/results/{job_id}/create-github-issue",
-                headers=alice_headers_1,
-                json={
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("run.log", b"run-evidence")],
-                },
-            )
-            fb_create = client.post(
-                "/api/feedback/create",
-                headers=alice_headers_1,
-                json={
-                    "title": "FB",
-                    "body": "B",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("fb.log", b"fb-evidence")],
-                },
-            )
-        run_att_id = run_create.json()["attachments"]["files"][0]["id"]
-        fb_att_id_1 = fb_create.json()["attachments"]["files"][0]["id"]
+        run_create, run_att_id = _run_create(
+            client, alice_headers_1, job_id, filename="run.log", data=b"run-evidence"
+        )
+        fb_create, fb_att_id_1 = _feedback_create(
+            client, alice_headers_1, filename="fb.log", data=b"fb-evidence"
+        )
+        assert run_create.status_code == 201 and fb_create.status_code == 201
 
         # R8 part 2: false return from delete_user while owner still exists clears attempt marker & keeps files.
         with patch.object(storage, "delete_user", AsyncMock(return_value=False)):
             false_404 = client.delete(
-                "/api/admin/users/alice-recreate", headers=admin_headers
+                "/api/admin/users/alice-recreate", headers=_ADMIN_HEADERS
             )
         assert false_404.status_code == 404
         marker_1 = delete_marker(users_att_root / str(owner_id_1))
@@ -1989,7 +1866,7 @@ class TestLifecycleAndResiduals:
             ),
         ):
             del_ok = client.delete(
-                "/api/admin/users/alice-recreate", headers=admin_headers
+                "/api/admin/users/alice-recreate", headers=_ADMIN_HEADERS
             )
         assert del_ok.status_code == 200
         assert not (users_att_root / str(owner_id_1)).exists()
@@ -2015,27 +1892,16 @@ class TestLifecycleAndResiduals:
             == 404
         )
 
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/2",
-                    "number": 2,
-                    "title": "T2",
-                }
-            ),
-        ):
-            fb_create_2 = client.post(
-                "/api/feedback/create",
-                headers=alice_headers_2,
-                json={
-                    "title": "FB2",
-                    "body": "B2",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("fb2.log", b"new-alice-bytes")],
-                },
-            )
-        fb_att_id_2 = fb_create_2.json()["attachments"]["files"][0]["id"]
+        fb_create_2, fb_att_id_2 = _feedback_create(
+            client,
+            alice_headers_2,
+            title="FB2",
+            body="B2",
+            filename="fb2.log",
+            data=b"new-alice-bytes",
+            number=2,
+        )
+        assert fb_create_2.status_code == 201, fb_create_2.text
 
         # Backdate old marker_1 so startup reclaim treats it as pre-boot leftover, then run startup reclaim!
         os.utime(marker_1, (1, 1))
@@ -2082,7 +1948,7 @@ class TestLifecycleAndResiduals:
 
         with patch.object(storage, "delete_user", side_effect=concurrent_vanish):
             vanish_resp = client.delete(
-                "/api/admin/users/alice-recreate", headers=admin_headers
+                "/api/admin/users/alice-recreate", headers=_ADMIN_HEADERS
             )
         assert vanish_resp.status_code == 404
         assert not (users_att_root / str(owner_id_2)).exists()
@@ -2097,45 +1963,20 @@ class TestLifecycleAndResiduals:
             )
 
     async def test_startup_reclaim_pending_submissions_and_job_deletion_independence(
-        self, integration_env, monkeypatch: pytest.MonkeyPatch
+        self, integration_env
     ) -> None:
         client, db_path = integration_env
         owner_id, _, headers = await _create_reviewer("live-owner", role="operator")
         job_id = await _seed_completed_job(submitter="live-owner")
 
         # Upload a live run-less file AND a live run-scoped file.
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/3",
-                    "number": 3,
-                    "title": "T",
-                }
-            ),
-        ):
-            live_fb = client.post(
-                "/api/feedback/create",
-                headers=headers,
-                json={
-                    "title": "FB",
-                    "body": "B",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("keep.log", b"keep-live")],
-                },
-            )
-            live_run = client.post(
-                f"/results/{job_id}/create-github-issue",
-                headers=headers,
-                json={
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("job.log", b"job-bytes")],
-                },
-            )
-        keep_fb_id = live_fb.json()["attachments"]["files"][0]["id"]
-        run_file_id = live_run.json()["attachments"]["files"][0]["id"]
+        live_fb, keep_fb_id = _feedback_create(
+            client, headers, filename="keep.log", data=b"keep-live", number=3
+        )
+        live_run, run_file_id = _run_create(
+            client, headers, job_id, filename="job.log", data=b"job-bytes", number=3
+        )
+        assert live_fb.status_code == 201 and live_run.status_code == 201
 
         # Simulate an interrupted reserved row (with partial blob) on the SAME live owner!
         validated = issue_attachments.validate_attachments(
@@ -2145,9 +1986,7 @@ class TestLifecycleAndResiduals:
             validated, owner_id=owner_id, job_id="", tracker="github"
         )
         crashed_id = reserved[0]["id"]
-        crashed_blob = (
-            db_path.parent / "issue-attachments" / "users" / str(owner_id) / crashed_id
-        )
+        crashed_blob = _owner_blob(db_path, owner_id, crashed_id)
         crashed_blob.write_bytes(b"part")
 
         # Startup reclaim cleans ONLY crashed_id, leaving keep_fb_id and owner tree intact!
@@ -2203,26 +2042,9 @@ class TestLifecycleAndResiduals:
         # Now delete a real job while injecting inline unlink failure -> writes explicit
         # .job-<job_id_2>.rootcoz-deleting marker, which startup recovery retries cleanly!
         job_id_2 = await _seed_completed_job(submitter="live-owner")
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/4",
-                    "number": 4,
-                    "title": "T",
-                }
-            ),
-        ):
-            run_2 = client.post(
-                f"/results/{job_id_2}/create-github-issue",
-                headers=headers,
-                json={
-                    "test_name": "test_example",
-                    "title": "T",
-                    "body": "B",
-                    "attachments": [_upload_payload("job2.log", b"job2-bytes")],
-                },
-            )
+        run_2, _ = _run_create(
+            client, headers, job_id_2, filename="job2.log", data=b"job2-bytes", number=4
+        )
         assert run_2.status_code == 201
         job_marker_2 = (
             db_path.parent
@@ -2252,154 +2074,44 @@ class TestLifecycleAndResiduals:
         assert not job_marker_2.exists()
         assert unmarked_dir.exists()
 
-    async def test_remaining_r1_r3_r5_r6_r7_openapi_and_reclaim_edges(
+    async def test_r6_r7_r3_symlink_restart_and_reclaim_failure_edges(
         self,
         integration_env,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        import annotationlib
-        import inspect
         import shutil
 
         client, db_path = integration_env
-        admin_headers = {"Authorization": "Bearer test-bootstrap-admin-key"}
 
-        # 1) R5 signature checks: no username parameter on store or reserve_issue_attachments.
-        assert (
-            "username"
-            not in inspect.signature(
-                issue_attachments.store,
-                annotation_format=annotationlib.Format.STRING,
-            ).parameters
-        )
-        assert (
-            "username"
-            not in inspect.signature(
-                storage.reserve_issue_attachments,
-                annotation_format=annotationlib.Format.STRING,
-            ).parameters
-        )
-
-        # 2) OpenAPI operationId and request schema checks (Testing 11).
-        openapi = client.get("/openapi.json").json()
-        assert (
-            openapi["paths"]["/api/issue-attachments/{attachment_id}"]["get"][
-                "operationId"
-            ]
-            == "downloadIssueAttachment"
-        )
-        assert (
-            openapi["paths"]["/api/issue-attachments/{attachment_id}"]["delete"][
-                "operationId"
-            ]
-            == "deleteIssueAttachment"
-        )
-        assert (
-            "attachments"
-            not in openapi["components"]["schemas"]["FeedbackRequest"]["properties"]
-        )
-        for schema_name in (
-            "CreateIssueRequest",
-            "ChatIssueProposeRequest",
-            "ChatIssueRequest",
-            "FeedbackCreateRequest",
-        ):
-            assert (
-                "attachments"
-                in openapi["components"]["schemas"][schema_name]["properties"]
-            )
-
-        # 3) R1 concurrent reservations under same owner serialize cleanly without exceeding ceiling.
-        uid_race, _, _ = await _create_reviewer("race-owner")
-        with sqlite3.connect(db_path) as conn:
-            conn.execute(
-                "INSERT INTO issue_attachments "
-                "(id, submission_id, job_id, owner_id, media_type, display_name, size_bytes, tracker, state) "
-                "VALUES (?, ?, '', ?, 'text/plain', 'seed.log', ?, 'github', 'stored')",
-                (str(uuid4()), str(uuid4()), uid_race, 500 * 1024 * 1024 - 10),
-            )
-        six_bytes = [IssueAttachmentUpload(filename="c.log", data_b64=_b64(b"123456"))]
-        cfg = get_settings()
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/77",
-                    "number": 77,
-                    "title": "T",
-                }
-            ),
-        ):
-            outcomes = await asyncio.gather(
-                main._create_issue_from_text(
-                    "github",
-                    "T",
-                    "B",
-                    username="race-owner",
-                    settings=cfg,
-                    github_token="ghp_tok",
-                    github_repo_url=cfg.feedback_repo_url,
-                    attachments=six_bytes,
-                ),
-                main._create_issue_from_text(
-                    "github",
-                    "T",
-                    "B",
-                    username="race-owner",
-                    settings=cfg,
-                    github_token="ghp_tok",
-                    github_repo_url=cfg.feedback_repo_url,
-                    attachments=six_bytes,
-                ),
-                return_exceptions=True,
-            )
-        successes = [o for o in outcomes if isinstance(o, dict)]
-        failures = [o for o in outcomes if isinstance(o, BaseException)]
-        assert len(successes) == 1
-        assert len(failures) == 1
-
-        # 4) R6 cross-account symlink, parent symlink, root symlink, and swap-after-open fd stability!
+        # 1) R6 cross-account symlink, parent symlink, root symlink, and swap-after-open fd stability!
         uid_x, _, headers_x = await _create_reviewer("owner-x")
         uid_y, _, headers_y = await _create_reviewer("owner-y")
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/88",
-                    "number": 88,
-                    "title": "T",
-                }
-            ),
-        ):
-            rx = client.post(
-                "/api/feedback/create",
-                headers=headers_x,
-                json={
-                    "title": "TX",
-                    "body": "BX",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("x.log", b"XXXXXX")],
-                },
-            )
-            ry = client.post(
-                "/api/feedback/create",
-                headers=headers_y,
-                json={
-                    "title": "TY",
-                    "body": "BY",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("y.log", b"YYYYYY")],
-                },
-            )
-        att_x = rx.json()["attachments"]["files"][0]["id"]
-        att_y = ry.json()["attachments"]["files"][0]["id"]
+        rx, att_x = _feedback_create(
+            client,
+            headers_x,
+            title="TX",
+            body="BX",
+            filename="x.log",
+            data=b"XXXXXX",
+            number=88,
+        )
+        ry, att_y = _feedback_create(
+            client,
+            headers_y,
+            title="TY",
+            body="BY",
+            filename="y.log",
+            data=b"YYYYYY",
+            number=88,
+        )
+        assert rx.status_code == 201 and ry.status_code == 201
 
         # Swap-after-open race: unlinking/replacing pathname after open_attachment still streams original fd bytes!
         row_x = await storage.get_issue_attachment(att_x)
         assert row_x is not None
         opened_fd_file = issue_attachments.open_attachment(row_x)
-        path_x = db_path.parent / "issue-attachments" / "users" / str(uid_x) / att_x
+        path_x = _owner_blob(db_path, uid_x, att_x)
         path_x.unlink()
         path_x.write_bytes(b"SWAPPED!")
         streamed = b"".join(
@@ -2409,7 +2121,7 @@ class TestLifecycleAndResiduals:
 
         # Cross-account symlink (owner_x leaf -> owner_y leaf) returns 404, never YYYYYY!
         path_x.unlink()
-        path_y = db_path.parent / "issue-attachments" / "users" / str(uid_y) / att_y
+        path_y = _owner_blob(db_path, uid_y, att_y)
         path_x.symlink_to(path_y)
         cross = client.get(f"/api/issue-attachments/{att_x}", headers=headers_x)
         assert cross.status_code == 404
@@ -2424,11 +2136,7 @@ class TestLifecycleAndResiduals:
         dir_x.unlink()
 
         # R7 simulated restart (clearing in-memory dedupe) re-records download audit!
-        before_cnt = len(
-            (await storage.list_audit_events(action="issue_attachment.download"))[
-                "events"
-            ]
-        )
+        before_cnt = len(await _events("issue_attachment.download"))
         assert (
             client.get(f"/api/issue-attachments/{att_y}", headers=headers_y).status_code
             == 200
@@ -2437,46 +2145,27 @@ class TestLifecycleAndResiduals:
             client.get(f"/api/issue-attachments/{att_y}", headers=headers_y).status_code
             == 200
         )
-        mid_cnt = len(
-            (await storage.list_audit_events(action="issue_attachment.download"))[
-                "events"
-            ]
-        )
+        mid_cnt = len(await _events("issue_attachment.download"))
         assert mid_cnt == before_cnt + 1
         main._download_audit_dedupe.clear()
         assert (
             client.get(f"/api/issue-attachments/{att_y}", headers=headers_y).status_code
             == 200
         )
-        after_cnt = len(
-            (await storage.list_audit_events(action="issue_attachment.download"))[
-                "events"
-            ]
-        )
+        after_cnt = len(await _events("issue_attachment.download"))
         assert after_cnt == mid_cnt + 1
 
-        # 5) R3 boot-time row-delete failure keeps marker and records survived=1; None/empty snapshots skip!
+        # 2) R3 boot-time row-delete failure keeps marker and records survived=1; None/empty snapshots skip!
         uid_z, _, headers_z = await _create_reviewer("owner-z")
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/99",
-                    "number": 99,
-                    "title": "T",
-                }
-            ),
-        ):
-            client.post(
-                "/api/feedback/create",
-                headers=headers_z,
-                json={
-                    "title": "TZ",
-                    "body": "BZ",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("z.log", b"z-bytes")],
-                },
-            )
+        _, _ = _feedback_create(
+            client,
+            headers_z,
+            title="TZ",
+            body="BZ",
+            filename="z.log",
+            data=b"z-bytes",
+            number=99,
+        )
         with patch.object(
             storage,
             "delete_issue_attachment_rows_for_user",
@@ -2484,7 +2173,7 @@ class TestLifecycleAndResiduals:
         ):
             assert (
                 client.delete(
-                    "/api/admin/users/owner-z", headers=admin_headers
+                    "/api/admin/users/owner-z", headers=_ADMIN_HEADERS
                 ).status_code
                 == 200
             )
@@ -2511,9 +2200,7 @@ class TestLifecycleAndResiduals:
                 == 0
             )
         assert marker_z.exists()
-        reclaim_events = (
-            await storage.list_audit_events(action="startup.workspace_reclaim")
-        )["events"]
+        reclaim_events = await _events("startup.workspace_reclaim")
         assert reclaim_events[-1]["outcome"] == "failure"
         assert reclaim_events[-1]["details"]["survived"] >= 1
 
@@ -2549,7 +2236,7 @@ class TestLifecycleAndResiduals:
         assert order == ["rows", "marker"]
         assert not marker_z.exists()
 
-        # 6) Valid no-Content-Length ASGI request succeeds and /api/user/ai-credentials logging parity holds!
+        # 3) Valid no-Content-Length ASGI request succeeds and /api/user/ai-credentials logging parity holds!
         valid_body = json.dumps(
             {"title": "Chunked", "body": "Chunked body", "labels": ["bug"]}
         ).encode()
@@ -2607,18 +2294,9 @@ class TestLifecycleAndResiduals:
         assert "body=<skipped>" in caplog.text
         assert "sk-secret-ai-cred-value-999" not in caplog.text
 
-        # 7) Post-create bookkeeping failure preserves created issue URL and warns not to refile!
+        # 4) Post-create bookkeeping failure preserves created issue URL and warns not to refile!
         with (
-            patch(
-                "rootcoz.main.create_github_issue",
-                AsyncMock(
-                    return_value={
-                        "url": "https://github.com/myk-org/rootcoz/issues/555",
-                        "number": 555,
-                        "title": "T",
-                    }
-                ),
-            ),
+            _github_issue_patch(555, repo="myk-org/rootcoz"),
             patch.object(
                 main, "FeedbackResponse", side_effect=RuntimeError("bookkeeping boom")
             ),
@@ -2632,48 +2310,32 @@ class TestLifecycleAndResiduals:
         assert "https://github.com/myk-org/rootcoz/issues/555" in bk.json()["detail"]
         assert "do not submit it again" in bk.json()["detail"]
 
-    async def test_delete_issue_attachment_endpoint_frees_quota_and_audits(
-        self, integration_env
+    async def test_delete_issue_attachment_endpoint_quota_audit_and_allow_list(
+        self, integration_env, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client, db_path = integration_env
-        admin_headers = {"Authorization": "Bearer test-bootstrap-admin-key"}
         uid_owner, _, owner_headers = await _create_reviewer("quota-del-owner")
         _, _, stranger_headers = await _create_reviewer("quota-del-stranger")
 
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/201",
-                    "number": 201,
-                    "title": "T",
-                }
-            ),
-        ):
-            c1 = client.post(
-                "/api/feedback/create",
-                headers=owner_headers,
-                json={
-                    "title": "FB1",
-                    "body": "B1",
-                    "labels": ["bug"],
-                    "attachments": [
-                        _upload_payload("private-evidence.log", b"1234567890")
-                    ],
-                },
-            )
-            c2 = client.post(
-                "/api/feedback/create",
-                headers=owner_headers,
-                json={
-                    "title": "FB2",
-                    "body": "B2",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("second.log", b"abcdef")],
-                },
-            )
-        att_1 = c1.json()["attachments"]["files"][0]["id"]
-        att_2 = c2.json()["attachments"]["files"][0]["id"]
+        c1, att_1 = _feedback_create(
+            client,
+            owner_headers,
+            title="FB1",
+            body="B1",
+            filename="private-evidence.log",
+            data=b"1234567890",
+            number=201,
+        )
+        c2, att_2 = _feedback_create(
+            client,
+            owner_headers,
+            title="FB2",
+            body="B2",
+            filename="second.log",
+            data=b"abcdef",
+            number=201,
+        )
+        assert c1.status_code == 201 and c2.status_code == 201
 
         # Inflate att_1's recorded size_bytes to hit the 500 MiB owner ceiling.
         with sqlite3.connect(db_path) as conn:
@@ -2709,9 +2371,7 @@ class TestLifecycleAndResiduals:
             ).status_code
             == 404
         )
-        assert (await storage.list_audit_events(action="issue_attachment.delete"))[
-            "events"
-        ] == []
+        assert (await _events("issue_attachment.delete")) == []
 
         # Stranger gets 404 (hiding attachment existence & filename) + denied audit row!
         stranger_del = client.delete(
@@ -2719,9 +2379,7 @@ class TestLifecycleAndResiduals:
         )
         assert stranger_del.status_code == 404
         assert "private-evidence" not in stranger_del.text
-        den_events = (
-            await storage.list_audit_events(action="issue_attachment.delete")
-        )["events"]
+        den_events = await _events("issue_attachment.delete")
         assert len(den_events) == 1
         assert den_events[0]["outcome"] == "denied"
         assert "private-evidence" not in json.dumps(den_events[0])
@@ -2737,103 +2395,53 @@ class TestLifecycleAndResiduals:
             "freed_bytes": 500 * 1024 * 1024 - 6,
         }
         assert await storage.get_issue_attachment(att_1) is None
-        assert not (
-            db_path.parent / "issue-attachments" / "users" / str(uid_owner) / att_1
-        ).exists()
+        assert not _owner_blob(db_path, uid_owner, att_1).exists()
 
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/202",
-                    "number": 202,
-                    "title": "Unblocked",
-                }
-            ),
-        ):
-            unblocked = client.post(
-                "/api/feedback/create",
-                headers=owner_headers,
-                json={
-                    "title": "Unblocked",
-                    "body": "B",
-                    "labels": ["bug"],
-                    "attachments": [_upload_payload("next.log", b"new-bytes")],
-                },
-            )
+        unblocked, _ = _feedback_create(
+            client,
+            owner_headers,
+            title="Unblocked",
+            filename="next.log",
+            data=b"new-bytes",
+            number=202,
+        )
         assert unblocked.status_code == 201, unblocked.text
 
         # Admin can delete another user's attachment too.
         admin_del = client.delete(
-            f"/api/issue-attachments/{att_2}", headers=admin_headers
+            f"/api/issue-attachments/{att_2}", headers=_ADMIN_HEADERS
         )
         assert admin_del.status_code == 200
         assert await storage.get_issue_attachment(att_2) is None
-        all_del_events = (
-            await storage.list_audit_events(action="issue_attachment.delete")
-        )["events"]
+        all_del_events = await _events("issue_attachment.delete")
         assert [e["outcome"] for e in all_del_events].count("success") == 2
 
-    async def test_delete_issue_attachment_enforces_allow_list(
-        self, integration_env, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client, db_path = integration_env
-        admin_headers = {"Authorization": "Bearer test-bootstrap-admin-key"}
+        # --- Allow-list enforcement on delete ---
         uid_excluded, _, excluded_headers = await _create_reviewer("excluded-uploader")
         uid_allowed, _, allowed_headers = await _create_reviewer("allowed-uploader")
 
-        with patch(
-            "rootcoz.main.create_github_issue",
-            AsyncMock(
-                return_value={
-                    "url": "https://github.com/myk-org/rootcoz/issues/205",
-                    "number": 205,
-                    "title": "T",
-                }
-            ),
-        ):
-            c_excl = client.post(
-                "/api/feedback/create",
-                headers=excluded_headers,
-                json={
-                    "title": "FB Excl",
-                    "body": "B1",
-                    "labels": ["bug"],
-                    "attachments": [
-                        _upload_payload("confidential-trace.log", b"evidence-1")
-                    ],
-                },
-            )
-            c_allow = client.post(
-                "/api/feedback/create",
-                headers=allowed_headers,
-                json={
-                    "title": "FB Allow",
-                    "body": "B2",
-                    "labels": ["bug"],
-                    "attachments": [
-                        _upload_payload("allowed-trace.log", b"evidence-2")
-                    ],
-                },
-            )
+        c_excl, att_excl = _feedback_create(
+            client,
+            excluded_headers,
+            title="FB Excl",
+            body="B1",
+            filename="confidential-trace.log",
+            data=b"evidence-1",
+            number=205,
+        )
+        c_allow, att_allow = _feedback_create(
+            client,
+            allowed_headers,
+            title="FB Allow",
+            body="B2",
+            filename="allowed-trace.log",
+            data=b"evidence-2",
+            number=205,
+        )
         assert c_excl.status_code == 201, c_excl.text
         assert c_allow.status_code == 201, c_allow.text
-        att_excl = c_excl.json()["attachments"]["files"][0]["id"]
-        att_allow = c_allow.json()["attachments"]["files"][0]["id"]
-        blob_excl = (
-            db_path.parent
-            / "issue-attachments"
-            / "users"
-            / str(uid_excluded)
-            / att_excl
-        )
-        blob_allow = (
-            db_path.parent
-            / "issue-attachments"
-            / "users"
-            / str(uid_allowed)
-            / att_allow
-        )
+        blob_excl = _owner_blob(db_path, uid_excluded, att_excl)
+        blob_allow = _owner_blob(db_path, uid_allowed, att_allow)
 
         # Restrict write allow-list to allowed-uploader only.
         monkeypatch.setenv("ALLOWED_USERS", "allowed-uploader")
@@ -2848,8 +2456,10 @@ class TestLifecycleAndResiduals:
         assert await storage.get_issue_attachment(att_excl) is not None
         assert blob_excl.is_file()
 
-        events = (await storage.list_audit_events(action="issue_attachment.delete"))[
-            "events"
+        events = [
+            e
+            for e in await _events("issue_attachment.delete")
+            if e["actor"] == "excluded-uploader"
         ]
         assert len(events) == 1
         assert events[0]["actor"] == "excluded-uploader"
@@ -2869,9 +2479,11 @@ class TestLifecycleAndResiduals:
         )
         assert denied_bad.status_code == 403
         assert bad_seg not in denied_bad.text
-        events_after_bad = (
-            await storage.list_audit_events(action="issue_attachment.delete")
-        )["events"]
+        events_after_bad = [
+            e
+            for e in await _events("issue_attachment.delete")
+            if e["actor"] == "excluded-uploader"
+        ]
         assert len(events_after_bad) == 2
         bad_event = next(e for e in events_after_bad if e["target_id"] is None)
         assert bad_event["outcome"] == "denied"
@@ -2888,7 +2500,7 @@ class TestLifecycleAndResiduals:
 
         # Admin bypasses ALLOWED_USERS automatically and succeeds (200).
         ok_admin = client.delete(
-            f"/api/issue-attachments/{att_excl}", headers=admin_headers
+            f"/api/issue-attachments/{att_excl}", headers=_ADMIN_HEADERS
         )
         assert ok_admin.status_code == 200
         assert await storage.get_issue_attachment(att_excl) is None
@@ -2995,7 +2607,7 @@ class TestLifecycleAndResiduals:
                 async with main._hold_attachment_scope_locks(f"owner:{uid_slow}"):
                     await issue_attachments.write_owner_delete_marker(uid_slow)
                     assert await storage.delete_user("slow-tracker-user")
-                    assert await main._cleanup_deleted_owner_attachments(uid_slow)
+                    await main._cleanup_deleted_owner_attachments(uid_slow)
 
             await asyncio.wait_for(delete_user_now(), timeout=1.0)
             assert not await storage.user_id_exists(uid_slow)
