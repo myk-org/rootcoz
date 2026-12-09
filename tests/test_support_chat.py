@@ -1751,12 +1751,17 @@ def test_support_chat_settings_reset_and_import_invariants(
         assert "support_chat_provider" not in db_vals
         assert "support_chat_model" not in db_vals
         audit_page = asyncio.run(storage.list_audit_events(limit=50))
-        audited_targets = {
-            row["target_id"]
+        reset_events = [
+            row
             for row in audit_page["events"]
             if row["action"] == "settings.reset"
-        }
-        assert {"support_chat_provider", "support_chat_model"} <= audited_targets
+            and row["target_id"] == "support_chat_provider"
+        ]
+        assert reset_events
+        assert reset_events[0]["details"]["keys"] == [
+            "support_chat_provider",
+            "support_chat_model",
+        ]
 
         # Legacy half-configured env setup can always be turned OFF via PUT
         monkeypatch.setenv("ENABLE_SUPPORT_CHAT", "true")

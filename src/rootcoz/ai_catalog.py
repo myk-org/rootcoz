@@ -181,19 +181,31 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
 
     friendly_catalog = ai_client.build_friendly_catalog(catalog)
     # Pi resolves any model already in its runtime catalog before checking
-    # key-scoped listing limits, so union live catalog IDs into the declared
-    # set for flagged providers.
-    if declared_session_models:
-        effective_declared_session_models = {
-            prov_lower: set(ids) for prov_lower, ids in declared_session_models.items()
-        }
-        for prov, entries in friendly_catalog.items():
-            if prov.lower() in effective_declared_session_models:
-                effective_declared_session_models[prov.lower()].update(
-                    entry["id"] for entry in entries if entry.get("id")
-                )
-    else:
-        effective_declared_session_models = declared_session_models
+    # key-scoped listing limits. Key runtime IDs by exact provider spelling so
+    # case-distinct providers (e.g. `Foo` vs `foo`) never satisfy each other's
+    # session-support check.
+    runtime_ids_by_provider: dict[str, set[str]] = {
+        prov: {entry["id"] for entry in entries if entry.get("id")}
+        for prov, entries in friendly_catalog.items()
+    }
+    runtime_spellings_by_lower: dict[str, list[str]] = {}
+    for prov in friendly_catalog:
+        runtime_spellings_by_lower.setdefault(prov.lower(), []).append(prov)
+
+    def _declared_for_provider(provider: str) -> dict[str, set[str]]:
+        allowed = declared_session_models.get(provider.lower())
+        if allowed is None:
+            return declared_session_models
+        exact_ids = runtime_ids_by_provider.get(provider)
+        if exact_ids is None:
+            matches = runtime_spellings_by_lower.get(provider.lower(), [])
+            exact_ids = (
+                runtime_ids_by_provider[matches[0]] if len(matches) == 1 else set()
+            )
+        if not exact_ids:
+            return declared_session_models
+        return {provider.lower(): allowed | exact_ids}
+
     live_reasoning: dict[tuple[str, str], bool] = {
         (prov.lower(), entry["id"]): entry["reasoning"]
         for prov, entries in friendly_catalog.items()
@@ -223,10 +235,9 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                     **({"reasoning": reasoning} if isinstance(reasoning, bool) else {}),
                 }
             )
+        declared_for_prov = _declared_for_provider(provider)
         for entry in entries:
-            ai_client._mark_session_support(
-                provider, entry, effective_declared_session_models
-            )
+            ai_client._mark_session_support(provider, entry, declared_for_prov)
         return entries
 
     seen_catalog_providers: set[str] = set()
@@ -347,7 +358,7 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                     ai_client._mark_session_support(
                         provider,
                         entry,
-                        effective_declared_session_models,
+                        _declared_for_provider(provider),
                         mark_on=target,
                     )
                 usable.add(pair)

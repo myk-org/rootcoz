@@ -258,7 +258,7 @@ interface PageState {
   saveError: string | null
   refreshError: string | null
   resetError: string | null
-  resettingKey: string | null
+  resettingKeys: Set<string>
   revealedKeys: Set<string>
   revealedValues: Record<string, string>
   // Bumped by CLEAR_REVEALED: a reveal response whose captured generation no
@@ -283,9 +283,9 @@ type PageAction =
   | { type: 'REFRESH_ERROR'; error: string }
   | { type: 'CLEAR_REFRESH_ERROR' }
   | { type: 'RESET_START'; key: string }
-  | { type: 'RESET_ERROR'; error: string }
+  | { type: 'RESET_ERROR'; key: string; error: string }
   | { type: 'CLEAR_RESET_ERROR' }
-  | { type: 'RESET_DONE' }
+  | { type: 'RESET_DONE'; key: string }
   | { type: 'REVEAL_VALUE'; key: string; value: string; generation: number }
   | { type: 'HIDE_VALUE'; key: string }
   | { type: 'CLEAR_REVEALED'; keys: string[] }
@@ -332,14 +332,23 @@ function reducer(state: PageState, action: PageAction): PageState {
       return { ...state, refreshError: action.error }
     case 'CLEAR_REFRESH_ERROR':
       return { ...state, refreshError: null }
-    case 'RESET_START':
-      return { ...state, resettingKey: action.key, resetError: null }
-    case 'RESET_ERROR':
-      return { ...state, resettingKey: null, resetError: action.error }
+    case 'RESET_START': {
+      const next = new Set(state.resettingKeys)
+      next.add(action.key)
+      return { ...state, resettingKeys: next, resetError: null }
+    }
+    case 'RESET_ERROR': {
+      const next = new Set(state.resettingKeys)
+      next.delete(action.key)
+      return { ...state, resettingKeys: next, resetError: action.error }
+    }
     case 'CLEAR_RESET_ERROR':
       return { ...state, resetError: null }
-    case 'RESET_DONE':
-      return { ...state, resettingKey: null }
+    case 'RESET_DONE': {
+      const next = new Set(state.resettingKeys)
+      next.delete(action.key)
+      return { ...state, resettingKeys: next }
+    }
     case 'REVEAL_VALUE': {
       // A reveal whose generation was invalidated (save/reset cleared the key
       // while the request was in flight) must not re-cache the old secret (#343).
@@ -396,7 +405,7 @@ const initialState: PageState = {
   saveError: null,
   refreshError: null,
   resetError: null,
-  resettingKey: null,
+  resettingKeys: new Set(),
   revealedKeys: new Set(),
   revealedValues: {},
   revealGenerations: {},
@@ -1354,7 +1363,9 @@ export function ServerSettingsPage() {
   }
 
   // ---- Reset setting ----
+  const isResettingAny = state.resettingKeys.size > 0
   async function handleReset(key: string) {
+    const startTabEpoch = tabEpochRef.current
     dispatch({ type: 'RESET_START', key })
     try {
       await api.delete(`/api/admin/settings/${encodeURIComponent(key)}`)
@@ -1381,26 +1392,28 @@ export function ServerSettingsPage() {
         notifySettingsChanged()
       }
     } catch (err) {
-      const msg = err instanceof ApiError
-        ? extractApiDetail(err) ?? `Reset failed (${err.status})`
-        : 'Failed to reset setting'
-      dispatch({ type: 'RESET_ERROR', error: msg })
+      if (tabEpochRef.current === startTabEpoch) {
+        const msg = err instanceof ApiError
+          ? extractApiDetail(err) ?? `Reset failed (${err.status})`
+          : 'Failed to reset setting'
+        dispatch({ type: 'RESET_ERROR', key, error: msg })
+      }
     } finally {
-      dispatch({ type: 'RESET_DONE' })
+      dispatch({ type: 'RESET_DONE', key })
     }
   }
 
   const cancelSupportChatEnable = useCallback(() => {
-    if (state.saving || state.resettingKey) return
+    if (state.saving || isResettingAny) return
     setSupportChatEnabling(false)
     supportChatEditor.resetDrafts()
-  }, [state.saving, state.resettingKey, supportChatEditor])
+  }, [state.saving, isResettingAny, supportChatEditor])
 
   // ---- Boolean toggle (save immediately, except enabling Support Chat without a pair) ----
   // keepEditor for the lockout switch: the threshold editor it is about to
   // disable must keep the number the admin already typed (E2E-F34).
   async function handleBooleanToggle(key: string, currentValue: string) {
-    if (state.saving || state.resettingKey) return
+    if (state.saving || isResettingAny) return
     if (key === 'enable_support_chat') {
       if (supportChatEnabling) {
         cancelSupportChatEnable()
@@ -1801,6 +1814,7 @@ export function ServerSettingsPage() {
     testingTargetsRef.current.clear()
     setTestResults({})
     setTestingTargets(new Set())
+    dispatch({ type: 'CLEAR_RESET_ERROR' })
   }, [effectiveTab])
 
   // ---- Live transcript directory usage (transcripts card) ----
@@ -1944,7 +1958,7 @@ export function ServerSettingsPage() {
             onCancel={editor.cancelProviderEdit}
             onSave={() => editor.saveProvider(editor.providerValue)}
             onReset={() => handleReset(setting.key)}
-            saving={state.saving || Boolean(state.resettingKey)}
+            saving={state.saving || isResettingAny}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -1981,7 +1995,7 @@ export function ServerSettingsPage() {
             onCancel={editor.cancelModelEdit}
             onSave={() => editor.saveModel(editor.modelValue)}
             onReset={() => handleReset(setting.key)}
-            saving={state.saving || Boolean(state.resettingKey)}
+            saving={state.saving || isResettingAny}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -2022,7 +2036,7 @@ export function ServerSettingsPage() {
                     The restriction above stays in effect, but none of the listed providers currently holds a credential — add one under Server providers below.
                   </p>
                   {setting.source === 'db' && (
-                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKey === setting.key} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKeys.has(setting.key)} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
                       <RotateCcw className="mr-1 h-3 w-3" /> Reset
                     </Button>
                   )}
@@ -2064,7 +2078,7 @@ export function ServerSettingsPage() {
                     </>
                   )}
                   {setting.source === 'db' && (
-                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKey === setting.key} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKeys.has(setting.key)} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
                       <RotateCcw className="mr-1 h-3 w-3" /> Reset
                     </Button>
                   )}
@@ -2248,7 +2262,7 @@ export function ServerSettingsPage() {
             disabled={nonReasoningThinking}
             hint={nonReasoningThinking ? NON_REASONING_HINT : undefined}
             saving={state.saving}
-            resetting={state.resettingKey === setting.key}
+            resetting={state.resettingKeys.has(setting.key)}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -2272,11 +2286,11 @@ export function ServerSettingsPage() {
           setting={displaySetting}
           saveToDbNode={saveToDbNode(setting)}
           hint={lockoutOff ? LOCKOUT_OFF_HINT : settingHint(category, persistedJiraMethod, setting)}
-          disabled={lockoutOff}
+          disabled={lockoutOff || (setting.type === 'boolean' && isResettingAny)}
           isEditing={state.editingKey === setting.key}
           editValue={state.editValue}
           saving={state.saving}
-          resetting={state.resettingKey === setting.key}
+          resetting={state.resettingKeys.has(setting.key)}
           revealed={state.revealedKeys.has(setting.key)}
           historyKey={state.historyKey}
           history={state.history}
@@ -2310,7 +2324,7 @@ export function ServerSettingsPage() {
           <div role="status" className="flex items-center gap-2 pb-2 text-xs text-signal-amber">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>Select a provider and model below and click Save to enable Support Chat.</span>
-            <Button size="sm" variant="ghost" disabled={state.saving || Boolean(state.resettingKey)} onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
+            <Button size="sm" variant="ghost" disabled={state.saving || isResettingAny} onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
               Cancel
             </Button>
           </div>
@@ -2511,11 +2525,11 @@ export function ServerSettingsPage() {
                         size="sm"
                         variant="ghost"
                         onClick={() => handleReset(jiraAuthSetting.key)}
-                        disabled={state.resettingKey === jiraAuthSetting.key}
+                        disabled={state.resettingKeys.has(jiraAuthSetting.key)}
                         className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
                         aria-label={`Reset ${jiraAuthSetting.label}`}
                       >
-                        {state.resettingKey === jiraAuthSetting.key ? (
+                        {state.resettingKeys.has(jiraAuthSetting.key) ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
                         ) : (
                           <RotateCcw className="h-3 w-3" />
