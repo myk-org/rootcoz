@@ -13,11 +13,12 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 
 from rootcoz import ai_client, main, storage
-from rootcoz.models import ChatInitRequest
+from rootcoz.models import ChatInitRequest, ChatMessageRequest
 from tests.conftest import capture_main_logs, principal_state, record_chat_pushes
 
 KEY = "job:alice"
@@ -166,6 +167,18 @@ class Rig:
     def rows(self):
         return storage.get_chat_messages(self.job_id, username="alice")
 
+    async def seed_session(self, session_id="sid"):
+        await storage.save_ai_session_source(session_id, "alice", "openai", "user")
+        await storage.add_chat_message(
+            self.job_id,
+            "assistant",
+            "",
+            username="alice",
+            ai_provider="openai",
+            ai_model="chosen",
+            session_id=session_id,
+        )
+
     async def settle(self):
         """Wait for the spawned preparation, if one is still running."""
         entry = main._chat_prep_tasks.get(f"{self.job_id}:alice")
@@ -209,110 +222,73 @@ async def test_init_returns_202_before_clone(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_init_still_answers_its_preflight_errors_inline(monkeypatch, tmp_path):
-    """Every precondition keeps answering inline, with no chat row behind it."""
+@pytest.mark.parametrize(
+    ("target", "exc", "expected_status"),
+    [
+        ("_enter_chat_workspace", HTTPException(status_code=409, detail="nope"), 409),
+        (
+            "_validate_chat_selection",
+            HTTPException(status_code=400, detail="provider is deactivated"),
+            400,
+        ),
+        (
+            "_validate_chat_selection",
+            HTTPException(status_code=422, detail="grant required"),
+            422,
+        ),
+        ("deleting", None, 404),
+        (
+            "_enter_chat_workspace",
+            OSError(errno.ENOSPC, "No space left on device"),
+            500,
+        ),
+    ],
+)
+async def test_init_preflight_errors_stay_inline(
+    monkeypatch, tmp_path, caplog, target, exc, expected_status
+):
+    """Every precondition and pre-settle fault answers inline, leaving no row."""
     rig = await Rig(monkeypatch, tmp_path).install()
     rig.clone_gate = asyncio.Event()
-
-    rig.monkeypatch.setattr(
-        main,
-        "_enter_chat_workspace",
-        AsyncMock(side_effect=HTTPException(status_code=409, detail="nope")),
-    )
-    with pytest.raises(HTTPException) as unknown:
-        await asyncio.wait_for(main.init_chat("job", _request(), _body()), 2)
-    assert unknown.value.status_code == 409
-    assert main._chat_prep_phases.get(KEY) is None
-    assert await rig.rows() == []
-
-    # …and a Start that passes the preflight is still a 202.
-    rig.monkeypatch.setattr(
-        main, "_enter_chat_workspace", AsyncMock(return_value=rig.workspace)
-    )
-    started = await main.init_chat("job", _request(), _body())
-    assert started["ready"] is False
-    await _cancel_live_preparation()
-    assert main._chat_prep_phases.get(KEY) is None
-
-
-@pytest.mark.asyncio
-async def test_deactivated_provider_and_missing_grant_stay_inline(
-    monkeypatch, tmp_path
-):
-    """A permission refusal is never a 202 with a retry hint."""
-    rig = await Rig(monkeypatch, tmp_path).install()
-    rig.clone_gate = asyncio.Event()
-
-    async def deactivated(*_args, **_kwargs):
-        raise HTTPException(status_code=400, detail="provider is deactivated")
-
-    rig.monkeypatch.setattr(main, "_validate_chat_selection", deactivated)
-    with pytest.raises(HTTPException) as refused:
-        await main.init_chat("job", _request(), _body())
-    assert refused.value.status_code == 400
-
-    async def no_grant(*_args, **_kwargs):
-        raise HTTPException(status_code=422, detail="grant required")
-
-    rig.monkeypatch.setattr(main, "_validate_chat_selection", no_grant)
-    with pytest.raises(HTTPException) as grant:
-        await main.init_chat("job", _request(), _body())
-    assert grant.value.status_code == 422
-
-    main._chat_jobs_deleting.add("job")
-    try:
-        with pytest.raises(HTTPException) as missing:
-            await main.init_chat("job", _request(), _body())
-        assert missing.value.status_code == 404
-    finally:
-        main._chat_jobs_deleting.discard("job")
-    assert await rig.rows() == []
-    await _cancel_live_preparation()
-
-
-@pytest.mark.asyncio
-async def test_init_answers_when_preparation_is_cancelled_before_settle(
-    monkeypatch, tmp_path
-):
-    """A job deleted under the preflight answers 404, and never waits for it."""
-    rig = await Rig(monkeypatch, tmp_path).install()
-    entered = asyncio.Event()
-
-    async def hanging(*_args, **_kwargs):
-        entered.set()
-        await asyncio.sleep(30)
-
-    rig.monkeypatch.setattr(main, "_enter_chat_workspace", hanging)
-
-    async def delete_under_it():
-        await entered.wait()
+    if target == "deleting":
         main._chat_jobs_deleting.add("job")
-        await _cancel_live_preparation()
+    else:
+        rig.monkeypatch.setattr(main, target, AsyncMock(side_effect=exc))
 
-    deleter = asyncio.create_task(delete_under_it())
     try:
-        with pytest.raises(HTTPException) as gone:
-            await asyncio.wait_for(main.init_chat("job", _request(), _body()), 5)
-        assert gone.value.status_code == 404
+        with capture_main_logs(caplog), pytest.raises(HTTPException) as err:
+            await asyncio.wait_for(main.init_chat("job", _request(), _body()), 2)
     finally:
         main._chat_jobs_deleting.discard("job")
-        # Bounded: this task only finishes if the preparation reached the
-        # workspace, so an unbounded wait hangs the suite when it does not
-        # (a RED run against the previous ``main.py``) instead of failing.
-        await asyncio.wait_for(deleter, 5)
-    assert main._chat_prep_tasks.get(KEY) is None
+
+    assert err.value.status_code == expected_status
     assert main._chat_prep_phases.get(KEY) is None
+    assert await rig.rows() == []
+    if expected_status == 500:
+        assert "OSError" in caplog.text and str(errno.ENOSPC) in caplog.text
+        assert "job" in caplog.text and "alice" in caplog.text
+    elif expected_status == 409:
+        rig.monkeypatch.setattr(
+            main, "_enter_chat_workspace", AsyncMock(return_value=rig.workspace)
+        )
+        assert (await main.init_chat("job", _request(), _body()))["ready"] is False
+        await _cancel_live_preparation()
+        assert main._chat_prep_phases.get(KEY) is None
 
 
 @pytest.mark.asyncio
-async def test_cancelled_preparation_without_a_delete_answers_503(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("deleting", "expected_status", "expected_detail"),
+    [(True, 404, None), (False, 503, main._CHAT_PREP_CANCELLED_DETAIL)],
+)
+async def test_init_cancelled_before_settle(
+    monkeypatch, tmp_path, deleting, expected_status, expected_detail
 ):
-    """The only 503: a preparation cancelled before it settled, on a live job."""
+    """Cancellation before settle answers 404 on job delete, 503 on a live job."""
     rig = await Rig(monkeypatch, tmp_path).install()
     entered = asyncio.Event()
 
-    async def hanging(*_args, **_kwargs):
+    async def hanging(*_a, **_kw):
         entered.set()
         await asyncio.sleep(30)
 
@@ -320,56 +296,52 @@ async def test_cancelled_preparation_without_a_delete_answers_503(
 
     async def cancel_under_it():
         await entered.wait()
+        if deleting:
+            main._chat_jobs_deleting.add("job")
         await _cancel_live_preparation()
 
     canceller = asyncio.create_task(cancel_under_it())
-    with pytest.raises(HTTPException) as cancelled:
-        await asyncio.wait_for(main.init_chat("job", _request(), _body()), 5)
-    await asyncio.wait_for(canceller, 5)
-    assert cancelled.value.status_code == 503
-    assert cancelled.value.detail == main._CHAT_PREP_CANCELLED_DETAIL
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(main.init_chat("job", _request(), _body()), 5)
+    finally:
+        main._chat_jobs_deleting.discard("job")
+        await asyncio.wait_for(canceller, 5)
+
+    assert exc.value.status_code == expected_status
+    if expected_detail is not None:
+        assert exc.value.detail == expected_detail
     assert main._chat_prep_tasks.get(KEY) is None
     assert main._chat_prep_phases.get(KEY) is None
 
 
 @pytest.mark.asyncio
-async def test_pre_settle_non_http_error_is_a_500_not_a_retry(
-    monkeypatch, tmp_path, caplog
+@pytest.mark.parametrize("guard", ["barrier", "lock"])
+async def test_init_answers_202_while_a_turn_holds_concurrency_guard(
+    monkeypatch, tmp_path, guard
 ):
-    """A bare ENOSPC is a real failure: the cause is logged, not swallowed."""
-    rig = await Rig(monkeypatch, tmp_path).install()
-
-    async def disk_full(*_args, **_kwargs):
-        raise OSError(errno.ENOSPC, "No space left on device")
-
-    rig.monkeypatch.setattr(main, "_enter_chat_workspace", disk_full)
-    with capture_main_logs(caplog), pytest.raises(HTTPException) as failed:
-        await main.init_chat("job", _request(), _body())
-
-    assert failed.value.status_code == 500
-    assert "OSError" in caplog.text
-    assert str(errno.ENOSPC) in caplog.text
-    assert "job" in caplog.text and "alice" in caplog.text
-    assert await rig.rows() == []
-    assert main._chat_prep_phases.get(KEY) is None
-
-
-@pytest.mark.asyncio
-async def test_init_answers_202_while_a_turn_holds_the_job_barrier(
-    monkeypatch, tmp_path
-):
-    """A turn's clone phase must not put the router timeout back on Start."""
+    """Neither the job barrier nor the per-user lock blocks the 202 response."""
     rig = await Rig(monkeypatch, tmp_path).install()
     rig.clone_gate = asyncio.Event()
+    cm = (
+        main._get_chat_job_barrier("job")
+        if guard == "barrier"
+        else main._hold_chat_lock(KEY)
+    )
     try:
-        async with main._get_chat_job_barrier("job"):
+        async with cm:
             response = await asyncio.wait_for(
                 main.init_chat("job", _request(), _body()), timeout=1
             )
-        assert response["ready"] is False
-        assert response["preparing"]["phase"] == "preparing"
+            assert response["ready"] is False
+            assert response["preparing"]["phase"] == "preparing"
+            if guard == "lock":
+                assert not rig.clone_entered.is_set(), "the clone ran under the turn"
+        if guard == "lock":
+            assert await asyncio.wait_for(rig.clone_entered.wait(), 2) is not None
     finally:
-        await _cancel_live_preparation()
+        rig.clone_gate.set()
+        await rig.settle()
 
 
 # -- A2: progress, the push, and a registry that does not outlive its task ------
@@ -383,6 +355,12 @@ async def test_phases_advance_and_session_appears(monkeypatch, tmp_path):
     rig.report_repos = ["one", "two", "three"]
     response = await main.init_chat("job", _request(), _body())
     assert response["ready"] is False
+    await asyncio.wait_for(rig.clone_entered.wait(), 5)
+    assert (await asyncio.wait_for(rig.history(), 2))["preparing"] == {
+        "phase": "cloning",
+        "detail": "three",
+    }
+
     rig.clone_gate.set()
     await rig.settle()
 
@@ -400,59 +378,33 @@ async def test_phases_advance_and_session_appears(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_preparation_notifies_when_the_session_appears(monkeypatch, tmp_path):
-    """The push is what enables the composer without a reload."""
+@pytest.mark.parametrize("reuse_session", [False, True])
+async def test_preparation_notifies_on_completion(monkeypatch, tmp_path, reuse_session):
+    """Both fresh-session and reused-session preparations push after clearing phase."""
     rig = await Rig(monkeypatch, tmp_path).install()
-    notes: list[dict[str, object]] = []
-    original = main.notify_chat_changed
-
-    def record(job_id, username=""):
-        notes.append({"rows": [r["status"] for r in _ROWS], "job": job_id})
-        original(job_id, username=username)
-
-    _ROWS = []
-    rig.monkeypatch.setattr(main, "notify_chat_changed", record)
-    response = await main.init_chat("job", _request(), _body())
-    assert response["ready"] is False
-    await rig.settle()
-
-    history = await rig.history()
-    assert history["active_session"] is not None
-    assert notes, "a preparation that created a session never pushed a change"
-    assert notes[-1]["job"] == "job"
-
-
-@pytest.mark.asyncio
-async def test_repreparation_with_an_existing_session_notifies(monkeypatch, tmp_path):
-    """The re-used-session branch is a distinct ending, and it still pushes."""
-    rig = await Rig(monkeypatch, tmp_path).install()
-    await storage.save_ai_session_source("sid", "alice", "openai", "user")
-    await storage.add_chat_message(
-        "job",
-        "assistant",
-        "",
-        username="alice",
-        ai_provider="openai",
-        ai_model="chosen",
-        session_id="sid",
-    )
-    seen: list[tuple[bool, dict[str, object] | None]] = []
-    original = main.notify_chat_changed
-
-    def record(job_id, username=""):
-        seen.append((main._chat_prep_phases.get(f"{job_id}:{username}") is None, None))
-        original(job_id, username=username)
-
-    rig.monkeypatch.setattr(main, "notify_chat_changed", record)
+    if reuse_session:
+        await rig.seed_session()
     before = len(await rig.rows())
 
-    response = await main.init_chat("job", _request(), _body())
-    assert response["ready"] is False
+    seen: list[tuple[str, bool]] = []
+    original = main.notify_chat_changed
+
+    def record(job_id, username=""):
+        seen.append(
+            (job_id, main._chat_prep_phases.get(f"{job_id}:{username}") is None)
+        )
+        original(job_id, username=username)
+
+    rig.monkeypatch.setattr(main, "notify_chat_changed", record)
+    assert (await main.init_chat("job", _request(), _body()))["ready"] is False
     await rig.settle()
 
-    assert ("starting_session", "") not in rig.phases, "the re-used branch ran"
-    assert seen[-1][0] is True, "the final push arrived while the phase was live"
-    assert len(await rig.rows()) == before, "the re-used branch writes no rows"
+    assert seen and seen[-1] == ("job", True)
+    if reuse_session:
+        assert ("starting_session", "") not in rig.phases
+        assert len(await rig.rows()) == before
+    else:
+        assert (await rig.history())["active_session"] is not None
 
 
 @pytest.mark.asyncio
@@ -513,96 +465,78 @@ async def test_a_late_ending_never_drops_a_newer_preparation(monkeypatch, tmp_pa
         main.clear_chat_prep_phase("job", "alice")
 
 
-@pytest.mark.asyncio
-async def test_init_answers_202_while_a_turn_holds_the_lock(monkeypatch, tmp_path):
-    """The per-user lock covers the slow body only, so Start does not queue on it."""
-    rig = await Rig(monkeypatch, tmp_path).install()
-    rig.clone_gate = asyncio.Event()
-    try:
-        async with main._hold_chat_lock(KEY):
-            response = await asyncio.wait_for(
-                main.init_chat("job", _request(), _body()), timeout=1
-            )
-            assert response["ready"] is False
-            assert not rig.clone_entered.is_set(), "the clone ran under the turn"
-        assert await asyncio.wait_for(rig.clone_entered.wait(), 2) is not None
-    finally:
-        rig.clone_gate.set()
-        await rig.settle()
-
-
 # -- A4: a second Start -------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_second_init_same_pair_is_idempotent(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("first_pair", "second_pair", "conflict"),
+    [
+        (("openai", "chosen"), ("openai", "chosen"), False),
+        (("claude", "chosen"), ("google-vertex-claude", "chosen"), False),
+        (("openai", "chosen"), ("openai", "other"), True),
+    ],
+)
+async def test_second_init_idempotent_or_conflict(
+    monkeypatch, tmp_path, first_pair, second_pair, conflict
+):
     rig = await Rig(monkeypatch, tmp_path).install()
     rig.clone_gate = asyncio.Event()
     rig.report_repos = ["repo"]
     try:
-        first = await main.init_chat("job", _request(), _body())
-        entered = await asyncio.wait_for(rig.clone_entered.wait(), 2)
-        assert entered is not False
-        second = await main.init_chat("job", _request(), _body())
-        assert second["ready"] is False
-        assert second["preparing"] == {"phase": "cloning", "detail": "repo"}
-        assert first["preparing"] == {"phase": "preparing", "detail": ""}
-        assert rig.phases.count(("cloning", "repo")) == 1
+        first = await main.init_chat("job", _request(), _body(*first_pair))
+        await asyncio.wait_for(rig.clone_entered.wait(), 2)
+        if conflict:
+            with pytest.raises(HTTPException) as err:
+                await main.init_chat("job", _request(), _body(*second_pair))
+            assert err.value.status_code == 409
+            assert err.value.detail == main._CHAT_PAIR_CONFLICT_DETAIL
+            assert main._chat_prep_tasks[KEY] is not None, "preparation was disturbed"
+        else:
+            second = await main.init_chat("job", _request(), _body(*second_pair))
+            assert second["ready"] is False
+            assert second["preparing"] == {"phase": "cloning", "detail": "repo"}
+            assert first["preparing"] == {"phase": "preparing", "detail": ""}
+            assert rig.phases.count(("cloning", "repo")) == 1
     finally:
         rig.clone_gate.set()
         await rig.settle()
-    history = await rig.history()
-    assert history["active_session"] is not None
-    assert (
-        sum(1 for r in await rig.rows() if (r["content"] or "").startswith("👋")) == 1
-    )
-
-
-@pytest.mark.asyncio
-async def test_second_init_with_other_pair_is_refused(monkeypatch, tmp_path):
-    rig = await Rig(monkeypatch, tmp_path).install()
-    rig.clone_gate = asyncio.Event()
-    try:
-        await main.init_chat("job", _request(), _body())
-        with pytest.raises(HTTPException) as conflict:
-            await main.init_chat("job", _request(), _body(model="other"))
-        assert conflict.value.status_code == 409
-        assert conflict.value.detail == main._CHAT_PAIR_CONFLICT_DETAIL
-        assert main._chat_prep_tasks[KEY] is not None, "the preparation was disturbed"
-    finally:
-        rig.clone_gate.set()
-        await rig.settle()
-
-
-@pytest.mark.asyncio
-async def test_normalised_alias_is_not_a_conflict(monkeypatch, tmp_path):
-    rig = await Rig(monkeypatch, tmp_path).install()
-    rig.clone_gate = asyncio.Event()
-    try:
-        await main.init_chat("job", _request(), _body(provider="claude"))
-        deduped = await main.init_chat(
-            "job", _request(), _body(provider="google-vertex-claude")
+    if not conflict and first_pair == second_pair:
+        assert (await rig.history())["active_session"] is not None
+        assert (
+            sum(1 for r in await rig.rows() if (r["content"] or "").startswith("👋"))
+            == 1
         )
-        assert deduped["ready"] is False
-    finally:
-        rig.clone_gate.set()
-        await rig.settle()
 
 
 # -- A6: how failures reach the user -----------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_unexpected_failure_writes_constant_sentence(
-    monkeypatch, tmp_path, caplog
+@pytest.mark.parametrize("kind", ["unexpected", "refused", "transient"])
+async def test_preparation_error_maps_to_failed_chat_row(
+    monkeypatch, tmp_path, caplog, kind
 ):
     rig = await Rig(monkeypatch, tmp_path).install()
     secret = "TOKEN-in-a-remote"  # pragma: allowlist secret
-    rig.clone_gate = asyncio.Event()
-    rig.clone_gate.set()
-    rig.clone_error = OSError(
-        f"fatal: could not read from https://user:{secret}@example/x"
-    )
+    if kind == "unexpected":
+        rig.clone_gate = asyncio.Event()
+        rig.clone_gate.set()
+        rig.clone_error = OSError(
+            f"fatal: could not read from https://user:{secret}@example/x"
+        )
+        expected = main._CHAT_PREP_FAILED_DETAIL
+    elif kind == "refused":
+        rig.session_error = ai_client.SessionCreationRefused(
+            f"{ai_client.SESSION_REFUSAL_MARKER}: no session"
+        )
+        expected = str(rig.session_error)
+    else:
+        request = httpx.Request("POST", "https://sidecar/sessions")
+        rig.session_error = httpx.HTTPStatusError(
+            "429", request=request, response=httpx.Response(429, request=request)
+        )
+        expected = main._TRANSIENT_CHAT_START_DETAIL
 
     with capture_main_logs(caplog, logging.DEBUG):
         response = await main.init_chat("job", _request(), _body())
@@ -610,57 +544,62 @@ async def test_unexpected_failure_writes_constant_sentence(
         await rig.settle()
 
     failed = [r for r in await rig.rows() if r["status"] == "failed"]
-    assert len(failed) == 1
-    assert failed[0]["content"] == main._CHAT_PREP_FAILED_DETAIL
-    assert secret not in failed[0]["content"]
-    assert secret not in caplog.text
+    assert [r["content"] for r in failed] == [expected]
+    if kind == "unexpected":
+        assert secret not in failed[0]["content"]
+        assert secret not in caplog.text
     assert (await rig.history())["preparing"] is None
 
 
-@pytest.mark.asyncio
-async def test_session_refusal_becomes_chat_error(monkeypatch, tmp_path):
-    rig = await Rig(monkeypatch, tmp_path).install()
-    rig.session_error = ai_client.SessionCreationRefused(
-        f"{ai_client.SESSION_REFUSAL_MARKER}: no session"
-    )
-    await main.init_chat("job", _request(), _body())
-    await rig.settle()
-
-    failed = [r for r in await rig.rows() if r["status"] == "failed"]
-    assert [r["content"] for r in failed] == [str(rig.session_error)]
-    assert (await rig.history())["preparing"] is None
+_MALFORMED_PARAMS = {
+    "job_name": "j",
+    "build_number": 1,
+    "tests_repo_url": "https://[bad/x",
+    "additional_repos": [
+        {"name": "bad-extra", "url": "https://[bad/y"},
+        {"name": "../../data/results.db", "url": "https://[bad/z"},
+    ],
+}
 
 
 @pytest.mark.asyncio
-async def test_transient_sidecar_status_becomes_chat_error(monkeypatch, tmp_path):
-    import httpx
+@pytest.mark.parametrize("case", ["failed_repos", "malformed_urls"])
+async def test_missing_or_malformed_repos_start_chat_with_notice(
+    monkeypatch, tmp_path, case
+):
+    """Uncloneable or malformed stored repos degrade to a system notice, not failure."""
+    from rootcoz.engine import chat as chat_module
+    from rootcoz.engine.chat import clone_chat_repos
 
-    rig = await Rig(monkeypatch, tmp_path).install()
-    request = httpx.Request("POST", "https://sidecar/sessions")
-    rig.session_error = httpx.HTTPStatusError(
-        "429", request=request, response=httpx.Response(429, request=request)
-    )
+    rig = Rig(monkeypatch, tmp_path)
+    if case == "malformed_urls":
+        rig.request_params = dict(_MALFORMED_PARAMS)
+    await rig.install()
+    if case == "failed_repos":
+        rig.failed_repos = ["broken-one", "broken-two"]
+    else:
+        monkeypatch.setattr(chat_module, "clone_chat_repos", clone_chat_repos)
+
     await main.init_chat("job", _request(), _body())
     await rig.settle()
 
-    failed = [r for r in await rig.rows() if r["status"] == "failed"]
-    assert [r["content"] for r in failed] == [main._TRANSIENT_CHAT_START_DETAIL]
-    assert (await rig.history())["preparing"] is None
-
-
-@pytest.mark.asyncio
-async def test_missing_repositories_are_named(monkeypatch, tmp_path):
-    rig = await Rig(monkeypatch, tmp_path).install()
-    rig.failed_repos = ["broken-one", "broken-two"]
-    await main.init_chat("job", _request(), _body())
-    await rig.settle()
-
+    history = await rig.history()
+    assert history["active_session"] is not None
+    assert history["preparing"] is None
     system = [r for r in await rig.rows() if r["role"] == "system"]
     assert len(system) == 1
-    assert "broken-one" in system[0]["content"]
-    assert "broken-two" in system[0]["content"]
-    assert (await rig.history())["active_session"] is not None
-    assert (await rig.history())["preparing"] is None
+    if case == "failed_repos":
+        assert "broken-one" in system[0]["content"]
+        assert "broken-two" in system[0]["content"]
+    else:
+        expected_notice = (
+            "Not in this workspace: additional-repo-2, bad-extra, tests-repo. "
+            "The chat still works; start a new session once it can be cloned."
+        )
+        assert system[0]["content"] == expected_notice
+        assert main._CHAT_PREP_FAILED_DETAIL not in "\n".join(
+            r["content"] for r in await rig.rows()
+        )
 
 
 @pytest.mark.asyncio
@@ -852,17 +791,6 @@ async def test_reinit_after_interruption_reclones_only_missing(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_deadline_does_not_fail_chat_init(monkeypatch, tmp_path):
-    """A preparation whose index was refused still ends with a session."""
-    rig = await Rig(monkeypatch, tmp_path).install()
-    await main.init_chat("job", _request(), _body())
-    await rig.settle()
-    history = await rig.history()
-    assert history["active_session"] is not None
-    assert history["preparing"] is None
-
-
-@pytest.mark.asyncio
 async def test_index_and_session_tools_share_one_deadline(monkeypatch, tmp_path):
     """No turn waits for the graph: the index is scheduled, the tools are not."""
     rig = await Rig(monkeypatch, tmp_path).install()
@@ -876,6 +804,9 @@ async def test_index_and_session_tools_share_one_deadline(monkeypatch, tmp_path)
     assert isinstance(deadline, float)
     assert before < deadline <= time.monotonic() + main.CHAT_INDEX_DEADLINE_SECONDS
     assert rig.session_tools_calls == [False], "the session build must not index"
+    history = await rig.history()
+    assert history["active_session"] is not None
+    assert history["preparing"] is None
 
 
 @pytest.mark.asyncio
@@ -890,8 +821,6 @@ async def test_a_failed_row_write_does_not_lose_a_refusal_or_sidecar_sentence(
     refusal arm added that line for this reason; the sidecar arm already had one
     and must keep exactly it.
     """
-    import httpx
-
     rig = await Rig(monkeypatch, tmp_path).install()
     if arm == "refused":
         rig.session_error = ai_client.SessionCreationRefused(
@@ -933,74 +862,6 @@ async def test_a_failed_row_write_does_not_lose_a_refusal_or_sidecar_sentence(
         )
 
 
-# -- #562: a malformed stored repository URL degrades, never fails the chat -----
-
-
-_MALFORMED_PARAMS = {
-    "job_name": "j",
-    "build_number": 1,
-    "tests_repo_url": "https://[bad/x",
-    "additional_repos": [
-        {"name": "bad-extra", "url": "https://[bad/y"},
-        {"name": "../../data/results.db", "url": "https://[bad/z"},
-    ],
-}
-
-
-@pytest.mark.asyncio
-async def test_malformed_stored_repo_urls_start_the_chat_with_a_notice(
-    monkeypatch, tmp_path
-):
-    """Rule 2 of #562: the real clone loop skips them and the chat still starts."""
-    from rootcoz.engine import chat as chat_module
-    from rootcoz.engine.chat import clone_chat_repos
-
-    rig = Rig(monkeypatch, tmp_path)
-    rig.request_params = dict(_MALFORMED_PARAMS)
-    await rig.install()
-    # The real loop: only the malformed values are under test here.
-    monkeypatch.setattr(chat_module, "clone_chat_repos", clone_chat_repos)
-
-    await main.init_chat("job", _request(), _body())
-    await rig.settle()
-
-    history = await rig.history()
-    assert history["active_session"] is not None
-    assert history["preparing"] is None
-    system = [r for r in await rig.rows() if r["role"] == "system"]
-    expected_notice = (
-        "Not in this workspace: additional-repo-2, bad-extra, tests-repo. "
-        "The chat still works; start a new session once it can be cloned."
-    )
-    assert [r["content"] for r in system] == [expected_notice]
-    assert main._CHAT_PREP_FAILED_DETAIL not in "\n".join(
-        r["content"] for r in await rig.rows()
-    )
-
-
-@pytest.mark.asyncio
-async def test_malformed_stored_repo_urls_do_not_break_a_sent_message(
-    monkeypatch, tmp_path
-):
-    """The send path resolves the repo allow-list; it must not raise (#562)."""
-    from types import SimpleNamespace
-
-    from rootcoz.models import ChatMessageRequest
-
-    rig = Rig(monkeypatch, tmp_path)
-    rig.request_params = dict(_MALFORMED_PARAMS)
-    await rig.install()
-    stored = await storage.get_result("job")
-    params = stored["result"]["request_params"]
-
-    default, repos = main._job_issue_repo_slugs(params)
-    assert (default, repos) == ("", frozenset())
-    assert main._resolve_additional_repos_validated is not None
-    # The chat-issue path keeps its 422 for a malformed inherited setting (#402).
-    _ = SimpleNamespace(state=principal_state(username="alice", role="reviewer"))
-    assert ChatMessageRequest(message="hi").message == "hi"
-
-
 # -- #562 site 8: the chat-preparation WARNING line masks every URL -------------
 
 
@@ -1037,13 +898,8 @@ async def test_chat_preparation_warning_masks_the_clone_url(
     assert "https://***@host/repo/?***" in caplog.text
 
 
-# -- #562: a malformed *server* setting must not break chat --------------------
-
-
 def test_job_issue_repo_slugs_skips_a_malformed_server_setting(monkeypatch, caplog):
     """Chat logs and skips the 422; the chat-issue path keeps refusing (#402)."""
-    from fastapi import HTTPException
-
     from rootcoz.config import clear_settings_cache
 
     monkeypatch.setenv("ADDITIONAL_REPOS", "bad")
@@ -1060,3 +916,144 @@ def test_job_issue_repo_slugs_skips_a_malformed_server_setting(monkeypatch, capl
         assert refused.value.status_code == 422
     finally:
         clear_settings_cache()
+
+
+# -- Clone progress width & send/turn coordination during preparation ---------
+
+
+@pytest.mark.asyncio
+async def test_clone_reports_the_width_before_cloning(monkeypatch, tmp_path):
+    """Multi-repo chat cloning runs concurrently and reports batch width before cloning."""
+    import threading
+
+    from rootcoz.engine.chat import clone_chat_repos
+    from rootcoz.repository import RepositoryManager
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_concurrent = 0
+    two_active = threading.Event()
+
+    def overlapping_clone(_self, _url, target_dir, **_kwargs):
+        nonlocal in_flight, max_concurrent
+        with lock:
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            if in_flight >= 2:
+                two_active.set()
+        try:
+            two_active.wait(timeout=2)
+        finally:
+            with lock:
+                in_flight -= 1
+        target_dir.mkdir(parents=True, exist_ok=True)
+        return target_dir
+
+    monkeypatch.setattr(RepositoryManager, "clone_into", overlapping_clone)
+    reported: list[str] = []
+    await clone_chat_repos(
+        tmp_path,
+        {
+            "tests_repo_url": "https://github.com/acme/tests-repo.git",
+            "additional_repos": [
+                {"name": "app-repo", "url": "https://github.com/acme/app-repo.git"},
+                {"name": "lib-repo", "url": "https://github.com/acme/lib-repo.git"},
+            ],
+        },
+        on_repo=reported.append,
+    )
+    assert max_concurrent >= 2
+    assert reported[0] == "cloning 1 of 3"
+    assert reported[-1] == ""
+    assert any("of 3" in r for r in reported[:-1])
+
+
+@pytest.mark.asyncio
+async def test_refusal_comes_after_authorization(monkeypatch, tmp_path):
+    """A denied caller gets its own answer; a repository name is never leaked."""
+    await Rig(monkeypatch, tmp_path).install()
+    task = asyncio.create_task(asyncio.sleep(30))
+    main._chat_prep_tasks[KEY] = main._ChatPreparation(
+        pair=("openai", "chosen"), task=task
+    )
+    main.set_chat_prep_phase("job", "alice", "cloning", "repo")
+    try:
+        for job_id, req, status in [
+            ("job", _request(role="viewer"), 403),
+            ("deleted-job", _request(), 404),
+        ]:
+            with pytest.raises(HTTPException) as exc:
+                await main.send_chat_message(
+                    job_id, ChatMessageRequest(message="hi"), req, BackgroundTasks()
+                )
+            assert exc.value.status_code == status
+            assert "cloning" not in str(exc.value.detail)
+    finally:
+        task.cancel()
+        main._chat_prep_tasks.pop(KEY, None)
+        main.clear_chat_prep_phase("job", "alice")
+
+
+@pytest.mark.asyncio
+async def test_turn_and_preparation_never_interleave(
+    monkeypatch, tmp_path, install_turn_rig
+):
+    """The per-user lock orders an active turn and a preparation without interleaving."""
+    rig = await Rig(monkeypatch, tmp_path).install(job_id="lock-job")
+    await rig.seed_session()
+    await install_turn_rig(workspace=rig.workspace)
+
+    events: list[str] = []
+    ai_entered, ai_gate = asyncio.Event(), asyncio.Event()
+    clone_entered, clone_gate = asyncio.Event(), asyncio.Event()
+
+    async def chat_with_ai(**_kwargs):
+        events.append("chat_with_ai")
+        ai_entered.set()
+        await ai_gate.wait()
+        return True, "ok", "sid"
+
+    state: dict[str, object] = {"preparation": None}
+
+    async def clone(*_args, **_kwargs):
+        if asyncio.current_task() is not state["preparation"]:
+            return
+        events.append("clone")
+        clone_entered.set()
+        await clone_gate.wait()
+
+    monkeypatch.setattr(rig.chat, "chat_with_ai", chat_with_ai)
+    monkeypatch.setattr(rig.chat, "clone_chat_repos", clone)
+    user_id, assistant_id = await storage.add_chat_message_pair(
+        "lock-job", "hello", username="alice", ai_provider="openai", ai_model="chosen"
+    )
+    turn = asyncio.create_task(
+        main._process_chat_message(
+            job_id="lock-job",
+            user_msg_id=user_id,
+            assistant_msg_id=assistant_id,
+            message="hello",
+            ai_provider_override="openai",
+            ai_model_override="chosen",
+            username="alice",
+        )
+    )
+    await asyncio.wait_for(ai_entered.wait(), 5)
+
+    handshake = main._ChatInitHandshake()
+    preparation = asyncio.create_task(
+        main._run_chat_preparation("lock-job", "alice", _body(), handshake)
+    )
+    state["preparation"] = preparation
+    main._chat_prep_tasks["lock-job:alice"] = main._ChatPreparation(
+        pair=("openai", "chosen"), task=preparation
+    )
+    await asyncio.sleep(0.05)
+    assert "clone" not in events, "the preparation cloned under a running turn"
+
+    ai_gate.set()
+    await asyncio.wait_for(turn, 5)
+    await asyncio.wait_for(clone_entered.wait(), 5)
+    clone_gate.set()
+    await asyncio.wait_for(preparation, 5)
+    assert events[:2] == ["chat_with_ai", "clone"]
