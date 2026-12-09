@@ -2,12 +2,14 @@
 
 import asyncio
 import contextlib
+import os
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 import pytest
 
 from rootcoz import storage
+from rootcoz.config import Settings, clear_settings_cache
 from tests.conftest import make_app_client, principal_state
 
 _ADMIN_HEADERS = {
@@ -35,6 +37,32 @@ def client_approval_on(_init_db, temp_db_path):
 
 class TestRegistrationAndApproval:
     """Registration gating and admin approval/rejection flows."""
+
+    def test_require_approval_defaults_true_when_unset(self, _init_db, temp_db_path):
+        """Leaving REQUIRE_APPROVAL unset must default-close new registrations."""
+        env = {k: v for k, v in os.environ.items() if k != "REQUIRE_APPROVAL"}
+        with patch.dict(os.environ, env, clear=True):
+            clear_settings_cache()
+            assert Settings().require_approval is True
+        clear_settings_cache()
+
+        # Also verify the live app registers as pending when REQUIRE_APPROVAL is omitted.
+        with (
+            _client(temp_db_path) as client,
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("REQUIRE_APPROVAL", None)
+            clear_settings_cache()
+            reg = client.post("/api/auth/register", json={"username": "defaultpending"})
+            assert reg.status_code == 200
+            data = reg.json()
+            assert data["status"] == "pending"
+            resp = client.get(
+                "/api/dashboard",
+                headers={"Authorization": f"Bearer {data['api_key']}"},
+            )
+            assert resp.status_code == 403
+        clear_settings_cache()
 
     @pytest.mark.parametrize(
         ("require_approval", "expected_status", "expected_access"),

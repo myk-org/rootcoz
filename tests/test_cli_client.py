@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections import Counter
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import quote
@@ -1417,9 +1418,13 @@ class TestHttpEndpointContracts:
         resp_json: Any,
         expected_ret: Any,
     ) -> None:
+        calls = 0
+
         def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
             assert (request.method, request.url.path) == (http_method, path)
-            assert request.url.params.multi_items() == (query or [])
+            assert Counter(request.url.params.multi_items()) == Counter(query or [])
             if body is None:
                 assert not request.content
             else:
@@ -1431,6 +1436,7 @@ class TestHttpEndpointContracts:
             )
 
         result = getattr(_make_client(handler), method_name)(*args, **kwargs)
+        assert calls == 1
         assert result == (resp_json if expected_ret is _SAME else expected_ret)
 
     @pytest.mark.parametrize(
@@ -1447,14 +1453,19 @@ class TestHttpEndpointContracts:
         query: list[tuple[str, str]],
         body: dict[str, Any] | None,
     ) -> None:
+        calls = 0
+
         def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
             assert request.url.path == path
-            assert request.url.params.multi_items() == query
+            assert Counter(request.url.params.multi_items()) == Counter(query)
             if body is not None:
                 assert json.loads(request.content) == body
             return httpx.Response(200, json={})
 
         getattr(_make_client(handler), method_name)(*args, **kwargs)
+        assert calls == 1
 
     @pytest.mark.parametrize(
         ("method_name", "args", "path", "version"),

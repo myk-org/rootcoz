@@ -176,7 +176,8 @@ class TestStripSensitiveFromResponse:
                 assert stripped["request_params"][key] == sample_params[key]
         assert stripped["job_name"] == "my-job"
         assert stripped["build_number"] == 42
-        assert params == frozen  # input not mutated
+        assert result_data["request_params"] == frozen  # outer payload not mutated
+        assert params == frozen  # input dict not mutated
 
     @pytest.mark.parametrize(
         "payload",
@@ -223,6 +224,11 @@ class TestAdditionalReposTokenEncryption:
                 },
                 {"name": "b", "url": "https://github.com/org/b"},
                 {"name": "c", "url": "https://github.com/org/c", "token": ""},
+                {
+                    "name": "d",
+                    "url": "https://github.com/org/d",
+                    "token": "tok3",  # pragma: allowlist secret
+                },
             ],
         }
         frozen = copy.deepcopy(params)
@@ -231,6 +237,7 @@ class TestAdditionalReposTokenEncryption:
         assert entries[0]["token"].startswith(_ENCRYPTED_PREFIX)
         assert "token" not in entries[1]
         assert entries[2]["token"] == ""  # empty tokens are not encrypted
+        assert entries[3]["token"].startswith(_ENCRYPTED_PREFIX)
         assert params == frozen  # the nested input is not mutated
         decrypted = decrypt_sensitive_fields(encrypted)
         assert (
@@ -238,6 +245,9 @@ class TestAdditionalReposTokenEncryption:
         )  # pragma: allowlist secret
         assert "token" not in decrypted["additional_repos"][1]
         assert decrypted["additional_repos"][2]["token"] == ""
+        assert (
+            decrypted["additional_repos"][3]["token"] == "tok3"
+        )  # pragma: allowlist secret
 
         # Degenerate shapes pass through: None and a missing key.
         assert (
