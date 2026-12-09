@@ -898,6 +898,26 @@ async def test_chat_preparation_warning_masks_the_clone_url(
     assert "https://***@host/repo/?***" in caplog.text
 
 
+def test_job_issue_repo_slugs_skips_a_malformed_server_setting(monkeypatch, caplog):
+    """Chat logs and skips the 422; the chat-issue path keeps refusing (#402)."""
+    from rootcoz.config import clear_settings_cache
+
+    monkeypatch.setenv("ADDITIONAL_REPOS", "bad")
+    clear_settings_cache()
+    try:
+        params = {"analysis_type": "file", "raw_xml": "<testsuite/>"}
+        with capture_main_logs(caplog, logging.WARNING, "rootcoz.main"):
+            default, repos = main._job_issue_repo_slugs(params)
+        assert (default, repos) == ("", frozenset())
+        assert "malformed additional_repos" in caplog.text
+
+        with pytest.raises(HTTPException) as refused:
+            main._job_issue_repo_slugs(params, refuse_invalid_repos=True)
+        assert refused.value.status_code == 422
+    finally:
+        clear_settings_cache()
+
+
 # -- Clone progress width & send/turn coordination during preparation ---------
 
 
