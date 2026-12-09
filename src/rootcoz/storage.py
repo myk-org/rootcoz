@@ -10886,18 +10886,22 @@ async def get_server_ai_credential(provider: str) -> str | None:
 
 async def get_server_ai_credential_with_generation(
     provider: str,
+    *,
+    exact_case: bool = False,
 ) -> tuple[str | None, int | None]:
     """Read one server provider key and its generation from the same row.
 
     One read, so a session's key and the generation it is bound to can never come
     from two different credential states (mirrors
-    :func:`get_user_ai_credential_with_generation`).
+    :func:`get_user_ai_credential_with_generation`). Pass ``exact_case=True``
+    when the caller already holds an exact stored provider spelling and must
+    never match a differently cased sibling row.
     """
+    where_clause = "provider = ?" if exact_case else "lower(provider) = lower(?)"
     async with _connect_db() as db:
         row = await (
             await db.execute(
-                "SELECT api_key_enc, generation FROM server_ai_providers"
-                " WHERE lower(provider) = lower(?)",
+                f"SELECT api_key_enc, generation FROM server_ai_providers WHERE {where_clause}",
                 (provider,),
             )
         ).fetchone()

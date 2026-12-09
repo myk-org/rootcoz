@@ -20798,7 +20798,7 @@ async def capture_stored_server_provider_listings(
     all_registered = set(known_providers) | supported_set
 
     async def _refresh_one(
-        db_provider: str, sidecar_provider: str
+        db_provider: str, sidecar_provider: str, expected_generation: int | None
     ) -> tuple[str, int | None]:
         lock = _server_key_refresh_lock(db_provider)
         try:
@@ -20813,8 +20813,17 @@ async def capture_stored_server_provider_listings(
             (
                 key,
                 generation,
-            ) = await storage.get_server_ai_credential_with_generation(db_provider)
-            if not key or generation is None:
+            ) = await storage.get_server_ai_credential_with_generation(
+                db_provider, exact_case=True
+            )
+            if (
+                not key
+                or generation is None
+                or (
+                    expected_generation is not None
+                    and generation != expected_generation
+                )
+            ):
                 return db_provider, None
             try:
                 discovery = await asyncio.wait_for(
@@ -20855,7 +20864,7 @@ async def capture_stored_server_provider_listings(
         resolved = _catalog_provider_spelling(all_registered, db_provider)
         if resolved not in supported_set:
             continue
-        tasks.append(_refresh_one(db_provider, resolved))
+        tasks.append(_refresh_one(db_provider, resolved, row.get("generation")))
     if not tasks:
         return {}
     results = await asyncio.gather(*tasks, return_exceptions=True)
