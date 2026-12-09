@@ -1918,6 +1918,33 @@ async def validate_and_normalize_tag_facets(
     return serialize_tag_facets(parsed_facets)
 
 
+_SUPPORT_CHAT_PAIR_KEYS: frozenset[str] = frozenset(
+    {"enable_support_chat", "support_chat_provider", "support_chat_model"}
+)
+
+
+def support_chat_pairing_error(effective: Settings) -> str | None:
+    """Validate that Support Chat's enable flag and provider/model pair stay coherent.
+
+    Enforced across PUT, DELETE (reset), persist, and import:
+    - ``support_chat_provider`` and ``support_chat_model`` must be both set or both empty.
+    - ``enable_support_chat`` may be true only when both provider and model are set.
+    """
+    provider = (effective.support_chat_provider or "").strip()
+    model = (effective.support_chat_model or "").strip()
+    if bool(provider) != bool(model):
+        return (
+            "support_chat_provider and support_chat_model must be configured together "
+            "(both set or both empty)"
+        )
+    if effective.enable_support_chat and not (provider and model):
+        return (
+            "enable_support_chat requires both support_chat_provider and "
+            "support_chat_model to be configured"
+        )
+    return None
+
+
 def validate_effective_setting(updates: dict[str, Any]) -> Settings:
     """Validate candidate setting values merged on top of currently effective values."""
     return Settings.model_validate(get_settings().model_dump(mode="python") | updates)
@@ -2148,6 +2175,21 @@ async def validate_settings_updates(
                 f"{hidden_provider}: PUBLIC_BASE_URL must be set for browser"
                 " sign-in — without it this provider is hidden from the login page"
             )
+
+    if not errors and settings_updates.keys() & _SUPPORT_CHAT_PAIR_KEYS:
+        support_candidate = {
+            key: ("" if value is None else value)
+            for key, value in settings_updates.items()
+            if key in _SUPPORT_CHAT_PAIR_KEYS
+        }
+        try:
+            effective = validate_effective_setting(support_candidate)
+        except ValidationError:
+            effective = None
+        if effective is not None and (
+            pair_error := support_chat_pairing_error(effective)
+        ):
+            errors.append(pair_error)
 
     return errors
 
@@ -2403,6 +2445,10 @@ async def persist_setting(
         raise HTTPException(
             status_code=400, detail=f"Invalid env value for '{key}'"
         ) from exc
+    if key in _SUPPORT_CHAT_PAIR_KEYS and (
+        pair_error := support_chat_pairing_error(validated)
+    ):
+        raise HTTPException(status_code=400, detail=pair_error)
     if setting_is_int(key):
         env_value = str(getattr(validated, key))
 
@@ -2443,6 +2489,23 @@ async def reset_setting(
         )
 
     async def _run() -> dict[str, Any]:
+        if key in _SUPPORT_CHAT_PAIR_KEYS:
+            db_settings = await storage.get_server_settings()
+            if key not in db_settings:
+                raise HTTPException(
+                    status_code=404, detail=f"Setting '{key}' has no DB override"
+                )
+            env_val = settings_env_value(key)
+            default_val = Settings.model_fields[key].default
+            fallback = (
+                env_val
+                if env_val is not None
+                and (env_val != "" or not isinstance(default_val, bool))
+                else default_val
+            )
+            effective_after_reset = validate_effective_setting({key: fallback})
+            if pair_error := support_chat_pairing_error(effective_after_reset):
+                raise HTTPException(status_code=400, detail=pair_error)
         deleted = await storage.delete_server_setting(key, deleted_by=username)
         if not deleted:
             raise HTTPException(

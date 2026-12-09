@@ -202,11 +202,21 @@ def test_disabled_and_unconfigured_support_chat_refusals(
     )
     assert send_disabled.status_code == 403
 
-    # Enable WITHOUT provider/model (even when AI_PROVIDER/AI_MODEL are configured) -> 400
+    # Enable WITHOUT provider/model via PUT is rejected at the settings boundary (400).
     monkeypatch.setenv("AI_PROVIDER", "anthropic")
     monkeypatch.setenv("AI_MODEL", "claude-sonnet-4")
     clear_settings_cache()
-    _enable_support_chat(client, provider="", model="", allow_writes=False)
+    bad_put = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"enable_support_chat": "true"}},
+    )
+    assert bad_put.status_code == 400
+
+    # Even when ENABLE_SUPPORT_CHAT=true arrives via env without provider/model,
+    # runtime init/send still refuse with 400 (no fallback to AI_PROVIDER/AI_MODEL).
+    monkeypatch.setenv("ENABLE_SUPPORT_CHAT", "true")
+    clear_settings_cache()
 
     init_unset = client.post("/api/admin/support-chat/init", headers=_admin_headers())
     assert init_unset.status_code == 400
@@ -1597,3 +1607,130 @@ def test_support_chat_config_resolves_canonical_provider_casing_from_cached_cata
     assert history.json()["config"]["provider"] == expected_provider
     assert history.json()["config"]["model"] == "rits/zai-org/glm-5-3"
     network_discovery.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("setup_enabled", "put_payload", "expected_status"),
+    [
+        (False, {"enable_support_chat": "true"}, 400),
+        (False, {"support_chat_provider": "anthropic"}, 400),
+        (False, {"support_chat_model": "claude-sonnet-4"}, 400),
+        (
+            False,
+            {
+                "enable_support_chat": "true",
+                "support_chat_provider": "anthropic",
+            },
+            400,
+        ),
+        (
+            False,
+            {
+                "enable_support_chat": "true",
+                "support_chat_model": "claude-sonnet-4",
+            },
+            400,
+        ),
+        (
+            False,
+            {
+                "enable_support_chat": "true",
+                "support_chat_provider": "anthropic",
+                "support_chat_model": "claude-sonnet-4",
+            },
+            200,
+        ),
+        (True, {"enable_support_chat": "false"}, 200),
+        (True, {"support_chat_provider": ""}, 400),
+        (True, {"support_chat_model": ""}, 400),
+        (True, {"support_chat_provider": "", "support_chat_model": ""}, 400),
+        (
+            True,
+            {"support_chat_provider": "openai", "support_chat_model": "gpt-5"},
+            200,
+        ),
+    ],
+    ids=[
+        "enable-without-pair",
+        "provider-without-model",
+        "model-without-provider",
+        "enable-provider-only",
+        "enable-model-only",
+        "atomic-enable-with-pair",
+        "disable-when-enabled",
+        "clear-provider-while-enabled",
+        "clear-model-while-enabled",
+        "clear-both-while-enabled",
+        "switch-complete-pair-while-enabled",
+    ],
+)
+def test_support_chat_settings_pairing_invariant_on_put_delete_and_import(
+    client: TestClient,
+    setup_enabled: bool,
+    put_payload: dict[str, str],
+    expected_status: int,
+) -> None:
+    """PUT, DELETE (reset), and import enforce atomic Support Chat enable + pair invariants."""
+    if setup_enabled:
+        _enable_support_chat(
+            client, provider="anthropic", model="claude-sonnet-4", allow_writes=False
+        )
+
+    resp = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": put_payload},
+    )
+    assert resp.status_code == expected_status, resp.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "expected_status"),
+    [
+        ("DELETE", "/api/admin/settings/support_chat_provider", None, 400),
+        ("DELETE", "/api/admin/settings/support_chat_model", None, 400),
+        ("DELETE", "/api/admin/settings/enable_support_chat", None, 200),
+        (
+            "POST",
+            "/api/admin/settings/import",
+            {
+                "version": settings_registry.SETTINGS_EXPORT_VERSION,
+                "settings": {
+                    "enable_support_chat": "true",
+                    "support_chat_provider": "",
+                    "support_chat_model": "",
+                },
+            },
+            422,
+        ),
+        (
+            "POST",
+            "/api/admin/settings/import",
+            {
+                "version": settings_registry.SETTINGS_EXPORT_VERSION,
+                "settings": {"support_chat_provider": ""},
+            },
+            422,
+        ),
+    ],
+    ids=[
+        "reset-provider-while-active-refused",
+        "reset-model-while-active-refused",
+        "reset-enable-flag-allowed",
+        "import-enabled-without-pair-refused",
+        "import-half-cleared-pair-refused",
+    ],
+)
+def test_support_chat_settings_reset_and_import_invariants(
+    client: TestClient,
+    method: str,
+    path: str,
+    body: dict[str, object] | None,
+    expected_status: int,
+) -> None:
+    _enable_support_chat(
+        client, provider="anthropic", model="claude-sonnet-4", allow_writes=False
+    )
+    kwargs = {"json": body} if body is not None else {}
+    resp = client.request(method, path, headers=_admin_headers(), **kwargs)
+    assert resp.status_code == expected_status, resp.text

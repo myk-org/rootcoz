@@ -44,12 +44,22 @@ vi.mock('@/lib/providerCatalog', async (importOriginal) => {
   return {
     ...actual,
     useProviderCatalog: () => catalog,
+    useProviderOptions: (currentValues?: string | string[]) => {
+      const current = Array.isArray(currentValues)
+        ? currentValues
+        : currentValues
+          ? [currentValues]
+          : []
+      return actual.buildProviderOptions(catalog.providerKeys, current, catalog.originalIds)
+    },
   }
 })
 vi.mock('@/components/shared/ServerProvidersCard', () => ({
   ServerProvidersCard: () => <div data-testid="server-providers-card" />,
 }))
-vi.mock('@/components/shared/ProviderSelect', () => ({ ProviderSelect: () => null }))
+
+// Radix Select invokes pointer-capture APIs absent in jsdom.
+HTMLElement.prototype.hasPointerCapture = () => false
 
 interface TestSetting {
   key: string
@@ -4396,22 +4406,24 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
   })
 
-  it('gates Support Chat settings by enable_support_chat, pairs support_chat_model with ModelCombobox, and syncs SETTINGS_CHANGED_EVENT', async () => {
+  it('gates Support Chat enable atomically until provider+model are picked, enforces paired saves, and syncs SETTINGS_CHANGED_EVENT (#771)', async () => {
     const user = userEvent.setup()
     catalog = {
       providers: {
         claude: [
-          { id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'] },
-          { id: 'user-only-opus', name: 'User Only Opus', provider: 'claude', credential_sources: ['user'] },
+          { id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'], verified: true },
+          { id: 'user-only-opus', name: 'User Only Opus', provider: 'claude', credential_sources: ['user'], verified: true },
         ],
-        openai: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai', credential_sources: ['server'] }],
+        openai: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai', credential_sources: ['server'], verified: true }],
+        useronly: [{ id: 'u1', name: 'U1', provider: 'useronly', credential_sources: ['user'], verified: true }],
       },
       providerStatus: {},
-      providerKeys: ['claude', 'openai'],
+      providerKeys: ['claude', 'openai', 'useronly'],
+      originalIds: { claude: 'claude', openai: 'openai', useronly: 'useronly' },
       loaded: true,
     }
 
-    const supportSettings = (enabled: boolean, provider = 'claude', model = 'sonnet') => [
+    const supportSettings = (enabled: boolean, provider = '', model = '') => [
       mk('ai_provider', 'Analysis', 'openai'),
       mk('ai_model', 'Analysis', 'gpt-4o'),
       mk('enable_support_chat', 'Server', enabled ? 'true' : 'false', {
@@ -4454,9 +4466,14 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     })
     put.mockImplementation(async (_path: string, body: unknown) => {
       const updates = (body as { settings: Record<string, string> }).settings
-      if ('enable_support_chat' in updates) {
-        currentSettings = supportSettings(updates.enable_support_chat === 'true', 'claude', 'sonnet')
-      }
+      const nextEnabled = 'enable_support_chat' in updates
+        ? updates.enable_support_chat === 'true'
+        : currentSettings.find(s => s.key === 'enable_support_chat')?.value === 'true'
+      const nextProvider = updates.support_chat_provider
+        ?? currentSettings.find(s => s.key === 'support_chat_provider')?.value ?? ''
+      const nextModel = updates.support_chat_model
+        ?? currentSettings.find(s => s.key === 'support_chat_model')?.value ?? ''
+      currentSettings = supportSettings(nextEnabled, nextProvider, nextModel)
       return { warnings: [] } as never
     })
 
@@ -4473,29 +4490,67 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       expect(shown('support_chat_model')).toBe(false)
       expect(shown('support_chat_allow_writes')).toBe(false)
 
-      // Toggling enable_support_chat reveals Support Chat rows and emits SETTINGS_CHANGED_EVENT
+      // Bug A: Toggling enable_support_chat ON without provider/model enters local draft
+      // — does NOT call PUT yet, reveals ProviderSelect + ModelCombobox immediately!
       const enableRow = document.querySelector('[data-setting-key="enable_support_chat"]') as HTMLElement
       await user.click(within(enableRow).getByRole('switch'))
-
-      await waitFor(() => expect(shown('support_chat_model')).toBe(true))
+      expect(put).not.toHaveBeenCalled()
+      expect(emittedEvents).toHaveLength(0)
       expect(shown('support_chat_provider')).toBe(true)
-      expect(shown('support_chat_allow_writes')).toBe(true)
-      expect(emittedEvents).toHaveLength(1)
+      expect(shown('support_chat_model')).toBe(true)
+      expect(within(enableRow).getByRole('status')).toHaveTextContent(/Select a provider and model/i)
 
-      // support_chat_model reads from the shared catalog via visibleModels(forceServer=true),
-      // renders real ModelCombobox, and excludes user-only models (#10, #771)
+      // Pick server provider ("Claude"); user-only provider ("useronly") is excluded
+      const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
+      await user.click(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' }))
+      expect(screen.queryByRole('option', { name: /useronly/i })).not.toBeInTheDocument()
+      await user.click(screen.getByRole('option', { name: 'Claude' }))
+
+      // Bug B: Clicking Save on provider without selecting a model is refused (still 0 PUTs!)
+      await user.click(within(providerRow).getByRole('button', { name: 'Save' }))
+      expect(put).not.toHaveBeenCalled()
+
+      // Select model in real ModelCombobox (user-only-opus excluded), then Save persists atomically
       const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
-      await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
       const comboInput = within(modelRow).getByRole('combobox')
       await user.click(comboInput)
-      expect(screen.getByRole('option', { name: /sonnet/ })).toBeInTheDocument()
       expect(screen.queryByRole('option', { name: /user-only-opus/ })).not.toBeInTheDocument()
+      fireEvent.mouseDown(screen.getByRole('option', { name: /sonnet/ }))
+
+      await user.click(within(modelRow).getByRole('button', { name: 'Save' }))
+      await waitFor(() =>
+        expect(put).toHaveBeenCalledWith('/api/admin/settings', {
+          settings: {
+            enable_support_chat: 'true',
+            support_chat_provider: 'claude',
+            support_chat_model: 'sonnet',
+          },
+        }),
+      )
+      expect(emittedEvents).toHaveLength(1)
 
       // Shared refresh button triggers POST /api/admin/ai-models/refresh
+      await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
       await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
       await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/ai-models/refresh'))
 
-      // External SETTINGS_CHANGED_EVENT (e.g. from SupportProposalCard Apply) refreshes settings live
+      // Switching support_chat_provider clears model draft & refuses Save without new model
+      await user.click(within(providerRow).getByRole('button', { name: 'Configure provider' }))
+      await user.click(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' }))
+      await user.click(screen.getByRole('option', { name: 'OpenAI' }))
+      const putsBefore = put.mock.calls.length
+      await user.click(within(providerRow).getByRole('button', { name: 'Save' }))
+      expect(put).toHaveBeenCalledTimes(putsBefore)
+
+      // Toggling enable_support_chat OFF saves immediately
+      await user.click(within(enableRow).getByRole('switch'))
+      await waitFor(() =>
+        expect(put).toHaveBeenLastCalledWith('/api/admin/settings', {
+          settings: { enable_support_chat: 'false' },
+        }),
+      )
+
+      // External SETTINGS_CHANGED_EVENT refreshes settings live
       const callsBefore = get.mock.calls.filter(([p]) => p === '/api/admin/settings').length
       currentSettings = supportSettings(true, 'claude', 'claude-opus-4')
       act(() => {
@@ -4516,18 +4571,16 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       storedProvider: 'customgw',
       catalogKey: 'CustomGW',
       expectedProviderLabel: 'CustomGW',
-      searchQuery: 'customgw',
     },
     {
       label: 'hyphenated built-in provider',
       storedProvider: 'amazon-bedrock',
       catalogKey: 'amazon-bedrock',
       expectedProviderLabel: 'Amazon Bedrock',
-      searchQuery: 'amazon-bedrock',
     },
   ])(
-    'formats $label in support_chat_provider (searchable by exact ID) and renders disabled session-unsupported models with tooltip reason in real ModelCombobox (#771)',
-    async ({ storedProvider, catalogKey, expectedProviderLabel, searchQuery }) => {
+    'displays canonical $label in support_chat_provider and renders disabled session-unsupported models with tooltip reason in real ModelCombobox (#771)',
+    async ({ storedProvider, catalogKey, expectedProviderLabel }) => {
       const user = userEvent.setup()
       const unsupportedReason = 'Missing contextWindow/maxTokens in models.json'
       const providerModels = [
@@ -4557,21 +4610,11 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
           session_supported: true,
         },
       ]
-      const extraCatalogKeys =
-        catalogKey === 'amazon-bedrock'
-          ? ['amazon-bedrock-proxy', storedProvider]
-          : [storedProvider]
       catalog = {
-        providers: {
-          ...(catalogKey === 'amazon-bedrock' ? { 'amazon-bedrock-proxy': providerModels } : {}),
-          [storedProvider]: providerModels,
-        },
+        providers: { [storedProvider]: providerModels },
         providerStatus: {},
-        providerKeys: extraCatalogKeys,
-        originalIds: {
-          ...(catalogKey === 'amazon-bedrock' ? { 'amazon-bedrock-proxy': 'amazon-bedrock-proxy' } : {}),
-          [storedProvider]: catalogKey,
-        },
+        providerKeys: [storedProvider],
+        originalIds: { [storedProvider]: catalogKey },
         loaded: true,
       }
 
@@ -4599,27 +4642,22 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
           visible_when: { key: 'enable_support_chat', in: ['true'] },
         }),
       ]
-      const extraProviders =
-        catalogKey === 'amazon-bedrock'
-          ? { 'amazon-bedrock-proxy': providerModels, [catalogKey]: providerModels }
-          : { [catalogKey]: providerModels }
       get.mockImplementation(async (path: string) => {
         if (path === '/api/admin/settings') return settings as never
-        if (path === '/api/ai-models') return { providers: extraProviders } as never
+        if (path === '/api/ai-models') return { providers: { [catalogKey]: providerModels } } as never
         return [] as never
       })
 
       renderRouted('/admin/settings?tab=Server')
       await waitForRow('support_chat_provider')
 
-      // Canonical provider label shown in trigger and dropdown with no duplicate lowercased row,
-      // and typing the exact machine ID ranks the exact match first above longer prefix matches.
-      const providerTrigger = screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })
-      await waitFor(() => expect(providerTrigger).toHaveTextContent(expectedProviderLabel))
-      await user.click(providerTrigger)
-      fireEvent.change(searchBox('SUPPORT_CHAT_PROVIDER'), { target: { value: searchQuery } })
-      expect(optionNames()[0]).toBe(expectedProviderLabel)
-      fireEvent.keyDown(searchBox('SUPPORT_CHAT_PROVIDER'), { key: 'Escape' })
+      // Collapsed provider badge and open ProviderSelect both display canonical label
+      const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
+      expect(within(providerRow).getByText(expectedProviderLabel)).toBeInTheDocument()
+      await user.click(within(providerRow).getByRole('button', { name: 'Configure provider' }))
+      expect(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' })).toHaveTextContent(
+        expectedProviderLabel,
+      )
 
       // Real ModelCombobox shows supported model enabled, session-unsupported model disabled with
       // aria-disabled="true" + tooltip reason, and omits user-only models.
@@ -4634,10 +4672,8 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
 
       const unsupportedOption = screen.getByRole('option', { name: /model-undeclared/ })
       expect(unsupportedOption).toHaveAttribute('aria-disabled', 'true')
-      // Clicking the disabled option must not select it
       fireEvent.mouseDown(unsupportedOption)
       expect(comboInput).toHaveValue('model-ready')
-      // Hovering reveals the unsupported reason in the Radix tooltip
       await user.hover(unsupportedOption)
       expect(await screen.findByRole('tooltip')).toHaveTextContent(unsupportedReason)
     },
@@ -4663,7 +4699,7 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
         section_collapsible: false,
         visible_when: { key: 'enable_support_chat', in: ['true'] },
       }),
-      mk('support_chat_model', 'Server', '', {
+      mk('support_chat_model', 'Server', 'm1', {
         label: 'Support Chat model',
         section: 'support_chat',
         section_label: 'Support Chat',
@@ -4682,7 +4718,8 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
 
     renderRouted('/admin/settings?tab=Server')
     await waitForRow('support_chat_provider')
-    expect(screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })).toHaveTextContent('constructor')
+    const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
+    expect(within(providerRow).getByText('constructor')).toBeInTheDocument()
 
     // Start saving support_chat_model while triggering a failing refresh -> Save must stay disabled!
     const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement

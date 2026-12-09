@@ -56,7 +56,6 @@ import { ModelCombobox } from '@/components/shared/ModelCombobox'
 import { TestResultBanner } from '@/components/shared/TestResultBanner'
 import {
   analysisAiUnavailablePart,
-  disambiguateProviderLabels,
   formatProviderLabel,
   isAnalysisAiAvailable,
   isModelReasoningSupported,
@@ -727,6 +726,222 @@ function unservedDefaultReason(part: AnalysisAiUnavailablePart, provider: string
   return <>{id(provider)} is listed, but the provider catalog does not offer the model {id(model)}</>
 }
 
+/**
+ * Shared paired provider+model editor state machine reused by both Analysis
+ * (`ai_provider` + `ai_model`) and Support Chat (`support_chat_provider` +
+ * `support_chat_model`) so changing a provider clears the model draft, refuses
+ * half-configured saves, and persists both (plus any atomic enable flag) together.
+ */
+function usePairedAiSettingEditor({
+  providerKey,
+  modelKey,
+  savedProvider,
+  savedModel,
+  extraSaveFields,
+  requireCompletePair = false,
+  saveSettings,
+  saveSettingValue,
+  onValidationError,
+  onSaved,
+  onCancelAll,
+}: {
+  providerKey: string
+  modelKey: string
+  savedProvider: string
+  savedModel: string
+  extraSaveFields?: Record<string, string>
+  requireCompletePair?: boolean
+  saveSettings: (updates: Record<string, string>) => Promise<string | null>
+  saveSettingValue: (key: string, value: string) => Promise<string | null>
+  onValidationError: (message: string) => void
+  onSaved?: () => void
+  onCancelAll?: () => void
+}) {
+  const [providerEditing, setProviderEditing] = useState(false)
+  const [providerValue, setProviderValue] = useState('')
+  const [modelEditing, setModelEditing] = useState(false)
+  const [modelValue, setModelValue] = useState('')
+
+  const effectiveProvider = providerEditing ? providerValue : (savedProvider || providerValue)
+  const effectiveModel = modelEditing ? modelValue : savedModel
+  const hasExtraFields = Boolean(extraSaveFields && Object.keys(extraSaveFields).length > 0)
+
+  const openBoth = useCallback((initialProvider: string, initialModel: string) => {
+    setProviderValue(initialProvider)
+    setModelValue(initialModel)
+    setProviderEditing(true)
+    setModelEditing(true)
+  }, [])
+
+  const resetDrafts = useCallback(() => {
+    setProviderEditing(false)
+    setModelEditing(false)
+    setProviderValue('')
+    setModelValue('')
+  }, [])
+
+  const startProviderEdit = useCallback((current: string) => {
+    setProviderValue(current)
+    setProviderEditing(true)
+  }, [])
+
+  const changeProvider = useCallback((nextProvider: string) => {
+    setProviderValue(nextProvider)
+    setModelValue('')
+    setModelEditing(true)
+  }, [])
+
+  const cancelProviderEdit = useCallback(() => {
+    setProviderEditing(false)
+    setProviderValue(savedProvider)
+    setModelEditing(false)
+    setModelValue(savedModel)
+    if (hasExtraFields) {
+      onCancelAll?.()
+    }
+  }, [savedProvider, savedModel, hasExtraFields, onCancelAll])
+
+  const startModelEdit = useCallback((current: string) => {
+    setModelValue(current)
+    setModelEditing(true)
+  }, [])
+
+  const cancelModelEdit = useCallback(() => {
+    setModelEditing(false)
+    setModelValue(providerEditing && providerValue !== savedProvider ? '' : savedModel)
+    if (hasExtraFields) {
+      setProviderEditing(false)
+      setProviderValue(savedProvider)
+      onCancelAll?.()
+    }
+  }, [savedModel, savedProvider, providerEditing, providerValue, hasExtraFields, onCancelAll])
+
+  const saveProvider = useCallback(async (rawProvider: string) => {
+    const trimmedProvider = rawProvider.trim()
+    const providerChanged = trimmedProvider !== savedProvider
+    const trimmedModel = (providerChanged || modelEditing ? modelValue : savedModel).trim()
+    const needsAtomicPair =
+      hasExtraFields ||
+      providerChanged ||
+      (requireCompletePair && (!trimmedProvider || !trimmedModel))
+
+    if (needsAtomicPair) {
+      if (!trimmedProvider) {
+        setProviderEditing(true)
+        onValidationError('Select a provider before saving.')
+        return
+      }
+      if (!trimmedModel) {
+        setModelEditing(true)
+        onValidationError('Select a model for the new provider before saving.')
+        return
+      }
+      const error = await saveSettings({
+        ...extraSaveFields,
+        [providerKey]: trimmedProvider,
+        [modelKey]: trimmedModel,
+      })
+      if (!error) {
+        setProviderEditing(false)
+        setModelEditing(false)
+        setProviderValue(trimmedProvider)
+        onSaved?.()
+      }
+      return
+    }
+
+    const error = await saveSettingValue(providerKey, trimmedProvider)
+    if (error) return
+    setProviderEditing(false)
+    setProviderValue(trimmedProvider)
+    onSaved?.()
+  }, [
+    modelEditing,
+    modelValue,
+    savedModel,
+    hasExtraFields,
+    savedProvider,
+    requireCompletePair,
+    extraSaveFields,
+    providerKey,
+    modelKey,
+    saveSettings,
+    saveSettingValue,
+    onValidationError,
+    onSaved,
+  ])
+
+  const saveModel = useCallback(async (rawModel: string) => {
+    const providerDraft = (providerEditing ? providerValue : (savedProvider || providerValue)).trim()
+    const trimmedModel = rawModel.trim()
+    const needsAtomicPair =
+      hasExtraFields ||
+      (Boolean(providerDraft) && providerDraft !== savedProvider) ||
+      requireCompletePair
+
+    if (needsAtomicPair) {
+      if (!providerDraft) {
+        setProviderEditing(true)
+        onValidationError('Select a provider before saving.')
+        return
+      }
+      if (!trimmedModel) {
+        onValidationError('Select a model for the new provider before saving.')
+        return
+      }
+      const error = await saveSettings({
+        ...extraSaveFields,
+        [providerKey]: providerDraft,
+        [modelKey]: trimmedModel,
+      })
+      if (!error) {
+        setProviderEditing(false)
+        setModelEditing(false)
+        setProviderValue(providerDraft)
+        onSaved?.()
+      }
+      return
+    }
+
+    const error = await saveSettingValue(modelKey, trimmedModel)
+    if (error) return
+    setModelEditing(false)
+    onSaved?.()
+  }, [
+    providerEditing,
+    providerValue,
+    savedProvider,
+    hasExtraFields,
+    requireCompletePair,
+    extraSaveFields,
+    providerKey,
+    modelKey,
+    saveSettings,
+    saveSettingValue,
+    onValidationError,
+    onSaved,
+  ])
+
+  return {
+    providerEditing,
+    providerValue,
+    modelEditing,
+    modelValue,
+    setModelValue,
+    effectiveProvider,
+    effectiveModel,
+    openBoth,
+    resetDrafts,
+    startProviderEdit,
+    changeProvider,
+    cancelProviderEdit,
+    startModelEdit,
+    cancelModelEdit,
+    saveProvider,
+    saveModel,
+  }
+}
+
 export function ServerSettingsPage() {
   const { isAdmin, canUseServerProviders, canUseFreeProviders } = useAuth()
   const [state, dispatch] = useReducer(reducer, initialState)
@@ -736,24 +951,21 @@ export function ServerSettingsPage() {
   // a change the admin has not saved yet.
   const [peerDraft, setPeerDraft] = useState<PeerConfigWithId[] | null>(null)
 
-  // AI default provider/model editing
-  const [aiProviderEditing, setAiProviderEditing] = useState(false)
-  const [aiProviderValue, setAiProviderValue] = useState('')
-  const [aiModelEditing, setAiModelEditing] = useState(false)
-  const [aiModelValue, setAiModelValue] = useState('')
-  // For the model combobox, use the editing provider if editing, otherwise the saved setting value
   const savedAiProvider = state.settings.find(s => s.key === 'ai_provider')?.value || ''
   const savedAiModel = state.settings.find(s => s.key === 'ai_model')?.value || ''
-  const effectiveAiProvider = aiProviderEditing
-    ? aiProviderValue
-    : (savedAiProvider || aiProviderValue)
+  const savedSupportChatProvider = state.settings.find(s => s.key === 'support_chat_provider')?.value || ''
+  const savedSupportChatModel = state.settings.find(s => s.key === 'support_chat_model')?.value || ''
+  // Local unsaved "enabling" draft: flipping Enable Support Chat ON before both
+  // provider and model are configured reveals both pickers without writing
+  // enable_support_chat="true" until the complete pair is saved atomically.
+  const [supportChatEnabling, setSupportChatEnabling] = useState(false)
+
   // The catalog decides whether the default can be served at all (#591), and names the
   // part it cannot serve: a provider it does not have, a model it does not offer, or a
   // listed model the sidecar opens no session for. The stored value is left as it is.
   const {
     providers: aiProviders,
     providerStatus: aiProviderStatus,
-    providerKeys: aiProviderKeys,
     originalIds: aiOriginalIds,
     loaded: aiCatalogLoaded,
   } = useProviderCatalog()
@@ -762,12 +974,6 @@ export function ServerSettingsPage() {
     !isAnalysisAiAvailable(aiProviders, aiProviderStatus, savedAiProvider, savedAiModel, false, canUseServerProviders, canUseFreeProviders)
     ? analysisAiUnavailablePart(aiProviders, aiProviderStatus, savedAiProvider, savedAiModel, canUseServerProviders, canUseFreeProviders)
     : null
-
-  // Support Chat model editing — paired exclusively with support_chat_provider (no fallback to ai_provider)
-  const [supportChatModelEditing, setSupportChatModelEditing] = useState(false)
-  const [supportChatModelValue, setSupportChatModelValue] = useState('')
-  const savedSupportChatProvider = state.settings.find(s => s.key === 'support_chat_provider')?.value || ''
-  const savedSupportChatModel = state.settings.find(s => s.key === 'support_chat_model')?.value || ''
 
   // Single shared admin model-catalog refresh handler used by both ai_model and support_chat_model.
   const [refreshingCatalogModels, setRefreshingCatalogModels] = useState(false)
@@ -1035,6 +1241,45 @@ export function ServerSettingsPage() {
     return saveSettings({ [key]: value }, { keepEditor })
   }
 
+  const reportPairValidationError = useCallback((message: string) => {
+    dispatch({ type: 'SAVE_ERROR', error: message })
+  }, [])
+
+  const aiEditor = usePairedAiSettingEditor({
+    providerKey: 'ai_provider',
+    modelKey: 'ai_model',
+    savedProvider: savedAiProvider,
+    savedModel: savedAiModel,
+    saveSettings,
+    saveSettingValue,
+    onValidationError: reportPairValidationError,
+  })
+
+  const supportChatExtraSaveFields = useMemo(
+    () => (supportChatEnabling ? { enable_support_chat: 'true' } : undefined),
+    [supportChatEnabling],
+  )
+  const onSupportChatSaved = useCallback(() => {
+    setSupportChatEnabling(false)
+  }, [])
+  const onSupportChatCancelAll = useCallback(() => {
+    setSupportChatEnabling(false)
+  }, [])
+
+  const supportChatEditor = usePairedAiSettingEditor({
+    providerKey: 'support_chat_provider',
+    modelKey: 'support_chat_model',
+    savedProvider: savedSupportChatProvider,
+    savedModel: savedSupportChatModel,
+    extraSaveFields: supportChatExtraSaveFields,
+    requireCompletePair: true,
+    saveSettings,
+    saveSettingValue,
+    onValidationError: reportPairValidationError,
+    onSaved: onSupportChatSaved,
+    onCancelAll: onSupportChatCancelAll,
+  })
+
   // ---- Save setting ----
   async function handleSave(key: string, value: string) {
     await saveSettingValue(key, value)
@@ -1054,24 +1299,45 @@ export function ServerSettingsPage() {
       if (key === 'peer_ai_configs') clearPeerDraft()
       if (key === 'additional_repos') setReposDraft(null)
       if (key === 'tag_facets') setTagFacetsDraft(null)
-      if (key === 'support_chat_model') {
-        setSupportChatModelEditing(false)
-        setSupportChatModelValue('')
+      if (key === 'support_chat_provider' || key === 'support_chat_model') {
+        supportChatEditor.resetDrafts()
+      }
+      if (key === 'ai_provider' || key === 'ai_model') {
+        aiEditor.resetDrafts()
       }
       if (isSupportChatSettingKey(key)) {
         notifySettingsChanged()
       }
-    } catch {
-      // silently fail – data will refetch anyway
+    } catch (err) {
+      const msg = err instanceof ApiError
+        ? extractApiDetail(err) ?? `Reset failed (${err.status})`
+        : 'Failed to reset setting'
+      dispatch({ type: 'REFRESH_ERROR', error: msg })
     } finally {
       dispatch({ type: 'RESET_DONE' })
     }
   }
 
-  // ---- Boolean toggle (save immediately) ----
+  const cancelSupportChatEnable = useCallback(() => {
+    setSupportChatEnabling(false)
+    supportChatEditor.resetDrafts()
+  }, [supportChatEditor])
+
+  // ---- Boolean toggle (save immediately, except enabling Support Chat without a pair) ----
   // keepEditor for the lockout switch: the threshold editor it is about to
   // disable must keep the number the admin already typed (E2E-F34).
   async function handleBooleanToggle(key: string, currentValue: string) {
+    if (key === 'enable_support_chat') {
+      if (supportChatEnabling) {
+        cancelSupportChatEnable()
+        return
+      }
+      if (currentValue !== 'true' && (!savedSupportChatProvider.trim() || !savedSupportChatModel.trim())) {
+        setSupportChatEnabling(true)
+        supportChatEditor.openBoth(savedSupportChatProvider, savedSupportChatModel)
+        return
+      }
+    }
     const newValue = currentValue === 'true' ? 'false' : 'true'
     await saveSettingValue(key, newValue, key === 'login_lockout_enabled')
   }
@@ -1188,64 +1454,6 @@ export function ServerSettingsPage() {
     const error = await saveSettingValue('peer_ai_configs', serializePeerConfigs(peers))
     // Only a saved change returns the editor to its clean state.
     if (!error) clearPeerDraft()
-  }
-
-  async function handleSaveAiProvider(value: string) {
-    const previousProvider = savedAiProvider
-    if (value !== previousProvider) {
-      // Provider changed: require a model and persist both atomically so we never
-      // delete ai_model (empty → env fallback) or leave a mismatched pair.
-      const model = aiModelValue.trim()
-      if (!model) {
-        setAiModelEditing(true)
-        dispatch({
-          type: 'SAVE_ERROR',
-          error: 'Select a model for the new provider before saving.',
-        })
-        return
-      }
-      const error = await saveSettings({ ai_provider: value, ai_model: model })
-      if (!error) {
-        setAiProviderEditing(false)
-        setAiModelEditing(false)
-        setAiProviderValue(value)
-      }
-      return
-    }
-    const error = await saveSettingValue('ai_provider', value)
-    if (error) return
-    setAiProviderEditing(false)
-    setAiProviderValue(value)
-  }
-
-  async function handleSaveAiModel(value: string) {
-    const providerDraft = (aiProviderValue || savedAiProvider).trim()
-    if (providerDraft && providerDraft !== savedAiProvider) {
-      const model = value.trim()
-      if (!model) {
-        dispatch({
-          type: 'SAVE_ERROR',
-          error: 'Select a model for the new provider before saving.',
-        })
-        return
-      }
-      const error = await saveSettings({ ai_provider: providerDraft, ai_model: model })
-      if (!error) {
-        setAiProviderEditing(false)
-        setAiModelEditing(false)
-        setAiProviderValue(providerDraft)
-      }
-      return
-    }
-    const error = await saveSettingValue('ai_model', value)
-    if (error) return
-    setAiModelEditing(false)
-  }
-
-  async function handleSaveSupportChatModel(value: string) {
-    const error = await saveSettingValue('support_chat_model', value)
-    if (error) return
-    setSupportChatModelEditing(false)
   }
 
   // ---- Additional repos structured editor ----
@@ -1621,63 +1829,62 @@ export function ServerSettingsPage() {
     // only applies in the tab view. jira_auth_mode is edited by the card's
     // selector, so it never gets a row of its own (E2E-F33). Hiding is
     // rendering only: no hidden setting is ever reset or written back (#585).
+    const effectiveSettingValue = (key: string) =>
+      key === 'enable_support_chat' && supportChatEnabling ? 'true' : settingValue(key)
     const rowSettings = settings.filter(s => s.key !== 'jira_auth_mode' && (
-      Boolean(committedSearch) || visibleWhenMet(s, settingValue)
+      Boolean(committedSearch) || visibleWhenMet(s, effectiveSettingValue)
     ))
     // One setting row; the map below supplies the shared key, data attribute and
     // match mark, so no branch can render an unaddressable row.
     const renderSettingRow = (setting: ServerSetting) => {
-      if (setting.key === 'ai_provider') {
+      if (setting.key === 'ai_provider' || setting.key === 'support_chat_provider') {
+        const isSupport = setting.key === 'support_chat_provider'
+        const editor = isSupport ? supportChatEditor : aiEditor
         return (
-          <AiSettingRow
+          <AiProviderSettingRow
             key={setting.key}
             setting={setting}
-            editing={aiProviderEditing}
-            saveToDbNode={saveToDbNode(setting)}
-            onStartEdit={(v) => { setAiProviderValue(v); setAiProviderEditing(true) }}
-            onCancel={() => {
-              setAiProviderEditing(false)
-              setAiProviderValue(savedAiProvider)
-              setAiModelValue(savedAiModel)
-            }}
-            onSave={() => handleSaveAiProvider(aiProviderValue)}
-            onReset={() => handleReset(setting.key)}
-            saving={state.saving}
-            historyKey={state.historyKey}
-            history={state.history}
-            historyLoading={state.historyLoading}
-            onShowHistory={() => handleShowHistory(setting.key)}
-            configureLabel="Configure provider"
-            notConfiguredLabel="Not configured (uses AI_PROVIDER env var)"
-            notice={aiDefaultUnserved ? (
+            editing={editor.providerEditing}
+            value={editor.providerValue}
+            displayValue={isSupport ? formatProviderLabel(setting.value, aiOriginalIds) : undefined}
+            showCredentialSources={!isSupport}
+            forceServer={isSupport}
+            ariaLabel={isSupport ? 'Support Chat provider' : 'AI provider'}
+            notConfiguredLabel={
+              isSupport ? 'Not configured' : 'Not configured (uses AI_PROVIDER env var)'
+            }
+            notice={!isSupport && aiDefaultUnserved ? (
               <p role="status" className="flex items-center gap-1.5 text-xs text-signal-amber">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 Not available on this server: {unservedDefaultReason(aiDefaultUnserved, savedAiProvider, savedAiModel)}.
                 AI surfaces therefore show no provider selected. The default is left unchanged.
               </p>
             ) : undefined}
-          >
-            <ProviderSelect
-              showCredentialSources
-              value={aiProviderValue}
-              onChange={(v) => {
-                setAiProviderValue(v)
-                setAiModelValue('')
-              }}
-            />
-          </AiSettingRow>
+            saveToDbNode={saveToDbNode(setting)}
+            onStartEdit={editor.startProviderEdit}
+            onChange={editor.changeProvider}
+            onCancel={editor.cancelProviderEdit}
+            onSave={() => editor.saveProvider(editor.providerValue)}
+            onReset={() => handleReset(setting.key)}
+            saving={state.saving}
+            historyKey={state.historyKey}
+            history={state.history}
+            historyLoading={state.historyLoading}
+            onShowHistory={() => handleShowHistory(setting.key)}
+          />
         )
       }
 
       if (setting.key === 'ai_model' || setting.key === 'support_chat_model') {
         const isSupportChatModel = setting.key === 'support_chat_model'
+        const editor = isSupportChatModel ? supportChatEditor : aiEditor
         return (
           <AiModelSettingRow
             key={setting.key}
             setting={setting}
-            editing={isSupportChatModel ? supportChatModelEditing : aiModelEditing}
-            value={isSupportChatModel ? supportChatModelValue : aiModelValue}
-            provider={isSupportChatModel ? savedSupportChatProvider : effectiveAiProvider}
+            editing={editor.modelEditing}
+            value={editor.modelValue}
+            provider={editor.effectiveProvider}
             forceServer={isSupportChatModel}
             disableUnsessionable
             notConfiguredLabel={
@@ -1691,29 +1898,10 @@ export function ServerSettingsPage() {
             canUseFree={canUseFreeProviders}
             refreshing={refreshingCatalogModels}
             onRefresh={refreshCatalogModels}
-            onStartEdit={(v) => {
-              if (isSupportChatModel) {
-                setSupportChatModelValue(v)
-                setSupportChatModelEditing(true)
-              } else {
-                setAiModelValue(v)
-                setAiModelEditing(true)
-              }
-            }}
-            onChange={isSupportChatModel ? setSupportChatModelValue : setAiModelValue}
-            onCancel={() => {
-              if (isSupportChatModel) {
-                setSupportChatModelEditing(false)
-                setSupportChatModelValue(savedSupportChatModel)
-              } else {
-                setAiModelEditing(false)
-              }
-            }}
-            onSave={() =>
-              isSupportChatModel
-                ? handleSaveSupportChatModel(supportChatModelValue)
-                : handleSaveAiModel(aiModelValue)
-            }
+            onStartEdit={editor.startModelEdit}
+            onChange={editor.setModelValue}
+            onCancel={editor.cancelModelEdit}
+            onSave={() => editor.saveModel(editor.modelValue)}
             onReset={() => handleReset(setting.key)}
             saving={state.saving}
             historyKey={state.historyKey}
@@ -1967,44 +2155,18 @@ export function ServerSettingsPage() {
           (setting.key === 'support_chat_thinking_level' &&
             isModelReasoningSupported(
               aiProviders,
-              settingValue('support_chat_provider'),
-              settingValue('support_chat_model'),
+              supportChatEditor.effectiveProvider,
+              supportChatEditor.effectiveModel,
             ) === false)
         const dynamic = setting.options_source
           ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
-          : undefined
-        const isSupportChatProvider = setting.key === 'support_chat_provider'
-        // When the shared catalog has loaded, derive Support Chat's provider
-        // options directly from it so refreshes stay live and ambiguous
-        // case-distinct pairs (dropped by foldCatalogKeys) cannot be mis-saved.
-        const liveSupportProviderOptions =
-          isSupportChatProvider && aiCatalogLoaded
-            ? aiProviderKeys.map((key) =>
-                aiOriginalIds && Object.hasOwn(aiOriginalIds, key) ? aiOriginalIds[key] : key,
-              )
-            : null
-        const effectiveDynamic =
-          liveSupportProviderOptions !== null
-            ? { status: 'ready' as const, options: liveSupportProviderOptions, disabled: {} }
-            : dynamic
-        const supportProviderLabels = isSupportChatProvider
-          ? disambiguateProviderLabels(
-              [...(effectiveDynamic?.options ?? []), ...(setting.value ? [setting.value] : [])],
-              aiOriginalIds,
-            )
           : undefined
         return (
           <EnumSettingRow
             key={setting.key}
             setting={nonReasoningThinking ? { ...setting, value: 'off' } : setting}
             saveToDbNode={saveToDbNode(setting)}
-            dynamic={effectiveDynamic}
-            formatOptionLabel={
-              isSupportChatProvider
-                ? (value) => formatProviderLabel(value, aiOriginalIds, supportProviderLabels)
-                : undefined
-            }
-            caseInsensitiveValueMatch={isSupportChatProvider}
+            dynamic={dynamic}
             disabled={nonReasoningThinking}
             hint={nonReasoningThinking ? NON_REASONING_HINT : undefined}
             saving={state.saving}
@@ -2024,10 +2186,12 @@ export function ServerSettingsPage() {
       // switch is off the number cannot be edited, and says why.
       const lockoutOff = setting.key === 'login_lockout_threshold' &&
         state.settings.some(s => s.key === 'login_lockout_enabled' && s.value === 'false')
-      return (
+      const isEnablingSupportChatRow = setting.key === 'enable_support_chat' && supportChatEnabling
+      const displaySetting = isEnablingSupportChatRow ? { ...setting, value: 'true' } : setting
+      const rowEl = (
         <SettingRow
           key={setting.key}
-          setting={setting}
+          setting={displaySetting}
           saveToDbNode={saveToDbNode(setting)}
           hint={lockoutOff ? LOCKOUT_OFF_HINT : settingHint(category, persistedJiraMethod, setting)}
           disabled={lockoutOff}
@@ -2060,6 +2224,19 @@ export function ServerSettingsPage() {
           onToggleReveal={() => handleToggleReveal(setting.key)}
           onBooleanToggle={() => handleBooleanToggle(setting.key, setting.value)}
         />
+      )
+      if (!isEnablingSupportChatRow) return rowEl
+      return (
+        <div key={setting.key}>
+          {rowEl}
+          <div role="status" className="flex items-center gap-2 pb-2 text-xs text-signal-amber">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>Select a provider and model below and click Save to enable Support Chat.</span>
+            <Button size="sm" variant="ghost" onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
+              Cancel
+            </Button>
+          </div>
+        </div>
       )
     }
 
@@ -2544,6 +2721,8 @@ export function ServerSettingsPage() {
 interface AiSettingRowProps {
   setting: ServerSetting
   editing: boolean
+  /** Formatted display text when collapsed (defaults to `setting.value`). */
+  displayValue?: string
   saveToDbNode?: React.ReactNode
   onStartEdit: (currentValue: string) => void
   onCancel: () => void
@@ -2564,6 +2743,7 @@ interface AiSettingRowProps {
 function AiSettingRow({
   setting,
   editing,
+  displayValue,
   saveToDbNode,
   onStartEdit,
   onCancel,
@@ -2579,6 +2759,7 @@ function AiSettingRow({
   configureLabel,
   notConfiguredLabel,
 }: AiSettingRowProps) {
+  const shownValue = displayValue || setting.value
   return (
     <div key={setting.key} className="py-3 space-y-2">
       <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
@@ -2599,9 +2780,9 @@ function AiSettingRow({
         </div>
       ) : (
         <div>
-          {setting.value ? (
+          {shownValue ? (
             <span className="inline-flex items-center rounded-md bg-surface-elevated px-2 py-0.5 text-xs font-mono border border-border-default text-text-primary truncate max-w-md">
-              {setting.value}
+              {shownValue}
             </span>
           ) : (
             <span className="text-xs text-text-tertiary italic">{notConfiguredLabel}</span>
@@ -2622,10 +2803,85 @@ function AiSettingRow({
           historyKey={historyKey}
           history={history}
           historyLoading={historyLoading}
-          onShowHistory={onShowHistory}
+          onShowHistory={() => onShowHistory()}
         />
       )}
     </div>
+  )
+}
+
+interface AiProviderSettingRowProps {
+  setting: ServerSetting
+  editing: boolean
+  value: string
+  displayValue?: string
+  showCredentialSources?: boolean
+  forceServer?: boolean
+  ariaLabel?: string
+  notConfiguredLabel: string
+  notice?: React.ReactNode
+  saveToDbNode?: React.ReactNode
+  onStartEdit: (currentValue: string) => void
+  onChange: (value: string) => void
+  onCancel: () => void
+  onSave: () => void
+  onReset: () => void
+  saving: boolean
+  historyKey: string
+  history: HistoryEntry[]
+  historyLoading: boolean
+  onShowHistory: () => void
+}
+
+function AiProviderSettingRow({
+  setting,
+  editing,
+  value,
+  displayValue,
+  showCredentialSources = false,
+  forceServer = false,
+  ariaLabel,
+  notConfiguredLabel,
+  notice,
+  saveToDbNode,
+  onStartEdit,
+  onChange,
+  onCancel,
+  onSave,
+  onReset,
+  saving,
+  historyKey,
+  history,
+  historyLoading,
+  onShowHistory,
+}: AiProviderSettingRowProps) {
+  return (
+    <AiSettingRow
+      setting={setting}
+      editing={editing}
+      displayValue={displayValue}
+      saveToDbNode={saveToDbNode}
+      onStartEdit={onStartEdit}
+      onCancel={onCancel}
+      onSave={onSave}
+      onReset={onReset}
+      saving={saving}
+      historyKey={historyKey}
+      history={history}
+      historyLoading={historyLoading}
+      onShowHistory={onShowHistory}
+      configureLabel="Configure provider"
+      notConfiguredLabel={notConfiguredLabel}
+      notice={notice}
+    >
+      <ProviderSelect
+        showCredentialSources={showCredentialSources}
+        forceServer={forceServer}
+        ariaLabel={ariaLabel}
+        value={value}
+        onChange={onChange}
+      />
+    </AiSettingRow>
   )
 }
 
@@ -2756,8 +3012,6 @@ interface EnumSettingRowProps {
   saveToDbNode?: React.ReactNode
   /** Runtime choices for an options_source setting (undefined = fixed options). */
   dynamic?: DynamicOptions
-  formatOptionLabel?: (value: string) => string
-  caseInsensitiveValueMatch?: boolean
   disabled?: boolean
   hint?: string
   saving: boolean
@@ -2773,8 +3027,6 @@ interface EnumSettingRowProps {
 interface EnumPickerProps {
   setting: ServerSetting
   options: string[]
-  formatOptionLabel?: (value: string) => string
-  caseInsensitiveValueMatch?: boolean
   disabled?: boolean
   saving: boolean
   onSave: (value: string) => void
@@ -2784,8 +3036,6 @@ function EnumSettingRow({
   setting,
   saveToDbNode,
   dynamic,
-  formatOptionLabel,
-  caseInsensitiveValueMatch = false,
   disabled = false,
   hint,
   saving,
@@ -2832,8 +3082,6 @@ function EnumSettingRow({
           setting={setting}
           options={options}
           disabledOptions={dynamic?.disabled}
-          formatOptionLabel={formatOptionLabel}
-          caseInsensitiveValueMatch={caseInsensitiveValueMatch}
           disabled={disabled}
           saving={saving}
           onSave={onSave}
@@ -2870,38 +3118,24 @@ function SingleValuePicker({
   setting,
   options,
   disabledOptions,
-  formatOptionLabel,
-  caseInsensitiveValueMatch = false,
   disabled = false,
   saving,
   onSave,
 }: EnumPickerProps & { disabledOptions?: Record<string, string> }) {
-  // When enabled, match a lowercased stored value to an unambiguous catalog
-  // spelling (e.g. stored "mygateway" vs option "MyGateway") so no duplicate row appears.
-  const matchedOption = (() => {
-    if (!setting.value) return ''
-    if (options.includes(setting.value)) return setting.value
-    if (!caseInsensitiveValueMatch) return ''
-    const lowered = setting.value.toLowerCase()
-    const matches = options.filter(opt => opt.toLowerCase() === lowered)
-    return matches.length === 1 ? matches[0] : ''
-  })()
-  const selectedValue = matchedOption || setting.value
   // A stored value the server no longer offers must stay visible (and
   // selectable) rather than silently vanish from the control.
-  const choices = selectedValue && !options.includes(selectedValue)
-    ? [...options, selectedValue]
+  const choices = setting.value && !options.includes(setting.value)
+    ? [...options, setting.value]
     : options
   return (
     <SearchableMultiSelect
       label={setting.env_var}
       multiple={false}
-      values={selectedValue ? [selectedValue] : []}
+      values={setting.value ? [setting.value] : []}
       options={choices.map(value => {
         const disabledHint = ownDisabledHint(disabledOptions, value)
         return {
           value,
-          label: formatOptionLabel ? formatOptionLabel(value) : undefined,
           disabled: Boolean(disabledHint),
           hint: disabledHint,
         }
