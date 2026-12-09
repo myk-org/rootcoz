@@ -538,66 +538,76 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "CI Sources",
         (
-            # Jenkins section (non-collapsible)
+            # Jenkins section (collapsible, collapsed by default)
             SettingSpec(
                 "jenkins_url",
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "jenkins_user",
                 sensitive=True,
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "jenkins_password",
                 sensitive=True,
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "jenkins_ssl_verify",
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "jenkins_timeout",
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "jenkins_artifacts_max_size_mb",
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             # Jenkins-only polling, beside the settings it polls with.
             SettingSpec(
                 "wait_for_completion",
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "poll_interval_minutes",
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "max_wait_minutes",
                 section="jenkins",
                 section_label="Jenkins",
+                section_collapsible=True,
                 value_traps={
                     "0": (
                         "0 means wait forever — the build is polled until it finishes."
                     )
                 },
             ),
-            # Prow section (non-collapsible)
+            # Prow section (collapsible, collapsed by default)
             SettingSpec(
                 "prow_url",
                 label_override="Prow Deck URL",
                 section="prow",
                 section_label="Prow",
+                section_collapsible=True,
                 pre_validate_model=True,
             ),
             SettingSpec(
@@ -605,22 +615,26 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 label_override="GCS bucket",
                 section="prow",
                 section_label="Prow",
+                section_collapsible=True,
                 pre_validate_model=True,
             ),
             SettingSpec(
                 "prow_artifacts_max_size_mb",
                 section="prow",
                 section_label="Prow",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "prow_artifact_max_file_size_mb",
                 section="prow",
                 section_label="Prow",
+                section_collapsible=True,
             ),
             SettingSpec(
                 "prow_artifacts_max_objects",
                 section="prow",
                 section_label="Prow",
+                section_collapsible=True,
             ),
         ),
     ),
@@ -1098,7 +1112,7 @@ FIELD_TO_CATEGORY: dict[str, str] = {spec.key: spec.category for spec in SETTING
 FIELD_TO_SSO_PROVIDER: dict[str, tuple[str, str]] = {
     spec.key: (spec.section, spec.section_label or spec.section)
     for spec in SETTINGS_SPECS
-    if spec.section_collapsible and spec.section
+    if spec.sso_browser_login and spec.section
 }
 
 SENSITIVE_SETTINGS: frozenset[str] = frozenset(

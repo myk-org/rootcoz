@@ -341,7 +341,7 @@ def test_sso_settings_carry_the_provider_that_owns_them(client):
         assert by_key[generic]["section_label"] == "SSO", generic
         assert "section_collapsible" not in by_key[generic], generic
 
-    # Non-collapsible CI Sources sub-sections (#749) — never treated as SSO providers.
+    # Collapsible CI Sources sub-sections (#749, #769) — never treated as SSO providers.
     for key in (
         "jenkins_url",
         "jenkins_user",
@@ -355,7 +355,7 @@ def test_sso_settings_carry_the_provider_that_owns_them(client):
     ):
         assert by_key[key]["section"] == "jenkins", key
         assert by_key[key]["section_label"] == "Jenkins", key
-        assert "section_collapsible" not in by_key[key], key
+        assert by_key[key]["section_collapsible"] is True, key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
     for key in (
@@ -367,7 +367,7 @@ def test_sso_settings_carry_the_provider_that_owns_them(client):
     ):
         assert by_key[key]["section"] == "prow", key
         assert by_key[key]["section_label"] == "Prow", key
-        assert "section_collapsible" not in by_key[key], key
+        assert by_key[key]["section_collapsible"] is True, key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
     # Non-collapsible Support Chat sub-section (#752) — never treated as an SSO provider.

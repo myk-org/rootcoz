@@ -15,17 +15,14 @@ def upload(name="evidence.log", data=b"log\x1b[0m\b\n"):
     )
 
 
-def test_upload_schema():
+def test_upload_schema_and_safe_metadata():
+    from rootcoz.issue_attachments import content_disposition, validate_attachments
+
     with pytest.raises(ValidationError):
         models.IssueAttachmentUpload(filename="x", data_b64="eA==", mime="text/plain")
     assert models.CreateIssueRequest(
         test_name="x", title="t", body="b", attachments=[upload()]
     ).attachments
-
-
-def test_validation_and_safe_metadata():
-    from rootcoz.issue_attachments import content_disposition, validate_attachments
-
     item = validate_attachments([upload("../evidence.log")])[0]
     assert item.display_name == "evidence.log"
     assert item.media_type == "text/plain"
@@ -56,6 +53,10 @@ def test_validation_and_safe_metadata():
             b"GIF89a" + b"x" * 20 + b";",
             "file content does not match extension",
         ),
+        # Non-portable display names: control/surrogate characters and dotfiles.
+        ("x\u0085.txt", b"x", "invalid display name; maximum 120 characters"),
+        ("\ud800.txt", b"x", "invalid display name; maximum 120 characters"),
+        (".hidden.txt", b"x", "invalid display name; maximum 120 characters"),
     ],
 )
 def test_refuses_unsafe_content_with_specific_reason(name, data, expected_reason):
@@ -155,7 +156,8 @@ async def test_reserved_store_open_and_exact_cleanup(initialized_db):
 
 
 @pytest.mark.asyncio
-async def test_owner_validation_and_runless_cleanup_predicate(initialized_db):
+async def test_owner_validation_cleanup_scoping_and_disabled_owner(initialized_db):
+    """Reserve refuses bogus/disabled owners; user cleanup deletes only run-less rows."""
     from rootcoz.issue_attachments import validate_attachments
 
     items = validate_attachments([upload()])
@@ -163,39 +165,35 @@ async def test_owner_validation_and_runless_cleanup_predicate(initialized_db):
         await storage.reserve_issue_attachments(
             items, owner_id=0, job_id="", tracker="github"
         )
-    await storage.create_user("attachment-owner", role="reviewer")
-    owner = await storage.get_user_by_username("attachment-owner")
-    rows = await storage.reserve_issue_attachments(
-        items, owner_id=owner["id"], job_id="", tracker="jira"
-    )
-    await storage.delete_issue_attachment_rows_for_user(owner["id"])
-    assert await storage.get_issue_attachment(rows[0]["id"]) is None
-
-
-@pytest.mark.parametrize("name", ["x\u0085.txt", "\ud800.txt", ".hidden.txt"])
-def test_refuses_nonportable_names(name):
-    from rootcoz.issue_attachments import IssueAttachmentRejected, validate_attachments
-
-    with pytest.raises(IssueAttachmentRejected):
-        validate_attachments([upload(name)])
-
-
-@pytest.mark.asyncio
-async def test_disabled_owner_refused(initialized_db):
-    from rootcoz.issue_attachments import validate_attachments
-
-    await storage.create_user("disabled-owner", role="reviewer")
-    owner = await storage.get_user_by_username("disabled-owner")
+    await storage.create_user("owner", role="reviewer")
+    owner = await storage.get_user_by_username("owner")
     async with storage._connect_db() as db:
         await db.execute("UPDATE users SET disabled=1 WHERE id=?", (owner["id"],))
         await db.commit()
     with pytest.raises(ValueError):
         await storage.reserve_issue_attachments(
-            validate_attachments([upload()]),
-            owner_id=owner["id"],
-            job_id="",
-            tracker="github",
+            items, owner_id=owner["id"], job_id="", tracker="github"
         )
+    async with storage._connect_db() as db:
+        await db.execute("UPDATE users SET disabled=0 WHERE id=?", (owner["id"],))
+        await db.commit()
+
+    job = str(uuid4())
+    async with storage._connect_db() as db:
+        await db.execute("INSERT INTO results(job_id) VALUES (?)", (job,))
+        await db.commit()
+    run_rows = await storage.reserve_issue_attachments(
+        items, owner_id=owner["id"], job_id=job, tracker="jira"
+    )
+    runless_rows = await storage.reserve_issue_attachments(
+        items, owner_id=owner["id"], job_id="", tracker="github"
+    )
+    await storage.delete_issue_attachment_rows_for_user(owner["id"])
+    assert await storage.get_issue_attachment(runless_rows[0]["id"]) is None
+    # Run-scoped rows survive user metadata cleanup and re-initialization.
+    assert await storage.get_issue_attachment(run_rows[0]["id"])
+    await storage.init_db()
+    assert await storage.get_issue_attachment(run_rows[0]["id"])
 
 
 @pytest.mark.asyncio
@@ -255,28 +253,6 @@ async def test_quota_serialization_and_owner_isolation(initialized_db):
     assert await storage.reserve_issue_attachments(
         items, owner_id=other["id"], job_id="", tracker="github"
     )
-
-
-@pytest.mark.asyncio
-async def test_run_rows_survive_user_metadata_cleanup(initialized_db):
-    from rootcoz.issue_attachments import validate_attachments
-
-    await storage.create_user("owner", role="reviewer")
-    owner = await storage.get_user_by_username("owner")
-    job = str(uuid4())
-    async with storage._connect_db() as db:
-        await db.execute("INSERT INTO results(job_id) VALUES (?)", (job,))
-        await db.commit()
-    rows = await storage.reserve_issue_attachments(
-        validate_attachments([upload()]),
-        owner_id=owner["id"],
-        job_id=job,
-        tracker="jira",
-    )
-    await storage.delete_issue_attachment_rows_for_user(owner["id"])
-    assert await storage.get_issue_attachment(rows[0]["id"])
-    await storage.init_db()
-    assert await storage.get_issue_attachment(rows[0]["id"])
 
 
 @pytest.mark.asyncio

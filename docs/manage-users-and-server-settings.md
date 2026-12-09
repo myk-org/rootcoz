@@ -115,7 +115,7 @@ That creates an active operator who can submit analyses, and one server setting 
 
    Open `Settings` in the admin sidebar. Settings are grouped into collapsible tabs, and the header reports how many settings and categories exist. Search narrows the list across all categories.
 
-   Tabs follow the task a setting configures: dashboard-level rules (`metadata_rules_file`) sit on `Dashboard`, and everything the CI systems need shares one `CI Sources` tab that groups a `Jenkins` section and a `Prow` section. A setting both sources read (`get_job_artifacts`) still sits with the analysis. There is no `General` tab. Every tab name below comes from `_SETTINGS_CATEGORIES` in the server, so the page cannot drift from it.
+   Tabs follow the task a setting configures: dashboard-level rules (`metadata_rules_file`) sit on `Dashboard`, and everything the CI systems need shares one `CI Sources` tab with collapsible `Jenkins` and `Prow` sections (collapsed by default). A setting both sources read (`get_job_artifacts`) still sits with the analysis. There is no `General` tab. Every tab name below comes from `_SETTINGS_CATEGORIES` in the server, so the page cannot drift from it.
 
    | Tab | Settings it holds |
    | --- | --- |
