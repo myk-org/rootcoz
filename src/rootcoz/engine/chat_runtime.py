@@ -1024,6 +1024,7 @@ class SupportChatAdapter(ChatModeAdapter):
             assistant_msg_id=assistant_msg_id,
             allow_writes=allow_writes,
         )
+        replay_history = support_chat.session_needs_history_replay(active_sid)
         self._active_session_id = active_sid
         custom_tools = support_chat.build_support_custom_tools(
             server_url=runtime.host.build_internal_server_url(),
@@ -1035,7 +1036,13 @@ class SupportChatAdapter(ChatModeAdapter):
             tool_fingerprint=desired_fp,
             tracker_unavailable={},
             ai_call_timeout=settings.ai_call_timeout,
-            extra={"allow_writes": allow_writes},
+            extra={
+                "allow_writes": allow_writes,
+                "replay_history": replay_history,
+                "runtime": runtime,
+                "username": username,
+                "assistant_msg_id": assistant_msg_id,
+            },
             override_session_id=override_sid,
         )
 
@@ -1048,6 +1055,8 @@ class SupportChatAdapter(ChatModeAdapter):
         previous_session_id: str | None,
         new_session_id: str | None,
     ) -> None:
+        if new_session_id:
+            support_chat.mark_support_session_history_replayed(new_session_id)
         # If the sidecar rebuilt a lost session mid-turn, move the session token
         # binding, revoke the superseded session, and re-bind pending proposals.
         if (
@@ -1081,18 +1090,54 @@ class SupportChatAdapter(ChatModeAdapter):
         on_delta: Callable[[str], None],
         on_warning: Callable[[str], None],
     ) -> tuple[bool, str, str | None]:
+        allow_writes = bool(prepared.extra.get("allow_writes", False))
+        replay_history = bool(prepared.extra.get("replay_history", False))
+        runtime: ChatRuntime | None = prepared.extra.get("runtime")
+        username = str(prepared.extra.get("username") or "")
+        assistant_msg_id: int | None = prepared.extra.get("assistant_msg_id")
+
+        async def _rebuild_lost_session() -> str | None:
+            rebuilt = await support_chat.init_support_chat_session(
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                cwd=workspace,
+                allow_writes=allow_writes,
+                custom_tools=prepared.custom_tools,
+            )
+            if not rebuilt:
+                return None
+            if session_id:
+                support_chat.rebind_support_session_token(session_id, rebuilt)
+            self._active_session_id = rebuilt
+            if runtime is not None and username:
+                lock_key = f"{SUPPORT_CHAT_JOB_ID}:{username}"
+                runtime.active_turn_session_ids[lock_key] = rebuilt
+                new_version = runtime.chat_session_version(
+                    SUPPORT_CHAT_JOB_ID, username, rebuilt
+                )
+                support_chat.arm_support_tool_turn(
+                    rebuilt,
+                    username=username,
+                    session_version=new_version,
+                    assistant_msg_id=assistant_msg_id,
+                    allow_writes=allow_writes,
+                )
+            return rebuilt
+
         return await support_chat.support_chat_with_ai(
             message=message,
             history=history,
             ai_provider=ai_provider,
             ai_model=ai_model,
             cwd=workspace,
-            allow_writes=bool(prepared.extra.get("allow_writes", False)),
+            allow_writes=allow_writes,
             ai_call_timeout=prepared.ai_call_timeout,
             session_id=session_id,
             custom_tools=prepared.custom_tools,
             on_delta=on_delta,
             on_warning=on_warning,
+            replay_history=replay_history,
+            rebuild_session_fn=_rebuild_lost_session,
         )
 
     async def verify_post_ai_access(
@@ -1134,6 +1179,9 @@ class ChatRuntime:
         # Per-user chat serialization locks & refcounts.
         self.chat_locks: dict[str, asyncio.Lock] = {}
         self.chat_lock_refs: dict[str, int] = {}
+        # Active in-flight sidecar session_id per `<job_id>:<username>` so
+        # Stop/abort targets live rebuilt sessions before DB persistence finishes.
+        self.active_turn_session_ids: dict[str, str] = {}
         # Per-job lifecycle barrier & deletion coordination.
         self.chat_job_barriers: dict[str, asyncio.Lock] = {}
         self.chat_jobs_deleting: set[str] = set()
@@ -2854,11 +2902,12 @@ class ChatRuntime:
                 msg["id"], job_id, username, "Aborted by user."
             )
 
-        target_session_id = None
-        for msg in pending:
-            if msg.get("session_id"):
-                target_session_id = msg["session_id"]
-                break
+        target_session_id = self.active_turn_session_ids.get(f"{job_id}:{username}")
+        if not target_session_id:
+            for msg in pending:
+                if msg.get("session_id"):
+                    target_session_id = msg["session_id"]
+                    break
         if not target_session_id:
             active = await storage.get_latest_chat_session(job_id, username)
             if active:
@@ -3165,6 +3214,8 @@ class ChatRuntime:
                                 )
                                 return
 
+                            if last_session_id:
+                                self.active_turn_session_ids[lock_key] = last_session_id
                             turn_warnings: list[str] = []
                             turn_started = _time.monotonic()
                             (
@@ -3310,13 +3361,23 @@ class ChatRuntime:
                                 )
                                 return
 
-                            await adapter.after_session_persisted(
-                                self,
-                                username=username,
-                                assistant_msg_id=assistant_msg_id,
-                                previous_session_id=last_session_id,
-                                new_session_id=new_session_id,
-                            )
+                            try:
+                                await adapter.after_session_persisted(
+                                    self,
+                                    username=username,
+                                    assistant_msg_id=assistant_msg_id,
+                                    previous_session_id=last_session_id,
+                                    new_session_id=new_session_id,
+                                )
+                            except Exception:
+                                # The reply is already committed to storage; never
+                                # let post-persist cleanup overwrite it with an error.
+                                logger.exception(
+                                    "%s: post-persist session cleanup failed for %s, msg %d",
+                                    label,
+                                    conversation_id,
+                                    assistant_msg_id,
+                                )
                             logger.info(
                                 "%s: message %d processed for %s (session=%s, provider=%s, model=%s, elapsed=%.1fs)",
                                 label,
@@ -3357,6 +3418,7 @@ class ChatRuntime:
                     )
                     raise
                 finally:
+                    self.active_turn_session_ids.pop(lock_key, None)
                     self.cleanup_chat_state(lock_key)
                     adapter.cleanup_after_turn(self)
                     # Do NOT revoke auth_header — it's embedded in custom tool HTTP

@@ -24,7 +24,7 @@ import hmac
 import os
 import secrets
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,6 +87,7 @@ class _SupportSessionTokenRecord:
     allow_writes: bool
     session_id: str | None = None
     active_turn: SupportToolTurnContext | None = None
+    needs_history_replay: bool = True
 
 
 _SUPPORT_TOOL_TURNS: dict[str, SupportToolTurnContext] = {}
@@ -109,6 +110,43 @@ def has_embedded_url_userinfo(raw_value: Any) -> bool:
     if "://" not in text:
         return False
     return strip_url_userinfo_in_text(text) != text or strip_url_userinfo(text) != text
+
+
+def has_url_secret_components(key: str, raw_value: Any) -> bool:
+    """Return True when *raw_value* has URL userinfo, query string, or fragment.
+
+    Any of those URL components can carry secret tokens (e.g. ``user:pass@``,
+    ``?token=...``, ``#access_token=...``), so Support Chat proposals refuse
+    setting or resetting such values and direct admins to Server Settings.
+    """
+    if raw_value is None:
+        return False
+    text = str(raw_value)
+    if not text:
+        return False
+    if has_embedded_url_userinfo(text):
+        return True
+    sanitized = settings_registry.sanitize_export_value(key, text)
+    return sanitized is None or sanitized != text
+
+
+def session_needs_history_replay(session_id: str | None) -> bool:
+    """Return True when a freshly created Support Chat session has not replayed history yet."""
+    if not session_id:
+        return False
+    with _SUPPORT_TOOL_LOCK:
+        rec = _SUPPORT_SESSION_TOKENS.get(session_id)
+        return bool(rec.needs_history_replay) if rec is not None else False
+
+
+def mark_support_session_history_replayed(session_id: str | None) -> None:
+    """Mark *session_id* as having received conversation history on its first turn."""
+    if not session_id:
+        return
+    with _SUPPORT_TOOL_LOCK:
+        rec = _SUPPORT_SESSION_TOKENS.get(session_id)
+        if rec is not None:
+            rec.needs_history_replay = False
 
 
 def mint_support_session_token(*, username: str, allow_writes: bool) -> str:
@@ -1343,6 +1381,8 @@ async def support_chat_with_ai(
     custom_tools: list[dict[str, Any]] | None = None,
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
+    replay_history: bool = False,
+    rebuild_session_fn: Callable[[], Awaitable[str | None]] | None = None,
 ) -> tuple[bool, str, str | None]:
     """Run one Support Chat turn with ``tools=[]``, isolated cwd, and server credentials."""
 
@@ -1371,4 +1411,6 @@ async def support_chat_with_ai(
         on_warning=on_warning,
         pinned_credential_source="server",
         force_credential_source=True,
+        replay_history=replay_history,
+        rebuild_session_fn=rebuild_session_fn,
     )

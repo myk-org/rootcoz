@@ -244,5 +244,30 @@ describe('Layout', () => {
       settingsEvents['settings-changed']?.()
     })
     expect(await screen.findByTestId('support-chat-toggle')).toBeInTheDocument()
+
+    // Out-of-order config response from an older request must NOT clobber a newer response (#4 r2)
+    let resolveSlow!: (v: unknown) => void
+    let resolveFast!: (v: unknown) => void
+    let callNum = 0
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === '/api/admin/support-chat/config') {
+        callNum += 1
+        if (callNum === 1) return new Promise(r => { resolveSlow = r })
+        return new Promise(r => { resolveFast = r })
+      }
+      return Promise.resolve({})
+    })
+    act(() => {
+      settingsEvents['settings-changed']?.()
+      window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT))
+    })
+    await act(async () => {
+      resolveFast({ enabled: true, allow_writes: true, provider: 'claude', model: 'sonnet', configured: true })
+    })
+    await act(async () => {
+      // Stale older response says enabled: false — must be ignored!
+      resolveSlow({ enabled: false, allow_writes: false, provider: '', model: '', configured: false })
+    })
+    expect(screen.getByTestId('support-chat-toggle')).toBeInTheDocument()
   })
 })

@@ -3268,6 +3268,13 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_support_chat_proposals_user_msg_created "
             "ON support_chat_proposals (username, assistant_message_id, created_at)"
         )
+        # Startup crash recovery: no in-process Apply can survive a restart,
+        # so any orphaned 'applying' row from a prior process is reverted here.
+        await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'pending', applying_at = NULL, resolved_at = NULL "
+            "WHERE status = 'applying'"
+        )
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS test_entries (
@@ -14716,6 +14723,17 @@ async def delete_chat_messages(job_id: str, username: str = "") -> int:
 
 
 _STALE_APPLYING_SECONDS = 60
+_ACTIVE_APPLYING_PROPOSALS: set[str] = set()
+
+
+def mark_proposal_apply_active(proposal_id: str) -> None:
+    """Record *proposal_id* as actively applying in this process."""
+    _ACTIVE_APPLYING_PROPOSALS.add(proposal_id)
+
+
+def unmark_proposal_apply_active(proposal_id: str) -> None:
+    """Clear the active in-process apply marker for *proposal_id*."""
+    _ACTIVE_APPLYING_PROPOSALS.discard(proposal_id)
 
 
 def _support_proposal_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
@@ -14730,23 +14748,35 @@ async def _reconcile_support_proposals_in_tx(
     norm_user: str,
     proposal_id: str | None = None,
 ) -> None:
-    """Recover crashed ``applying`` rows past lease timeout and expire stale pending rows."""
+    """Recover crashed ``applying`` rows past lease timeout and expire stale pending rows.
+
+    Proposals currently registered in :data:`_ACTIVE_APPLYING_PROPOSALS` are
+    still executing in this process and are never treated as crashed/abandoned.
+    """
     stale_cutoff = (
         datetime.now(UTC) - timedelta(seconds=_STALE_APPLYING_SECONDS)
     ).strftime("%Y-%m-%d %H:%M:%S")
     where = "username = ?"
-    params: tuple[Any, ...] = (norm_user,)
+    params: list[Any] = [norm_user]
     if proposal_id is not None:
         where = "id = ? AND username = ?"
-        params = (proposal_id, norm_user)
+        params = [proposal_id, norm_user]
+
+    active_ids = sorted(_ACTIVE_APPLYING_PROPOSALS)
+    active_clause = ""
+    stale_params: list[Any] = [*params, stale_cutoff]
+    if active_ids:
+        placeholders = ", ".join("?" for _ in active_ids)
+        active_clause = f" AND id NOT IN ({placeholders})"
+        stale_params.extend(active_ids)
 
     # Recover orphaned 'applying' rows left behind by a mid-apply process crash.
     await db.execute(
         f"UPDATE support_chat_proposals "
         f"SET status = 'pending', applying_at = NULL, resolved_at = NULL "
         f"WHERE {where} AND status = 'applying' "
-        f"AND (applying_at IS NULL OR applying_at <= ?)",
-        (*params, stale_cutoff),
+        f"AND (applying_at IS NULL OR applying_at <= ?){active_clause}",
+        stale_params,
     )
     await db.execute(
         f"UPDATE support_chat_proposals "
@@ -14896,7 +14926,11 @@ async def claim_support_chat_proposal_for_apply(
 async def finalize_support_chat_proposal(
     proposal_id: str, username: str, status: str
 ) -> bool:
-    """Finalize a claimed Support Chat proposal (or revert to 'pending')."""
+    """Finalize a claimed Support Chat proposal (or revert to 'pending').
+
+    Always requires ``status = 'applying'`` so a delayed finalization can never
+    overwrite a proposal that was already cancelled or resolved.
+    """
     norm_user = _normalize_username(username)
     async with _connect_db() as db:
         if status == "pending":
@@ -14910,7 +14944,7 @@ async def finalize_support_chat_proposal(
             cursor = await db.execute(
                 "UPDATE support_chat_proposals "
                 "SET status = ?, applying_at = NULL, resolved_at = CURRENT_TIMESTAMP "
-                "WHERE id = ? AND username = ?",
+                "WHERE id = ? AND username = ? AND status = 'applying'",
                 (status, proposal_id, norm_user),
             )
         await db.commit()

@@ -25815,7 +25815,12 @@ async def apply_support_chat_proposal(
         )
 
     warnings: list[str] = []
-    async with settings_registry.settings_mutation_lock():
+    # Lock order: chat_lock -> settings_mutation_lock (clear/init/enqueue/cancel
+    # hold chat_lock and never acquire settings_mutation_lock, so deadlock is impossible).
+    async with (
+        _chat_runtime.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"),
+        settings_registry.settings_mutation_lock(),
+    ):
         claimed = await storage.claim_support_chat_proposal_for_apply(
             proposal_id, username
         )
@@ -25855,6 +25860,7 @@ async def apply_support_chat_proposal(
         key = str(claimed["setting_key"])
         action = str(claimed["action"])
         claim_held = True
+        storage.mark_proposal_apply_active(proposal_id)
 
         async def _release_claim_once() -> None:
             nonlocal claim_held
@@ -26040,14 +26046,14 @@ async def apply_support_chat_proposal(
 
             if action == "set":
                 proposed_val = claimed.get("proposed_value")
-                if support_chat_engine.has_embedded_url_userinfo(
-                    live_raw_value
-                ) or support_chat_engine.has_embedded_url_userinfo(proposed_val):
+                if support_chat_engine.has_url_secret_components(
+                    key, live_raw_value
+                ) or support_chat_engine.has_url_secret_components(key, proposed_val):
                     await _release_claim_once()
                     await record_audit(
                         action="support_chat.proposal_apply",
                         actor=username,
-                        message=f"Admin '{username}' proposal apply refused (credentialed URL '{key}')",
+                        message=f"Admin '{username}' proposal apply refused (URL secret components '{key}')",
                         target_type="setting",
                         target_id=key,
                         outcome="denied",
@@ -26061,8 +26067,9 @@ async def apply_support_chat_proposal(
                     raise HTTPException(
                         status_code=403,
                         detail=(
-                            f"Setting '{key}' involves embedded URL credentials and "
-                            "must be edited directly in Server Settings"
+                            f"Setting '{key}' involves URL credentials, query "
+                            "parameters, or fragments and must be edited directly "
+                            "in Server Settings"
                         ),
                     )
                 try:
@@ -26094,6 +26101,35 @@ async def apply_support_chat_proposal(
                     raise
                 warnings = list(update_res.warnings)
             elif action == "reset":
+                restored_val = settings_registry.settings_env_value(
+                    key
+                ) or live_row.get("default", "")
+                if support_chat_engine.has_url_secret_components(
+                    key, live_raw_value
+                ) or support_chat_engine.has_url_secret_components(key, restored_val):
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal reset refused (URL secret components '{key}')",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="denied",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "credentialed_url",
+                        },
+                        request=request,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"Setting '{key}' involves URL credentials, query "
+                            "parameters, or fragments and must be reset directly "
+                            "in Server Settings"
+                        ),
+                    )
                 try:
                     reset_res = await settings_registry.reset_setting(
                         key,
@@ -26143,9 +26179,14 @@ async def apply_support_chat_proposal(
                 )
 
             claim_held = False
-            await storage.finalize_support_chat_proposal(
+            finalized = await storage.finalize_support_chat_proposal(
                 proposal_id, username, "applied"
             )
+            if not finalized:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Proposal state changed before finalization completed",
+                )
         except HTTPException:
             await _release_claim_once()
             raise
@@ -26166,6 +26207,8 @@ async def apply_support_chat_proposal(
                 request=request,
             )
             raise
+        finally:
+            storage.unmark_proposal_apply_active(proposal_id)
 
     notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
     updated = await storage.get_support_chat_proposal(proposal_id, username)
@@ -26224,9 +26267,14 @@ async def cancel_support_chat_proposal_endpoint(
         )
         raise
 
-    cancelled = await storage.cancel_support_chat_proposal(proposal_id, username)
+    async with _chat_runtime.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"):
+        cancelled = await storage.cancel_support_chat_proposal(proposal_id, username)
+        existing = (
+            await storage.get_support_chat_proposal(proposal_id, username)
+            if cancelled is None
+            else None
+        )
     if cancelled is None:
-        existing = await storage.get_support_chat_proposal(proposal_id, username)
         if existing is None:
             await record_audit(
                 action="support_chat.proposal_cancel",
@@ -26630,13 +26678,13 @@ async def internal_support_propose_set(request: Request) -> dict[str, Any]:
     canonical_value = settings_registry.normalize_setting_override(
         key, "" if updates[key] is None else str(updates[key])
     )
-    if support_chat_engine.has_embedded_url_userinfo(canonical_value):
+    if support_chat_engine.has_url_secret_components(key, canonical_value):
         await record_audit(
             action="support_chat.proposal_create",
             actor=ctx.username,
             actor_role="admin",
             is_admin=True,
-            message=f"Support Chat proposal refused (embedded URL credentials for '{key}')",
+            message=f"Support Chat proposal refused (URL secret components for '{key}')",
             target_type="setting",
             target_id=key,
             outcome="denied",
@@ -26646,8 +26694,8 @@ async def internal_support_propose_set(request: Request) -> dict[str, Any]:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Do not include embedded URL credentials in Support Chat proposals; "
-                "configure credentialed URLs directly in Server Settings."
+                "Do not include URL credentials, query parameters, or fragments in "
+                "Support Chat proposals; configure those URLs directly in Server Settings."
             ),
         )
 
@@ -26657,13 +26705,13 @@ async def internal_support_propose_set(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
 
     live_raw_value = "" if live_row.get("value") is None else str(live_row.get("value"))
-    if support_chat_engine.has_embedded_url_userinfo(live_raw_value):
+    if support_chat_engine.has_url_secret_components(key, live_raw_value):
         await record_audit(
             action="support_chat.proposal_create",
             actor=ctx.username,
             actor_role="admin",
             is_admin=True,
-            message=f"Support Chat proposal refused (live setting '{key}' has embedded credentials)",
+            message=f"Support Chat proposal refused (live setting '{key}' has URL secret components)",
             target_type="setting",
             target_id=key,
             outcome="denied",
@@ -26673,8 +26721,9 @@ async def internal_support_propose_set(request: Request) -> dict[str, Any]:
         raise HTTPException(
             status_code=403,
             detail=(
-                f"Setting '{key}' currently contains embedded URL credentials and "
-                "cannot be modified via Support Chat; edit it directly in Server Settings."
+                f"Setting '{key}' currently contains URL credentials, query parameters, "
+                "or fragments and cannot be modified via Support Chat; edit it directly "
+                "in Server Settings."
             ),
         )
 
@@ -26795,6 +26844,31 @@ async def internal_support_propose_reset(request: Request) -> dict[str, Any]:
         )
 
     live_raw_value = "" if live_row.get("value") is None else str(live_row.get("value"))
+    restored_value = settings_registry.settings_env_value(key) or live_row.get(
+        "default", ""
+    )
+    if support_chat_engine.has_url_secret_components(
+        key, live_raw_value
+    ) or support_chat_engine.has_url_secret_components(key, restored_value):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (URL secret components for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "credentialed_url"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Setting '{key}' involves URL credentials, query parameters, or "
+                "fragments and must be reset directly in Server Settings."
+            ),
+        )
     current_value = support_chat_engine._scrub_non_sensitive_value(key, live_raw_value)
     current_value_hash = support_chat_engine.snapshot_value_hash(live_raw_value)
     restart_required = bool(live_row.get("restart_required", False))

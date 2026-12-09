@@ -32,6 +32,7 @@ export function Layout() {
   }
 
   const loadSupportConfigRef = useRef<() => void>(() => {})
+  const supportConfigReqIdRef = useRef(0)
 
   useEffect(() => {
     if (!isAdmin) {
@@ -40,10 +41,11 @@ export function Layout() {
     }
     let cancelled = false
     const loadConfig = () => {
+      const reqId = ++supportConfigReqIdRef.current
       api
         .get<SupportChatConfig>('/api/admin/support-chat/config')
         .then(cfg => {
-          if (cancelled) return
+          if (cancelled || reqId !== supportConfigReqIdRef.current) return
           if (cfg && typeof cfg.enabled === 'boolean') {
             setSupportConfig(cfg)
             if (!cfg.enabled) setSupportOpen(false)
@@ -53,7 +55,7 @@ export function Layout() {
           }
         })
         .catch(() => {
-          if (cancelled) return
+          if (cancelled || reqId !== supportConfigReqIdRef.current) return
           setSupportConfig(null)
           setSupportOpen(false)
         })

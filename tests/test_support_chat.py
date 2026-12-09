@@ -828,32 +828,33 @@ def test_proposal_apply_reset_drift_cancel_cross_admin_and_csrf(
     )
     assert blocked_apply.status_code == 403
 
-    # 9. Credentialed URL proposals refused (400 on proposed userinfo, 403 on live userinfo) (#16)
-    cred_prop = client.post(
-        "/api/internal/support-chat/proposals/set",
-        headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
-        json={
-            "key": "jenkins_url",
-            "value": "https://user:pass@jenkins.example.com",  # pragma: allowlist secret
-            "reason": "test",
-        },
-    )
-    assert cred_prop.status_code == 400
+    # 9. URLs carrying userinfo, query strings, or fragments are refused on set AND reset (#5, #7)
+    for secret_url in (
+        "https://user:pass@jenkins.example.com",  # pragma: allowlist secret
+        "https://jenkins.example.com/view?token=secret123",  # pragma: allowlist secret
+        "https://jenkins.example.com/view#access_token=abc",  # pragma: allowlist secret
+    ):
+        cred_prop = client.post(
+            "/api/internal/support-chat/proposals/set",
+            headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
+            json={"key": "jenkins_url", "value": secret_url, "reason": "test"},
+        )
+        assert cred_prop.status_code == 400
 
-    # Preserves query strings on non-credentialed URLs & detects raw query drift (#16)
+    # Clean URL proposals succeed and apply verbatim
     url_prop = client.post(
         "/api/internal/support-chat/proposals/set",
         headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
         json={
             "key": "jenkins_url",
-            "value": "https://jenkins.example.com/view?tab=all",
-            "reason": "Keep query string",
+            "value": "https://jenkins.example.com/ci",
+            "reason": "Clean Jenkins URL",
         },
     )
     assert url_prop.status_code == 200, url_prop.text
     assert (
         url_prop.json()["proposal"]["proposed_value"]
-        == "https://jenkins.example.com/view?tab=all"
+        == "https://jenkins.example.com/ci"
     )
     url_applied = client.post(
         f"/api/admin/support-chat/proposals/{url_prop.json()['proposal']['id']}/apply",
@@ -861,31 +862,24 @@ def test_proposal_apply_reset_drift_cancel_cross_admin_and_csrf(
     )
     assert url_applied.status_code == 200
     clear_settings_cache()
-    assert get_settings().jenkins_url == "https://jenkins.example.com/view?tab=all"
+    assert get_settings().jenkins_url == "https://jenkins.example.com/ci"
 
-    # Raw-value drift when only URL query changes between proposal and apply -> 409 (#16)
-    url_prop2 = client.post(
-        "/api/internal/support-chat/proposals/set",
-        headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
-        json={
-            "key": "jenkins_url",
-            "value": "https://jenkins.example.com/view?tab=v2",
-            "reason": "Update query",
-        },
-    )
-    assert url_prop2.status_code == 200
+    # Reset proposal is ALSO refused (403) when live DB override contains URL credentials (#7)
     client.put(
         "/api/admin/settings",
         headers=_admin_headers(),
         json={
-            "settings": {"jenkins_url": "https://jenkins.example.com/view?tab=other"}
+            "settings": {
+                "jenkins_url": "https://u:p@jenkins.example.com/ci"  # pragma: allowlist secret
+            }
         },
     )
-    url_drift = client.post(
-        f"/api/admin/support-chat/proposals/{url_prop2.json()['proposal']['id']}/apply",
-        headers=_admin_headers(),
+    cred_reset = client.post(
+        "/api/internal/support-chat/proposals/reset",
+        headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
+        json={"key": "jenkins_url", "reason": "reset credentialed url"},
     )
-    assert url_drift.status_code == 409
+    assert cred_reset.status_code == 403
 
     # Verify audit trail recorded proposal create/apply/cancel actions
     audit_page = asyncio.run(storage.list_audit_events(limit=50))
@@ -1114,8 +1108,96 @@ def test_qodo_regression_guards_repo_root_query_params_crash_recovery_and_jira_p
             await db.commit()
 
     asyncio.run(_backdate_applying(stuck["id"]))
+
+    # #3 (r2): An actively applying proposal is NOT falsely treated as crashed
+    storage.mark_proposal_apply_active(stuck["id"])
+    try:
+        still_applying = asyncio.run(
+            storage.get_support_chat_proposal(stuck["id"], "admin")
+        )
+        assert still_applying is not None and still_applying["status"] == "applying"
+    finally:
+        storage.unmark_proposal_apply_active(stuck["id"])
+
+    # Once not active in-process, stale 'applying' recovers to 'pending'
     recovered = asyncio.run(storage.get_support_chat_proposal(stuck["id"], "admin"))
     assert recovered is not None and recovered["status"] == "pending"
+
+    # #3 (r2): finalize_support_chat_proposal NEVER overwrites a cancelled row
+    cancelled_row = asyncio.run(
+        storage.cancel_support_chat_proposal(stuck["id"], "admin")
+    )
+    assert cancelled_row is not None and cancelled_row["status"] == "cancelled"
+    assert (
+        asyncio.run(
+            storage.finalize_support_chat_proposal(stuck["id"], "admin", "applied")
+        )
+        is False
+    )
+    final_row = asyncio.run(storage.get_support_chat_proposal(stuck["id"], "admin"))
+    assert final_row is not None and final_row["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_support_chat_replays_history_and_streams_on_rebuilt_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "data" / "rootcoz.db")
+    (tmp_path / "data").mkdir(parents=True)
+    await storage.init_db()
+    cwd = support_chat.ensure_support_chat_cwd()
+
+    # 1. replay_history=True includes prior turns while still sending to session_id + on_delta (#1 r2)
+    captured: list[tuple[str, dict]] = []
+
+    async def fake_call_ai(prompt, **kwargs):
+        captured.append((prompt, kwargs))
+        if len(captured) == 1 and kwargs.get("session_id") == "sid-expired":
+            res = ai_client.AIResult(success=False, text="Session not found")
+            res.credential_source = "server"  # type: ignore[attr-defined]
+            res.record_usage = AsyncMock()  # type: ignore[method-assign]
+            return res
+        res = ai_client.AIResult(
+            success=True,
+            text="Recovered streamed reply",
+            session_id=kwargs.get("session_id") or "sid-rebuilt",
+        )
+        res.credential_source = "server"  # type: ignore[attr-defined]
+        res.record_usage = AsyncMock()  # type: ignore[method-assign]
+        return res
+
+    monkeypatch.setattr(chat_engine, "call_ai", fake_call_ai)
+    deltas: list[str] = []
+    history = [
+        {"role": "user", "content": "Earlier admin question"},
+        {"role": "assistant", "content": "Earlier assistant answer"},
+    ]
+
+    async def rebuild_fn() -> str | None:
+        return "sid-rebuilt-live"
+
+    ok, text, sid = await support_chat.support_chat_with_ai(
+        message="Follow-up question",
+        history=history,
+        ai_provider="anthropic",
+        ai_model="claude-sonnet-4",
+        cwd=cwd,
+        allow_writes=False,
+        session_id="sid-expired",
+        custom_tools=[],
+        on_delta=deltas.append,
+        replay_history=True,
+        rebuild_session_fn=rebuild_fn,
+    )
+    assert (ok, text, sid) == (True, "Recovered streamed reply", "sid-rebuilt-live")
+    assert len(captured) == 2
+    # First call replayed history on the existing session_id
+    assert "Earlier admin question" in captured[0][0]
+    assert captured[0][1]["session_id"] == "sid-expired"
+    # Lost-session retry used rebuilt session ID WITH on_delta streaming + history (#8 r2)
+    assert "Earlier admin question" in captured[1][0]
+    assert captured[1][1]["session_id"] == "sid-rebuilt-live"
+    assert captured[1][1]["on_delta"] is not None
 
 
 def test_docs_site_llms_artifacts_env_resolution_fallback_and_path_jail(

@@ -7,7 +7,7 @@ import base64
 import re
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -2084,6 +2084,8 @@ async def _chat_with_ai_impl(
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
     force_credential_source: bool = False,
+    replay_history: bool = False,
+    rebuild_session_fn: Callable[[], Awaitable[str | None]] | None = None,
 ) -> tuple[bool, str, str | None]:
     """Shared AI chat implementation used by both job and admin chat.
 
@@ -2101,7 +2103,13 @@ async def _chat_with_ai_impl(
     )
 
     if session_id:
-        prompt = message
+        # When a fresh replacement sidecar session was pre-created (e.g. after
+        # write-mode/model change or server restart), replay saved turns once so
+        # the model retains prior context while still streaming on session_id.
+        if replay_history and history:
+            prompt = build_chat_prompt("", history, message)
+        else:
+            prompt = message
     else:
         system_prompt = build_prompt_fn()
         prompt = build_chat_prompt(system_prompt, history, message)
@@ -2162,15 +2170,19 @@ async def _chat_with_ai_impl(
             ai_model=ai_model,
         )
         system_prompt = build_prompt_fn()
-        prompt = build_chat_prompt(system_prompt, history, message)
+        rebuilt_session_id: str | None = None
+        if rebuild_session_fn is not None:
+            rebuilt_session_id = await rebuild_session_fn()
+        if rebuilt_session_id:
+            prompt = build_chat_prompt("", history, message) if history else message
+        else:
+            prompt = build_chat_prompt(system_prompt, history, message)
         retry_kwargs: dict[str, Any] = {
             "ai_provider": ai_provider,
             "ai_model": ai_model,
             "cwd": str(repo_path) if repo_path else None,
             "ai_call_timeout": ai_call_timeout,
-            "session_id": None,
-            # The rebuilt session is created inside this call, so there is no feed id
-            # to subscribe to yet: this retry never streams (`on_delta` is not passed).
+            "session_id": rebuilt_session_id,
         }
         if pinned_credential_source is not None:
             retry_kwargs["pinned_credential_source"] = pinned_credential_source
@@ -2178,10 +2190,13 @@ async def _chat_with_ai_impl(
             retry_kwargs["force_credential_source"] = True
         if custom_tools:
             retry_kwargs["custom_tools"] = custom_tools
-        if builtin_tools is not None:
-            retry_kwargs["tools"] = list(builtin_tools)
-        elif restrict_tools:
-            retry_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
+        if rebuilt_session_id and on_delta is not None:
+            retry_kwargs["on_delta"] = on_delta
+        if not rebuilt_session_id:
+            if builtin_tools is not None:
+                retry_kwargs["tools"] = list(builtin_tools)
+            elif restrict_tools:
+                retry_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
         result = await call_ai(prompt, accept_turn=_chat_turn_usable, **retry_kwargs)
 
     await result.record_usage(
