@@ -2617,20 +2617,22 @@ async def test_removal_mid_capture_leaves_no_orphan_rows(client, monkeypatch):
 
 
 async def test_refresh_never_binds_capture_to_missing_credential(client, monkeypatch):
-    """A provider removed before the generation read 404s instead (r3).
+    """A provider removed before the locked key+generation read 404s instead (r3).
 
     A None generation must never become an unbound capture — that write
     would re-insert the rows the removal just deleted.
     """
     _add_google_provider(client, monkeypatch, [{"id": "gemini-2.5-pro"}])
-    real_generation = storage.get_server_credential_generation
+    real_read = storage.get_server_ai_credential_with_generation
 
     async def remove_then_read(provider):
-        # The removal lands between the key read and the generation read.
+        # The removal lands right before the locked atomic key+generation read.
         await storage.delete_server_ai_provider(provider)
-        return await real_generation(provider)
+        return await real_read(provider)
 
-    monkeypatch.setattr(storage, "get_server_credential_generation", remove_then_read)
+    monkeypatch.setattr(
+        storage, "get_server_ai_credential_with_generation", remove_then_read
+    )
     refreshed = client.post(
         "/api/admin/server-providers/google/refresh-models",
         headers=_admin_headers(),

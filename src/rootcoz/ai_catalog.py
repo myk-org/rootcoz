@@ -181,27 +181,19 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
 
     friendly_catalog = ai_client.build_friendly_catalog(catalog)
     # Pi resolves any model already in its runtime catalog before checking
-    # key-scoped listing limits. Key runtime IDs by exact provider spelling so
-    # case-distinct providers (e.g. `Foo` vs `foo`) never satisfy each other's
+    # key-scoped listing limits. Match runtime IDs by exact provider spelling
+    # only so a differently cased sibling can never satisfy another provider's
     # session-support check.
     runtime_ids_by_provider: dict[str, set[str]] = {
         prov: {entry["id"] for entry in entries if entry.get("id")}
         for prov, entries in friendly_catalog.items()
     }
-    runtime_spellings_by_lower: dict[str, list[str]] = {}
-    for prov in friendly_catalog:
-        runtime_spellings_by_lower.setdefault(prov.lower(), []).append(prov)
 
     def _declared_for_provider(provider: str) -> dict[str, set[str]]:
         allowed = declared_session_models.get(provider.lower())
         if allowed is None:
             return declared_session_models
         exact_ids = runtime_ids_by_provider.get(provider)
-        if exact_ids is None:
-            matches = runtime_spellings_by_lower.get(provider.lower(), [])
-            exact_ids = (
-                runtime_ids_by_provider[matches[0]] if len(matches) == 1 else set()
-            )
         if not exact_ids:
             return declared_session_models
         return {provider.lower(): allowed | exact_ids}
@@ -327,6 +319,9 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
             if not listing:
                 pairs.setdefault((provider, ""), {})  # Preserve manual-only provider.
             usable: set[tuple[str, str]] = set()
+            declared_for_prov = (
+                _declared_for_provider(provider) if listing else declared_session_models
+            )
             for entry in entries:
                 pair = (provider, entry["id"])
                 unusable = not ai_client._listing_entry_usable(entry)
@@ -358,7 +353,7 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                     ai_client._mark_session_support(
                         provider,
                         entry,
-                        _declared_for_provider(provider),
+                        declared_for_prov,
                         mark_on=target,
                     )
                 usable.add(pair)

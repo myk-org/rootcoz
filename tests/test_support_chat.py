@@ -1751,14 +1751,13 @@ def test_support_chat_settings_reset_and_import_invariants(
         assert "support_chat_provider" not in db_vals
         assert "support_chat_model" not in db_vals
         audit_page = asyncio.run(storage.list_audit_events(limit=50))
-        reset_events = [
-            row
+        reset_events = {
+            row["target_id"]: row
             for row in audit_page["events"]
             if row["action"] == "settings.reset"
-            and row["target_id"] == "support_chat_provider"
-        ]
-        assert reset_events
-        assert reset_events[0]["details"]["keys"] == [
+        }
+        assert {"support_chat_provider", "support_chat_model"} <= set(reset_events)
+        assert reset_events["support_chat_provider"]["details"]["keys"] == [
             "support_chat_provider",
             "support_chat_model",
         ]

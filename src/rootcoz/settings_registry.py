@@ -2514,6 +2514,7 @@ async def reset_setting(
     *,
     hooks: SettingsRuntimeHooks | None = None,
     on_tag_facet_changes: TagFacetAuditCallback | None = None,
+    hold_lock: bool = True,
 ) -> ResetSettingResult:
     """Remove a DB setting override so the env/default value governs again."""
     active_hooks = hooks or default_runtime_hooks()
@@ -2596,7 +2597,14 @@ async def reset_setting(
         active_hooks.broadcast_change()
         return content, deleted_keys
 
-    async with settings_mutation_lock():
+    if hold_lock:
+        async with settings_mutation_lock():
+            (content, deleted_keys), facet_changes = await _run_with_tag_facets_lock(
+                key == "tag_facets",
+                _run,
+                on_tag_facet_changes=on_tag_facet_changes,
+            )
+    else:
         (content, deleted_keys), facet_changes = await _run_with_tag_facets_lock(
             key == "tag_facets",
             _run,
