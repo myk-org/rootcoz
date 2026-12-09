@@ -1029,6 +1029,37 @@ class Settings(BaseSettings):
         ),
     )
 
+    # Admin-only Support Chat drawer (#752) — docs/source Q&A, diagnostics,
+    # and opt-in setting proposals with explicit Apply/Cancel confirmation.
+    enable_support_chat: bool = Field(
+        default=False,
+        description=(
+            "Enable the admin-only Support Chat drawer for RootCoz documentation, "
+            "configuration diagnostics, and guided setting proposals."
+        ),
+    )
+    support_chat_provider: str = Field(
+        default="",
+        description=(
+            "AI provider used by Support Chat (uses server credentials only; "
+            "never falls back to AI_PROVIDER)."
+        ),
+    )
+    support_chat_model: str = Field(
+        default="",
+        description=(
+            "AI model used by Support Chat (paired with SUPPORT_CHAT_PROVIDER; "
+            "never falls back to AI_MODEL)."
+        ),
+    )
+    support_chat_allow_writes: bool = Field(
+        default=False,
+        description=(
+            "Allow Support Chat to propose server setting changes and resets "
+            "for explicit admin Apply/Cancel confirmation."
+        ),
+    )
+
     # first-party SSO (issue #197). A provider is offered only when both its id
     # and its secret are set; PUBLIC_BASE_URL is required to build the callback,
     # because the redirect must never be derived from request headers.
@@ -1862,6 +1893,8 @@ class Settings(BaseSettings):
             "admin_wait_approve_msg",
             "ai_provider",
             "ai_model",
+            "support_chat_provider",
+            "support_chat_model",
             "prow_url",
             "gcs_bucket",
             "jira_cloud_url",
@@ -1879,6 +1912,12 @@ class Settings(BaseSettings):
         if self.ai_provider:
             object.__setattr__(
                 self, "ai_provider", normalize_provider(self.ai_provider)
+            )
+        if self.support_chat_provider:
+            object.__setattr__(
+                self,
+                "support_chat_provider",
+                normalize_provider(self.support_chat_provider),
             )
         # Strip whitespace from secret fields; blank becomes None
         for field_name in (

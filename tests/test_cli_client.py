@@ -4830,3 +4830,67 @@ class TestRootCozClientTagFacets:
             )
         with pytest.raises(ValueError, match="build_number must be at most"):
             client.analyze_file("<testsuite/>", build_number=2**53)
+
+
+class TestRootCozClientSupportChat:
+    def test_support_chat_client_endpoints(self):
+        calls: list[tuple[str, str, dict[str, str], bytes]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(
+                (
+                    request.method,
+                    request.url.path,
+                    dict(request.headers),
+                    request.content,
+                )
+            )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/admin/support-chat"
+            ):
+                return httpx.Response(
+                    200,
+                    json={
+                        "messages": [],
+                        "proposals": [],
+                        "active_session_version": "ver-1",
+                        "processing": False,
+                        "config": {"enabled": True, "configured": True},
+                    },
+                )
+            if (
+                request.method == "POST"
+                and request.url.path == "/api/admin/support-chat"
+            ):
+                return httpx.Response(
+                    202,
+                    json={"user_message": {"id": 1}, "assistant_message_id": 2},
+                )
+            return httpx.Response(200, json={"ok": True})
+
+        client = _make_client(handler)
+        client.get_support_chat_config()
+        client.init_support_chat()
+        client.get_support_chat_history(limit=50, offset=10)
+        client.send_support_chat_message("hello")
+        client.abort_support_chat()
+        client.clear_support_chat()
+        client.list_support_chat_proposals(session_version="ver-1")
+        client.apply_support_chat_proposal("prop-1")
+        client.cancel_support_chat_proposal("prop-1")
+
+        methods_paths = [(m, p) for m, p, _, _ in calls]
+        assert methods_paths == [
+            ("GET", "/api/admin/support-chat/config"),
+            ("POST", "/api/admin/support-chat/init"),
+            ("GET", "/api/admin/support-chat"),
+            ("POST", "/api/admin/support-chat"),
+            ("POST", "/api/admin/support-chat/abort"),
+            ("GET", "/api/admin/support-chat"),
+            ("DELETE", "/api/admin/support-chat"),
+            ("GET", "/api/admin/support-chat/proposals"),
+            ("POST", "/api/admin/support-chat/proposals/prop-1/apply"),
+            ("POST", "/api/admin/support-chat/proposals/prop-1/cancel"),
+        ]
+        assert calls[6][2].get("if-match") == "ver-1"

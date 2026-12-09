@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { api } from '@/lib/api'
+import { SETTINGS_CHANGED_EVENT } from '@/lib/supportChat'
 import { Layout } from '../Layout'
 
 // Mock useAuth to control role/admin state
@@ -36,6 +39,14 @@ vi.mock('../UserBadge', () => ({
   UserBadge: () => <div data-testid="user-badge">UserBadge</div>,
 }))
 
+vi.mock('@/components/shared/SupportChatDrawer', () => ({
+  SupportChatDrawer: ({ onClose }: { onClose: () => void }) => (
+    <aside data-testid="support-chat-drawer">
+      <button type="button" onClick={onClose}>Close Drawer</button>
+    </aside>
+  ),
+}))
+
 // Mock useSSE — no-op in tests (SSEProvider not mounted)
 vi.mock('@/lib/useSSE', () => ({
   useSSE: vi.fn(),
@@ -49,6 +60,8 @@ beforeEach(() => {
   mockAuth.authenticated = true
   mockAuth.loading = false
   mockUseSSE.mockClear()
+  vi.mocked(api.get).mockReset()
+  vi.mocked(api.get).mockResolvedValue({})
 })
 
 function renderLayout(pathname = '/') {
@@ -171,5 +184,90 @@ describe('Layout', () => {
 
     expect(screen.queryByTestId('new-analysis-page')).toBeNull()
     expect(screen.getByText('Dashboard Content')).toBeDefined()
+  })
+
+  it('does not fetch support-chat config or show Support button for non-admins', () => {
+    mockAuth.isAdmin = false
+    renderLayout()
+    expect(api.get).not.toHaveBeenCalledWith('/api/admin/support-chat/config')
+    expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+  })
+
+  it('shows Support button for admins when enabled, keeps drawer closed by default, persists across navigation, and closes when disabled', async () => {
+    mockAuth.isAdmin = true
+    const user = userEvent.setup()
+    let enabled = true
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '/api/admin/support-chat/config') {
+        return {
+          enabled,
+          allow_writes: false,
+          provider: 'claude',
+          model: 'sonnet',
+          configured: true,
+        }
+      }
+      return {}
+    })
+
+    renderLayout('/')
+
+    // Toggle appears, drawer starts closed
+    const toggle = await screen.findByTestId('support-chat-toggle')
+    expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
+
+    // Clicking toggle opens drawer
+    await user.click(toggle)
+    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+
+    // Navigating across routes via sidebar keeps drawer mounted & open
+    await user.click(screen.getByText('History'))
+    expect(await screen.findByText('History Content')).toBeInTheDocument()
+    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+
+    // Disabling support chat via SETTINGS_CHANGED_EVENT auto-closes drawer & hides button
+    enabled = false
+    act(() => {
+      window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT))
+    })
+    await waitFor(() => {
+      expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
+      expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+    })
+
+    // Re-enabling support chat via server 'settings' SSE topic refreshes config live (#17)
+    const settingsCall = mockUseSSE.mock.calls.find(([topic]) => topic === 'settings')
+    expect(settingsCall).toBeDefined()
+    const settingsEvents = settingsCall![1] as Record<string, () => void>
+    enabled = true
+    act(() => {
+      settingsEvents['settings-changed']?.()
+    })
+    expect(await screen.findByTestId('support-chat-toggle')).toBeInTheDocument()
+
+    // Out-of-order config response from an older request must NOT clobber a newer response (#4 r2)
+    let resolveSlow!: (v: unknown) => void
+    let resolveFast!: (v: unknown) => void
+    let callNum = 0
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === '/api/admin/support-chat/config') {
+        callNum += 1
+        if (callNum === 1) return new Promise(r => { resolveSlow = r })
+        return new Promise(r => { resolveFast = r })
+      }
+      return Promise.resolve({})
+    })
+    act(() => {
+      settingsEvents['settings-changed']?.()
+      window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT))
+    })
+    await act(async () => {
+      resolveFast({ enabled: true, allow_writes: true, provider: 'claude', model: 'sonnet', configured: true })
+    })
+    await act(async () => {
+      // Stale older response says enabled: false — must be ignored!
+      resolveSlow({ enabled: false, allow_writes: false, provider: '', model: '', configured: false })
+    })
+    expect(screen.getByTestId('support-chat-toggle')).toBeInTheDocument()
   })
 })

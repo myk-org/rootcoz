@@ -386,6 +386,7 @@ async def resolve_ai_selection(
     model: str,
     *,
     username: str | None = None,
+    preferred_source: CredentialSource | None = None,
 ) -> ResolvedAiSelection:
     """Validate an exact pair (or unambiguous legacy route) and return its source."""
     provider = ai_client.normalize_provider(provider)
@@ -404,7 +405,12 @@ async def resolve_ai_selection(
             if entry["id"] == model and (
                 entry["verified"] or "server" in entry["credential_sources"]
             ):
-                source = cast(CredentialSource, entry["credential_sources"][0])
+                if preferred_source == "server":
+                    if "server" not in entry["credential_sources"]:
+                        continue
+                    source: CredentialSource = "server"
+                else:
+                    source = cast(CredentialSource, entry["credential_sources"][0])
                 if unavailable and source != "server":
                     continue
                 if source == "server":
@@ -421,37 +427,38 @@ async def resolve_ai_selection(
                     model=model,
                     credential_source=source,
                 )
-        if rejected_key:
-            raise ai_client.RejectedUserKeyError(
-                f"Your stored key for provider '{provider}' was rejected by the"
-                f" provider and the server pool does not serve {provider}/{model}:"
-                " update or remove the key, then retry"
-            )
-        if unavailable:
-            raise ValueError(
-                "Key-scoped model discovery unavailable; retry or select server credentials"
-            )
-        if provider in status and status[provider]["modelListingSupported"]:
-            raise ValueError(
-                f"Unknown Pi-sidecar provider/model pair: {provider}/{model}"
-            )
-        # Manual IDs require an affirmative no-listing response for this key.
-        if (
-            model
-            and provider in status
-            and not status[provider]["modelListingSupported"]
-        ):
-            logger.debug(
-                "Resolved manual-only AI selection user=%s provider=%s model=%s source=user",
-                effective_user,
-                provider,
-                model,
-            )
-            return ResolvedAiSelection(
-                provider=provider,
-                model=model,
-                credential_source="user",
-            )
+        if preferred_source != "server":
+            if rejected_key:
+                raise ai_client.RejectedUserKeyError(
+                    f"Your stored key for provider '{provider}' was rejected by the"
+                    f" provider and the server pool does not serve {provider}/{model}:"
+                    " update or remove the key, then retry"
+                )
+            if unavailable:
+                raise ValueError(
+                    "Key-scoped model discovery unavailable; retry or select server credentials"
+                )
+            if provider in status and status[provider]["modelListingSupported"]:
+                raise ValueError(
+                    f"Unknown Pi-sidecar provider/model pair: {provider}/{model}"
+                )
+            # Manual IDs require an affirmative no-listing response for this key.
+            if (
+                model
+                and provider in status
+                and not status[provider]["modelListingSupported"]
+            ):
+                logger.debug(
+                    "Resolved manual-only AI selection user=%s provider=%s model=%s source=user",
+                    effective_user,
+                    provider,
+                    model,
+                )
+                return ResolvedAiSelection(
+                    provider=provider,
+                    model=model,
+                    credential_source="user",
+                )
         # scoped catalog withdrew this pair's server source — the administrator
         # deactivated the provider or deselected the model — so say why.
         friendly_catalog = ai_client.build_friendly_catalog(

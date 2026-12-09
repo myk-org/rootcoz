@@ -68,6 +68,14 @@ ALLOW_LIST_EXEMPT_ROUTES = {
     # the authoritative ALLOWED_USERS check runs in `_sso_finish_link` via
     # `_sso_link_allow_list_refused` when the callback writes the link.
     ("POST", "/api/auth/sso/{provider}/login"),
+    # Internal Support Chat tool routes (#752): authenticate exclusively via the
+    # ephemeral per-turn X-Rootcoz-Support-Token and enforce live admin status
+    # via `_require_support_tool_context` -> `_ai_admin_role_current` (admins
+    # always bypass ALLOWED_USERS, matching `_require_admin` routes).
+    ("POST", "/api/internal/support-chat/models/refresh"),
+    ("POST", "/api/internal/support-chat/test/{integration}"),
+    ("POST", "/api/internal/support-chat/proposals/set"),
+    ("POST", "/api/internal/support-chat/proposals/reset"),
 }
 
 MUTATING_METHODS = {"post", "put", "delete", "patch"}

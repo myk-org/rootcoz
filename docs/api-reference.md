@@ -444,8 +444,28 @@ On both `/api/dashboard/filtered` (`label=...`) and `/api/reports/*` (`tags=...`
 | GET | `/api/admin/chat/stream` | Admin chat SSE: new messages **and the answer as it is written** (`chat-delta` frames) |
 | POST | `/api/admin-chat/artifacts` | Save a generated HTML report artifact (strips active HTML and external resource tags and injects a strict `<meta http-equiv="Content-Security-Policy">` tag) |
 | GET | `/api/admin-chat/artifacts/{artifact_id}` | Download that artifact (`Content-Disposition: attachment`, `Content-Security-Policy`, and `X-Content-Type-Options: nosniff`) |
+| GET | `/api/admin/support-chat/config` | Support Chat availability: `enabled`, the configured provider and model, and `allow_writes` |
+| POST | `/api/admin/support-chat/init` | Start (or re-initialize) your Support Chat session; a change of provider, model, or write mode since the previous session re-initializes it cleanly |
+| GET | `/api/admin/support-chat` | Your Support Chat history |
+| POST | `/api/admin/support-chat` | Send a message; returns `202`, the reply arrives on the stream. `403` when the chat is disabled or for non-admins, `400` when provider/model is unset |
+| POST | `/api/admin/support-chat/abort` | Stop your in-flight Support Chat turn |
+| DELETE | `/api/admin/support-chat` | Clear your Support Chat history; requires an `If-Match` header |
+| GET | `/api/admin/support-chat/stream` | Support Chat SSE: messages and `chat-delta` frames as the reply is written (also multiplexed on `/api/stream?topics=support-chat`) |
+| GET | `/api/admin/support-chat/proposals` | Your setting proposals with status and expiry |
+| POST | `/api/admin/support-chat/proposals/{proposal_id}/apply` | Apply one proposal; `409` when the stored snapshot is stale, `404` for an unknown or cross-admin id |
+| POST | `/api/admin/support-chat/proposals/{proposal_id}/cancel` | Cancel one proposal |
 
 See [Configuration Reference](configuration-reference.html) for the full environment variable surface behind these admin settings.
+
+#### Support Chat (admin-only)
+
+Every `/api/admin/support-chat/*` route requires `admin` and answers `403` otherwise; init/send/apply also answer `403` when `enable_support_chat` is off and `400` when `support_chat_provider` / `support_chat_model` is unset. History and proposals are scoped to the calling admin. State-mutating routes enforce same-origin when the request authenticates through ambient credentials (cookie or proxy headers), so browser calls are CSRF-safe while Bearer CLI calls pass.
+
+`POST /api/admin/support-chat` returns `202` and the reply streams on `GET /api/admin/support-chat/stream`. `DELETE /api/admin/support-chat` requires an `If-Match` header and clears the history together with its pending proposals.
+
+`POST /api/admin/support-chat/proposals/{proposal_id}/apply` never trusts the proposal alone. It atomically claims the row, compares both the stored `current_value` and `current_source` against the live setting (a mismatch is `409`, and the card reverts to pending), re-checks the admin role, `enable_support_chat`, and `support_chat_allow_writes`, and re-runs the blocked-settings deny-list (sensitive, server-only, and derived settings, the whole Auth & Security category, the four Support Chat governance keys, and `additional_repos`) before applying through the ordinary settings update path. An unknown or cross-admin `proposal_id` is `404`. Both apply and cancel write an audit row.
+
+The internal per-turn tool routes under `/api/internal/support-chat/*` are not part of the public API: they are absent from the OpenAPI schema, authenticate only through a short-lived per-turn token, and intentionally have no CLI counterpart. The public routes above all do — see `rootcoz admin support-chat` in [CLI Command Reference](cli-reference.html).
 
 #### Account state
 

@@ -2641,6 +2641,72 @@ class RootCozClient:
             raise RootCozError(status_code=response.status_code, detail=detail)
         return response.content
 
+    # -- Admin Support Chat (#752) ----------------------------------------
+
+    def get_support_chat_config(self) -> dict[str, Any]:
+        """Get Support Chat configuration. GET /api/admin/support-chat/config"""
+        return self._request("GET", "/api/admin/support-chat/config")
+
+    def init_support_chat(self) -> dict[str, Any]:
+        """Initialize Support Chat session. POST /api/admin/support-chat/init"""
+        return self._request("POST", "/api/admin/support-chat/init")
+
+    def get_support_chat_history(
+        self, limit: int = 200, offset: int = 0
+    ) -> dict[str, Any]:
+        """Get Support Chat history and proposals. GET /api/admin/support-chat"""
+        params: dict[str, Any] = {"limit": limit}
+        if offset:
+            params["offset"] = offset
+        return self._request("GET", "/api/admin/support-chat", params=params)
+
+    def send_support_chat_message(self, message: str) -> dict[str, Any]:
+        """Queue a Support Chat message. POST /api/admin/support-chat"""
+        return self._request(
+            "POST",
+            "/api/admin/support-chat",
+            json={"message": message},
+            accept_statuses=(202,),
+        )
+
+    def abort_support_chat(self) -> dict[str, Any]:
+        """Abort the active Support Chat turn. POST /api/admin/support-chat/abort"""
+        return self._request("POST", "/api/admin/support-chat/abort")
+
+    def clear_support_chat(self) -> dict[str, Any]:
+        """Conditionally clear Support Chat history and proposals."""
+        version = self.get_support_chat_history()["active_session_version"]
+        return self._request(
+            "DELETE",
+            "/api/admin/support-chat",
+            headers={"If-Match": version},
+        )
+
+    def list_support_chat_proposals(self, session_version: str = "") -> dict[str, Any]:
+        """List Support Chat proposals. GET /api/admin/support-chat/proposals"""
+        params: dict[str, Any] = {}
+        if session_version:
+            params["session_version"] = session_version
+        return self._request(
+            "GET",
+            "/api/admin/support-chat/proposals",
+            params=params or None,
+        )
+
+    def apply_support_chat_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Apply a pending Support Chat proposal. POST /api/admin/support-chat/proposals/{id}/apply"""
+        return self._request(
+            "POST",
+            f"/api/admin/support-chat/proposals/{proposal_id}/apply",
+        )
+
+    def cancel_support_chat_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Cancel a pending Support Chat proposal. POST /api/admin/support-chat/proposals/{id}/cancel"""
+        return self._request(
+            "POST",
+            f"/api/admin/support-chat/proposals/{proposal_id}/cancel",
+        )
+
     # -- Reports ----------------------------------------------------------
 
     def _build_report_params(
