@@ -1701,7 +1701,7 @@ def test_support_chat_settings_pairing_invariant_on_put_delete_and_import(
                     "support_chat_model": "",
                 },
             },
-            422,
+            400,
         ),
         (
             "POST",
@@ -1710,19 +1710,20 @@ def test_support_chat_settings_pairing_invariant_on_put_delete_and_import(
                 "version": settings_registry.SETTINGS_EXPORT_VERSION,
                 "settings": {"support_chat_provider": ""},
             },
-            422,
+            400,
         ),
     ],
     ids=[
         "reset-provider-while-active-refused",
         "reset-model-while-active-refused",
         "reset-enable-flag-allowed",
-        "import-enabled-without-pair-refused",
-        "import-half-cleared-pair-refused",
+        "import-enabled-without-pair-refused-400",
+        "import-half-cleared-pair-refused-400",
     ],
 )
 def test_support_chat_settings_reset_and_import_invariants(
     client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
     method: str,
     path: str,
     body: dict[str, object] | None,
@@ -1734,3 +1735,24 @@ def test_support_chat_settings_reset_and_import_invariants(
     kwargs = {"json": body} if body is not None else {}
     resp = client.request(method, path, headers=_admin_headers(), **kwargs)
     assert resp.status_code == expected_status, resp.text
+
+    # When disabled, resetting either provider or model clears both DB overrides atomically
+    if path == "/api/admin/settings/enable_support_chat":
+        reset_pair = client.delete(
+            "/api/admin/settings/support_chat_provider", headers=_admin_headers()
+        )
+        assert reset_pair.status_code == 200, reset_pair.text
+        db_vals = asyncio.run(storage.get_server_settings())
+        assert "support_chat_provider" not in db_vals
+        assert "support_chat_model" not in db_vals
+
+        # Legacy half-configured env setup can always be turned OFF via PUT
+        monkeypatch.setenv("ENABLE_SUPPORT_CHAT", "true")
+        monkeypatch.setenv("SUPPORT_CHAT_PROVIDER", "anthropic")
+        clear_settings_cache()
+        turn_off = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={"settings": {"enable_support_chat": "false"}},
+        )
+        assert turn_off.status_code == 200, turn_off.text

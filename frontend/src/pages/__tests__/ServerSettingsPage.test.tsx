@@ -4500,8 +4500,12 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       expect(shown('support_chat_model')).toBe(true)
       expect(within(enableRow).getByRole('status')).toHaveTextContent(/Select a provider and model/i)
 
-      // Pick server provider ("Claude"); user-only provider ("useronly") is excluded
+      // Provider row refresh button is enabled even before any provider is chosen
       const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
+      await user.click(within(providerRow).getByRole('button', { name: 'Refresh Support Chat providers' }))
+      await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/ai-models/refresh'))
+
+      // Pick server provider ("Claude"); user-only provider ("useronly") is excluded
       await user.click(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' }))
       expect(screen.queryByRole('option', { name: /useronly/i })).not.toBeInTheDocument()
       await user.click(screen.getByRole('option', { name: 'Claude' }))
@@ -4510,9 +4514,16 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       await user.click(within(providerRow).getByRole('button', { name: 'Save' }))
       expect(put).not.toHaveBeenCalled()
 
-      // Select model in real ModelCombobox (user-only-opus excluded), then Save persists atomically
+      // Typing a user-only model manually is also rejected before any PUT
       const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
       const comboInput = within(modelRow).getByRole('combobox')
+      await user.type(comboInput, 'user-only-opus')
+      await user.click(within(modelRow).getByRole('button', { name: 'Save' }))
+      expect(put).not.toHaveBeenCalled()
+      expect(screen.getByText(/not available with server credentials/i)).toBeInTheDocument()
+
+      // Select valid server model in real ModelCombobox (user-only-opus excluded), then Save persists atomically
+      await user.clear(comboInput)
       await user.click(comboInput)
       expect(screen.queryByRole('option', { name: /user-only-opus/ })).not.toBeInTheDocument()
       fireEvent.mouseDown(screen.getByRole('option', { name: /sonnet/ }))
@@ -4530,14 +4541,19 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       expect(emittedEvents).toHaveLength(1)
 
       // Shared refresh button triggers POST /api/admin/ai-models/refresh
+      post.mockClear()
       await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
       await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
       await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/ai-models/refresh'))
 
-      // Switching support_chat_provider clears model draft & refuses Save without new model
+      // Switching support_chat_provider clears model draft; canceling + reopening model editor
+      // must NOT re-seed the old provider's saved model ("sonnet")
       await user.click(within(providerRow).getByRole('button', { name: 'Configure provider' }))
       await user.click(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' }))
       await user.click(screen.getByRole('option', { name: 'OpenAI' }))
+      await user.click(within(modelRow).getByRole('button', { name: 'Cancel' }))
+      await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
+      expect(within(modelRow).getByRole('combobox')).toHaveValue('')
       const putsBefore = put.mock.calls.length
       await user.click(within(providerRow).getByRole('button', { name: 'Save' }))
       expect(put).toHaveBeenCalledTimes(putsBefore)
@@ -4707,8 +4723,8 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
         visible_when: { key: 'enable_support_chat', in: ['true'] },
       }),
     ]
-    let resolveSave!: () => void
-    put.mockImplementationOnce(() => new Promise<void>((r) => { resolveSave = r }) as never)
+    let rejectSave!: (err: Error) => void
+    put.mockImplementationOnce(() => new Promise<void>((_, rej) => { rejectSave = rej }) as never)
     post.mockRejectedValueOnce(new Error('sidecar down'))
     get.mockImplementation(async (path: string) => {
       if (path === '/api/admin/settings') return settings as never
@@ -4721,19 +4737,24 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
     expect(within(providerRow).getByText('constructor')).toBeInTheDocument()
 
-    // Start saving support_chat_model while triggering a failing refresh -> Save must stay disabled!
+    // Start saving support_chat_model while triggering a failing refresh -> Save & Cancel stay locked,
+    // and the refresh failure renders independently without overwriting a save error!
     const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
     await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
     const saveBtn = within(modelRow).getByRole('button', { name: 'Save' })
+    const cancelBtn = within(modelRow).getByRole('button', { name: 'Cancel' })
     await user.click(saveBtn)
     expect(saveBtn).toBeDisabled()
+    expect(cancelBtn).toBeDisabled()
 
     await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
     await waitFor(() => expect(screen.getByText('Failed to refresh AI models')).toBeInTheDocument())
     expect(saveBtn).toBeDisabled()
 
     await act(async () => {
-      resolveSave()
+      rejectSave(new Error('write rejected'))
     })
+    await waitFor(() => expect(screen.getByText('Failed to save')).toBeInTheDocument())
+    expect(screen.getByText('Failed to refresh AI models')).toBeInTheDocument()
   })
 })

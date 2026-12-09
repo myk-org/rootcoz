@@ -256,6 +256,7 @@ interface PageState {
   editValue: string
   saving: boolean
   saveError: string | null
+  refreshError: string | null
   resettingKey: string | null
   revealedKeys: Set<string>
   revealedValues: Record<string, string>
@@ -279,6 +280,7 @@ type PageAction =
   | { type: 'SAVE_SUCCESS'; keepEditor?: boolean }
   | { type: 'SAVE_ERROR'; error: string }
   | { type: 'REFRESH_ERROR'; error: string }
+  | { type: 'CLEAR_REFRESH_ERROR' }
   | { type: 'RESET_START'; key: string }
   | { type: 'RESET_DONE' }
   | { type: 'REVEAL_VALUE'; key: string; value: string; generation: number }
@@ -324,7 +326,9 @@ function reducer(state: PageState, action: PageAction): PageState {
     case 'SAVE_ERROR':
       return { ...state, saving: false, saveError: action.error }
     case 'REFRESH_ERROR':
-      return { ...state, saveError: action.error }
+      return { ...state, refreshError: action.error }
+    case 'CLEAR_REFRESH_ERROR':
+      return { ...state, refreshError: null }
     case 'RESET_START':
       return { ...state, resettingKey: action.key }
     case 'RESET_DONE':
@@ -383,6 +387,7 @@ const initialState: PageState = {
   editValue: '',
   saving: false,
   saveError: null,
+  refreshError: null,
   resettingKey: null,
   revealedKeys: new Set(),
   revealedValues: {},
@@ -739,6 +744,7 @@ function usePairedAiSettingEditor({
   savedModel,
   extraSaveFields,
   requireCompletePair = false,
+  validateSelection,
   saveSettings,
   saveSettingValue,
   onValidationError,
@@ -751,6 +757,7 @@ function usePairedAiSettingEditor({
   savedModel: string
   extraSaveFields?: Record<string, string>
   requireCompletePair?: boolean
+  validateSelection?: (provider: string, model: string) => string | null
   saveSettings: (updates: Record<string, string>) => Promise<string | null>
   saveSettingValue: (key: string, value: string) => Promise<string | null>
   onValidationError: (message: string) => void
@@ -802,9 +809,10 @@ function usePairedAiSettingEditor({
   }, [savedProvider, savedModel, hasExtraFields, onCancelAll])
 
   const startModelEdit = useCallback((current: string) => {
-    setModelValue(current)
+    const providerChanged = providerEditing && providerValue.trim() !== savedProvider.trim()
+    setModelValue(providerChanged ? '' : current)
     setModelEditing(true)
-  }, [])
+  }, [providerEditing, providerValue, savedProvider])
 
   const cancelModelEdit = useCallback(() => {
     setModelEditing(false)
@@ -823,7 +831,13 @@ function usePairedAiSettingEditor({
     const needsAtomicPair =
       hasExtraFields ||
       providerChanged ||
-      (requireCompletePair && (!trimmedProvider || !trimmedModel))
+      (requireCompletePair && (
+        !trimmedProvider ||
+        !trimmedModel ||
+        !savedProvider.trim() ||
+        !savedModel.trim() ||
+        (modelEditing && trimmedModel !== savedModel.trim())
+      ))
 
     if (needsAtomicPair) {
       if (!trimmedProvider) {
@@ -835,6 +849,13 @@ function usePairedAiSettingEditor({
         setModelEditing(true)
         onValidationError('Select a model for the new provider before saving.')
         return
+      }
+      if (validateSelection) {
+        const selectionError = validateSelection(trimmedProvider, trimmedModel)
+        if (selectionError) {
+          onValidationError(selectionError)
+          return
+        }
       }
       const error = await saveSettings({
         ...extraSaveFields,
@@ -862,6 +883,7 @@ function usePairedAiSettingEditor({
     hasExtraFields,
     savedProvider,
     requireCompletePair,
+    validateSelection,
     extraSaveFields,
     providerKey,
     modelKey,
@@ -889,6 +911,13 @@ function usePairedAiSettingEditor({
         onValidationError('Select a model for the new provider before saving.')
         return
       }
+      if (validateSelection) {
+        const selectionError = validateSelection(providerDraft, trimmedModel)
+        if (selectionError) {
+          onValidationError(selectionError)
+          return
+        }
+      }
       const error = await saveSettings({
         ...extraSaveFields,
         [providerKey]: providerDraft,
@@ -913,6 +942,7 @@ function usePairedAiSettingEditor({
     savedProvider,
     hasExtraFields,
     requireCompletePair,
+    validateSelection,
     extraSaveFields,
     providerKey,
     modelKey,
@@ -988,6 +1018,7 @@ export function ServerSettingsPage() {
   const refreshCatalogModels = useCallback(async () => {
     const seq = ++catalogRefreshSeqRef.current
     setRefreshingCatalogModels(true)
+    dispatch({ type: 'CLEAR_REFRESH_ERROR' })
     try {
       await refreshAdminProviderCatalog()
     } catch (err) {
@@ -1266,6 +1297,32 @@ export function ServerSettingsPage() {
     setSupportChatEnabling(false)
   }, [])
 
+  const validateSupportChatSelection = useCallback(
+    (provider: string, model: string): string | null => {
+      if (!aiCatalogLoaded) return null
+      const options = visibleModels(
+        aiProviders,
+        provider,
+        true,
+        aiProviderStatus,
+        canUseServerModels,
+        canUseFreeProviders,
+      )
+      const match = options.find((opt) => opt.id === model)
+      if (!match) {
+        return 'Selected model is not available with server credentials for this provider.'
+      }
+      if (match.session_supported === false) {
+        return (
+          match.session_unsupported_reason ||
+          'Selected model is not supported for Support Chat sessions.'
+        )
+      }
+      return null
+    },
+    [aiCatalogLoaded, aiProviders, aiProviderStatus, canUseServerModels, canUseFreeProviders],
+  )
+
   const supportChatEditor = usePairedAiSettingEditor({
     providerKey: 'support_chat_provider',
     modelKey: 'support_chat_model',
@@ -1273,6 +1330,7 @@ export function ServerSettingsPage() {
     savedModel: savedSupportChatModel,
     extraSaveFields: supportChatExtraSaveFields,
     requireCompletePair: true,
+    validateSelection: validateSupportChatSelection,
     saveSettings,
     saveSettingValue,
     onValidationError: reportPairValidationError,
@@ -1299,6 +1357,10 @@ export function ServerSettingsPage() {
       if (key === 'peer_ai_configs') clearPeerDraft()
       if (key === 'additional_repos') setReposDraft(null)
       if (key === 'tag_facets') setTagFacetsDraft(null)
+      if (key === 'enable_support_chat') {
+        setSupportChatEnabling(false)
+        supportChatEditor.resetDrafts()
+      }
       if (key === 'support_chat_provider' || key === 'support_chat_model') {
         supportChatEditor.resetDrafts()
       }
@@ -1319,14 +1381,16 @@ export function ServerSettingsPage() {
   }
 
   const cancelSupportChatEnable = useCallback(() => {
+    if (state.saving) return
     setSupportChatEnabling(false)
     supportChatEditor.resetDrafts()
-  }, [supportChatEditor])
+  }, [state.saving, supportChatEditor])
 
   // ---- Boolean toggle (save immediately, except enabling Support Chat without a pair) ----
   // keepEditor for the lockout switch: the threshold editor it is about to
   // disable must keep the number the admin already typed (E2E-F34).
   async function handleBooleanToggle(key: string, currentValue: string) {
+    if (state.saving) return
     if (key === 'enable_support_chat') {
       if (supportChatEnabling) {
         cancelSupportChatEnable()
@@ -1850,6 +1914,9 @@ export function ServerSettingsPage() {
             showCredentialSources={!isSupport}
             forceServer={isSupport}
             ariaLabel={isSupport ? 'Support Chat provider' : 'AI provider'}
+            refreshing={refreshingCatalogModels}
+            onRefresh={refreshCatalogModels}
+            refreshAriaLabel={isSupport ? 'Refresh Support Chat providers' : 'Refresh AI providers'}
             notConfiguredLabel={
               isSupport ? 'Not configured' : 'Not configured (uses AI_PROVIDER env var)'
             }
@@ -2232,7 +2299,7 @@ export function ServerSettingsPage() {
           <div role="status" className="flex items-center gap-2 pb-2 text-xs text-signal-amber">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>Select a provider and model below and click Save to enable Support Chat.</span>
-            <Button size="sm" variant="ghost" onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
+            <Button size="sm" variant="ghost" disabled={state.saving} onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
               Cancel
             </Button>
           </div>
@@ -2556,6 +2623,9 @@ export function ServerSettingsPage() {
         {state.saveError && (
           <p role="alert" className="text-center text-signal-red text-sm py-2">{state.saveError}</p>
         )}
+        {state.refreshError && (
+          <p role="alert" className="text-center text-signal-red text-sm py-2">{state.refreshError}</p>
+        )}
 
         {/* Save-response warnings (e.g. sidecar_host trust warning) */}
         {saveWarning && (
@@ -2770,9 +2840,9 @@ function AiSettingRow({
             <Button size="sm" onClick={onSave} disabled={saving} className="h-7 text-xs">
               {saving ? <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Saving</> : 'Save'}
             </Button>
-            <Button size="sm" variant="outline" onClick={onCancel} className="h-7 text-xs">Cancel</Button>
+            <Button size="sm" variant="outline" onClick={onCancel} disabled={saving} className="h-7 text-xs">Cancel</Button>
             {setting.source === 'db' && (
-              <Button size="sm" variant="ghost" onClick={onReset} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+              <Button size="sm" variant="ghost" onClick={onReset} disabled={saving} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
                 <RotateCcw className="mr-1 h-3 w-3" /> Reset
               </Button>
             )}
@@ -2818,6 +2888,9 @@ interface AiProviderSettingRowProps {
   showCredentialSources?: boolean
   forceServer?: boolean
   ariaLabel?: string
+  refreshing?: boolean
+  onRefresh?: () => void
+  refreshAriaLabel?: string
   notConfiguredLabel: string
   notice?: React.ReactNode
   saveToDbNode?: React.ReactNode
@@ -2841,6 +2914,9 @@ function AiProviderSettingRow({
   showCredentialSources = false,
   forceServer = false,
   ariaLabel,
+  refreshing = false,
+  onRefresh,
+  refreshAriaLabel = 'Refresh providers',
   notConfiguredLabel,
   notice,
   saveToDbNode,
@@ -2874,13 +2950,34 @@ function AiProviderSettingRow({
       notConfiguredLabel={notConfiguredLabel}
       notice={notice}
     >
-      <ProviderSelect
-        showCredentialSources={showCredentialSources}
-        forceServer={forceServer}
-        ariaLabel={ariaLabel}
-        value={value}
-        onChange={onChange}
-      />
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1 max-w-3xl">
+          <ProviderSelect
+            showCredentialSources={showCredentialSources}
+            forceServer={forceServer}
+            ariaLabel={ariaLabel}
+            value={value}
+            onChange={onChange}
+          />
+        </div>
+        {onRefresh && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={onRefresh}
+                disabled={refreshing}
+                className="h-8 w-8 shrink-0"
+                aria-label={refreshAriaLabel}
+              >
+                <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Refresh providers from sidecar</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
     </AiSettingRow>
   )
 }
