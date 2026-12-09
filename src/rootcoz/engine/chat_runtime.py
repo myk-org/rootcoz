@@ -1096,7 +1096,18 @@ class SupportChatAdapter(ChatModeAdapter):
         username = str(prepared.extra.get("username") or "")
         assistant_msg_id: int | None = prepared.extra.get("assistant_msg_id")
 
+        lock_key = f"{SUPPORT_CHAT_JOB_ID}:{username}"
+
+        def _is_aborted() -> bool:
+            return (
+                runtime is not None
+                and bool(username)
+                and runtime.get_chat_abort_signal(lock_key).is_set()
+            )
+
         async def _rebuild_lost_session() -> str | None:
+            if _is_aborted():
+                return None
             rebuilt = await support_chat.init_support_chat_session(
                 ai_provider=ai_provider,
                 ai_model=ai_model,
@@ -1106,11 +1117,16 @@ class SupportChatAdapter(ChatModeAdapter):
             )
             if not rebuilt:
                 return None
+            if _is_aborted():
+                if runtime is not None and username:
+                    await runtime._call_discard_unsaved_ai_session(
+                        rebuilt, username, ai_provider
+                    )
+                return None
             if session_id:
                 support_chat.rebind_support_session_token(session_id, rebuilt)
             self._active_session_id = rebuilt
             if runtime is not None and username:
-                lock_key = f"{SUPPORT_CHAT_JOB_ID}:{username}"
                 runtime.active_turn_session_ids[lock_key] = rebuilt
                 new_version = runtime.chat_session_version(
                     SUPPORT_CHAT_JOB_ID, username, rebuilt
@@ -1138,6 +1154,7 @@ class SupportChatAdapter(ChatModeAdapter):
             on_warning=on_warning,
             replay_history=replay_history,
             rebuild_session_fn=_rebuild_lost_session,
+            should_abort=_is_aborted,
         )
 
     async def verify_post_ai_access(

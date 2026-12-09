@@ -1199,6 +1199,34 @@ async def test_support_chat_replays_history_and_streams_on_rebuilt_session(
     assert captured[1][1]["session_id"] == "sid-rebuilt-live"
     assert captured[1][1]["on_delta"] is not None
 
+    # 2. Abort arriving during lost-session rebuild skips retry and never re-arms tools (#1 r3)
+    captured.clear()
+    aborted = False
+
+    async def aborting_rebuild_fn() -> str | None:
+        nonlocal aborted
+        aborted = True
+        return None
+
+    ok_ab, text_ab, sid_ab = await support_chat.support_chat_with_ai(
+        message="Stop mid-recovery",
+        history=history,
+        ai_provider="anthropic",
+        ai_model="claude-sonnet-4",
+        cwd=cwd,
+        allow_writes=False,
+        session_id="sid-expired",
+        custom_tools=[],
+        on_delta=deltas.append,
+        replay_history=True,
+        rebuild_session_fn=aborting_rebuild_fn,
+        should_abort=lambda: aborted,
+    )
+    assert ok_ab is False
+    assert "aborted" in text_ab.lower()
+    assert sid_ab is None
+    assert len(captured) == 1  # retry prompt was NEVER sent after abort
+
 
 def test_docs_site_llms_artifacts_env_resolution_fallback_and_path_jail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

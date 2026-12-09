@@ -1383,6 +1383,7 @@ async def support_chat_with_ai(
     on_warning: Callable[[str], None] | None = None,
     replay_history: bool = False,
     rebuild_session_fn: Callable[[], Awaitable[str | None]] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> tuple[bool, str, str | None]:
     """Run one Support Chat turn with ``tools=[]``, isolated cwd, and server credentials."""
 
@@ -1413,4 +1414,5 @@ async def support_chat_with_ai(
         force_credential_source=True,
         replay_history=replay_history,
         rebuild_session_fn=rebuild_session_fn,
+        should_abort=should_abort,
     )

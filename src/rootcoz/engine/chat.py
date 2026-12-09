@@ -2086,6 +2086,7 @@ async def _chat_with_ai_impl(
     force_credential_source: bool = False,
     replay_history: bool = False,
     rebuild_session_fn: Callable[[], Awaitable[str | None]] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> tuple[bool, str, str | None]:
     """Shared AI chat implementation used by both job and admin chat.
 
@@ -2169,10 +2170,19 @@ async def _chat_with_ai_impl(
             ai_provider=ai_provider,
             ai_model=ai_model,
         )
+        if should_abort is not None and should_abort():
+            logger.info("%s: abort signal set before lost-session rebuild", log_prefix)
+            return False, "Aborted by user.", None
         system_prompt = build_prompt_fn()
         rebuilt_session_id: str | None = None
         if rebuild_session_fn is not None:
             rebuilt_session_id = await rebuild_session_fn()
+        if should_abort is not None and should_abort():
+            logger.info(
+                "%s: abort signal set during lost-session rebuild; skipping retry",
+                log_prefix,
+            )
+            return False, "Aborted by user.", rebuilt_session_id
         if rebuilt_session_id:
             prompt = build_chat_prompt("", history, message) if history else message
         else:
