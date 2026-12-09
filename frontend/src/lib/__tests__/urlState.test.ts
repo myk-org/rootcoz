@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { describe, expect, it } from 'vitest'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { parsePageSize } from '../pageParams'
 import {
   DEFAULT_MAX_POSITIVE_INT,
   dateRangePatch,
@@ -283,5 +284,21 @@ describe('patchSearchParams, usePageParam, and useUrlTextParam', () => {
       await new Promise((r) => setTimeout(r, 80))
     })
     expect(screen.getByTestId('location').textContent).toBe('?lines=500&level=ERROR#q=updated')
+  })
+})
+
+describe('parsePageSize', () => {
+  const options = [10, 20, 50] as const
+
+  it.each([
+    ['10', 10],
+    ['20', 20],
+    ['50', 50],
+    [null, 20],
+    ['', 20],
+    ['100', 20],
+    ['abc', 20],
+  ] as const)('parsePageSize(%j) returns %s', (raw, expected) => {
+    expect(parsePageSize(raw, options, 20)).toBe(expected)
   })
 })

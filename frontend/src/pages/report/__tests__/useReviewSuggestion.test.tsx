@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { useEffect } from 'react'
 import { useReportDispatch } from '@/pages/report/reportState'
@@ -34,10 +34,6 @@ vi.mock('@/lib/api', () => ({
     get: vi.fn().mockResolvedValue({ users: [] }),
   },
 }))
-
-afterEach(() => {
-  localStorage.clear()
-})
 
 /* ------------------------------------------------------------------ */
 /*  useReviewSuggestion hook integration tests                         */
@@ -96,68 +92,79 @@ beforeEach(() => {
 })
 
 describe('useReviewSuggestion hook', () => {
-  it('does not show suggestion initially', () => {
-    renderHarness()
-    expect(screen.getByTestId('show').textContent).toBe('false')
-  })
+  // Initial / true / false / failure / already-reviewed paths of maybeSuggest.
+  it.each([
+    {
+      name: 'does not show suggestion initially',
+      mock: () => mockPost.mockResolvedValue({ suggests_reviewed: false, reason: '' }),
+      preReviewed: false,
+      click: false,
+      expectShow: false,
+      expectCalled: false,
+      expectDialog: false,
+    },
+    {
+      name: 'shows suggestion when API returns suggests_reviewed: true',
+      mock: () => mockPost.mockResolvedValueOnce({ suggests_reviewed: true, reason: 'Contains known issue reference' }),
+      preReviewed: false,
+      click: true,
+      expectShow: true,
+      expectCalled: true,
+      expectDialog: true,
+    },
+    {
+      name: 'does not show suggestion when API returns suggests_reviewed: false',
+      mock: () => mockPost.mockResolvedValueOnce({ suggests_reviewed: false, reason: 'Generic comment' }),
+      preReviewed: false,
+      click: true,
+      expectShow: false,
+      expectCalled: true,
+      expectDialog: false,
+    },
+    {
+      name: 'does not show suggestion when API call fails (safe default)',
+      mock: () => mockPost.mockRejectedValueOnce(new Error('Network error')),
+      preReviewed: false,
+      click: true,
+      expectShow: false,
+      expectCalled: true,
+      expectDialog: false,
+    },
+    {
+      name: 'does not call API when already reviewed',
+      mock: () => mockPost.mockResolvedValue({ suggests_reviewed: true, reason: 'Match' }),
+      preReviewed: true,
+      click: true,
+      expectShow: false,
+      expectCalled: false,
+      expectDialog: false,
+    },
+  ])('$name', async ({ mock, preReviewed, click, expectShow, expectCalled, expectDialog }) => {
+    mock()
+    renderHarness({ setReviewed: preReviewed || undefined })
 
-  it('shows suggestion when API returns suggests_reviewed: true', async () => {
-    mockPost.mockResolvedValueOnce({ suggests_reviewed: true, reason: 'Contains known issue reference' })
-    renderHarness()
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('suggest-reviewed'))
-    })
+    if (click) {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('suggest-reviewed'))
+      })
+    }
 
     await waitFor(() => {
-      expect(screen.getByTestId('show').textContent).toBe('true')
+      expect(screen.getByTestId('show').textContent).toBe(String(expectShow))
     })
-    expect(mockPost).toHaveBeenCalledWith('/api/analyze-comment-intent', { comment: 'This is a known issue', job_id: 'job-1' })
-    expect(screen.getByText('Mark as reviewed?')).toBeDefined()
-  })
-
-  it('does not show suggestion when API returns suggests_reviewed: false', async () => {
-    mockPost.mockResolvedValueOnce({ suggests_reviewed: false, reason: 'Generic comment' })
-    renderHarness()
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('suggest-not-reviewed'))
-    })
-
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledWith('/api/analyze-comment-intent', { comment: 'Looking into it', job_id: 'job-1' })
-    })
-    expect(screen.getByTestId('show').textContent).toBe('false')
-  })
-
-  it('does not show suggestion when API call fails (safe default)', async () => {
-    mockPost.mockRejectedValueOnce(new Error('Network error'))
-    renderHarness()
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('suggest-reviewed'))
-    })
-
-    await waitFor(() => {
+    if (expectCalled) {
       expect(mockPost).toHaveBeenCalledWith('/api/analyze-comment-intent', { comment: 'This is a known issue', job_id: 'job-1' })
-    })
-    expect(screen.getByTestId('show').textContent).toBe('false')
+    } else {
+      expect(mockPost).not.toHaveBeenCalled()
+    }
+    if (expectDialog) {
+      expect(screen.getByText('Mark as reviewed?')).toBeDefined()
+    } else {
+      expect(screen.queryByText('Mark as reviewed?')).toBeNull()
+    }
   })
 
-  it('surfaces the error when the intent API call fails', async () => {
-    mockPost.mockRejectedValueOnce(new Error('Intent check failed'))
-    renderHarness()
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('suggest-reviewed'))
-    })
-
-    await waitFor(() => {
-      expect(screen.getByTestId('error').textContent).toBe('Intent check failed')
-    })
-  })
-
-  it('clears a failed intent error when a later analysis succeeds', async () => {
+  it('surfaces the intent error, and clears it when a later analysis succeeds', async () => {
     mockPost.mockRejectedValueOnce(new Error('Intent check failed'))
     renderHarness()
 
@@ -177,21 +184,6 @@ describe('useReviewSuggestion hook', () => {
       expect(screen.getByTestId('error').textContent).toBe('')
     })
     expect(mockPost).toHaveBeenCalledTimes(2)
-  })
-
-  it('does not call API when already reviewed', async () => {
-    renderHarness({ setReviewed: true })
-    // Wait for the SET_REVIEW dispatch to take effect
-    await waitFor(() => {
-      expect(screen.getByTestId('show').textContent).toBe('false')
-    })
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('suggest-reviewed'))
-    })
-
-    expect(mockPost).not.toHaveBeenCalled()
-    expect(screen.getByTestId('show').textContent).toBe('false')
   })
 
   it('dismisses suggestion when No is clicked', async () => {
@@ -389,13 +381,14 @@ function AiHarness() {
 describe('scoped comment-intent AI selection', () => {
   beforeEach(() => {
     mockPost.mockResolvedValue({ suggests_reviewed: false, reason: '' })
+    localStorage.clear()
   })
 
   it.each([
     ['selected complete pair', 'pick', { ai_provider: 'claude', ai_model: 'sonnet' }],
     ['provider without a model', 'pick-provider-only', {}],
   ])('handles %s on analyze-comment-intent without persisting to localStorage', async (_label, buttonId, expectedOverride) => {
-    writeLastAiPair('alice', { provider: 'openai', model: 'gpt-4o' })
+    writeLastAiPair('testuser', { provider: 'openai', model: 'gpt-4o' })
     render(<ReportProvider><AiHarness /></ReportProvider>)
     // Starts on server default, ignoring remembered chat pair.
     expect(screen.getByText('/')).toBeDefined()
@@ -412,7 +405,7 @@ describe('scoped comment-intent AI selection', () => {
       })
     })
     // Never overwrites the user's chat-remembered pair.
-    expect(readLastAiPair('alice')?.pair).toEqual({
+    expect(readLastAiPair('testuser')?.pair).toEqual({
       provider: 'openai',
       model: 'gpt-4o',
     })

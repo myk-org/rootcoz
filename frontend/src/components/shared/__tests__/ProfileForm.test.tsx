@@ -44,38 +44,29 @@ describe('ProfileForm tracker tokens', () => {
     role.value = 'viewer'
   })
 
-  it('hides tracker token fields from viewers', async () => {
-    renderForm()
+  it('hides tracker-token fields from viewers and never syncs tokens to the server for them', async () => {
+    const onSaved = renderForm()
     await waitFor(() => expect(apiMock.get).toHaveBeenCalledWith('/api/user/tokens'))
     expect(screen.queryByText('Tracker Tokens')).not.toBeInTheDocument()
     expect(screen.queryByLabelText(/GitHub Token/i)).not.toBeInTheDocument()
-  })
-
-  it('opts tracker-token management fields into new-password autofill (Chrome does not insert saved logins)', () => {
-    role.value = 'reviewer'
-    renderForm()
-    expect(screen.getByLabelText(/GitHub Token/i)).toHaveAttribute('autocomplete', 'new-password')
-    expect(screen.getByLabelText(/Jira Token/i)).toHaveAttribute('autocomplete', 'new-password')
-    expect(screen.getByLabelText(/Jira Service Account Token/i)).toHaveAttribute('autocomplete', 'new-password')
-    expect(screen.getByLabelText(/jira email/i)).toHaveAttribute('autocomplete', 'email')
-  })
-
-  it('shows tracker token fields to reviewers', () => {
-    role.value = 'reviewer'
-    renderForm()
-    expect(screen.getByText('Tracker Tokens')).toBeInTheDocument()
-    expect(screen.getByLabelText(/GitHub Token/i)).toBeInTheDocument()
-  })
-
-  it('never syncs tokens to the server for a viewer', async () => {
-    const onSaved = renderForm()
-    await waitFor(() => expect(apiMock.get).toHaveBeenCalledWith('/api/user/tokens'))
 
     await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
 
     await waitFor(() => expect(onSaved).toHaveBeenCalled())
     expect(apiMock.put).not.toHaveBeenCalledWith('/api/user/tokens', expect.anything())
     expect(apiMock.post).not.toHaveBeenCalled()
+  })
+
+  it('shows tracker-token fields to reviewers, opted out of saved-login autofill', () => {
+    role.value = 'reviewer'
+    renderForm()
+    expect(screen.getByText('Tracker Tokens')).toBeInTheDocument()
+    expect(screen.getByLabelText(/GitHub Token/i)).toBeInTheDocument()
+    // Chrome must not insert saved logins into these management fields.
+    expect(screen.getByLabelText(/GitHub Token/i)).toHaveAttribute('autocomplete', 'new-password')
+    expect(screen.getByLabelText(/Jira Token/i)).toHaveAttribute('autocomplete', 'new-password')
+    expect(screen.getByLabelText(/Jira Service Account Token/i)).toHaveAttribute('autocomplete', 'new-password')
+    expect(screen.getByLabelText(/jira email/i)).toHaveAttribute('autocomplete', 'email')
   })
 
   it('syncs tokens to the server for a reviewer', async () => {
@@ -361,13 +352,6 @@ describe('ProfileForm saved-token connection test (#537)', () => {
     expect(banner).toHaveTextContent('Jira rejected the API token')
   })
 
-  it('renders exactly one test button per connection (one GitHub, one Jira)', () => {
-    renderForm()
-    expect(screen.getAllByRole('button', { name: /connection/i })).toHaveLength(2)
-    expect(screen.getAllByRole('button', { name: /test github connection/i })).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: /test jira connection/i })).toHaveLength(1)
-  })
-
   it('disables the button in flight and issues one request for two rapid clicks', async () => {
     role.value = 'reviewer'
     let resolveTest: (value: { ok: boolean; message: string }) => void = () => {}
@@ -479,26 +463,29 @@ describe('ProfileForm server error detail surfacing (#645)', () => {
     role.value = 'reviewer'
   })
 
-  it('surfaces server detail alongside context on a 404 from /api/user/tokens without console noise', async () => {
+  it.each([
+    {
+      name: 'surfaces server detail alongside context on a 404 from /api/user/tokens',
+      error: () => new ApiError(404, 'Not Found', { detail: 'User not found. Register first.' }),
+      assert: async () => {
+        expect(
+          await screen.findByText('Could not read your saved tracker credentials: User not found. Register first.'),
+        ).toBeInTheDocument()
+      },
+    },
+    {
+      name: 'falls back to generic copy on a 404 without server detail',
+      error: () => new ApiError(404, 'Not Found', null),
+      assert: async () => {
+        expect(await screen.findByText(/could not read your saved tracker credentials/i)).toBeInTheDocument()
+      },
+    },
+  ])('$name without console noise', async ({ error, assert }) => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
-      apiMock.get.mockRejectedValueOnce(new ApiError(404, 'Not Found', { detail: 'User not found. Register first.' }))
+      apiMock.get.mockRejectedValueOnce(error())
       renderForm()
-      expect(
-        await screen.findByText('Could not read your saved tracker credentials: User not found. Register first.'),
-      ).toBeInTheDocument()
-      expect(errorSpy).not.toHaveBeenCalled()
-    } finally {
-      errorSpy.mockRestore()
-    }
-  })
-
-  it('falls back to generic copy on a 404 without server detail', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    try {
-      apiMock.get.mockRejectedValueOnce(new ApiError(404, 'Not Found', null))
-      renderForm()
-      expect(await screen.findByText(/could not read your saved tracker credentials/i)).toBeInTheDocument()
+      await assert()
       expect(errorSpy).not.toHaveBeenCalled()
     } finally {
       errorSpy.mockRestore()

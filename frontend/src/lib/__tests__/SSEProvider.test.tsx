@@ -202,46 +202,50 @@ describe('SSEProvider session expiry', () => {
     await expectReconnectAfter(1_000)
   })
 
-  it('ignores an error from the stream a reconnect replaced', async () => {
-    const { rerender } = render(
-      <SSEProvider>
-        <TopicSubscriber topic="navbar" />
-      </SSEProvider>,
-    )
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    const stale = MockEventSource.instances[0]
+  it.each([
+    { name: 'an error', late: false },
+    { name: 'a late open', late: true },
+  ])('ignores $name from the stream a reconnect replaced', async ({ late }) => {
+    if (!late) {
+      const { rerender } = render(
+        <SSEProvider>
+          <TopicSubscriber topic="navbar" />
+        </SSEProvider>,
+      )
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200)
+      })
+      const stale = MockEventSource.instances[0]
 
-    // A topic change replaces the stream; the old connection is abandoned.
-    rerender(
-      <SSEProvider>
-        <TopicSubscriber topic="results:abc123" />
-      </SSEProvider>,
-    )
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(150)
-    })
-    expect(MockEventSource.instances).toHaveLength(2)
-    const live = MockEventSource.instances[1]
+      // A topic change replaces the stream; the old connection is abandoned.
+      rerender(
+        <SSEProvider>
+          <TopicSubscriber topic="results:abc123" />
+        </SSEProvider>,
+      )
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+      })
+      expect(MockEventSource.instances).toHaveLength(2)
+      const live = MockEventSource.instances[1]
 
-    await fail(stale)
+      await fail(stale)
 
-    // The abandoned connection's failure is its own: the live stream keeps its
-    // listeners, is never closed, and no probe or reconnect is started.
-    expect(probeStatus).not.toHaveBeenCalled()
-    expect(stale.closed).toBe(true)
-    expect(live.closed).toBe(false)
-    expect(live.listeners.get('results:abc123:active-count')?.size).toBe(1)
-    expect(vi.getTimerCount()).toBe(0)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(120_000)
-    })
-    expect(MockEventSource.instances).toHaveLength(2)
-    expect(live.closed).toBe(false)
-  })
+      // The abandoned connection's failure is its own: the live stream keeps its
+      // listeners, is never closed, and no probe or reconnect is started.
+      expect(probeStatus).not.toHaveBeenCalled()
+      expect(stale.closed).toBe(true)
+      expect(live.closed).toBe(false)
+      expect(live.listeners.get('results:abc123:active-count')?.size).toBe(1)
+      expect(vi.getTimerCount()).toBe(0)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000)
+      })
+      expect(MockEventSource.instances).toHaveLength(2)
+      expect(live.closed).toBe(false)
+      return
+    }
 
-  it('ignores a late open from the stream a reconnect replaced', async () => {
     const onReconnect = vi.fn()
     render(
       <SSEProvider>
@@ -636,44 +640,48 @@ describe('SSEProvider follower promotion', () => {
     expect(onEvent).toHaveBeenCalledWith('{"count":3}')
   })
 
-  it('ignores an error from the stream a leader reconnect replaced', async () => {
-    const { rerender } = render(
-      <SSEProvider>
-        <TopicSubscriber topic="navbar" />
-      </SSEProvider>,
-    )
-    await settle()
-    expect(openStreams()).toHaveLength(1)
-    const stale = openStreams()[0]
+  it.each([
+    { name: 'an error', late: false },
+    { name: 'a late open', late: true },
+  ])('ignores $name from the stream a leader reconnect replaced', async ({ late }) => {
+    if (!late) {
+      const { rerender } = render(
+        <SSEProvider>
+          <TopicSubscriber topic="navbar" />
+        </SSEProvider>,
+      )
+      await settle()
+      expect(openStreams()).toHaveLength(1)
+      const stale = openStreams()[0]
 
-    // A topic change replaces the leader's stream; the old one is abandoned.
-    rerender(
-      <SSEProvider>
-        <TopicSubscriber topic="results:abc123" />
-      </SSEProvider>,
-    )
-    await settle(200)
-    expect(openStreams()).toHaveLength(1)
-    const live = openStreams()[0]
-    expect(live).not.toBe(stale)
+      // A topic change replaces the leader's stream; the old one is abandoned.
+      rerender(
+        <SSEProvider>
+          <TopicSubscriber topic="results:abc123" />
+        </SSEProvider>,
+      )
+      await settle(200)
+      expect(openStreams()).toHaveLength(1)
+      const live = openStreams()[0]
+      expect(live).not.toBe(stale)
 
-    probe(401)
-    await act(async () => {
-      stale.fail()
-    })
+      probe(401)
+      await act(async () => {
+        stale.fail()
+      })
 
-    // The abandoned connection must not be mistaken for the live one: no probe,
-    // no closed stream, no removed listeners, no extra reconnect.
-    expect(probeStatus).not.toHaveBeenCalled()
-    expect(live.closed).toBe(false)
-    expect(live.listeners.get('results:abc123:active-count')?.size).toBe(1)
-    const opened = MockEventSource.instances.length
-    await settle(5_000)
-    expect(MockEventSource.instances).toHaveLength(opened)
-    expect(live.closed).toBe(false)
-  })
+      // The abandoned connection must not be mistaken for the live one: no probe,
+      // no closed stream, no removed listeners, no extra reconnect.
+      expect(probeStatus).not.toHaveBeenCalled()
+      expect(live.closed).toBe(false)
+      expect(live.listeners.get('results:abc123:active-count')?.size).toBe(1)
+      const opened = MockEventSource.instances.length
+      await settle(5_000)
+      expect(MockEventSource.instances).toHaveLength(opened)
+      expect(live.closed).toBe(false)
+      return
+    }
 
-  it('ignores a late open from the stream a leader reconnect replaced', async () => {
     render(
       <SSEProvider>
         <TopicSubscriber topic="navbar" />

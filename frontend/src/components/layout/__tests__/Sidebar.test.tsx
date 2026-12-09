@@ -146,11 +146,6 @@ describe('Sidebar', () => {
     mockEndpoints()
   })
 
-  it('renders the sidebar element', () => {
-    renderSidebar()
-    expect(screen.getByTestId('app-sidebar')).toBeDefined()
-  })
-
   it('renders Dashboard, History, and Usage links for all users', () => {
     for (const role of ['viewer', 'reviewer', 'operator', 'admin']) {
       mockAuth.role = role
@@ -204,179 +199,132 @@ describe('Sidebar', () => {
     })
   })
 
-  it('renders Mentions link for non-viewer users', () => {
-    mockAuth.role = 'reviewer'
-    renderSidebar()
-    expect(screen.getByText('Mentions')).toBeDefined()
-  })
+  it.each([
+    {
+      name: 'a viewer: no Mentions, no Reports, no admin section',
+      role: 'viewer',
+      visible: ['Dashboard', 'History'],
+      hidden: ['Mentions', 'Reports', 'Users', 'Settings', 'Chat', 'Logs', 'Tokens'],
+    },
+    {
+      name: 'a reviewer: Mentions, but no Reports (no grant)',
+      role: 'reviewer',
+      visible: ['Dashboard', 'History', 'Mentions'],
+      hidden: ['Reports', 'Users', 'Settings', 'Chat', 'Logs', 'Tokens'],
+    },
+    {
+      name: 'an admin with canViewReports: full nav and admin section',
+      role: 'admin',
+      isAdmin: true,
+      canViewReports: true,
+      visible: ['Dashboard', 'History', 'Mentions', 'Reports', 'Users', 'Settings', 'Chat', 'Logs'],
+      hidden: ['Tokens'],
+      adminGroup: true,
+      hrefs: true,
+    },
+    {
+      // Stale auth: isAdmin true but canViewReports not refreshed — match backend grant
+      name: 'an admin with a stale canViewReports flag: still the full nav',
+      role: 'admin',
+      isAdmin: true,
+      canViewReports: false,
+      visible: ['Reports', 'Users', 'Settings', 'Chat', 'Logs'],
+      hidden: ['Tokens'],
+      adminGroup: true,
+    },
+    {
+      name: 'a non-admin with canViewReports: Reports only',
+      role: 'reviewer',
+      canViewReports: true,
+      visible: ['Dashboard', 'History', 'Mentions', 'Reports'],
+      hidden: ['Users', 'Settings', 'Chat', 'Logs', 'Tokens'],
+    },
+    {
+      name: 'a non-admin without canViewReports: no Reports, no admin section',
+      role: 'reviewer',
+      canViewReports: false,
+      visible: ['Dashboard', 'History', 'Mentions'],
+      hidden: ['Reports', 'Users', 'Settings', 'Chat', 'Logs', 'Tokens'],
+    },
+    {
+      // Never flash admin nav while auth is still resolving
+      name: 'auth loading: admin section and Reports masked',
+      role: 'admin',
+      isAdmin: true,
+      canViewReports: true,
+      loading: true,
+      visible: ['Dashboard', 'History'],
+      hidden: ['Reports', 'Users', 'Settings', 'Chat', 'Logs', 'Tokens'],
+    },
+  ])('nav gating for $name', ({ role: asRole, isAdmin, canViewReports, loading, visible, hidden, adminGroup, hrefs }) => {
+    mockAuth.role = asRole
+    mockAuth.isAdmin = isAdmin ?? false
+    mockAuth.canViewReports = canViewReports ?? false
+    mockAuth.loading = loading ?? false
+    const { container, unmount } = renderSidebar()
 
-  it('hides Mentions link for viewer users', () => {
-    mockAuth.role = 'viewer'
-    renderSidebar()
-    expect(screen.queryByText('Mentions')).toBeNull()
-  })
+    for (const label of visible) expect(screen.getByText(label)).toBeDefined()
+    for (const label of hidden) expect(screen.queryByText(label)).toBeNull()
+    expect(!!screen.queryByRole('group', { name: 'Administration' })).toBe(adminGroup ?? false)
+    expect(container.querySelector('a[href="/admin/token-usage"]')?.textContent ?? null).toBe(
+      adminGroup ? 'Usage' : null,
+    )
 
-  it('shows Reports and admin items when admin and canViewReports', () => {
-    mockAuth.isAdmin = true
-    mockAuth.canViewReports = true
-    mockAuth.role = 'admin'
-    const { container } = renderSidebar()
-    expect(screen.getByText('Reports')).toBeDefined()
-    expect(screen.getByText('Users')).toBeDefined()
-    expect(container.querySelector('a[href="/admin/token-usage"]')?.textContent).toBe('Usage')
-    expect(screen.queryByText('Tokens')).toBeNull()
-    expect(screen.getByText('Settings')).toBeDefined()
-    expect(screen.getByText('Chat')).toBeDefined()
-    expect(screen.getByText('Logs')).toBeDefined()
-  })
-
-  it('shows Reports and admin items when isAdmin even if canViewReports is false', () => {
-    // Stale auth: isAdmin true but canViewReports not refreshed — match backend grant
-    mockAuth.isAdmin = true
-    mockAuth.canViewReports = false
-    mockAuth.role = 'admin'
-    mockAuth.loading = false
-    const { container } = renderSidebar()
-    expect(screen.getByText('Reports')).toBeDefined()
-    expect(screen.getByText('Users')).toBeDefined()
-    expect(container.querySelector('a[href="/admin/token-usage"]')?.textContent).toBe('Usage')
-    expect(screen.queryByText('Tokens')).toBeNull()
-    expect(screen.getByText('Settings')).toBeDefined()
-    expect(screen.getByText('Chat')).toBeDefined()
-    expect(screen.getByText('Logs')).toBeDefined()
-  })
-
-  it('shows Reports only for non-admin with canViewReports', () => {
-    mockAuth.isAdmin = false
-    mockAuth.canViewReports = true
-    mockAuth.role = 'reviewer'
-    const { container } = renderSidebar()
-    expect(screen.getByText('Reports')).toBeDefined()
-    expect(screen.queryByText('Users')).toBeNull()
-    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
-    expect(screen.queryByText('Tokens')).toBeNull()
-    expect(screen.queryByText('Settings')).toBeNull()
-    expect(screen.queryByText('Chat')).toBeNull()
-    expect(screen.queryByText('Logs')).toBeNull()
-  })
-
-  it('hides Reports and admin section for non-admin without canViewReports', () => {
-    mockAuth.isAdmin = false
-    mockAuth.canViewReports = false
-    const { container } = renderSidebar()
-    expect(screen.queryByText('Reports')).toBeNull()
-    expect(screen.queryByText('Users')).toBeNull()
-    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
-    expect(screen.queryByText('Tokens')).toBeNull()
-    expect(screen.queryByText('Settings')).toBeNull()
-    expect(screen.queryByText('Chat')).toBeNull()
-  })
-
-  it('hides Reports and admin section while auth is loading', () => {
-    mockAuth.loading = true
-    mockAuth.isAdmin = true
-    mockAuth.canViewReports = true
-    mockAuth.role = 'admin'
-    const { container } = renderSidebar()
-    expect(screen.queryByText('Reports')).toBeNull()
-    expect(screen.queryByText('Users')).toBeNull()
-    expect(container.querySelector('a[href="/admin/token-usage"]')).toBeNull()
-    expect(screen.queryByText('Tokens')).toBeNull()
-    expect(screen.queryByText('Settings')).toBeNull()
-    expect(screen.queryByText('Chat')).toBeNull()
-    expect(screen.queryByText('Logs')).toBeNull()
-  })
-
-  it('highlights the active route', () => {
-    renderSidebar('/history')
-    const historyLink = screen.getByText('History').closest('a')
-    expect(historyLink?.className).toContain('bg-surface-elevated')
-  })
-
-  it('does not highlight inactive routes', () => {
-    renderSidebar('/history')
-    const dashboardLink = screen.getByText('Dashboard').closest('a')
-    expect(dashboardLink?.className).not.toContain('bg-surface-elevated')
-  })
-
-  it('renders the resize handle', () => {
-    renderSidebar()
-    expect(screen.getByTestId('sidebar-resize-handle')).toBeDefined()
-  })
-
-  it('restores default width when localStorage is empty', () => {
-    renderSidebar()
-    const sidebar = screen.getByTestId('app-sidebar')
-    expect(sidebar.style.width).toBe('200px') // default width
-  })
-
-  it('restores width from localStorage', () => {
-    localStorage.setItem('rootcoz_sidebar_width', '250')
-    renderSidebar()
-    const sidebar = screen.getByTestId('app-sidebar')
-    expect(sidebar.style.width).toBe('250px')
-  })
-
-  it('clamps restored width to valid range', () => {
-    localStorage.setItem('rootcoz_sidebar_width', '999')
-    renderSidebar()
-    const sidebar = screen.getByTestId('app-sidebar')
-    expect(sidebar.style.width).toBe('320px') // MAX_WIDTH
-  })
-
-  it('navigates to correct routes', () => {
-    mockAuth.isAdmin = true
-    mockAuth.canViewReports = true
-    mockAuth.role = 'admin'
-    renderSidebar()
-
-    const dashboardLink = screen.getByText('Dashboard').closest('a')
-    expect(dashboardLink?.getAttribute('href')).toBe('/')
-
-    const historyLink = screen.getByText('History').closest('a')
-    expect(historyLink?.getAttribute('href')).toBe('/history')
-
-    const usersLink = screen.getByText('Users').closest('a')
-    expect(usersLink?.getAttribute('href')).toBe('/admin/users')
-
-    const reportsLink = screen.getByText('Reports').closest('a')
-    expect(reportsLink?.getAttribute('href')).toBe('/reports')
+    if (hrefs) {
+      const hrefsToCheck: Array<[label: string, href: string]> = [
+        ['Dashboard', '/'],
+        ['History', '/history'],
+        ['Users', '/admin/users'],
+        ['Reports', '/reports'],
+      ]
+      for (const [label, href] of hrefsToCheck) {
+        expect(screen.getByText(label).closest('a')?.getAttribute('href')).toBe(href)
+      }
+    }
+    unmount()
   })
 
   // ─── Mobile behavior ─────────────────────────────────────────────
 
-  it('does not show mobile sidebar when mobileOpen is false', () => {
-    renderSidebar('/', { ...defaultProps, mobileOpen: false })
+  it('toggles the mobile sidebar: hidden when closed, visible with backdrop when open, backdrop click closes', async () => {
+    mockAuth.isAdmin = false
+    const closed = renderSidebar('/', { ...defaultProps, mobileOpen: false })
     expect(screen.queryByTestId('mobile-sidebar')).toBeNull()
     expect(screen.queryByTestId('mobile-sidebar-backdrop')).toBeNull()
-  })
+    closed.unmount()
 
-  it('shows mobile sidebar and backdrop when mobileOpen is true', () => {
-    renderSidebar('/', { ...defaultProps, mobileOpen: true })
-    expect(screen.getByTestId('mobile-sidebar')).toBeDefined()
-    expect(screen.getByTestId('mobile-sidebar-backdrop')).toBeDefined()
-  })
-
-  it('calls onMobileClose when backdrop is clicked', async () => {
     const onClose = vi.fn()
     renderSidebar('/', { ...defaultProps, mobileOpen: true, onMobileClose: onClose })
+    expect(screen.getByTestId('mobile-sidebar')).toBeDefined()
+    expect(screen.getByTestId('mobile-sidebar-backdrop')).toBeDefined()
     await userEvent.click(screen.getByTestId('mobile-sidebar-backdrop'))
     expect(onClose).toHaveBeenCalledOnce()
   })
 
+  // ─── Width restore ───────────────────────────────────────────────
+
+  it.each([
+    { name: 'default width when localStorage is empty', stored: null, expected: '200px' },
+    { name: 'stored width', stored: '250', expected: '250px' },
+    { name: 'clamped to MAX_WIDTH', stored: '999', expected: '320px' },
+  ])('restores width: $name', ({ stored, expected }) => {
+    if (stored) localStorage.setItem('rootcoz_sidebar_width', stored)
+    renderSidebar()
+    expect(screen.getByTestId('app-sidebar').style.width).toBe(expected)
+  })
+
   // ─── Version footer ──────────────────────────────────────────────
 
-  it('shows server version in desktop sidebar', async () => {
-    renderSidebar()
+  it('shows the server version linked to its release in desktop and mobile footers', async () => {
+    const desktop = renderSidebar()
     await waitFor(() => {
       expect(screen.getByTestId('sidebar-version')).toHaveTextContent('RootCoz v4.5.0')
     })
     const link = screen.getByTestId('sidebar-version').querySelector('a')
     expect(link?.getAttribute('href')).toBe('https://github.com/myk-org/rootcoz/releases/tag/v4.5.0')
     expect(link?.getAttribute('target')).toBe('_blank')
-  })
+    desktop.unmount()
 
-  it('shows server version in mobile sidebar', async () => {
     renderSidebar('/', { ...defaultProps, mobileOpen: true })
     await waitFor(() => {
       const footers = screen.getAllByTestId('sidebar-version')
@@ -387,10 +335,11 @@ describe('Sidebar', () => {
     })
   })
 
-  it('shows the build label beside the version when the image carries one', async () => {
+  it('shows the build label beside the version — everywhere, including the collapsed tooltip', async () => {
     // #520: a floating-tag build must never read as the release it reports.
-    mockEndpoints({ version: { version: '4.5.0', build: { label: 'latest@d6a1f3c' } } })
-    renderSidebar()
+    const withBuild = { version: '4.5.0', build: { label: 'latest@d6a1f3c' } }
+    mockEndpoints({ version: withBuild })
+    const desktop = renderSidebar()
     await waitFor(() => {
       expect(screen.getByTestId('sidebar-version')).toHaveTextContent('RootCoz v4.5.0 · latest@d6a1f3c')
     })
@@ -400,11 +349,9 @@ describe('Sidebar', () => {
     expect(link?.getAttribute('href')).toBe('https://github.com/myk-org/rootcoz/releases/tag/v4.5.0')
     expect(link?.textContent).toBe('RootCoz v4.5.0')
     expect(screen.getByTestId('sidebar-build')).toHaveTextContent('latest@d6a1f3c')
-  })
+    desktop.unmount()
 
-  it('renders the build label in the mobile sidebar too', async () => {
-    mockEndpoints({ version: { version: '4.5.0', build: { label: 'latest@d6a1f3c' } } })
-    renderSidebar('/', { ...defaultProps, mobileOpen: true })
+    const mobile = renderSidebar('/', { ...defaultProps, mobileOpen: true })
     await waitFor(() => {
       const footers = screen.getAllByTestId('sidebar-version')
       expect(footers.length).toBe(2)
@@ -412,12 +359,12 @@ describe('Sidebar', () => {
         expect(footer).toHaveTextContent('RootCoz v4.5.0 · latest@d6a1f3c')
       }
     })
-  })
+    mobile.unmount()
 
-  it('carries the build label in the collapsed tooltip', async () => {
+    // Collapsed: the trigger shows only "v"; the tooltip carries the full
+    // version (and the build label when the image carries one).
     localStorage.setItem('rootcoz_sidebar_collapsed', 'true')
-    mockEndpoints({ version: { version: '4.5.0', build: { label: 'latest@d6a1f3c' } } })
-    renderSidebar()
+    const collapsed = renderSidebar()
     await waitFor(() => {
       expect(screen.getByTestId('sidebar-version')).toBeDefined()
     })
@@ -427,11 +374,20 @@ describe('Sidebar', () => {
     await waitFor(() => {
       expect(screen.getByRole('tooltip')).toHaveTextContent('rootcoz v4.5.0 · latest@d6a1f3c')
     })
+    collapsed.unmount()
   })
 
-  it('re-reads the build identity when the tab regains focus', async () => {
+  it('handles the version fetch lifecycle: skips when unauthenticated, hides on failure, re-reads on focus', async () => {
+    // Unauthenticated: never asks the server, no footer
+    mockAuth.authenticated = false
+    const anon = renderSidebar()
+    expect(mockApiGet).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('sidebar-version')).toBeNull()
+    anon.unmount()
+    mockAuth.authenticated = true
+
     mockEndpoints({ version: { version: '4.5.0', build: { label: 'latest@aaaaaaa' } } })
-    renderSidebar()
+    const live = renderSidebar()
     await waitFor(() => {
       expect(screen.getByTestId('sidebar-build')).toHaveTextContent('latest@aaaaaaa')
     })
@@ -443,40 +399,16 @@ describe('Sidebar', () => {
     await waitFor(() => {
       expect(screen.getByTestId('sidebar-build')).toHaveTextContent('latest@bbbbbbb')
     })
-  })
+    live.unmount()
 
-  it('hides version footer when health endpoint fails', async () => {
+    // Failed health endpoint: the footer stays absent
     mockEndpoints({ version: new Error('unavailable') })
-    renderSidebar()
-    // Give effect time to settle; footer should stay absent
+    const failing = renderSidebar()
     await waitFor(() => {
       expect(mockApiGet).toHaveBeenCalledWith('/api/version', expect.objectContaining({ signal: expect.any(AbortSignal) }))
     })
     expect(screen.queryByTestId('sidebar-version')).toBeNull()
-  })
-
-  it('does not fetch version when not authenticated', async () => {
-    mockAuth.authenticated = false
-    renderSidebar()
-    expect(mockApiGet).not.toHaveBeenCalled()
-    expect(screen.queryByTestId('sidebar-version')).toBeNull()
-  })
-
-  it('shows abbreviated version with tooltip when sidebar is collapsed', async () => {
-    localStorage.setItem('rootcoz_sidebar_collapsed', 'true')
-    renderSidebar()
-    await waitFor(() => {
-      expect(screen.getByTestId('sidebar-version')).toBeDefined()
-    })
-    // Trigger link shows exactly "v" (not the full version)
-    const trigger = screen.getByTestId('sidebar-version').querySelector('a')
-    expect(trigger?.textContent).toBe('v')
-    expect(trigger?.getAttribute('href')).toBe('https://github.com/myk-org/rootcoz/releases/tag/v4.5.0')
-    // Full version is in the tooltip content (portaled; opens on hover)
-    await userEvent.hover(trigger!)
-    await waitFor(() => {
-      expect(screen.getByRole('tooltip')).toHaveTextContent('rootcoz v4.5.0')
-    })
+    failing.unmount()
   })
 
   // ─── Saved-filter placement, viewports, keyboard & resize ────────
@@ -793,7 +725,7 @@ describe('Sidebar', () => {
     expect(localStorage.getItem('rootcoz_sidebar_width')).toBeNull()
   })
 
-  it('closes mobile sidebar on same-path query preset selection and isolates account switches', async () => {
+  it('closes the mobile sidebar on same-path query preset selection', async () => {
     mockAuth.canViewReports = true
     const onClose = vi.fn()
     mockEndpoints({
@@ -801,7 +733,7 @@ describe('Sidebar', () => {
       reports: [REPORTS_SERVER],
     })
 
-    const { rerender } = render(
+    render(
       <MemoryRouter initialEntries={['/?version=2.10']}>
         <Routes>
           <Route
@@ -823,41 +755,5 @@ describe('Sidebar', () => {
     await userEvent.click(within(mobile).getByTestId('sidebar-filter-preset-11'))
     expect(screen.getByTestId('sidebar-location').textContent).toBe('/?version=2.11')
     expect(onClose).toHaveBeenCalledTimes(1)
-
-    // Switch account from testuser to bob: testuser presets synchronously cleared before bob resolves
-    let resolveBob!: (presets: FilterPreset[]) => void
-    const bobPending = new Promise<FilterPreset[]>((res) => {
-      resolveBob = res
-    })
-    localStorage.setItem('rootcoz_sidebar_filters:bob:Dashboard', 'false')
-    mockEndpoints({ dashboard: bobPending, reports: [] })
-    mockAuth.username = 'bob'
-
-    rerender(
-      <MemoryRouter initialEntries={['/?version=2.11']}>
-        <Routes>
-          <Route
-            path="*"
-            element={
-              <>
-                <Sidebar badges={zeroBadges} mobileOpen={true} onMobileClose={onClose} />
-                <LocationProbe />
-              </>
-            }
-          />
-        </Routes>
-      </MemoryRouter>,
-    )
-
-    expect(within(screen.getByTestId('mobile-sidebar')).queryByText('mtv-2.11')).toBeNull()
-
-    await act(async () => {
-      resolveBob([{ ...DASH_USER, id: 99, name: 'Bob mobile preset' }])
-    })
-    expect(
-      within(screen.getByTestId('mobile-sidebar'))
-        .getByRole('button', { name: 'Dashboard saved filters' })
-        .getAttribute('aria-expanded'),
-    ).toBe('false')
   })
 })

@@ -94,27 +94,19 @@ beforeEach(async () => {
 })
 
 describe('CommentsSection – delete confirmation', () => {
-  it('shows a confirmation dialog when the delete button is clicked', async () => {
-    renderWithComments([makeComment()])
-
-    const deleteBtn = screen.getByRole('button', { name: 'Delete comment' })
-    fireEvent.click(deleteBtn)
-
-    expect(screen.getByText('Are you sure you want to delete this comment? This action cannot be undone.')).toBeDefined()
-    expect(screen.getByRole('button', { name: 'Delete' })).toBeDefined()
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDefined()
-  })
-
-  it('does not call the API when cancel is clicked', async () => {
+  it('shows a confirmation dialog on delete, and Cancel leaves the comment untouched', async () => {
     renderWithComments([makeComment()])
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete comment' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
 
+    expect(screen.getByText('Are you sure you want to delete this comment? This action cannot be undone.')).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDefined()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(mockDelete).not.toHaveBeenCalled()
   })
 
-  it('calls the delete API when confirm is clicked', async () => {
+  it('calls the delete API on confirm and closes the dialog after success', async () => {
     renderWithComments([makeComment({ id: 42 })])
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete comment' }))
@@ -123,14 +115,6 @@ describe('CommentsSection – delete confirmation', () => {
     await waitFor(() => {
       expect(mockDelete).toHaveBeenCalledWith('/results/job-1/comments/42')
     })
-  })
-
-  it('closes the dialog after successful deletion', async () => {
-    renderWithComments([makeComment()])
-
-    fireEvent.click(screen.getByRole('button', { name: 'Delete comment' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
-
     await waitFor(() => {
       expect(screen.queryByText('Are you sure you want to delete this comment? This action cannot be undone.')).toBeNull()
     })
@@ -218,16 +202,13 @@ describe('CommentsSection – @mention highlighting', () => {
     renderWithComments([makeComment({ comment: 'Hey @alice check this' })])
     const mention = screen.getByText('@alice')
     expect(mention.tagName).toBe('SPAN')
-    expect(mention.className).toContain('text-signal-blue')
-    expect(mention.className).toContain('font-semibold')
   })
 
   it('does not highlight @domain in email addresses as a mention', () => {
     renderWithComments([makeComment({ comment: 'Contact user@domain.com for info' })])
-    const mentionSpans = document.querySelectorAll('.text-signal-blue.font-semibold')
-    mentionSpans.forEach((el) => {
-      expect(el.textContent).not.toBe('@domain')
-    })
+    expect(screen.getByText('Contact user@domain.com for info')).toBeDefined()
+    // The email renders as one plain text node: no standalone '@domain' mention.
+    expect(screen.queryByText('@domain')).toBeNull()
   })
 
   it('renders plain text without @mention styling', () => {

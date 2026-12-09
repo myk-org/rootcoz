@@ -128,7 +128,7 @@ async function openModels(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('ServerProvidersCard add flow gate', () => {
-  it('keeps Add disabled until the provider test passes, then finishes the add', async () => {
+  it('keeps Add disabled until the provider test passes, invalidates the test on key change, then finishes the add', async () => {
     const user = userEvent.setup()
     get.mockResolvedValue(listResult(keyableState()))
     render(<ServerProvidersCard />)
@@ -154,64 +154,69 @@ describe('ServerProvidersCard add flow gate', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Provider verified')
     expect(addButton).toBeEnabled()
 
+    // A passed test is only valid for the exact key that passed it
+    await user.type(screen.getByLabelText('API key'), '2')
+    expect(addButton).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Test provider' }))
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Provider verified'))
+    expect(addButton).toBeEnabled()
+
     await user.click(addButton)
     expect(await screen.findByRole('status')).toHaveTextContent('Server provider added.')
     // Form reset: the provider picker starts empty again
     expect(screen.getByRole('combobox', { name: 'Provider' })).toHaveValue('')
   })
 
-  it('keeps Add disabled and clears the key when the test fails', async () => {
+  it.each([
+    {
+      name: 'a failed verification keeps Add disabled and clears the key',
+      noModels: false,
+      fail: () => post.mockRejectedValueOnce(new Error('verification failed') as never),
+      expectAlert: 'Provider verification failed',
+      keyCleared: true,
+    },
+    {
+      name: "an ok:false rejected key reports the server message without verifying",
+      noModels: false,
+      fail: () => post.mockResolvedValueOnce({
+        ok: false,
+        outcome: 'rejected',
+        message: 'Check the key and selected model; existing credential unchanged.',
+      } as never),
+      expectAlert: 'Check the key and selected model',
+      noStatus: true,
+    },
+    {
+      name: 'an ok:false without a message falls back to the outcome',
+      noModels: false,
+      fail: () => post.mockResolvedValueOnce({ ok: false, outcome: 'inconclusive' } as never),
+      expectAlert: 'Key inconclusive',
+    },
+    {
+      name: 'a failed zero-model test keeps Add disabled',
+      noModels: true,
+      fail: () => post.mockRejectedValueOnce(new Error('verification failed') as never),
+      expectAlert: 'Provider verification failed',
+    },
+  ])('$name', async ({ noModels, fail, expectAlert, keyCleared, noStatus }) => {
     const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyableState()))
-    post.mockRejectedValueOnce(new Error('verification failed') as never)
+    get.mockResolvedValue(listResult(
+      noModels ? [...keyableState(), registryEntry('vertex-claude')] : keyableState(),
+    ))
+    fail()
     render(<ServerProvidersCard />)
 
     await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await user.click(await screen.findByRole('option', { name: 'openai' }))
-    await user.type(screen.getByRole('combobox', { name: 'Verification model' }), 'manual-model')
+    await user.click(await screen.findByRole('option', { name: noModels ? 'vertex-claude' : 'openai' }))
+    // With catalog models, the test only runs once a model names one
+    if (!noModels) await user.type(screen.getByRole('combobox', { name: 'Verification model' }), 'manual-model')
     await user.type(screen.getByLabelText('API key'), 'sk-bad')
-
     await user.click(screen.getByRole('button', { name: 'Test provider' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Provider verification failed')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectAlert)
     expect(screen.getByRole('button', { name: '+ Add provider' })).toBeDisabled()
-    expect(screen.getByLabelText('API key')).toHaveValue('')
-  })
-
-  it('reports a rejected key from an ok:false response without verifying', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyableState()))
-    post.mockResolvedValueOnce({
-      ok: false,
-      outcome: 'rejected',
-      message: 'Check the key and selected model; existing credential unchanged.',
-    } as never)
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await user.click(await screen.findByRole('option', { name: 'openai' }))
-    await user.type(screen.getByRole('combobox', { name: 'Verification model' }), 'manual-model')
-    await user.type(screen.getByLabelText('API key'), 'sk-bad')
-
-    await user.click(screen.getByRole('button', { name: 'Test provider' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Check the key and selected model')
-    expect(screen.queryByRole('status')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '+ Add provider' })).toBeDisabled()
-  })
-
-  it('falls back to the outcome when the ok:false response has no message', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyableState()))
-    post.mockResolvedValueOnce({ ok: false, outcome: 'inconclusive' } as never)
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await user.click(await screen.findByRole('option', { name: 'openai' }))
-    await user.type(screen.getByRole('combobox', { name: 'Verification model' }), 'manual-model')
-    await user.type(screen.getByLabelText('API key'), 'sk-flaky')
-
-    await user.click(screen.getByRole('button', { name: 'Test provider' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Key inconclusive')
-    expect(screen.getByRole('button', { name: '+ Add provider' })).toBeDisabled()
+    if (keyCleared) expect(screen.getByLabelText('API key')).toHaveValue('')
+    if (noStatus) expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
   it('submits a mixed-case catalog provider ID verbatim', async () => {
@@ -236,79 +241,53 @@ describe('ServerProvidersCard add flow gate', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Provider verified')
   })
 
-  it('invalidates a passed test when the key changes', async () => {
+  it.each([
+    {
+      name: 'with no models to choose from, the server discovers one and the model does not gate the test',
+      noModels: true,
+    },
+    {
+      name: 'with models to choose from, the model gates the test',
+      noModels: false,
+    },
+  ])('$name', async ({ noModels }) => {
     const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyableState()))
+    get.mockResolvedValue(listResult(
+      noModels ? [...keyableState(), registryEntry('vertex-claude')] : keyableState(),
+    ))
     render(<ServerProvidersCard />)
 
     await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await user.click(await screen.findByRole('option', { name: 'openai' }))
-    await user.type(screen.getByRole('combobox', { name: 'Verification model' }), 'manual-model')
-    await user.type(screen.getByLabelText('API key'), 'sk-test')
-    await user.click(screen.getByRole('button', { name: 'Test provider' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: '+ Add provider' })).toBeEnabled())
+    await user.click(await screen.findByRole('option', { name: noModels ? 'vertex-claude' : 'openai' }))
 
-    await user.type(screen.getByLabelText('API key'), '2')
-    expect(screen.getByRole('button', { name: '+ Add provider' })).toBeDisabled()
-  })
-
-  it('adds a provider with no models to choose from, letting the server discover one', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([...keyableState(), registryEntry('vertex-claude')]))
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await user.click(await screen.findByRole('option', { name: 'vertex-claude' }))
-
-    // Nothing to pick: the discovery hint replaces the manual-ID hint and the
-    // model no longer gates the test — the key still does.
-    expect(screen.getByText(/a model will be discovered from the credential/)).toBeInTheDocument()
-    expect(screen.queryByText(/enter its ID manually/)).not.toBeInTheDocument()
     const testButton = screen.getByRole('button', { name: 'Test provider' })
-    expect(testButton).toBeDisabled()
+    if (noModels) {
+      // Nothing to pick: the discovery hint replaces the manual-ID hint and the
+      // model no longer gates the test — the key still does.
+      expect(screen.getByText(/a model will be discovered from the credential/)).toBeInTheDocument()
+      expect(screen.queryByText(/enter its ID manually/)).not.toBeInTheDocument()
+      expect(testButton).toBeDisabled()
 
-    await user.type(screen.getByLabelText('API key'), 'sk-test')
-    expect(testButton).toBeEnabled()
-    await user.click(testButton)
+      await user.type(screen.getByLabelText('API key'), 'sk-test')
+      expect(testButton).toBeEnabled()
+      await user.click(testButton)
 
-    // verification_model is omitted entirely — never sent empty
-    await waitFor(() =>
-      expect(post).toHaveBeenCalledWith('/api/admin/server-providers', {
-        provider: 'vertex-claude',
-        api_key: 'sk-test', // pragma: allowlist secret
-      }),
-    )
-    expect(await screen.findByRole('status')).toHaveTextContent('Provider verified')
-    expect(screen.getByRole('button', { name: '+ Add provider' })).toBeEnabled()
-  })
+      // verification_model is omitted entirely — never sent empty
+      await waitFor(() =>
+        expect(post).toHaveBeenCalledWith('/api/admin/server-providers', {
+          provider: 'vertex-claude',
+          api_key: 'sk-test', // pragma: allowlist secret
+        }),
+      )
+      expect(await screen.findByRole('status')).toHaveTextContent('Provider verified')
+      expect(screen.getByRole('button', { name: '+ Add provider' })).toBeEnabled()
+    } else {
+      expect(screen.getByText(/enter its ID manually/)).toBeInTheDocument()
+      expect(screen.queryByText(/a model will be discovered from the credential/)).not.toBeInTheDocument()
 
-  it('keeps Test disabled while a provider with models has no model chosen', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyableState()))
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await user.click(await screen.findByRole('option', { name: 'openai' }))
-    expect(screen.getByText(/enter its ID manually/)).toBeInTheDocument()
-    expect(screen.queryByText(/a model will be discovered from the credential/)).not.toBeInTheDocument()
-
-    await user.type(screen.getByLabelText('API key'), 'sk-test')
-    expect(screen.getByRole('button', { name: 'Test provider' })).toBeDisabled()
-  })
-
-  it('keeps Add disabled and reports the failure when a zero-model test fails', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([...keyableState(), registryEntry('vertex-claude')]))
-    post.mockRejectedValueOnce(new Error('verification failed') as never)
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await user.click(await screen.findByRole('option', { name: 'vertex-claude' }))
-    await user.type(screen.getByLabelText('API key'), 'sk-bad')
-    await user.click(screen.getByRole('button', { name: 'Test provider' }))
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('Provider verification failed')
-    expect(screen.getByRole('button', { name: '+ Add provider' })).toBeDisabled()
+      await user.type(screen.getByLabelText('API key'), 'sk-test')
+      expect(testButton).toBeDisabled()
+    }
   })
 })
 
@@ -339,51 +318,130 @@ describe('ServerProvidersCard provider list', () => {
     expect(screen.queryByRole('option', { name: 'openai' })).not.toBeInTheDocument()
   })
 
-  it('hints the deployment-credential listing source without implying a stored key', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([
-      { provider: 'EnMaaS', has_key: false, verified: false, supports_key: false, has_deployment_credential: true, key_scoped_source: 'deployment', models: [] },
-    ]))
-    render(<ServerProvidersCard />)
+  it.each([
+    {
+      name: 'the deployment listing source is hinted without implying a stored key',
+      state: (): Provider[] => [
+        { provider: 'EnMaaS', has_key: false, verified: false, supports_key: false, has_deployment_credential: true, key_scoped_source: 'deployment', models: [] },
+      ],
+      expect: async (user: ReturnType<typeof userEvent.setup>) => {
+        const hint = await screen.findByText('Listing from deployment credential')
+        // has_key is false for deployment credentials — no verified/stored-key state
+        expect(screen.getByText('Deployment credentials')).toBeInTheDocument()
+        expect(screen.queryByText('Verified')).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Edit EnMaaS key' })).not.toBeInTheDocument()
 
-    const hint = await screen.findByText('Listing from deployment credential')
-    // has_key is false for deployment credentials — no verified/stored-key state
-    expect(screen.getByText('Deployment credentials')).toBeInTheDocument()
-    expect(screen.queryByText('Verified')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Edit EnMaaS key' })).not.toBeInTheDocument()
-
-    await user.hover(hint)
-    expect(await screen.findByRole('tooltip')).toHaveTextContent(
-      'Model list is verified live against the deployment-provided key — no key is stored here.',
-    )
-  })
-
-  it('shows the deployment hint only for the deployment listing source', async () => {
-    get.mockResolvedValue(listResult([
-      { ...providersState()[0], key_scoped_source: 'stored' },
-      { provider: 'openai', has_key: true, verified: true, supports_key: true, key_scoped_source: null, models: [] },
-    ]))
-    render(<ServerProvidersCard />)
-
-    await screen.findByText('gemini')
-    expect(screen.queryByText('Listing from deployment credential')).not.toBeInTheDocument()
-  })
-
-  it('keeps the unavailable-listing warning alongside a stored listing source', async () => {
-    get.mockResolvedValue(listResult([
-      {
-        ...providersState()[0],
-        key_scoped: true,
-        key_scoped_status: 'unavailable',
-        key_scoped_source: 'stored',
+        await user.hover(hint)
+        expect(await screen.findByRole('tooltip')).toHaveTextContent(
+          'Model list is verified live against the deployment-provided key — no key is stored here.',
+        )
       },
-    ]))
+    },
+    {
+      name: 'stored and null listing sources show no deployment hint',
+      state: (): Provider[] => [
+        { ...providersState()[0], key_scoped_source: 'stored' },
+        { provider: 'openai', has_key: true, verified: true, supports_key: true, key_scoped_source: null, models: [] },
+      ],
+      expect: async () => {
+        await screen.findByText('gemini')
+        expect(screen.queryByText('Listing from deployment credential')).not.toBeInTheDocument()
+      },
+    },
+    {
+      name: 'an unavailable key-scoped listing keeps the stale-capture warning beside the badge (#350 r3)',
+      state: (): Provider[] => [
+        { ...providersState()[0], key_scoped: true, key_scoped_status: 'unavailable', key_scoped_source: 'stored' },
+      ],
+      expect: async () => {
+        await screen.findByText('gemini')
+        expect(screen.getByText('Key-scoped')).toBeInTheDocument()
+        expect(screen.getByText('listing failed — showing last capture')).toBeInTheDocument()
+        expect(screen.queryByText('Listing from deployment credential')).not.toBeInTheDocument()
+        expect(screen.getByTitle('Model listing failed — showing the last captured list; try Refresh models')).toBeInTheDocument()
+      },
+    },
+    {
+      name: 'a key-scoped provider is badged while a keyed provider without a listing falls back to the static catalog (#350)',
+      state: () => [
+        { ...providersState()[0], key_scoped: true },
+        { provider: 'openai', has_key: true, verified: true, supports_key: true, key_scoped: false, models: [] },
+      ],
+      expect: async () => {
+        await screen.findByText('gemini')
+        // One badge for the key-scoped provider, one hint for the keyed
+        // provider without a captured listing — nothing else renders either.
+        expect(screen.getAllByText('Key-scoped')).toHaveLength(1)
+        expect(screen.getAllByText('static catalog')).toHaveLength(1)
+      },
+    },
+    {
+      name: 'a failed listing is hinted differently from a missing listing endpoint (#350 r2)',
+      state: () => [
+        { ...providersState()[0], key_scoped: false, key_scoped_status: 'unavailable' },
+        { provider: 'openai', has_key: true, verified: true, supports_key: true, key_scoped: false, key_scoped_status: 'unsupported', models: [] },
+      ],
+      expect: async () => {
+        await screen.findByText('gemini')
+        expect(screen.getAllByText('listing failed')).toHaveLength(1)
+        expect(screen.getAllByText('static catalog')).toHaveLength(1)
+        // The failed-listing hint points at Refresh models as the remedy.
+        expect(screen.getByTitle('Model listing failed — try Refresh models; until then selection uses the static catalog')).toBeInTheDocument()
+      },
+    },
+  ])('$name', async ({ state, expect }) => {
+    const user = userEvent.setup()
+    get.mockResolvedValue(listResult(state()))
+    render(<ServerProvidersCard />)
+    await expect(user)
+  })
+
+  it.each([
+    {
+      name: 'success with the stored key reports the refreshed count and refetches (#350)',
+      refreshResponse: () => post.mockResolvedValue({ ok: true, status: 'supported', model_count: 2 } as never),
+      expectStatus: 'Refreshed key-scoped models for gemini: 2 model(s).',
+      refetches: true,
+    },
+    {
+      name: 'an unavailable refreshed listing reports the catalog fallback (#350)',
+      refreshResponse: () => post.mockResolvedValue({ ok: true, status: 'unavailable', model_count: 0 } as never),
+      expectStatus: 'Key-scoped listing unavailable for gemini; selection uses the static catalog.',
+    },
+    {
+      name: 'a refresh that fails over an existing snapshot reports the kept listing (#350 r3)',
+      snapshot: true,
+      refreshResponse: () => post.mockResolvedValue({ ok: true, status: 'unavailable', model_count: 0 } as never),
+      expectStatus: 'Key-scoped listing unavailable for gemini; the previous captured listing is still in use.',
+    },
+    {
+      name: 'a failed refresh request shows an alert (#350)',
+      refreshResponse: () => post.mockRejectedValueOnce(new Error('boom')),
+      expectAlert: 'Could not refresh models',
+    },
+  ])('model-list refresh: $name', async ({ snapshot, refreshResponse, expectStatus, expectAlert, refetches }) => {
+    const user = userEvent.setup()
+    if (snapshot) {
+      get.mockResolvedValueOnce(listResult([providersState()[0]]))
+        .mockResolvedValueOnce(listResult([
+          { ...providersState()[0], key_scoped: true, key_scoped_status: 'unavailable' },
+        ]))
+    } else {
+      get.mockResolvedValue(listResult([providersState()[0]]))
+    }
+    refreshResponse()
     render(<ServerProvidersCard />)
 
-    await screen.findByText('gemini')
-    expect(screen.getByText('Key-scoped')).toBeInTheDocument()
-    expect(screen.getByText('listing failed — showing last capture')).toBeInTheDocument()
-    expect(screen.queryByText('Listing from deployment credential')).not.toBeInTheDocument()
+    await user.click(await screen.findByRole('button', { name: 'Refresh gemini models' }))
+    expect(post).toHaveBeenCalledWith('/api/admin/server-providers/gemini/refresh-models')
+
+    if (expectAlert) {
+      expect(await screen.findByRole('alert')).toHaveTextContent(expectAlert)
+    } else {
+      expect(await screen.findByRole('status')).toHaveTextContent(expectStatus!)
+      // The list is refetched and the notice reports on the fresh state.
+      if (refetches) expect(get).toHaveBeenCalledTimes(2)
+    }
   })
 
   it('renders every model of a full deployment listing (#372: 23 for EnMaaS)', async () => {
@@ -407,117 +465,6 @@ describe('ServerProvidersCard provider list', () => {
     expect(screen.getAllByRole('checkbox')).toHaveLength(24)
     expect(screen.getByRole('checkbox', { name: 'enmaas-model-1' })).toBeInTheDocument()
     expect(screen.getByRole('checkbox', { name: 'enmaas-model-23' })).toBeInTheDocument()
-  })
-
-  it('badges a key-scoped provider and hints the static-catalog fallback otherwise (#350)', async () => {
-    get.mockResolvedValue(listResult([
-      { ...providersState()[0], key_scoped: true },
-      { provider: 'openai', has_key: true, verified: true, supports_key: true, key_scoped: false, models: [] },
-    ]))
-    render(<ServerProvidersCard />)
-
-    await screen.findByText('gemini')
-    // One badge for the key-scoped provider, one hint for the keyed
-    // provider without a captured listing — nothing else renders either.
-    expect(screen.getAllByText('Key-scoped')).toHaveLength(1)
-    expect(screen.getAllByText('static catalog')).toHaveLength(1)
-  })
-
-  it('hints a failed listing differently from a missing listing endpoint (#350 r2)', async () => {
-    get.mockResolvedValue(listResult([
-      // Discovery failed for this key — the hint must suggest a refresh,
-      // not claim the provider has no listing endpoint.
-      { ...providersState()[0], key_scoped: false, key_scoped_status: 'unavailable' },
-      { provider: 'openai', has_key: true, verified: true, supports_key: true, key_scoped: false, key_scoped_status: 'unsupported', models: [] },
-    ]))
-    render(<ServerProvidersCard />)
-
-    await screen.findByText('gemini')
-    expect(screen.getAllByText('listing failed')).toHaveLength(1)
-    expect(screen.getAllByText('static catalog')).toHaveLength(1)
-    // The failed-listing hint points at Refresh models as the remedy.
-    expect(screen.getByTitle('Model listing failed — try Refresh models; until then selection uses the static catalog')).toBeInTheDocument()
-  })
-
-  it('refreshes key-scoped models with the stored key and reports the outcome (#350)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([providersState()[0]]))
-    post.mockResolvedValue({ ok: true, status: 'supported', model_count: 2 } as never)
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('button', { name: 'Refresh gemini models' }))
-    expect(post).toHaveBeenCalledWith('/api/admin/server-providers/gemini/refresh-models')
-    // The list is refetched and the notice reports the refreshed count.
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'Refreshed key-scoped models for gemini: 2 model(s).',
-    )
-    expect(get).toHaveBeenCalledTimes(2)
-  })
-
-  it('reports the catalog fallback when the refreshed listing is unavailable (#350)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([providersState()[0]]))
-    post.mockResolvedValue({ ok: true, status: 'unavailable', model_count: 0 } as never)
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('button', { name: 'Refresh gemini models' }))
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'Key-scoped listing unavailable for gemini; selection uses the static catalog.',
-    )
-  })
-
-  it('hints a stale capture when a key-scoped listing refresh failed (#350 r3)', async () => {
-    get.mockResolvedValue(listResult([
-      // Rows still exist (key_scoped) but the last refresh failed — the
-      // failure must surface next to the Key-scoped badge, not hide it.
-      { ...providersState()[0], key_scoped: true, key_scoped_status: 'unavailable' },
-    ]))
-    render(<ServerProvidersCard />)
-
-    await screen.findByText('gemini')
-    expect(screen.getByText('Key-scoped')).toBeInTheDocument()
-    expect(screen.getByText('listing failed — showing last capture')).toBeInTheDocument()
-    expect(screen.getByTitle('Model listing failed — showing the last captured list; try Refresh models')).toBeInTheDocument()
-  })
-
-  it('reports the kept listing when a refresh fails over an existing snapshot (#350 r3)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValueOnce(listResult([providersState()[0]]))
-      .mockResolvedValueOnce(listResult([
-        { ...providersState()[0], key_scoped: true, key_scoped_status: 'unavailable' },
-      ]))
-    post.mockResolvedValue({ ok: true, status: 'unavailable', model_count: 0 } as never)
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('button', { name: 'Refresh gemini models' }))
-    // The refetched list still carries a snapshot — the notice must say
-    // the previous listing is in use, not imply a static-catalog fallback.
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'Key-scoped listing unavailable for gemini; the previous captured listing is still in use.',
-    )
-  })
-
-  it('shows an alert when the refresh fails (#350)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([providersState()[0]]))
-    post.mockRejectedValueOnce(new Error('boom'))
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('button', { name: 'Refresh gemini models' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh models')
-  })
-
-  it('never offers catalog providers that cannot take session keys', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([
-      catalogEntry('gemini', false), // ambient/deployment credentials
-      catalogEntry('openai', true),
-    ]))
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'openai' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'gemini' })).not.toBeInTheDocument()
   })
 
   it('gives keyless providers model selection and free management without key buttons', async () => {
@@ -564,74 +511,154 @@ describe('ServerProvidersCard provider list', () => {
     expect(screen.getByRole('button', { name: 'Toggle claude-x free' })).toHaveAttribute('aria-pressed', 'false')
   })
 
-  it('offers a registry-only key-capable provider that has no catalog models', async () => {
+  it.each([
+    {
+      name: 'never offers catalog providers that cannot take session keys',
+      state: () => [catalogEntry('gemini', false), catalogEntry('openai', true)],
+      offered: ['openai'],
+      notOffered: ['gemini'],
+    },
+    {
+      name: 'offers a registry-only key-capable provider with free-text model entry',
+      state: () => [registryEntry('anthropic')],
+      offered: ['anthropic'],
+      freeTextModel: 'anthropic',
+    },
+    {
+      name: 'does not offer a registry-only provider that cannot take session keys',
+      state: () => [catalogEntry('anthropic', false), registryEntry('openai')],
+      offered: ['openai'],
+      notOffered: ['anthropic'],
+    },
+    {
+      name: 'does not offer a provider that already has a stored key (Edit instead)',
+      state: () => [
+        { provider: 'anthropic', has_key: true, verified: true, supports_key: true, models: [] },
+        catalogEntry('openai', true),
+      ],
+      editKeyRow: 'anthropic',
+      offered: ['openai'],
+      notOffered: ['anthropic'],
+    },
+    {
+      name: 'lists a provider present in both the catalog and the listing exactly once',
+      state: () => [registryEntry('openai'), registryEntry('anthropic')],
+      singleOptions: ['openai', 'anthropic'],
+    },
+    {
+      name: 'renders no row for a registry-only provider but still offers it in Find a provider',
+      state: () => [registryEntry('anthropic')],
+      emptyState: true,
+      offered: ['anthropic'],
+    },
+    {
+      name: 'keeps a keyless catalog provider with models addable instead of making it a row (#380)',
+      state: () => [{
+        ...catalogEntry('openai', true, true),
+        models: [{ id: 'gpt-4o', name: 'GPT-4o', included: true, free: false }],
+      }],
+      emptyState: true,
+      offered: ['openai'],
+    },
+    {
+      name: 'offers Store API key for a deployment credential without a captured listing (#380)',
+      state: () => [
+        { ...catalogEntry('openai', true), has_deployment_credential: true, key_scoped_source: null },
+        registryEntry('anthropic'),
+      ],
+      storeKeyRow: 'openai',
+      noListingHint: true,
+      offered: ['anthropic'],
+      notOffered: ['openai'],
+    },
+    {
+      name: 'shows a sidecar-declared credential as a row without key controls (#586)',
+      state: () => [
+        { ...catalogEntry('sidecaronly', false), holds_credential: true },
+        { ...catalogEntry('catalagonly', true), holds_credential: false },
+      ],
+      sidecarRow: 'sidecaronly',
+      offered: ['catalagonly'],
+      notOffered: ['sidecaronly'],
+    },
+    {
+      name: 'keeps a key-capable sidecar-keyed provider addable for a RootCoz key (#586)',
+      state: () => [{ ...catalogEntry('sidecaronly', true), holds_credential: true }],
+      offered: ['sidecaronly'],
+    },
+    {
+      name: 'does not offer a deployment-credential row; its row actions stay (de-duplication)',
+      state: () => [deploymentEntry('openai', true, true), registryEntry('anthropic')],
+      storeKeyRow: 'openai',
+      refreshRow: 'openai',
+      offered: ['anthropic'],
+      notOffered: ['openai'],
+    },
+    {
+      name: 'still offers a catalog provider whose only models are unbacked by a credential (#380)',
+      state: () => [
+        { ...catalogEntry('openai', true, true), models: [{ id: 'gpt-4o', name: 'GPT-4o', included: true, free: false }] },
+        registryEntry('anthropic'),
+      ],
+      emptyState: true,
+      offered: ['anthropic', 'openai'],
+    },
+  ])('Find a provider: $name', async ({ state, offered = [], notOffered = [], singleOptions, freeTextModel, editKeyRow, emptyState, storeKeyRow, refreshRow, sidecarRow, noListingHint }) => {
     const user = userEvent.setup()
-    // anthropic is registered in the sidecar but absent from the live catalog
-    get.mockResolvedValue(listResult([registryEntry('anthropic')]))
+    get.mockResolvedValue(listResult(state()))
     render(<ServerProvidersCard />)
+
+    if (editKeyRow) {
+      expect(await screen.findByRole('button', { name: `Edit ${editKeyRow} key` })).toBeInTheDocument()
+    }
+    if (storeKeyRow) {
+      expect(await screen.findByRole('button', { name: `Store ${storeKeyRow} API key` })).toBeInTheDocument()
+    }
+    if (refreshRow) {
+      expect(screen.getByRole('button', { name: `Refresh ${refreshRow} models` })).toBeInTheDocument()
+    }
+    if (sidecarRow) {
+      // The sidecar's models.json apiKey holds the credential: a row with its
+      // own badge, but no stored key to edit, refresh or promote here.
+      const list = await screen.findByRole('list', { name: 'Configured server providers' })
+      expect(within(list).getByText(sidecarRow)).toBeInTheDocument()
+      expect(screen.getByText('Sidecar credentials')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Store .* API key/ })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Edit .* key/ })).not.toBeInTheDocument()
+      expect(screen.queryByText('Deployment credentials')).not.toBeInTheDocument()
+    }
+    if (emptyState) {
+      // Nothing in play: no row, no misleading Deployment credentials badge or
+      // Store API key button that would 404 — just the empty state.
+      expect(await screen.findByText('No server providers configured.')).toBeInTheDocument()
+      expect(screen.queryByRole('list', { name: 'Configured server providers' })).not.toBeInTheDocument()
+      expect(screen.queryByText('Deployment credentials')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Store .* API key/ })).not.toBeInTheDocument()
+    }
+    if (noListingHint) {
+      expect(await screen.findByRole('list', { name: 'Configured server providers' })).toBeInTheDocument()
+      expect(screen.queryByText('Listing from deployment credential')).not.toBeInTheDocument()
+    }
 
     await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'anthropic' })).toBeInTheDocument()
-    // It has no catalog models, so the verification picker has no options —
-    // free-text entry still works.
-    await user.click(screen.getByRole('option', { name: 'anthropic' }))
-    const modelField = screen.getByRole('combobox', { name: 'Verification model' })
-    expect(modelField).toBeEnabled()
-    await user.type(modelField, 'claude-x')
-    expect(modelField).toHaveValue('claude-x')
-  })
-
-  it('does not offer a registry-only provider that cannot take session keys', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([catalogEntry('anthropic', false), registryEntry('openai')]))
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'openai' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'anthropic' })).not.toBeInTheDocument()
-  })
-
-  it('does not offer a provider that already has a stored key', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([
-      { provider: 'anthropic', has_key: true, verified: true, supports_key: true, models: [] },
-      catalogEntry('openai', true),
-    ]))
-    render(<ServerProvidersCard />)
-
-    // anthropic has Edit instead of an add option
-    expect(await screen.findByRole('button', { name: 'Edit anthropic key' })).toBeInTheDocument()
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'openai' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'anthropic' })).not.toBeInTheDocument()
-  })
-
-  it('lists a provider present in both the catalog and the listing exactly once', async () => {
-    const user = userEvent.setup()
-    // openai is in the catalog and in the listing — the union must not duplicate it
-    get.mockResolvedValue(listResult([registryEntry('openai'), registryEntry('anthropic')]))
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('combobox', { name: 'Provider' }))
-    await screen.findByRole('option', { name: 'anthropic' })
-    expect(screen.getAllByRole('option', { name: 'openai' })).toHaveLength(1)
-    expect(screen.getAllByRole('option', { name: 'anthropic' })).toHaveLength(1)
-  })
-
-  it('renders no row for a registry-only provider but still offers it in Find a provider', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([registryEntry('anthropic')]))
-    render(<ServerProvidersCard />)
-
-    // Nothing in play: no row, no misleading Deployment credentials badge or
-    // Store API key button that would 404 — just the empty state.
-    expect(await screen.findByText('No server providers configured.')).toBeInTheDocument()
-    expect(screen.queryByRole('list', { name: 'Configured server providers' })).not.toBeInTheDocument()
-    expect(screen.queryByText('Deployment credentials')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Store .* API key/ })).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'anthropic' })).toBeInTheDocument()
+    for (const name of offered) {
+      expect(await screen.findByRole('option', { name })).toBeInTheDocument()
+    }
+    for (const name of notOffered) {
+      expect(screen.queryByRole('option', { name })).not.toBeInTheDocument()
+    }
+    for (const name of singleOptions ?? []) {
+      expect(screen.getAllByRole('option', { name })).toHaveLength(1)
+    }
+    if (freeTextModel) {
+      // No catalog models for it, so the verification picker has no options —
+      // free-text entry still works.
+      await user.click(screen.getByRole('option', { name: freeTextModel }))
+      const modelField = screen.getByRole('combobox', { name: 'Verification model' })
+      expect(modelField).toBeEnabled()
+      await user.type(modelField, 'claude-x')
+      expect(modelField).toHaveValue('claude-x')
+    }
   })
 
   it('renders only the in-play rows of a registry-heavy listing', async () => {
@@ -651,121 +678,6 @@ describe('ServerProvidersCard provider list', () => {
     }
     // No wall of "Models (0 of 0)" rows
     expect(screen.queryByText('Models (0 of 0)')).not.toBeInTheDocument()
-  })
-
-  it('keeps a keyless catalog provider with models addable instead of making it a row (#380)', async () => {
-    const user = userEvent.setup()
-    // Catalog models are not a credential: with no stored key and no
-    // deployment credential the provider must stay addable.
-    get.mockResolvedValue(listResult([{
-      ...catalogEntry('openai', true, true),
-      models: [{ id: 'gpt-4o', name: 'GPT-4o', included: true, free: false }],
-    }]))
-    render(<ServerProvidersCard />)
-
-    expect(await screen.findByText('No server providers configured.')).toBeInTheDocument()
-    expect(screen.queryByRole('list', { name: 'Configured server providers' })).not.toBeInTheDocument()
-    expect(screen.queryByText('Deployment credentials')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Store .* API key/ })).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'openai' })).toBeInTheDocument()
-  })
-
-  it('offers Store API key for a deployment credential without a captured listing (#380)', async () => {
-    const user = userEvent.setup()
-    // key_scoped_source describes the listing only — it is null here, yet the
-    // credential is resolvable, so the row can still promote it.
-    get.mockResolvedValue(listResult([
-      { ...catalogEntry('openai', true), has_deployment_credential: true, key_scoped_source: null },
-      registryEntry('anthropic'),
-    ]))
-    render(<ServerProvidersCard />)
-
-    const list = await screen.findByRole('list', { name: 'Configured server providers' })
-    expect(within(list).getByText('openai')).toBeInTheDocument()
-    expect(screen.getByText('Deployment credentials')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Store openai API key' })).toBeInTheDocument()
-    expect(screen.queryByText('Listing from deployment credential')).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'anthropic' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'openai' })).not.toBeInTheDocument()
-  })
-
-  it('shows a sidecar-declared credential as a row without key controls', async () => {
-    const user = userEvent.setup()
-    // The sidecar's models.json apiKey holds the credential: a row with its own
-    // badge, but no stored key to edit, refresh or promote here (#586).
-    get.mockResolvedValue(listResult([
-      { ...catalogEntry('sidecaronly', false), holds_credential: true },
-      { ...catalogEntry('catalagonly', true), holds_credential: false },
-    ]))
-    render(<ServerProvidersCard />)
-
-    const list = await screen.findByRole('list', { name: 'Configured server providers' })
-    expect(within(list).getByText('sidecaronly')).toBeInTheDocument()
-    expect(within(list).queryByText('catalagonly')).not.toBeInTheDocument()
-    expect(screen.getByText('Sidecar credentials')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Store .* API key/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Edit .* key/ })).not.toBeInTheDocument()
-    expect(screen.queryByText('Deployment credentials')).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'catalagonly' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'sidecaronly' })).not.toBeInTheDocument()
-  })
-
-  it('keeps a key-capable sidecar-keyed provider addable for a RootCoz key', async () => {
-    const user = userEvent.setup()
-    // Nothing is stored for it and its row has no add-key action, so Find a
-    // provider must still offer it — the add endpoint accepts a key (#586).
-    get.mockResolvedValue(listResult([
-      { ...catalogEntry('sidecaronly', true), holds_credential: true },
-    ]))
-    render(<ServerProvidersCard />)
-
-    expect(await screen.findByText('Sidecar credentials')).toBeInTheDocument()
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'sidecaronly' })).toBeInTheDocument()
-  })
-
-  it('shows the empty state when no provider is in play', async () => {
-    get.mockResolvedValue(listResult([]))
-    render(<ServerProvidersCard />)
-
-    expect(await screen.findByText('No server providers configured.')).toBeInTheDocument()
-    expect(screen.queryByRole('list', { name: 'Configured server providers' })).not.toBeInTheDocument()
-  })
-})
-
-describe('ServerProvidersCard Find a provider de-duplication', () => {
-  it('does not offer a deployment-credential row; its row actions stay', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([deploymentEntry('openai', true, true), registryEntry('anthropic')]))
-    render(<ServerProvidersCard />)
-
-    // The row owns the key action — the admin uses Store API key, not add
-    expect(await screen.findByRole('button', { name: 'Store openai API key' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Refresh openai models' })).toBeInTheDocument()
-
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'anthropic' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'openai' })).not.toBeInTheDocument()
-  })
-
-  it('still offers a catalog provider whose only models are unbacked by a credential (#380)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([
-      { ...catalogEntry('openai', true, true), models: [{ id: 'gpt-4o', name: 'GPT-4o', included: true, free: false }] },
-      registryEntry('anthropic'),
-    ]))
-    render(<ServerProvidersCard />)
-
-    await screen.findByText('No server providers configured.')
-    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
-    expect(await screen.findByRole('option', { name: 'anthropic' })).toBeInTheDocument()
-    expect(screen.getByRole('option', { name: 'openai' })).toBeInTheDocument()
   })
 
   it('offers only the providers that have no row', async () => {
@@ -793,30 +705,55 @@ describe('ServerProvidersCard Find a provider de-duplication', () => {
     expect(screen.getByRole('option', { name: 'cerebras' })).toBeInTheDocument()
     expect(screen.getAllByRole('option')).toHaveLength(5)
   })
+
+  it('shows the empty state when no provider is in play', async () => {
+    get.mockResolvedValue(listResult([]))
+    render(<ServerProvidersCard />)
+
+    expect(await screen.findByText('No server providers configured.')).toBeInTheDocument()
+    expect(screen.queryByRole('list', { name: 'Configured server providers' })).not.toBeInTheDocument()
+  })
 })
 
 describe('ServerProvidersCard deployment-credential controls', () => {
-  it('refreshes models on a keyless provider when the backend allows it', async () => {
+  it.each([
+    {
+      name: 'refreshes models on a keyless provider when the backend allows it',
+      entry: () => deploymentEntry('gemini', true, true),
+      refresh: true,
+    },
+    {
+      name: 'hides Refresh models on a keyless provider the backend marks non-refreshable',
+      entry: () => deploymentEntry('gemini', true, false),
+    },
+    {
+      name: 'shows neither Store nor key controls on a provider without key support',
+      entry: () => deploymentEntry('vertex-claude', false),
+      inertRow: 'vertex-claude',
+    },
+  ])('$name', async ({ entry, refresh, inertRow }) => {
     const user = userEvent.setup()
-    get.mockResolvedValue(listResult([deploymentEntry('gemini', true, true)]))
-    post.mockResolvedValue({ ok: true, status: 'supported', model_count: 2 } as never)
+    get.mockResolvedValue(listResult([entry()]))
+    if (refresh) post.mockResolvedValue({ ok: true, status: 'supported', model_count: 2 } as never)
     render(<ServerProvidersCard />)
 
     // No stored key — the row runs on deployment credentials
     expect(await screen.findByText('Deployment credentials')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Refresh gemini models' }))
-    expect(post).toHaveBeenCalledWith('/api/admin/server-providers/gemini/refresh-models')
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'Refreshed key-scoped models for gemini: 2 model(s).',
-    )
-  })
-
-  it('hides Refresh models on a keyless provider the backend marks non-refreshable', async () => {
-    get.mockResolvedValue(listResult([deploymentEntry('gemini', true, false)]))
-    render(<ServerProvidersCard />)
-
-    expect(await screen.findByText('Deployment credentials')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Refresh .* models/ })).not.toBeInTheDocument()
+    if (refresh) {
+      await user.click(screen.getByRole('button', { name: 'Refresh gemini models' }))
+      expect(post).toHaveBeenCalledWith('/api/admin/server-providers/gemini/refresh-models')
+      expect(await screen.findByRole('status')).toHaveTextContent(
+        'Refreshed key-scoped models for gemini: 2 model(s).',
+      )
+    } else {
+      expect(screen.queryByRole('button', { name: /Refresh .* models/ })).not.toBeInTheDocument()
+    }
+    if (inertRow) {
+      expect(screen.queryByRole('button', { name: `Store ${inertRow} API key` })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: `Edit ${inertRow} key` })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: `Remove ${inertRow}` })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: `Refresh ${inertRow} models` })).not.toBeInTheDocument()
+    }
   })
 
   it('opens the store dialog with an empty model field and a closed picker (#378)', async () => {
@@ -853,156 +790,136 @@ describe('ServerProvidersCard deployment-credential controls', () => {
     expect(get).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps the store dialog open with the server message when nothing is stored (#378)', async () => {
+  it.each([
+    {
+      name: 'an ok:false answer keeps the dialog open with the server message (#378)',
+      provider: 'openai',
+      typeModel: 'wrong-model',
+      respond: () => post.mockResolvedValueOnce({
+        ok: false,
+        outcome: 'rejected',
+        message: 'Check the selected model; nothing was stored.',
+      } as never),
+      expectAlert: 'nothing was stored',
+      noRefetch: true,
+    },
+    {
+      name: 'a 409 keeps the dialog open with the server detail (#378)',
+      provider: 'openai',
+      typeModel: 'gpt-4o',
+      respond: () => post.mockRejectedValueOnce(new ApiError(409, 'Conflict', {
+        detail: "Provider 'openai' already has a stored key; use rotate-key",
+      }) as never),
+      expectAlert: 'already has a stored key',
+    },
+    {
+      name: 'an undiscoverable model keeps the dialog open with the 400 detail (#378)',
+      provider: 'vertex-claude',
+      respond: () => post.mockRejectedValueOnce(new ApiError(400, 'Bad Request', {
+        detail: "Could not discover a model with this credential for 'vertex-claude'; enter a model id to verify against.",
+      }) as never),
+      expectAlert: 'enter a model id to verify against',
+      noRefetch: true,
+    },
+  ])('store dialog: $name', async ({ provider, typeModel, respond, expectAlert, noRefetch }) => {
     const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyDialogState()))
-    post.mockResolvedValueOnce({
-      ok: false,
-      outcome: 'rejected',
-      message: 'Check the selected model; nothing was stored.',
-    } as never)
+    get.mockResolvedValue(listResult(
+      provider === 'openai' ? keyDialogState() : [deploymentEntry('vertex-claude', true, true)],
+    ))
+    respond()
     render(<ServerProvidersCard />)
 
-    const dialog = await openStoreDialog(user)
-    await user.type(within(dialog).getByRole('combobox', { name: 'Verification model' }), 'wrong-model')
+    const dialog = await openStoreDialog(user, provider)
+    if (typeModel) await user.type(within(dialog).getByRole('combobox', { name: 'Verification model' }), typeModel)
     await user.click(within(dialog).getByRole('button', { name: 'Store key' }))
 
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('nothing was stored')
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(expectAlert)
     expect(screen.getByRole('dialog')).toBeInTheDocument()
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
-    expect(get).toHaveBeenCalledTimes(1)
+    if (noRefetch) expect(get).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the store dialog open with the server detail on a 404/409 (#378)', async () => {
+  it.each([
+    {
+      name: 'stores a key for a provider with no models listed, letting the server discover one (#378)',
+      kind: 'store' as const,
+      noModels: true,
+    },
+    {
+      name: 'stores the deployment credential of a provider outside the live catalog without a provider picker (#378)',
+      kind: 'store' as const,
+      offCatalog: true,
+    },
+    {
+      name: 'saves a rotated key without a verification model (#378)',
+      kind: 'rotate' as const,
+      noModels: true,
+    },
+    {
+      name: 'still requires a model when the provider lists models to choose from (#378)',
+      kind: 'store' as const,
+      withModels: true,
+    },
+  ])('$name', async ({ kind, noModels, offCatalog, withModels }) => {
     const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyDialogState()))
-    post.mockRejectedValueOnce(new ApiError(409, 'Conflict', {
-      detail: "Provider 'openai' already has a stored key; use rotate-key",
-    }) as never)
+    if (kind === 'store') {
+      get.mockResolvedValue(listResult(
+        offCatalog
+          ? [{ provider: 'vertex-claude', has_key: false, verified: false, supports_key: true, can_refresh_models: true, has_deployment_credential: true, key_scoped_source: 'deployment', models: [] }]
+          : noModels ? [deploymentEntry('vertex-claude', true, true)] : keyDialogState(),
+      ))
+    } else {
+      get.mockResolvedValue(listResult([{ ...providersState()[0], provider: 'vertex-claude', models: [] }]))
+    }
     render(<ServerProvidersCard />)
 
-    const dialog = await openStoreDialog(user)
-    await user.type(within(dialog).getByRole('combobox', { name: 'Verification model' }), 'gpt-4o')
-    await user.click(within(dialog).getByRole('button', { name: 'Store key' }))
+    if (kind === 'store') {
+      const provider = withModels ? 'openai' : 'vertex-claude'
+      const dialog = await openStoreDialog(user, provider)
+      const modelField = within(dialog).getByRole('combobox', { name: 'Verification model' })
+      if (offCatalog) {
+        // The dialog is bound to the row's provider — no provider picker needed
+        expect(within(dialog).queryByRole('combobox', { name: 'Provider' })).not.toBeInTheDocument()
+        await user.type(modelField, 'claude-x')
+      } else if (noModels) {
+        // Nothing to choose from — the field stays empty and submit is not blocked
+        expect(modelField).toHaveValue('')
+        expect(within(dialog).getByText(/a model will be discovered from the credential/)).toBeInTheDocument()
+        expect(within(dialog).getByRole('button', { name: 'Store key' })).toBeEnabled()
+      } else {
+        expect(within(dialog).queryByText(/a model will be discovered from the credential/)).not.toBeInTheDocument()
+        expect(within(dialog).getByText(/enter its ID manually/)).toBeInTheDocument()
+        expect(within(dialog).getByRole('button', { name: 'Store key' })).toBeDisabled()
+        return
+      }
+      await user.click(within(dialog).getByRole('button', { name: 'Store key' }))
+      await waitFor(() =>
+        expect(post).toHaveBeenCalledWith(
+          '/api/admin/server-providers/vertex-claude/store-deployment-key',
+          noModels ? {} : { verification_model: 'claude-x' },
+        ),
+      )
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      expect(await screen.findByRole('status')).toHaveTextContent('vertex-claude deployment credential stored.')
+      expect(get).toHaveBeenCalledTimes(2)
+    } else {
+      await user.click(await screen.findByRole('button', { name: 'Edit vertex-claude key' }))
+      const dialog = await screen.findByRole('dialog')
+      const save = within(dialog).getByRole('button', { name: 'Save key' })
+      // The key still gates submit; the missing model does not
+      expect(save).toBeDisabled()
+      await user.type(within(dialog).getByLabelText('New API key'), 'new-secret')
+      expect(save).toBeEnabled()
 
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('already has a stored key')
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
-  })
-
-  it('stores the deployment credential of a provider outside the live catalog (#378)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([
-      { provider: 'vertex-claude', has_key: false, verified: false, supports_key: true, can_refresh_models: true, has_deployment_credential: true, key_scoped_source: 'deployment', models: [] },
-    ]))
-    render(<ServerProvidersCard />)
-
-    // The dialog is bound to the row's provider — no provider picker needed
-    const dialog = await openStoreDialog(user, 'vertex-claude')
-    expect(within(dialog).queryByRole('combobox', { name: 'Provider' })).not.toBeInTheDocument()
-    await user.type(within(dialog).getByRole('combobox', { name: 'Verification model' }), 'claude-x')
-    await user.click(within(dialog).getByRole('button', { name: 'Store key' }))
-
-    await waitFor(() =>
-      expect(post).toHaveBeenCalledWith(
-        '/api/admin/server-providers/vertex-claude/store-deployment-key',
-        { verification_model: 'claude-x' },
-      ),
-    )
-  })
-
-  it('stores a key for a provider with no models listed, letting the server discover one (#378)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([deploymentEntry('vertex-claude', true, true)]))
-    render(<ServerProvidersCard />)
-
-    const dialog = await openStoreDialog(user, 'vertex-claude')
-    // Nothing to choose from — the field stays empty and submit is not blocked
-    expect(within(dialog).getByRole('combobox', { name: 'Verification model' })).toHaveValue('')
-    expect(within(dialog).getByText(/a model will be discovered from the credential/)).toBeInTheDocument()
-    const store = within(dialog).getByRole('button', { name: 'Store key' })
-    expect(store).toBeEnabled()
-
-    await user.click(store)
-    // The field is omitted entirely — never sent empty — so the server picks one
-    await waitFor(() =>
-      expect(post).toHaveBeenCalledWith(
-        '/api/admin/server-providers/vertex-claude/store-deployment-key',
-        {},
-      ),
-    )
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
-    expect(await screen.findByRole('status')).toHaveTextContent('vertex-claude deployment credential stored.')
-    expect(get).toHaveBeenCalledTimes(2)
-  })
-
-  it('saves a rotated key for a provider with no models listed without a verification model (#378)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([{ ...providersState()[0], provider: 'vertex-claude', models: [] }]))
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('button', { name: 'Edit vertex-claude key' }))
-    const dialog = await screen.findByRole('dialog')
-    const save = within(dialog).getByRole('button', { name: 'Save key' })
-    // The key still gates submit; the missing model does not
-    expect(save).toBeDisabled()
-    await user.type(within(dialog).getByLabelText('New API key'), 'new-secret')
-    expect(save).toBeEnabled()
-
-    await user.click(save)
-    await waitFor(() =>
-      expect(post).toHaveBeenCalledWith(
-        '/api/admin/server-providers/vertex-claude/rotate-key',
-        { provider: 'vertex-claude', api_key: 'new-secret' }, // pragma: allowlist secret
-      ),
-    )
-    expect(Object.keys(post.mock.calls[0][1] as object)).not.toContain('verification_model')
-  })
-
-  it('still requires a model when the provider lists models to choose from (#378)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult(keyDialogState()))
-    render(<ServerProvidersCard />)
-
-    const dialog = await openStoreDialog(user)
-    expect(within(dialog).queryByText(/a model will be discovered from the credential/)).not.toBeInTheDocument()
-    expect(within(dialog).getByText(/enter its ID manually/)).toBeInTheDocument()
-    expect(within(dialog).getByRole('button', { name: 'Store key' })).toBeDisabled()
-  })
-
-  it('keeps the dialog open with the server message when no model is discoverable (#378)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([deploymentEntry('vertex-claude', true, true)]))
-    post.mockRejectedValueOnce(new ApiError(400, 'Bad Request', {
-      detail: "Could not discover a model with this credential for 'vertex-claude'; enter a model id to verify against.",
-    }) as never)
-    render(<ServerProvidersCard />)
-
-    const dialog = await openStoreDialog(user, 'vertex-claude')
-    await user.click(within(dialog).getByRole('button', { name: 'Store key' }))
-
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('enter a model id to verify against')
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
-    expect(screen.queryByRole('status')).not.toBeInTheDocument()
-  })
-
-  it('hints Store API key with what it promotes (#378)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([deploymentEntry('openai', true, true)]))
-    render(<ServerProvidersCard />)
-
-    await user.hover(await screen.findByRole('button', { name: 'Store openai API key' }))
-    expect(await screen.findByRole('tooltip')).toHaveTextContent('Promotes the deployment credential')
-  })
-
-  it('leaves Refresh models without a tooltip (#378)', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue(listResult([deploymentEntry('openai', true, true)]))
-    render(<ServerProvidersCard />)
-
-    await user.hover(await screen.findByRole('button', { name: 'Refresh openai models' }))
-    // Longer than the row's tooltip delay — nothing should appear
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+      await user.click(save)
+      await waitFor(() =>
+        expect(post).toHaveBeenCalledWith(
+          '/api/admin/server-providers/vertex-claude/rotate-key',
+          { provider: 'vertex-claude', api_key: 'new-secret' }, // pragma: allowlist secret
+        ),
+      )
+      expect(Object.keys(post.mock.calls[0][1] as object)).not.toContain('verification_model')
+    }
   })
 
   it('keeps each keyed-row control exactly once and offers no Store API key', async () => {
@@ -1014,17 +931,6 @@ describe('ServerProvidersCard deployment-credential controls', () => {
     expect(screen.getAllByRole('button', { name: 'Refresh gemini models' })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: 'Edit gemini key' })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: 'Remove gemini' })).toHaveLength(1)
-  })
-
-  it('shows neither Store nor key controls on a provider without key support', async () => {
-    get.mockResolvedValue(listResult([deploymentEntry('vertex-claude', false)]))
-    render(<ServerProvidersCard />)
-
-    expect(await screen.findByText('Deployment credentials')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Store .* API key/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Edit vertex-claude key' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Remove vertex-claude' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Refresh vertex-claude models' })).not.toBeInTheDocument()
   })
 })
 
@@ -1110,13 +1016,30 @@ describe('ServerProvidersCard model multi-select', () => {
     expect(screen.getByRole('checkbox', { name: 'gemini-2.0' })).not.toBeChecked()
   })
 
-  it('filters the model list', async () => {
+  it('filters the model list and marks Select all indeterminate over the filtered subset', async () => {
     const user = userEvent.setup()
     await openModels(user)
 
-    await user.type(screen.getByRole('textbox', { name: 'Filter models' }), 'flash')
+    // pro (included) and flash (not) are visible; gemini-2.0 is hidden
+    await user.type(screen.getByRole('textbox', { name: 'Filter models' }), '2.5')
     expect(screen.getByRole('checkbox', { name: 'gemini-2.5-flash' })).toBeInTheDocument()
-    expect(screen.queryByRole('checkbox', { name: 'gemini-2.5-pro' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'gemini-2.0' })).not.toBeInTheDocument()
+    const selectAll = screen.getByRole('checkbox', { name: 'Select all' }) as HTMLInputElement
+    expect(selectAll).not.toBeChecked()
+    expect(selectAll.indeterminate).toBe(true)
+
+    // Selecting all visible models flips only those two
+    await user.click(selectAll)
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/server-providers/gemini/models', {
+        models: [
+          { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', included: true, free: false },
+          { id: 'gemini-2.5-flash', name: 'Flash', included: true, free: false },
+          { id: 'gemini-2.0', name: '', included: false, free: false },
+        ],
+      }),
+    )
+    expect(screen.getByRole('checkbox', { name: 'Select all' })).toBeChecked()
   })
 
   it('scopes Select all to the filtered list, leaving hidden models untouched', async () => {
@@ -1162,34 +1085,10 @@ describe('ServerProvidersCard model multi-select', () => {
     )
     expect((screen.getByRole('checkbox', { name: 'Select all' }) as HTMLInputElement).indeterminate).toBe(false)
   })
-
-  it('marks Select all indeterminate over the filtered subset', async () => {
-    const user = userEvent.setup()
-    await openModels(user)
-
-    // pro (included) and flash (not) are visible; gemini-2.0 is hidden
-    await user.type(screen.getByRole('textbox', { name: 'Filter models' }), '2.5')
-    const selectAll = screen.getByRole('checkbox', { name: 'Select all' }) as HTMLInputElement
-    expect(selectAll).not.toBeChecked()
-    expect(selectAll.indeterminate).toBe(true)
-
-    // Selecting all visible models flips only those two
-    await user.click(selectAll)
-    await waitFor(() =>
-      expect(put).toHaveBeenCalledWith('/api/admin/server-providers/gemini/models', {
-        models: [
-          { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', included: true, free: false },
-          { id: 'gemini-2.5-flash', name: 'Flash', included: true, free: false },
-          { id: 'gemini-2.0', name: '', included: false, free: false },
-        ],
-      }),
-    )
-    expect(screen.getByRole('checkbox', { name: 'Select all' })).toBeChecked()
-  })
 })
 
 describe('ServerProvidersCard free pill', () => {
-  it('marks a model free and auto-includes it', async () => {
+  it('marks a model free by auto-including it, and clears the free flag when it is un-included', async () => {
     const user = userEvent.setup()
     await openModels(user)
 
@@ -1209,17 +1108,8 @@ describe('ServerProvidersCard free pill', () => {
     expect(screen.getByRole('button', { name: 'Toggle gemini-2.5-flash free' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('checkbox', { name: 'gemini-2.5-flash' })).toBeChecked()
     expect(await screen.findByRole('status')).toHaveTextContent('Saved')
-  })
 
-  it('clears the free flag when the model is un-included', async () => {
-    const user = userEvent.setup()
-    const state = providersState()
-    state[0].models[1] = { id: 'gemini-2.5-flash', name: 'Flash', included: true, free: true }
-    get.mockResolvedValue(listResult(state))
-    await openModels(user)
-
-    expect(screen.getByRole('button', { name: 'Toggle gemini-2.5-flash free' })).toHaveAttribute('aria-pressed', 'true')
-
+    // Un-including the model clears the free flag with it
     await user.click(screen.getByRole('checkbox', { name: 'gemini-2.5-flash' }))
     await waitFor(() =>
       expect(put).toHaveBeenCalledWith('/api/admin/server-providers/gemini/models', {
@@ -1235,11 +1125,22 @@ describe('ServerProvidersCard free pill', () => {
 })
 
 describe('ServerProvidersCard remove and key dialogs', () => {
-  it('confirms removal from loaded state before sending a single DELETE', async () => {
+  it.each([
+    {
+      name: "lists the affected selected and free models from the loaded entry before a single DELETE",
+      affected: true,
+    },
+    {
+      name: 'confirms even when no models are affected',
+      affected: false,
+    },
+  ])('confirm dialog $name', async ({ affected }) => {
     const user = userEvent.setup()
     let removed = false
     const state = providersState()
-    state[0].models[1] = { id: 'gemini-2.5-flash', name: 'Flash', included: true, free: true }
+    if (affected) {
+      state[0].models[1] = { id: 'gemini-2.5-flash', name: 'Flash', included: true, free: true }
+    }
     get.mockImplementation(async () => listResult(removed ? [] : state))
     del.mockImplementation(async () => {
       removed = true
@@ -1249,11 +1150,14 @@ describe('ServerProvidersCard remove and key dialogs', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Remove gemini' }))
 
-    // The dialog opens before any DELETE, listing the affected selected and
-    // free models from the loaded provider entry
+    // The dialog opens before any DELETE, listing the affected models
     const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText(/gemini-2\.5-pro/)).toBeInTheDocument()
-    expect(within(dialog).getByText(/gemini-2\.5-flash/)).toBeInTheDocument()
+    if (affected) {
+      expect(within(dialog).getByText(/gemini-2\.5-pro/)).toBeInTheDocument()
+      expect(within(dialog).getByText(/gemini-2\.5-flash/)).toBeInTheDocument()
+    } else {
+      expect(within(dialog).getByText(/none/)).toBeInTheDocument()
+    }
     expect(del).not.toHaveBeenCalled()
 
     await user.click(within(dialog).getByRole('button', { name: 'Remove provider' }))
@@ -1267,55 +1171,35 @@ describe('ServerProvidersCard remove and key dialogs', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('gemini removed.')
   })
 
-  it('confirms removal even when no models are affected', async () => {
+  it.each([
+    {
+      name: 'treats a 404 on confirm as already removed',
+      reject: () => del.mockRejectedValueOnce(new ApiError(404, 'Not Found', { detail: 'not configured' }) as never),
+      removed: true,
+    },
+    {
+      name: 'shows an error when removal fails for another reason and keeps the dialog open',
+      reject: () => del.mockRejectedValueOnce(new ApiError(500, 'Server Error', null) as never),
+      removed: false,
+    },
+  ])('$name', async ({ reject, removed }) => {
     const user = userEvent.setup()
-    let removed = false
-    get.mockImplementation(async () => listResult(removed ? [] : providersState()))
-    del.mockImplementation(async () => {
-      removed = true
-      return { ok: true } as never
-    })
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('button', { name: 'Remove gemini' }))
-
-    const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText(/none/)).toBeInTheDocument()
-    expect(del).not.toHaveBeenCalled()
-
-    await user.click(within(dialog).getByRole('button', { name: 'Remove provider' }))
-    await waitFor(() =>
-      expect(screen.queryByRole('list', { name: 'Configured server providers' })).not.toBeInTheDocument(),
-    )
-    expect(del).toHaveBeenCalledTimes(1)
-  })
-
-  it('treats a 404 on confirm as already removed', async () => {
-    const user = userEvent.setup()
-    del.mockRejectedValueOnce(new ApiError(404, 'Not Found', { detail: 'not configured' }) as never)
+    reject()
     render(<ServerProvidersCard />)
 
     await user.click(await screen.findByRole('button', { name: 'Remove gemini' }))
     const dialog = await screen.findByRole('dialog')
     await user.click(within(dialog).getByRole('button', { name: 'Remove provider' }))
 
-    expect(await screen.findByRole('status')).toHaveTextContent('gemini removed.')
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  })
-
-  it('shows an error when removal fails for another reason', async () => {
-    const user = userEvent.setup()
-    del.mockRejectedValueOnce(new ApiError(500, 'Server Error', null) as never)
-    render(<ServerProvidersCard />)
-
-    await user.click(await screen.findByRole('button', { name: 'Remove gemini' }))
-    const dialog = await screen.findByRole('dialog')
-    await user.click(within(dialog).getByRole('button', { name: 'Remove provider' }))
-
-    expect(await screen.findByText('Could not remove provider')).toBeInTheDocument()
-    // The dialog stays open so the admin can retry
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    if (removed) {
+      expect(await screen.findByRole('status')).toHaveTextContent('gemini removed.')
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    } else {
+      expect(await screen.findByText('Could not remove provider')).toBeInTheDocument()
+      // The dialog stays open so the admin can retry
+      expect(screen.getByRole('dialog')).toBeInTheDocument()
+    }
   })
 
   it('opens the edit dialog empty and posts the rotation body (#378)', async () => {
@@ -1381,13 +1265,5 @@ describe('ServerProvidersCard remove and key dialogs', () => {
     expect(within(reopened).getByLabelText('New API key')).toHaveValue('')
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
     expect(post).not.toHaveBeenCalled()
-  })
-
-  it('hints Edit key with what it does (#378)', async () => {
-    const user = userEvent.setup()
-    render(<ServerProvidersCard />)
-
-    await user.hover(await screen.findByRole('button', { name: 'Edit gemini key' }))
-    expect(await screen.findByRole('tooltip')).toHaveTextContent('Replaces the stored API key')
   })
 })

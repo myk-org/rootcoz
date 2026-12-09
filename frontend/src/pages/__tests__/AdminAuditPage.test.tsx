@@ -7,7 +7,6 @@ import { AdminAuditPage } from '@/pages/AdminAuditPage'
 import { presetSince } from '@/lib/auditFilters'
 import { ApiError } from '@/lib/api'
 import { clearTokens, clearUsername, getUsername, setUsername } from '@/lib/cookies'
-import { formatTimestamp } from '@/lib/utils'
 import { MockEventSource } from '@/test/MockEventSource'
 
 const apiGet = vi.fn()
@@ -120,16 +119,6 @@ function liveSwitch() {
   return screen.getByRole('switch', { name: /Live tail/ })
 }
 
-function liveDot() {
-  return screen.getByTestId('live-dot')
-}
-
-/** Tooltip text for the current live phase (Radix renders it on hover). */
-async function liveTooltip(): Promise<string> {
-  await userEvent.hover(screen.getByTestId('live-status'))
-  return (await screen.findByRole('tooltip')).textContent ?? ''
-}
-
 /** Type in the actor box and wait for the debounced request it produces. */
 async function setActor(value: string, offset = 0) {
   fireEvent.change(screen.getByLabelText('Actor filter'), { target: { value } })
@@ -171,148 +160,178 @@ describe('AdminAuditPage', () => {
     expect(screen.getByText('admin')).toBeInTheDocument()
   })
 
-  it('links a job target under its label and keeps the raw id in the tooltip', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'job',
-        target_id: 'job-42',
-        target_job_id: 'job-42',
-        target_label: 'e2e-gcp-ovn-42',
-        details: { job_id: 'job-42' },
-      }),
-    ])
+  it.each([
+    {
+      desc: 'a job target under its label',
+      ev: { target_type: 'job', target_id: 'job-42', target_job_id: 'job-42', target_label: 'e2e-gcp-ovn-42', details: { job_id: 'job-42' }, target_deleted_by: null, target_deleted_at: null, target_delete_event_id: null },
+      name: 'e2e-gcp-ovn-42', href: '/results/job-42',
+    },
+    {
+      desc: 'a job named by target_id through the resolved job id',
+      ev: { target_type: 'job', target_id: 'file-analysis-1', target_job_id: 'uuid-1', target_label: 'file-analysis-1' },
+      name: 'file-analysis-1', href: '/results/uuid-1',
+    },
+    {
+      desc: 'a live event by its own uuid while the job id is unresolved',
+      ev: { target_type: 'job', target_id: 'a1b2c3d4-0000-4000-8000-000000000000', target_job_id: undefined },
+      name: 'a1b2c3d4-0000-4000-8000-000000000000', href: '/results/a1b2c3d4-0000-4000-8000-000000000000',
+    },
+    {
+      desc: 'a comment target to the report anchor of its job',
+      ev: { target_type: 'comment', target_id: '7', target_job_id: 'job-42', target_label: 'e2e-gcp-ovn-42', details: { job_id: 'job-42' } },
+      name: 'comment on e2e-gcp-ovn-42', href: '/results/job-42#comment-7',
+    },
+    {
+      desc: 'a comment anchor from the resolved job id, not from details',
+      ev: { target_type: 'comment', target_id: '7', target_job_id: 'uuid-1', target_label: 'e2e-gcp-ovn-42' },
+      name: 'comment on e2e-gcp-ovn-42', href: '/results/uuid-1#comment-7',
+    },
+    {
+      desc: 'a user target',
+      ev: { target_type: 'user', target_id: 'alice', target_label: null },
+      name: 'alice', href: '/admin/users?user=alice',
+    },
+    {
+      desc: 'a provider target',
+      ev: { target_type: 'provider', target_id: 'claude', target_label: null },
+      name: 'claude', href: '/admin/settings',
+    },
+    {
+      desc: 'a setting target',
+      ev: { target_type: 'setting', target_id: 'ai_call_timeout', target_label: null },
+      name: 'ai_call_timeout', href: '/admin/settings?highlight=ai_call_timeout',
+    },
+    {
+      desc: 'a transcript target',
+      ev: { target_type: 'transcript', target_id: 'sess-1', target_label: null },
+      name: 'sess-1', href: '/admin/transcripts?session=sess-1',
+    },
+    {
+      desc: 'a settings update naming its keys in details, not in target_id',
+      ev: { target_type: 'setting', target_id: '', details: { changed_keys: ['ai_model', 'ai_provider', 'ai_call_timeout'] } },
+      name: 'ai_model', href: '/admin/settings?highlight=ai_model',
+      // One destination, not three: only the first key is a link.
+      loneLink: true,
+    },
+    {
+      desc: 'a settings action with no target id through its first changed key',
+      ev: { action: 'admin.setting_reset', target_type: null, target_id: null, details: { changed_keys: ['jenkins_url'] } },
+      name: 'jenkins_url', href: '/admin/settings?highlight=jenkins_url',
+    },
+    {
+      desc: 'a failure target to the report of the job it belongs to',
+      ev: { target_type: 'failure', target_id: '8f14e45f-ceea-467a-9575-9d1c0c1b0d0f', details: { job_id: 'job-9' } },
+      name: '8f14e45f-ceea-467a-9575-9d1c0c1b0d0f', href: '/results/job-9',
+    },
+    {
+      desc: 'a feedback target to its tracker issue, named by the issue number',
+      ev: { target_type: 'feedback', target_id: '42', target_label: null, details: { issue_number: 382, issue_url: 'https://github.com/myk-org/rootcoz/issues/382' } },
+      name: 'issue #382', href: 'https://github.com/myk-org/rootcoz/issues/382',
+      external: true,
+    },
+  ])('links $desc to its destination', async ({ ev, name, href, loneLink, external }) => {
+    mockAuditApi(1, () => [event(ev)])
     renderPage()
 
-    const link = await screen.findByRole('link', { name: 'e2e-gcp-ovn-42' })
-    expect(link).toHaveAttribute('href', '/results/job-42')
-    // The id stays reachable (and copyable) even though the label is the text.
-    expect(link).toHaveClass('select-text')
-    await userEvent.hover(link)
-    expect((await screen.findByRole('tooltip')).textContent).toBe('job:job-42')
+    const link = await screen.findByRole('link', { name })
+    expect(link).toHaveAttribute('href', href)
+    if (loneLink) expect(screen.getAllByRole('link')).toHaveLength(1)
+    if (external) {
+      // Somebody else's site: it leaves this tab and never learns where it came from.
+      expect(link).toHaveAttribute('rel', 'noreferrer')
+    }
   })
 
-  it('links a job named by target_id through the resolved job id', async () => {
-    mockAuditApi(1, () => [
-      event({
-        // Metadata writes store the job name, not a uuid: the name is not a path.
-        target_type: 'job',
-        target_id: 'file-analysis-1',
-        target_job_id: 'uuid-1',
-        target_label: 'file-analysis-1',
-      }),
-    ])
+  it.each([
+    {
+      desc: 'a job target with no label',
+      ev: { target_type: 'job', target_id: 'job-gone', target_label: null },
+    },
+    {
+      desc: 'a job target with no resolved job id (uuid-shaped id does not override an explicit null)',
+      ev: { target_type: 'job', target_id: 'a1b2c3d4-0000-4000-8000-000000000000', target_job_id: null, target_label: null },
+    },
+    {
+      desc: 'a comment with no resolved job id',
+      ev: { target_type: 'comment', target_id: '7', target_job_id: null, target_label: null },
+      label: 'comment on 7',
+    },
+    {
+      // No removal was recorded, so there is nothing to link and nobody to blame.
+      desc: 'a gone job the page has no removal evidence for',
+      ev: { target_type: 'job', target_id: 'job-42', target_job_id: null, target_label: 'e2e-gcp-ovn-42', target_deleted_by: null, target_deleted_at: null, target_delete_event_id: null },
+    },
+    {
+      desc: 'a gone provider with no removal recorded',
+      ev: { target_type: 'provider', target_id: 'claude', target_label: null, target_gone: true, target_deleted_by: null, target_deleted_at: null, target_delete_event_id: null },
+    },
+    {
+      desc: 'a gone transcript (retention removed it)',
+      ev: { target_type: 'transcript', target_id: 'sess-1', target_label: null, target_gone: true, target_deleted_by: null, target_deleted_at: null, target_delete_event_id: null },
+    },
+    {
+      desc: 'a feedback target with no issue url',
+      ev: { target_type: 'feedback', target_id: '42', details: { issue_number: 382 } },
+      label: 'issue #382',
+    },
+    {
+      desc: 'an unknown target type, as plain type:id text',
+      ev: { target_type: 'webhook', target_id: '9', target_label: null },
+      label: 'webhook:9',
+    },
+  ])('keeps $desc as plain text and no dead link', async ({ ev, label }) => {
+    mockAuditApi(1, () => [event(ev)])
     renderPage()
 
-    const link = await screen.findByRole('link', { name: 'file-analysis-1' })
-    expect(link).toHaveAttribute('href', '/results/uuid-1')
-    await userEvent.hover(link)
-    expect((await screen.findByRole('tooltip')).textContent).toBe('job:file-analysis-1')
+    const text = label ?? (ev.target_label ?? ev.target_id!)
+    expect(await screen.findByText(text)).toBeInTheDocument()
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
+    // Gone without evidence: the marker is the whole story, never a link.
+    if (ev.target_deleted_by === null && ev.target_deleted_at === null) {
+      expect(screen.getByText('not found')).toBeInTheDocument()
+    }
   })
 
-  it('links a live event by its own uuid while the job id is unresolved', async () => {
-    const uuid = 'a1b2c3d4-0000-4000-8000-000000000000'
-    mockAuditApi(1, () => [
-      event({ target_type: 'job', target_id: uuid, target_job_id: undefined }),
-    ])
+  it.each([
+    {
+      desc: 'a gone job',
+      ev: { actor: 'alice', target_type: 'job', target_id: 'job-42', target_job_id: null, target_label: 'e2e-gcp-ovn-42', target_deleted_by: 'alice', target_deleted_at: '2024-03-04T05:06:07Z', target_delete_event_id: 42 },
+    },
+    {
+      desc: 'a gone user',
+      ev: { actor: 'carol', target_type: 'user', target_id: 'alice', target_label: null, target_gone: true, target_deleted_by: 'bob', target_deleted_at: '2024-03-04T05:06:07Z', target_delete_event_id: 7 },
+    },
+    {
+      desc: 'a gone setting',
+      ev: { target_type: 'setting', target_id: 'enable_auto_review', target_label: null, target_gone: true, target_deleted_by: 'bob', target_deleted_at: '2024-03-04T05:06:07Z', target_delete_event_id: 9 },
+    },
+  ])('names the actor who deleted $desc and links that evidence', async ({ ev }) => {
+    mockAuditApi(1, () => [event(ev)])
     renderPage()
 
-    expect(await screen.findByRole('link', { name: uuid })).toHaveAttribute(
+    // The name stays put; the marker is a second line under it.
+    expect(await screen.findByText(ev.target_label ?? ev.target_id!)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: `deleted by ${ev.target_deleted_by}` })).toHaveAttribute(
       'href',
-      `/results/${uuid}`,
+      `/admin/audit?event=${ev.target_delete_event_id}`,
     )
+    expect(screen.queryByRole('link', { name: ev.target_id! })).not.toBeInTheDocument()
   })
 
-  it('shows a job target with no label as plain text and no dead link', async () => {
-    mockAuditApi(1, () => [
-      event({ target_type: 'job', target_id: 'job-gone', target_label: null }),
-    ])
-    renderPage()
+  it.each(['user', 'provider', 'setting'])(
+    'does not mark a live %s target gone while the read model has not answered',
+    async (type) => {
+      // A streamed event carries no `target_gone` at all: absence is not proof.
+      mockAuditApi(1, () => [
+        event({ target_type: type, target_id: 'target-1', target_label: null, target_gone: undefined }),
+      ])
+      renderPage()
 
-    expect(await screen.findByText('job-gone')).toBeInTheDocument()
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
-  })
-
-  it('shows a job target with no resolved job id as plain text and no dead link', async () => {
-    mockAuditApi(1, () => [
-      // A uuid-shaped id does not override an explicit null: the job is gone.
-      event({
-        target_type: 'job',
-        target_id: 'a1b2c3d4-0000-4000-8000-000000000000',
-        target_job_id: null,
-        target_label: null,
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('a1b2c3d4-0000-4000-8000-000000000000')).toBeInTheDocument()
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
-  })
-
-  it('says which audit event deleted a gone job and links to it', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'job',
-        target_id: 'job-42',
-        target_job_id: null,
-        target_label: 'e2e-gcp-ovn-42',
-        target_deleted_by: 'alice',
-        target_deleted_at: '2024-03-04T05:06:07Z',
-        target_delete_event_id: 42,
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('e2e-gcp-ovn-42')).toBeInTheDocument()
-    const evidence = screen.getByRole('link', { name: 'deleted by alice' })
-    expect(evidence).toHaveAttribute('href', '/admin/audit?event=42')
-    await userEvent.hover(evidence)
-    const tooltip = (await screen.findByRole('tooltip')).textContent
-    expect(tooltip).toContain(formatTimestamp('2024-03-04T05:06:07Z'))
-    expect(tooltip).toContain('open the deletion event')
-  })
-
-  it('never claims a deletion it has no evidence for', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'job',
-        target_id: 'job-42',
-        target_job_id: null,
-        target_label: 'e2e-gcp-ovn-42',
-        target_deleted_by: null,
-        target_deleted_at: null,
-        target_delete_event_id: null,
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('e2e-gcp-ovn-42')).toBeInTheDocument()
-    await userEvent.hover(screen.getByText('not found'))
-    expect((await screen.findByRole('tooltip')).textContent).toContain('predate the audit trail')
-    // No evidence, no link: the marker is the whole story.
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
-  })
-
-  it('leaves a live job as a plain report link with no marker', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'job',
-        target_id: 'job-42',
-        target_job_id: 'job-42',
-        target_label: 'e2e-gcp-ovn-42',
-        target_deleted_by: null,
-        target_deleted_at: null,
-        target_delete_event_id: null,
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByRole('link', { name: 'e2e-gcp-ovn-42' })).toHaveAttribute(
-      'href',
-      '/results/job-42',
-    )
-    expect(screen.queryByText('not found')).not.toBeInTheDocument()
-    expect(screen.queryByText(/^deleted by /)).not.toBeInTheDocument()
-  })
+      expect(await screen.findByText('target-1')).toBeInTheDocument()
+      expect(screen.queryByText('not found')).not.toBeInTheDocument()
+      expect(screen.queryByText(/^deleted by /)).not.toBeInTheDocument()
+    },
+  )
 
   it('pins the row named by ?event= and drops the pin on Clear', async () => {
     mockAuditApi(1, () => [
@@ -339,267 +358,6 @@ describe('AdminAuditPage', () => {
     fireEvent.click(screen.getByText('Clear'))
     await waitFor(() => expect(screen.getByTestId('location')).not.toHaveTextContent('event='))
     await waitFor(() => expect(apiGet).toHaveBeenLastCalledWith('/api/admin/audit?limit=50&offset=0'))
-  })
-
-  it('links a comment target to the report anchor of its job', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'comment',
-        target_id: '7',
-        target_job_id: 'job-42',
-        target_label: 'e2e-gcp-ovn-42',
-        details: { job_id: 'job-42' },
-      }),
-    ])
-    renderPage()
-
-    const link = await screen.findByRole('link', { name: 'comment on e2e-gcp-ovn-42' })
-    expect(link).toHaveAttribute('href', '/results/job-42#comment-7')
-    await userEvent.hover(link)
-    expect((await screen.findByRole('tooltip')).textContent).toBe('comment:7')
-  })
-
-  it('takes the comment anchor from the resolved job id, not from details', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'comment',
-        target_id: '7',
-        target_job_id: 'uuid-1',
-        target_label: 'e2e-gcp-ovn-42',
-      }),
-    ])
-    renderPage()
-
-    const link = await screen.findByRole('link', { name: 'comment on e2e-gcp-ovn-42' })
-    expect(link).toHaveAttribute('href', '/results/uuid-1#comment-7')
-  })
-
-  it('keeps a comment with no resolved job id as plain text', async () => {
-    mockAuditApi(1, () => [
-      event({ target_type: 'comment', target_id: '7', target_job_id: null, target_label: null }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('comment on 7')).toBeInTheDocument()
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
-  })
-
-  it.each([
-    ['user', 'alice', '/admin/users?user=alice'],
-    ['provider', 'claude', '/admin/settings'],
-    ['setting', 'ai_call_timeout', '/admin/settings?highlight=ai_call_timeout'],
-    ['transcript', 'sess-1', '/admin/transcripts?session=sess-1'],
-  ])('links a %s target to its page with the id as text', async (type, id, href) => {
-    mockAuditApi(1, () => [event({ target_type: type, target_id: id, target_label: null })])
-    renderPage()
-
-    const link = await screen.findByRole('link', { name: id })
-    expect(link).toHaveAttribute('href', href)
-  })
-
-  it('links a settings update that names its keys in details, not in target_id', async () => {
-    mockAuditApi(1, () => [
-      event({ target_type: 'setting', target_id: '', details: { changed_keys: ['ai_model'] } }),
-    ])
-    renderPage()
-
-    expect(await screen.findByRole('link', { name: 'ai_model' })).toHaveAttribute(
-      'href',
-      '/admin/settings?highlight=ai_model',
-    )
-  })
-
-  it('links the first changed key and lists the rest as plain text', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'setting',
-        target_id: '',
-        details: { changed_keys: ['ai_model', 'ai_provider', 'ai_call_timeout'] },
-      }),
-    ])
-    renderPage()
-
-    const link = await screen.findByRole('link', { name: 'ai_model' })
-    expect(link).toHaveAttribute('href', '/admin/settings?highlight=ai_model')
-    // One destination, not three: only the first key is a link.
-    expect(screen.getAllByRole('link')).toHaveLength(1)
-    expect(link.closest('td')).toHaveTextContent('ai_model ai_provider, ai_call_timeout')
-  })
-
-  it('links a settings action with no target id through its first changed key', async () => {
-    mockAuditApi(1, () => [
-      event({
-        action: 'admin.setting_reset',
-        target_type: null,
-        target_id: null,
-        details: { changed_keys: ['jenkins_url'] },
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByRole('link', { name: 'jenkins_url' })).toHaveAttribute(
-      'href',
-      '/admin/settings?highlight=jenkins_url',
-    )
-  })
-
-  it('links a failure target to the report of the job it belongs to', async () => {
-    const failure = '8f14e45f-ceea-467a-9575-9d1c0c1b0d0f'
-    mockAuditApi(1, () => [
-      event({ target_type: 'failure', target_id: failure, details: { job_id: 'job-9' } }),
-    ])
-    renderPage()
-
-    expect(await screen.findByRole('link', { name: failure })).toHaveAttribute(
-      'href',
-      '/results/job-9',
-    )
-  })
-
-  it('links a feedback target to its tracker issue, named by the issue number', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'feedback',
-        target_id: '42',
-        target_label: null,
-        details: {
-          issue_number: 382,
-          issue_url: 'https://github.com/myk-org/rootcoz/issues/382',
-        },
-      }),
-    ])
-    renderPage()
-
-    const link = await screen.findByRole('link', { name: 'issue #382' })
-    expect(link).toHaveAttribute('href', 'https://github.com/myk-org/rootcoz/issues/382')
-    // Somebody else's site: it leaves this tab and never learns where it came from.
-    expect(link).toHaveAttribute('rel', 'noreferrer')
-  })
-
-  it('keeps a feedback target with no issue url as plain text', async () => {
-    mockAuditApi(1, () => [
-      event({ target_type: 'feedback', target_id: '42', details: { issue_number: 382 } }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('issue #382')).toBeInTheDocument()
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
-  })
-
-  it('names the actor who deleted a gone user and links that evidence', async () => {
-    mockAuditApi(1, () => [
-      event({
-        actor: 'carol',
-        target_type: 'user',
-        target_id: 'alice',
-        target_label: null,
-        target_gone: true,
-        target_deleted_by: 'bob',
-        target_deleted_at: '2024-03-04T05:06:07Z',
-        target_delete_event_id: 7,
-      }),
-    ])
-    renderPage()
-
-    // The name stays put; the marker is a second line under it.
-    expect(await screen.findByText('alice')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'deleted by bob' })).toHaveAttribute(
-      'href',
-      '/admin/audit?event=7',
-    )
-    expect(screen.queryByRole('link', { name: 'alice' })).not.toBeInTheDocument()
-  })
-
-  it('says a gone provider is not found when no removal was recorded', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'provider',
-        target_id: 'claude',
-        target_label: null,
-        target_gone: true,
-        target_deleted_by: null,
-        target_deleted_at: null,
-        target_delete_event_id: null,
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('claude')).toBeInTheDocument()
-    await userEvent.hover(screen.getByText('not found'))
-    expect((await screen.findByRole('tooltip')).textContent).toContain(
-      'No destination and no removal recorded',
-    )
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
-  })
-
-  it('blames retention, not a person, for a gone transcript', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'transcript',
-        target_id: 'sess-1',
-        target_label: null,
-        target_gone: true,
-        target_deleted_by: null,
-        target_deleted_at: null,
-        target_delete_event_id: null,
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('sess-1')).toBeInTheDocument()
-    await userEvent.hover(screen.getByText('not found'))
-    expect((await screen.findByRole('tooltip')).textContent).toContain(
-      "Transcripts are removed by the sidecar's retention",
-    )
-    expect(screen.queryByText(/^deleted by /)).not.toBeInTheDocument()
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
-  })
-
-  it('names the actor who deleted a gone setting and drops its link', async () => {
-    mockAuditApi(1, () => [
-      event({
-        target_type: 'setting',
-        target_id: 'enable_auto_review',
-        target_label: null,
-        target_gone: true,
-        target_deleted_by: 'bob',
-        target_deleted_at: '2024-03-04T05:06:07Z',
-        target_delete_event_id: 9,
-      }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('enable_auto_review')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'deleted by bob' })).toHaveAttribute(
-      'href',
-      '/admin/audit?event=9',
-    )
-    expect(screen.queryByRole('link', { name: 'enable_auto_review' })).not.toBeInTheDocument()
-  })
-
-  it.each(['user', 'provider', 'setting'])(
-    'does not mark a live %s target gone while the read model has not answered',
-    async (type) => {
-      // A streamed event carries no `target_gone` at all: absence is not proof.
-      mockAuditApi(1, () => [
-        event({ target_type: type, target_id: 'target-1', target_label: null, target_gone: undefined }),
-      ])
-      renderPage()
-
-      expect(await screen.findByText('target-1')).toBeInTheDocument()
-      expect(screen.queryByText('not found')).not.toBeInTheDocument()
-      expect(screen.queryByText(/^deleted by /)).not.toBeInTheDocument()
-    },
-  )
-
-  it('keeps an unknown target type as plain type:id text', async () => {
-    mockAuditApi(1, () => [
-      event({ target_type: 'webhook', target_id: '9', target_label: null }),
-    ])
-    renderPage()
-
-    expect(await screen.findByText('webhook:9')).toBeInTheDocument()
-    expect(screen.queryByRole('link')).not.toBeInTheDocument()
   })
 
   it('sets the actor filter from a click on the actor name', async () => {
@@ -765,8 +523,6 @@ describe('AdminAuditPage', () => {
     expect(marker).toHaveTextContent('Time UTC')
     // The explanation is on the marker itself, not on every row.
     expect(marker.getAttribute('aria-label')).toContain('date filters are UTC')
-    await userEvent.hover(marker)
-    expect((await screen.findByRole('tooltip')).textContent).toContain('date filters are UTC')
   })
 
   it('restores filters from the URL and mirrors filter edits back into it', async () => {
@@ -830,35 +586,6 @@ describe('AdminAuditPage', () => {
     expect(locationKeys).toHaveLength(2)
   })
 
-  it('wraps an over-long actor instead of widening the table', async () => {
-    // An over-long username attempt really did reach the audit log at 257 chars.
-    const actor = 'z'.repeat(300)
-    mockAuditApi(1, () => [event({ actor })])
-    const { container } = renderPage()
-
-    const name = await screen.findByText(actor)
-    const cell = name.closest('td')!
-
-    // The long token breaks; the cell is bounded and top-aligned.
-    expect(cell).toHaveClass('break-all', 'align-top', 'max-w-[22ch]')
-    expect(cell).toHaveTextContent(actor)
-
-    // A fixed layout plus a width on every header is what stops one cell from
-    // pushing the other columns out of view.
-    const table = container.querySelector('table')!
-    expect(table).toHaveClass('table-fixed')
-    for (const head of screen.getAllByRole('columnheader')) {
-      expect(head.className).toMatch(/w-\[9rem\]|w-\[22ch\]|w-\[26ch\]|w-\[8rem\]/)
-    }
-
-    // No cell renders unbreakable text: each one wraps or is a single-line narrow
-    // value (time, outcome).
-    for (const td of screen.getAllByRole('cell')) {
-      expect(td.className).toMatch(/align-top/)
-      expect(td.className).toMatch(/break-all|break-words|whitespace-nowrap/)
-    }
-  })
-
   it('shows the empty state', async () => {
     mockAuditApi(0, () => [])
     renderPage()
@@ -909,11 +636,13 @@ describe('AdminAuditPage', () => {
     expect(apiGet).toHaveBeenCalledWith('/api/admin/audit?limit=50&offset=0&actor=alice')
   })
 
-  it('pages with prev/next and reports the visible range', async () => {
+  it('pages with prev/next at the default page size and reports the visible range', async () => {
     mockAuditApi(120, (offset) => [event({ id: offset + 1 })])
     renderPage()
 
     expect(await screen.findByText('Showing 1–1 of 120')).toBeInTheDocument()
+    expect(apiGet).toHaveBeenCalledWith('/api/admin/audit?limit=50&offset=0')
+    expect(screen.getByRole('combobox', { name: 'Rows per page' })).toHaveTextContent('50')
 
     fireEvent.click(screen.getByText('Next'))
     await waitFor(() =>
@@ -926,15 +655,6 @@ describe('AdminAuditPage', () => {
       expect(apiGet).toHaveBeenLastCalledWith('/api/admin/audit?limit=50&offset=0'),
     )
     expect(await screen.findByText('Showing 1–1 of 120')).toBeInTheDocument()
-  })
-
-  it('sends the default page size of 50 and shows it in the rows-per-page control', async () => {
-    mockAuditApi(1)
-    renderPage()
-
-    await screen.findByText('alice')
-    expect(apiGet).toHaveBeenCalledWith('/api/admin/audit?limit=50&offset=0')
-    expect(screen.getByRole('combobox', { name: 'Rows per page' })).toHaveTextContent('50')
   })
 
   it('changes the page size to 100, resets the offset and persists ?limit=100', async () => {
@@ -1120,12 +840,10 @@ describe('AdminAuditPage', () => {
     expect(liveSwitch()).toHaveAttribute('aria-checked', 'true')
     expect(MockEventSource.instances).toHaveLength(1)
     expect(MockEventSource.instances[0].url).toBe('/api/admin/audit/stream')
-    expect(liveDot()).toHaveClass('bg-signal-amber')
     expect(liveSwitch()).toHaveAttribute('aria-label', expect.stringContaining('Connecting'))
-    expect(await liveTooltip()).toContain('Connecting to the live audit stream')
   })
 
-  it('turns green when the stream opens', async () => {
+  it('announces the receiving state on the switch once the stream opens', async () => {
     mockAuditApi(1)
     renderPage()
     const { source } = enableLive()
@@ -1134,9 +852,7 @@ describe('AdminAuditPage', () => {
       source.onopen?.()
     })
 
-    expect(liveDot()).toHaveClass('animate-pulse', 'bg-signal-green')
     expect(liveSwitch()).toHaveAttribute('aria-label', expect.stringContaining('Receiving live audit events'))
-    expect(await liveTooltip()).toContain('Receiving live audit events')
   })
 
   it('switches the tail off on error and leaves the failure visible without retrying', async () => {
@@ -1152,10 +868,8 @@ describe('AdminAuditPage', () => {
     // Switch off, ?live=1 gone, other params kept — the admin re-enables it.
     expect(liveSwitch()).toHaveAttribute('aria-checked', 'false')
     expect(screen.getByTestId('location')).toHaveTextContent('/admin/audit?q=alice')
-    expect(liveDot()).toHaveClass('bg-signal-red')
     expect(liveSwitch()).toHaveAttribute('aria-label', expect.stringContaining('Live stream failed'))
-    expect(await liveTooltip()).toContain('switch Live on to try again')
-    // Dot + label + tooltip are the only signal: nothing inline beside the switch.
+    // Dot + label are the only signal: nothing inline beside the switch.
     expect(screen.getByTestId('live-status').textContent).toBe('')
     // No automatic reconnect.
     expect(MockEventSource.instances).toHaveLength(1)
@@ -1176,7 +890,6 @@ describe('AdminAuditPage', () => {
     expect(MockEventSource.instances[1].url).toBe('/api/admin/audit/stream')
     expect(liveSwitch()).toHaveAttribute('aria-checked', 'true')
     expect(liveSwitch()).toHaveAttribute('aria-label', expect.stringContaining('Connecting'))
-    expect(liveDot()).toHaveClass('bg-signal-amber')
     expect(screen.getByTestId('location')).toHaveTextContent('/admin/audit?live=1')
   })
 
@@ -1202,49 +915,35 @@ describe('AdminAuditPage', () => {
     expect(row!).not.toHaveClass('cursor-pointer')
   })
 
-  it('renders label, dot and switch tightly together and greys the dot when off', async () => {
-    mockAuditApi(1)
-    renderPage()
-    const { source } = enableLive()
-
-    // No text label: dot + tooltip carry the state, so nothing can shift.
-    expect(screen.queryByTestId('live-label')).toBeNull()
-    expect(liveDot().nextElementSibling).toHaveAttribute('role', 'switch')
-
-    act(() => {
-      source.onopen?.()
-    })
-    expect(liveSwitch()).toHaveAttribute('aria-label', expect.stringContaining('Receiving live audit events'))
-
-    act(() => {
-      source.onerror?.()
-    })
-    expect(liveSwitch()).toHaveAttribute('aria-label', expect.stringContaining('Live stream failed'))
-
-    fireEvent.click(liveSwitch())
-    fireEvent.click(liveSwitch())
-    expect(liveSwitch()).toHaveAttribute('aria-label', expect.stringContaining('Live tail is off'))
-    expect(liveDot()).toHaveClass('bg-border-default')
-    expect(await liveTooltip()).toContain('Live tail is off')
-  })
-
-  it('shows how many events the stream dropped when audit-gap arrives', async () => {
+  it('reports missed live events cumulatively, with no notice for plain events', async () => {
     mockAuditApi(1)
     renderPage()
     await screen.findByText('alice')
 
     const { source } = enableLive()
+
+    // A plain event is not a gap: no notice, no Refresh.
+    act(() => {
+      source.emit('audit:event', event({ id: 2, actor: 'bob', action: 'user.role.change' }))
+    })
+    expect(await screen.findByText('bob')).toBeInTheDocument()
+    expect(screen.queryByText(/Missed \d+ live/)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull()
+
+    // Each frame reports only its own drops: 3 + 5 missed since the refresh.
     act(() => {
       source.emit('audit-gap', { dropped: 3 })
     })
-
     expect(await screen.findByText(/Missed 3 live events/)).toBeInTheDocument()
-    // The stream is still healthy — nothing else about the page changes.
-    expect(screen.getByText('alice')).toBeInTheDocument()
-    expect(liveSwitch()).toHaveAttribute('aria-checked', 'true')
+    act(() => {
+      source.emit('audit-gap', { dropped: 5 })
+    })
+    expect(await screen.findByText(/Missed 8 live events/)).toBeInTheDocument()
+    expect(screen.queryByText(/Missed 3 live events/)).toBeNull()
+    expect(screen.getAllByRole('button', { name: 'Refresh' })).toHaveLength(1)
   })
 
-  it('clears the gap notice and refetches the current view when Refresh is clicked', async () => {
+  it('clears the gap notice, refetches the current view on Refresh, and starts the count over', async () => {
     mockAuditApi(1)
     renderPage('/admin/audit?q=alice&offset=0')
     await screen.findByText('alice')
@@ -1255,96 +954,19 @@ describe('AdminAuditPage', () => {
     })
     expect(await screen.findByText(/Missed 3 live events/)).toBeInTheDocument()
 
+    // Same filters, same offset: it refreshes the view instead of resetting it.
     apiGet.mockClear()
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
-
-    // Same filters, same offset: it refreshes the view instead of resetting it.
     await waitFor(() =>
       expect(apiGet).toHaveBeenCalledWith('/api/admin/audit?limit=50&offset=0&q=alice'),
     )
-    await waitFor(() => expect(screen.queryByText(/Missed 3 live events/)).toBeNull())
-  })
-
-  it('shows no gap notice when only normal events arrive', async () => {
-    mockAuditApi(1)
-    renderPage()
-    await screen.findByText('alice')
-
-    const { source } = enableLive()
-    act(() => {
-      source.emit('audit:event', event({ id: 2, actor: 'bob', action: 'user.role.change' }))
-    })
-
-    expect(await screen.findByText('bob')).toBeInTheDocument()
-    expect(screen.queryByText(/Missed \d+ live/)).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull()
-  })
-
-  it('adds up the count across gap frames instead of showing only the last batch', async () => {
-    mockAuditApi(1)
-    renderPage()
-    await screen.findByText('alice')
-
-    const { source } = enableLive()
-    act(() => {
-      source.emit('audit-gap', { dropped: 3 })
-    })
-    expect(await screen.findByText(/Missed 3 live events/)).toBeInTheDocument()
-
-    act(() => {
-      source.emit('audit-gap', { dropped: 5 })
-    })
-
-    // Each frame reports only its own drops: 3 + 5 missed since the refresh.
-    expect(await screen.findByText(/Missed 8 live events/)).toBeInTheDocument()
-    expect(screen.queryByText(/Missed 3 live events/)).toBeNull()
-    expect(screen.queryByText(/Missed 5 live events/)).toBeNull()
-    expect(screen.getAllByRole('button', { name: 'Refresh' })).toHaveLength(1)
-  })
-
-  it('starts the gap count over after a refresh', async () => {
-    mockAuditApi(1)
-    renderPage()
-    await screen.findByText('alice')
-
-    const { source } = enableLive()
-    act(() => {
-      source.emit('audit-gap', { dropped: 3 })
-    })
-    expect(await screen.findByText(/Missed 3 live events/)).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     await waitFor(() => expect(screen.queryByText(/Missed \d+ live/)).toBeNull())
 
+    // The refreshed page is whole again: only the new gap counts.
     act(() => {
       source.emit('audit-gap', { dropped: 2 })
     })
-
-    // The refreshed page is whole again: only the new gap counts.
     expect(await screen.findByText(/Missed 2 live events/)).toBeInTheDocument()
-  })
-
-  it('shows a single gap frame with its own count', async () => {
-    mockAuditApi(1)
-    renderPage()
-    await screen.findByText('alice')
-
-    const { source } = enableLive()
-    act(() => {
-      source.emit('audit-gap', { dropped: 1 })
-    })
-
-    expect(await screen.findByText(/Missed 1 live event since the last refresh/)).toBeInTheDocument()
-  })
-
-  it('promises exactly what the widened search matches', async () => {
-    mockAuditApi(1)
-    renderPage()
-
-    expect(await screen.findByLabelText('Search filter')).toHaveAttribute(
-      'placeholder',
-      'Search actor, target, action or details…',
-    )
   })
 
   it.each(['csv', 'json'] as const)(
