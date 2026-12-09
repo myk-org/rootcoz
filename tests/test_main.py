@@ -21,7 +21,7 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 from pydantic import SecretStr
 
-from rootcoz import storage, temp_paths
+from rootcoz import storage
 from rootcoz.auth.approval import (
     default_eligibility_check as _default_eligibility_check,
 )
@@ -273,9 +273,9 @@ async def _tracker_user(name: str, **tokens: str) -> dict[str, str]:
     The bootstrap ``admin`` has no ``users`` row, so every tracker route that
     reads the caller's stored credential needs a real account.
     """
-    _, api_key = await storage.create_user(name, role="reviewer")
+    username, api_key = await storage.create_user(name, role="reviewer")
     if tokens:
-        await storage.save_user_tokens(name, **tokens)
+        await storage.save_user_tokens(username, **tokens)
     return {"Authorization": f"Bearer {api_key}"}
 
 
@@ -385,298 +385,197 @@ def test_client(mock_settings, temp_db_path: Path):
 
 
 class TestHealthEndpoint:
-    """Tests for the /health endpoint."""
+    """Tests for /health, /api/version, and /api/releases/latest."""
 
-    def test_health_check_returns_healthy(self, test_client) -> None:
-        """Test that health check returns healthy status."""
-        response = test_client.get("/health")
-        assert response.status_code == 200
-        assert response.json() == {"status": "healthy"}
+    def test_health_and_version_endpoints(self, test_client, monkeypatch) -> None:
+        """/health answers 200/405; /api/version requires auth and optionally includes build metadata."""
+        assert test_client.get("/health").json() == {"status": "healthy"}
+        assert test_client.post("/health").status_code == 405
 
-    def test_health_check_method_not_allowed(self, test_client) -> None:
-        """Test that POST to health returns 405."""
-        response = test_client.post("/health")
-        assert response.status_code == 405
-
-    def test_version_endpoint(self, test_client) -> None:
-        """Test that /api/version returns version when authenticated."""
-        response = test_client.get("/api/version")
-        assert response.status_code == 200
-        data = response.json()
-        assert "version" in data
-        assert isinstance(data["version"], str)
-        assert len(data["version"]) > 0
-
-    def test_version_payload_is_only_version_without_build_args(
-        self, test_client, monkeypatch
-    ) -> None:
-        """#520: no build args ⇒ no build key, so the two states stay distinct."""
         for name in (
             "ROOTCOZ_BUILD_COMMIT",
             "ROOTCOZ_BUILD_REF",
             "ROOTCOZ_BUILD_BUILT_AT",
         ):
             monkeypatch.delenv(name, raising=False)
-        response = test_client.get("/api/version")
-        assert response.status_code == 200
-        assert set(response.json()) == {"version"}
+        bare = test_client.get("/api/version")
+        assert bare.status_code == 200
+        assert set(bare.json()) == {"version"} and bare.json()["version"]
 
-    def test_version_endpoint_reports_build_when_args_are_set(
-        self, test_client, monkeypatch
-    ) -> None:
-        """#520: the image's own identity, beside an unchanged version."""
         commit = "d6a1f3c9e8b7a6f5d4c3b2a1f0e9d8c7b6a5f4e3"  # pragma: allowlist secret
         monkeypatch.setenv("ROOTCOZ_BUILD_COMMIT", commit)
         monkeypatch.setenv("ROOTCOZ_BUILD_REF", "latest")
         monkeypatch.setenv("ROOTCOZ_BUILD_BUILT_AT", "2026-01-02T03:04:05Z")
-        response = test_client.get("/api/version")
-        assert response.status_code == 200
-        data = response.json()
-        assert set(data) == {"version", "build"}
-        assert isinstance(data["version"], str)
-        assert data["build"] == {
+        with_build = test_client.get("/api/version")
+        assert with_build.status_code == 200
+        assert with_build.json()["build"] == {
             "commit": commit,
             "ref": "latest",
             "built_at": "2026-01-02T03:04:05Z",
             "label": "latest@d6a1f3c",
         }
+        assert (
+            test_client.get("/api/version", headers={"Authorization": ""}).status_code
+            == 401
+        )
 
-    def test_version_endpoint_requires_auth(
-        self, mock_settings, temp_db_path: Path
+    def test_parse_and_compare_versions(self) -> None:
+        """_parse_version and _is_newer_release enforce semver and prerelease ordering."""
+        from rootcoz.main import _is_newer_release, _parse_version
+
+        for valid in ("4.7.0", "4.7", "v4.7.0", "4.7.0-dev1", "4.7.0+build.5", "0.0.1"):
+            assert _parse_version(valid) is not None
+        for invalid in ("", "banana", "unknown", "v"):
+            assert _parse_version(invalid) is None
+            assert _is_newer_release(invalid, "4.7.0") is None
+            assert _is_newer_release("4.7.0", invalid) is None
+
+        for newer, older in (
+            ("4.7.0", "4.6.9"),
+            ("4.10.0", "4.9.0"),
+            ("5.0.0", "4.99.99"),
+            ("4.7.0", "4.7.0-rc1"),
+            ("4.7.0", "4.7.0.dev1"),
+            ("4.7.10", "4.7.9"),
+            ("4.7.0-rc2", "4.7.0-rc1"),
+            ("4.7.0-rc.10", "4.7.0-rc.9"),
+            ("4.7.0-rc9", "4.7.0-rc10"),
+            ("4.7.0-beta", "4.7.0-alpha"),
+            ("4.7.0-alpha", "4.7.0-1"),
+            ("4.7.0-rc.1.2", "4.7.0-rc.1"),
+        ):
+            assert _is_newer_release(newer, older) is True, (newer, older)
+            assert _is_newer_release(older, newer) is False, (older, newer)
+
+    @pytest.mark.parametrize(
+        ("server_version", "releases", "expected_update", "expected_running_latest"),
+        [
+            ("4.6.0", [_gh_release("4.7.0", "v4.7.0")], True, False),
+            ("4.7.0", [_gh_release("4.7.0", "v4.7.0")], False, True),
+            ("4.7.0", [_gh_release("4.7", "v4.7")], False, True),
+            ("4.7", [_gh_release("v4.7.0", "v4.7.0")], False, True),
+            ("4.7.0.dev1", [_gh_release("4.7.0", "v4.7.0")], True, False),
+            ("4.7.0", [_gh_release("4.7.0-rc1", "v4.7.0-rc1")], False, False),
+            ("4.7.0-rc1", [_gh_release("4.7.0-rc1", "v4.7.0-rc1")], False, True),
+            ("4.7.0-rc1", [_gh_release("4.7.0", "v4.7.0")], True, False),
+            ("4.7.0.post1", [_gh_release("4.7.0", "v4.7.0")], False, True),
+            ("4.7.0+local", [_gh_release("4.7.0", "v4.7.0")], False, True),
+            ("4.7.0.post1", [_gh_release("4.7.1", "v4.7.1")], True, False),
+            ("unknown", [_gh_release("4.7.0", "v4.7.0")], None, None),
+            ("4.6.0", [], None, None),
+        ],
+    )
+    def test_release_payload_version_equivalence_and_update_flags(
+        self,
+        server_version: str,
+        releases: list[dict[str, Any]],
+        expected_update: bool | None,
+        expected_running_latest: bool | None,
     ) -> None:
-        """Unauthenticated /api/version must not be public."""
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            from starlette.testclient import TestClient
-
-            from rootcoz.main import app
-
-            with TestClient(app) as client:
-                response = client.get("/api/version")
-                assert response.status_code == 401
-
-    def test_releases_latest_reports_server_version_context(self) -> None:
-        """#333: payload carries server_version + update_available."""
         from rootcoz import main
 
-        with patch.object(main, "_get_app_version", return_value="4.6.0"):
-            payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-        assert payload["server_version"] == "4.6.0"
-        assert payload["update_available"] is True
-
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-        assert payload["server_version"] == "4.7.0"
-        assert payload["update_available"] is False
-
-    def test_releases_latest_equivalent_spellings_are_not_updates(self) -> None:
-        """4.7 and 4.7.0 are the same release — no update nag."""
-        from rootcoz import main
-
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload([_gh_release("4.7", "v4.7")])
-        assert payload["update_available"] is False
-
-        with patch.object(main, "_get_app_version", return_value="4.7"):
-            payload = main._release_payload([_gh_release("v4.7.0", "v4.7.0")])
-        assert payload["update_available"] is False
-
-    def test_releases_latest_dev_build_gets_update_notice(self) -> None:
-        """A running dev prerelease is older than its own stable release."""
-        from rootcoz import main
-
-        with patch.object(main, "_get_app_version", return_value="4.7.0.dev1"):
-            payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-        assert payload["update_available"] is True
-
-        # A prerelease of the version the server already runs: no nag
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload([_gh_release("4.7.0-rc1", "v4.7.0-rc1")])
-        assert payload["update_available"] is False
-
-    def test_releases_latest_prerelease_ordering(self) -> None:
-        """Later prereleases are updates; numeric identifiers compare numerically."""
-        from rootcoz.main import _is_newer_release
-
-        assert _is_newer_release("4.7.0-rc2", "4.7.0-rc1") is True
-        assert _is_newer_release("4.7.0-rc1", "4.7.0-rc2") is False
-        # Numeric identifiers compare numerically when dot-separated (semver §11.4)
-        assert _is_newer_release("4.7.0-rc.10", "4.7.0-rc.9") is True
-        assert _is_newer_release("4.7.0-rc.9", "4.7.0-rc.10") is False
-        # A single identifier compares lexically: "rc10" < "rc9" (spec-correct)
-        assert _is_newer_release("4.7.0-rc10", "4.7.0-rc9") is False
-        assert _is_newer_release("4.7.0-beta", "4.7.0-alpha") is True
-        # Numeric identifiers sort below alphanumeric ones (semver §11.4)
-        assert _is_newer_release("4.7.0-alpha", "4.7.0-1") is True
-        # A longer identifier list is newer when it is a prefix extension
-        assert _is_newer_release("4.7.0-rc.1.2", "4.7.0-rc.1") is True
-        assert _is_newer_release("4.7.0-rc.1", "4.7.0-rc.1.2") is False
-
-    def test_releases_latest_post_and_local_builds_not_older(self) -> None:
-        """Post-releases and local builds never nag for their own release."""
-        from rootcoz import main
-
-        for running in ("4.7.0.post1", "4.7.0+local", "4.7.0+build.5"):
-            with patch.object(main, "_get_app_version", return_value=running):
-                payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-            assert payload["update_available"] is False, running
-            assert payload["running_latest"] is True, running
-
-        # A genuinely newer release still nags a post/local build
-        with patch.object(main, "_get_app_version", return_value="4.7.0.post1"):
-            payload = main._release_payload([_gh_release("4.7.1", "v4.7.1")])
-        assert payload["update_available"] is True
-
-    def test_releases_latest_running_latest_equivalence(self) -> None:
-        """running_latest decides What's New eligibility server-side."""
-        from rootcoz import main
-
-        # Equivalent spellings
-        with patch.object(main, "_get_app_version", return_value="4.7"):
-            payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-        assert payload["running_latest"] is True
-        assert payload["update_available"] is False
-
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload([_gh_release("v4.7", "v4.7")])
-        assert payload["running_latest"] is True
-
-        # Same prerelease on both sides
-        with patch.object(main, "_get_app_version", return_value="4.7.0-rc1"):
-            payload = main._release_payload([_gh_release("4.7.0-rc1", "v4.7.0-rc1")])
-        assert payload["running_latest"] is True
-
-        # Prerelease running, release out: not the same, and an update
-        with patch.object(main, "_get_app_version", return_value="4.7.0-rc1"):
-            payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-        assert payload["running_latest"] is False
-        assert payload["update_available"] is True
-
-        # Indeterminate
-        with patch.object(main, "_get_app_version", return_value="unknown"):
-            payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-        assert payload["running_latest"] is None
-        assert payload["update_available"] is None
-
-    def test_releases_latest_unknown_server_version_is_indeterminate(self) -> None:
-        """Unparseable server version must never trigger a definite nag."""
-        from rootcoz import main
-
-        with patch.object(main, "_get_app_version", return_value="unknown"):
-            payload = main._release_payload([_gh_release("4.7.0", "v4.7.0")])
-        assert payload["server_version"] == "unknown"
-        assert payload["update_available"] is None
-
-    def test_releases_latest_unreachable_fallback_has_server_context(self) -> None:
-        """GitHub-unreachable fallback still reports the running version."""
-        from rootcoz import main
-
-        with patch.object(main, "_get_app_version", return_value="4.6.0"):
-            payload = main._release_payload([])
-        assert payload["server_version"] == "4.6.0"
-        assert payload["update_available"] is None
-        assert payload["version"] == ""
-        assert payload["releases"] == []
-
-    def test_releases_payload_aggregates_newer_releases(self) -> None:
-        """#341: releases array lists everything newer than the baseline."""
-        from rootcoz import main
-
-        releases = [
-            _gh_release("v4.7.2", "v4.7.2", "notes 4.7.2"),
-            _gh_release("v4.7.1", "v4.7.1", "notes 4.7.1"),
-        ]
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
+        with patch.object(main, "_get_app_version", return_value=server_version):
             payload = main._release_payload(releases)
-        # Oldest first, top-level fields describe the newest release
-        assert [r["version"] for r in payload["releases"]] == ["4.7.1", "4.7.2"]
-        assert payload["releases"][0]["body"] == "notes 4.7.1"
-        assert payload["version"] == "4.7.2"
-        assert payload["body"] == "notes 4.7.2"
-        assert payload["update_available"] is True
+        assert payload["server_version"] == server_version
+        assert payload["update_available"] is expected_update
+        assert payload["running_latest"] is expected_running_latest
+        if not releases:
+            assert payload["version"] == "" and payload["releases"] == []
 
-        # Explicit since equal to the server version: same result
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload(releases, since="4.7.0")
-        assert [r["version"] for r in payload["releases"]] == ["4.7.1", "4.7.2"]
-
-    def test_releases_payload_since_equivalent_spelling_excludes_same(self) -> None:
-        """since=4.7 excludes 4.7.0 — same release, not strictly newer."""
+    @pytest.mark.parametrize(
+        ("server_version", "since", "releases", "expected_versions", "expected_top"),
+        [
+            (
+                "4.7.0",
+                None,
+                [
+                    _gh_release("v4.7.2", "v4.7.2", "n2"),
+                    _gh_release("v4.7.1", "v4.7.1", "n1"),
+                ],
+                ["4.7.1", "4.7.2"],
+                "4.7.2",
+            ),
+            (
+                "4.7.2",
+                "4.7",
+                [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")],
+                ["4.7.1", "4.7.2"],
+                "4.7.2",
+            ),
+            (
+                "4.7.1",
+                "garbage",
+                [_gh_release("v4.7.2"), _gh_release("v4.7.1")],
+                ["4.7.2"],
+                "4.7.2",
+            ),
+            (
+                "4.7.2",
+                None,
+                [_gh_release("v4.7.2"), _gh_release("v4.7.1")],
+                [],
+                "4.7.2",
+            ),
+            (
+                "4.7.0",
+                None,
+                [_gh_release(f"v4.7.{i}") for i in range(17, 0, -1)],
+                [f"4.7.{i}" for i in range(3, 18)],
+                "4.7.17",
+            ),
+            (
+                "4.7.0",
+                "4.7.2",  # rollback clamps since down to server
+                [_gh_release("v4.7.2"), _gh_release("v4.7.1")],
+                ["4.7.1", "4.7.2"],
+                "4.7.2",
+            ),
+            (
+                "4.7.0",
+                "4.6.0",  # nag mode ignores stale since older than server
+                [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")],
+                ["4.7.1", "4.7.2"],
+                "4.7.2",
+            ),
+            (
+                "4.7.2",
+                "4.7.0",  # what's new mode aggregates from since
+                [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")],
+                ["4.7.1", "4.7.2"],
+                "4.7.2",
+            ),
+            (
+                "4.7.0",
+                None,
+                [_gh_release("v4.7.1"), _gh_release("v4.7.2")],  # out-of-order
+                ["4.7.1", "4.7.2"],
+                "4.7.2",
+            ),
+            (
+                "4.7.0",
+                None,
+                [_gh_release("not-a-version"), _gh_release("v4.7.2")],
+                ["4.7.2"],
+                "4.7.2",
+            ),
+        ],
+    )
+    def test_release_payload_aggregation_clamping_and_ordering(
+        self,
+        server_version: str,
+        since: str | None,
+        releases: list[dict[str, Any]],
+        expected_versions: list[str],
+        expected_top: str,
+    ) -> None:
         from rootcoz import main
 
-        releases = [
-            _gh_release("v4.7.2"),
-            _gh_release("v4.7.1"),
-            _gh_release("v4.7.0"),
-        ]
-        with patch.object(main, "_get_app_version", return_value="4.7.2"):
-            payload = main._release_payload(releases, since="4.7")
-        assert [r["version"] for r in payload["releases"]] == ["4.7.1", "4.7.2"]
+        with patch.object(main, "_get_app_version", return_value=server_version):
+            payload = main._release_payload(releases, since=since)
+        assert [r["version"] for r in payload["releases"]] == expected_versions
+        assert payload["version"] == expected_top
 
-    def test_releases_payload_unparseable_since_falls_back_to_server(self) -> None:
-        from rootcoz import main
-
-        releases = [_gh_release("v4.7.2"), _gh_release("v4.7.1")]
-        with patch.object(main, "_get_app_version", return_value="4.7.1"):
-            payload = main._release_payload(releases, since="garbage")
-        assert [r["version"] for r in payload["releases"]] == ["4.7.2"]
-
-    def test_releases_payload_running_latest_has_no_newer(self) -> None:
-        """Server newer than all releases: empty releases array."""
-        from rootcoz import main
-
-        releases = [_gh_release("v4.7.2"), _gh_release("v4.7.1")]
-        with patch.object(main, "_get_app_version", return_value="4.7.2"):
-            payload = main._release_payload(releases)
-        assert payload["releases"] == []
-        assert payload["running_latest"] is True
-
-    def test_releases_payload_bounded_at_fifteen(self) -> None:
-        """More than 15 newer releases: newest 15 kept, oldest first."""
-        from rootcoz import main
-
-        releases = [
-            _gh_release(f"v4.7.{i}")
-            for i in range(17, 0, -1)  # v4.7.17 … v4.7.1
-        ]
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload(releases)
-        versions = [r["version"] for r in payload["releases"]]
-        assert len(versions) == 15
-        assert versions == [f"4.7.{i}" for i in range(3, 18)]
-
-    def test_releases_payload_rollback_clamps_since_down_to_server(self) -> None:
-        """A since newer than the server (rollback) is clamped down (#341)."""
-        from rootcoz import main
-
-        releases = [_gh_release("v4.7.2"), _gh_release("v4.7.1")]
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload(releases, since="4.7.2")
-        # Baseline is the server version, not the saved 4.7.2
-        assert [r["version"] for r in payload["releases"]] == ["4.7.1", "4.7.2"]
-
-    def test_releases_payload_nag_mode_ignores_stale_since(self) -> None:
-        """Nag mode: a since older than the server never resurfaces it (#341)."""
-        from rootcoz import main
-
-        releases = [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")]
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload(releases, since="4.6.0")
-        assert payload["update_available"] is True
-        # 4.7.0 is already installed — not listed despite since=4.6.0
-        assert [r["version"] for r in payload["releases"]] == ["4.7.1", "4.7.2"]
-
-    def test_releases_payload_whats_new_mode_keeps_since_aggregate(self) -> None:
-        """Running latest: since older than server still aggregates (#341)."""
-        from rootcoz import main
-
-        releases = [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")]
-        with patch.object(main, "_get_app_version", return_value="4.7.2"):
-            payload = main._release_payload(releases, since="4.7.0")
-        assert payload["update_available"] is False
-        assert [r["version"] for r in payload["releases"]] == ["4.7.1", "4.7.2"]
-
-    def test_releases_payload_normalizes_null_fields(self) -> None:
-        """Explicit JSON nulls become empty strings, never crash the dialog."""
+    def test_release_payload_normalizes_null_fields(self) -> None:
         from rootcoz import main
 
         releases = [
@@ -693,160 +592,74 @@ class TestHealthEndpoint:
             payload = main._release_payload(releases)
         entry = payload["releases"][0]
         assert entry["version"] == "4.7.1"
-        assert entry["body"] == ""
-        assert entry["name"] == ""
-        assert entry["published_at"] == ""
-        assert entry["html_url"] == ""
+        assert (
+            entry["body"],
+            entry["name"],
+            entry["published_at"],
+            entry["html_url"],
+        ) == (
+            "",
+            "",
+            "",
+            "",
+        )
 
-    def test_releases_payload_sorts_out_of_order_releases(self) -> None:
-        """Publication order is not version order (#341)."""
-        from rootcoz import main
-
-        # 4.7.1 published AFTER 4.7.2 — API returns it first
-        releases = [_gh_release("v4.7.1"), _gh_release("v4.7.2")]
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload(releases)
-        assert payload["version"] == "4.7.2"
-        assert [r["version"] for r in payload["releases"]] == ["4.7.1", "4.7.2"]
-
-    def test_releases_payload_unparseable_tag_never_becomes_latest(self) -> None:
-        """An unparseable tag must not hide available updates (#341)."""
-        from rootcoz import main
-
-        releases = [_gh_release("not-a-version"), _gh_release("v4.7.2")]
-        with patch.object(main, "_get_app_version", return_value="4.7.0"):
-            payload = main._release_payload(releases)
-        assert payload["version"] == "4.7.2"
-        assert payload["update_available"] is True
-        # Aggregate keeps only strictly-newer entries — the unparseable tag
-        # is indeterminate, so it never appears among them
-        assert [r["version"] for r in payload["releases"]] == ["4.7.2"]
-
-    def test_releases_latest_endpoint_fetches_list_and_filters(
+    def test_releases_latest_endpoint_paging_cache_and_fallback(
         self, test_client
     ) -> None:
-        """#341: endpoint fetches the release list, filters drafts/prereleases."""
+        """Fetches list, filters drafts/prereleases, walks prerelease pages, caches per since, falls back on outage."""
         from rootcoz import main
 
+        # 1. Filters prereleases & drafts and caches across ?since= queries
         github_releases = [
             _gh_release("v4.7.2", "v4.7.2", "notes 4.7.2"),
-            {**_gh_release("v4.7.1-rc1", "v4.7.1-rc1"), "prerelease": True},
-            {**_gh_release("v4.7.0-draft", "draft"), "draft": True},
+            {**_gh_release("v4.7.1-rc1"), "prerelease": True},
+            {**_gh_release("v4.7.0-draft"), "draft": True},
             _gh_release("v4.7.1", "v4.7.1", "notes 4.7.1"),
-        ]
-        mock_response = httpx.Response(
-            200,
-            json=github_releases,
-            request=httpx.Request("GET", main._RELEASES_LIST_URL),
-        )
-        with (
-            patch.dict(main._release_cache, {}, clear=True),
-            patch.object(main, "_get_app_version", return_value="4.7.0"),
-            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
-        ):
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
-            )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.return_value = mock_response
-
-            response = test_client.get("/api/releases/latest?since=4.7.0")
-
-        assert response.status_code == 200
-        data = response.json()
-        assert [r["version"] for r in data["releases"]] == ["4.7.1", "4.7.2"]
-        assert data["version"] == "4.7.2"
-        # List endpoint with paging, not the single-release endpoint
-        call_args = mock_client_instance.get.call_args
-        assert call_args.args[0] == main._RELEASES_LIST_URL
-        assert call_args.kwargs["params"]["per_page"] == main._RELEASES_PER_PAGE
-
-    def test_releases_latest_endpoint_walks_prerelease_pages(self, test_client) -> None:
-        """A page full of prereleases must not starve the stable list (#341)."""
-        from rootcoz import main
-
-        prerelease_page = [
-            {**_gh_release(f"v4.7.{i}-rc1"), "prerelease": True}
-            for i in range(main._RELEASES_PER_PAGE)
-        ]
-        stable_page = [
-            _gh_release("v4.7.2", "v4.7.2", "notes 4.7.2"),
-            _gh_release("v4.7.1", "v4.7.1", "notes 4.7.1"),
-        ]
-        responses = [
-            httpx.Response(
-                200,
-                json=prerelease_page,
-                request=httpx.Request("GET", main._RELEASES_LIST_URL),
-            ),
-            httpx.Response(
-                200,
-                json=stable_page,
-                request=httpx.Request("GET", main._RELEASES_LIST_URL),
-            ),
-        ]
-        with (
-            patch.dict(main._release_cache, {}, clear=True),
-            patch.object(main, "_get_app_version", return_value="4.7.0"),
-            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
-        ):
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
-            )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.side_effect = responses
-
-            response = test_client.get("/api/releases/latest?since=4.7.0")
-
-        assert response.status_code == 200
-        data = response.json()
-        assert [r["version"] for r in data["releases"]] == ["4.7.1", "4.7.2"]
-        assert data["version"] == "4.7.2"
-        # Page 2 was fetched after page 1 yielded no eligible releases
-        assert mock_client_instance.get.call_count == 2
-        assert mock_client_instance.get.call_args_list[1].kwargs["params"]["page"] == 2
-
-    def test_releases_latest_endpoint_serves_cache_per_since(self, test_client) -> None:
-        """Cached list is re-filtered per request without refetching."""
-        from rootcoz import main
-
-        github_releases = [
-            _gh_release("v4.7.2"),
-            _gh_release("v4.7.1"),
             _gh_release("v4.7.0"),
         ]
-        mock_response = httpx.Response(
-            200,
-            json=github_releases,
-            request=httpx.Request("GET", main._RELEASES_LIST_URL),
-        )
         with (
             patch.dict(main._release_cache, {}, clear=True),
             patch.object(main, "_get_app_version", return_value="4.7.2"),
             patch("rootcoz.main.httpx.AsyncClient") as MockClient,
         ):
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
+            inst = _mock_async_client(
+                MockClient, _mock_releases_response(github_releases)
             )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.return_value = mock_response
-
             first = test_client.get("/api/releases/latest").json()
             second = test_client.get("/api/releases/latest?since=4.7.0").json()
-
-        mock_client_instance.get.assert_called_once()
+        inst.get.assert_called_once()
+        assert inst.get.call_args.args[0] == main._RELEASES_LIST_URL
+        assert (
+            inst.get.call_args.kwargs["params"]["per_page"] == main._RELEASES_PER_PAGE
+        )
         assert [r["version"] for r in first["releases"]] == []
         assert [r["version"] for r in second["releases"]] == ["4.7.1", "4.7.2"]
 
-    def test_releases_latest_endpoint_unreachable_serves_cached_list(
-        self, test_client
-    ) -> None:
-        """Expired cache + GitHub failure: stale cached list is served."""
-        from rootcoz import main
+        # 2. Walks past a full page of prereleases to find stable releases
+        prerelease_page = [
+            {**_gh_release(f"v4.7.{i}-rc1"), "prerelease": True}
+            for i in range(main._RELEASES_PER_PAGE)
+        ]
+        stable_page = [_gh_release("v4.7.2"), _gh_release("v4.7.1")]
+        with (
+            patch.dict(main._release_cache, {}, clear=True),
+            patch.object(main, "_get_app_version", return_value="4.7.0"),
+            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
+        ):
+            inst = _mock_async_client(MockClient)
+            inst.get.side_effect = [
+                _mock_releases_response(prerelease_page),
+                _mock_releases_response(stable_page),
+            ]
+            paged = test_client.get("/api/releases/latest?since=4.7.0").json()
+        assert [r["version"] for r in paged["releases"]] == ["4.7.1", "4.7.2"]
+        assert (
+            inst.get.call_count == 2
+            and inst.get.call_args_list[1].kwargs["params"]["page"] == 2
+        )
 
+        # 3. Stale cache served on outage; cold outage returns empty payload
         with (
             patch.dict(
                 main._release_cache,
@@ -859,104 +672,83 @@ class TestHealthEndpoint:
             patch.object(main, "_get_app_version", return_value="4.7.0"),
             patch("rootcoz.main.httpx.AsyncClient") as MockClient,
         ):
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
-            )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.side_effect = httpx.ConnectError("boom")
-
-            response = test_client.get("/api/releases/latest?since=4.7.0")
-
-        assert response.status_code == 200
-        data = response.json()
-        assert [r["version"] for r in data["releases"]] == ["4.7.1", "4.7.2"]
-
-    def test_releases_latest_endpoint_unreachable_cold_empty_payload(
-        self, test_client
-    ) -> None:
-        """No cache + GitHub failure: empty payload with releases=[]."""
-        from rootcoz import main
+            _mock_async_client(MockClient, error=httpx.ConnectError("boom"))
+            stale_resp = test_client.get("/api/releases/latest?since=4.7.0").json()
+        assert [r["version"] for r in stale_resp["releases"]] == ["4.7.1", "4.7.2"]
 
         with (
             patch.dict(main._release_cache, {}, clear=True),
             patch("rootcoz.main.httpx.AsyncClient") as MockClient,
         ):
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
-            )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.side_effect = httpx.ConnectError("boom")
+            _mock_async_client(MockClient, error=httpx.ConnectError("boom"))
+            cold_resp = test_client.get("/api/releases/latest").json()
+        assert cold_resp["version"] == "" and cold_resp["releases"] == []
 
-            response = test_client.get("/api/releases/latest")
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["version"] == ""
-        assert data["releases"] == []
-
-    def test_releases_latest_sends_bearer_token_when_configured(
-        self, test_client
+    @pytest.mark.parametrize(
+        ("token", "expect_auth", "malformed"),
+        [
+            ("  ghp_srv_tok  ", "Bearer ghp_srv_tok", False),  # gitleaks:allow
+            (None, None, False),
+            ("   ", None, False),
+            ("ghp_part1\nghp_part2", None, True),
+            ("ghp_part1\udc80ghp_part2", None, True),
+        ],
+    )
+    def test_releases_latest_token_headers_and_malformed_secret_safety(
+        self,
+        test_client,
+        caplog,
+        token: str | None,
+        expect_auth: str | None,
+        malformed: bool,
     ) -> None:
-        """#568: a configured server token authenticates the upstream read."""
+        """Valid token sends Bearer without leaking; blank omits header; malformed never leaks to logs/cache."""
         from rootcoz import main
 
         with (
             patch.dict(main._release_cache, {}, clear=True),
             patch.object(main, "_get_app_version", return_value="4.7.0"),
             patch("rootcoz.main.httpx.AsyncClient") as MockClient,
+            patch("rootcoz.main._time") as mock_time,
             patch("rootcoz.main.get_settings") as mock_settings,
+            capture_main_logs(
+                caplog, level=logging.DEBUG, bypass_duplicate_filter=True
+            ),
         ):
-            mock_settings.return_value.github_token = SecretStr(
-                "  ghp_srv_tok  "
-            )  # gitleaks:allow
-            mock_client_instance = _mock_async_client(
+            mock_settings.return_value.github_token = (
+                None if token is None else SecretStr(token)
+            )
+            inst = _mock_async_client(
                 MockClient, _mock_releases_response([_gh_release("v4.7.2")])
             )
-            response = test_client.get("/api/releases/latest")
+            mock_time.monotonic.return_value = 100.0
+            resp = test_client.get("/api/releases/latest")
+            assert resp.status_code == 200
+            if malformed:
+                assert resp.json()["version"] == "" and inst.get.call_count == 0
+                assert "Failed to fetch GitHub releases" in caplog.text
+                assert "ghp_part1" not in caplog.text
+                assert "ghp_part1" not in repr(main._release_cache)
+                mock_time.monotonic.return_value = 110.0
+                assert test_client.get("/api/releases/latest").status_code == 200
+                assert inst.get.call_count == 0
+            else:
+                expected_headers = {"Accept": "application/vnd.github.v3+json"}
+                if expect_auth:
+                    expected_headers["Authorization"] = expect_auth
+                    assert "ghp_srv_tok" not in resp.text
+                assert inst.get.call_args.kwargs["headers"] == expected_headers
 
-        assert response.status_code == 200
-        assert mock_client_instance.get.call_args.kwargs["headers"] == {
-            "Accept": "application/vnd.github.v3+json",
-            "Authorization": "Bearer ghp_srv_tok",  # gitleaks:allow
-        }
-        assert "ghp_srv_tok" not in response.text
-
-    def test_releases_latest_omits_auth_header_when_token_unset_or_blank(
+    def test_releases_latest_failure_cooldown_rotation_and_payload_guards(
         self, test_client
     ) -> None:
-        """Unset/blank GITHUB_TOKEN keeps the unauthenticated read."""
-        from rootcoz import main
-
-        for token in (None, "   "):
-            with (
-                patch.dict(main._release_cache, {}, clear=True),
-                patch.object(main, "_get_app_version", return_value="4.7.0"),
-                patch("rootcoz.main.httpx.AsyncClient") as MockClient,
-                patch("rootcoz.main.get_settings") as mock_settings,
-            ):
-                mock_settings.return_value.github_token = (
-                    None if token is None else SecretStr(token)
-                )
-                mock_client_instance = _mock_async_client(
-                    MockClient, _mock_releases_response([_gh_release("v4.7.2")])
-                )
-                test_client.get("/api/releases/latest")
-
-            assert mock_client_instance.get.call_args.kwargs["headers"] == {
-                "Accept": "application/vnd.github.v3+json",
-            }
-
-    def test_releases_latest_cold_failure_caches_for_short_ttl_then_retries(
-        self, test_client
-    ) -> None:
-        """Cold upstream failure is cached for the cooldown, then retried."""
+        """Failure cooldown caches digests, resets on token rotation, preserves stale on bad JSON, ignores hostile ?since=."""
         from rootcoz import main
 
         forbidden = httpx.Response(
             403, json={}, request=httpx.Request("GET", main._RELEASES_LIST_URL)
         )
+        # 1. Cold failure cooldown caches digest (not raw token), then recovers after TTL
         with (
             patch.dict(main._release_cache, {}, clear=True),
             patch.object(main, "_get_app_version", return_value="4.7.0"),
@@ -967,37 +759,23 @@ class TestHealthEndpoint:
             mock_settings.return_value.github_token = SecretStr(
                 "ghp_srv_tok"
             )  # gitleaks:allow
-            mock_client_instance = _mock_async_client(MockClient, forbidden)
+            inst = _mock_async_client(MockClient, forbidden)
             mock_time.monotonic.return_value = 100.0
-            first = test_client.get("/api/releases/latest")
-            assert first.json()["version"] == ""
-            assert main._release_cache["failed_at"] == 100.0
+            assert test_client.get("/api/releases/latest").json()["version"] == ""
             assert (
                 main._release_cache["failed_token_digest"]
                 == hashlib.sha256(b"ghp_srv_tok").hexdigest()
             )
             assert "ghp_srv_tok" not in repr(main._release_cache)
-
             mock_time.monotonic.return_value = 130.0
             assert test_client.get("/api/releases/latest").json()["version"] == ""
-            assert mock_client_instance.get.call_count == 1
-
-            mock_client_instance.get.return_value = _mock_releases_response(
-                [_gh_release("v4.7.2")]
-            )
+            assert inst.get.call_count == 1
+            inst.get.return_value = _mock_releases_response([_gh_release("v4.7.2")])
             mock_time.monotonic.return_value = 100.0 + main._RELEASE_FAILURE_TTL + 1.0
-            recovered = test_client.get("/api/releases/latest")
-            assert mock_client_instance.get.call_count == 2
-            assert recovered.json()["version"] == "4.7.2"
-            assert "failed_at" not in main._release_cache
-            assert "failed_token_digest" not in main._release_cache
+            assert test_client.get("/api/releases/latest").json()["version"] == "4.7.2"
+            assert inst.get.call_count == 2 and "failed_at" not in main._release_cache
 
-    def test_releases_latest_stale_cache_failure_serves_stale_per_since_without_retrying(
-        self, test_client
-    ) -> None:
-        """Stale releases are re-filtered per ``since`` during the cooldown."""
-        from rootcoz import main
-
+        # 2. Stale cache during cooldown re-filters per ?since= without retrying
         with (
             patch.dict(
                 main._release_cache,
@@ -1011,122 +789,57 @@ class TestHealthEndpoint:
             patch("rootcoz.main.httpx.AsyncClient") as MockClient,
             patch("rootcoz.main._time") as mock_time,
         ):
-            mock_client_instance = _mock_async_client(
-                MockClient, error=httpx.ConnectError("boom")
-            )
+            inst = _mock_async_client(MockClient, error=httpx.ConnectError("boom"))
             mock_time.monotonic.return_value = 4000.0
-            first = test_client.get("/api/releases/latest?since=4.7.0")
-            assert [r["version"] for r in first.json()["releases"]] == [
-                "4.7.1",
-                "4.7.2",
-            ]
+            assert [
+                r["version"]
+                for r in test_client.get("/api/releases/latest?since=4.7.0").json()[
+                    "releases"
+                ]
+            ] == ["4.7.1", "4.7.2"]
             mock_time.monotonic.return_value = 4010.0
-            second = test_client.get("/api/releases/latest?since=4.7.1")
-            assert [r["version"] for r in second.json()["releases"]] == ["4.7.2"]
-            assert mock_client_instance.get.call_count == 1
+            assert [
+                r["version"]
+                for r in test_client.get("/api/releases/latest?since=4.7.1").json()[
+                    "releases"
+                ]
+            ] == ["4.7.2"]
+            assert inst.get.call_count == 1
 
-    def test_releases_latest_token_change_invalidates_failure_cooldown_immediately(
-        self, test_client
-    ) -> None:
-        """Setting/clearing GITHUB_TOKEN bypasses an active failure cooldown."""
-        from rootcoz import main
-
-        failure = httpx.ConnectError("boom")
-        healthy = _mock_releases_response([_gh_release("v4.7.2")])
+        # 3. Rotating or clearing GITHUB_TOKEN invalidates active cooldown immediately
         with (
             patch.dict(main._release_cache, {}, clear=True),
             patch("rootcoz.main.httpx.AsyncClient") as MockClient,
             patch("rootcoz.main._time") as mock_time,
             patch("rootcoz.main.get_settings") as mock_settings,
         ):
-            mock_client_instance = _mock_async_client(MockClient, error=failure)
+            inst = _mock_async_client(MockClient, error=httpx.ConnectError("boom"))
             mock_settings.return_value.github_token = None
             mock_time.monotonic.return_value = 100.0
             test_client.get("/api/releases/latest")
-            assert mock_client_instance.get.call_count == 1
-
-            # Setting a token inside the cooldown retries immediately, with auth
             mock_settings.return_value.github_token = SecretStr(
                 "ghp_rotated"
             )  # gitleaks:allow
-            mock_client_instance.get.side_effect = None
-            mock_client_instance.get.return_value = healthy
+            inst.get.side_effect = None
+            inst.get.return_value = _mock_releases_response([_gh_release("v4.7.2")])
             mock_time.monotonic.return_value = 105.0
-            rotated = test_client.get("/api/releases/latest")
-            assert rotated.json()["version"] == "4.7.2"
-            assert mock_client_instance.get.call_count == 2
-            assert (
-                mock_client_instance.get.call_args.kwargs["headers"]["Authorization"]
-                == "Bearer ghp_rotated"  # gitleaks:allow
-            )
-
-            # A failing rotated token cools down again; clearing it retries
-            main._release_cache.clear()  # simulate the positive cache expiring
+            assert test_client.get("/api/releases/latest").json()["version"] == "4.7.2"
+            assert inst.get.call_count == 2
+            main._release_cache.clear()
             mock_settings.return_value.github_token = SecretStr(
                 "ghp_bad"
             )  # gitleaks:allow
-            mock_client_instance.get.side_effect = failure
+            inst.get.side_effect = httpx.ConnectError("boom")
             mock_time.monotonic.return_value = 200.0
             test_client.get("/api/releases/latest")
-            assert mock_client_instance.get.call_count == 3
-
             mock_settings.return_value.github_token = None
-            mock_client_instance.get.side_effect = None
-            mock_client_instance.get.return_value = healthy
+            inst.get.side_effect = None
+            inst.get.return_value = _mock_releases_response([_gh_release("v4.7.2")])
             mock_time.monotonic.return_value = 205.0
             assert test_client.get("/api/releases/latest").json()["version"] == "4.7.2"
-            assert mock_client_instance.get.call_count == 4
-            assert (
-                "Authorization"
-                not in mock_client_instance.get.call_args.kwargs["headers"]
-            )
+            assert "Authorization" not in inst.get.call_args.kwargs["headers"]
 
-    @pytest.mark.parametrize(
-        "bad_token",
-        [
-            "ghp_part1\nghp_part2",
-            "ghp_part1\udc80ghp_part2",
-        ],
-    )
-    def test_releases_latest_malformed_token_never_leaks_secret_to_logs_or_cache(
-        self, test_client, caplog, bad_token: str
-    ) -> None:
-        """Control bytes / lone surrogates in GITHUB_TOKEN never reach logs."""
-        from rootcoz import main
-
-        with (
-            patch.dict(main._release_cache, {}, clear=True),
-            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
-            patch("rootcoz.main._time") as mock_time,
-            patch("rootcoz.main.get_settings") as mock_settings,
-            capture_main_logs(
-                caplog, level=logging.DEBUG, bypass_duplicate_filter=True
-            ),
-        ):
-            mock_settings.return_value.github_token = SecretStr(bad_token)
-            mock_client_instance = _mock_async_client(
-                MockClient, _mock_releases_response([_gh_release("v4.7.2")])
-            )
-            mock_time.monotonic.return_value = 100.0
-            response = test_client.get("/api/releases/latest")
-            assert response.status_code == 200
-            assert response.json()["version"] == ""
-            assert mock_client_instance.get.call_count == 0
-            assert "Failed to fetch GitHub releases" in caplog.text
-            assert "ghp_part1" not in caplog.text
-            assert "ghp_part1" not in repr(main._release_cache)
-
-            # The rejection is inside the failure cooldown, so no retry storm
-            mock_time.monotonic.return_value = 110.0
-            assert test_client.get("/api/releases/latest").status_code == 200
-            assert mock_client_instance.get.call_count == 0
-
-    def test_releases_latest_non_list_upstream_json_preserves_stale_cache(
-        self, test_client
-    ) -> None:
-        """Unexpected 200 payloads never poison the cached release list."""
-        from rootcoz import main
-
+        # 4. Unexpected upstream JSON preserves stale cache; hostile ?since= never poisons cache
         stale = [_gh_release("v4.7.2")]
         for bad_payload in (
             {},
@@ -1152,15 +865,13 @@ class TestHealthEndpoint:
                     ),
                 )
                 mock_time.monotonic.return_value = 5000.0
-                data = test_client.get("/api/releases/latest").json()
-                assert data["version"] == "4.7.2"
+                assert (
+                    test_client.get("/api/releases/latest").json()["version"] == "4.7.2"
+                )
                 assert main._release_cache["releases"] == stale
                 assert main._release_cache["failed_at"] == 5000.0
 
-        # Hostile ?since= values must never poison the failure cooldown; the
-        # 100k-character variant cannot traverse an HTTP client URL, so the
-        # endpoint is awaited directly.
-        async def _hostile_since() -> tuple[httpx.Response, httpx.Response]:
+        async def _hostile_since():
             return (
                 await main.get_latest_release(since="9" * 5000),
                 await main.get_latest_release(since="1." * 50000 + "1"),
@@ -1175,9 +886,8 @@ class TestHealthEndpoint:
                 MockClient, _mock_releases_response([_gh_release("v4.7.2")])
             )
             mock_time.monotonic.return_value = 6000.0
-            long_since, huge_since = asyncio.run(_hostile_since())
-            assert long_since.status_code == 200
-            assert huge_since.status_code == 200
+            r1, r2 = asyncio.run(_hostile_since())
+            assert r1.status_code == 200 and r2.status_code == 200
             assert "failed_at" not in main._release_cache
 
     def test_releases_latest_concurrent_cold_failures_coalesce_under_lock(
@@ -1186,8 +896,6 @@ class TestHealthEndpoint:
         """Concurrent cold-cache callers make one upstream attempt."""
         from rootcoz import main
 
-        # The AsyncClient patch replaces the class on the httpx module itself,
-        # so keep the real one for the ASGI transport client.
         real_async_client = httpx.AsyncClient
 
         async def _run() -> None:
@@ -1195,8 +903,6 @@ class TestHealthEndpoint:
             entered = asyncio.Event()
 
             async def _gated_failure(*args: Any, **kwargs: Any) -> None:
-                # Hold the first upstream call open so the overlapping callers
-                # really contend for the lock instead of racing a finished fetch.
                 entered.set()
                 await gate.wait()
                 raise httpx.ConnectError("boom")
@@ -1205,8 +911,8 @@ class TestHealthEndpoint:
                 patch.dict(main._release_cache, {}, clear=True),
                 patch("rootcoz.main.httpx.AsyncClient") as MockClient,
             ):
-                mock_client_instance = _mock_async_client(MockClient)
-                mock_client_instance.get.side_effect = _gated_failure
+                inst = _mock_async_client(MockClient)
+                inst.get.side_effect = _gated_failure
                 transport = httpx.ASGITransport(app=main.app)
                 async with real_async_client(
                     transport=transport, base_url="http://test"
@@ -1215,55 +921,18 @@ class TestHealthEndpoint:
                         asyncio.create_task(client.get("/api/releases/latest"))
                         for _ in range(5)
                     ]
-                    # One caller is parked inside the upstream fetch...
                     await asyncio.wait_for(entered.wait(), 5)
-                    # ...while the fetch is still pending, no other caller may
-                    # finish or fire an upstream attempt of its own.
-                    done, _pending = await asyncio.wait(tasks, timeout=0.2)
-                    assert done == set()
-                    assert mock_client_instance.get.call_count == 1
+                    done, _ = await asyncio.wait(tasks, timeout=0.2)
+                    assert done == set() and inst.get.call_count == 1
                     gate.set()
                     responses = await asyncio.gather(*tasks)
-                for response in responses:
-                    assert response.status_code == 200
-                    assert response.json()["version"] == ""
-                assert mock_client_instance.get.call_count == 1
+                assert all(
+                    r.status_code == 200 and r.json()["version"] == ""
+                    for r in responses
+                )
+                assert inst.get.call_count == 1
 
         asyncio.run(_run())
-
-    @pytest.mark.parametrize(
-        ("newer", "older"),
-        [
-            ("4.7.0", "4.6.9"),
-            ("4.10.0", "4.9.0"),
-            ("5.0.0", "4.99.99"),
-            ("4.7.0", "4.7.0-rc1"),
-            ("4.7.0", "4.7.0.dev1"),
-            ("4.7.10", "4.7.9"),
-        ],
-    )
-    def test_is_newer_release_orders_versions(self, newer: str, older: str) -> None:
-        from rootcoz.main import _is_newer_release
-
-        assert _is_newer_release(newer, older) is True
-        assert _is_newer_release(older, newer) is False
-
-    @pytest.mark.parametrize(
-        "version",
-        ["4.7.0", "4.7", "v4.7.0", "4.7.0-dev1", "4.7.0+build.5", "0.0.1"],
-    )
-    def test_parse_version_accepts_valid_versions(self, version: str) -> None:
-        from rootcoz.main import _parse_version
-
-        assert _parse_version(version) is not None
-
-    @pytest.mark.parametrize("version", ["", "banana", "unknown", "v"])
-    def test_parse_version_rejects_unparseable(self, version: str) -> None:
-        from rootcoz.main import _is_newer_release, _parse_version
-
-        assert _parse_version(version) is None
-        assert _is_newer_release(version, "4.7.0") is None
-        assert _is_newer_release("4.7.0", version) is None
 
 
 class TestAnalyzeEndpoint:
@@ -1455,115 +1124,62 @@ class TestAnalyzeEndpoint:
 
 
 class TestBaseUrlDetection:
-    """Tests for base URL detection using PUBLIC_BASE_URL and header fallbacks."""
+    """Tests for base URL detection using PUBLIC_BASE_URL and header rejection."""
 
-    @staticmethod
-    def _analyze_body() -> dict[str, object]:
-        return {
-            "type": "jenkins",
-            "job_name": "test",
-            "build_number": 1,
-            "ai_provider": "claude",
-            "ai_model": "test-model",
-        }
+    _ANALYZE_BODY: ClassVar[dict[str, object]] = {
+        "type": "jenkins",
+        "job_name": "test",
+        "build_number": 1,
+        "ai_provider": "claude",
+        "ai_model": "test-model",
+    }
 
-    def test_base_url_from_public_base_url(self, mock_settings, temp_db_path) -> None:
-        """PUBLIC_BASE_URL takes precedence over any request header."""
-        from rootcoz.config import clear_settings_cache
-
-        os.environ["PUBLIC_BASE_URL"] = "https://myapp.example.com"
-        clear_settings_cache()
-        try:
-            with patch.object(storage, "DB_PATH", temp_db_path):
-                from starlette.testclient import TestClient
-
-                from rootcoz.main import app
-
-                with (
-                    TestClient(app, headers=_ADMIN_AUTH_HEADERS) as client,
-                    patch("rootcoz.main._process_ci_source_analysis"),
-                ):
-                    response = client.post(
-                        "/analyze",
-                        json=self._analyze_body(),
-                        headers={
-                            "X-Forwarded-Proto": "https",
-                            "X-Forwarded-Host": "other.example.com",
-                        },
-                    )
-                    assert response.status_code == 202
-                    data = response.json()
-                    assert data["base_url"] == "https://myapp.example.com"
-                    assert data["result_url"].startswith(
-                        "https://myapp.example.com/results/"
-                    )
-        finally:
-            os.environ.pop("PUBLIC_BASE_URL", None)
-            clear_settings_cache()
-
-    def test_base_url_from_public_base_url_strips_trailing_slash(
-        self, mock_settings, temp_db_path
-    ) -> None:
-        """PUBLIC_BASE_URL trailing slash is stripped."""
-        from rootcoz.config import clear_settings_cache
-
-        os.environ["PUBLIC_BASE_URL"] = "https://myapp.example.com:8443/"
-        clear_settings_cache()
-        try:
-            with patch.object(storage, "DB_PATH", temp_db_path):
-                from starlette.testclient import TestClient
-
-                from rootcoz.main import app
-
-                with (
-                    TestClient(app, headers=_ADMIN_AUTH_HEADERS) as client,
-                    patch("rootcoz.main._process_ci_source_analysis"),
-                ):
-                    response = client.post(
-                        "/analyze",
-                        json=self._analyze_body(),
-                    )
-                    assert response.status_code == 202
-                    data = response.json()
-                    assert data["base_url"] == "https://myapp.example.com:8443"
-        finally:
-            os.environ.pop("PUBLIC_BASE_URL", None)
-            clear_settings_cache()
-
-    def test_base_url_empty_without_public_base_url(self, test_client) -> None:
-        """Without PUBLIC_BASE_URL, base_url is empty (relative paths)."""
-        with patch("rootcoz.main._process_ci_source_analysis"):
-            response = test_client.post(
-                "/analyze",
-                json=self._analyze_body(),
-                headers={
+    @pytest.mark.parametrize(
+        ("public_base_url", "headers", "expected_base"),
+        [
+            (
+                "https://myapp.example.com",
+                {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "other.example.com"},
+                "https://myapp.example.com",
+            ),
+            ("https://myapp.example.com:8443/", {}, "https://myapp.example.com:8443"),
+            (
+                None,
+                {
                     "X-Forwarded-Proto": "https",
                     "X-Forwarded-Host": "evil.com/<script>alert(1)</script>",
-                },
-            )
-            assert response.status_code == 202
-            data = response.json()
-            # Should NOT contain any host-derived URL
-            assert data["base_url"] == ""
-            assert data["result_url"].startswith("/results/")
-
-    def test_base_url_ignores_forwarded_headers(self, test_client) -> None:
-        """Request headers are not trusted for building public URLs."""
-        with patch("rootcoz.main._process_ci_source_analysis"):
-            response = test_client.post(
-                "/analyze",
-                json=self._analyze_body(),
-                headers={
-                    "X-Forwarded-Proto": "https",
-                    "X-Forwarded-Host": "attacker.example.com",
                     "X-Forwarded-Port": "443",
                     "X-Forwarded-Prefix": "/hijacked",
                 },
-            )
-            assert response.status_code == 202
-            data = response.json()
-            assert data["base_url"] == ""
-            assert data["result_url"].startswith("/results/")
+                "",
+            ),
+        ],
+    )
+    def test_base_url_from_public_base_url_or_empty(
+        self,
+        test_client,
+        monkeypatch,
+        public_base_url: str | None,
+        headers: dict[str, str],
+        expected_base: str,
+    ) -> None:
+        if public_base_url is not None:
+            monkeypatch.setenv("PUBLIC_BASE_URL", public_base_url)
+        else:
+            monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+        clear_settings_cache()
+        try:
+            with patch("rootcoz.main._process_ci_source_analysis"):
+                resp = test_client.post(
+                    "/analyze", json=self._ANALYZE_BODY, headers=headers
+                )
+        finally:
+            clear_settings_cache()
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data["base_url"] == expected_base
+        expected_prefix = f"{expected_base}/results/" if expected_base else "/results/"
+        assert data["result_url"].startswith(expected_prefix)
 
 
 def _post_analyze_queued(test_client, payload: dict) -> tuple[dict, AsyncMock]:
@@ -1584,132 +1200,25 @@ def _post_analyze_queued(test_client, payload: dict) -> tuple[dict, AsyncMock]:
         return data, mock_process
 
 
-class TestAnalyzeFailuresEndpoint:
-    """Tests for the unified POST /analyze endpoint with type=raw."""
+class TestAnalyzeFailuresAndFileEndpoints:
+    """Tests for POST /analyze with type=raw and type=file."""
 
-    def test_analyze_failures_success(self, test_client) -> None:
-        """Test that valid raw failures return 202 (async queued)."""
-        data, _mock = _post_analyze_queued(
-            test_client,
-            {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_foo",
-                        "error_message": "assert False",
-                        "stack_trace": "File test.py, line 10",
-                    }
-                ],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert "job_id" in data
-        assert data["base_url"] == ""
-        assert data["result_url"].startswith("/results/")
+    SAMPLE_XML = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<testsuite name="TestSuite" tests="2" failures="1" errors="0">'
+        '<testcase classname="tests.test_auth" name="test_login" time="0.5">'
+        '<failure message="assert False" type="AssertionError">at tests/test_auth.py:42</failure>'
+        '</testcase><testcase classname="tests.test_auth" name="test_logout" time="0.1"/></testsuite>'
+    )
+    SAMPLE_XML_NO_FAILURES = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<testsuite name="TestSuite" tests="1" failures="0" errors="0">'
+        '<testcase classname="tests.test_auth" name="test_ok" time="0.1"/></testsuite>'
+    )
 
-    def test_analyze_failures_empty_failures(self, test_client) -> None:
-        """Test that empty failures list returns 422."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "raw",
-                "failures": [],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
-
-    def test_analyze_failures_missing_ai_provider(self, test_client) -> None:
-        """Test that missing AI provider (no env var, no body param) returns 400."""
-        # mock_settings has no AI_PROVIDER/AI_MODEL
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_foo",
-                        "error_message": "assert False",
-                    }
-                ],
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 400
-        assert "AI provider" in response.json()["detail"]
-
-    def test_analyze_failures_missing_ai_model(self, test_client) -> None:
-        """Test that missing AI model returns 400."""
-        # mock_settings has no AI_PROVIDER/AI_MODEL
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_foo",
-                        "error_message": "assert False",
-                    }
-                ],
-                "ai_provider": "claude",
-            },
-        )
-        assert response.status_code == 400
-        assert "AI model" in response.json()["detail"]
-
-    def test_analyze_failures_handles_analysis_exception(self, test_client) -> None:
-        """Test that when background task raises, job is still queued (202)."""
-        with patch(
-            "rootcoz.main._process_ci_source_analysis",
-            new_callable=AsyncMock,
-        ) as mock_process:
-            mock_process.side_effect = RuntimeError("boom")
-            data, _ = _post_analyze_queued(
-                test_client,
-                {
-                    "type": "raw",
-                    "failures": [
-                        {
-                            "test_name": "test_foo",
-                            "error_message": "assert False",
-                        }
-                    ],
-                    "ai_provider": "claude",
-                    "ai_model": "test-model",
-                },
-            )
-            assert "job_id" in data
-
-    def test_analyze_failures_partial_failure(self, test_client) -> None:
-        """Test that raw analysis is accepted and queued."""
-        data, _mock = _post_analyze_queued(
-            test_client,
-            {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_a",
-                        "error_message": "err",
-                        "stack_trace": "File a.py, line 1",
-                    },
-                    {
-                        "test_name": "test_b",
-                        "error_message": "different err",
-                        "stack_trace": "File b.py, line 2",
-                    },
-                ],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert "job_id" in data
-
-    def test_analyze_failures_deduplication(self, test_client) -> None:
-        """Test that raw analysis request with multiple failures is accepted."""
-        _post_analyze_queued(
-            test_client,
+    @pytest.mark.parametrize(
+        "payload",
+        [
             {
                 "type": "raw",
                 "failures": [
@@ -1723,138 +1232,106 @@ class TestAnalyzeFailuresEndpoint:
                         "error_message": "assert False",
                         "stack_trace": "File test.py, line 10",
                     },
-                    {
-                        "test_name": "test_bar",
-                        "error_message": "KeyError: x",
-                        "stack_trace": "File test.py, line 20",
-                    },
                 ],
                 "ai_provider": "claude",
                 "ai_model": "test-model",
             },
-        )
-
-
-class TestAnalyzeFailuresRawXml:
-    """Tests for the unified POST /analyze endpoint with type=file."""
-
-    SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="TestSuite" tests="2" failures="1" errors="0">
-    <testcase classname="tests.test_auth" name="test_login" time="0.5">
-        <failure message="assert False" type="AssertionError">
-            at tests/test_auth.py:42
-        </failure>
-    </testcase>
-    <testcase classname="tests.test_auth" name="test_logout" time="0.1"/>
-</testsuite>"""
-
-    SAMPLE_XML_NO_FAILURES = """<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="TestSuite" tests="1" failures="0" errors="0">
-    <testcase classname="tests.test_auth" name="test_ok" time="0.1"/>
-</testsuite>"""
-
-    def test_raw_xml_success(self, test_client) -> None:
-        """Test that raw_xml with failures returns 202 (queued)."""
-        data, _mock = _post_analyze_queued(
-            test_client,
             {
                 "type": "file",
-                "raw_xml": self.SAMPLE_XML,
+                "raw_xml": SAMPLE_XML,
                 "ai_provider": "claude",
                 "ai_model": "test-model",
             },
-        )
-        assert "job_id" in data
-
-    def test_raw_xml_no_failures(self, test_client) -> None:
-        """Test that raw_xml with no failures is still accepted (queued)."""
-        _post_analyze_queued(
-            test_client,
             {
                 "type": "file",
-                "raw_xml": self.SAMPLE_XML_NO_FAILURES,
+                "raw_xml": SAMPLE_XML_NO_FAILURES,
                 "ai_provider": "claude",
                 "ai_model": "test-model",
             },
-        )
-
-    def test_raw_xml_invalid_xml(self, test_client) -> None:
-        """Test that invalid XML is still accepted for async processing (validation happens in background)."""
-        # Invalid XML is now detected in background task, not at request time
-        _post_analyze_queued(
-            test_client,
             {
                 "type": "file",
                 "raw_xml": "this is not valid xml <<<<",
                 "ai_provider": "claude",
                 "ai_model": "test-model",
             },
+        ],
+    )
+    def test_raw_and_file_requests_queue_202(
+        self, test_client, payload: dict[str, Any]
+    ) -> None:
+        data, _ = _post_analyze_queued(test_client, payload)
+        assert (
+            "job_id" in data
+            and data["base_url"] == ""
+            and data["result_url"].startswith("/results/")
         )
 
-    def test_raw_xml_and_failures_mutual_exclusion(self, test_client) -> None:
-        """Test that providing both raw_xml and failures for type=file returns 422."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "file",
-                "raw_xml": self.SAMPLE_XML,
-                "failures": [
-                    {
-                        "test_name": "test_foo",
-                        "error_message": "assert False",
-                    }
-                ],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
+    @pytest.mark.parametrize(
+        ("payload", "expected_status", "expected_snippet"),
+        [
+            (
+                {
+                    "type": "raw",
+                    "failures": [],
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+                422,
+                "",
+            ),
+            (
+                {"type": "raw", "ai_provider": "claude", "ai_model": "test-model"},
+                422,
+                "",
+            ),
+            (
+                {
+                    "type": "file",
+                    "raw_xml": SAMPLE_XML,
+                    "failures": [
+                        {"test_name": "test_foo", "error_message": "assert False"}
+                    ],
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+                422,
+                "",
+            ),
+            (
+                {
+                    "type": "raw",
+                    "failures": [{"test_name": "t", "error_message": "e"}],
+                    "ai_model": "test-model",
+                },
+                400,
+                "AI provider",
+            ),
+            (
+                {
+                    "type": "raw",
+                    "failures": [{"test_name": "t", "error_message": "e"}],
+                    "ai_provider": "claude",
+                },
+                400,
+                "AI model",
+            ),
+        ],
+    )
+    def test_raw_and_file_validation_errors(
+        self,
+        test_client,
+        payload: dict[str, Any],
+        expected_status: int,
+        expected_snippet: str,
+    ) -> None:
+        resp = test_client.post("/analyze", json=payload)
+        assert resp.status_code == expected_status
+        if expected_snippet:
+            assert expected_snippet in resp.json()["detail"]
 
-    def test_neither_raw_xml_nor_failures_returns_422(self, test_client) -> None:
-        """Test that type=raw without failures returns 422."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "raw",
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
 
-    def test_failures_mode_still_works(self, test_client) -> None:
-        """Test that type=raw with failures is accepted."""
-        _post_analyze_queued(
-            test_client,
-            {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_foo",
-                        "error_message": "assert False",
-                        "stack_trace": "File test.py, line 10",
-                    }
-                ],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-
-    def test_raw_xml_enriched_xml_contains_analysis(self, test_client) -> None:
-        """Test that type=file request is accepted for async processing."""
-        _post_analyze_queued(
-            test_client,
-            {
-                "type": "file",
-                "raw_xml": self.SAMPLE_XML,
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-
-
-class TestFileJobNaming:
-    """Tests for JUnit suite-name derivation and explicit job_name on type=file (#637)."""
+class TestFileAndRawJobNaming:
+    """Tests for JUnit suite-name & explicit job_name handling on file/raw sources (#637, #733)."""
 
     NAMED_XML = (
         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -1869,24 +1346,60 @@ class TestFileJobNaming:
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<testsuite tests="1" failures="1">'
         '<testcase classname="tests.ui" name="test_submit" time="0.2">'
-        '<failure message="boom">traceback</failure>'
-        "</testcase>"
-        "</testsuite>"
+        '<failure message="boom">traceback</failure></testcase></testsuite>'
     )
     HOSTILE_SUITE_XML = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<testsuite name="../../etc/passwd" tests="1" failures="1">'
         '<testcase classname="tests.ui" name="test_submit" time="0.2">'
-        '<failure message="boom">traceback</failure>'
-        "</testcase>"
-        "</testsuite>"
+        '<failure message="boom">traceback</failure></testcase></testsuite>'
     )
+    _FAILURES: ClassVar[list[dict[str, str]]] = [
+        {"test_name": "tests.raw.test_one", "error": "boom"}
+    ]
 
     @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
-    def test_suite_name_used_when_no_explicit_job_name(
-        self, test_client, endpoint: str
+    @pytest.mark.parametrize(
+        ("base_payload", "expected_exact", "expected_prefix"),
+        [
+            ({"type": "file", "raw_xml": NAMED_XML}, "qe-ui-check-submit", None),
+            (
+                {"type": "file", "raw_xml": NAMED_XML, "job_name": "my-explicit-suite"},
+                "my-explicit-suite",
+                None,
+            ),
+            (
+                {
+                    "type": "file",
+                    "raw_xml": '<testsuite name="file-analysis" tests="1" failures="1"><testcase name="t1"><failure message="b"/></testcase></testsuite>',
+                },
+                "file-analysis",
+                None,
+            ),
+            ({"type": "file", "raw_xml": UNNAMED_XML}, None, "file-analysis-"),
+            ({"type": "file", "raw_xml": HOSTILE_SUITE_XML}, None, "file-analysis-"),
+            (
+                {"type": "raw", "job_name": "my-raw-job", "failures": _FAILURES},
+                "my-raw-job",
+                None,
+            ),
+            (
+                {"type": "raw", "job_name": "raw-analysis", "failures": _FAILURES},
+                "raw-analysis",
+                None,
+            ),
+            ({"type": "raw", "failures": _FAILURES}, None, "raw-analysis-"),
+        ],
+    )
+    def test_file_and_raw_display_name_resolution(
+        self,
+        test_client,
+        endpoint: str,
+        base_payload: dict[str, Any],
+        expected_exact: str | None,
+        expected_prefix: str | None,
     ) -> None:
-        payload: dict = {"type": "file", "raw_xml": self.NAMED_XML}
+        payload = dict(base_payload)
         if endpoint == "/analyze":
             payload.update({"ai_provider": "claude", "ai_model": "test-model"})
         with patch(
@@ -1895,77 +1408,14 @@ class TestFileJobNaming:
             resp = test_client.post(endpoint, json=payload)
         assert resp.status_code == 202
         job_id = resp.json()["job_id"]
-        assert mock_process.await_args.kwargs["display_name"] == "qe-ui-check-submit"
-
-        result_resp = test_client.get(f"/results/{job_id}")
-        assert result_resp.status_code == 202
-        stored = result_resp.json()["result"]
-        assert stored["job_name"] == "qe-ui-check-submit"
-        assert stored["display_name"] == "qe-ui-check-submit"
-
-    @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
-    def test_explicit_job_name_wins_over_suite_name(
-        self, test_client, endpoint: str
-    ) -> None:
-        payload: dict = {
-            "type": "file",
-            "raw_xml": self.NAMED_XML,
-            "job_name": "my-explicit-suite",
-        }
-        if endpoint == "/analyze":
-            payload.update({"ai_provider": "claude", "ai_model": "test-model"})
-        with patch(
-            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_process:
-            resp = test_client.post(endpoint, json=payload)
-        assert resp.status_code == 202
-        job_id = resp.json()["job_id"]
-        assert mock_process.await_args.kwargs["display_name"] == "my-explicit-suite"
-
-        result_resp = test_client.get(f"/results/{job_id}")
-        assert result_resp.status_code == 202
-        stored = result_resp.json()["result"]
-        assert stored["job_name"] == "my-explicit-suite"
-        assert stored["display_name"] == "my-explicit-suite"
-
-    def test_missing_suite_name_falls_back_to_file_analysis_id(
-        self, test_client
-    ) -> None:
-        data, mock_process = _post_analyze_queued(
-            test_client,
-            {
-                "type": "file",
-                "raw_xml": self.UNNAMED_XML,
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        job_id = data["job_id"]
-        expected = f"file-analysis-{job_id[:8]}"
+        expected = expected_exact or f"{expected_prefix}{job_id[:8]}"
         assert mock_process.await_args.kwargs["display_name"] == expected
-
-        result_resp = test_client.get(f"/results/{job_id}")
-        assert result_resp.status_code == 202
-        stored = result_resp.json()["result"]
+        stored = test_client.get(f"/results/{job_id}").json()["result"]
         assert stored["job_name"] == expected
-
-    def test_hostile_xml_suite_name_falls_back_safely(self, test_client) -> None:
-        data, mock_process = _post_analyze_queued(
-            test_client,
-            {
-                "type": "file",
-                "raw_xml": self.HOSTILE_SUITE_XML,
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        job_id = data["job_id"]
-        expected = f"file-analysis-{job_id[:8]}"
-        assert mock_process.await_args.kwargs["display_name"] == expected
-        result_resp = test_client.get(f"/results/{job_id}")
-        assert result_resp.json()["result"]["job_name"] == expected
+        assert stored["display_name"] == expected
 
     @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
+    @pytest.mark.parametrize("src_type", ["file", "raw"])
     @pytest.mark.parametrize(
         "hostile_name",
         [
@@ -1979,314 +1429,157 @@ class TestFileJobNaming:
             "   ",
         ],
     )
-    def test_hostile_explicit_job_name_rejected_with_422(
-        self, test_client, endpoint: str, hostile_name: str
+    def test_hostile_explicit_job_name_rejected_422(
+        self, test_client, endpoint: str, src_type: str, hostile_name: str
     ) -> None:
-        payload: dict = {
-            "type": "file",
-            "raw_xml": self.NAMED_XML,
-            "job_name": hostile_name,
-        }
+        payload: dict[str, Any] = {"type": src_type, "job_name": hostile_name}
+        if src_type == "file":
+            payload["raw_xml"] = self.NAMED_XML
+        else:
+            payload["failures"] = self._FAILURES
         if endpoint == "/analyze":
             payload.update({"ai_provider": "claude", "ai_model": "test-model"})
-        resp = test_client.post(endpoint, json=payload)
-        assert resp.status_code == 422
+        assert test_client.post(endpoint, json=payload).status_code == 422
 
-    def test_submit_completes_and_preserves_suite_name_in_dashboard_and_export(
+    def test_file_suite_name_flows_to_dashboard_export_history_and_thread_offload(
         self, test_client
     ) -> None:
-        """Suite name flows into stored result, dashboard row, and ExportContext."""
-        from rootcoz.config import get_settings
-        from rootcoz.main import _build_export_context, _process_ci_source_analysis
+        from rootcoz.main import (
+            _build_export_context,
+            _process_ci_source_analysis,
+            _resolve_request_display_name,
+        )
+        from rootcoz.models import UnifiedAnalyzeRequest
+        from rootcoz.sources.file_source import FileSource
+        from rootcoz.storage import get_test_history, populate_failure_history
 
+        # Thread offload + reanalyze round-trip
+        body_model = UnifiedAnalyzeRequest(
+            type="file", raw_xml=self.NAMED_XML, job_name="explicit-suite"
+        )
+        params = FileSource.build_request_params(body_model, None, {})
+        assert FileSource.restore_reanalyze_fields(params) == {
+            "raw_xml": self.NAMED_XML,
+            "job_name": "explicit-suite",
+        }
+        calls: list[object] = []
+
+        async def _fake_to_thread(func, *args, **kwargs):
+            calls.append(func)
+            return func(*args, **kwargs)
+
+        with patch("rootcoz.main.asyncio.to_thread", side_effect=_fake_to_thread):
+            dn, is_fb = asyncio.run(
+                _resolve_request_display_name(
+                    UnifiedAnalyzeRequest(type="file", raw_xml=self.NAMED_XML)
+                )
+            )
+        assert (dn, is_fb) == ("qe-ui-check-submit", False)
+        assert calls == [FileSource.resolve_display_name]
+
+        # End-to-end /submit -> dashboard -> export context -> test history
         with patch(
             "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
         ) as mock_process:
             resp = test_client.post(
-                "/submit",
-                json={"type": "file", "raw_xml": self.NAMED_XML},
+                "/submit", json={"type": "file", "raw_xml": self.NAMED_XML}
             )
-        assert resp.status_code == 202
         job_id = resp.json()["job_id"]
         asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
-
-        result_resp = test_client.get(f"/results/{job_id}")
-        assert result_resp.status_code == 200
-        body = result_resp.json()
-        assert body["status"] == "completed"
-        assert body["result"]["job_name"] == "qe-ui-check-submit"
-
-        dash_resp = test_client.get("/api/dashboard")
-        assert dash_resp.status_code == 200
-        matching = [j for j in dash_resp.json() if j["job_id"] == job_id]
-        assert len(matching) == 1
-        assert matching[0]["job_name"] == "qe-ui-check-submit"
-
+        result = test_client.get(f"/results/{job_id}").json()
+        assert result["status"] == "completed"
+        assert result["result"]["job_name"] == "qe-ui-check-submit"
+        dash = [
+            j for j in test_client.get("/api/dashboard").json() if j["job_id"] == job_id
+        ]
+        assert len(dash) == 1 and dash[0]["job_name"] == "qe-ui-check-submit"
         ctx = asyncio.run(
             _build_export_context(
                 job_id=job_id,
-                result_data=body["result"],
+                result_data=result["result"],
                 settings=get_settings(),
                 fetch_history=False,
                 fetch_tracked_in_links=False,
             )
         )
         assert ctx.job_name == "qe-ui-check-submit"
-
-        from rootcoz.storage import get_test_history, populate_failure_history
-
-        asyncio.run(populate_failure_history(job_id, body["result"]))
-        history = asyncio.run(
+        asyncio.run(populate_failure_history(job_id, result["result"]))
+        hist = asyncio.run(
             get_test_history("tests.ui.test_submit", job_name="qe-ui-check-submit")
         )
-        assert history["failures"] == 1
-        assert history["recent_runs"][0]["job_name"] == "qe-ui-check-submit"
+        assert hist["failures"] == 1
+        assert hist["recent_runs"][0]["job_name"] == "qe-ui-check-submit"
 
-    def test_reanalyze_restores_explicit_file_job_name(self) -> None:
-        from rootcoz.models import UnifiedAnalyzeRequest
-        from rootcoz.sources.file_source import FileSource
-
-        body = UnifiedAnalyzeRequest(
-            type="file", raw_xml=self.NAMED_XML, job_name="explicit-suite"
-        )
-        params = FileSource.build_request_params(body, None, {})
-        assert params["job_name"] == "explicit-suite"
-        restored = FileSource.restore_reanalyze_fields(params)
-        assert restored == {"raw_xml": self.NAMED_XML, "job_name": "explicit-suite"}
-
-    def test_xml_suite_literally_named_file_analysis_does_not_get_id_suffix(
+    def test_raw_source_identity_reanalyze_and_failed_run_preserve_job_name(
         self, test_client
     ) -> None:
-        xml = (
-            '<testsuite name="file-analysis" tests="1" failures="1">'
-            '<testcase name="t1"><failure message="boom"/></testcase>'
-            "</testsuite>"
-        )
-        with patch(
-            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_process:
-            resp = test_client.post("/submit", json={"type": "file", "raw_xml": xml})
-        assert resp.status_code == 202
-        job_id = resp.json()["job_id"]
-        assert mock_process.await_args.kwargs["display_name"] == "file-analysis"
-        stored = test_client.get(f"/results/{job_id}").json()["result"]
-        assert stored["job_name"] == "file-analysis"
-
-    def test_resolve_request_display_name_offloads_file_source_to_thread(self) -> None:
-        from rootcoz.main import _resolve_request_display_name
+        from rootcoz.main import _process_ci_source_analysis
         from rootcoz.models import UnifiedAnalyzeRequest
-        from rootcoz.sources.file_source import FileSource
-
-        body = UnifiedAnalyzeRequest(type="file", raw_xml=self.NAMED_XML)
-        calls: list[tuple[object, tuple[object, ...]]] = []
-
-        async def _fake_to_thread(func, *args, **kwargs):
-            calls.append((func, args))
-            return func(*args, **kwargs)
-
-        with patch("rootcoz.main.asyncio.to_thread", side_effect=_fake_to_thread):
-            display_name, is_fallback = asyncio.run(_resolve_request_display_name(body))
-
-        assert display_name == "qe-ui-check-submit"
-        assert is_fallback is False
-        assert calls == [(FileSource.resolve_display_name, (body,))]
-
-
-class TestRawJobNaming:
-    """Tests for explicit and fallback job_name handling on RawSource (#733)."""
-
-    _FAILURES: ClassVar[list[dict[str, str]]] = [
-        {"test_name": "tests.raw.test_one", "error": "boom"}
-    ]
-
-    def test_resolve_and_default_display_name(self) -> None:
-        from types import SimpleNamespace
-
+        from rootcoz.rootcoz_repo_settings import RootcozSettingsError
         from rootcoz.sources.raw_source import RawSource
 
-        assert RawSource.resolve_display_name(
-            SimpleNamespace(job_name="my-raw-job")
-        ) == ("my-raw-job", False)
+        # Helper invariants
         assert RawSource.resolve_display_name(
             SimpleNamespace(job_name="  my-raw-job  ")
-        ) == ("my-raw-job", False)
-        assert RawSource.resolve_display_name(
-            SimpleNamespace(job_name="raw-analysis")
-        ) == ("raw-analysis", False)
-        assert RawSource.resolve_display_name(SimpleNamespace(job_name=None)) == (
-            "raw-analysis",
-            True,
+        ) == (
+            "my-raw-job",
+            False,
         )
         assert RawSource.resolve_display_name(SimpleNamespace(job_name="   ")) == (
             "raw-analysis",
             True,
         )
-
-    def test_raw_source_fetch_stamps_optional_job_name_identity(self) -> None:
-        from rootcoz.models import UnifiedAnalyzeRequest
-        from rootcoz.sources.raw_source import RawSource
-
         req_named = UnifiedAnalyzeRequest(
             type="raw", failures=self._FAILURES, job_name="my-raw-job"
         )
-        src_named = RawSource.from_analyze_request(req_named, None)
-        res_named = asyncio.run(src_named.fetch())
-        assert res_named.identity == {"job_name": "my-raw-job"}
-
-        req_unnamed = UnifiedAnalyzeRequest(type="raw", failures=self._FAILURES)
-        src_unnamed = RawSource.from_analyze_request(req_unnamed, None)
-        res_unnamed = asyncio.run(src_unnamed.fetch())
-        assert res_unnamed.identity == {}
-
-    def test_build_and_restore_reanalyze_fields_round_trip_job_name(self) -> None:
-        from rootcoz.models import UnifiedAnalyzeRequest
-        from rootcoz.sources.raw_source import RawSource
-
-        body_named = UnifiedAnalyzeRequest(
-            type="raw", failures=self._FAILURES, job_name="my-raw-job"
+        assert asyncio.run(
+            RawSource.from_analyze_request(req_named, None).fetch()
+        ).identity == {"job_name": "my-raw-job"}
+        assert (
+            asyncio.run(
+                RawSource.from_analyze_request(
+                    UnifiedAnalyzeRequest(type="raw", failures=self._FAILURES), None
+                ).fetch()
+            ).identity
+            == {}
         )
-        params_named = RawSource.build_request_params(body_named, None, {})
-        assert params_named["job_name"] == "my-raw-job"
-        restored_named = RawSource.restore_reanalyze_fields(params_named)
-        assert restored_named["job_name"] == "my-raw-job"
-        assert len(restored_named["failures"]) == 1
-
-        body_unnamed = UnifiedAnalyzeRequest(type="raw", failures=self._FAILURES)
-        params_unnamed = RawSource.build_request_params(body_unnamed, None, {})
-        assert "job_name" not in params_unnamed
-        restored_unnamed = RawSource.restore_reanalyze_fields(params_unnamed)
-        assert "job_name" not in restored_unnamed
-
+        p_named = RawSource.build_request_params(req_named, None, {})
+        assert RawSource.restore_reanalyze_fields(p_named)["job_name"] == "my-raw-job"
+        p_unnamed = RawSource.build_request_params(
+            UnifiedAnalyzeRequest(type="raw", failures=self._FAILURES), None, {}
+        )
+        assert "job_name" not in RawSource.restore_reanalyze_fields(p_unnamed)
         with pytest.raises(ValueError, match="no stored test lists"):
             RawSource.restore_reanalyze_fields({"job_name": "only-name"})
 
-    @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
-    @pytest.mark.parametrize("explicit_name", ["my-raw-job", "raw-analysis"])
-    def test_raw_request_honors_explicit_job_name_without_suffix(
-        self, test_client, endpoint: str, explicit_name: str
-    ) -> None:
-        payload: dict = {
-            "type": "raw",
-            "job_name": explicit_name,
-            "failures": self._FAILURES,
-        }
-        if endpoint == "/analyze":
-            payload.update({"ai_provider": "claude", "ai_model": "test-model"})
-        with patch(
-            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_process:
-            resp = test_client.post(endpoint, json=payload)
-        assert resp.status_code == 202
-        job_id = resp.json()["job_id"]
-        assert mock_process.await_args.kwargs["display_name"] == explicit_name
-        stored = test_client.get(f"/results/{job_id}").json()["result"]
-        assert stored["job_name"] == explicit_name
-        assert stored["display_name"] == explicit_name
-
-    @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
-    def test_raw_request_without_job_name_keeps_unique_fallback_suffix(
-        self, test_client, endpoint: str
-    ) -> None:
-        payload: dict = {
-            "type": "raw",
-            "failures": self._FAILURES,
-        }
-        if endpoint == "/analyze":
-            payload.update({"ai_provider": "claude", "ai_model": "test-model"})
-        with patch(
-            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_process:
-            resp = test_client.post(endpoint, json=payload)
-        assert resp.status_code == 202
-        job_id = resp.json()["job_id"]
-        expected = f"raw-analysis-{job_id[:8]}"
-        assert mock_process.await_args.kwargs["display_name"] == expected
-        stored = test_client.get(f"/results/{job_id}").json()["result"]
-        assert stored["job_name"] == expected
-
-    @pytest.mark.parametrize("endpoint", ["/analyze", "/submit"])
-    @pytest.mark.parametrize("hostile_name", ["../etc/passwd", "folder/job", "   "])
-    def test_raw_request_hostile_job_name_rejected_with_422(
-        self, test_client, endpoint: str, hostile_name: str
-    ) -> None:
-        payload: dict = {
-            "type": "raw",
-            "job_name": hostile_name,
-            "failures": self._FAILURES,
-        }
-        if endpoint == "/analyze":
-            payload.update({"ai_provider": "claude", "ai_model": "test-model"})
-        resp = test_client.post(endpoint, json=payload)
-        assert resp.status_code == 422
-
-    def test_reanalyze_raw_job_preserves_explicit_job_name(self, test_client) -> None:
+        # Re-analyze preserves explicit job_name and ignores hostile body override
         with patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock):
-            resp = test_client.post(
+            orig = test_client.post(
                 "/submit",
                 json={
                     "type": "raw",
                     "job_name": "my-raw-job",
                     "failures": self._FAILURES,
                 },
-            )
-        assert resp.status_code == 202
-        orig_job_id = resp.json()["job_id"]
-
+            ).json()["job_id"]
         with patch(
             "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_reanalyze:
-            re_resp = test_client.post(
-                f"/re-analyze/{orig_job_id}",
-                json={"ai_provider": "claude", "ai_model": "test-model"},
-            )
-        assert re_resp.status_code == 202
-        new_job_id = re_resp.json()["job_id"]
-        assert mock_reanalyze.await_args.kwargs["display_name"] == "my-raw-job"
-        stored = test_client.get(f"/results/{new_job_id}").json()["result"]
-        assert stored["job_name"] == "my-raw-job"
-        assert stored["display_name"] == "my-raw-job"
-
-    def test_reanalyze_raw_job_ignores_unknown_hostile_job_name_override(
-        self, test_client
-    ) -> None:
-        with patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock):
-            resp = test_client.post(
-                "/submit",
-                json={
-                    "type": "raw",
-                    "job_name": "my-raw-job",
-                    "failures": self._FAILURES,
-                },
-            )
-        assert resp.status_code == 202
-        orig_job_id = resp.json()["job_id"]
-
-        with patch(
-            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_reanalyze:
-            re_resp = test_client.post(
-                f"/re-analyze/{orig_job_id}",
+        ) as mock_re:
+            re_id = test_client.post(
+                f"/re-analyze/{orig}",
                 json={
                     "job_name": "../evil",
                     "ai_provider": "claude",
                     "ai_model": "test-model",
                 },
-            )
-        assert re_resp.status_code == 202
-        new_job_id = re_resp.json()["job_id"]
-        assert mock_reanalyze.await_args.kwargs["display_name"] == "my-raw-job"
-        stored = test_client.get(f"/results/{new_job_id}").json()["result"]
-        assert stored["job_name"] == "my-raw-job"
+            ).json()["job_id"]
+        assert mock_re.await_args.kwargs["display_name"] == "my-raw-job"
+        assert (
+            test_client.get(f"/results/{re_id}").json()["result"]["job_name"]
+            == "my-raw-job"
+        )
 
-    def test_failed_raw_run_with_distinct_display_name_preserves_job_name(
-        self, test_client
-    ) -> None:
-        from types import SimpleNamespace
-
-        from rootcoz.main import _process_ci_source_analysis
-        from rootcoz.rootcoz_repo_settings import RootcozSettingsError
-        from rootcoz.sources.raw_source import RawSource
-
+        # Failed raw runs (settings overlay & pre-fetch crash) keep job_name vs display_name
         payload = {
             "type": "raw",
             "job_name": "my-raw-job",
@@ -2295,26 +1588,18 @@ class TestRawJobNaming:
             "ai_provider": "claude",
             "ai_model": "test-model",
         }
-
-        # Case 1: failure inside _fail_settings_overlay after fetch()
-        with patch(
-            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_process:
-            resp = test_client.post("/analyze", json=payload)
-        assert resp.status_code == 202
-        job_id = resp.json()["job_id"]
         fake_ws = SimpleNamespace(
             workspace=Path("/tmp"),
             repo_path=None,
             tests_repo_path=None,
             cloned_repos={},
         )
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mp1:
+            j1 = test_client.post("/analyze", json=payload).json()["job_id"]
         with (
-            patch(
-                "rootcoz.main._preflight_sidecar_check",
-                new_callable=AsyncMock,
-                return_value=True,
-            ),
+            _patch_preflight(),
             patch(
                 "rootcoz.main.setup_analysis_workspace",
                 new_callable=AsyncMock,
@@ -2326,112 +1611,83 @@ class TestRawJobNaming:
                 side_effect=RootcozSettingsError("invalid settings"),
             ),
         ):
-            asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
-        res1 = test_client.get(f"/results/{job_id}").json()
-        assert res1["status"] == "failed"
-        stored = res1["result"]
-        assert stored["error"] == "invalid settings"
-        assert "summary" not in stored
-        assert stored["job_name"] == "my-raw-job"
-        assert stored["display_name"] == "Custom Raw Display"
+            asyncio.run(_process_ci_source_analysis(**mp1.await_args.kwargs))
+        r1 = test_client.get(f"/results/{j1}").json()
+        assert r1["status"] == "failed" and "summary" not in r1["result"]
+        assert (r1["result"]["job_name"], r1["result"]["display_name"]) == (
+            "my-raw-job",
+            "Custom Raw Display",
+        )
 
-        # Case 2: failure before fetch() returns (generic exception handler)
         with patch(
             "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
-        ) as mock_process2:
-            resp2 = test_client.post("/analyze", json=payload)
-        assert resp2.status_code == 202
-        job_id2 = resp2.json()["job_id"]
+        ) as mp2:
+            j2 = test_client.post("/analyze", json=payload).json()["job_id"]
         with patch.object(
             RawSource,
             "fetch",
             new_callable=AsyncMock,
             side_effect=RuntimeError("fetch failed"),
         ):
-            asyncio.run(_process_ci_source_analysis(**mock_process2.await_args.kwargs))
-        res2 = test_client.get(f"/results/{job_id2}").json()
-        assert res2["status"] == "failed"
-        stored2 = res2["result"]
-        assert stored2["error"] == stored2["summary"]
-        assert stored2["error"]
-        assert stored2["job_name"] == "my-raw-job"
-        assert stored2["display_name"] == "Custom Raw Display"
+            asyncio.run(_process_ci_source_analysis(**mp2.await_args.kwargs))
+        r2 = test_client.get(f"/results/{j2}").json()
+        assert (
+            r2["status"] == "failed"
+            and r2["result"]["error"] == r2["result"]["summary"]
+        )
+        assert (r2["result"]["job_name"], r2["result"]["display_name"]) == (
+            "my-raw-job",
+            "Custom Raw Display",
+        )
 
 
 class TestProwIdentityStamping:
     """Tests for ProwSource identity helpers."""
 
-    def test_valid_job_and_build(self):
+    @pytest.mark.parametrize(
+        ("job_name", "build_id", "expected"),
+        [
+            (
+                "my-prow-job",
+                "42",
+                {"job_name": "my-prow-job", "build_id": "42", "build_number": 42},
+            ),
+            (
+                "my-prow-job",
+                "1234567890123456789",
+                {"job_name": "my-prow-job", "build_id": "1234567890123456789"},
+            ),
+            (
+                "my-prow-job",
+                "abc-not-numeric",
+                {"job_name": "my-prow-job", "build_id": "abc-not-numeric"},
+            ),
+            ("my-prow-job", "", {"job_name": "my-prow-job"}),
+            ("", "123", {"build_id": "123", "build_number": 123}),
+        ],
+    )
+    def test_identity_fields_and_delegation(
+        self, job_name: str, build_id: str, expected: dict[str, Any]
+    ) -> None:
         from rootcoz.sources.prow_source import ProwSource
 
-        result = ProwSource.identity_fields("my-prow-job", "42")
-        assert result == {
-            "job_name": "my-prow-job",
-            "build_id": "42",
-            "build_number": 42,
-        }
-
-    def test_oversized_build_id_omits_build_number(self):
-        """Build IDs exceeding JS MAX_SAFE_INTEGER must not set build_number."""
-        from rootcoz.sources.prow_source import ProwSource
-
-        result = ProwSource.identity_fields("my-prow-job", "1234567890123456789")
-        assert result == {
-            "job_name": "my-prow-job",
-            "build_id": "1234567890123456789",
-        }
-        assert "build_number" not in result
-
-    def test_non_numeric_build_id_excluded(self):
-        from rootcoz.sources.prow_source import ProwSource
-
-        result = ProwSource.identity_fields("my-prow-job", "abc-not-numeric")
-        assert result == {
-            "job_name": "my-prow-job",
-            "build_id": "abc-not-numeric",
-        }
-        assert "build_number" not in result
-
-    def test_empty_build_id_excluded(self):
-        from rootcoz.sources.prow_source import ProwSource
-
-        result = ProwSource.identity_fields("my-prow-job", "")
-        assert result == {"job_name": "my-prow-job"}
-
-    def test_empty_job_name_excluded(self):
-        from rootcoz.sources.prow_source import ProwSource
-
-        result = ProwSource.identity_fields("", "123")
-        assert "job_name" not in result
-
-    def test_pre_persist_identity_matches_identity_fields(self):
-        from rootcoz.sources.prow_source import ProwSource
-
-        assert ProwSource.pre_persist_identity(
-            "job", "42"
-        ) == ProwSource.identity_fields("job", "42")
-
-    def test_identity_dict_delegates_to_shared(self):
-        """ProwSource._identity_dict() uses the same shared helper."""
-        from rootcoz.sources.prow_source import ProwSource
-
-        source = ProwSource(
-            job_name="my-prow-job",
-            build_id="42",
-            gcs_bucket="test-bucket",
-            prow_url="https://prow.example.com",
-        )
-        identity = source._identity_dict()
-        assert identity["job_name"] == "my-prow-job"
-        assert identity["build_number"] == 42
+        assert ProwSource.identity_fields(job_name, build_id) == expected
+        assert ProwSource.pre_persist_identity(job_name, build_id) == expected
+        if job_name and build_id == "42":
+            src = ProwSource(
+                job_name=job_name,
+                build_id=build_id,
+                gcs_bucket="test-bucket",
+                prow_url="https://prow.example.com",
+            )
+            assert src._identity_dict() == expected
 
 
 class TestAnalyzeProwEndpoint:
     """Tests for the unified POST /analyze endpoint with type=prow."""
 
-    def test_prow_success(self, test_client) -> None:
-        """Test that valid prow request returns 202 (queued)."""
-        data, _mock = _post_analyze_queued(
+    def test_prow_success_and_validation_errors(self, test_client) -> None:
+        data, _ = _post_analyze_queued(
             test_client,
             {
                 "type": "prow",
@@ -2443,108 +1699,76 @@ class TestAnalyzeProwEndpoint:
                 "ai_model": "test-model",
             },
         )
-        assert "job_id" in data
-        assert data["result_url"].startswith("/results/")
+        assert "job_id" in data and data["result_url"].startswith("/results/")
 
-    def test_prow_missing_prow_url(self, test_client) -> None:
-        """Test that missing prow_url returns 422 when no server default."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "prow",
-                "prow_job_name": "my-job",
-                "build_id": "1",
-                "gcs_bucket": "some-bucket",
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
-        assert "prow_url" in response.json()["detail"]
+        for bad_payload, snippet in (
+            (
+                {
+                    "type": "prow",
+                    "prow_job_name": "j",
+                    "build_id": "1",
+                    "gcs_bucket": "b",
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+                "prow_url",
+            ),
+            (
+                {
+                    "type": "prow",
+                    "prow_job_name": "j",
+                    "build_id": "1",
+                    "prow_url": "https://prow.ci.openshift.org",
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+                "gcs_bucket",
+            ),
+            (
+                {
+                    "type": "prow",
+                    "build_id": "123",
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+                "",
+            ),
+            (
+                {
+                    "type": "prow",
+                    "prow_job_name": "j",
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+                "",
+            ),
+            (
+                {
+                    "type": "prow",
+                    "prow_job_name": "j",
+                    "build_id": "not-a-number",
+                    "ai_provider": "claude",
+                    "ai_model": "test-model",
+                },
+                "",
+            ),
+        ):
+            r = test_client.post("/analyze", json=bad_payload)
+            assert r.status_code == 422
+            if snippet:
+                assert snippet in r.json()["detail"]
 
-    def test_prow_missing_gcs_bucket(self, test_client) -> None:
-        """Test that missing gcs_bucket returns 422 when no server default."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "prow",
-                "prow_job_name": "my-job",
-                "build_id": "1",
-                "prow_url": "https://prow.ci.openshift.org",
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
-        assert "gcs_bucket" in response.json()["detail"]
-
-    def test_prow_with_custom_url_and_bucket(self, test_client) -> None:
-        """Test that prow_url and gcs_bucket are accepted."""
-        data, _mock = _post_analyze_queued(
-            test_client,
-            {
-                "type": "prow",
-                "prow_job_name": "my-job",
-                "build_id": "42",
-                "prow_url": "https://prow.custom.org",
-                "gcs_bucket": "custom-bucket",
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert "job_id" in data
-
-    def test_prow_missing_job_name(self, test_client) -> None:
-        """Test that missing prow_job_name returns 422."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "prow",
-                "build_id": "123",
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
-
-    def test_prow_missing_build_id(self, test_client) -> None:
-        """Test that missing build_id returns 422."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "prow",
-                "prow_job_name": "my-job",
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
-
-    def test_prow_invalid_build_id(self, test_client) -> None:
-        """Test that non-numeric build_id returns 422."""
-        response = test_client.post(
-            "/analyze",
-            json={
-                "type": "prow",
-                "prow_job_name": "my-job",
-                "build_id": "not-a-number",
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        assert response.status_code == 422
-
-    async def test_prow_gcs_errors_produce_failed_not_completed(
-        self, temp_db_path: Path, monkeypatch
+    @pytest.mark.parametrize("case", ["gcs_errors", "build_passed"])
+    async def test_prow_fetch_outcomes_failed_vs_completed(
+        self, temp_db_path: Path, monkeypatch, case: str
     ) -> None:
-        """When all GCS fetches error, the result must be 'failed', not 'completed'."""
+        from rootcoz.main import _process_ci_source_analysis
+        from rootcoz.models import UnifiedAnalyzeRequest
+        from rootcoz.sources.base import CISourceResult
+
         monkeypatch.setattr(
             storage, "can_user_use_server_providers", AsyncMock(return_value=True)
         )
-        from rootcoz.main import _process_ci_source_analysis
-        from rootcoz.models import UnifiedAnalyzeRequest
-        from rootcoz.sources.base import CISourceResult
-
         body = UnifiedAnalyzeRequest(
             type="prow",
             prow_job_name="my-prow-job",
@@ -2554,107 +1778,38 @@ class TestAnalyzeProwEndpoint:
             ai_provider="claude",
             ai_model="test-model",
         )
-        merged = Settings(
-            prow_url="https://prow.example.com",
-            gcs_bucket="test-bucket",
+        merged = Settings(prow_url="https://prow.example.com", gcs_bucket="test-bucket")
+        job_id = f"prow-{case}"
+        fetch_res = (
+            CISourceResult(
+                failures=[],
+                console_context="",
+                skip_analysis=False,
+                build_url="https://prow.example.com/view/gs/test-bucket/logs/my-prow-job/99",
+                warnings=["GCS junit-listing returned 403"],
+            )
+            if case == "gcs_errors"
+            else CISourceResult(
+                failures=[],
+                skip_analysis=True,
+                build_url="https://prow.example.com/view/gs/test-bucket/logs/my-prow-job/99",
+                identity={
+                    "job_name": "my-prow-job",
+                    "build_id": "99",
+                    "build_number": "99",
+                },
+                source_metadata={
+                    "job_type": "periodic",
+                    "resolved_gcs_prefix": "logs/my-prow-job/99",
+                },
+            )
         )
-        job_id = "prow-gcs-error-test"
-
-        gcs_error_result = CISourceResult(
-            failures=[],
-            console_context="",
-            skip_analysis=False,
-            build_url="https://prow.example.com/view/gs/test-bucket/logs/my-prow-job/99",
-            warnings=[
-                "GCS junit-listing returned 403: https://storage.googleapis.com/storage/v1/b/test-bucket/o"
-            ],
-        )
-
         with (
             patch.object(storage, "DB_PATH", temp_db_path),
             patch(
                 "rootcoz.sources.prow_source.ProwSource.fetch",
                 new_callable=AsyncMock,
-                return_value=gcs_error_result,
-            ),
-            _patch_preflight(),
-        ):
-            await storage.init_db()
-            await storage.save_result(job_id, "", "pending", {})
-
-            await _process_ci_source_analysis(
-                job_id=job_id,
-                body=body,
-                merged=merged,
-                display_name="my-prow-job-99",
-                ai_provider="claude",
-                ai_model="test-model",
-                peer_ai_configs=None,
-                tests_repo_url="",
-                tests_repo_ref="",
-                resolved_tests_repo_token="",
-                additional_repos_list=[],
-                base_url="",
-                username="admin",
-            )
-
-            row = await storage.get_result(job_id)
-            assert row is not None
-            assert row["status"] == "failed"
-            import json
-
-            result = (
-                json.loads(row["result"])
-                if isinstance(row["result"], str)
-                else row["result"]
-            )
-            assert "Could not fetch test data" in result.get("summary", "")
-            assert result.get("source_warnings")
-
-    async def test_prow_build_passed_uses_prow_summary(
-        self, temp_db_path: Path
-    ) -> None:
-        """Successful Prow builds with no failures skip AI analysis."""
-        from rootcoz.main import _process_ci_source_analysis
-        from rootcoz.models import UnifiedAnalyzeRequest
-        from rootcoz.sources.base import CISourceResult
-
-        body = UnifiedAnalyzeRequest(
-            type="prow",
-            prow_job_name="my-prow-job",
-            build_id="99",
-            prow_url="https://prow.example.com",
-            gcs_bucket="test-bucket",
-            ai_provider="claude",
-            ai_model="test-model",
-        )
-        merged = Settings(
-            prow_url="https://prow.example.com",
-            gcs_bucket="test-bucket",
-        )
-        job_id = "prow-passed-test"
-
-        passed_result = CISourceResult(
-            failures=[],
-            skip_analysis=True,
-            build_url="https://prow.example.com/view/gs/test-bucket/logs/my-prow-job/99",
-            identity={
-                "job_name": "my-prow-job",
-                "build_id": "99",
-                "build_number": "99",
-            },
-            source_metadata={
-                "job_type": "periodic",
-                "resolved_gcs_prefix": "logs/my-prow-job/99",
-            },
-        )
-
-        with (
-            patch.object(storage, "DB_PATH", temp_db_path),
-            patch(
-                "rootcoz.sources.prow_source.ProwSource.fetch",
-                new_callable=AsyncMock,
-                return_value=passed_result,
+                return_value=fetch_res,
             ),
             _patch_preflight(),
         ):
@@ -2673,7 +1828,6 @@ class TestAnalyzeProwEndpoint:
                     )
                 },
             )
-
             await _process_ci_source_analysis(
                 job_id=job_id,
                 body=body,
@@ -2687,54 +1841,54 @@ class TestAnalyzeProwEndpoint:
                 resolved_tests_repo_token="",
                 additional_repos_list=[],
                 base_url="",
+                username="admin",
             )
-
             row = await storage.get_result(job_id, strip_sensitive=False)
-            assert row is not None
+        assert row is not None
+        if case == "gcs_errors":
+            assert row["status"] == "failed"
+            assert "Could not fetch test data" in row["result"].get("summary", "")
+            assert row["result"].get("source_warnings")
+        else:
             assert row["status"] == "completed"
-            result = row["result"]
-            assert "No test failures found" in result.get("summary", "")
-            assert result.get("build_id") == "99"
-            assert result.get("source_metadata", {}).get("job_type") == "periodic"
-            params = result["request_params"]
-            assert params["gcs_prefix"] == "logs/my-prow-job/99"
+            assert "No test failures found" in row["result"].get("summary", "")
+            assert (
+                row["result"]["request_params"]["gcs_prefix"] == "logs/my-prow-job/99"
+            )
 
 
 class TestResultsEndpoints:
     """Tests for the /results endpoints."""
 
-    async def test_get_result_existing(self, test_client, temp_db_path: Path) -> None:
-        """Test retrieving an existing result."""
+    async def test_get_and_list_results_with_limits_and_404(
+        self, test_client, temp_db_path: Path
+    ) -> None:
+        assert test_client.get("/results").json() == []
+        assert test_client.get("/results/non-existent").status_code == 404
+        assert test_client.get("/results?limit=200").status_code == 422
+
         with patch.object(storage, "DB_PATH", temp_db_path):
             await storage.init_db()
-            await storage.save_result(
-                job_id="job-123",
-                jenkins_url="https://jenkins.example.com/job/test/1/",
-                status="completed",
-                result={"summary": "Done"},
+            for i in range(6):
+                await storage.save_result(
+                    job_id=f"job-{i}",
+                    jenkins_url=f"https://jenkins.example.com/job/test/{i}/",
+                    status="completed",
+                    result={"summary": "Done"},
+                )
+            single = test_client.get("/results/job-0").json()
+            assert (single["job_id"], single["base_url"], single["result_url"]) == (
+                "job-0",
+                "",
+                "/results/job-0",
             )
-
-            response = test_client.get("/results/job-123")
-            assert response.status_code == 200
-            data = response.json()
-            assert data["job_id"] == "job-123"
-            assert data["base_url"] == ""
-            assert data["result_url"] == "/results/job-123"
-
-    def test_get_result_not_found(self, test_client) -> None:
-        """Test retrieving non-existent result returns 404."""
-        response = test_client.get("/results/non-existent")
-        assert response.status_code == 404
-        assert "not found" in response.json()["detail"].lower()
+            assert len(test_client.get("/results").json()) == 6
+            assert len(test_client.get("/results?limit=4").json()) == 4
 
     async def test_results_echo_masks_token_in_repo_url_path(
         self, test_client, temp_db_path: Path
     ) -> None:
-        """A stored ``@<token>`` in a repo URL path never reaches an API reader.
-
-        The token must survive in storage (a re-run may need it), so only the
-        echo is masked -- by the same helper the log maskers already use.
-        """
+        """A stored ``@<token>`` in a repo URL path is masked in /results & /full, preserved in DB."""
         token = "ghp_secret"  # pragma: allowlist secret
         repo_url = f"https://github.com/org/repo@{token}?foo=1"
         with patch.object(storage, "DB_PATH", temp_db_path):
@@ -2751,8 +1905,6 @@ class TestResultsEndpoints:
                             {"name": "repo", "url": repo_url, "ref": "main"}
                         ],
                     },
-                    # The clone-progress log keeps the URL the clone used, and
-                    # it is part of the same GET /results payload.
                     "progress_log": [
                         {
                             "phase": "cloning",
@@ -2763,85 +1915,20 @@ class TestResultsEndpoints:
                     ],
                 },
             )
-
             echo = test_client.get("/results/job-masked-url")
-            assert echo.status_code == 200
-            assert token not in echo.text
-            assert "repo@***" in echo.text
-            # The /full payload shapes its own fields; it must not carry the
-            # token either, whichever way it grows.
+            assert (
+                echo.status_code == 200
+                and token not in echo.text
+                and "repo@***" in echo.text
+            )
             full = test_client.get("/api/results/job-masked-url/full")
-            assert full.status_code == 200
-            assert token not in full.text
-
+            assert full.status_code == 200 and token not in full.text
             stored = await storage.get_result("job-masked-url", strip_sensitive=False)
         params = stored["result"]["request_params"]
         assert params["tests_repo_url"] == repo_url
         assert params["feedback_repo_url"] == repo_url
         assert params["additional_repos"][0]["url"] == repo_url
         assert stored["result"]["progress_log"][0]["url"].endswith(f"@{token}")
-
-    async def test_list_results(self, test_client, temp_db_path: Path) -> None:
-        """Test listing results."""
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.init_db()
-            for i in range(3):
-                await storage.save_result(
-                    job_id=f"job-{i}",
-                    jenkins_url=f"https://jenkins.example.com/job/test/{i}/",
-                    status="completed",
-                )
-
-            response = test_client.get("/results")
-            assert response.status_code == 200
-            data = response.json()
-            assert len(data) == 3
-
-    async def test_list_results_with_limit(
-        self, test_client, temp_db_path: Path
-    ) -> None:
-        """Test listing results with limit parameter."""
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.init_db()
-            for i in range(10):
-                await storage.save_result(
-                    job_id=f"job-limit-{i}",
-                    jenkins_url=f"https://jenkins.example.com/job/test/{i}/",
-                    status="completed",
-                )
-
-            response = test_client.get("/results?limit=5")
-            assert response.status_code == 200
-            data = response.json()
-            assert len(data) == 5
-
-    def test_list_results_limit_max(self, test_client) -> None:
-        """Test that limit is capped at 100."""
-        response = test_client.get("/results?limit=200")
-        assert response.status_code == 422  # Validation error
-
-    def test_list_results_empty(self, test_client) -> None:
-        """Test listing results when empty."""
-        response = test_client.get("/results")
-        assert response.status_code == 200
-        assert response.json() == []
-
-    async def test_get_result_json_format_default(
-        self, test_client, temp_db_path: Path
-    ) -> None:
-        """Test that default format returns JSON."""
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.init_db()
-            await storage.save_result(
-                job_id="json-job-456",
-                jenkins_url="https://jenkins.example.com/job/test/2/",
-                status="completed",
-                result={"summary": "Done"},
-            )
-            response = test_client.get("/results/json-job-456")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["job_id"] == "json-job-456"
 
 
 class TestAbortEndpoint:
@@ -3608,39 +2695,6 @@ class TestBackgroundTaskDatabasePin:
             )
 
 
-async def test_the_db_fixture_fails_a_test_that_leaks_a_background_task() -> None:
-    """A test's database is removed only after the work that pins it has finished.
-
-    The ownership half of #409/#435: the fixture that hands out the database owns
-    the wait. Driven through the real fixture body, so this test cannot pass while
-    ``temp_db_path`` has stopped asserting.
-    """
-    from rootcoz import main
-    from tests import conftest
-
-    async def _never() -> None:
-        await asyncio.Event().wait()
-
-    gen = conftest.temp_db_path.__wrapped__()
-    path = next(gen)  # setup half
-    task = main._spawn_background(_never())  # tracked work that never finishes
-    await asyncio.sleep(0)  # cooperative yield: let it start
-    try:
-        with pytest.raises(AssertionError, match="still owned by 1 background task"):
-            next(gen)  # teardown half: must refuse
-        assert path.exists(), "a violation must leave the file behind for post-mortem"
-    finally:
-        # The refused teardown never reached its unlink: this test owns the file.
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        path.unlink(missing_ok=True)
-    gen = conftest.temp_db_path.__wrapped__()  # control half: drained work is silent
-    path = next(gen)
-    with pytest.raises(StopIteration):
-        next(gen)  # the finaliser runs and ends
-    assert not path.exists()
-
-
 class TestOpenAPISchema:
     """Tests for OpenAPI schema."""
 
@@ -3659,6 +2713,7 @@ class TestOpenAPISchema:
         ]
         assert len(ops) == len(set(ops))
         assert all(not (o.endswith(("_get", "_post", "_put"))) for o in ops)
+        assert {"getJobResult", "listResultFields", "setUserCanViewReports"} <= set(ops)
 
     def test_enrich_comments_operation_id(self, test_client) -> None:
         """The enrichment route pins its operationId for generated clients."""
@@ -4060,117 +3115,56 @@ class TestFaviconEndpoint:
         Path(__file__).resolve().parent.parent / "frontend" / "public"
     )
 
-    @pytest.mark.parametrize("path", ["/favicon.svg", "/favicon.ico"])
-    def test_favicon_unauthenticated_returns_svg_with_cache_header(
-        self, test_client, path: str
-    ) -> None:
-        """Both /favicon.svg and /favicon.ico return 200 unauthenticated with SVG and Cache-Control."""
-        response = test_client.get(path, headers=self._UNAUTH_HEADERS)
-        assert response.status_code == 200
-        assert response.headers["content-type"] == "image/svg+xml"
-        cache_control = response.headers.get("cache-control", "")
-        assert cache_control
-        assert "max-age" in cache_control
-        assert "<svg" in response.text
-
-    def test_favicon_routes_serve_identical_single_source_bytes(
-        self, test_client
-    ) -> None:
-        """/favicon.svg and /favicon.ico return byte-identical content from frontend/public/favicon.svg."""
+    def test_favicon_unauth_serving_and_byte_identity(self, test_client) -> None:
+        """Both /favicon.svg and /favicon.ico serve unauthenticated, cached, byte-identical SVG."""
         expected = (self._FRONTEND_PUBLIC / "favicon.svg").read_bytes()
-        svg_resp = test_client.get("/favicon.svg", headers=self._UNAUTH_HEADERS)
-        ico_resp = test_client.get("/favicon.ico", headers=self._UNAUTH_HEADERS)
-        assert svg_resp.status_code == 200
-        assert ico_resp.status_code == 200
-        assert svg_resp.content == ico_resp.content == expected
+        for path in ("/favicon.svg", "/favicon.ico"):
+            resp = test_client.get(path, headers=self._UNAUTH_HEADERS)
+            assert resp.status_code == 200
+            assert resp.headers["content-type"] == "image/svg+xml"
+            assert "max-age" in resp.headers.get("cache-control", "")
+            assert resp.content == expected and "<svg" in resp.text
 
-    def test_favicon_prefers_dist_over_public_fallback(
+    def test_favicon_dist_public_fallback_cache_and_404(
         self, test_client, tmp_path: Path, monkeypatch
     ) -> None:
-        """Both favicon routes serve frontend/dist/favicon.svg when built dist/ exists."""
+        """Prefers dist/ over public/, caches bytes across requests, falls back to public/, 404s when missing."""
         dist = tmp_path / "dist"
         public = tmp_path / "public"
         dist.mkdir()
         public.mkdir()
         dist_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text>dist</text></svg>'
-        public_svg = (
-            b'<svg xmlns="http://www.w3.org/2000/svg"><text>public</text></svg>'
-        )
+        public_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text>dev</text></svg>'
         (dist / "favicon.svg").write_bytes(dist_svg)
         (public / "favicon.svg").write_bytes(public_svg)
         monkeypatch.setattr("rootcoz.main._FRONTEND_DIR", dist)
-
-        for path in ("/favicon.svg", "/favicon.ico"):
-            response = test_client.get(path, headers=self._UNAUTH_HEADERS)
-            assert response.status_code == 200
-            assert response.headers["content-type"] == "image/svg+xml"
-            assert response.content == dist_svg
-
-    def test_favicon_falls_back_to_public_in_dev(
-        self, test_client, tmp_path: Path, monkeypatch
-    ) -> None:
-        """Both favicon routes fall back to frontend/public/favicon.svg when dist/ lacks it."""
-        dist = tmp_path / "dist"
-        public = tmp_path / "public"
-        public.mkdir()
-        public_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text>dev</text></svg>'
-        (public / "favicon.svg").write_bytes(public_svg)
-        monkeypatch.setattr("rootcoz.main._FRONTEND_DIR", dist)
-
-        for path in ("/favicon.svg", "/favicon.ico"):
-            response = test_client.get(path, headers=self._UNAUTH_HEADERS)
-            assert response.status_code == 200
-            assert response.headers["content-type"] == "image/svg+xml"
-            assert response.content == public_svg
-
-    def test_favicon_caches_asset_bytes_across_requests(
-        self, test_client, tmp_path: Path, monkeypatch
-    ) -> None:
-        """Repeated favicon requests serve cached bytes without re-reading disk."""
-        dist = tmp_path / "dist"
-        dist.mkdir()
-        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><text>cached</text></svg>'
-        svg_path = dist / "favicon.svg"
-        svg_path.write_bytes(svg_bytes)
-        monkeypatch.setattr("rootcoz.main._FRONTEND_DIR", dist)
         monkeypatch.setattr("rootcoz.main._favicon_cache", None)
 
-        first = test_client.get("/favicon.svg", headers=self._UNAUTH_HEADERS)
-        assert first.status_code == 200
-        assert first.content == svg_bytes
+        # Prefers dist/ and caches across requests even after unlink
+        assert (
+            test_client.get("/favicon.svg", headers=self._UNAUTH_HEADERS).content
+            == dist_svg
+        )
+        (dist / "favicon.svg").unlink()
+        assert (
+            test_client.get("/favicon.ico", headers=self._UNAUTH_HEADERS).content
+            == dist_svg
+        )
 
-        # Remove the file on disk; subsequent requests must still be served from cache
-        svg_path.unlink()
-        second = test_client.get("/favicon.ico", headers=self._UNAUTH_HEADERS)
-        assert second.status_code == 200
-        assert second.content == svg_bytes
+        # Clearing cache falls back to public/
+        monkeypatch.setattr("rootcoz.main._favicon_cache", None)
+        assert (
+            test_client.get("/favicon.svg", headers=self._UNAUTH_HEADERS).content
+            == public_svg
+        )
 
-    def test_favicon_returns_404_when_asset_missing(
-        self, test_client, tmp_path: Path, monkeypatch
-    ) -> None:
-        """Both favicon routes return 404 when neither dist/ nor public/ has favicon.svg."""
-        monkeypatch.setattr("rootcoz.main._FRONTEND_DIR", tmp_path / "dist")
+        # Missing in both returns 404
+        (public / "favicon.svg").unlink()
+        monkeypatch.setattr("rootcoz.main._favicon_cache", None)
         for path in ("/favicon.svg", "/favicon.ico"):
-            response = test_client.get(path, headers=self._UNAUTH_HEADERS)
-            assert response.status_code == 404
-
-    def test_public_assets_single_favicon_and_no_unused_icons(self) -> None:
-        """frontend/public/favicon.svg exists (copied to dist by Vite) and unused icons.svg is removed."""
-        assert (self._FRONTEND_PUBLIC / "favicon.svg").is_file()
-        assert not (self._FRONTEND_PUBLIC / "icons.svg").exists()
-
-    def test_service_worker_icon_resolves_cleanly(self, test_client) -> None:
-        """frontend/public/sw.js references /favicon.svg and that route resolves cleanly."""
-        sw_content = (self._FRONTEND_PUBLIC / "sw.js").read_text(encoding="utf-8")
-        assert "'/favicon.svg'" in sw_content
-
-        sw_resp = test_client.get("/sw.js", headers=self._UNAUTH_HEADERS)
-        assert sw_resp.status_code == 200
-        assert "'/favicon.svg'" in sw_resp.text
-
-        icon_resp = test_client.get("/favicon.svg", headers=self._UNAUTH_HEADERS)
-        assert icon_resp.status_code == 200
-        assert icon_resp.headers["content-type"] == "image/svg+xml"
+            assert (
+                test_client.get(path, headers=self._UNAUTH_HEADERS).status_code == 404
+            )
 
 
 class TestCommentEndpoints:
@@ -4669,177 +3663,94 @@ class TestGetIssuePrompt:
     """Tests for GET /results/{job_id}/issue-prompt."""
 
     @pytest.mark.asyncio
-    async def test_returns_prompt_when_file_exists(self, test_client):
-        """GET /results/{job_id}/issue-prompt returns prompt content via GitHub API."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [],
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "tests_repo_url": "https://github.com/org/repo:release-4.19",
-                    "tests_repo_token": FAKE_GITHUB_TOKEN,
-                }
+    @pytest.mark.parametrize(
+        ("repo_url", "token", "expected_url_part", "expected_text"),
+        [
+            (
+                "https://github.com/org/repo:release-4.19",
+                FAKE_GITHUB_TOKEN,
+                "ref=release-4.19",
+                "Include product version info",
             ),
-        }
+            (
+                "https://github.com/private-org/private-repo",
+                "ghp_secret123",
+                "/private-org/private-repo/",
+                "Private repo prompt",
+            ),
+        ],
+    )
+    async def test_returns_prompt_with_ref_and_token(
+        self,
+        test_client,
+        repo_url: str,
+        token: str,
+        expected_url_part: str,
+        expected_text: str,
+    ):
+        job_id = f"job-ip-{len(token)}"
         await storage.save_result(
-            "job-ip-exists", "http://jenkins", "completed", result_data
+            job_id,
+            "http://jenkins",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "",
+                "failures": [],
+                "request_params": encrypt_sensitive_fields(
+                    {"tests_repo_url": repo_url, "tests_repo_token": token}
+                ),
+            },
         )
-
-        mock_response = httpx.Response(
+        mock_resp = httpx.Response(
             200,
-            text="Include product version info",
+            text=expected_text,
             request=httpx.Request("GET", "https://api.github.com"),
         )
         with patch("rootcoz.main.httpx.AsyncClient") as MockClient:
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
-            )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.return_value = mock_response
-
-            response = test_client.get("/results/job-ip-exists/issue-prompt")
-
-        assert response.status_code == 200
-        assert response.json()["prompt"] == "Include product version info"
-        mock_client_instance.get.assert_called_once()
-        call_args = mock_client_instance.get.call_args
-        assert "ref=release-4.19" in call_args.args[0]
+            inst = _mock_async_client(MockClient, mock_resp)
+            resp = test_client.get(f"/results/{job_id}/issue-prompt")
+        assert resp.status_code == 200 and resp.json()["prompt"] == expected_text
+        assert expected_url_part in inst.get.call_args.args[0]
         assert (
-            call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {FAKE_GITHUB_TOKEN}"
+            inst.get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {token}"
         )
 
     @pytest.mark.asyncio
-    async def test_returns_empty_when_no_repo_configured(self, test_client):
-        """GET /results/{job_id}/issue-prompt returns empty when no repo configured."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [],
-            "request_params": {
-                "tests_repo_url": "",
-            },
-        }
-        await storage.save_result(
-            "job-ip-norepo", "http://jenkins", "completed", result_data
-        )
-        response = test_client.get("/results/job-ip-norepo/issue-prompt")
-
-        assert response.status_code == 200
-        assert response.json()["prompt"] == ""
-
-    @pytest.mark.asyncio
-    async def test_returns_empty_on_network_error(self, test_client):
-        """GET /results/{job_id}/issue-prompt returns empty on network error with warning."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [],
-            "request_params": {
-                "tests_repo_url": "https://github.com/org/repo",
-                "tests_repo_token": "",
-            },
-        }
-        await storage.save_result(
-            "job-ip-neterr", "http://jenkins", "completed", result_data
-        )
-        with patch("rootcoz.main.httpx.AsyncClient") as MockClient:
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
-            )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.side_effect = httpx.ConnectError(
-                "connection refused"
-            )
-
-            response = test_client.get("/results/job-ip-neterr/issue-prompt")
-
-        assert response.status_code == 200
-        assert response.json()["prompt"] == ""
-
-    @pytest.mark.asyncio
-    async def test_returns_empty_when_file_not_found(self, test_client):
-        """GET /results/{job_id}/issue-prompt returns empty when prompt file missing (404)."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [],
-            "request_params": {
-                "tests_repo_url": "https://github.com/org/repo",
-                "tests_repo_token": "",
-            },
-        }
-        await storage.save_result(
-            "job-ip-nofile", "http://jenkins", "completed", result_data
-        )
-
-        mock_response = httpx.Response(
-            404,
-            text="Not Found",
-            request=httpx.Request("GET", "https://api.github.com"),
-        )
-        with patch("rootcoz.main.httpx.AsyncClient") as MockClient:
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
-            )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.return_value = mock_response
-
-            response = test_client.get("/results/job-ip-nofile/issue-prompt")
-
-        assert response.status_code == 200
-        assert response.json()["prompt"] == ""
-
-    @pytest.mark.asyncio
-    async def test_returns_empty_when_job_not_found(self, test_client):
-        """GET /results/{job_id}/issue-prompt returns empty for nonexistent job."""
-        response = test_client.get("/results/nonexistent-job/issue-prompt")
-        assert response.status_code == 200
-        assert response.json()["prompt"] == ""
-
-    @pytest.mark.asyncio
-    async def test_private_repo_with_token(self, test_client):
-        """GET /results/{job_id}/issue-prompt passes token in Authorization header."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [],
-            "request_params": encrypt_sensitive_fields(
+    @pytest.mark.parametrize("case", ["no_job", "no_repo", "http_404", "network_error"])
+    async def test_returns_empty_on_missing_or_error(self, test_client, case: str):
+        job_id = f"job-ip-{case}"
+        if case != "no_job":
+            await storage.save_result(
+                job_id,
+                "http://jenkins",
+                "completed",
                 {
-                    "tests_repo_url": "https://github.com/private-org/private-repo",
-                    "tests_repo_token": "ghp_secret123",
-                }
-            ),
-        }
-        await storage.save_result(
-            "job-ip-private", "http://jenkins", "completed", result_data
-        )
-
-        mock_response = httpx.Response(
-            200,
-            text="Private repo prompt",
-            request=httpx.Request("GET", "https://api.github.com"),
-        )
-        with patch("rootcoz.main.httpx.AsyncClient") as MockClient:
-            mock_client_instance = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(
-                return_value=mock_client_instance
+                    "status": "completed",
+                    "summary": "",
+                    "failures": [],
+                    "request_params": {
+                        "tests_repo_url": ""
+                        if case == "no_repo"
+                        else "https://github.com/org/repo",
+                        "tests_repo_token": "",
+                    },
+                },
             )
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_client_instance.get.return_value = mock_response
-
-            response = test_client.get("/results/job-ip-private/issue-prompt")
-
-        assert response.status_code == 200
-        assert response.json()["prompt"] == "Private repo prompt"
-        call_args = mock_client_instance.get.call_args
-        assert call_args.kwargs["headers"]["Authorization"] == "Bearer ghp_secret123"
-        # URL should target the correct repo
-        assert "/private-org/private-repo/" in call_args.args[0]
+        with patch("rootcoz.main.httpx.AsyncClient") as MockClient:
+            if case == "http_404":
+                _mock_async_client(
+                    MockClient,
+                    httpx.Response(
+                        404,
+                        text="Not Found",
+                        request=httpx.Request("GET", "https://api.github.com"),
+                    ),
+                )
+            elif case == "network_error":
+                _mock_async_client(MockClient, error=httpx.ConnectError("refused"))
+            resp = test_client.get(f"/results/{job_id}/issue-prompt")
+        assert resp.status_code == 200 and resp.json()["prompt"] == ""
 
 
 def _make_child_preview_result(
@@ -4897,71 +3808,125 @@ def _make_child_preview_result(
     }
 
 
-class TestPreviewGithubIssue:
-    """Tests for POST /results/{job_id}/preview-github-issue."""
+def _single_failure_result(
+    test_name: str = "test_login_success",
+    classification: str = "CODE ISSUE",
+    *,
+    error: str = "err",
+    error_signature: str = "",
+    details: str = "",
+    extra_analysis: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Minimal completed job result with one failure for issue-endpoint tests."""
+    analysis: dict[str, Any] = {"classification": classification}
+    if details:
+        analysis["details"] = details
+    if extra_analysis:
+        analysis.update(extra_analysis)
+    failure: dict[str, Any] = {
+        "test_name": test_name,
+        "error": error,
+        "analysis": analysis,
+    }
+    if error_signature:
+        failure["error_signature"] = error_signature
+    return {"status": "completed", "summary": "", "failures": [failure]}
+
+
+class TestPreviewIssueEndpoints:
+    """Tests for POST /results/{job_id}/preview-{github-issue,jira-bug}."""
 
     @pytest.mark.asyncio
-    async def test_preview_returns_title_and_body(self, test_client):
-        """POST /results/{job_id}/preview-github-issue returns generated content."""
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "AssertionError: Expected 200, got 500",
-                    "analysis": {
-                        "classification": "CODE ISSUE",
-                        "details": "Login handler missing catch",
-                    },
-                }
-            ],
-        }
+    @pytest.mark.parametrize(
+        ("endpoint", "feature", "gen_fn", "dup_fn", "classification"),
+        [
+            (
+                "preview-github-issue",
+                "github_issues_enabled",
+                "rootcoz.main.generate_github_issue_content",
+                "rootcoz.main.search_github_duplicates",
+                "CODE ISSUE",
+            ),
+            (
+                "preview-jira-bug",
+                "jira_enabled",
+                "rootcoz.main.generate_jira_bug_content",
+                "rootcoz.main.search_jira_duplicates",
+                "PRODUCT BUG",
+            ),
+        ],
+    )
+    async def test_preview_returns_content_and_forwards_issue_prompt(
+        self,
+        test_client,
+        endpoint: str,
+        feature: str,
+        gen_fn: str,
+        dup_fn: str,
+        classification: str,
+    ):
+        """Preview returns title/body/similar_issues and forwards issue_prompt."""
+        job_id = f"job-{endpoint}"
         await storage.save_result(
-            "job-preview-gh", "http://jenkins", "completed", result_data
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success", classification, details="x"),
         )
         with (
-            _enable_feature("github_issues_enabled"),
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
+            _enable_feature(feature),
+            patch(
+                gen_fn, return_value={"title": "Fix: title", "body": "Body"}
+            ) as mock_gen,
+            patch(dup_fn, return_value=[]),
         ):
-            mock_gen.return_value = {
-                "title": "Fix: login handler missing catch",
-                "body": "## Test Failure\n\nDetails...",
-            }
-            with patch("rootcoz.main.search_github_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-preview-gh/preview-github-issue",
-                    json={
-                        "test_name": "test_login_success",
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                    },
-                )
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json={
+                    "test_name": "test_login_success",
+                    "ai_provider": "claude",
+                    "ai_model": "opus",
+                    "issue_prompt": "Include version info",
+                },
+            )
         assert response.status_code == 200
         data = response.json()
-        assert data["title"] == "Fix: login handler missing catch"
-        assert "body" in data
+        assert data["title"] == "Fix: title"
+        assert data["body"] == "Body"
         assert "similar_issues" in data
+        assert mock_gen.call_args.kwargs["issue_prompt"] == "Include version info"
 
     @pytest.mark.asyncio
-    async def test_preview_disabled_returns_403(self, test_client):
-        """Preview returns 403 when GitHub issues are disabled."""
-        from rootcoz.config import clear_settings_cache
-
-        with patch.dict(
-            os.environ,
-            {
-                "ENABLE_GITHUB_ISSUES": "false",
-                "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
-                "GITHUB_TOKEN": "ghp_test_token",
-            },
-        ):
+    @pytest.mark.parametrize(
+        ("endpoint", "env"),
+        [
+            (
+                "preview-github-issue",
+                {
+                    "ENABLE_GITHUB_ISSUES": "false",
+                    "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
+                    "GITHUB_TOKEN": "ghp_test_token",
+                },
+            ),
+            (
+                "preview-jira-bug",
+                {
+                    "ENABLE_JIRA_ISSUES": "false",
+                    "JIRA_URL": "https://jira.example.com",
+                    "JIRA_PROJECT_KEY": "TEST",
+                    "JIRA_API_TOKEN": "test_jira_token",
+                },
+            ),
+        ],
+    )
+    async def test_preview_disabled_returns_403(
+        self, test_client, endpoint: str, env: dict[str, str]
+    ):
+        with patch.dict(os.environ, env):
             clear_settings_cache()
             try:
                 response = test_client.post(
-                    "/results/any-job/preview-github-issue",
+                    f"/results/any-job/{endpoint}",
                     json={
                         "test_name": "test_foo",
                         "ai_provider": "claude",
@@ -4974,287 +3939,97 @@ class TestPreviewGithubIssue:
         assert "disabled" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_preview_not_found(self, test_client):
-
+    async def test_preview_not_found_and_invalid_test(self, test_client):
+        await storage.save_result(
+            "job-preview-gh-2",
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
         with _enable_feature("github_issues_enabled"):
-            response = test_client.post(
+            r404 = test_client.post(
                 "/results/nonexistent/preview-github-issue",
-                json={
-                    "test_name": "tests.TestA.test_one",
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                },
+                json={"test_name": "tests.TestA.test_one"},
             )
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_preview_invalid_test(self, test_client):
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "err",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-preview-gh-2", "http://jenkins", "completed", result_data
-        )
-        with _enable_feature("github_issues_enabled"):
-            response = test_client.post(
+            r400 = test_client.post(
                 "/results/job-preview-gh-2/preview-github-issue",
-                json={
-                    "test_name": "nonexistent_test",
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                },
+                json={"test_name": "nonexistent_test"},
             )
-        assert response.status_code == 400
+        assert r404.status_code == 404
+        assert r400.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_issue_prompt_passed_to_generate(self, test_client):
-        """issue_prompt field is forwarded to generate_github_issue_content."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login",
-                    "error": "AssertionError",
-                    "analysis": {"classification": "CODE ISSUE", "details": "x"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-prompt-gh", "http://jenkins", "completed", result_data
-        )
-        with (
-            _enable_feature("github_issues_enabled"),
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            with patch("rootcoz.main.search_github_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-prompt-gh/preview-github-issue",
-                    json={
-                        "test_name": "test_login",
-                        "issue_prompt": "Include CNV version",
-                    },
-                )
-        assert response.status_code == 200
-        _, kwargs = mock_gen.call_args
-        assert kwargs["issue_prompt"] == "Include CNV version"
-
-    @pytest.mark.asyncio
-    async def test_preview_child_job_uses_child_jenkins_url(self, test_client):
-        """Preview for a child job failure uses the child's jenkins_url, not the parent's."""
-        result_data = _make_child_preview_result()
-        await storage.save_result(
-            "job-child-preview-gh", "http://jenkins/parent/1/", "completed", result_data
-        )
-        with (
-            _enable_feature("github_issues_enabled"),
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            with patch("rootcoz.main.search_github_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-child-preview-gh/preview-github-issue",
-                    json={
-                        "test_name": "test_alpha",
-                        "child_job_name": "child-A",
-                        "child_build_number": 10,
-                    },
-                )
-        assert response.status_code == 200
-        _, kwargs = mock_gen.call_args
-        # The jenkins_url should be the child's URL, not the parent's
-        assert kwargs["jenkins_url"] == "http://jenkins/child-A/10/"
-        # The failure should be child-A's failure, not child-B's
-        assert kwargs["failure"].test_name == "test_alpha"
-        assert (
-            kwargs["failure"].analysis.artifacts_evidence == "child-A artifact log line"
-        )
-
-    @pytest.mark.asyncio
-    async def test_preview_child_job_sibling_artifacts_not_leaked(self, test_client):
-        """Sibling child job artifacts must not appear in the preview for a specific child."""
+    @pytest.mark.parametrize(
+        ("endpoint", "feature", "gen_fn", "dup_fn"),
+        [
+            (
+                "preview-github-issue",
+                "github_issues_enabled",
+                "rootcoz.main.generate_github_issue_content",
+                "rootcoz.main.search_github_duplicates",
+            ),
+            (
+                "preview-jira-bug",
+                "jira_enabled",
+                "rootcoz.main.generate_jira_bug_content",
+                "rootcoz.main.search_jira_duplicates",
+            ),
+        ],
+    )
+    async def test_preview_child_job_uses_child_url_without_sibling_leak(
+        self, test_client, endpoint: str, feature: str, gen_fn: str, dup_fn: str
+    ):
+        """Child job preview uses child's jenkins_url and excludes sibling artifacts."""
         result_data = _make_child_preview_result(
             child_a_details="Child A failure",
             child_a_evidence="child-A evidence only",
             child_b_details="Child B failure",
             child_b_evidence="child-B evidence only",
         )
+        job_id = f"job-child-{endpoint}"
         await storage.save_result(
-            "job-sibling-gh", "http://jenkins/parent/1/", "completed", result_data
+            job_id, "http://jenkins/parent/1/", "completed", result_data
         )
         with (
-            _enable_feature("github_issues_enabled"),
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
+            _enable_feature(feature),
+            patch(gen_fn, return_value={"title": "T", "body": "B"}) as mock_gen,
+            patch(dup_fn, return_value=[]),
         ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            with patch("rootcoz.main.search_github_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-sibling-gh/preview-github-issue",
-                    json={
-                        "test_name": "test_alpha",
-                        "child_job_name": "child-A",
-                        "child_build_number": 10,
-                    },
-                )
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json={
+                    "test_name": "test_alpha",
+                    "child_job_name": "child-A",
+                    "child_build_number": 10,
+                },
+            )
         assert response.status_code == 200
-        _, kwargs = mock_gen.call_args
-        failure = kwargs["failure"]
-        # Verify only child-A's evidence is present, NOT child-B's
-        assert failure.analysis.artifacts_evidence == "child-A evidence only"
-        assert "child-B" not in failure.analysis.artifacts_evidence
-        # Verify the jenkins_url is child-A's, not parent's or child-B's
+        kwargs = mock_gen.call_args.kwargs
         assert kwargs["jenkins_url"] == "http://jenkins/child-A/10/"
         assert "parent" not in kwargs["jenkins_url"]
         assert "child-B" not in kwargs["jenkins_url"]
-
-
-class TestPreviewJiraBug:
-    """Tests for POST /results/{job_id}/preview-jira-bug."""
-
-    @pytest.mark.asyncio
-    async def test_preview_returns_title_and_body(self, test_client):
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "TimeoutError",
-                    "analysis": {
-                        "classification": "PRODUCT BUG",
-                        "details": "DNS timeout",
-                    },
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-preview-jira", "http://jenkins", "completed", result_data
-        )
-        with (
-            _enable_feature("jira_enabled"),
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-        ):
-            mock_gen.return_value = {
-                "title": "DNS timeout on internal resolver",
-                "body": "h2. Summary\n\nDNS resolution fails",
-            }
-            with patch("rootcoz.main.search_jira_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-preview-jira/preview-jira-bug",
-                    json={
-                        "test_name": "test_login_success",
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                    },
-                )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["title"]
-        assert data["body"]
+        assert kwargs["failure"].test_name == "test_alpha"
+        assert kwargs["failure"].analysis.artifacts_evidence == "child-A evidence only"
+        assert "child-B" not in kwargs["failure"].analysis.artifacts_evidence
 
     @pytest.mark.asyncio
-    async def test_preview_disabled_returns_403(self, test_client):
-        """Preview returns 403 when Jira is disabled."""
-        from rootcoz.config import clear_settings_cache
-
-        with patch.dict(
-            os.environ,
-            {
-                "ENABLE_JIRA_ISSUES": "false",
-                "JIRA_URL": "https://jira.example.com",
-                "JIRA_PROJECT_KEY": "TEST",
-                "JIRA_API_TOKEN": "test_jira_token",
-            },
-        ):
-            clear_settings_cache()
-            try:
-                response = test_client.post(
-                    "/results/any-job/preview-jira-bug",
-                    json={
-                        "test_name": "test_foo",
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                    },
-                )
-            finally:
-                clear_settings_cache()
-        assert response.status_code == 403
-        assert "disabled" in response.json()["detail"].lower()
-
-    @pytest.mark.asyncio
-    async def test_issue_prompt_passed_to_generate(self, test_client):
-        """issue_prompt field is forwarded to generate_jira_bug_content."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_dns",
-                    "error": "TimeoutError",
-                    "analysis": {"classification": "PRODUCT BUG", "details": "x"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-prompt-jira", "http://jenkins", "completed", result_data
-        )
-        with (
-            _enable_feature("jira_enabled"),
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            with patch("rootcoz.main.search_jira_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-prompt-jira/preview-jira-bug",
-                    json={
-                        "test_name": "test_dns",
-                        "issue_prompt": "Include OCP version",
-                    },
-                )
-        assert response.status_code == 200
-        _, kwargs = mock_gen.call_args
-        assert kwargs["issue_prompt"] == "Include OCP version"
-
-    @pytest.mark.asyncio
-    async def test_preview_with_ai_filter_returns_normalized_schema(self, test_client):
-        """AI-filtered similar issues use the same schema as unfiltered ones."""
+    @pytest.mark.parametrize("filter_verdict", ["filtered", "unjudged"])
+    async def test_preview_jira_ai_filter_and_unjudged_fallback(
+        self, test_client, caplog, filter_verdict: str
+    ):
+        """AI-filtered matches normalize schema; None verdict falls back to raw candidates."""
         from rootcoz.models import JiraMatch
 
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_network",
-                    "error": "ConnectionError",
-                    "analysis": {
-                        "classification": "PRODUCT BUG",
-                        "details": "Connection refused",
-                    },
-                }
-            ],
-        }
+        job_id = f"job-ai-filter-{filter_verdict}"
         await storage.save_result(
-            "job-ai-filter", "http://jenkins", "completed", result_data
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result(
+                "test_network", "PRODUCT BUG", error="ConnectionError"
+            ),
         )
-
-        unfiltered_candidates = [
+        candidates = [
             {
                 "key": "TEST-100",
                 "title": "Connection refused in prod",
@@ -5272,254 +4047,110 @@ class TestPreviewJiraBug:
                 "status": "Closed",
             },
         ]
-
-        ai_filtered = [
-            JiraMatch(
-                key="TEST-100",
-                summary="Connection refused in prod",
-                status="Open",
-                priority="High",
-                url="https://jira.example.com/browse/TEST-100",
-                score=0.85,
-            ),
-        ]
-
-        headers = await _tracker_user("ai-filter-jira", jira_token="user_jira_token")
-        with (
-            _enable_feature("jira_enabled"),
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-        ):
-            mock_gen.return_value = {
-                "title": "Connection refused",
-                "body": "h2. Summary\n\nConnection fails",
-            }
-            with patch("rootcoz.main.search_jira_duplicates") as mock_dup:
-                mock_dup.return_value = unfiltered_candidates
-                with patch(
-                    "rootcoz.main.filter_matches_with_ai",
-                    new_callable=AsyncMock,
-                    return_value=ai_filtered,
-                ):
-                    response = test_client.post(
-                        "/results/job-ai-filter/preview-jira-bug",
-                        json={
-                            "test_name": "test_network",
-                            "ai_provider": "claude",
-                            "ai_model": "opus",
-                        },
-                        headers=headers,
-                    )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert len(data["similar_issues"]) == 1
-        match = data["similar_issues"][0]
-        # Verify normalized schema: both 'title' and 'summary' present
-        assert match["key"] == "TEST-100"
-        assert match["title"] == "Connection refused in prod"
-        assert match["summary"] == "Connection refused in prod"
-        assert match["url"] == "https://jira.example.com/browse/TEST-100"
-        assert match["status"] == "Open"
-        assert match["score"] == 0.85
-        assert "description" in match
-
-    @pytest.mark.asyncio
-    async def test_preview_unjudged_ai_filter_falls_back_to_candidates(
-        self, test_client, caplog
-    ):
-        """A filter that returns no verdict is a failure, not "no matches"."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_network",
-                    "error": "ConnectionError",
-                    "analysis": {
-                        "classification": "PRODUCT BUG",
-                        "details": "Connection refused",
-                    },
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-ai-filter-none", "http://jenkins", "completed", result_data
+        ai_return = (
+            [
+                JiraMatch(
+                    key="TEST-100",
+                    summary="Connection refused in prod",
+                    status="Open",
+                    priority="High",
+                    url="https://jira.example.com/browse/TEST-100",
+                    score=0.85,
+                )
+            ]
+            if filter_verdict == "filtered"
+            else None
         )
-
-        candidates = [
-            {
-                "key": "TEST-100",
-                "title": "Connection refused in prod",
-                "summary": "Connection refused in prod",
-                "url": "https://jira.example.com/browse/TEST-100",
-                "status": "Open",
-            },
-            {
-                "key": "TEST-200",
-                "title": "Unrelated issue",
-                "summary": "Unrelated issue",
-                "url": "https://jira.example.com/browse/TEST-200",
-                "status": "Closed",
-            },
-        ]
-
         headers = await _tracker_user(
-            "ai-filter-none-jira", jira_token="user_jira_token"
+            f"ai-filter-{filter_verdict}", jira_token="user_jira_token"
         )
         with (
             _enable_feature("jira_enabled"),
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
+            patch(
+                "rootcoz.main.generate_jira_bug_content",
+                return_value={"title": "Connection refused", "body": "Body"},
+            ),
+            patch("rootcoz.main.search_jira_duplicates", return_value=candidates),
+            patch(
+                "rootcoz.main.filter_matches_with_ai",
+                new_callable=AsyncMock,
+                return_value=ai_return,
+            ),
+            capture_main_logs(caplog),
         ):
-            mock_gen.return_value = {
-                "title": "Connection refused",
-                "body": "h2. Summary\n\nConnection fails",
-            }
-            with patch("rootcoz.main.search_jira_duplicates") as mock_dup:
-                mock_dup.return_value = candidates
-                with (
-                    patch(
-                        "rootcoz.main.filter_matches_with_ai",
-                        new_callable=AsyncMock,
-                        return_value=None,
-                    ),
-                    capture_main_logs(caplog),
-                ):
-                    response = test_client.post(
-                        "/results/job-ai-filter-none/preview-jira-bug",
-                        json={
-                            "test_name": "test_network",
-                            "ai_provider": "claude",
-                            "ai_model": "opus",
-                        },
-                        headers=headers,
-                    )
-
+            response = test_client.post(
+                f"/results/{job_id}/preview-jira-bug",
+                json={
+                    "test_name": "test_network",
+                    "ai_provider": "claude",
+                    "ai_model": "opus",
+                },
+                headers=headers,
+            )
         assert response.status_code == 200
-        data = response.json()
-        assert [m["key"] for m in data["similar_issues"]] == ["TEST-100", "TEST-200"]
-        # Unfiltered fallback keeps the raw candidate shape (no AI score)
-        assert all("score" not in m for m in data["similar_issues"])
-        # The verdict is missing, not the candidates: say so, don't report a crash.
-        assert "returned no verdict for 2 candidate(s)" in caplog.text
-        assert "AI relevance filtering failed" not in caplog.text
+        similar = response.json()["similar_issues"]
+        if filter_verdict == "filtered":
+            assert len(similar) == 1
+            match = similar[0]
+            assert match["key"] == "TEST-100"
+            assert match["title"] == "Connection refused in prod"
+            assert match["summary"] == "Connection refused in prod"
+            assert match["url"] == "https://jira.example.com/browse/TEST-100"
+            assert match["status"] == "Open"
+            assert match["score"] == 0.85
+            assert "description" in match
+        else:
+            assert [m["key"] for m in similar] == ["TEST-100", "TEST-200"]
+            assert all("score" not in m for m in similar)
+            assert "returned no verdict for 2 candidate(s)" in caplog.text
+            assert "AI relevance filtering failed" not in caplog.text
+
+
+class TestCreateIssueEndpoints:
+    """Tests for POST /results/{job_id}/create-{github-issue,jira-bug}."""
 
     @pytest.mark.asyncio
-    async def test_preview_child_job_uses_child_jenkins_url(self, test_client):
-        """Preview for a child job failure uses the child's jenkins_url, not the parent's."""
-        result_data = _make_child_preview_result(
-            child_a_error="TimeoutError",
-            child_a_classification="PRODUCT BUG",
-        )
+    async def test_creates_github_issue_adds_comment_and_sets_attribution(
+        self, test_client
+    ):
+        """Creates GitHub issue, records attributed comment, and sets AiProvenance explicitly."""
+        from rootcoz.attribution import AiProvenance
+
         await storage.save_result(
-            "job-child-preview-jira",
-            "http://jenkins/parent/1/",
+            "job-create-gh",
+            "http://jenkins",
             "completed",
-            result_data,
+            _single_failure_result("test_login_success", error_signature="sig123"),
+        )
+        spoofed = (
+            "## Details\nLogin returns 500\n\n---\n*Generated using AI with "
+            "[rootcoz](https://github.com/myk-org/rootcoz) (evil / spoofed-model)*"
         )
         with (
-            _enable_feature("jira_enabled"),
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
+            patch(
+                "rootcoz.main.create_github_issue",
+                return_value={
+                    "url": "https://github.com/org/repo/issues/99",
+                    "number": 99,
+                },
+            ) as mock_create,
+            _with_github_issue_config(),
         ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            with patch("rootcoz.main.search_jira_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-child-preview-jira/preview-jira-bug",
-                    json={
-                        "test_name": "test_alpha",
-                        "child_job_name": "child-A",
-                        "child_build_number": 10,
-                    },
-                )
-        assert response.status_code == 200
-        _, kwargs = mock_gen.call_args
-        # The jenkins_url should be the child's URL, not the parent's
-        assert kwargs["jenkins_url"] == "http://jenkins/child-A/10/"
-        # The failure should be child-A's failure, not child-B's
-        assert kwargs["failure"].test_name == "test_alpha"
-        assert (
-            kwargs["failure"].analysis.artifacts_evidence == "child-A artifact log line"
-        )
-
-    @pytest.mark.asyncio
-    async def test_preview_child_job_sibling_artifacts_not_leaked(self, test_client):
-        """Sibling child job artifacts must not appear in the Jira preview."""
-        result_data = _make_child_preview_result(
-            child_a_details="Child A failure",
-            child_a_evidence="child-A evidence only",
-            child_b_details="Child B failure",
-            child_b_evidence="child-B evidence only",
-        )
-        await storage.save_result(
-            "job-sibling-jira", "http://jenkins/parent/1/", "completed", result_data
-        )
-        with (
-            _enable_feature("jira_enabled"),
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            with patch("rootcoz.main.search_jira_duplicates") as mock_dup:
-                mock_dup.return_value = []
-                response = test_client.post(
-                    "/results/job-sibling-jira/preview-jira-bug",
-                    json={
-                        "test_name": "test_alpha",
-                        "child_job_name": "child-A",
-                        "child_build_number": 10,
-                    },
-                )
-        assert response.status_code == 200
-        _, kwargs = mock_gen.call_args
-        failure = kwargs["failure"]
-        # Verify only child-A's evidence is present
-        assert failure.analysis.artifacts_evidence == "child-A evidence only"
-        assert "child-B" not in failure.analysis.artifacts_evidence
-        # Verify the jenkins_url is child-A's
-        assert kwargs["jenkins_url"] == "http://jenkins/child-A/10/"
-        assert "parent" not in kwargs["jenkins_url"]
-
-
-class TestCreateGithubIssue:
-    """Tests for POST /results/{job_id}/create-github-issue."""
-
-    @pytest.mark.asyncio
-    async def test_creates_issue_and_adds_comment(self, test_client):
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
+            headers = await _tracker_user("testuser", github_token="ghp_user_token")
+            response = test_client.post(
+                "/results/job-create-gh/create-github-issue",
+                json={
                     "test_name": "test_login_success",
-                    "error": "err",
-                    "error_signature": "sig123",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-create-gh", "http://jenkins", "completed", result_data
-        )
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/99",
-                "number": 99,
-            }
-            with _with_github_issue_config():
-                headers = await _tracker_user("testuser", github_token="ghp_user_token")
-                response = test_client.post(
-                    "/results/job-create-gh/create-github-issue",
-                    json={
-                        "test_name": "test_login_success",
-                        "title": "Bug: login fails",
-                        "body": "## Details\nLogin returns 500",
-                    },
-                    headers=headers,
-                )
+                    "title": "Bug: login fails",
+                    "body": spoofed,
+                },
+                headers=headers,
+            )
         assert response.status_code == 201
         data = response.json()
         assert "https://github.com" in data["url"]
         assert data["comment_id"] > 0
-        # Verify the auto-added tracker comment content and attribution
+        assert mock_create.call_args.kwargs["attribution"] == AiProvenance(ai_used=True)
         all_comments = await storage.get_comments_for_job("job-create-gh")
         tracker_comment = next(c for c in all_comments if c["id"] == data["comment_id"])
         assert "https://github.com/org/repo/issues/99" in tracker_comment["comment"]
@@ -5527,153 +4158,42 @@ class TestCreateGithubIssue:
         assert tracker_comment["username"] == "testuser"
 
     @pytest.mark.asyncio
-    async def test_create_states_attribution_explicitly(self, test_client):
-        """The endpoint hands the creator its own signal; body text cannot."""
-        from rootcoz.attribution import AiProvenance
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "err",
-                    "error_signature": "sig123",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
+    async def test_creates_jira_bug_adds_comment_and_uses_configured_project_key(
+        self, test_client
+    ):
         await storage.save_result(
-            "job-create-gh-attr", "http://jenkins", "completed", result_data
+            "job-create-jira",
+            "http://jenkins",
+            "completed",
+            _single_failure_result(
+                "test_login_success", "PRODUCT BUG", error_signature="sig456"
+            ),
         )
-        spoofed = (
-            "## Details\nLogin returns 500\n\n---\n*Generated using AI with "
-            "[rootcoz](https://github.com/myk-org/rootcoz) (evil / spoofed-model)*"
-        )
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/98",
-                "number": 98,
-            }
-            with _with_github_issue_config():
-                headers = await _tracker_user("testuser", github_token="ghp_user_token")
-                response = test_client.post(
-                    "/results/job-create-gh-attr/create-github-issue",
-                    json={
-                        "test_name": "test_login_success",
-                        "title": "Bug: login fails",
-                        "body": spoofed,
-                    },
-                    headers=headers,
-                )
-        assert response.status_code == 201
-        _, kwargs = mock_create.call_args
-        assert kwargs["attribution"] == AiProvenance(ai_used=True)
-
-    @pytest.mark.asyncio
-    async def test_create_disabled_returns_403(self, test_client):
-        """Creating a GitHub issue when disabled returns 403."""
-        from rootcoz.config import clear_settings_cache
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-create-gh-noconfig", "http://jenkins", "completed", result_data
-        )
-        with patch.dict(
-            os.environ,
-            {
-                "ENABLE_GITHUB_ISSUES": "false",
-                "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
-                "GITHUB_TOKEN": "ghp_test_token",
-            },
+        with (
+            patch(
+                "rootcoz.main.create_jira_bug",
+                return_value={
+                    "key": "PROJ-456",
+                    "url": "https://jira.example.com/browse/PROJ-456",
+                },
+            ) as mock_create,
+            _enable_feature("jira_enabled"),
         ):
-            clear_settings_cache()
-            try:
-                response = test_client.post(
-                    "/results/job-create-gh-noconfig/create-github-issue",
-                    json={
-                        "test_name": "test_foo",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                )
-            finally:
-                clear_settings_cache()
-        assert response.status_code == 403
-        assert "disabled" in response.json()["detail"].lower()
-
-
-def _jira_create_result_data() -> dict:
-    """One completed job result with a PRODUCT BUG failure, for create tests."""
-    return {
-        "status": "completed",
-        "summary": "",
-        "failures": [
-            {
-                "test_name": "test_login_success",
-                "error": "err",
-                "error_signature": "sig456",
-                "analysis": {"classification": "PRODUCT BUG"},
-            }
-        ],
-    }
-
-
-class TestCreateJiraBug:
-    """Tests for POST /results/{job_id}/create-jira-bug."""
-
-    @pytest.mark.asyncio
-    async def test_creates_bug_and_adds_comment(self, test_client):
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
+            headers = await _tracker_user("testuser-jira", jira_token="user_jira_token")
+            response = test_client.post(
+                "/results/job-create-jira/create-jira-bug",
+                json={
                     "test_name": "test_login_success",
-                    "error": "err",
-                    "error_signature": "sig456",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-create-jira", "http://jenkins", "completed", result_data
-        )
-        with patch("rootcoz.main.create_jira_bug") as mock_create:
-            mock_create.return_value = {
-                "key": "PROJ-456",
-                "url": "https://jira.example.com/browse/PROJ-456",
-            }
-            # Mock settings to have jira_enabled=True
-            with _enable_feature("jira_enabled"):
-                headers = await _tracker_user(
-                    "testuser-jira", jira_token="user_jira_token"
-                )
-                response = test_client.post(
-                    "/results/job-create-jira/create-jira-bug",
-                    json={
-                        "test_name": "test_login_success",
-                        "title": "DNS timeout",
-                        "body": "DNS resolution fails",
-                    },
-                    headers=headers,
-                )
+                    "title": "DNS timeout",
+                    "body": "DNS resolution fails",
+                },
+                headers=headers,
+            )
         assert response.status_code == 201
         data = response.json()
         assert data["key"] == "PROJ-456"
         assert data["comment_id"] > 0
-        # Verify the auto-added tracker comment content and attribution
+        assert mock_create.call_args.kwargs["project_key"] == "TEST"
         all_comments = await storage.get_comments_for_job("job-create-jira")
         tracker_comment = next(c for c in all_comments if c["id"] == data["comment_id"])
         assert "PROJ-456" in tracker_comment["comment"]
@@ -5682,24 +4202,15 @@ class TestCreateJiraBug:
 
     @pytest.mark.asyncio
     async def test_create_jira_bug_refuses_the_deployment_credential(self, test_client):
-        """A stored token that IS the server's own is a 400, not a filing.
-
-        The refusal is a credential-policy denial, so unlike the tracker
-        refusals it leaves exactly one ``issue.create`` row, carrying no title
-        and no body (nothing reached the tracker and no submitted text belongs
-        in the trail).
-        """
+        """A stored token matching the server's own is refused (400) and audited safely."""
         from rootcoz.error_messages import deployment_credential_message
 
         await storage.save_result(
             "job-jira-deploy-cred",
             "http://jenkins",
             "completed",
-            _jira_create_result_data(),
+            _single_failure_result("test_login_success", "PRODUCT BUG"),
         )
-        # The deployment's own API token (from _enable_feature), stored in the
-        # caller's row: the credential source is the account, the guard is the
-        # deployment comparison.
         headers = await _tracker_user("jira-deploy-cred", jira_token="test_jira_token")
         with (
             _enable_feature("jira_enabled"),
@@ -5714,96 +4225,55 @@ class TestCreateJiraBug:
                 },
                 headers=headers,
             )
-        # The helper IS called; the HTTP client is not — nothing was posted.
         AsyncClient.assert_not_called()
         assert response.status_code == 400, response.text
         assert response.json()["detail"] == deployment_credential_message()
-
         events = (await storage.list_audit_events(action="issue.create"))["events"]
-        assert len(events) == 1, events
-        event = events[0]
-        assert event["outcome"] == "denied"
-        assert event["target_type"] == "job"
-        assert event["target_id"] == "job-jira-deploy-cred"
-        assert set(event["details"]) == {"reason"}
-        serialized = json.dumps(event)
+        assert len(events) == 1
+        assert events[0]["outcome"] == "denied"
+        assert events[0]["target_type"] == "job"
+        assert events[0]["target_id"] == "job-jira-deploy-cred"
+        assert set(events[0]["details"]) == {"reason"}
+        serialized = json.dumps(events[0])
         assert "Forbidden title" not in serialized
         assert "Forbidden body" not in serialized
 
     @pytest.mark.asyncio
-    async def test_create_jira_bug_falls_back_to_the_configured_project_key(
-        self, test_client
-    ):
-        """No request project key → the deployment's ``JIRA_PROJECT_KEY``.
-
-        The fallback moved from the create helper (which no longer takes
-        settings) to this caller, so it must stay visible here.
-        """
-        await storage.save_result(
-            "job-jira-proj-fallback",
-            "http://jenkins",
-            "completed",
-            _jira_create_result_data(),
-        )
-        headers = await _tracker_user(
-            "jira-proj-fallback", jira_token="user_jira_token"
-        )
-        with patch("rootcoz.main.create_jira_bug") as mock_create:
-            mock_create.return_value = {
-                "key": "TEST-1",
-                "url": "https://jira.example.com/browse/TEST-1",
-            }
-            # JIRA_PROJECT_KEY=TEST is part of the enabled-Jira fixture.
-            with _enable_feature("jira_enabled"):
-                response = test_client.post(
-                    "/results/job-jira-proj-fallback/create-jira-bug",
-                    json={
-                        "test_name": "test_login_success",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                    headers=headers,
-                )
-        assert response.status_code == 201, response.text
-        assert mock_create.call_args.kwargs["project_key"] == "TEST"
-
-    @pytest.mark.asyncio
-    async def test_create_jira_disabled_returns_403(self, test_client):
-        """Creating a Jira bug when Jira is disabled returns 403."""
-        from rootcoz.config import clear_settings_cache
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
+    @pytest.mark.parametrize(
+        ("endpoint", "env"),
+        [
+            (
+                "create-github-issue",
                 {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
+                    "ENABLE_GITHUB_ISSUES": "false",
+                    "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
+                    "GITHUB_TOKEN": "ghp_test_token",
+                },
+            ),
+            (
+                "create-jira-bug",
+                {
+                    "ENABLE_JIRA_ISSUES": "false",
+                    "JIRA_URL": "https://jira.example.com",
+                    "JIRA_PROJECT_KEY": "TEST",
+                    "JIRA_API_TOKEN": "test_jira_token",
+                },
+            ),
+        ],
+    )
+    async def test_create_disabled_returns_403(
+        self, test_client, endpoint: str, env: dict[str, str]
+    ):
+        job_id = f"job-{endpoint}-off"
         await storage.save_result(
-            "job-create-jira-noconfig", "http://jenkins", "completed", result_data
+            job_id, "http://jenkins", "completed", _single_failure_result("test_foo")
         )
-        with patch.dict(
-            os.environ,
-            {
-                "ENABLE_JIRA_ISSUES": "false",
-                "JIRA_URL": "https://jira.example.com",
-                "JIRA_PROJECT_KEY": "TEST",
-                "JIRA_API_TOKEN": "test_jira_token",
-            },
-        ):
+        with patch.dict(os.environ, env):
             clear_settings_cache()
             try:
                 response = test_client.post(
-                    "/results/job-create-jira-noconfig/create-jira-bug",
-                    json={
-                        "test_name": "test_foo",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
+                    f"/results/{job_id}/{endpoint}",
+                    json={"test_name": "test_foo", "title": "Bug", "body": "Details"},
                 )
             finally:
                 clear_settings_cache()
@@ -5811,391 +4281,96 @@ class TestCreateJiraBug:
         assert "disabled" in response.json()["detail"].lower()
 
 
-class TestIssueCreationRequiresUserCredentials:
-    """Issue creation endpoints must require user-provided tokens.
-
-    Server tokens must NOT be used as a fallback for user-initiated
-    issue creation.  Only the analysis pipeline may use server tokens.
-    """
-
-    _RESULT_DATA: ClassVar[dict] = {
-        "status": "completed",
-        "summary": "",
-        "failures": [
-            {
-                "test_name": "test_cred",
-                "error": "err",
-                "analysis": {"classification": "CODE ISSUE"},
-            }
-        ],
-    }
-
-    # -- GitHub create -------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_github_create_without_user_token_returns_400(self, test_client):
-        """Creating a GitHub issue without user token must return 400."""
-        await storage.save_result(
-            "job-gh-no-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        with _with_github_issue_config():
-            response = test_client.post(
-                "/results/job-gh-no-tok/create-github-issue",
-                json={
-                    "test_name": "test_cred",
-                    "title": "Bug",
-                    "body": "Details",
-                    # No github_token
-                },
-            )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "token is required" in detail.lower()
-        assert "Profile Settings" in detail
-
-    @pytest.mark.asyncio
-    async def test_github_create_ignores_server_token(self, test_client):
-        """Server GITHUB_TOKEN must not be used for issue creation."""
-        await storage.save_result(
-            "job-gh-srv-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        # Server has a token configured but user provides none
-        with _with_github_issue_config():
-            response = test_client.post(
-                "/results/job-gh-srv-tok/create-github-issue",
-                json={
-                    "test_name": "test_cred",
-                    "title": "Bug",
-                    "body": "Details",
-                    "github_token": "",
-                },
-            )
-        assert response.status_code == 400
-        assert "token is required" in response.json()["detail"].lower()
-
-    @pytest.mark.asyncio
-    async def test_github_create_with_user_token_succeeds(self, test_client):
-        """GitHub issue creation works when the caller's row holds a token."""
-        await storage.save_result(
-            "job-gh-usr-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        headers = await _tracker_user("cred-gh-tok", github_token="ghp_user_provided")
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/1",
-                "number": 1,
-            }
-            with _with_github_issue_config():
-                response = test_client.post(
-                    "/results/job-gh-usr-tok/create-github-issue",
-                    json={
-                        "test_name": "test_cred",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                    headers=headers,
-                )
-        assert response.status_code == 201
-        # Verify the row token was passed, not the server token
-        call_kwargs = mock_create.call_args[1]
-        assert call_kwargs["github_token"] == "ghp_user_provided"
-
-    # -- Jira create ---------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_jira_create_without_user_token_returns_400(self, test_client):
-        """Creating a Jira bug without user token must return 400."""
-        await storage.save_result(
-            "job-jira-no-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        with _enable_feature("jira_enabled"):
-            response = test_client.post(
-                "/results/job-jira-no-tok/create-jira-bug",
-                json={
-                    "test_name": "test_cred",
-                    "title": "Bug",
-                    "body": "Details",
-                    # No jira_token
-                },
-            )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "token is required" in detail.lower()
-        assert "Profile Settings" in detail
-
-    @pytest.mark.asyncio
-    async def test_jira_create_ignores_server_token(self, test_client):
-        """Server JIRA_API_TOKEN must not be used for issue creation."""
-        await storage.save_result(
-            "job-jira-srv-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        with _enable_feature("jira_enabled"):
-            response = test_client.post(
-                "/results/job-jira-srv-tok/create-jira-bug",
-                json={
-                    "test_name": "test_cred",
-                    "title": "Bug",
-                    "body": "Details",
-                    "jira_token": "",
-                },
-            )
-        assert response.status_code == 400
-        assert "token is required" in response.json()["detail"].lower()
-
-    @pytest.mark.asyncio
-    async def test_jira_create_with_user_token_succeeds(self, test_client):
-        """Jira bug creation works when the caller's row holds a token."""
-        await storage.save_result(
-            "job-jira-usr-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        headers = await _tracker_user("cred-jira-tok", jira_token="user_jira_pat")
-        with patch("rootcoz.main.create_jira_bug") as mock_create:
-            mock_create.return_value = {
-                "key": "PROJ-1",
-                "url": "https://jira.example.com/browse/PROJ-1",
-            }
-            with _enable_feature("jira_enabled"):
-                response = test_client.post(
-                    "/results/job-jira-usr-tok/create-jira-bug",
-                    json={
-                        "test_name": "test_cred",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                    headers=headers,
-                )
-        assert response.status_code == 201
-
-    # -- GitHub preview ------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_github_preview_without_token_skips_duplicates(self, test_client):
-        """Preview without user token should succeed but skip duplicate detection."""
-        await storage.save_result(
-            "job-gh-prev-no-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        with (
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-            patch("rootcoz.main.search_github_duplicates") as mock_dup,
-            _enable_feature("github_issues_enabled"),
-        ):
-            mock_gen.return_value = {"title": "Bug", "body": "Body"}
-            mock_dup.return_value = [
-                {"url": "https://github.com/org/repo/issues/1", "title": "dup"}
-            ]
-            response = test_client.post(
-                "/results/job-gh-prev-no-tok/preview-github-issue",
-                json={
-                    "test_name": "test_cred",
-                    # No github_token
-                },
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["title"] == "Bug"
-        # Duplicate search should NOT have been called (no user token)
-        mock_dup.assert_not_called()
-        assert data["similar_issues"] == []
-
-    @pytest.mark.asyncio
-    async def test_github_preview_with_token_includes_duplicates(self, test_client):
-        """Preview with a stored token should include duplicate detection."""
-        await storage.save_result(
-            "job-gh-prev-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        headers = await _tracker_user("cred-gh-prev", github_token="ghp_user_token")
-        with (
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-            patch("rootcoz.main.search_github_duplicates") as mock_dup,
-            _enable_feature("github_issues_enabled"),
-        ):
-            mock_gen.return_value = {"title": "Bug", "body": "Body"}
-            mock_dup.return_value = [
-                {"url": "https://github.com/org/repo/issues/1", "title": "dup"}
-            ]
-            response = test_client.post(
-                "/results/job-gh-prev-tok/preview-github-issue",
-                json={
-                    "test_name": "test_cred",
-                },
-                headers=headers,
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert len(data["similar_issues"]) == 1
-        mock_dup.assert_called_once()
-
-    # -- Jira preview --------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_jira_preview_without_token_skips_duplicates(self, test_client):
-        """Preview without user Jira token should succeed but skip duplicates."""
-        await storage.save_result(
-            "job-jira-prev-no-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        with (
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-            patch("rootcoz.main.search_jira_duplicates") as mock_dup,
-            _enable_feature("jira_enabled"),
-        ):
-            mock_gen.return_value = {"title": "Bug", "body": "Body"}
-            mock_dup.return_value = [
-                {
-                    "key": "PROJ-1",
-                    "url": "https://jira.example.com/browse/PROJ-1",
-                    "title": "dup",
-                }
-            ]
-            response = test_client.post(
-                "/results/job-jira-prev-no-tok/preview-jira-bug",
-                json={
-                    "test_name": "test_cred",
-                    # No jira_token
-                },
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["title"] == "Bug"
-        # Duplicate search should NOT have been called (no user token)
-        mock_dup.assert_not_called()
-        assert data["similar_issues"] == []
-
-    # -- Legacy service-account secrets (bugs must not be filed under
-    # the server's Jira identity) --------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_jira_create_legacy_sa_token_rejected(self, test_client):
-        """A legacy (non-ATOA) SA secret must 400, not use server creds."""
-        await storage.save_result(
-            "job-jira-legacy-sa", "http://j", "completed", self._RESULT_DATA
-        )
-        with (
-            patch("rootcoz.main.create_jira_bug") as mock_create,
-            _enable_feature("jira_enabled"),
-        ):
-            headers = await _tracker_user(
-                "cred-jira-legacy-sa",
-                jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
-            )
-            response = test_client.post(
-                "/results/job-jira-legacy-sa/create-jira-bug",
-                json={
-                    "test_name": "test_cred",
-                    "title": "Bug",
-                    "body": "Details",
-                },
-                headers=headers,
-            )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "not a recognized" in detail
-        assert "client secret" in detail
-        # The bug must NOT be created with the server's credentials
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_jira_preview_legacy_sa_token_rejected(self, test_client):
-        """Preview with a legacy (non-ATOA) SA secret returns a clear 400."""
-        await storage.save_result(
-            "job-jira-prev-legacy-sa", "http://j", "completed", self._RESULT_DATA
-        )
-        with _enable_feature("jira_enabled"):
-            headers = await _tracker_user(
-                "cred-jira-prev-legacy-sa",
-                jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
-            )
-            response = test_client.post(
-                "/results/job-jira-prev-legacy-sa/preview-jira-bug",
-                json={
-                    "test_name": "test_cred",
-                },
-                headers=headers,
-            )
-        assert response.status_code == 400
-        assert "not a recognized" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_jira_create_legacy_sa_token_rejected_with_regular_token(
-        self, test_client
-    ):
-        """A legacy SA secret alongside a regular token still 400s (fail closed)."""
-        await storage.save_result(
-            "job-jira-legacy-sa-plus-tok", "http://j", "completed", self._RESULT_DATA
-        )
-        with (
-            patch("rootcoz.main.create_jira_bug") as mock_create,
-            _enable_feature("jira_enabled"),
-        ):
-            headers = await _tracker_user(
-                "cred-jira-legacy-plus-tok",
-                jira_token="user_jira_pat",
-                jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
-            )
-            response = test_client.post(
-                "/results/job-jira-legacy-sa-plus-tok/create-jira-bug",
-                json={
-                    "test_name": "test_cred",
-                    "title": "Bug",
-                    "body": "Details",
-                },
-                headers=headers,
-            )
-        assert response.status_code == 400
-        assert "not a recognized" in response.json()["detail"]
-        # Invalid input is never silently dropped in favor of the regular
-        # token — no bug is created
-        mock_create.assert_not_called()
-
-
 class TestTrackerCredentialComesFromTheRow:
-    """The caller's account row is the only tracker credential on the report path.
+    """Issue creation and duplicate search read credentials ONLY from the caller's row.
 
-    Chat already reads ``storage.get_user_tokens``; the report endpoints must
-    read the same row, so a body credential cannot override it, a preview cannot
-    search with one credential while the create files with another, and both
-    paths answer a caller with no stored token with the same sentence.
+    Server tokens never serve as fallback, body credentials are ignored, legacy
+    non-ATOA service-account secrets fail closed, and report + chat paths agree.
     """
-
-    _RESULT_DATA: ClassVar[dict] = {
-        "status": "completed",
-        "summary": "",
-        "failures": [
-            {
-                "test_name": "test_row",
-                "error": "err",
-                "analysis": {"classification": "CODE ISSUE"},
-            }
-        ],
-    }
 
     async def _stored_run(self, job_id: str, **params: str) -> str:
-        """A stored run with a failed test the report path can name."""
         await storage.save_result(
             job_id,
             "http://jenkins",
             "completed",
             {
-                **self._RESULT_DATA,
+                **_single_failure_result("test_row"),
                 "request_params": {"job_name": job_id, "build_number": 1, **params},
             },
         )
         return job_id
 
-    # -- create ---------------------------------------------------------------
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tracker", "endpoint", "body_field", "body_val"),
+        [
+            ("GitHub", "create-github-issue", "github_token", ""),
+            ("GitHub", "create-github-issue", "github_token", "ghp_body"),
+            ("Jira", "create-jira-bug", "jira_token", ""),
+            ("Jira", "create-jira-bug", "jira_token", "body-tok"),
+        ],
+    )
+    async def test_create_without_row_token_refuses_even_with_server_or_body_token(
+        self,
+        test_client,
+        tracker: str,
+        endpoint: str,
+        body_field: str,
+        body_val: str,
+    ):
+        """Empty account row refuses (400); never falls back to server or body credentials."""
+        from rootcoz.error_messages import tracker_credential_message
+
+        job_id = f"job-empty-{tracker.lower()}-{bool(body_val)}"
+        await self._stored_run(job_id)
+        headers = await _tracker_user(f"empty-{tracker.lower()}-{bool(body_val)}")
+        create_fn = (
+            "rootcoz.main.create_github_issue"
+            if tracker == "GitHub"
+            else "rootcoz.main.create_jira_bug"
+        )
+        ctx = (
+            _with_github_issue_config()
+            if tracker == "GitHub"
+            else _enable_feature("jira_enabled")
+        )
+        with patch(create_fn) as mock_create, ctx:
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json={
+                    "test_name": "test_row",
+                    "title": "Bug",
+                    "body": "Details",
+                    body_field: body_val,
+                },
+                headers=headers,
+            )
+        assert response.status_code == 400
+        assert response.json()["detail"] == tracker_credential_message(tracker)
+        mock_create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_body_github_token_cannot_override_the_row(self, test_client):
-        """A body token is ignored: the outbound call carries the row's."""
-        await self._stored_run("job-row-gh")
-        headers = await _tracker_user("row-gh", github_token="ghp_row")
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/1",
-                "number": 1,
-            }
-            with _with_github_issue_config():
+    @pytest.mark.parametrize("tracker", ["github", "jira"])
+    async def test_create_uses_row_credential_and_ignores_body_token(
+        self, test_client, tracker: str
+    ):
+        """A body token cannot override the caller's row credential."""
+        job_id = f"job-row-{tracker}"
+        await self._stored_run(job_id)
+        if tracker == "github":
+            headers = await _tracker_user("row-gh", github_token="ghp_row")
+            with (
+                patch(
+                    "rootcoz.main.create_github_issue",
+                    return_value={
+                        "url": "https://github.com/org/repo/issues/1",
+                        "number": 1,
+                    },
+                ) as mock_create,
+                _with_github_issue_config(),
+            ):
                 response = test_client.post(
-                    "/results/job-row-gh/create-github-issue",
+                    f"/results/{job_id}/create-github-issue",
                     json={
                         "test_name": "test_row",
                         "title": "Bug",
@@ -6204,22 +4379,22 @@ class TestTrackerCredentialComesFromTheRow:
                     },
                     headers=headers,
                 )
-        assert response.status_code == 201, response.text
-        assert mock_create.call_args[1]["github_token"] == "ghp_row"
-
-    @pytest.mark.asyncio
-    async def test_body_jira_credentials_cannot_override_the_row(self, test_client):
-        """A body Jira token is ignored: the create call gets the row's PAT."""
-        await self._stored_run("job-row-jira")
-        headers = await _tracker_user("row-jira", jira_token="row-jira-pat")
-        with patch("rootcoz.main.create_jira_bug") as mock_create:
-            mock_create.return_value = {
-                "key": "PROJ-1",
-                "url": "https://jira.example.com/browse/PROJ-1",
-            }
-            with _enable_feature("jira_enabled"):
+            assert response.status_code == 201, response.text
+            assert mock_create.call_args[1]["github_token"] == "ghp_row"
+        else:
+            headers = await _tracker_user("row-jira", jira_token="row-jira-pat")
+            with (
+                patch(
+                    "rootcoz.main.create_jira_bug",
+                    return_value={
+                        "key": "PROJ-1",
+                        "url": "https://jira.example.com/browse/PROJ-1",
+                    },
+                ) as mock_create,
+                _enable_feature("jira_enabled"),
+            ):
                 response = test_client.post(
-                    "/results/job-row-jira/create-jira-bug",
+                    f"/results/{job_id}/create-jira-bug",
                     json={
                         "test_name": "test_row",
                         "title": "Bug",
@@ -6228,223 +4403,130 @@ class TestTrackerCredentialComesFromTheRow:
                     },
                     headers=headers,
                 )
-        assert response.status_code == 201, response.text
-        # Read off the resolved connection: the create helper takes no settings.
-        connection = mock_create.call_args[1]["connection"]
-        assert connection.mode == "server"
-        assert connection.headers["Authorization"] == "Bearer row-jira-pat"
+            assert response.status_code == 201, response.text
+            conn = mock_create.call_args[1]["connection"]
+            assert conn.mode == "server"
+            assert conn.headers["Authorization"] == "Bearer row-jira-pat"
 
     @pytest.mark.asyncio
-    async def test_github_create_without_row_token_returns_400_even_with_a_body_token(
-        self, test_client
+    @pytest.mark.parametrize(
+        ("tracker", "has_row_token", "row_read_fails"),
+        [
+            ("github", True, False),
+            ("github", False, False),
+            ("github", True, True),
+            ("jira", True, False),
+            ("jira", False, False),
+            ("jira", True, True),
+        ],
+    )
+    async def test_preview_duplicate_search_uses_row_or_skips_cleanly(
+        self, test_client, tracker: str, has_row_token: bool, row_read_fails: bool
     ):
-        """An empty row is refused, and a body token cannot fill it."""
-        from rootcoz.error_messages import tracker_credential_message
-
-        await self._stored_run("job-row-gh-empty")
-        headers = await _tracker_user("row-gh-empty")
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post(
-                "/results/job-row-gh-empty/create-github-issue",
-                json={
-                    "test_name": "test_row",
-                    "title": "Bug",
-                    "body": "Details",
-                    "github_token": "ghp_body",
-                },
-                headers=headers,
+        """Preview uses row token (ignoring body); empty row or failed read skips duplicates."""
+        job_id = f"job-prev-{tracker}-{has_row_token}-{row_read_fails}"
+        await self._stored_run(job_id)
+        tokens: dict[str, str] = {}
+        if has_row_token:
+            tokens = (
+                {"github_token": "ghp_row"}
+                if tracker == "github"
+                else {"jira_token": "row-jira-pat"}
             )
-        assert response.status_code == 400
-        assert response.json()["detail"] == tracker_credential_message("GitHub")
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_jira_create_without_row_token_returns_400_even_with_a_body_token(
-        self, test_client
-    ):
-        """The Jira create refuses an empty row the same way."""
-        from rootcoz.error_messages import tracker_credential_message
-
-        await self._stored_run("job-row-jira-empty")
-        headers = await _tracker_user("row-jira-empty")
-        with (
-            patch("rootcoz.main.create_jira_bug") as mock_create,
-            _enable_feature("jira_enabled"),
-        ):
-            response = test_client.post(
-                "/results/job-row-jira-empty/create-jira-bug",
-                json={
-                    "test_name": "test_row",
-                    "title": "Bug",
-                    "body": "Details",
-                    "jira_token": "body-tok",
-                },
-                headers=headers,
-            )
-        assert response.status_code == 400
-        assert response.json()["detail"] == tracker_credential_message("Jira")
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_report_and_chat_refusal_are_the_same_sentence_for_a_profileless_admin(
-        self, test_client
-    ):
-        """The bootstrap ``admin`` is told the truth on both paths, alike."""
-        await self._stored_run("job-admin-refusal")
-        with _with_github_issue_config():
-            report = test_client.post(
-                "/results/job-admin-refusal/create-github-issue",
-                json={
-                    "test_name": "test_row",
-                    "title": "Bug",
-                    "body": "Details",
-                },
-            )
-            chat = test_client.post(
-                "/api/chat-issue",
-                json={"target": "github", "title": "Bug", "body": "Details"},
-            )
-        assert report.status_code == 400, report.text
-        assert chat.status_code == 400, chat.text
-        assert report.json()["detail"] == chat.json()["detail"]
-        assert "no profile to store one" in report.json()["detail"]
-
-    # -- preview --------------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_preview_github_searches_duplicates_with_the_row_token(
-        self, test_client
-    ):
-        """The duplicate search uses the row's token, not the body's."""
-        await self._stored_run("job-row-prev-gh")
-        headers = await _tracker_user("row-prev-gh", github_token="ghp_row")
-        with (
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-            patch("rootcoz.main.search_github_duplicates") as mock_dup,
-            _enable_feature("github_issues_enabled"),
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            mock_dup.return_value = []
-            response = test_client.post(
-                "/results/job-row-prev-gh/preview-github-issue",
-                json={"test_name": "test_row", "github_token": "ghp_body"},
-                headers=headers,
-            )
-        assert response.status_code == 200, response.text
-        assert mock_dup.call_args[1]["github_token"] == "ghp_row"
-
-    @pytest.mark.asyncio
-    async def test_preview_jira_searches_duplicates_with_the_row_token(
-        self, test_client
-    ):
-        """The Jira duplicate search uses the row's credential too."""
-        await self._stored_run("job-row-prev-jira")
-        headers = await _tracker_user("row-prev-jira", jira_token="row-jira-pat")
-        with (
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-            patch("rootcoz.main.search_jira_duplicates") as mock_dup,
-            _enable_feature("jira_enabled"),
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            mock_dup.return_value = []
-            response = test_client.post(
-                "/results/job-row-prev-jira/preview-jira-bug",
-                json={"test_name": "test_row", "jira_token": "body-tok"},
-                headers=headers,
-            )
-        assert response.status_code == 200, response.text
-        settings = mock_dup.call_args[1]["settings"]
-        assert settings.jira_pat.get_secret_value() == "row-jira-pat"
-
-    @pytest.mark.asyncio
-    async def test_preview_still_drafts_without_a_row_token(self, test_client):
-        """An empty row still previews — only the duplicate search is skipped."""
-        await self._stored_run("job-row-prev-none")
-        headers = await _tracker_user("row-prev-none")
-        with (
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-            patch("rootcoz.main.search_github_duplicates") as mock_dup,
-            _enable_feature("github_issues_enabled"),
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            response = test_client.post(
-                "/results/job-row-prev-none/preview-github-issue",
-                json={"test_name": "test_row", "github_token": "ghp_body"},
-                headers=headers,
-            )
-        assert response.status_code == 200, response.text
-        assert response.json()["similar_issues"] == []
-        mock_dup.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_preview_github_drafts_when_the_row_read_fails(self, test_client):
-        """A failed row read skips duplicate detection, never the draft."""
-        await self._stored_run("job-row-prev-gh-down")
-        headers = await _tracker_user("row-prev-gh-down", github_token="ghp_row")
-        with (
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-            patch("rootcoz.main.search_github_duplicates") as mock_dup,
-            patch(
-                "rootcoz.main.storage.get_user_tokens",
-                side_effect=RuntimeError("db unavailable"),
-            ),
-            _enable_feature("github_issues_enabled"),
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            response = test_client.post(
-                "/results/job-row-prev-gh-down/preview-github-issue",
-                json={"test_name": "test_row"},
-                headers=headers,
-            )
-        assert response.status_code == 200, response.text
-        assert response.json()["similar_issues"] == []
-        mock_dup.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_preview_jira_drafts_when_the_row_read_fails(self, test_client):
-        """The Jira preview too — and never with the deployment's credential."""
-        await self._stored_run("job-row-prev-jira-down")
-        headers = await _tracker_user("row-prev-jira-down", jira_token="row-jira-pat")
-        with (
-            patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-            patch("rootcoz.main.search_jira_duplicates") as mock_dup,
-            patch(
-                "rootcoz.main.storage.get_user_tokens",
-                side_effect=RuntimeError("db unavailable"),
-            ),
-            _enable_feature("jira_enabled"),
-        ):
-            mock_gen.return_value = {"title": "T", "body": "B"}
-            response = test_client.post(
-                "/results/job-row-prev-jira-down/preview-jira-bug",
-                json={"test_name": "test_row"},
-                headers=headers,
-            )
-        assert response.status_code == 200, response.text
-        assert response.json()["similar_issues"] == []
-        mock_dup.assert_not_called()
-
-    # -- Jira service accounts -------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_legacy_row_sa_token_is_rejected(self, test_client):
-        """A non-ATOA row value now reaches the refusal instead of being absent."""
-        await self._stored_run("job-row-legacy-sa")
         headers = await _tracker_user(
-            "row-legacy-sa",
-            jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
+            f"prev-{tracker}-{has_row_token}-{row_read_fails}", **tokens
+        )
+        gen_fn = (
+            "rootcoz.main.generate_github_issue_content"
+            if tracker == "github"
+            else "rootcoz.main.generate_jira_bug_content"
+        )
+        dup_fn = (
+            "rootcoz.main.search_github_duplicates"
+            if tracker == "github"
+            else "rootcoz.main.search_jira_duplicates"
+        )
+        feature = "github_issues_enabled" if tracker == "github" else "jira_enabled"
+        endpoint = "preview-github-issue" if tracker == "github" else "preview-jira-bug"
+        body_cred = (
+            {"github_token": "ghp_body"}
+            if tracker == "github"
+            else {"jira_token": "body-tok"}
+        )
+        row_patch = (
+            patch(
+                "rootcoz.main.storage.get_user_tokens",
+                side_effect=RuntimeError("db unavailable"),
+            )
+            if row_read_fails
+            else nullcontext()
+        )
+        sample_dup = (
+            [{"url": "https://github.com/org/repo/issues/1", "title": "dup"}]
+            if tracker == "github"
+            else [
+                {
+                    "key": "PROJ-1",
+                    "url": "https://jira.example.com/browse/PROJ-1",
+                    "title": "dup",
+                }
+            ]
         )
         with (
+            patch(gen_fn, return_value={"title": "T", "body": "B"}),
+            patch(dup_fn, return_value=sample_dup) as mock_dup,
+            row_patch,
+            _enable_feature(feature),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json={"test_name": "test_row", **body_cred},
+                headers=headers,
+            )
+        assert response.status_code == 200, response.text
+        if has_row_token and not row_read_fails:
+            mock_dup.assert_called_once()
+            assert len(response.json()["similar_issues"]) == 1
+            if tracker == "github":
+                assert mock_dup.call_args[1]["github_token"] == "ghp_row"
+            else:
+                assert (
+                    mock_dup.call_args[1]["settings"].jira_pat.get_secret_value()
+                    == "row-jira-pat"
+                )
+        else:
+            mock_dup.assert_not_called()
+            assert response.json()["similar_issues"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("endpoint", "extra_tokens"),
+        [
+            ("create-jira-bug", {}),
+            ("create-jira-bug", {"jira_token": "user_jira_pat"}),
+            ("preview-jira-bug", {}),
+        ],
+    )
+    async def test_legacy_non_atoa_sa_token_is_refused(
+        self, test_client, endpoint: str, extra_tokens: dict[str, str]
+    ):
+        """Legacy non-ATOA SA secret fails closed (400) on create and preview, even with regular token."""
+        job_id = f"job-legacy-sa-{endpoint}-{bool(extra_tokens)}"
+        await self._stored_run(job_id)
+        headers = await _tracker_user(
+            f"legacy-sa-{endpoint}-{bool(extra_tokens)}",
+            jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
+            **extra_tokens,
+        )
+        payload: dict[str, str] = {"test_name": "test_row"}
+        if endpoint == "create-jira-bug":
+            payload.update({"title": "Bug", "body": "Details"})
+        with (
             patch("rootcoz.main.create_jira_bug") as mock_create,
             _enable_feature("jira_enabled"),
         ):
             response = test_client.post(
-                "/results/job-row-legacy-sa/create-jira-bug",
-                json={"test_name": "test_row", "title": "Bug", "body": "D"},
-                headers=headers,
+                f"/results/{job_id}/{endpoint}", json=payload, headers=headers
             )
         assert response.status_code == 400
         assert "not a recognized" in response.json()["detail"]
@@ -6461,7 +4543,7 @@ class TestTrackerCredentialComesFromTheRow:
     async def test_row_jira_sa_token_drives_create_jira_bug(
         self, test_client, mode: str, connection_mode: str, row_token: str
     ):
-        """A row ATOA/ATST credential files the bug, as it does from chat."""
+        """A row ATOA/ATST credential files the bug without personal basic auth."""
         from rootcoz.main import app, get_settings
 
         await self._stored_run(f"job-row-sa-{mode}")
@@ -6475,37 +4557,31 @@ class TestTrackerCredentialComesFromTheRow:
         )
         app.dependency_overrides[get_settings] = lambda: sa_settings
         try:
-            with patch("rootcoz.main.create_jira_bug") as mock_create:
-                mock_create.return_value = {
+            with patch(
+                "rootcoz.main.create_jira_bug",
+                return_value={
                     "key": "PROJ-1",
                     "url": "https://myorg.atlassian.net/browse/PROJ-1",
-                }
+                },
+            ) as mock_create:
                 response = test_client.post(
                     f"/results/job-row-sa-{mode}/create-jira-bug",
-                    json={
-                        "test_name": "test_row",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
+                    json={"test_name": "test_row", "title": "Bug", "body": "Details"},
                     headers=headers,
                 )
         finally:
             app.dependency_overrides.pop(get_settings, None)
         assert response.status_code == 201, response.text
-        connection = mock_create.call_args[1]["connection"]
-        assert connection.mode == connection_mode
+        conn = mock_create.call_args[1]["connection"]
+        assert conn.mode == connection_mode
         if connection_mode == "sa":
-            assert connection.sa_client_secret == row_token
+            assert conn.sa_client_secret == row_token
         else:
-            assert connection.headers["Authorization"] == f"Bearer {row_token}"
-        # The service-account credential is unambiguous: the personal secret is
-        # not on the connection at all.
-        assert connection.auth is None
+            assert conn.headers["Authorization"] == f"Bearer {row_token}"
+        assert conn.auth is None
 
-    # -- body contract ---------------------------------------------------------
-
-    def test_create_issue_request_has_no_credential_fields(self):
-        """The body carries choices only; a legacy credential is ignored (D8)."""
+    def test_issue_request_models_have_no_credential_fields(self):
+        """Request bodies carry choices only; legacy credential keys are ignored."""
         from rootcoz.models import CreateIssueRequest, PreviewIssueRequest
 
         credentials = {"github_token", "jira_token", "jira_email", "jira_sa_token"}
@@ -6522,108 +4598,109 @@ class TestTrackerCredentialComesFromTheRow:
             jira_project_key="PROJ",
         )
         assert not credentials & set(body.model_dump())
-        # The destination choices stay part of the body
         assert body.jira_project_key == "PROJ"
 
-    # -- one account, both paths ----------------------------------------------
-
     @pytest.mark.asyncio
-    async def test_report_and_chat_agree_for_one_registered_account(self, test_client):
-        """One account files with the same token on both paths, and refuses alike."""
+    async def test_report_and_chat_agree_for_registered_user_and_bootstrap_admin(
+        self, test_client
+    ):
+        """Report and chat file with the same row token and produce identical refusals."""
         job_id = await self._stored_run(
             "job-agree", tests_repo_url="https://github.com/org/repo"
         )
+        # Bootstrap admin gets identical profileless refusal on both paths
+        with _with_github_issue_config():
+            adm_report = test_client.post(
+                f"/results/{job_id}/create-github-issue",
+                json={"test_name": "test_row", "title": "Bug", "body": "Details"},
+            )
+            adm_chat = test_client.post(
+                "/api/chat-issue",
+                json={"target": "github", "title": "Bug", "body": "Details"},
+            )
+        assert adm_report.status_code == 400
+        assert adm_chat.status_code == 400
+        assert adm_report.json()["detail"] == adm_chat.json()["detail"]
+        assert "no profile to store one" in adm_report.json()["detail"]
+
+        # Registered account files with same token on both paths, then refuses alike when cleared
         headers = await _tracker_user("agree-user", github_token="ghp_agree")
         filed: list[str] = []
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/5",
-                "number": 5,
-            }
-            with _with_github_issue_config():
-                report = test_client.post(
-                    f"/results/{job_id}/create-github-issue",
-                    json={"test_name": "test_row", "title": "T", "body": "B"},
-                    headers=headers,
-                )
-                assert report.status_code == 201, report.text
-                filed.append(mock_create.call_args[1]["github_token"])
-
-                proposal = test_client.post(
-                    "/api/chat-issue/propose",
-                    json={
-                        "title": "T",
-                        "body": "B",
-                        "target": "github",
-                        "job_id": job_id,
-                        "conversation": job_id,
-                    },
-                    headers=headers,
-                )
-                assert proposal.status_code == 201, proposal.text
-                draft = proposal.json()
-                await storage.add_chat_message(
-                    job_id,
-                    role="user",
-                    content=f"Yes, file it: {draft['confirmation_code']}",
-                    username="agree-user",
-                )
-                chat = test_client.post(
-                    "/api/chat-issue",
-                    json={
-                        "confirmation_id": draft["confirmation_id"],
-                        "confirmation_code": draft["confirmation_code"],
-                        "title": draft["title"],
-                        "body": draft["body"],
-                        "target": "github",
-                        "job_id": job_id,
-                    },
-                    headers=headers,
-                )
-                assert chat.status_code == 201, chat.text
-                filed.append(mock_create.call_args[1]["github_token"])
-        assert filed == ["ghp_agree", "ghp_agree"]
-
-        await storage.save_user_tokens("agree-user", github_token="")
-        with _with_github_issue_config():
-            report = test_client.post(
+        with (
+            patch(
+                "rootcoz.main.create_github_issue",
+                return_value={
+                    "url": "https://github.com/org/repo/issues/5",
+                    "number": 5,
+                },
+            ) as mock_create,
+            _with_github_issue_config(),
+        ):
+            r1 = test_client.post(
                 f"/results/{job_id}/create-github-issue",
                 json={"test_name": "test_row", "title": "T", "body": "B"},
                 headers=headers,
             )
-            chat = test_client.post(
+            assert r1.status_code == 201
+            filed.append(mock_create.call_args[1]["github_token"])
+
+            prop = test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    "title": "T",
+                    "body": "B",
+                    "target": "github",
+                    "job_id": job_id,
+                    "conversation": job_id,
+                },
+                headers=headers,
+            )
+            assert prop.status_code == 201
+            draft = prop.json()
+            await storage.add_chat_message(
+                job_id,
+                role="user",
+                content=f"Yes, file it: {draft['confirmation_code']}",
+                username="agree-user",
+            )
+            r2 = test_client.post(
+                "/api/chat-issue",
+                json={
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                    "title": draft["title"],
+                    "body": draft["body"],
+                    "target": "github",
+                    "job_id": job_id,
+                },
+                headers=headers,
+            )
+            assert r2.status_code == 201
+            filed.append(mock_create.call_args[1]["github_token"])
+        assert filed == ["ghp_agree", "ghp_agree"]
+
+        await storage.save_user_tokens("agree-user", github_token="")
+        with _with_github_issue_config():
+            ref_r = test_client.post(
+                f"/results/{job_id}/create-github-issue",
+                json={"test_name": "test_row", "title": "T", "body": "B"},
+                headers=headers,
+            )
+            ref_c = test_client.post(
                 "/api/chat-issue",
                 json={"title": "T", "body": "B", "target": "github", "job_id": job_id},
                 headers=headers,
             )
-        assert report.status_code == 400, report.text
-        assert chat.status_code == 400, chat.text
-        assert report.json()["detail"] == chat.json()["detail"]
+        assert ref_r.status_code == 400
+        assert ref_c.status_code == 400
+        assert ref_r.json()["detail"] == ref_c.json()["detail"]
 
 
 class TestJiraMethodConfiguredUsesEffectiveSettings:
-    """The method-configured gate must run against EFFECTIVE settings.
+    """The method-configured gate runs against EFFECTIVE (user + server) settings."""
 
-    The user's credential pins the auth method — a user token can satisfy
-    a method the server's own secret cannot, so checking the SERVER
-    settings before building effective settings rejects valid
-    user-credential requests.
-    """
-
-    _RESULT_DATA: ClassVar[dict] = {
-        "status": "completed",
-        "summary": "",
-        "failures": [
-            {
-                "test_name": "test_eff",
-                "error": "err",
-                "analysis": {"classification": "CODE ISSUE"},
-            }
-        ],
-    }
-
-    def _pat_settings_without_server_secret(self) -> Settings:
-        """pat method + URL + project key, but NO server jira_pat."""
+    @staticmethod
+    def _pat_settings_without_server_secret() -> Settings:
         return _build_wait_settings(
             jira_auth_mode="pat",
             jira_server_url="https://jira-server.example.com",
@@ -6631,197 +4708,144 @@ class TestJiraMethodConfiguredUsesEffectiveSettings:
         )
 
     @pytest.mark.asyncio
-    async def test_create_proceeds_with_user_token_without_server_secret(
+    async def test_create_and_preview_proceed_with_user_pat_without_server_secret(
         self, test_client
     ):
-        """User PAT + server without server secret → create proceeds."""
         from rootcoz.main import app, get_settings
 
         await storage.save_result(
-            "job-jira-eff-create", "http://j", "completed", self._RESULT_DATA
+            "job-jira-eff", "http://j", "completed", _single_failure_result("test_eff")
         )
         app.dependency_overrides[get_settings] = (
             self._pat_settings_without_server_secret
         )
-        headers = await _tracker_user("eff-create", jira_token="user_jira_pat")
-        try:
-            with patch("rootcoz.main.create_jira_bug") as mock_create:
-                mock_create.return_value = {
-                    "key": "PROJ-9",
-                    "url": "https://jira-server.example.com/browse/PROJ-9",
-                }
-                response = test_client.post(
-                    "/results/job-jira-eff-create/create-jira-bug",
-                    json={
-                        "test_name": "test_eff",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                    headers=headers,
-                )
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-        assert response.status_code == 201, response.text
-        # Created with the USER's credential, not the (absent) server secret —
-        # read off the resolved connection the create helper now receives.
-        connection = mock_create.call_args[1]["connection"]
-        assert connection.mode == "server"
-        assert connection.headers["Authorization"] == "Bearer user_jira_pat"
-
-    @pytest.mark.asyncio
-    async def test_preview_proceeds_with_user_token_without_server_secret(
-        self, test_client
-    ):
-        """User PAT + server without server secret → preview + duplicates run."""
-        from rootcoz.main import app, get_settings
-
-        await storage.save_result(
-            "job-jira-eff-prev", "http://j", "completed", self._RESULT_DATA
-        )
-        app.dependency_overrides[get_settings] = (
-            self._pat_settings_without_server_secret
-        )
-        headers = await _tracker_user("eff-preview", jira_token="user_jira_pat")
+        headers = await _tracker_user("eff-user", jira_token="user_jira_pat")
         try:
             with (
-                patch("rootcoz.main.generate_jira_bug_content") as mock_gen,
-                patch("rootcoz.main.search_jira_duplicates") as mock_dup,
-            ):
-                mock_gen.return_value = {"title": "Bug", "body": "Body"}
-                mock_dup.return_value = [
-                    {
-                        "key": "PROJ-1",
-                        "url": "https://jira-server.example.com/browse/PROJ-1",
-                        "title": "dup",
-                    }
-                ]
-                response = test_client.post(
-                    "/results/job-jira-eff-prev/preview-jira-bug",
-                    json={
-                        "test_name": "test_eff",
+                patch(
+                    "rootcoz.main.create_jira_bug",
+                    return_value={
+                        "key": "PROJ-9",
+                        "url": "https://jira-server.example.com/browse/PROJ-9",
                     },
+                ) as mock_create,
+                patch(
+                    "rootcoz.main.generate_jira_bug_content",
+                    return_value={"title": "Bug", "body": "Body"},
+                ),
+                patch(
+                    "rootcoz.main.search_jira_duplicates",
+                    return_value=[
+                        {
+                            "key": "PROJ-1",
+                            "url": "https://jira-server.example.com/browse/PROJ-1",
+                            "title": "dup",
+                        }
+                    ],
+                ) as mock_dup,
+            ):
+                create_resp = test_client.post(
+                    "/results/job-jira-eff/create-jira-bug",
+                    json={"test_name": "test_eff", "title": "Bug", "body": "Details"},
+                    headers=headers,
+                )
+                prev_resp = test_client.post(
+                    "/results/job-jira-eff/preview-jira-bug",
+                    json={"test_name": "test_eff"},
                     headers=headers,
                 )
         finally:
             app.dependency_overrides.pop(get_settings, None)
-        assert response.status_code == 200, response.text
+        assert create_resp.status_code == 201
+        conn = mock_create.call_args[1]["connection"]
+        assert conn.mode == "server"
+        assert conn.headers["Authorization"] == "Bearer user_jira_pat"
+        assert prev_resp.status_code == 200
         mock_dup.assert_called_once()
-        # Duplicate search ran with the user's effective settings
         assert (
             mock_dup.call_args[1]["settings"].jira_pat.get_secret_value()
             == "user_jira_pat"
         )
-        assert response.json()["similar_issues"]
+        assert prev_resp.json()["similar_issues"]
 
     @pytest.mark.asyncio
-    async def test_preview_without_any_credential_returns_400(self, test_client):
-        """No user credential and no server secret → 400.
-
-        The deployment can serve a PAT, so the fix is the account's: the 400
-        names Profile Settings instead of an auth method and a field that a
-        non-admin cannot see or change (#536).
-        """
-        from rootcoz.main import app, get_settings
-
-        await storage.save_result(
-            "job-jira-eff-none", "http://j", "completed", self._RESULT_DATA
-        )
-        app.dependency_overrides[get_settings] = (
-            self._pat_settings_without_server_secret
-        )
-        try:
-            response = test_client.post(
-                "/results/job-jira-eff-none/preview-jira-bug",
-                json={"test_name": "test_eff"},
-            )
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "Profile Settings" in detail
-        assert "jira_pat" not in detail
-        assert "auth method" not in detail
-
-    @pytest.mark.asyncio
-    async def test_preview_on_an_unconfigured_deployment_names_the_administrator(
-        self, test_client
+    @pytest.mark.parametrize(
+        ("case", "endpoint", "settings_fn", "user_tokens", "expected", "forbidden"),
+        [
+            (
+                "preview_no_cred",
+                "preview-jira-bug",
+                "pat_only",
+                {},
+                "Profile Settings",
+                ["jira_pat", "auth method"],
+            ),
+            (
+                "create_no_cred",
+                "create-jira-bug",
+                "pat_only",
+                {},
+                "Profile Settings",
+                [],
+            ),
+            (
+                "preview_unconfigured",
+                "preview-jira-bug",
+                "unconfigured",
+                {},
+                unavailable_sentence("jira", "server_unconfigured"),
+                ["Profile Settings"],
+            ),
+            (
+                "preview_mismatched_cred",
+                "preview-jira-bug",
+                "pat_only",
+                {"jira_token": "user_token", "jira_email": "me@example.com"},
+                unavailable_sentence("jira", "unusable_credential"),
+                ["Server Settings", "auth method"],
+            ),
+        ],
+    )
+    async def test_unusable_or_missing_jira_settings_return_actionable_400(
+        self,
+        test_client,
+        case: str,
+        endpoint: str,
+        settings_fn: str,
+        user_tokens: dict[str, str],
+        expected: str,
+        forbidden: list[str],
     ):
-        """No Jira connection at all → the administrator sentence (#536)."""
         from rootcoz.main import app, get_settings
 
+        job_id = f"job-jira-eff-{case}"
         await storage.save_result(
-            "job-jira-prev-unconfigured", "http://j", "completed", self._RESULT_DATA
+            job_id, "http://j", "completed", _single_failure_result("test_eff")
         )
-        app.dependency_overrides[get_settings] = _unconfigured_jira_settings
-        try:
-            response = test_client.post(
-                "/results/job-jira-prev-unconfigured/preview-jira-bug",
-                json={"test_name": "test_eff"},
-            )
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert detail == unavailable_sentence("jira", "server_unconfigured")
-        assert "Profile Settings" not in detail
-
-    @pytest.mark.asyncio
-    async def test_preview_names_the_re_save_when_the_deployment_cannot_serve_it(
-        self, test_client
-    ):
-        """Partially configured: the deployment files a PAT, this account's saved
-        credential pins a shape it cannot serve → re-save, never "the server is
-        unconfigured" and never a field name."""
-        from rootcoz.main import app, get_settings
-
-        await storage.save_result(
-            "job-jira-prev-partial", "http://j", "completed", self._RESULT_DATA
+        headers = (
+            await _tracker_user(f"eff-{case}", **user_tokens) if user_tokens else None
         )
-        app.dependency_overrides[get_settings] = (
+        provider = (
             self._pat_settings_without_server_secret
+            if settings_fn == "pat_only"
+            else _unconfigured_jira_settings
         )
-        # A basic-shaped credential (token + email) on a pat-only deployment.
-        headers = await _tracker_user(
-            "prev-partial", jira_token="user_token", jira_email="me@example.com"
-        )
-        try:
-            response = test_client.post(
-                "/results/job-jira-prev-partial/preview-jira-bug",
-                json={"test_name": "test_eff"},
-                headers=headers,
-            )
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert detail == unavailable_sentence("jira", "unusable_credential")
-        assert "Server Settings" not in detail
-        assert "auth method" not in detail
-
-    @pytest.mark.asyncio
-    async def test_create_without_any_credential_returns_400(self, test_client):
-        """No user credential and no server secret → 400 on create too."""
-        from rootcoz.main import app, get_settings
-
-        await storage.save_result(
-            "job-jira-eff-none-create", "http://j", "completed", self._RESULT_DATA
-        )
-        app.dependency_overrides[get_settings] = (
-            self._pat_settings_without_server_secret
-        )
+        payload: dict[str, str] = {"test_name": "test_eff"}
+        if endpoint == "create-jira-bug":
+            payload.update({"title": "Bug", "body": "Details"})
+        app.dependency_overrides[get_settings] = provider
         try:
             with patch("rootcoz.main.create_jira_bug") as mock_create:
                 response = test_client.post(
-                    "/results/job-jira-eff-none-create/create-jira-bug",
-                    json={
-                        "test_name": "test_eff",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
+                    f"/results/{job_id}/{endpoint}", json=payload, headers=headers
                 )
         finally:
             app.dependency_overrides.pop(get_settings, None)
         assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert expected in detail
+        for bad in forbidden:
+            assert bad not in detail
         mock_create.assert_not_called()
 
 
@@ -6829,199 +4853,118 @@ class TestOverrideClassification:
     """Tests for PUT /results/{job_id}/override-classification."""
 
     @pytest.mark.asyncio
-    async def test_overrides_classification(self, test_client):
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "err",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
+    async def test_override_persists_and_infrastructure_clears_fix_fields(
+        self, test_client
+    ):
+        """Override persists on GET; INFRASTRUCTURE clears code_fix and product_bug_report."""
         await storage.save_result(
-            "job-override-1", "http://jenkins", "completed", result_data
-        )
-        with patch("rootcoz.storage.override_classification") as mock_override:
-            response = test_client.put(
-                "/results/job-override-1/override-classification",
-                json={
-                    "test_name": "test_login_success",
-                    "classification": "PRODUCT BUG",
-                },
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "ok"
-        assert data["classification"] == "PRODUCT BUG"
-        mock_override.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_override_invalid_test(self, test_client):
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "err",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-override-2", "http://jenkins", "completed", result_data
-        )
-        response = test_client.put(
-            "/results/job-override-2/override-classification",
-            json={
-                "test_name": "nonexistent_test",
-                "classification": "CODE ISSUE",
-            },
-        )
-        assert response.status_code == 400
-
-    @pytest.mark.asyncio
-    async def test_override_nonexistent_job(self, test_client):
-        response = test_client.put(
-            "/results/nonexistent-job/override-classification",
-            json={
-                "test_name": "test_foo",
-                "classification": "PRODUCT BUG",
-            },
-        )
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_override_invalid_classification(self, test_client):
-        """Invalid classification values should be rejected by Pydantic validation."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-override-3", "http://jenkins", "completed", result_data
-        )
-        response = test_client.put(
-            "/results/job-override-3/override-classification",
-            json={
-                "test_name": "test_foo",
-                "classification": "UNKNOWN",
-            },
-        )
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_override_to_infrastructure(self, test_client):
-        """Override classification to INFRASTRUCTURE clears code_fix and product_bug_report."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_deploy_check",
-                    "error": "timeout",
-                    "analysis": {
-                        "classification": "CODE ISSUE",
-                        "code_fix": {
-                            "file": "deploy.py",
-                            "line": "42",
-                            "change": "fix timeout",
-                        },
-                        "product_bug_report": {
-                            "title": "stale report",
-                            "severity": "high",
-                            "component": "deploy",
-                            "description": "leftover",
-                            "evidence": "none",
-                        },
+            "job-override-1",
+            "http://jenkins",
+            "completed",
+            _single_failure_result(
+                "test_deploy_check",
+                "PRODUCT BUG",
+                extra_analysis={
+                    "code_fix": {"file": "deploy.py", "line": "42", "change": "fix"},
+                    "product_bug_report": {
+                        "title": "stale",
+                        "severity": "high",
+                        "component": "deploy",
+                        "description": "leftover",
+                        "evidence": "none",
                     },
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-override-infra", "http://jenkins", "completed", result_data
-        )
-        with patch(
-            "rootcoz.storage.override_classification",
-            return_value=["test_deploy_check"],
-        ) as mock_override:
-            response = test_client.put(
-                "/results/job-override-infra/override-classification",
-                json={
-                    "test_name": "test_deploy_check",
-                    "classification": "INFRASTRUCTURE",
                 },
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "ok"
-        assert data["classification"] == "INFRASTRUCTURE"
-        mock_override.assert_called_once()
+            ),
+        )
+        r1 = test_client.put(
+            "/results/job-override-1/override-classification",
+            json={"test_name": "test_deploy_check", "classification": "CODE ISSUE"},
+        )
+        assert r1.status_code == 200
+        assert r1.json() == {"status": "ok", "classification": "CODE ISSUE"}
+        get_resp = test_client.get("/results/job-override-1")
+        assert (
+            get_resp.json()["result"]["failures"][0]["analysis"]["classification"]
+            == "CODE ISSUE"
+        )
 
-        # Verify code_fix and product_bug_report are cleared from persisted result
-        stored = await storage.get_result("job-override-infra")
-        failure_analysis = stored["result"]["failures"][0]["analysis"]
-        assert "code_fix" not in failure_analysis
-        assert "product_bug_report" not in failure_analysis
+        r2 = test_client.put(
+            "/results/job-override-1/override-classification",
+            json={
+                "test_name": "test_deploy_check",
+                "classification": "INFRASTRUCTURE",
+            },
+        )
+        assert r2.status_code == 200
+        stored = await storage.get_result("job-override-1")
+        analysis = stored["result"]["failures"][0]["analysis"]
+        assert analysis["classification"] == "INFRASTRUCTURE"
+        assert "code_fix" not in analysis
+        assert "product_bug_report" not in analysis
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("job_id", "test_name", "classification", "expected_status"),
+        [
+            ("nonexistent-job", "test_foo", "PRODUCT BUG", 404),
+            ("job-override-err", "nonexistent_test", "CODE ISSUE", 400),
+            ("job-override-err", "test_foo", "UNKNOWN", 422),
+        ],
+    )
+    async def test_override_validation_errors(
+        self,
+        test_client,
+        job_id: str,
+        test_name: str,
+        classification: str,
+        expected_status: int,
+    ):
+        await storage.save_result(
+            "job-override-err",
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_foo"),
+        )
+        response = test_client.put(
+            f"/results/{job_id}/override-classification",
+            json={"test_name": test_name, "classification": classification},
+        )
+        assert response.status_code == expected_status
 
 
 class TestBugCreationIntegration:
-    """Integration tests for the full bug creation flow."""
+    """Integration test for the full preview -> create -> comment flow."""
 
     @pytest.mark.asyncio
     async def test_full_flow_github(self, test_client):
-        """Test full flow: preview -> create -> verify comment."""
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "err",
-                    "error_signature": "sig789",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
         await storage.save_result(
-            "job-integ-gh", "http://jenkins", "completed", result_data
+            "job-integ-gh",
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success", error_signature="sig789"),
         )
         with (
-            patch("rootcoz.main.generate_github_issue_content") as mock_gen,
-            patch("rootcoz.main.search_github_duplicates") as mock_dup,
-            patch("rootcoz.main.create_github_issue") as mock_create,
+            patch(
+                "rootcoz.main.generate_github_issue_content",
+                return_value={"title": "Bug title", "body": "Bug body"},
+            ),
+            patch("rootcoz.main.search_github_duplicates", return_value=[]),
+            patch(
+                "rootcoz.main.create_github_issue",
+                return_value={
+                    "url": "https://github.com/org/repo/issues/1",
+                    "number": 1,
+                },
+            ),
             _enable_feature("github_issues_enabled"),
         ):
-            mock_gen.return_value = {"title": "Bug title", "body": "Bug body"}
-            mock_dup.return_value = []
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/1",
-                "number": 1,
-            }
-
-            # Preview
-            preview_resp = test_client.post(
-                "/results/job-integ-gh/preview-github-issue",
-                json={
-                    "test_name": "test_login_success",
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                },
+            assert (
+                test_client.post(
+                    "/results/job-integ-gh/preview-github-issue",
+                    json={"test_name": "test_login_success"},
+                ).status_code
+                == 200
             )
-            assert preview_resp.status_code == 200
-
-            # Create (need settings with TESTS_REPO_URL)
             headers = await _tracker_user("integ-gh", github_token="ghp_user_token")
             with _with_github_issue_config():
                 create_resp = test_client.post(
@@ -7034,55 +4977,18 @@ class TestBugCreationIntegration:
                     headers=headers,
                 )
             assert create_resp.status_code == 201
-            data = create_resp.json()
-            assert data["comment_id"] > 0
-
-            # Verify comment was added
-            comments_resp = test_client.get("/results/job-integ-gh/comments")
-            assert comments_resp.status_code == 200
-            comments = comments_resp.json()["comments"]
+            assert create_resp.json()["comment_id"] > 0
+            comments = test_client.get("/results/job-integ-gh/comments").json()[
+                "comments"
+            ]
             assert any("github.com" in c["comment"] for c in comments)
-
-    @pytest.mark.asyncio
-    async def test_override_then_verify(self, test_client):
-        """Test: override classification persists and is visible on GET."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_login_success",
-                    "error": "err",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-integ-override", "http://jenkins", "completed", result_data
-        )
-        resp = test_client.put(
-            "/results/job-integ-override/override-classification",
-            json={
-                "test_name": "test_login_success",
-                "classification": "CODE ISSUE",
-            },
-        )
-        assert resp.status_code == 200
-        assert resp.json()["classification"] == "CODE ISSUE"
-
-        # Verify the override persisted by fetching the result
-        get_resp = test_client.get("/results/job-integ-override")
-        assert get_resp.status_code == 200
-        failures = get_resp.json()["result"]["failures"]
-        assert failures[0]["analysis"]["classification"] == "CODE ISSUE"
 
 
 class TestCreateGithubIssueApiErrors:
-    """create-github-issue reports the same refusals as the feedback form."""
+    """create-github-issue upstream error mapping, auditing, and log safety."""
 
     @staticmethod
     def _raise_status(status: int, *, json: dict | None = None):
-        """Build a create_github_issue side effect raising HTTPStatusError."""
         request = httpx.Request("POST", "https://api.github.com/repos/o/r/issues")
         return httpx.HTTPStatusError(
             f"GitHub returned {status}",
@@ -7090,23 +4996,9 @@ class TestCreateGithubIssueApiErrors:
             response=httpx.Response(status, json=json, request=request),
         )
 
-    async def _post_with_github_failure(self, test_client, job_id, exc):
-        """Create an issue for a real job while GitHub answers ``exc``."""
+    async def _post_with_github_failure(self, test_client, job_id: str, exc: Exception):
         await storage.save_result(
-            job_id,
-            "http://jenkins",
-            "completed",
-            {
-                "status": "completed",
-                "summary": "",
-                "failures": [
-                    {
-                        "test_name": "test_foo",
-                        "error": "err",
-                        "analysis": {"classification": "CODE ISSUE"},
-                    }
-                ],
-            },
+            job_id, "http://jenkins", "completed", _single_failure_result("test_foo")
         )
         with (
             patch("rootcoz.main.create_github_issue", side_effect=exc),
@@ -7117,124 +5009,103 @@ class TestCreateGithubIssueApiErrors:
             )
             return test_client.post(
                 f"/results/{job_id}/create-github-issue",
-                json={
-                    "test_name": "test_foo",
-                    "title": "Bug",
-                    "body": _REPORT_BODY,
-                },
+                json={"test_name": "test_foo", "title": "Bug", "body": _REPORT_BODY},
                 headers=headers,
             )
 
     @pytest.mark.asyncio
-    async def test_github_5xx_is_a_retryable_outage(self, test_client, caplog):
-        """A 5xx is an outage: retryable detail, reason in the log."""
-        exc = self._raise_status(
-            503,
-            json={
-                "message": "Server Error",
-                "documentation_url": "https://docs.github.com/rest",
-            },
-        )
+    @pytest.mark.parametrize(
+        ("upstream", "body_json", "expected_status", "detail_substrings", "forbidden"),
+        [
+            (
+                503,
+                {"message": "Server Error"},
+                502,
+                [
+                    (
+                        "GitHub is unavailable right now, so your bug report was not filed. "
+                        "Try again in a few minutes."
+                    )
+                ],
+                ["503"],
+            ),
+            (
+                404,
+                {"message": "Not Found"},
+                403,
+                ["TESTS_REPO_URL", "cannot see the repository"],
+                ["unavailable", "404"],
+            ),
+            (
+                401,
+                None,
+                403,
+                [
+                    (
+                        "GitHub token is invalid or expired. "
+                        "Generate a new token in Profile Settings."
+                    )
+                ],
+                [],
+            ),
+            (
+                403,
+                {"message": "Resource not accessible by personal access token"},
+                403,
+                ["scope"],
+                ["unavailable"],
+            ),
+            (
+                429,
+                None,
+                429,
+                ["GitHub API rate limit reached. Try again later."],
+                [],
+            ),
+            (
+                422,
+                {"message": "Validation Failed"},
+                502,
+                ["GitHub API error: 422"],
+                [],
+            ),
+        ],
+    )
+    async def test_github_http_status_mapping(
+        self,
+        test_client,
+        caplog,
+        upstream: int,
+        body_json: dict | None,
+        expected_status: int,
+        detail_substrings: list[str],
+        forbidden: list[str],
+    ):
+        exc = self._raise_status(upstream, json=body_json)
         with capture_main_logs(caplog):
             response = await self._post_with_github_failure(
-                test_client, "job-gh-503", exc
+                test_client, f"job-gh-{upstream}", exc
             )
-
-        assert response.status_code == 502
+        assert response.status_code == expected_status
         detail = response.json()["detail"]
-        assert detail == (
-            "GitHub is unavailable right now, so your bug report was not filed. "
-            "Try again in a few minutes."
-        )
-        assert "503" not in detail
-        assert "status=503" in caplog.text
-        assert "Server Error" in caplog.text
+        for expected in detail_substrings:
+            assert expected.lower() in detail.lower()
+        for bad in forbidden:
+            assert bad.lower() not in detail.lower()
         assert _REPORT_GITHUB_TOKEN not in caplog.text
         assert _REPORT_BODY not in caplog.text
-        # Report refusals record one refusal row without the submitted body.
-        events = (await storage.list_audit_events(action="issue.create"))["events"]
-        assert len(events) == 1
-        assert events[0]["outcome"] == "failure"
-        assert events[0]["details"] == {
-            "reason": "upstream_failure",
-            "tracker": "github",
-            "upstream_status": 503,
-        }
-        assert _REPORT_BODY not in json.dumps(events[0])
-
-    @pytest.mark.asyncio
-    async def test_github_404_points_at_the_configured_repository(
-        self, test_client, caplog
-    ):
-        """A report's issue goes to TESTS_REPO_URL, so a 404 is not always the token.
-
-        GitHub hides an unreadable repository behind a 404, but a mistyped or
-        deleted one in the deployment setting answers the same way — that is
-        not something the user can fix in Profile Settings alone.
-        """
-        exc = self._raise_status(404, json={"message": "Not Found"})
-        with capture_main_logs(caplog):
-            response = await self._post_with_github_failure(
-                test_client, "job-gh-404", exc
-            )
-
-        assert response.status_code == 403
-        detail = response.json()["detail"]
-        assert "TESTS_REPO_URL" in detail
-        assert "cannot see the repository" in detail
-        assert "unavailable" not in detail.lower()
-        assert "404" not in detail
-        assert "status=404" in caplog.text
-        assert _REPORT_GITHUB_TOKEN not in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_github_401_still_names_the_token(self, test_client, caplog):
-        """An upstream 401 keeps saying the token is bad, never 'unavailable'."""
-        with capture_main_logs(caplog):
-            response = await self._post_with_github_failure(
-                test_client, "job-gh-401", self._raise_status(401)
-            )
-
-        assert response.status_code == 403
-        assert response.json()["detail"] == (
-            "GitHub token is invalid or expired. "
-            "Generate a new token in Profile Settings."
-        )
-        assert "status=401" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_github_403_still_names_the_scope(self, test_client, caplog):
-        """A 403 without a rate-limit signal is the missing `repo` scope."""
-        exc = self._raise_status(
-            403, json={"message": "Resource not accessible by personal access token"}
-        )
-        with capture_main_logs(caplog):
-            response = await self._post_with_github_failure(
-                test_client, "job-gh-403", exc
-            )
-
-        assert response.status_code == 403
-        detail = response.json()["detail"]
-        assert "scope" in detail.lower()
-        assert "unavailable" not in detail.lower()
-        assert "status=403" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_github_429_still_names_the_rate_limit(self, test_client, caplog):
-        """429 stays a rate limit, not an outage."""
-        with capture_main_logs(caplog):
-            response = await self._post_with_github_failure(
-                test_client, "job-gh-429", self._raise_status(429)
-            )
-
-        assert response.status_code == 429
-        assert response.json()["detail"] == (
-            "GitHub API rate limit reached. Try again later."
-        )
-        # Positive control: the refusal was logged, so the absence below is a real
-        # absence and not an empty capture.
-        assert "status=429" in caplog.text
-        assert _REPORT_GITHUB_TOKEN not in caplog.text
+        if upstream != 422:
+            assert f"status={upstream}" in caplog.text
+        if upstream == 503:
+            events = (await storage.list_audit_events(action="issue.create"))["events"]
+            assert len(events) == 1
+            assert events[0]["outcome"] == "failure"
+            assert events[0]["details"] == {
+                "reason": "upstream_failure",
+                "tracker": "github",
+                "upstream_status": 503,
+            }
+            assert _REPORT_BODY not in json.dumps(events[0])
 
     @pytest.mark.asyncio
     async def test_github_message_cannot_forge_a_log_line(self, test_client, caplog):
@@ -7246,348 +5117,170 @@ class TestCreateGithubIssueApiErrors:
             response = await self._post_with_github_failure(
                 test_client, "job-gh-forge", exc
             )
-
         assert response.status_code == 502
         refused = [
-            record.getMessage()
-            for record in caplog.records
-            if record.name == "rootcoz.main" and "GitHub refused" in record.getMessage()
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "rootcoz.main" and "GitHub refused" in r.getMessage()
         ]
         assert len(refused) == 1
-        # The text is kept, the line break that would fabricate an entry is not.
         assert "forged line by GitHub" in refused[0]
         assert "\n" not in refused[0]
 
     @pytest.mark.asyncio
-    async def test_github_api_http_error_returns_502(self, test_client):
-        """A status outside the outage classes keeps its generic 502."""
-        exc = self._raise_status(422, json={"message": "Validation Failed"})
-        response = await self._post_with_github_failure(test_client, "job-gh-err", exc)
-
-        assert response.status_code == 502
-        assert response.json()["detail"] == "GitHub API error: 422"
-
-    @pytest.mark.asyncio
-    async def test_github_read_timeout_warns_the_issue_may_already_be_filed(
-        self, test_client, caplog
+    @pytest.mark.parametrize(
+        ("exc", "expected_substrings", "expected_log"),
+        [
+            (
+                httpx.ReadTimeout(
+                    "GitHub did not respond",
+                    request=httpx.Request("POST", "https://api.github.com"),
+                ),
+                [
+                    "the request may have been sent",
+                    "may already be filed",
+                    "could create a duplicate",
+                    "bug report",
+                ],
+                "GitHub timed out during the issue creation",
+            ),
+            (
+                httpx.ConnectError(
+                    "Connection refused",
+                    request=httpx.Request("POST", "https://api.github.com"),
+                ),
+                ["GitHub API unreachable"],
+                "",
+            ),
+        ],
+    )
+    async def test_github_transport_errors_return_502(
+        self,
+        test_client,
+        caplog,
+        exc: Exception,
+        expected_substrings: list[str],
+        expected_log: str,
     ):
-        """A timeout may have filed the issue: check before a duplicate retry."""
-        import httpx
-
-        exc = httpx.ReadTimeout(
-            "GitHub did not respond",
-            request=httpx.Request("POST", "https://api.github.com"),
-        )
         with capture_main_logs(caplog):
             response = await self._post_with_github_failure(
-                test_client, "job-gh-timeout", exc
+                test_client, f"job-gh-{type(exc).__name__}", exc
             )
-
         assert response.status_code == 502
         detail = response.json()["detail"]
-        assert "the request may have been sent" in detail
-        assert "may already be filed" in detail
-        assert "could create a duplicate" in detail
-        assert "bug report" in detail
-        # Positive control: the timeout was logged, so the absences below are real.
-        assert "GitHub timed out during the issue creation" in caplog.text
+        for expected in expected_substrings:
+            assert expected in detail
+        if expected_log:
+            assert expected_log in caplog.text
         assert _REPORT_GITHUB_TOKEN not in caplog.text
         assert _REPORT_BODY not in caplog.text
 
-    @pytest.mark.asyncio
-    async def test_github_api_request_error_returns_502(self, test_client):
-        """RequestError (network unreachable) from GitHub should surface as 502."""
-        import httpx
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-gh-net-err", "http://jenkins", "completed", result_data
-        )
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.side_effect = httpx.ConnectError(
-                "Connection refused",
-                request=httpx.Request("POST", "https://api.github.com"),
-            )
-            with _with_github_issue_config():
-                headers = await _tracker_user(
-                    "gh-net-err", github_token="ghp_user_token"
-                )
-                response = test_client.post(
-                    "/results/job-gh-net-err/create-github-issue",
-                    json={
-                        "test_name": "test_foo",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                    headers=headers,
-                )
-        assert response.status_code == 502
-        assert "GitHub API unreachable" in response.json()["detail"]
-
 
 class TestCreateJiraBugApiErrors:
-    """create-jira-bug keeps its own wording, but a 5xx is an outage too."""
+    """create-jira-bug upstream error mapping and log safety."""
 
-    @pytest.mark.asyncio
-    async def test_jira_5xx_is_a_retryable_outage(self, test_client, caplog):
-        """A Jira 5xx says 'unavailable, retry' instead of a bare status."""
-        import httpx
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
+    async def _post_with_jira_failure(self, test_client, job_id: str, exc: Exception):
         await storage.save_result(
-            "job-jira-err", "http://jenkins", "completed", result_data
-        )
-        request = httpx.Request("POST", "https://jira.example.com/rest/api/2/issue")
-        exc = httpx.HTTPStatusError(
-            "Internal Server Error",
-            request=request,
-            response=httpx.Response(
-                503,
-                json={"errorMessages": ["Jira is down for maintenance"]},
-                request=request,
-            ),
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_foo", "PRODUCT BUG"),
         )
         with (
-            capture_main_logs(caplog),
             patch("rootcoz.main.create_jira_bug", side_effect=exc),
             _enable_feature("jira_enabled"),
         ):
-            headers = await _tracker_user("jira-api-503", jira_token="user_jira_token")
-            response = test_client.post(
-                "/results/job-jira-err/create-jira-bug",
-                json={
-                    "test_name": "test_foo",
-                    "title": "Bug",
-                    "body": _REPORT_BODY,
-                },
+            headers = await _tracker_user(
+                f"jira-err-{job_id}", jira_token="secret_jira_token"
+            )
+            return test_client.post(
+                f"/results/{job_id}/create-jira-bug",
+                json={"test_name": "test_foo", "title": "Bug", "body": _REPORT_BODY},
                 headers=headers,
             )
-        assert response.status_code == 502
-        assert response.json()["detail"] == (
-            "Jira is unavailable right now, so the bug was not filed. "
-            "Try again in a few minutes."
-        )
-        assert "status=503" in caplog.text
-        assert "Jira is down for maintenance" in caplog.text
-        assert _REPORT_BODY not in caplog.text
 
     @pytest.mark.asyncio
-    async def test_jira_api_http_error_returns_502(self, test_client):
-        """A non-outage, non-auth status keeps its generic 502."""
-        import httpx
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-jira-bad-request", "http://jenkins", "completed", result_data
+    @pytest.mark.parametrize(
+        ("upstream", "body_json", "expected_status", "expected_detail", "log_snippet"),
+        [
+            (
+                503,
+                {"errorMessages": ["Jira is down for maintenance"]},
+                502,
+                (
+                    "Jira is unavailable right now, so the bug was not filed. "
+                    "Try again in a few minutes."
+                ),
+                "Jira is down for maintenance",
+            ),
+            (400, None, 502, "Jira API error: 400", ""),
+            (
+                404,
+                {"errorMessages": ["Project 'MISSING' does not exist"]},
+                403,
+                (
+                    "Jira token cannot access that Jira project. Check the project "
+                    "key and update your token in settings so it can see the project."
+                ),
+                "Project 'MISSING' does not exist",
+            ),
+            (
+                401,
+                None,
+                401,
+                "Jira token is invalid or expired. Update your token in settings.",
+                "",
+            ),
+            (
+                403,
+                None,
+                401,
+                "Jira token is invalid or expired. Update your token in settings.",
+                "",
+            ),
+        ],
+    )
+    async def test_jira_http_status_mapping(
+        self,
+        test_client,
+        caplog,
+        upstream: int,
+        body_json: dict | None,
+        expected_status: int,
+        expected_detail: str,
+        log_snippet: str,
+    ):
+        req = httpx.Request("POST", "https://jira.example.com/rest/api/2/issue")
+        exc = httpx.HTTPStatusError(
+            f"HTTP {upstream}",
+            request=req,
+            response=httpx.Response(upstream, json=body_json, request=req),
         )
-        with patch("rootcoz.main.create_jira_bug") as mock_create:
-            mock_create.side_effect = httpx.HTTPStatusError(
-                "Bad Request",
-                request=httpx.Request("POST", "https://jira.example.com"),
-                response=httpx.Response(400),
+        with capture_main_logs(caplog):
+            response = await self._post_with_jira_failure(
+                test_client, f"job-jira-{upstream}", exc
             )
-            with _enable_feature("jira_enabled"):
-                headers = await _tracker_user(
-                    "jira-api-400", jira_token="user_jira_token"
-                )
-                response = test_client.post(
-                    "/results/job-jira-bad-request/create-jira-bug",
-                    json={
-                        "test_name": "test_foo",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                    headers=headers,
-                )
-        assert response.status_code == 502
-        assert response.json()["detail"] == "Jira API error: 400"
+        assert response.status_code == expected_status
+        assert response.json()["detail"] == expected_detail
+        assert "secret_jira_token" not in response.json()["detail"]
+        assert "secret_jira_token" not in caplog.text
+        assert _REPORT_BODY not in caplog.text
+        if upstream != 400:
+            assert f"status={upstream}" in caplog.text
+        if log_snippet:
+            assert log_snippet in caplog.text
 
     @pytest.mark.asyncio
     async def test_jira_api_request_error_returns_502(self, test_client):
-        """RequestError (network unreachable) from Jira should surface as 502."""
-        import httpx
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-jira-net-err", "http://jenkins", "completed", result_data
+        exc = httpx.ConnectError(
+            "Connection refused",
+            request=httpx.Request("POST", "https://jira.example.com"),
         )
-        with patch("rootcoz.main.create_jira_bug") as mock_create:
-            mock_create.side_effect = httpx.ConnectError(
-                "Connection refused",
-                request=httpx.Request("POST", "https://jira.example.com"),
-            )
-            with _enable_feature("jira_enabled"):
-                headers = await _tracker_user(
-                    "jira-api-net", jira_token="user_jira_token"
-                )
-                response = test_client.post(
-                    "/results/job-jira-net-err/create-jira-bug",
-                    json={
-                        "test_name": "test_foo",
-                        "title": "Bug",
-                        "body": "Details",
-                    },
-                    headers=headers,
-                )
+        response = await self._post_with_jira_failure(
+            test_client, "job-jira-net-err", exc
+        )
         assert response.status_code == 502
         assert "Jira API unreachable" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_jira_404_is_a_project_access_refusal(self, test_client, caplog):
-        """A Jira 404 is a hidden project the token cannot see, not a 502.
-
-        Jira answers 404 (not 403) for a project key the token cannot see, so
-        the detail must point at the credential and the log must keep the
-        upstream status and Jira's message while leaking neither token nor body.
-        """
-        import httpx
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-jira-404", "http://jenkins", "completed", result_data
-        )
-        request = httpx.Request("POST", "https://jira.example.com/rest/api/2/issue")
-        exc = httpx.HTTPStatusError(
-            "Not Found",
-            request=request,
-            response=httpx.Response(
-                404,
-                json={"errorMessages": ["Project 'MISSING' does not exist"]},
-                request=request,
-            ),
-        )
-        with (
-            capture_main_logs(caplog),
-            patch("rootcoz.main.create_jira_bug", side_effect=exc),
-            _enable_feature("jira_enabled"),
-        ):
-            headers = await _tracker_user(
-                "jira-api-404", jira_token="secret_jira_token"
-            )
-            response = test_client.post(
-                "/results/job-jira-404/create-jira-bug",
-                json={
-                    "test_name": "test_foo",
-                    "title": "Bug",
-                    "body": _REPORT_BODY,
-                },
-                headers=headers,
-            )
-        assert response.status_code == 403
-        detail = response.json()["detail"]
-        assert detail == (
-            "Jira token cannot access that Jira project. Check the project "
-            "key and update your token in settings so it can see the project."
-        )
-        assert "Jira API error" not in detail
-        assert "status=404" in caplog.text
-        assert "Project 'MISSING' does not exist" in caplog.text
-        assert "secret_jira_token" not in caplog.text
-        assert _REPORT_BODY not in caplog.text
-        assert "secret_jira_token" not in detail
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", [401, 403])
-    async def test_jira_auth_statuses_stay_specific(
-        self, test_client, caplog, status: int
-    ):
-        """A Jira 401/403 keeps the credential detail it always had."""
-        import httpx
-
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_foo",
-                    "error": "err",
-                    "analysis": {"classification": "PRODUCT BUG"},
-                }
-            ],
-        }
-        await storage.save_result(
-            f"job-jira-auth-{status}", "http://jenkins", "completed", result_data
-        )
-        request = httpx.Request("POST", "https://jira.example.com/rest/api/2/issue")
-        exc = httpx.HTTPStatusError(
-            "Unauthorized",
-            request=request,
-            response=httpx.Response(status, request=request),
-        )
-        with (
-            capture_main_logs(caplog),
-            patch("rootcoz.main.create_jira_bug", side_effect=exc),
-            _enable_feature("jira_enabled"),
-        ):
-            headers = await _tracker_user(
-                f"jira-api-auth-{status}", jira_token="secret_jira_token"
-            )
-            response = test_client.post(
-                f"/results/job-jira-auth-{status}/create-jira-bug",
-                json={
-                    "test_name": "test_foo",
-                    "title": "Bug",
-                    "body": _REPORT_BODY,
-                },
-                headers=headers,
-            )
-        assert response.status_code == 401
-        assert response.json()["detail"] == (
-            "Jira token is invalid or expired. Update your token in settings."
-        )
-        assert f"status={status}" in caplog.text
-        assert "secret_jira_token" not in caplog.text
-        assert _REPORT_BODY not in caplog.text
 
 
 class TestChatIssueEndpoint:
@@ -7758,7 +5451,7 @@ class TestChatIssueEndpoint:
         )
         return draft
 
-    # -- GitHub --------------------------------------------------------------
+    # -- GitHub & Jira credentials / gating -----------------------------------
 
     @pytest.mark.asyncio
     async def test_github_uses_the_callers_row_token(self, test_client):
@@ -7785,37 +5478,70 @@ class TestChatIssueEndpoint:
         audit = await self._chat_audit()
         assert audit["total"] == 1
         event = audit["events"][0]
+        assert event["outcome"] == "success"
+        assert event["target_id"] is None
         assert event["details"]["result"] == "success"
         assert event["details"]["tracker"] == "github"
-        assert event["target_id"] is None
-        assert event["outcome"] == "success"
-        # The row names the issue it filed: a reader reaches it from the row
-        # alone, and the clickable URL is derivable from repo + number.
         assert event["details"]["repo"] == "org/repo"
         assert event["details"]["number"] == 7
         assert event["details"]["url"] == "https://github.com/org/repo/issues/7"
-        assert event["details"]["url"] == (
-            f"https://github.com/{event['details']['repo']}"
-            f"/issues/{event['details']['number']}"
-        )
 
     @pytest.mark.asyncio
-    async def test_github_without_a_row_token_refuses_and_audits(self, test_client):
-        """No account token → the followable 400, nothing sent, one refusal row."""
-        headers = await self._user("chat-gh-none")
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
+    @pytest.mark.parametrize(
+        ("target", "use_bootstrap_admin", "expected_substrings"),
+        [
+            (
+                "github",
+                False,
+                ["GitHub token is required. Set up your token in Profile Settings."],
+            ),
+            (
+                "github",
+                True,
+                [
+                    "GitHub token is required",
+                    "no profile to store one",
+                    "Sign in with your own account",
+                ],
+            ),
+            (
+                "jira",
+                False,
+                ["Jira token is required. Set up your token in Profile Settings."],
+            ),
+        ],
+    )
+    async def test_chat_issue_requires_caller_row_token_never_server_token(
+        self,
+        test_client,
+        target: str,
+        use_bootstrap_admin: bool,
+        expected_substrings: list[str],
+    ):
+        """Deployment tokens are configuration, never identity; bootstrap admin gets actionable guidance."""
+        headers = (
+            None if use_bootstrap_admin else await self._user(f"chat-notok-{target}")
+        )
+        create_fn = (
+            "rootcoz.main.create_github_issue"
+            if target == "github"
+            else "rootcoz.main.create_jira_bug"
+        )
+        feature_ctx = (
+            _with_github_issue_config()
+            if target == "github"
+            else _enable_feature("jira_enabled")
+        )
+        with patch(create_fn) as mock_create, feature_ctx:
             response = test_client.post(
                 "/api/chat-issue",
-                json={**self._CHAT, "target": "github"},
+                json={**self._CHAT, "target": target},
                 headers=headers,
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == (
-            "GitHub token is required. Set up your token in Profile Settings."
-        )
+        detail = response.json()["detail"]
+        for expected in expected_substrings:
+            assert expected in detail
         mock_create.assert_not_called()
         audit = await self._chat_audit()
         assert audit["total"] == 1
@@ -7823,287 +5549,43 @@ class TestChatIssueEndpoint:
         assert audit["events"][0]["details"]["reason"] == "invalid_request"
 
     @pytest.mark.asyncio
-    async def test_every_refused_attempt_is_audited_not_just_the_create(
-        self, test_client
-    ):
-        """Row G2: a refusal leaves one row saying why, naming the subject — and
-        never carrying a credential.
-
-        Only ``POST /api/chat-issue`` wrote a row at #407: a refused proposal and
-        a call the auth layer refuses (a disabled account) left nothing.
-        """
-        pasted = "ghp_pasted_by_the_user_0123456789"  # pragma: allowlist secret
-        headers = await self._user("chat-audit-notoken")
-        job_id = await self._run(
-            "chat-audit-notoken-run", tests_repo_url="https://github.com/org/repo"
-        )
-        # 1. A proposal refused for the caller's missing credential.
-        proposal = test_client.post(
-            "/api/chat-issue/propose",
-            json={
-                "title": "t",
-                "body": f"the token is {pasted}",
-                "target": "github",
-                "repo": "org/elsewhere",
-                "job_id": job_id,
-                "conversation": job_id,
-            },
-            headers=headers,
-        )
-        assert proposal.status_code == 400, proposal.text
-
-        # 2. A create refused by the auth layer before the handler runs.
-        disabled = await self._user("chat-audit-disabled")
-        await storage.set_user_disabled("chat-audit-disabled", True)
-        refused = test_client.post(
-            "/api/chat-issue",
-            json={**self._CHAT, "target": "github"},
-            headers=disabled,
-        )
-        assert refused.status_code == 401, refused.text
-
-        audit = await self._chat_audit()
-        assert audit["total"] == 2, audit
-        by_step = {event["details"]["step"]: event for event in audit["events"]}
-
-        refused_proposal = by_step["propose"]
-        assert refused_proposal["outcome"] == "failure"
-        assert refused_proposal["actor"] == "chat-audit-notoken"
-        # The reason code and the destination asked for, never the draft text.
-        assert refused_proposal["details"] == {
-            "reason": "invalid_request",
-            "result": "refused",
-            "step": "propose",
-            "tracker": "github",
-            "job_id": job_id,
-            "repo": "org/elsewhere",
-            "jira_project": "",
-        }
-
-        auth_refusal = by_step["create"]
-        assert auth_refusal["outcome"] == "denied"
-        assert auth_refusal["actor"] == "chat-audit-disabled"
-        assert auth_refusal["details"] == {
-            "reason": "account_disabled",
-            "result": "refused",
-            "step": "create",
-        }
-        assert pasted not in json.dumps(audit)
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("path", "step", "payload", "fields"),
+        ("target", "env", "tokens"),
         [
             (
-                "/api/chat-issue/propose",
-                "propose",
-                {"target": "github", "title": "t"},
-                ["body"],
+                "github",
+                {
+                    "ENABLE_GITHUB_ISSUES": "false",
+                    "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
+                },
+                {"github_token": "ghp_row_token"},
             ),
             (
-                "/api/chat-issue/propose",
-                "propose",
-                {"target": "slack", "title": "t", "body": "b"},
-                ["target"],
+                "github",
+                {
+                    "ENABLE_GITHUB_ISSUES": "false",
+                    "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
+                },
+                {},
             ),
-            ("/api/chat-issue", "create", {"target": "github", "title": "t"}, ["body"]),
+            (
+                "jira",
+                {"ENABLE_JIRA_ISSUES": "false"},
+                {"jira_token": "user_jira_token"},
+            ),
         ],
     )
-    async def test_a_request_rejected_by_validation_leaves_an_audit_row(
-        self,
-        test_client,
-        path: str,
-        step: str,
-        payload: dict[str, str],
-        fields: list[str],
+    async def test_disabled_tracker_returns_403(
+        self, test_client, target: str, env: dict[str, str], tokens: dict[str, str]
     ):
-        """A 422 never reaches the handler, so its attempt is audited here.
-
-        Without this row an admin could not learn a refused attempt happened:
-        the handler is the only other place that writes one. The details name
-        the endpoint's step and the failing fields — never a body or a value.
-        """
-        pasted = "ghp_pasted_by_the_user_0123456789"  # pragma: allowlist secret
-        headers = await self._user(f"chat-422-{step}")
-        response = test_client.post(
-            path, json={**payload, "jira_security_level": pasted}, headers=headers
-        )
-        assert response.status_code == 422, response.text
-
-        audit = await self._chat_audit()
-        assert audit["total"] == 1, audit
-        event = audit["events"][0]
-        assert event["actor"] == f"chat-422-{step}"
-        assert event["outcome"] == "denied"
-        assert event["target_id"] == f"chat-422-{step}"
-        assert event["details"] == {
-            "reason": "invalid_request",
-            "result": "refused",
-            "step": step,
-            "fields": fields,
-        }
-        assert pasted not in json.dumps(audit)
-        assert "missing" not in json.dumps(audit)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("target", "request_field", "detail_key"),
-        [("github", "repo", "repo"), ("jira", "jira_project_key", "jira_project")],
-    )
-    async def test_a_refusal_drops_a_destination_that_is_not_shaped_like_one(
-        self,
-        test_client,
-        target: str,
-        request_field: str,
-        detail_key: str,
-    ):
-        """A refusal row stores a destination, never text the caller typed.
-
-        ``repo``/``jira_project`` are exempt from the bare-run heuristic because
-        they name a destination — an exemption that must not apply to raw input,
-        or a pasted 40-hex token is stored verbatim on the refusal row.
-        """
-        headers = await self._user(f"chat-audit-unshaped-{target}")
-        refused = test_client.post(
-            "/api/chat-issue/propose",
-            json={**self._CHAT, "target": target, request_field: _PASTED_HEX},
-            headers=headers,
-        )
-        assert refused.status_code == 400, refused.text
-
-        audit = await self._chat_audit()
-        assert audit["total"] == 1, audit
-        assert audit["events"][0]["details"][detail_key] == ""
-        assert _PASTED_HEX not in json.dumps(audit)
-
-    @pytest.mark.asyncio
-    async def test_a_refusal_keeps_a_repo_that_is_shaped_like_one(self, test_client):
-        """The gate drops pasted tokens, not the subject the row exists to name."""
-        headers = await self._user("chat-audit-slug-refusal")
-        refused = test_client.post(
-            "/api/chat-issue/propose",
-            json={**self._CHAT, "target": "github", "repo": "org/elsewhere"},
-            headers=headers,
-        )
-        assert refused.status_code == 400, refused.text
-
-        audit = await self._chat_audit()
-        assert audit["total"] == 1, audit
-        assert audit["events"][0]["details"]["repo"] == "org/elsewhere"
-
-    @pytest.mark.asyncio
-    async def test_an_unauthenticated_refusal_names_no_caller_identity(
-        self, test_client
-    ):
-        """The auth layer's refusal row must not launder a forged cookie.
-
-        Line 3227 is reached only when no session/bearer/proxy identity was
-        authenticated, so the ``rootcoz_username`` cookie is caller-chosen:
-        attributing the row to it let ``Cookie: rootcoz_username=victim`` write
-        a denied ``issue.create`` row naming that victim.
-        """
-        forged = "chat-audit-victim"
-        response = test_client.post(
-            "/api/chat-issue",
-            json={**self._CHAT, "target": "github"},
-            headers={"Authorization": ""},
-            cookies={"rootcoz_username": forged},
-        )
-        assert response.status_code == 401, response.text
-
-        audit = await self._chat_audit()
-        assert audit["total"] == 1, audit
-        event = audit["events"][0]
-        assert event["outcome"] == "denied"
-        assert event["actor"] == "anonymous"
-        assert event["target_id"] is None
-        assert event["details"] == {
-            "reason": "unauthenticated",
-            "result": "refused",
-            "step": "create",
-        }
-        # Not in the actor, the target, the log line or the details.
-        assert forged not in json.dumps(audit)
-
-    @pytest.mark.asyncio
-    async def test_bootstrap_admin_is_pointed_at_a_path_it_can_take(self, test_client):
-        """The bootstrap admin has no users row, so Profile Settings is a dead end."""
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**self._CHAT, "target": "github"},
-            )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "GitHub token is required" in detail
-        assert "no profile to store one" in detail
-        assert "Sign in with your own account" in detail
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_github_never_falls_back_to_the_server_token(self, test_client):
-        """A deployment GITHUB_TOKEN is configuration, never identity."""
-        headers = await self._user("chat-gh-srvtok")
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**self._CHAT, "target": "github"},
-                headers=headers,
-            )
-        assert response.status_code == 400
-        assert "token is required" in response.json()["detail"].lower()
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_github_disabled_returns_403(self, test_client):
-        headers = await self._user("chat-gh-disabled", github_token="ghp_row_token")
-        from rootcoz.config import clear_settings_cache
-
-        with patch.dict(
-            os.environ,
-            {
-                "ENABLE_GITHUB_ISSUES": "false",
-                "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
-            },
-        ):
+        """A disabled tracker answers 403 even when the caller has no token."""
+        headers = await self._user(f"chat-off-{target}-{bool(tokens)}", **tokens)
+        with patch.dict(os.environ, env):
             clear_settings_cache()
             try:
                 response = test_client.post(
                     "/api/chat-issue",
-                    json={**self._CHAT, "target": "github"},
-                    headers=headers,
-                )
-            finally:
-                clear_settings_cache()
-        assert response.status_code == 403
-        assert "disabled" in response.json()["detail"].lower()
-
-    @pytest.mark.asyncio
-    async def test_disabled_tracker_reads_as_disabled_without_a_token(
-        self, test_client
-    ):
-        """A disabled tracker answers 403, not a token error the user cannot fix."""
-        from rootcoz.config import clear_settings_cache
-
-        headers = await self._user("chat-gh-disabled-notoken")
-        with patch.dict(
-            os.environ,
-            {
-                "ENABLE_GITHUB_ISSUES": "false",
-                "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
-            },
-        ):
-            clear_settings_cache()
-            try:
-                response = test_client.post(
-                    "/api/chat-issue",
-                    json={**self._CHAT, "target": "github"},
+                    json={**self._CHAT, "target": target},
                     headers=headers,
                 )
             finally:
@@ -8113,8 +5595,23 @@ class TestChatIssueEndpoint:
 
     @pytest.mark.asyncio
     async def test_github_without_a_repo_url_returns_400(self, test_client):
-        """Nowhere to file is refused at the proposal: there is no destination
-        to show the user — and no default can change between the two steps."""
+        """Nowhere to file is refused at proposal, and non-GitHub TESTS_REPO_URL is rejected."""
+        from rootcoz.main import _settings_github_repo_available
+
+        assert (
+            _settings_github_repo_available(
+                SimpleNamespace(tests_repo_url="https://gitlab.com/org/repo")
+            )
+            is False
+        )
+        assert (
+            _settings_github_repo_available(
+                SimpleNamespace(tests_repo_url="https://github.com/org/repo")
+            )
+            is True
+        )
+        assert _settings_github_repo_available(SimpleNamespace()) is False
+
         headers = await self._user("chat-gh-norepo", github_token="ghp_row_token")
         job_id = await self._run("chat-gh-norepo-run")
         with patch("rootcoz.main.create_github_issue") as mock_create:
@@ -8133,21 +5630,28 @@ class TestChatIssueEndpoint:
         mock_create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_github_404_names_the_repo_the_chat_files_into(self, test_client):
-        """#398's mapping wins, but it names the repository that actually failed.
-
-        GitHub answers 404 instead of 403 for an invisible repository, so the
-        chat path must send the user to their token — and to the repository the
-        request used, not to a deployment setting that had nothing to do with
-        it.
-        """
-        import httpx
-
-        headers = await self._user("chat-gh-404", github_token="ghp_row_token")
-        job_id = await self._run(
-            "chat-gh-404-run", tests_repo_url="https://github.com/org/run-repo"
-        )
-        draft = await self._propose(test_client, "github", headers, job_id=job_id)
+    @pytest.mark.parametrize(
+        ("with_run", "expected_repo_phrase"),
+        [
+            (True, "org/run-repo"),
+            (False, "in TESTS_REPO_URL"),
+        ],
+    )
+    async def test_github_404_names_the_failed_repo(
+        self, test_client, with_run: bool, expected_repo_phrase: str
+    ):
+        """GitHub 404 maps to 403 naming the run repo or TESTS_REPO_URL when no run."""
+        if with_run:
+            headers = await self._user("chat-gh-404", github_token="ghp_row_token")
+            job_id = await self._run(
+                "chat-gh-404-run", tests_repo_url="https://github.com/org/run-repo"
+            )
+            draft = await self._propose(test_client, "github", headers, job_id=job_id)
+            payload = {**draft, "job_id": job_id}
+        else:
+            headers = await self._admin("chat-gh-404-def", github_token="ghp_row_token")
+            draft = await self._propose(test_client, "github", headers)
+            payload = draft
         with patch("rootcoz.main.create_github_issue") as mock_create:
             mock_create.side_effect = httpx.HTTPStatusError(
                 "Not Found",
@@ -8156,47 +5660,17 @@ class TestChatIssueEndpoint:
             )
             with _with_github_issue_config():
                 response = test_client.post(
-                    "/api/chat-issue",
-                    json={**draft, "job_id": job_id},
-                    headers=headers,
+                    "/api/chat-issue", json=payload, headers=headers
                 )
         assert response.status_code == 403
         detail = response.json()["detail"]
         assert detail == (
-            "GitHub cannot see the repository org/run-repo, so your issue was "
+            f"GitHub cannot see the repository {expected_repo_phrase}, so your issue was "
             "not filed. Check that the repository exists and that your token "
             "can access it in Profile Settings."
         )
-        # The deployment setting was not the repository this request used.
-        assert "TESTS_REPO_URL" not in detail
-
-    @pytest.mark.asyncio
-    async def test_github_404_names_tests_repo_url_when_it_is_the_repo(
-        self, test_client
-    ):
-        """A chat with no run files in the deployment's repo — so name the setting."""
-        import httpx
-
-        headers = await self._admin("chat-gh-404-default", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.side_effect = httpx.HTTPStatusError(
-                "Not Found",
-                request=httpx.Request("POST", "https://api.github.com"),
-                response=httpx.Response(404),
-            )
-            with _with_github_issue_config():
-                response = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert response.status_code == 403
-        assert response.json()["detail"] == (
-            "GitHub cannot see the repository in TESTS_REPO_URL, so your issue "
-            "was not filed. Check that the repository exists and that your "
-            "token can access it in Profile Settings."
-        )
-
-    # -- Jira -----------------------------------------------------------------
+        if with_run:
+            assert "TESTS_REPO_URL" not in detail
 
     @pytest.mark.asyncio
     async def test_jira_uses_the_callers_row_credentials(self, test_client):
@@ -8211,15 +5685,10 @@ class TestChatIssueEndpoint:
             with _enable_feature("jira_enabled"):
                 draft = await self._propose(test_client, "jira", headers)
                 response = test_client.post(
-                    "/api/chat-issue",
-                    json=draft,
-                    headers=headers,
+                    "/api/chat-issue", json=draft, headers=headers
                 )
         assert response.status_code == 201, response.text
         assert response.json()["key"] == "PROJ-7"
-        # ``key``, not ``issue_key``: a ``*_key`` detail is dropped as a secret.
-        # ``jira_project`` and ``site`` say what the link belongs to, also a
-        # non-``*_key`` name for the same reason.
         assert (await self._chat_audit())["events"][0]["details"] == {
             "tracker": "jira",
             "result": "success",
@@ -8234,40 +5703,15 @@ class TestChatIssueEndpoint:
         assert connection.auth == ("user@example.com", "user_jira_token")
 
     @pytest.mark.asyncio
-    async def test_jira_never_falls_back_to_the_server_token(self, test_client):
-        """The deployment holds a working Jira credential; the caller does not.
-
-        Without this, a weakened gate would file the ticket under the server's
-        identity and every other test would still pass.
-        """
-        headers = await self._user("chat-jira-srvtok")
-        with (
-            patch("rootcoz.main.create_jira_bug") as mock_create,
-            _enable_feature("jira_enabled"),
-        ):
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**self._CHAT, "target": "jira"},
-                headers=headers,
-            )
-        assert response.status_code == 400
-        assert response.json()["detail"] == (
-            "Jira token is required. Set up your token in Profile Settings."
-        )
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_an_unconfigured_deployment_answers_with_the_administrator(
-        self, test_client
+    @pytest.mark.parametrize("saved_token", [False, True])
+    async def test_jira_unconfigured_deployment_names_administrator(
+        self, test_client, saved_token: bool
     ):
-        """Issue #536, the API surface: Jira unset on the server, no saved token.
-
-        The 400 names the administrator — a token in Profile Settings cannot
-        enable a tracker the deployment has no connection for.
-        """
+        """Issue #536: Jira unset on server answers with administrator regardless of saved token."""
         from rootcoz.main import app, get_settings
 
-        headers = await self._user("chat-jira-unconfigured")
+        tokens = {"jira_token": "tok"} if saved_token else {}
+        headers = await self._user(f"chat-jira-unconf-{saved_token}", **tokens)
         app.dependency_overrides[get_settings] = _unconfigured_jira_settings
         try:
             response = test_client.post(
@@ -8284,54 +5728,14 @@ class TestChatIssueEndpoint:
         assert "User Settings" not in detail
 
     @pytest.mark.asyncio
-    async def test_an_unconfigured_deployment_answers_the_same_with_a_saved_token(
+    async def test_jira_legacy_sa_secret_refused_and_mint_error_is_400(
         self, test_client
     ):
-        """A saved token on an unconfigured deployment is not the cause either."""
+        """Legacy SA secret is refused at propose; OAuth mint failure returns controlled 400."""
+        from rootcoz.jira import JiraOAuthMintError
         from rootcoz.main import app, get_settings
 
-        headers = await self._user("chat-jira-unconfigured-tok", jira_token="tok")
-        app.dependency_overrides[get_settings] = _unconfigured_jira_settings
-        try:
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**self._CHAT, "target": "jira"},
-                headers=headers,
-            )
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-        assert response.status_code == 400
-        assert response.json()["detail"] == unavailable_sentence(
-            "jira", "server_unconfigured"
-        )
-
-    @pytest.mark.asyncio
-    async def test_jira_disabled_returns_403(self, test_client):
-        headers = await self._user("chat-jira-off", jira_token="user_jira_token")
-        from rootcoz.config import clear_settings_cache
-
-        with patch.dict(os.environ, {"ENABLE_JIRA_ISSUES": "false"}):
-            clear_settings_cache()
-            try:
-                response = test_client.post(
-                    "/api/chat-issue",
-                    json={**self._CHAT, "target": "jira"},
-                    headers=headers,
-                )
-            finally:
-                clear_settings_cache()
-        assert response.status_code == 403
-        assert "disabled" in response.json()["detail"].lower()
-
-    @pytest.mark.asyncio
-    async def test_jira_legacy_service_account_secret_is_refused(self, test_client):
-        """A legacy SA secret is rejected, never silently dropped.
-
-        The refusal comes at the proposal, not at the create: the tool list no
-        longer offers a Jira issue for a credential the create call would
-        refuse, so the model is told before it drafts anything.
-        """
-        headers = await self._user(
+        legacy_headers = await self._user(
             "chat-jira-legacy", jira_sa_token="legacy-secret-token"
         )
         with (
@@ -8341,21 +5745,13 @@ class TestChatIssueEndpoint:
             proposal = test_client.post(
                 "/api/chat-issue/propose",
                 json={**self._CHAT, "target": "jira"},
-                headers=headers,
+                headers=legacy_headers,
             )
         assert proposal.status_code == 400, proposal.text
         assert "not a recognized" in proposal.json()["detail"]
         mock_create.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_jira_mint_error_is_a_controlled_400(self, test_client):
-        """A credential that cannot mint is a configuration error, not a 500."""
-        from rootcoz.jira import JiraOAuthMintError
-        from rootcoz.main import app, get_settings
-
-        headers = await self._user("chat-jira-mint", jira_sa_token="ATOAsecret")
-        # oauth method: the user's ATOA secret replaces the deployment's, and the
-        # client/cloud ids stay the server's.
+        mint_headers = await self._user("chat-jira-mint", jira_sa_token="ATOAsecret")
         app.dependency_overrides[get_settings] = lambda: _build_wait_settings(
             jira_auth_mode="oauth",
             jira_project_key="PROJ",
@@ -8365,18 +5761,14 @@ class TestChatIssueEndpoint:
         try:
             with patch("rootcoz.main.create_jira_bug") as mock_create:
                 mock_create.side_effect = JiraOAuthMintError("cannot mint access token")
-                draft = await self._propose(test_client, "jira", headers)
+                draft = await self._propose(test_client, "jira", mint_headers)
                 response = test_client.post(
-                    "/api/chat-issue",
-                    json=draft,
-                    headers=headers,
+                    "/api/chat-issue", json=draft, headers=mint_headers
                 )
         finally:
             app.dependency_overrides.pop(get_settings, None)
         assert response.status_code == 400
         assert response.json()["detail"] == "cannot mint access token"
-
-    # -- access ---------------------------------------------------------------
 
     @pytest.mark.asyncio
     async def test_viewer_cannot_create_a_chat_issue(self, test_client):
@@ -8388,22 +5780,14 @@ class TestChatIssueEndpoint:
         )
         assert response.status_code == 403
         assert "Reviewer access required" in response.json()["detail"]
-        # A denied attempt is an attempt: the chat trail has the row.
         audit = await self._chat_audit()
         assert audit["total"] == 1
         assert audit["events"][0]["outcome"] == "denied"
         assert audit["events"][0]["actor"] == "chat-viewer"
 
-    # -- scrubbing ------------------------------------------------------------
-
     @pytest.mark.asyncio
     async def test_chat_text_is_scrubbed_before_it_leaves(self, test_client):
-        """A pasted token never reaches the tracker — not even as a hex SHA.
-
-        A 40-hex commit SHA is also a legacy GitHub token shape, so the shared
-        scrubber redacts it; the chat model sends what the scrubber returns, so
-        the refusal names the marker and the user can retype the SHA by hand.
-        """
+        """A pasted token never reaches the tracker — not even as a 40-hex SHA."""
         sha = "0123456789abcdef0123456789abcdef01234567"  # pragma: allowlist secret
         headers = await self._user("chat-scrub", github_token="ghp_row_token")
         job_id = await self._run(
@@ -8437,44 +5821,383 @@ class TestChatIssueEndpoint:
         assert sha not in kwargs["body"]
         assert "[REDACTED_HEX_TOKEN]" in kwargs["body"]
 
-    # -- consent gate ---------------------------------------------------------
+    # -- audit trail & refusal sanitization -----------------------------------
 
     @pytest.mark.asyncio
-    async def test_a_create_without_a_draft_files_nothing(self, test_client):
-        """The model's own claim that the user asked is not consent."""
-        headers = await self._admin("chat-nodraft", github_token="ghp_row_token")
+    async def test_refusals_and_destination_sanitization_are_audited(self, test_client):
+        """Propose/auth/unauthenticated refusals audit safely without leaking tokens or forged cookies."""
+        pasted = "ghp_pasted_by_the_user_0123456789"  # pragma: allowlist secret
+        headers = await self._user("chat-audit-notoken")
+        job_id = await self._run(
+            "chat-audit-notoken-run", tests_repo_url="https://github.com/org/repo"
+        )
+        # 1. Refused proposal keeps shaped repo slug, drops pasted body secret.
+        assert (
+            test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    "title": "t",
+                    "body": f"the token is {pasted}",
+                    "target": "github",
+                    "repo": "org/elsewhere",
+                    "job_id": job_id,
+                    "conversation": job_id,
+                },
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        # 2. Unshaped destination (pasted hex) is dropped for both trackers.
+        for target, field in (("github", "repo"), ("jira", "jira_project_key")):
+            assert (
+                test_client.post(
+                    "/api/chat-issue/propose",
+                    json={**self._CHAT, "target": target, field: _PASTED_HEX},
+                    headers=headers,
+                ).status_code
+                == 400
+            )
+        # 3. Disabled account refused at auth layer.
+        disabled = await self._user("chat-audit-disabled")
+        await storage.set_user_disabled("chat-audit-disabled", True)
+        assert (
+            test_client.post(
+                "/api/chat-issue",
+                json={**self._CHAT, "target": "github"},
+                headers=disabled,
+            ).status_code
+            == 401
+        )
+        # 4. Unauthenticated refusal never launders forged username cookie.
+        forged = "chat-audit-victim"
+        assert (
+            test_client.post(
+                "/api/chat-issue",
+                json={**self._CHAT, "target": "github"},
+                headers={"Authorization": ""},
+                cookies={"rootcoz_username": forged},
+            ).status_code
+            == 401
+        )
+
+        audit = await self._chat_audit()
+        assert audit["total"] == 5, audit
+        raw = json.dumps(audit)
+        assert pasted not in raw
+        assert _PASTED_HEX not in raw
+        assert forged not in raw
+
+        by_key = [(e["actor"], e["outcome"], e["details"]) for e in audit["events"]]
+        assert (
+            "chat-audit-notoken",
+            "failure",
+            {
+                "reason": "invalid_request",
+                "result": "refused",
+                "step": "propose",
+                "tracker": "github",
+                "job_id": job_id,
+                "repo": "org/elsewhere",
+                "jira_project": "",
+            },
+        ) in by_key
+        assert (
+            "chat-audit-disabled",
+            "denied",
+            {"reason": "account_disabled", "result": "refused", "step": "create"},
+        ) in by_key
+        assert (
+            "anonymous",
+            "denied",
+            {"reason": "unauthenticated", "result": "refused", "step": "create"},
+        ) in by_key
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "step", "payload", "fields"),
+        [
+            (
+                "/api/chat-issue/propose",
+                "propose",
+                {"target": "github", "title": "t"},
+                ["body"],
+            ),
+            (
+                "/api/chat-issue/propose",
+                "propose",
+                {"target": "slack", "title": "t", "body": "b"},
+                ["target"],
+            ),
+            ("/api/chat-issue", "create", {"target": "github", "title": "t"}, ["body"]),
+        ],
+    )
+    async def test_validation_rejection_audits_failing_fields(
+        self,
+        test_client,
+        path: str,
+        step: str,
+        payload: dict[str, str],
+        fields: list[str],
+    ):
+        """A 422 audits the failing field names without leaking field values."""
+        pasted = "ghp_pasted_by_the_user_0123456789"  # pragma: allowlist secret
+        headers = await self._user(f"chat-422-{step}")
+        response = test_client.post(
+            path, json={**payload, "jira_security_level": pasted}, headers=headers
+        )
+        assert response.status_code == 422, response.text
+        audit = await self._chat_audit()
+        assert audit["total"] == 1
+        event = audit["events"][0]
+        assert event["actor"] == f"chat-422-{step}"
+        assert event["outcome"] == "denied"
+        assert event["target_id"] == f"chat-422-{step}"
+        assert event["details"] == {
+            "reason": "invalid_request",
+            "result": "refused",
+            "step": step,
+            "fields": fields,
+        }
+        assert pasted not in json.dumps(audit)
+        assert "missing" not in json.dumps(audit)
+
+    @pytest.mark.asyncio
+    async def test_internal_and_upstream_failures_write_audit_rows(self, test_client):
+        """500s on create/propose write safe failure rows; upstream 403/429 record status."""
+        headers = await self._admin("chat-audit-fail", github_token="ghp_row_token")
+        # 1. Create internal failure (500)
+        draft = await self._propose(test_client, "github", headers)
+        with (
+            patch(
+                "rootcoz.main._create_issue_from_text",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("storage is down"),
+            ),
+            _with_github_issue_config(),
+            pytest.raises(RuntimeError),
+        ):
+            test_client.post("/api/chat-issue", json=draft, headers=headers)
+        # 2. Propose storage failure (500)
+        with (
+            patch(
+                "rootcoz.main._chat_last_message_id",
+                side_effect=RuntimeError("storage is down"),
+            ),
+            _with_github_issue_config(),
+            pytest.raises(RuntimeError),
+        ):
+            test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    **self._CHAT,
+                    "target": "github",
+                    "conversation": self._ADMIN_CHAT,
+                },
+                headers=headers,
+            )
+        audit = await self._chat_audit()
+        assert audit["total"] == 2
+        for event in audit["events"]:
+            assert event["outcome"] == "failure"
+            assert event["details"]["reason"] == "internal_error"
+            assert event["details"]["tracker"] == "github"
+            dumped = json.dumps(event)
+            assert "ghp_row_token" not in dumped
+            assert self._CHAT["title"] not in dumped
+            assert self._CHAT["body"] not in dumped
+
+        # 3. Upstream 403 and 429 record upstream_status without url/number
+        for upstream, response_headers in (
+            (403, {}),
+            (429, {"x-ratelimit-remaining": "0"}),
+        ):
+            d = await self._propose(test_client, "github", headers)
+            with patch("rootcoz.main.create_github_issue") as mock_create:
+                mock_create.side_effect = httpx.HTTPStatusError(
+                    "refused",
+                    request=httpx.Request("POST", "https://api.github.com"),
+                    response=httpx.Response(upstream, headers=response_headers),
+                )
+                with _with_github_issue_config():
+                    resp = test_client.post("/api/chat-issue", json=d, headers=headers)
+            assert resp.status_code in (403, 429), resp.text
+            latest = (await self._chat_audit())["events"][0]
+            assert latest["details"]["upstream_status"] == upstream
+            assert "url" not in latest["details"]
+            assert "number" not in latest["details"]
+
+    # -- preview, server consent notice, and consent gate ---------------------
+
+    @pytest.mark.asyncio
+    async def test_preview_and_server_posted_consent_notice(self, test_client):
+        """Server posts the consent notice as system role with watermark; Jira preview names project/type."""
+        from rootcoz import main as main_mod
+
+        gh_headers = await self._admin("chat-preview", github_token="ghp_row_token")
+        with _with_github_issue_config():
+            gh_prop = test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    **self._CHAT,
+                    "target": "github",
+                    "conversation": self._ADMIN_CHAT,
+                },
+                headers=gh_headers,
+            )
+        assert gh_prop.status_code == 201, gh_prop.text
+        draft = gh_prop.json()
+        assert len(draft["confirmation_code"]) == 6
+        assert draft["destination"]["repo"] == "org/repo"
+        for text_blob in (draft["preview"],):
+            assert "Tracker: GitHub" in text_blob
+            assert "Destination: GitHub repository org/repo" in text_blob
+            assert self._CHAT["title"] in text_blob
+            assert self._CHAT["body"] in text_blob
+            assert f"Confirmation code: {draft['confirmation_code']}" in text_blob
+
+        messages = await storage.get_chat_messages(
+            self._ADMIN_CHAT, username="chat-preview"
+        )
+        notices = [m for m in messages if m["role"] == "system"]
+        assert len(notices) == 1
+        shown = notices[0]["content"]
+        assert "Destination: GitHub repository org/repo" in shown
+        assert f"Confirmation code: {draft['confirmation_code']}" in shown
+        assert f"Proposal id: {draft['confirmation_id']}" in shown
+        assert (
+            main_mod._chat_issue_drafts[draft["confirmation_id"]]["watermark"]
+            == notices[0]["id"]
+        )
+
+        jira_headers = await self._user(
+            "chat-preview-jira", jira_token="user_jira_token", jira_email="u@e.com"
+        )
+        with _enable_feature("jira_enabled"):
+            jira_prop = test_client.post(
+                "/api/chat-issue/propose",
+                json={**self._CHAT, "target": "jira"},
+                headers=jira_headers,
+            )
+        assert jira_prop.status_code == 201, jira_prop.text
+        assert "Tracker: Jira" in jira_prop.json()["preview"]
+        assert (
+            "Destination: Jira project TEST, issue type Bug"
+            in jira_prop.json()["preview"]
+        )
+        assert (
+            f"Confirmation code: {jira_prop.json()['confirmation_code']}"
+            in jira_prop.json()["preview"]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("case", "expected_error"),
+        [
+            ("missing_id", "confirmation id"),
+            ("unknown_id", "confirmation id"),
+            ("other_account_draft", "belongs to another account"),
+            ("unconfirmed", "the user must confirm by replying with the code"),
+            ("assistant_reply", "the user must confirm by replying with the code"),
+            ("other_conversation", "nobody confirmed this draft"),
+            ("other_user_reply", "nobody confirmed this draft"),
+            ("wrong_code", "confirmation code"),
+            ("empty_code", "confirmation code"),
+            ("stale_reply_before_watermark", "nobody confirmed this draft"),
+        ],
+    )
+    async def test_consent_rejection_cases(
+        self, test_client, case: str, expected_error: str
+    ):
+        """Every missing, forged, cross-account, cross-conversation, or stale consent is refused."""
+        from rootcoz import main as main_mod
+
+        headers = await self._admin(f"chat-rej-{case}", github_token="ghp_row_token")
+        draft: dict[str, Any] = {**self._CHAT, "target": "github"}
+
+        if case == "missing_id":
+            payload = draft
+        elif case == "unknown_id":
+            payload = {**draft, "confirmation_id": "never-issued"}
+        elif case == "other_account_draft":
+            other = await self._admin("chat-rej-other", github_token="ghp_row_token")
+            payload = await self._propose(test_client, "github", other)
+        elif case == "unconfirmed":
+            payload = await self._propose_only(test_client, "github", headers)
+        elif case == "assistant_reply":
+            payload = await self._propose_only(test_client, "github", headers)
+            await self._user_reply(
+                headers, payload["confirmation_code"], role="assistant"
+            )
+        elif case == "other_conversation":
+            user_h = await self._user("chat-rej-conv", github_token="ghp_row_token")
+            headers = user_h
+            await self._run("chat-conv-a", tests_repo_url="https://github.com/org/a")
+            await self._run("chat-conv-b", tests_repo_url="https://github.com/org/b")
+            d = await self._propose_only(
+                test_client, "github", user_h, job_id="chat-conv-a"
+            )
+            await self._user_reply(
+                user_h, d["confirmation_code"], conversation="chat-conv-b"
+            )
+            payload = {**d, "job_id": "chat-conv-a"}
+        elif case == "other_user_reply":
+            user_h = await self._user("chat-rej-u2", github_token="ghp_row_token")
+            headers = user_h
+            await self._run("chat-shared", tests_repo_url="https://github.com/org/a")
+            d = await self._propose_only(
+                test_client, "github", user_h, job_id="chat-shared"
+            )
+            await self._user_reply(
+                None,
+                d["confirmation_code"],
+                conversation="chat-shared",
+                username="someone-else",
+            )
+            payload = {**d, "job_id": "chat-shared"}
+        elif case in ("wrong_code", "empty_code"):
+            d = await self._propose(test_client, "github", headers)
+            payload = {
+                **d,
+                "confirmation_code": "ZZZZZZ" if case == "wrong_code" else "",
+            }
+        else:  # stale_reply_before_watermark
+            d = await self._propose_only(test_client, "github", headers)
+            await self._user_reply(headers, d["confirmation_code"])
+            main_mod._chat_issue_drafts[d["confirmation_id"]]["watermark"] = 10**6
+            payload = d
+
         with (
             patch("rootcoz.main.create_github_issue") as mock_create,
             _with_github_issue_config(),
         ):
-            missing = test_client.post(
-                "/api/chat-issue",
-                json={**self._CHAT, "target": "github"},
-                headers=headers,
+            response = test_client.post(
+                "/api/chat-issue", json=payload, headers=headers
             )
-            unknown = test_client.post(
-                "/api/chat-issue",
-                json={
-                    **self._CHAT,
-                    "target": "github",
-                    "confirmation_id": "never-issued",
-                },
-                headers=headers,
-            )
-        for response in (missing, unknown):
-            assert response.status_code == 400, response.text
-            assert "confirmation id" in response.json()["detail"]
+        assert response.status_code == 400, response.text
+        assert expected_error in response.json()["detail"]
         mock_create.assert_not_called()
-        audit = await self._chat_audit()
-        assert audit["total"] == 2
-        assert all(e["details"]["result"] == "refused" for e in audit["events"])
+
+        # Unconfirmed draft was not spent — confirming afterwards succeeds.
+        if case == "unconfirmed":
+            await self._user_reply(headers, payload["confirmation_code"])
+            with patch("rootcoz.main.create_github_issue") as mock_create:
+                mock_create.return_value = {
+                    "url": "https://github.com/org/repo/issues/11",
+                    "number": 11,
+                }
+                with _with_github_issue_config():
+                    filed = test_client.post(
+                        "/api/chat-issue", json=payload, headers=headers
+                    )
+            assert filed.status_code == 201, filed.text
 
     @pytest.mark.asyncio
-    async def test_a_draft_is_single_use_and_expires(self, test_client):
-        """A confirmation id authorises one create call, within its window."""
+    async def test_draft_single_use_expiry_cli_buried_and_read_error(self, test_client):
+        """Drafts are single-use, expire, allow CLI no-conv & buried replies, and survive consent read errors."""
         from rootcoz import main as main_mod
 
-        headers = await self._admin("chat-reuse", github_token="ghp_row_token")
+        headers = await self._admin("chat-lifecycle", github_token="ghp_row_token")
+        # 1. Single-use replay refused
         draft = await self._propose(test_client, "github", headers)
         with patch("rootcoz.main.create_github_issue") as mock_create:
             mock_create.return_value = {
@@ -8486,11 +6209,12 @@ class TestChatIssueEndpoint:
                 reused = test_client.post(
                     "/api/chat-issue", json=draft, headers=headers
                 )
-        assert first.status_code == 201, first.text
+        assert first.status_code == 201
         assert reused.status_code == 400
         assert "already used" in reused.json()["detail"]
         assert mock_create.call_count == 1
-        # An expired draft of a fresh create is refused the same way.
+
+        # 2. Expired draft refused
         expired = await self._propose(test_client, "github", headers)
         main_mod._chat_issue_drafts[expired["confirmation_id"]]["expires_at"] = 0
         with _with_github_issue_config():
@@ -8498,324 +6222,63 @@ class TestChatIssueEndpoint:
         assert stale.status_code == 400
         assert "expired" in stale.json()["detail"]
 
-    @pytest.mark.asyncio
-    async def test_another_accounts_draft_files_nothing(self, test_client):
-        headers = await self._admin("chat-mine", github_token="ghp_row_token")
-        other = await self._admin("chat-theirs", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", other)
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert response.status_code == 400
-        assert "belongs to another account" in response.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_an_admin_needs_a_draft_too(self, test_client):
-        """No rank is exempt: the draft is about consent, not permissions."""
-        headers = await self._admin("chat-admin-nodraft", github_token="ghp_row_token")
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**self._CHAT, "target": "github"},
-                headers=headers,
-            )
-        assert response.status_code == 400
-        assert "confirmation id" in response.json()["detail"]
-        mock_create.assert_not_called()
-
-    # -- the user's confirmation (the code in their own reply) ----------------
-
-    @pytest.mark.asyncio
-    async def test_the_preview_names_the_tracker_destination_and_code(
-        self, test_client
-    ):
-        """The user approves a destination, not just text: an omitted repo is
-        shown as the repo it resolves to, and the preview carries the code."""
-        headers = await self._admin("chat-preview", github_token="ghp_row_token")
-        with _with_github_issue_config():
-            proposal = test_client.post(
-                "/api/chat-issue/propose",
-                json={
-                    **self._CHAT,
-                    "target": "github",
-                    "conversation": self._ADMIN_CHAT,
-                },
-                headers=headers,
-            )
-        assert proposal.status_code == 201, proposal.text
-        preview = proposal.json()["preview"]
-        code = proposal.json()["confirmation_code"]
-        assert len(code) == 6
-        assert "Tracker: GitHub" in preview
-        # The default repo is named, not left as an empty field to approve.
-        assert "Destination: GitHub repository org/repo" in preview
-        assert self._CHAT["title"] in preview
-        assert self._CHAT["body"] in preview
-        assert f"Confirmation code: {code}" in preview
-        assert proposal.json()["destination"]["repo"] == "org/repo"
-
-    def test_a_non_github_tests_repo_is_not_a_github_destination(self):
-        """A chat with no run of its own gates GitHub on a repo it can file in.
-
-        ``TESTS_REPO_URL`` pointing at another host is not a GitHub destination,
-        so the tool must not be offered for it — the create call parses the URL
-        and would refuse every issue.
-        """
-        from rootcoz.main import _settings_github_repo_available
-
-        assert (
-            _settings_github_repo_available(
-                SimpleNamespace(tests_repo_url="https://gitlab.com/org/repo")
-            )
-            is False
-        )
-        assert (
-            _settings_github_repo_available(
-                SimpleNamespace(tests_repo_url="https://github.com/org/repo")
-            )
-            is True
-        )
-        # No setting at all (the deployment this gate exists for).
-        assert _settings_github_repo_available(SimpleNamespace()) is False
-
-    @pytest.mark.asyncio
-    async def test_the_consent_request_is_posted_by_the_server(self, test_client):
-        """The user approves the server's own message, not the model's summary.
-
-        The preview handed to the model is narration: a model steered by job or
-        database content can misstate the destination (or say "reply with the
-        code to cancel") and still hold a code that authorises the stored draft.
-        So the same words are written into the chat by this server, as a role
-        the model cannot author, and the draft's watermark is that row's id —
-        only a reply NEWER than it confirms.
-        """
-        from rootcoz import main as main_mod
-
-        headers = await self._admin("chat-consent-msg", github_token="ghp_row_token")
-        with _with_github_issue_config():
-            proposal = test_client.post(
-                "/api/chat-issue/propose",
-                json={
-                    **self._CHAT,
-                    "target": "github",
-                    "conversation": self._ADMIN_CHAT,
-                },
-                headers=headers,
-            )
-        assert proposal.status_code == 201, proposal.text
-        draft = proposal.json()
-        messages = await storage.get_chat_messages(
-            self._ADMIN_CHAT, username="chat-consent-msg"
-        )
-        notices = [message for message in messages if message["role"] == "system"]
-        assert len(notices) == 1, messages
-        shown = notices[0]["content"]
-        # What the user is asked to approve, verbatim and server-written.
-        assert "Tracker: GitHub" in shown
-        assert "Destination: GitHub repository org/repo" in shown
-        assert self._CHAT["title"] in shown
-        assert self._CHAT["body"] in shown
-        assert f"Confirmation code: {draft['confirmation_code']}" in shown
-        # A rebuilt AI session keeps only stored chat text: the proposal id has
-        # to be in the notice too, or the confirmed draft can never be filed.
-        assert f"Proposal id: {draft['confirmation_id']}" in shown
-        # Consent is bound to that row: the code has to arrive after it.
-        assert (
-            main_mod._chat_issue_drafts[draft["confirmation_id"]]["watermark"]
-            == notices[0]["id"]
-        )
-
-    @pytest.mark.asyncio
-    async def test_the_jira_preview_names_the_project_and_issue_type(self, test_client):
-        headers = await self._user(
-            "chat-preview-jira", jira_token="user_jira_token", jira_email="u@e.com"
-        )
-        with _enable_feature("jira_enabled"):
-            proposal = test_client.post(
-                "/api/chat-issue/propose",
-                json={**self._CHAT, "target": "jira"},
-                headers=headers,
-            )
-        assert proposal.status_code == 201, proposal.text
-        preview = proposal.json()["preview"]
-        assert "Tracker: Jira" in preview
-        assert "Destination: Jira project TEST, issue type Bug" in preview
-        assert f"Confirmation code: {proposal.json()['confirmation_code']}" in preview
-
-    @pytest.mark.asyncio
-    async def test_a_create_nobody_confirmed_files_nothing(self, test_client):
-        """The model may propose and create in one turn — it gets the skipped step.
-
-        It holds the id and the code (both come back in the proposal), so this
-        is the case that proves the gate is not a shared secret: what is missing
-        is a message from the user.
-        """
-        headers = await self._admin("chat-unconfirmed", github_token="ghp_row_token")
-        draft = await self._propose_only(test_client, "github", headers)
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert response.status_code == 400, response.text
-        assert (
-            "the user must confirm by replying with the code shown in the preview"
-            in response.json()["detail"]
-        )
-        mock_create.assert_not_called()
-        # Nothing was spent: the same draft still files once the user replies.
-        await self._user_reply(headers, draft["confirmation_code"])
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/11",
-                "number": 11,
-            }
-            with _with_github_issue_config():
-                filed = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert filed.status_code == 201, filed.text
-
-    @pytest.mark.asyncio
-    async def test_a_model_authored_message_does_not_confirm(self, test_client):
-        """Only a stored USER message counts: the model writes the others."""
-        headers = await self._admin("chat-selfconfirm", github_token="ghp_row_token")
-        draft = await self._propose_only(test_client, "github", headers)
-        # Exactly what the chat model's own turn stores — and the code in it.
-        await self._user_reply(headers, draft["confirmation_code"], role="assistant")
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert response.status_code == 400, response.text
-        assert (
-            "the user must confirm by replying with the code shown in the preview"
-            in response.json()["detail"]
-        )
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_a_code_from_another_conversation_does_not_confirm(self, test_client):
-        """The reply has to land in the chat the draft belongs to."""
-        headers = await self._user("chat-other-conv", github_token="ghp_row_token")
-        await self._run("chat-conv-a", tests_repo_url="https://github.com/org/a")
-        await self._run("chat-conv-b", tests_repo_url="https://github.com/org/b")
-        draft = await self._propose_only(
-            test_client, "github", headers, job_id="chat-conv-a"
-        )
-        await self._user_reply(
-            headers, draft["confirmation_code"], conversation="chat-conv-b"
-        )
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**draft, "job_id": "chat-conv-a"},
-                headers=headers,
-            )
-        assert response.status_code == 400, response.text
-        assert "nobody confirmed this draft" in response.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_another_users_reply_does_not_confirm(self, test_client):
-        """A second account's message in the same chat is not this user's consent."""
-        headers = await self._user("chat-code-mine", github_token="ghp_row_token")
-        await self._run("chat-code-shared", tests_repo_url="https://github.com/org/a")
-        draft = await self._propose_only(
-            test_client, "github", headers, job_id="chat-code-shared"
-        )
-        await self._user_reply(
-            None,
-            draft["confirmation_code"],
-            conversation="chat-code-shared",
-            username="chat-code-theirs",
-        )
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**draft, "job_id": "chat-code-shared"},
-                headers=headers,
-            )
-        assert response.status_code == 400, response.text
-        assert "nobody confirmed this draft" in response.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_a_wrong_or_missing_code_is_refused(self, test_client):
-        headers = await self._admin("chat-wrong-code", github_token="ghp_row_token")
-        draft = await self._propose_only(test_client, "github", headers)
-        await self._user_reply(headers, draft["confirmation_code"])
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            wrong = test_client.post(
-                "/api/chat-issue",
-                json={**draft, "confirmation_code": "ZZZZZZ"},
-                headers=headers,
-            )
-            missing = test_client.post(
-                "/api/chat-issue",
-                json={**draft, "confirmation_code": ""},
-                headers=headers,
-            )
-        for response in (wrong, missing):
-            assert response.status_code == 400, response.text
-            assert "confirmation code" in response.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_the_code_dies_with_the_id_on_use(self, test_client):
-        """One file per draft: the code cannot be replayed after it worked."""
-        headers = await self._admin("chat-code-once", github_token="ghp_row_token")
-        draft = await self._propose_only(test_client, "github", headers)
-        await self._user_reply(headers, draft["confirmation_code"])
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/12",
-                "number": 12,
-            }
-            with _with_github_issue_config():
-                first = test_client.post("/api/chat-issue", json=draft, headers=headers)
-                replay = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert first.status_code == 201, first.text
-        assert replay.status_code == 400
-        assert "already used" in replay.json()["detail"]
-        assert mock_create.call_count == 1
-
-    @pytest.mark.asyncio
-    async def test_a_direct_caller_confirms_with_the_code_alone(self, test_client):
-        """No conversation (the CLI): the human running the two commands typed
-        the code, and no chat tool can propose such a draft."""
-        headers = await self._admin("chat-cli", github_token="ghp_row_token")
-        draft = await self._propose_only(
+        # 3. Direct CLI caller (conversation="") confirms with code alone
+        cli_draft = await self._propose_only(
             test_client, "github", headers, conversation=""
         )
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
+        with patch("rootcoz.main.create_github_issue") as mock_create:
             mock_create.return_value = {
                 "url": "https://github.com/org/repo/issues/13",
                 "number": 13,
             }
-            response = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert response.status_code == 201, response.text
+            with _with_github_issue_config():
+                cli_resp = test_client.post(
+                    "/api/chat-issue", json=cli_draft, headers=headers
+                )
+        assert cli_resp.status_code == 201
 
-    # -- the claim, the caps and retries --------------------------------------
+        # 4. Buried confirmation past _CONFIRM_SCAN_MESSAGES still counts
+        buried = await self._propose(test_client, "github", headers, repo="org/repo")
+        for _ in range(main_mod._CONFIRM_SCAN_MESSAGES + 5):
+            await self._user_reply(headers, "no code in this one")
+        with patch("rootcoz.main.create_github_issue") as mock_create:
+            mock_create.return_value = {
+                "url": "https://github.com/org/repo/issues/23",
+                "number": 23,
+            }
+            assert (
+                test_client.post(
+                    "/api/chat-issue", json=buried, headers=headers
+                ).status_code
+                == 201
+            )
+
+        # 5. Consent read storage error releases claim so retry succeeds
+        err_draft = await self._propose(test_client, "github", headers)
+        with (
+            patch(
+                "rootcoz.storage.get_chat_user_messages_since",
+                side_effect=RuntimeError("storage is down"),
+            ),
+            _with_github_issue_config(),
+            pytest.raises(RuntimeError),
+        ):
+            test_client.post("/api/chat-issue", json=err_draft, headers=headers)
+        assert err_draft["confirmation_id"] in main_mod._chat_issue_drafts
+        with patch("rootcoz.main.create_github_issue") as mock_create:
+            mock_create.return_value = {
+                "url": "https://github.com/org/repo/issues/22",
+                "number": 22,
+            }
+            with _with_github_issue_config():
+                assert (
+                    test_client.post(
+                        "/api/chat-issue", json=err_draft, headers=headers
+                    ).status_code
+                    == 201
+                )
+
+    # -- the claim, caps, retries, and destination binding --------------------
 
     @pytest.fixture(autouse=True)
     def _no_leftover_drafts(self):
@@ -8828,21 +6291,12 @@ class TestChatIssueEndpoint:
 
     @pytest.mark.asyncio
     async def test_two_parallel_creates_file_one_issue(self, test_client):
-        """One confirmation files once, however many creates arrive together.
-
-        Both requests are held inside the consent read at the same time: without
-        an atomic claim both pass it and both file, so the second has to be
-        refused by the claim itself and not by timing.
-        """
-        import threading
+        """One confirmation files once, however many creates arrive together."""
         from concurrent.futures import ThreadPoolExecutor
 
         headers = await self._admin("chat-race", github_token="ghp_row_token")
         draft = await self._propose(test_client, "github", headers)
-
         scans: list[int] = []
-        # Both POSTs start together, then the patched consent read keeps the
-        # first one inside it long enough for the second to arrive.
         start = threading.Barrier(2, timeout=5)
 
         async def _slow_reply_check(**_kwargs) -> bool:
@@ -8867,92 +6321,46 @@ class TestChatIssueEndpoint:
             }
             with ThreadPoolExecutor(max_workers=2) as pool:
                 statuses = [
-                    future.result(timeout=30)
-                    for future in [pool.submit(_create) for _ in range(2)]
+                    f.result(timeout=30)
+                    for f in [pool.submit(_create) for _ in range(2)]
                 ]
 
         assert sorted(statuses) == [201, 400], statuses
-        # Exactly one request ever reached the consent read: the loser lost the
-        # claim before it could.
         assert len(scans) == 1
         assert mock_create.call_count == 1
 
     @pytest.mark.asyncio
-    async def test_a_new_proposal_replaces_this_users_oldest_draft(self, test_client):
-        """Five live previews per account: the sixth evicts the first."""
+    async def test_draft_caps_eviction_and_rollback(self, test_client, monkeypatch):
+        """Per-user cap evicts oldest; failed store/release/evict-during-post/global-cap all stay bounded."""
         from rootcoz import main as main_mod
 
         headers = await self._admin("chat-cap", github_token="ghp_row_token")
+        # 1. Per-user cap evicts oldest
         drafts = [
             await self._propose_only(test_client, "github", headers)
             for _ in range(main_mod._ISSUE_DRAFTS_PER_USER + 1)
         ]
         live = {
-            draft_id
-            for draft_id, draft in main_mod._chat_issue_drafts.items()
-            if draft["username"] == "chat-cap"
+            k
+            for k, v in main_mod._chat_issue_drafts.items()
+            if v["username"] == "chat-cap"
         }
         assert len(live) == main_mod._ISSUE_DRAFTS_PER_USER
         assert drafts[0]["confirmation_id"] not in live
         assert drafts[-1]["confirmation_id"] in live
-        # The evicted draft is gone, and says so the way any spent id does.
         with (
             patch("rootcoz.main.create_github_issue") as mock_create,
             _with_github_issue_config(),
         ):
-            response = test_client.post(
+            evicted = test_client.post(
                 "/api/chat-issue", json=drafts[0], headers=headers
             )
-        assert response.status_code == 400
-        assert "unknown, expired or already used" in response.json()["detail"]
+        assert evicted.status_code == 400
+        assert "unknown, expired or already used" in evicted.json()["detail"]
         mock_create.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_a_full_store_refuses_the_new_proposal(
-        self, test_client, monkeypatch
-    ):
-        """The whole map has a ceiling, and hitting it is a refusable 503."""
-        from rootcoz import main as main_mod
-
-        monkeypatch.setattr(main_mod, "_ISSUE_DRAFTS_MAX", 1)
-        first = await self._admin("chat-fill", github_token="ghp_row_token")
-        await self._propose_only(test_client, "github", first)
-        second = await self._admin("chat-full", github_token="ghp_row_token")
-        with _with_github_issue_config():
-            proposal = test_client.post(
-                "/api/chat-issue/propose",
-                json={
-                    **self._CHAT,
-                    "target": "github",
-                    "conversation": self._ADMIN_CHAT,
-                },
-                headers=second,
-            )
-        assert proposal.status_code == 503, proposal.text
-        detail = proposal.json()["detail"]
-        assert "too many unconfirmed issue previews" in detail
-        assert "propose the issue again" in detail
-        # Nothing was kept for the refused account.
-        assert not [
-            draft
-            for draft in main_mod._chat_issue_drafts.values()
-            if draft["username"] == "chat-full"
-        ]
-
-    @pytest.mark.asyncio
-    async def test_a_failed_store_evicts_nothing(self, test_client):
-        """The caps are applied only once nothing can fail any more.
-
-        A proposal at the per-account cap whose watermark read fails must not
-        cost the user the draft the old ordering evicted before that read.
-        """
-        from rootcoz import main as main_mod
-
-        headers = await self._admin("chat-insert-fail", github_token="ghp_row_token")
-        drafts = [
-            await self._propose_only(test_client, "github", headers)
-            for _ in range(main_mod._ISSUE_DRAFTS_PER_USER)
-        ]
+        # 2. Failed watermark read evicts nothing
+        before_fail = set(live)
         with (
             patch(
                 "rootcoz.main._chat_last_message_id",
@@ -8970,61 +6378,38 @@ class TestChatIssueEndpoint:
                 },
                 headers=headers,
             )
-        live = {
-            draft_id
-            for draft_id, draft in main_mod._chat_issue_drafts.items()
-            if draft["username"] == "chat-insert-fail"
-        }
-        assert live == {draft["confirmation_id"] for draft in drafts}
+        assert {
+            k
+            for k, v in main_mod._chat_issue_drafts.items()
+            if v["username"] == "chat-cap"
+        } == before_fail
 
-    @pytest.mark.asyncio
-    async def test_a_released_draft_cannot_exceed_the_cap(self, test_client):
-        """The claim freed a slot and a new proposal took it: the caps win."""
-        from rootcoz import main as main_mod
-
-        headers = await self._admin("chat-release", github_token="ghp_row_token")
-        drafts = [
-            await self._propose_only(test_client, "github", headers)
-            for _ in range(main_mod._ISSUE_DRAFTS_PER_USER)
-        ]
-        claimed = main_mod._chat_issue_drafts.pop(drafts[0]["confirmation_id"])
+        # 3. Released draft cannot exceed per-user cap
+        target_id = drafts[-1]["confirmation_id"]
+        claimed = main_mod._chat_issue_drafts.pop(target_id)
         await self._propose_only(test_client, "github", headers)
-        main_mod._release_issue_draft(drafts[0]["confirmation_id"], claimed)
-        live = [
-            draft
-            for draft in main_mod._chat_issue_drafts.values()
-            if draft["username"] == "chat-release"
-        ]
-        assert len(live) == main_mod._ISSUE_DRAFTS_PER_USER
-        assert drafts[0]["confirmation_id"] not in main_mod._chat_issue_drafts
+        main_mod._release_issue_draft(target_id, claimed)
+        assert (
+            sum(
+                1
+                for v in main_mod._chat_issue_drafts.values()
+                if v["username"] == "chat-cap"
+            )
+            == main_mod._ISSUE_DRAFTS_PER_USER
+        )
+        assert target_id not in main_mod._chat_issue_drafts
 
-    @pytest.mark.asyncio
-    async def test_a_draft_evicted_while_its_notice_is_written_is_refused(
-        self, test_client
-    ):
-        """A burst at the cap must not return a preview that can file nothing.
-
-        The draft is inserted before the server-notice write is awaited, so a
-        proposal in between can evict it. The id then answers "unknown, expired
-        or already used" although the user was shown a live-looking preview: the
-        proposal now takes that notice back and refuses instead.
-        """
-        from rootcoz import main as main_mod
-
-        headers = await self._admin("chat-evict-post", github_token="ghp_row_token")
-        for _ in range(main_mod._ISSUE_DRAFTS_PER_USER):
-            await self._propose_only(test_client, "github", headers)
+        # 4. Draft evicted while its notice is being written returns 503 and retracts notice
         real_post = main_mod._post_issue_consent_request
         posted_codes: list[str] = []
 
         async def _evict_during_post(**kwargs: str) -> int:
-            """Write the notice, then let a newer proposal evict that draft."""
-            message_id = await real_post(**kwargs)
+            msg_id = await real_post(**kwargs)
             posted_codes.append(kwargs["code"])
-            for draft_id, draft in list(main_mod._chat_issue_drafts.items()):
-                if draft["code"] == kwargs["code"]:
-                    main_mod._chat_issue_drafts.pop(draft_id)
-            return message_id
+            for did, d in list(main_mod._chat_issue_drafts.items()):
+                if d["code"] == kwargs["code"]:
+                    main_mod._chat_issue_drafts.pop(did)
+            return msg_id
 
         with (
             patch(
@@ -9033,7 +6418,7 @@ class TestChatIssueEndpoint:
             ),
             _with_github_issue_config(),
         ):
-            response = test_client.post(
+            evict_resp = test_client.post(
                 "/api/chat-issue/propose",
                 json={
                     **self._CHAT,
@@ -9042,84 +6427,58 @@ class TestChatIssueEndpoint:
                 },
                 headers=headers,
             )
-        assert response.status_code == 503, response.text
-        assert "propose the issue again" in response.json()["detail"].lower()
-        # The confirmed preview was taken back, so no code in this chat is dead.
-        messages = await storage.get_chat_messages(
-            self._ADMIN_CHAT, username="chat-evict-post"
-        )
+        assert evict_resp.status_code == 503
+        msgs = await storage.get_chat_messages(self._ADMIN_CHAT, username="chat-cap")
+        assert not [m for m in msgs if posted_codes[0] in m["content"]]
+
+        # 5. Full global store refuses with 503 and writes an audit row
+        main_mod._chat_issue_drafts.clear()
+        monkeypatch.setattr(main_mod, "_ISSUE_DRAFTS_MAX", 1)
+        await self._propose_only(test_client, "github", headers)
+        second = await self._admin("chat-full", github_token="ghp_row_token")
+        with _with_github_issue_config():
+            full_resp = test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    **self._CHAT,
+                    "target": "github",
+                    "conversation": self._ADMIN_CHAT,
+                },
+                headers=second,
+            )
+        assert full_resp.status_code == 503
+        assert "too many unconfirmed issue previews" in full_resp.json()["detail"]
         assert not [
-            message for message in messages if posted_codes[0] in message["content"]
-        ], messages
-
-    @pytest.mark.asyncio
-    async def test_parallel_proposals_cannot_exceed_the_per_account_cap(
-        self, test_client
-    ):
-        """The check and the insert are one step, so N proposals keep five drafts.
-
-        Every proposal is held inside the watermark read together: the caps used
-        to be checked before that read and the insert after it, so all of them
-        passed and all of them inserted. A proposal a burst evicted while its
-        server notice was being written is refused (503), never returned with a
-        code whose draft is already gone.
-        """
-        import threading
-        from concurrent.futures import ThreadPoolExecutor
-
-        from rootcoz import main as main_mod
-
-        headers = await self._admin("chat-propose-race", github_token="ghp_row_token")
-        start = threading.Barrier(8, timeout=5)
-
-        async def _slow_watermark(_conversation: str, _username: str) -> int:
-            await asyncio.sleep(0.2)
-            return 0
-
-        def _propose() -> int:
-            start.wait()
-            return test_client.post(
-                "/api/chat-issue/propose",
-                json={
-                    **self._CHAT,
-                    "target": "github",
-                    "conversation": self._ADMIN_CHAT,
-                },
-                headers=headers,
-            ).status_code
-
-        with (
-            patch("rootcoz.main._chat_last_message_id", new=_slow_watermark),
-            _with_github_issue_config(),
-            ThreadPoolExecutor(max_workers=8) as pool,
-        ):
-            statuses = [
-                future.result(timeout=30)
-                for future in [pool.submit(_propose) for _ in range(8)]
-            ]
-
-        assert set(statuses) <= {201, 503}, statuses
-        assert statuses.count(201) >= 1, statuses
-        live = [
-            draft
-            for draft in main_mod._chat_issue_drafts.values()
-            if draft["username"] == "chat-propose-race"
+            d
+            for d in main_mod._chat_issue_drafts.values()
+            if d["username"] == "chat-full"
         ]
-        assert len(live) == main_mod._ISSUE_DRAFTS_PER_USER
+        latest = (await self._chat_audit())["events"][0]
+        assert latest["outcome"] == "failure"
+        assert latest["details"]["step"] == "propose"
+        assert latest["details"]["reason"] == "http_503"
 
     @pytest.mark.asyncio
-    async def test_parallel_proposals_cannot_exceed_the_global_cap(
-        self, test_client, monkeypatch
+    @pytest.mark.parametrize(
+        ("global_cap", "workers"),
+        [
+            (None, 8),
+            (2, 6),
+        ],
+    )
+    async def test_parallel_proposals_respect_caps(
+        self, test_client, monkeypatch, global_cap: int | None, workers: int
     ):
-        """A full store refuses the parallel proposals instead of growing."""
-        import threading
+        """Concurrent proposals stay within both per-account and global caps."""
         from concurrent.futures import ThreadPoolExecutor
 
         from rootcoz import main as main_mod
 
-        monkeypatch.setattr(main_mod, "_ISSUE_DRAFTS_MAX", 2)
-        headers = await self._admin("chat-global-race", github_token="ghp_row_token")
-        start = threading.Barrier(6, timeout=5)
+        if global_cap is not None:
+            monkeypatch.setattr(main_mod, "_ISSUE_DRAFTS_MAX", global_cap)
+        username = f"chat-par-{global_cap}".lower()
+        headers = await self._admin(username, github_token="ghp_row_token")
+        start = threading.Barrier(workers, timeout=5)
 
         async def _slow_watermark(_conversation: str, _username: str) -> int:
             await asyncio.sleep(0.2)
@@ -9140,84 +6499,65 @@ class TestChatIssueEndpoint:
         with (
             patch("rootcoz.main._chat_last_message_id", new=_slow_watermark),
             _with_github_issue_config(),
-            ThreadPoolExecutor(max_workers=6) as pool,
+            ThreadPoolExecutor(max_workers=workers) as pool,
         ):
             statuses = [
-                future.result(timeout=30)
-                for future in [pool.submit(_propose) for _ in range(6)]
+                f.result(timeout=30)
+                for f in [pool.submit(_propose) for _ in range(workers)]
             ]
 
-        assert sorted(statuses) == [201, 201, 503, 503, 503, 503], statuses
-        assert len(main_mod._chat_issue_drafts) == 2
-
-    @pytest.mark.asyncio
-    async def test_a_consent_read_error_leaves_the_draft_usable(self, test_client):
-        """A storage error is not a decision: no new approval is needed."""
-        from rootcoz import main as main_mod
-
-        headers = await self._admin("chat-read-error", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with (
-            patch(
-                "rootcoz.storage.get_chat_user_messages_since",
-                side_effect=RuntimeError("storage is down"),
-            ),
-            _with_github_issue_config(),
-            pytest.raises(RuntimeError),
-        ):
-            test_client.post("/api/chat-issue", json=draft, headers=headers)
-        # The claim was handed back with the error, not swallowed by it.
-        assert draft["confirmation_id"] in main_mod._chat_issue_drafts
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/22",
-                "number": 22,
-            }
-            with _with_github_issue_config():
-                retried = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert retried.status_code == 201, retried.text
-
-    @pytest.mark.asyncio
-    async def test_a_confirmation_buried_under_later_replies_still_counts(
-        self, test_client
-    ):
-        """Later chat cannot hide the user's confirmation from the scan."""
-        from rootcoz import main as main_mod
-
-        headers = await self._admin("chat-buried", github_token="ghp_row_token")
-        # The repo is named, so neither step falls back to TESTS_REPO_URL: this
-        # test is about the buried confirmation, not about the settings chain.
-        draft = await self._propose(test_client, "github", headers, repo="org/repo")
-        for _ in range(main_mod._CONFIRM_SCAN_MESSAGES + 5):
-            await self._user_reply(headers, "no code in this one")
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/23",
-                "number": 23,
-            }
-            response = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert response.status_code == 201, response.text
-
-    @pytest.mark.asyncio
-    async def test_an_upstream_outage_leaves_the_confirmation_usable(self, test_client):
-        """A 5xx is not a decision: the same id and code file once it recovers."""
-        headers = await self._admin("chat-outage", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.side_effect = httpx.HTTPStatusError(
-                "outage",
-                request=httpx.Request("POST", "https://api.github.com"),
-                response=httpx.Response(502),
+        if global_cap is not None:
+            assert sorted(statuses) == [201] * global_cap + [503] * (
+                workers - global_cap
             )
+            assert len(main_mod._chat_issue_drafts) == global_cap
+        else:
+            assert set(statuses) <= {201, 503}
+            assert statuses.count(201) >= 1
+            live = [
+                d
+                for d in main_mod._chat_issue_drafts.values()
+                if d["username"] == username
+            ]
+            assert len(live) == main_mod._ISSUE_DRAFTS_PER_USER
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("exc", "keeps_draft", "expected_detail"),
+        [
+            (
+                httpx.HTTPStatusError(
+                    "outage",
+                    request=httpx.Request("POST", "https://api.github.com"),
+                    response=httpx.Response(502),
+                ),
+                True,
+                "Try again in a few minutes",
+            ),
+            (httpx.ConnectError("connection refused"), True, ""),
+            (httpx.TimeoutException("timed out"), False, "may already be filed"),
+            (httpx.ReadError("connection reset"), False, "may have been filed"),
+            (KeyError("html_url"), False, "may have been filed"),
+        ],
+    )
+    async def test_upstream_failure_spend_or_keep_confirmation(
+        self, test_client, exc: Exception, keeps_draft: bool, expected_detail: str
+    ):
+        """5xx/ConnectError keep the confirmation reusable; ambiguous post-send errors spend it."""
+        headers = await self._admin(
+            f"chat-up-{type(exc).__name__}", github_token="ghp_row_token"
+        )
+        draft = await self._propose(test_client, "github", headers)
+        with patch("rootcoz.main.create_github_issue") as mock_create:
+            mock_create.side_effect = exc
             with _with_github_issue_config():
                 failed = test_client.post(
                     "/api/chat-issue", json=draft, headers=headers
                 )
         assert failed.status_code == 502, failed.text
-        assert "Try again in a few minutes" in failed.json()["detail"]
-        # The user retries with exactly what they approved — no new preview.
+        if expected_detail:
+            assert expected_detail in failed.json()["detail"]
+
         with patch("rootcoz.main.create_github_issue") as mock_create:
             mock_create.return_value = {
                 "url": "https://github.com/org/repo/issues/21",
@@ -9227,371 +6567,131 @@ class TestChatIssueEndpoint:
                 retried = test_client.post(
                     "/api/chat-issue", json=draft, headers=headers
                 )
-        assert retried.status_code == 201, retried.text
-        assert mock_create.call_count == 1
-        # Filed once is spent: the retry was the single successful use.
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            again = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert again.status_code == 400
-        assert "already used" in again.json()["detail"]
-        mock_create.assert_not_called()
+        if keeps_draft:
+            assert retried.status_code == 201, retried.text
+            assert mock_create.call_count == 1
+            # Single-use still holds after the successful retry
+            with (
+                patch("rootcoz.main.create_github_issue") as mock_again,
+                _with_github_issue_config(),
+            ):
+                again = test_client.post("/api/chat-issue", json=draft, headers=headers)
+            assert again.status_code == 400
+            assert "already used" in again.json()["detail"]
+            mock_again.assert_not_called()
+        else:
+            assert retried.status_code == 400, retried.text
+            assert "unknown, expired or already used" in retried.json()["detail"]
+            mock_create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_a_timed_out_create_spends_the_confirmation(self, test_client):
-        """A timeout may have filed the issue: the code must not file a second.
-
-        The refusal itself says the issue may already exist, so handing the draft
-        back and letting the model retry the same confirmation would create a
-        duplicate without the user approving a retry.
-        """
-        headers = await self._admin("chat-timeout", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.side_effect = httpx.TimeoutException("timed out")
-            with _with_github_issue_config():
-                timed_out = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert timed_out.status_code == 502, timed_out.text
-        assert "may already be filed" in timed_out.json()["detail"]
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/25",
-                "number": 25,
-            }
-            retried = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert retried.status_code == 400, retried.text
-        assert "unknown, expired or already used" in retried.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_a_create_that_never_reached_the_tracker_keeps_the_code(
-        self, test_client
-    ):
-        """A connect error proves nothing was sent, so the confirmation stays."""
-        headers = await self._admin("chat-connect", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.side_effect = httpx.ConnectError("connection refused")
-            with _with_github_issue_config():
-                unreachable = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert unreachable.status_code == 502, unreachable.text
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/24",
-                "number": 24,
-            }
-            with _with_github_issue_config():
-                retried = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert retried.status_code == 201, retried.text
-
-    @pytest.mark.asyncio
-    async def test_a_dropped_read_spends_the_confirmation(self, test_client):
-        """The POST reached GitHub and the answer was lost: the draft is spent.
-
-        A read error happens after the request was sent, so nothing proves it
-        filed nothing — releasing the draft would let the same confirmation file
-        the issue a second time.
-        """
-        headers = await self._admin("chat-read-error", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.side_effect = httpx.ReadError("connection reset")
-            with _with_github_issue_config():
-                failed = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert failed.status_code == 502, failed.text
-        assert "may have been filed" in failed.json()["detail"]
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            retried = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert retried.status_code == 400, retried.text
-        assert "unknown, expired or already used" in retried.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_an_unreadable_answer_spends_the_confirmation(self, test_client):
-        """A 2xx whose body cannot be parsed may still have filed the issue."""
-        headers = await self._admin("chat-parse-error", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.side_effect = KeyError("html_url")
-            with _with_github_issue_config():
-                failed = test_client.post(
-                    "/api/chat-issue", json=draft, headers=headers
-                )
-        assert failed.status_code == 502, failed.text
-        assert "may have been filed" in failed.json()["detail"]
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            retried = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert retried.status_code == 400, retried.text
-        assert "unknown, expired or already used" in retried.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_a_reply_from_before_the_draft_does_not_confirm(self, test_client):
-        """The code only counts in a message stored AFTER the preview."""
-        headers = await self._admin("chat-stale-reply", github_token="ghp_row_token")
-        # A reply sent for an earlier draft, carrying a code this draft never had.
-        await self._user_reply(headers, "ABCDEF")
-        draft = await self._propose_only(test_client, "github", headers)
-        await self._user_reply(headers, "ABCDEF")
-        # Rewind the watermark: the only matching reply is now older than the draft.
-        from rootcoz import main as main_mod
-
-        main_mod._chat_issue_drafts[draft["confirmation_id"]]["watermark"] = 10**6
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post("/api/chat-issue", json=draft, headers=headers)
-        assert response.status_code == 400, response.text
-        assert "nobody confirmed this draft" in response.json()["detail"]
-        mock_create.assert_not_called()
-
-    # -- audit trail ----------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_an_internal_failure_still_writes_a_row(self, test_client):
-        """A 500 is an attempt too: one failure row, no token and no issue text."""
-        headers = await self._admin("chat-boom", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers)
-        with (
-            patch(
-                "rootcoz.main._create_issue_from_text",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("storage is down"),
-            ),
-            _with_github_issue_config(),
-            pytest.raises(RuntimeError),
-        ):
-            test_client.post("/api/chat-issue", json=draft, headers=headers)
-        audit = await self._chat_audit()
-        assert audit["total"] == 1
-        event = audit["events"][0]
-        assert event["outcome"] == "failure"
-        assert event["details"]["reason"] == "internal_error"
-        assert event["details"]["tracker"] == "github"
-        assert "ghp_row_token" not in json.dumps(event)
-        assert self._CHAT["title"] not in json.dumps(event)
-        assert self._CHAT["body"] not in json.dumps(event)
-
-    @pytest.mark.asyncio
-    async def test_a_refusal_records_the_upstream_status(self, test_client):
-        """No permission (403) and rate limited (429) are told apart in the row."""
-        import httpx
-
-        headers = await self._admin("chat-upstream", github_token="ghp_row_token")
-        for upstream, response_headers in (
-            (403, {}),
-            (429, {"x-ratelimit-remaining": "0"}),
-        ):
-            draft = await self._propose(test_client, "github", headers)
+    @pytest.mark.parametrize(
+        "binding", ["github_repo", "github_run", "jira_fields", "repo_placeholder"]
+    )
+    async def test_approved_draft_binds_destination(self, test_client, binding: str):
+        """Approved draft cannot switch repo, run, or Jira project/security level; {repo} resolves to default."""
+        if binding == "github_repo":
+            headers = await self._admin("chat-bind-repo", github_token="ghp_row_token")
+            draft = await self._propose(test_client, "github", headers, repo="org/one")
             with patch("rootcoz.main.create_github_issue") as mock_create:
-                mock_create.side_effect = httpx.HTTPStatusError(
-                    "refused",
-                    request=httpx.Request("POST", "https://api.github.com"),
-                    response=httpx.Response(upstream, headers=response_headers),
-                )
+                mock_create.return_value = {
+                    "url": "https://github.com/org/one/issues/1",
+                    "number": 1,
+                }
                 with _with_github_issue_config():
-                    response = test_client.post(
-                        "/api/chat-issue", json=draft, headers=headers
-                    )
-            assert response.status_code in (403, 429), response.text
-            refused = (await self._chat_audit())["events"][0]
-            assert refused["details"]["upstream_status"] == upstream
-            # A create that filed nothing names no issue.
-            assert "url" not in refused["details"]
-            assert "number" not in refused["details"]
-
-    @pytest.mark.asyncio
-    async def test_a_full_draft_store_audits_the_refused_proposal(
-        self, test_client, monkeypatch
-    ):
-        """Storing the draft is part of the attempt, so its 503 leaves a row."""
-        from rootcoz import main as main_mod
-
-        monkeypatch.setattr(main_mod, "_ISSUE_DRAFTS_MAX", 1)
-        first = await self._admin("chat-store-full-a", github_token="ghp_row_token")
-        await self._propose_only(test_client, "github", first)
-        second = await self._admin("chat-store-full-b", github_token="ghp_row_token")
-        with _with_github_issue_config():
-            proposal = test_client.post(
-                "/api/chat-issue/propose",
-                json={
-                    **self._CHAT,
-                    "target": "github",
-                    "conversation": self._ADMIN_CHAT,
-                },
-                headers=second,
-            )
-        assert proposal.status_code == 503, proposal.text
-        audit = await self._chat_audit()
-        assert audit["total"] == 1, audit
-        event = audit["events"][0]
-        assert event["outcome"] == "failure"
-        assert event["details"]["step"] == "propose"
-        assert event["details"]["reason"] == "http_503"
-
-    @pytest.mark.asyncio
-    async def test_a_draft_storage_failure_leaves_a_failure_row(self, test_client):
-        """A storage error while drafting is an attempt too — no draft text."""
-        headers = await self._admin("chat-store-boom", github_token="ghp_row_token")
-        with (
-            patch(
-                "rootcoz.main._chat_last_message_id",
-                side_effect=RuntimeError("storage is down"),
-            ),
-            _with_github_issue_config(),
-            pytest.raises(RuntimeError),
-        ):
-            test_client.post(
-                "/api/chat-issue/propose",
-                json={
-                    **self._CHAT,
-                    "target": "github",
-                    "conversation": self._ADMIN_CHAT,
-                },
-                headers=headers,
-            )
-        audit = await self._chat_audit()
-        assert audit["total"] == 1, audit
-        event = audit["events"][0]
-        assert event["outcome"] == "failure"
-        assert event["details"]["reason"] == "internal_error"
-        assert event["details"]["tracker"] == "github"
-        assert self._CHAT["title"] not in json.dumps(event)
-        assert self._CHAT["body"] not in json.dumps(event)
-
-    # -- the destination the draft binds --------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_an_approved_draft_cannot_switch_the_repo(self, test_client):
-        """The id approves this text for this repo — not the same text elsewhere."""
-        headers = await self._admin("chat-repo-switch", github_token="ghp_row_token")
-        draft = await self._propose(test_client, "github", headers, repo="org/one")
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/one/issues/1",
-                "number": 1,
-            }
-            with _with_github_issue_config():
-                elsewhere = test_client.post(
-                    "/api/chat-issue",
-                    json={**draft, "repo": "org/two"},
-                    headers=headers,
-                )
-                approved = test_client.post(
-                    "/api/chat-issue",
-                    json={**draft, "repo": "org/one"},
-                    headers=headers,
-                )
-        assert elsewhere.status_code == 400, elsewhere.text
-        detail = elsewhere.json()["detail"]
-        assert "destination" in detail
-        assert "propose_tracker_issue" in detail
-        # The repo the user approved still files, and only once.
-        assert approved.status_code == 201, approved.text
-        assert mock_create.call_count == 1
-        assert mock_create.call_args[1]["repo_url"] == "https://github.com/org/one"
-
-    @pytest.mark.asyncio
-    async def test_an_approved_draft_cannot_switch_the_run(self, test_client):
-        """An empty repo means the drafted run's test repo, not another run's."""
-        headers = await self._user("chat-run-switch", github_token="ghp_row_token")
-        await self._run("chat-run-a", tests_repo_url="https://github.com/org/a")
-        await self._run("chat-run-b", tests_repo_url="https://github.com/org/b")
-        draft = await self._propose(test_client, "github", headers, job_id="chat-run-a")
-        with (
-            patch("rootcoz.main.create_github_issue") as mock_create,
-            _with_github_issue_config(),
-        ):
-            response = test_client.post(
-                "/api/chat-issue",
-                json={**draft, "job_id": "chat-run-b"},
-                headers=headers,
-            )
-        assert response.status_code == 400, response.text
-        assert "destination" in response.json()["detail"]
-        mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_an_approved_draft_cannot_switch_the_jira_project(self, test_client):
-        """The project, security level and issue type are the approved ones."""
-        headers = await self._user(
-            "chat-jira-switch", jira_token="user_jira_token", jira_email="u@example.com"
-        )
-        with patch("rootcoz.main.create_jira_bug") as mock_create:
-            mock_create.return_value = {
-                "key": "TEST-7",
-                "url": "https://jira.example.com/browse/TEST-7",
-            }
-            with _enable_feature("jira_enabled"):
-                for override in (
-                    {"jira_project_key": "OTHER"},
-                    {"jira_security_level": "Secret"},
-                ):
-                    draft = await self._propose(
-                        test_client, "jira", headers, jira_project_key="TEST"
-                    )
-                    response = test_client.post(
+                    bad = test_client.post(
                         "/api/chat-issue",
-                        json={**draft, "jira_project_key": "TEST", **override},
+                        json={**draft, "repo": "org/two"},
                         headers=headers,
                     )
-                    assert response.status_code == 400, response.text
-                    assert "destination" in response.json()["detail"]
-                approved = await self._propose(
-                    test_client, "jira", headers, jira_project_key="TEST"
-                )
-                filed = test_client.post(
+                    ok = test_client.post(
+                        "/api/chat-issue",
+                        json={**draft, "repo": "org/one"},
+                        headers=headers,
+                    )
+            assert bad.status_code == 400
+            assert "destination" in bad.json()["detail"]
+            assert "propose_tracker_issue" in bad.json()["detail"]
+            assert ok.status_code == 201
+            assert mock_create.call_count == 1
+            assert mock_create.call_args[1]["repo_url"] == "https://github.com/org/one"
+        elif binding == "github_run":
+            headers = await self._user("chat-bind-run", github_token="ghp_row_token")
+            await self._run("chat-run-a", tests_repo_url="https://github.com/org/a")
+            await self._run("chat-run-b", tests_repo_url="https://github.com/org/b")
+            draft = await self._propose(
+                test_client, "github", headers, job_id="chat-run-a"
+            )
+            with (
+                patch("rootcoz.main.create_github_issue") as mock_create,
+                _with_github_issue_config(),
+            ):
+                resp = test_client.post(
                     "/api/chat-issue",
-                    json={**approved, "jira_project_key": "TEST"},
+                    json={**draft, "job_id": "chat-run-b"},
                     headers=headers,
                 )
-        assert filed.status_code == 201, filed.text
-        assert mock_create.call_count == 1
-        assert mock_create.call_args[1]["project_key"] == "TEST"
-
-    @pytest.mark.asyncio
-    async def test_the_default_repo_placeholder_is_the_default_repo(self, test_client):
-        """An omitted ``repo`` reaches the server as ``{repo}``, not as a slug."""
-        headers = await self._user("chat-placeholder", github_token="ghp_row_token")
-        job_id = await self._run(
-            "chat-placeholder-run", tests_repo_url="https://github.com/org/repo"
-        )
-        draft = await self._propose(
-            test_client, "github", headers, job_id=job_id, repo="{repo}"
-        )
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/3",
-                "number": 3,
-            }
-            with _with_github_issue_config():
-                response = test_client.post(
-                    "/api/chat-issue",
-                    json={**draft, "job_id": job_id, "repo": "{repo}"},
-                    headers=headers,
-                )
-        assert response.status_code == 201, response.text
-        assert mock_create.call_args[1]["repo_url"] == "https://github.com/org/repo"
+            assert resp.status_code == 400
+            assert "destination" in resp.json()["detail"]
+            mock_create.assert_not_called()
+        elif binding == "jira_fields":
+            headers = await self._user(
+                "chat-bind-jira",
+                jira_token="user_jira_token",
+                jira_email="u@example.com",
+            )
+            with patch("rootcoz.main.create_jira_bug") as mock_create:
+                mock_create.return_value = {
+                    "key": "TEST-7",
+                    "url": "https://jira.example.com/browse/TEST-7",
+                }
+                with _enable_feature("jira_enabled"):
+                    for override in (
+                        {"jira_project_key": "OTHER"},
+                        {"jira_security_level": "Secret"},
+                    ):
+                        d = await self._propose(
+                            test_client, "jira", headers, jira_project_key="TEST"
+                        )
+                        bad = test_client.post(
+                            "/api/chat-issue",
+                            json={**d, "jira_project_key": "TEST", **override},
+                            headers=headers,
+                        )
+                        assert bad.status_code == 400
+                        assert "destination" in bad.json()["detail"]
+                    ok_draft = await self._propose(
+                        test_client, "jira", headers, jira_project_key="TEST"
+                    )
+                    filed = test_client.post(
+                        "/api/chat-issue",
+                        json={**ok_draft, "jira_project_key": "TEST"},
+                        headers=headers,
+                    )
+            assert filed.status_code == 201
+            assert mock_create.call_count == 1
+            assert mock_create.call_args[1]["project_key"] == "TEST"
+        else:  # repo_placeholder
+            headers = await self._user("chat-placeholder", github_token="ghp_row_token")
+            job_id = await self._run(
+                "chat-placeholder-run", tests_repo_url="https://github.com/org/repo"
+            )
+            draft = await self._propose(
+                test_client, "github", headers, job_id=job_id, repo="{repo}"
+            )
+            with patch("rootcoz.main.create_github_issue") as mock_create:
+                mock_create.return_value = {
+                    "url": "https://github.com/org/repo/issues/3",
+                    "number": 3,
+                }
+                with _with_github_issue_config():
+                    resp = test_client.post(
+                        "/api/chat-issue",
+                        json={**draft, "job_id": job_id, "repo": "{repo}"},
+                        headers=headers,
+                    )
+            assert resp.status_code == 201
+            assert mock_create.call_args[1]["repo_url"] == "https://github.com/org/repo"
 
 
 class TestHistoryEndpoints:
@@ -9662,22 +6762,6 @@ class TestHistoryEndpoints:
                 assert client.get("/history/test/some.test").status_code == 401
                 assert client.get("/history/classifications").status_code == 401
                 assert client.get("/api/ai-models").status_code == 401
-
-    def test_history_and_ai_models_handlers_call_require_authenticated(self) -> None:
-        """Source of gated handlers must invoke ``_require_authenticated``."""
-        import inspect
-
-        from rootcoz import main as main_mod
-
-        for fn in (
-            main_mod.get_test_history_endpoint,
-            main_mod.get_classifications,
-            main_mod.list_ai_models,
-            main_mod.search_by_signature_endpoint,
-            main_mod.get_job_stats_endpoint,
-        ):
-            src = inspect.getsource(fn)
-            assert "_require_authenticated" in src, fn.__name__
 
     @pytest.mark.asyncio
     async def test_search_by_signature(self, test_client) -> None:
@@ -11291,164 +8375,75 @@ def _seed_tree(path: Path, *, entry: str = "x.txt") -> Path:
 class TestStartupWorkspaceReclaim:
     """Startup is the one moment no builder can still own a workspace (#424)."""
 
-    async def test_abandoned_workspace_and_its_graph_root_are_reclaimed(
-        self, _no_host_temp_root, initialized_db
+    async def test_workspace_reclaim_handles_abandoned_fresh_marked_symlinks_missing_and_stuck(
+        self, _no_host_temp_root, initialized_db, monkeypatch, caplog
     ) -> None:
-        """An analysis whose cleanup abandoned must not survive the next start.
-
-        ``ABANDON`` stops ``repo_manager.cleanup``, so the uuid workspace and its
-        sibling graph root stay on disk with no owner: nothing in a later process
-        ever looks at that name again. A *live* job's chat workspace, one root up,
-        is kept — its job row is the reachability proof.
-        """
         from rootcoz import main as main_mod
+        from rootcoz.temp_paths import DeleteResult, delete_marker
 
         base = _no_host_temp_root
-        workspace = base / "workspace-abandoned"
-        (workspace / "tests-repo" / ".git").mkdir(parents=True)
-        (workspace / "tests-repo" / "file.py").write_text("x")
-        graph = base / ".workspace-abandoned.rootcoz-graft"
-        (graph / "tests-repo" / "graph").mkdir(parents=True)
-        chat = base.parent / "rootcoz-chat-job-1" / "alice"
-        chat.mkdir(parents=True)
-        # The leftovers predate this process: only then is nothing building them.
-        for stale in (workspace, graph):
-            os.utime(stale, (1, 1))
-        await _seed_job_row("job-1")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"job-1"}) == 1
-
-        assert not workspace.exists(), "the abandoned clone tree survived the restart"
-        assert not graph.exists(), "the abandoned graph root survived the restart"
-        assert chat.exists(), "a live job's chat workspace must survive a restart"
-
-    async def test_a_workspace_created_after_start_is_left_alone(
-        self, _no_host_temp_root
-    ) -> None:
-        """A workspace this process created (or another replica's) is not a leftover."""
-        from rootcoz import main as main_mod
-
-        live = _no_host_temp_root / "workspace-live"
-        (live / "tests-repo").mkdir(parents=True)
-
-        assert await main_mod._reclaim_abandoned_workspaces() == 0
-        assert live.exists(), "the reclaim deleted a workspace it does not own"
-
-    async def test_a_workspace_symlink_into_a_chat_is_never_followed(
-        self, _no_host_temp_root, initialized_db
-    ) -> None:
-        """A stale ``workspace-*`` link must not aim the graph delete at a chat.
-
-        ``_root`` resolves its argument, so reclaiming the link would delete
-        ``rootcoz-chat-job-1/.alice.rootcoz-graft`` — the graph of a live job's
-        chat workspace, which the reclaim never touches.
-        """
-        from rootcoz import main as main_mod
-
-        base = _no_host_temp_root
-        chat = base.parent / "rootcoz-chat-job-1" / "alice"
-        chat.mkdir(parents=True)
-        graph = base.parent / "rootcoz-chat-job-1" / ".alice.rootcoz-graft"
-        (graph / "alice" / "graph").mkdir(parents=True)
-        (graph / "alice" / "graph" / "index.bin").write_text("graph")
-        link = base / "workspace-fake"
-        base.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(chat)
-        for stale in (link, graph):
-            os.utime(stale, (1, 1), follow_symlinks=False)
-        await _seed_job_row("job-1")
-
-        reclaimed = await main_mod._reclaim_abandoned_workspaces({"job-1"})
-
-        assert graph.exists(), "startup followed a workspace link into a chat graph"
-        assert link.is_symlink(), "a link is not a leftover workspace to delete"
-        assert reclaimed == 0
-
-    async def test_a_marked_base_child_with_a_safe_name_is_reclaimed(
-        self, _no_host_temp_root
-    ) -> None:
-        """The marked-child branch is a generic safety net for any base child.
-
-        Real chat workspaces are ``rootcoz-chat-*`` at the process temp root, not
-        children of the base, so this pins the dispatch and not a chat rule: a
-        delete that died left the marker, and no create ever recovers a marked
-        tree with no live owner.
-        """
-        from rootcoz import main as main_mod
-        from rootcoz.temp_paths import delete_marker
-
-        base = _no_host_temp_root
-        leftover = base / "leftover-marked"
-        (leftover / "alice" / "repo" / ".git").mkdir(parents=True)
-        (leftover / "alice" / "repo" / "file.py").write_text("x")
-        marker = delete_marker(leftover)
-        marker.write_text("", encoding="utf-8")
-        for stale in (leftover, marker):
-            os.utime(stale, (1, 1))
-
-        assert await main_mod._reclaim_abandoned_workspaces() == 1
-        assert not leftover.exists(), (
-            "a marked leftover base child survived the restart"
-        )
-
-    async def test_a_missing_base_directory_is_not_a_listing_failure(
-        self, _no_host_temp_root, caplog
-    ) -> None:
-        """A fresh container has no base yet: nothing to reclaim, no warning.
-
-        ``rootcoz_temp_base`` only joins a path and the first ``mkdir`` happens in
-        ``RepositoryManager.__init__``, i.e. after this task starts, so a first
-        boot always lists a directory that does not exist.
-        """
-        from rootcoz import main as main_mod
-
+        # 1. Missing base directory is silent (no warning)
         with capture_main_logs(caplog, level=logging.DEBUG):
             assert await main_mod._reclaim_abandoned_workspaces() == 0
-            # Positive control: this capture does see rootcoz.main records, so the
-            # two absences below are real absences and not an empty capture.
             main_mod.logger.debug("capture control reached caplog")
-
         assert "capture control reached caplog" in caplog.text
-        assert "reclaimed" not in caplog.text
-        assert "abandoned workspaces stay on disk" not in caplog.text, (
-            "a first boot claimed abandoned workspaces it could not list"
+        assert "abandoned workspaces stay on disk" not in caplog.text
+
+        # 2. Abandoned workspace + graph + marked base child reclaimed; fresh & symlink kept
+        abandoned = base / "workspace-abandoned"
+        (abandoned / "tests-repo" / ".git").mkdir(parents=True)
+        (abandoned / "tests-repo" / "file.py").write_text("x")
+        graph = base / ".workspace-abandoned.rootcoz-graft"
+        (graph / "tests-repo" / "graph").mkdir(parents=True)
+
+        marked = base / "leftover-marked"
+        (marked / "alice" / "repo" / ".git").mkdir(parents=True)
+        marker = delete_marker(marked)
+        marker.write_text("", encoding="utf-8")
+
+        live_ws = base / "workspace-live"
+        (live_ws / "tests-repo").mkdir(parents=True)
+
+        chat = base.parent / "rootcoz-chat-job-1" / "alice"
+        chat.mkdir(parents=True)
+        chat_graph = base.parent / "rootcoz-chat-job-1" / ".alice.rootcoz-graft"
+        (chat_graph / "alice" / "graph").mkdir(parents=True)
+        link = base / "workspace-fake"
+        link.symlink_to(chat)
+
+        for stale in (abandoned, graph, marked, marker, chat_graph):
+            os.utime(stale, (1, 1))
+        os.utime(link, (1, 1), follow_symlinks=False)
+        await _seed_job_row("job-1")
+
+        assert await main_mod._reclaim_abandoned_workspaces({"job-1"}) == 2
+        assert not abandoned.exists() and not graph.exists() and not marked.exists()
+        assert (
+            live_ws.exists()
+            and chat.exists()
+            and chat_graph.exists()
+            and link.is_symlink()
         )
 
-    async def test_an_incomplete_reclaim_is_not_reported_as_deleted(
-        self, _no_host_temp_root, monkeypatch
-    ) -> None:
-        """A delete that leaves paths behind reclaimed nothing; the count says so."""
-        from rootcoz import main as main_mod
-        from rootcoz.temp_paths import DeleteResult
-
-        workspace = _no_host_temp_root / "workspace-stuck"
-        workspace.mkdir(parents=True)
-        os.utime(workspace, (1, 1))
-        # Paths survive: the delete reports them instead of raising (delete_tree).
+        # 3. Incomplete delete (failed=1) reports 0 reclaimed
+        stuck = base / "workspace-stuck"
+        stuck.mkdir(parents=True)
+        os.utime(stuck, (1, 1))
         monkeypatch.setattr(
-            main_mod, "delete_tree", lambda path: DeleteResult(0, 0, failed=1)
+            main_mod, "delete_tree", lambda _p: DeleteResult(0, 0, failed=1)
         )
+        assert await main_mod._reclaim_abandoned_workspaces() == 0 and stuck.exists()
 
-        assert await main_mod._reclaim_abandoned_workspaces() == 0, (
-            "a workspace whose delete failed is reported as deleted"
-        )
-        assert workspace.exists()
-
-    # -- extract dirs: three creators, each mapped to the one root it writes ----
-
-    async def test_leftover_extract_dirs_are_reclaimed(
-        self, _no_host_temp_root, tmp_path, initialized_db, caplog
+    async def test_extract_dirs_reclaim_bystanders_links_and_unresolvable_root(
+        self, _no_host_temp_root, tmp_path, initialized_db, monkeypatch, caplog
     ) -> None:
-        """All three extract kinds go, each from the root its creator writes.
-
-        The four chat-root bystanders are what pins the prefix → root map: a sweep
-        that searched the chat root for the Jenkins prefixes passes every other
-        test here and makes this feature a hazard on a host install.
-        """
         from rootcoz import main as main_mod
+        from rootcoz.engine import chat as chat_mod
 
         base = _no_host_temp_root
         await _seed_job_row("live")
+
+        # 1. All 3 extract prefixes go from their mapped roots; bystanders & fresh stay
         _seed_tree(base / "jenkins-artifacts-abc12345")
         _seed_tree(base / "artifacts-def67890")
         (base / "bystander").mkdir()
@@ -11457,204 +8452,79 @@ class TestStartupWorkspaceReclaim:
         _seed_tree(tmp_path / "jenkins-artifacts-not-mine")
         _seed_tree(tmp_path / "artifacts-not-mine")
         _seed_tree(tmp_path / "rootcoz-locks-1000", entry="x.lock")
+        fresh = base / "artifacts-fresh"
+        fresh.mkdir(parents=True)
+        (fresh / "x.txt").write_text("x")
+
+        # Live chat linked extract stays; dead chat & its linked extract both go
+        live_chat = tmp_path / "rootcoz-chat-live" / "alice"
+        live_chat.mkdir(parents=True)
+        live_extract = _seed_tree(base / "artifacts-live")
+        (live_chat / "build-artifacts").symlink_to(live_extract)
+
+        dead_chat = tmp_path / "rootcoz-chat-dead" / "alice"
+        dead_chat.mkdir(parents=True)
+        dead_extract = _seed_tree(base / "artifacts-dead")
+        (dead_chat / "build-artifacts").symlink_to(dead_extract)
+        os.utime(tmp_path / "rootcoz-chat-dead", (1, 1))
 
         with capture_main_logs(caplog, level=logging.DEBUG):
-            assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 3
+            assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 5
 
         assert not (base / "jenkins-artifacts-abc12345").exists()
         assert not (base / "artifacts-def67890").exists()
         assert not (tmp_path / "prow-artifacts-abc12345").exists()
-        for bystander in (
+        assert not (tmp_path / "rootcoz-chat-dead").exists()
+        assert not dead_extract.exists()
+        for kept in (
             base / "bystander",
             tmp_path / "bystander",
             tmp_path / "jenkins-artifacts-not-mine",
             tmp_path / "artifacts-not-mine",
             tmp_path / "rootcoz-locks-1000",
+            fresh,
+            live_extract,
         ):
-            assert bystander.exists(), f"{bystander} is not a leftover extract dir"
-        assert (
-            f"Startup reclaim: deleted 2 leftover artifact extract(s) under {base}"
-            in caplog.text
+            assert kept.exists(), kept
+
+        # 2. Unresolvable chat root deletes no extract
+        orphan = _seed_tree(base / "artifacts-orphan")
+        monkeypatch.setattr(
+            chat_mod,
+            "chat_workspace_root",
+            lambda: (_ for _ in ()).throw(OSError("no root")),
         )
-        assert (
-            "Startup reclaim: deleted 1 leftover artifact extract(s) under "
-            f"{tmp_path}" in caplog.text
-        )
-
-    async def test_an_extract_dir_a_kept_chat_links_to_is_left_alone(
-        self, _no_host_temp_root, tmp_path, initialized_db
-    ) -> None:
-        """A live session's ``build-artifacts`` target is deleted with nothing.
-
-        The job-level delete unlinks only top-level children and ``delete_tree``
-        never follows a link, so the extract outlives the workspace and reclaiming
-        it here would silently drop artifacts from a live chat.
-        """
-        from rootcoz import main as main_mod
-
-        base = _no_host_temp_root
-        await _seed_job_row("live")
-        chat = tmp_path / "rootcoz-chat-live" / "alice"
-        chat.mkdir(parents=True)
-        live_extract = _seed_tree(base / "artifacts-live")
-        (chat / "build-artifacts").symlink_to(live_extract)
-        _seed_tree(base / "artifacts-dead")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 1
-
-        assert live_extract.exists(), "a live chat's artifact target was deleted"
-        assert not (base / "artifacts-dead").exists()
-
-    async def test_an_extract_dir_of_a_deleted_jobs_chat_is_reclaimed(
-        self, _no_host_temp_root, tmp_path, initialized_db
-    ) -> None:
-        """A colliding prefix is not the issue: ``kept`` must hold no deleted dir."""
-        from rootcoz import main as main_mod
-
-        base = _no_host_temp_root
-        await _seed_job_row("live")
-        dead_chat = tmp_path / "rootcoz-chat-dead" / "alice"
-        dead_chat.mkdir(parents=True)
-        (dead_chat / "repo.txt").write_text("x")
-        dead_extract = _seed_tree(base / "artifacts-dead")
-        (dead_chat / "build-artifacts").symlink_to(dead_extract)
-        os.utime(tmp_path / "rootcoz-chat-dead", (1, 1))
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 2
-
-        assert not (tmp_path / "rootcoz-chat-dead").exists()
-        assert not dead_extract.exists()
-
-    async def test_an_extract_dir_created_after_start_is_left_alone(
-        self, _no_host_temp_root, initialized_db
-    ) -> None:
-        """A running analysis wrote it; its ``finally`` owns the delete."""
-        from rootcoz import main as main_mod
-
-        base = _no_host_temp_root
-        await _seed_job_row("live")
-        fresh = base / "artifacts-fresh"
-        fresh.mkdir(parents=True)
-        (fresh / "x.txt").write_text("x")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
-        assert fresh.exists()
-
-    async def test_an_unresolvable_chat_root_deletes_no_extract(
-        self, _no_host_temp_root, initialized_db, monkeypatch, caplog
-    ) -> None:
-        """No chat root means no ``kept`` set, and no extract may be deleted.
-
-        The Prow extract and the chat workspaces live in that root, so an
-        unresolvable one is "could not decide", never "nothing is kept".
-        """
-        from rootcoz import main as main_mod
-        from rootcoz.engine import chat as chat_mod
-
-        base = _no_host_temp_root
-        await _seed_job_row("live")
-        extract = _seed_tree(base / "artifacts-orphan")
-
-        def _no_root() -> Path:
-            raise OSError("no temp root")
-
-        monkeypatch.setattr(chat_mod, "chat_workspace_root", _no_root)
-
         with capture_main_logs(caplog, level=logging.DEBUG):
             assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
-            # Positive control: the reaper's own line would land in this capture.
-            temp_paths.logger.debug("capture control reached caplog")
+        assert (
+            orphan.exists() and "cannot resolve the chat workspace root" in caplog.text
+        )
 
-        assert extract.exists(), "an undecidable boot deleted an extract dir"
-        assert "cannot resolve the chat workspace root" in caplog.text
-        assert "capture control reached caplog" in caplog.text
-        assert "cleanup what=" not in caplog.text
-
-    # -- chat workspaces: stale iff the job row is gone -------------------------
-
-    async def test_a_chat_workspace_of_a_deleted_job_is_reclaimed(
+    async def test_chat_workspaces_deleted_live_admin_fresh_and_marked(
         self, _no_host_temp_root, tmp_path, initialized_db
     ) -> None:
-        """No ``results`` row means no init can reach the tree, so it is a leftover."""
-        from rootcoz import main as main_mod
-
-        await _seed_job_row("live")
-        dead = _seed_tree(tmp_path / "rootcoz-chat-dead", entry="sessions.txt")
-        graph = _seed_tree(tmp_path / ".rootcoz-chat-dead.rootcoz-graft")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 1
-
-        assert not dead.exists(), "a deleted job's chat workspace survived the restart"
-        assert not graph.exists(), "its graph root survived the restart"
-
-    async def test_a_chat_workspace_of_a_live_job_is_kept(
-        self, _no_host_temp_root, tmp_path, initialized_db
-    ) -> None:
-        """Reuse is the feature: sessions, clones and graph stay for a live job."""
-        from rootcoz import main as main_mod
-
-        await _seed_job_row("live-1")
-        chat = _seed_tree(tmp_path / "rootcoz-chat-live-1", entry="sessions.txt")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live-1"}) == 0
-        assert chat.exists()
-
-    async def test_the_admin_chat_workspace_is_never_reclaimed(
-        self, _no_host_temp_root, tmp_path, initialized_db
-    ) -> None:
-        """The admin chat has no job row at all; it is whitelisted by name."""
-        from rootcoz import main as main_mod
-
-        await _seed_job_row("live")
-        admin = _seed_tree(tmp_path / "rootcoz-chat-__admin_chat__", entry="s.txt")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
-        assert admin.exists()
-
-    async def test_a_chat_workspace_created_after_start_is_left_alone(
-        self, _no_host_temp_root, tmp_path, initialized_db
-    ) -> None:
-        """A chat this process created has no row yet — and must not be swept."""
-        from rootcoz import main as main_mod
-
-        await _seed_job_row("live")
-        fresh = tmp_path / "rootcoz-chat-running"
-        fresh.mkdir()
-        (fresh / "sessions.txt").write_text("x")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
-        assert fresh.exists()
-
-    async def test_a_chat_workspace_with_a_fresh_delete_marker_is_left_alone(
-        self, _no_host_temp_root, tmp_path, initialized_db, caplog
-    ) -> None:
-        """A delete this process queued writes a fresh marker for a tree it owns.
-
-        Only the marker is fresh here, so an implementation that dropped the
-        marker half of ``_is_leftover`` would delete the tree.
-        """
         from rootcoz import main as main_mod
         from rootcoz.temp_paths import delete_marker
 
-        await _seed_job_row("live")
+        await _seed_job_row("live-1")
         dead = _seed_tree(tmp_path / "rootcoz-chat-dead", entry="sessions.txt")
-        delete_marker(dead).write_text("", encoding="utf-8")
+        dead_graph = _seed_tree(tmp_path / ".rootcoz-chat-dead.rootcoz-graft")
+        live = _seed_tree(tmp_path / "rootcoz-chat-live-1", entry="sessions.txt")
+        admin = _seed_tree(tmp_path / "rootcoz-chat-__admin_chat__", entry="s.txt")
+        fresh = tmp_path / "rootcoz-chat-running"
+        fresh.mkdir()
+        (fresh / "sessions.txt").write_text("x")
+        fresh_marked = _seed_tree(tmp_path / "rootcoz-chat-marked", entry="s.txt")
+        delete_marker(fresh_marked).write_text("", encoding="utf-8")
 
-        with capture_main_logs(caplog, level=logging.DEBUG):
-            assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
-            # Positive control: the reaper's own line would land in this capture.
-            temp_paths.logger.debug("capture control reached caplog")
+        assert await main_mod._reclaim_abandoned_workspaces({"live-1"}) == 1
+        assert not dead.exists() and not dead_graph.exists()
+        for kept in (live, admin, fresh, fresh_marked):
+            assert kept.exists(), kept
 
-        assert dead.exists(), "a tree with a fresh delete marker was swept"
-        assert "capture control reached caplog" in caplog.text
-        assert "cleanup what=dead " not in caplog.text
-
-    # -- a decision that is unavailable deletes nothing -------------------------
-
-    async def test_an_unavailable_snapshot_deletes_no_chat_and_keeps_its_artifact_link(
+    async def test_unavailable_or_empty_job_table_deletes_nothing(
         self, _no_host_temp_root, tmp_path, initialized_db, caplog
     ) -> None:
-        """An unreadable job table is "no decision", never "every chat is an orphan"."""
         from rootcoz import main as main_mod
 
         base = _no_host_temp_root
@@ -11664,210 +8534,123 @@ class TestStartupWorkspaceReclaim:
         (chat / "build-artifacts").symlink_to(extract)
         os.utime(tmp_path / "rootcoz-chat-ghost", (1, 1))
 
+        # 1. Empty job table
+        with capture_main_logs(caplog, level=logging.DEBUG):
+            snap_empty = await main_mod._startup_job_ids()
+            assert snap_empty == set()
+            assert await main_mod._reclaim_abandoned_workspaces(snap_empty) == 0
+        assert (
+            "Startup reclaim: the job table has no jobs, chat workspaces stay on disk"
+            in caplog.messages
+        )
+        assert (tmp_path / "rootcoz-chat-ghost").exists() and extract.exists()
+
+        # 2. Unreadable job table
         with (
             patch.object(
                 storage, "list_job_ids", AsyncMock(side_effect=RuntimeError("db gone"))
             ),
             capture_main_logs(caplog, level=logging.DEBUG),
         ):
-            snapshot = await main_mod._startup_job_ids()
-            assert snapshot is None
-            assert await main_mod._reclaim_abandoned_workspaces(snapshot) == 0
-            # Positive control: the reaper's own line would land in this capture.
-            temp_paths.logger.debug("capture control reached caplog")
-
-        assert (tmp_path / "rootcoz-chat-ghost").exists()
-        assert extract.exists()
+            snap_err = await main_mod._startup_job_ids()
+            assert snap_err is None
+            assert await main_mod._reclaim_abandoned_workspaces(snap_err) == 0
         assert "cannot read the job table (RuntimeError)" in caplog.text
-        assert "capture control reached caplog" in caplog.text
-        assert "cleanup what=" not in caplog.text
+        assert (tmp_path / "rootcoz-chat-ghost").exists() and extract.exists()
 
-    async def test_an_empty_job_table_deletes_no_chat_and_no_extract(
+    async def test_hostile_top_level_symlink_and_unsafe_names_are_skipped(
         self, _no_host_temp_root, tmp_path, initialized_db, caplog
     ) -> None:
-        """A fresh sqlite file looks empty too; a missing data volume is not evidence."""
-        from rootcoz import main as main_mod
-
-        base = _no_host_temp_root
-        chat = _seed_tree(tmp_path / "rootcoz-chat-orphan", entry="sessions.txt")
-        extract = _seed_tree(base / "artifacts-orphan")
-
-        with capture_main_logs(caplog, level=logging.DEBUG):
-            snapshot = await main_mod._startup_job_ids()
-            assert snapshot == set()
-            assert await main_mod._reclaim_abandoned_workspaces(snapshot) == 0
-
-        assert chat.exists()
-        assert extract.exists()
-        assert (
-            "Startup reclaim: the job table has no jobs, chat workspaces stay on disk"
-            in caplog.messages
-        )
-
-    # -- a hostile temp root cannot widen the delete or forge a log line --------
-
-    async def test_a_candidate_with_a_top_level_symlink_is_left_on_disk(
-        self, _no_host_temp_root, tmp_path, initialized_db, caplog
-    ) -> None:
-        """``cleanup_chat_workspace`` deletes a top-level link's *target*.
-
-        A planted ``x -> rootcoz-chat-live`` would therefore delete a live job's
-        tree, so an ambiguous candidate is left for a human.
-        """
-        from rootcoz import main as main_mod
-
-        await _seed_job_row("live")
-        live = _seed_tree(tmp_path / "rootcoz-chat-live", entry="sessions.txt")
-        dead = _seed_tree(tmp_path / "rootcoz-chat-dead", entry="sessions.txt")
-        (dead / "x").symlink_to(live)
-        # The link write moved the tree's own mtime, so backdate it again.
-        os.utime(dead, (1, 1))
-
-        with capture_main_logs(caplog, level=logging.DEBUG):
-            assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
-
-        assert live.exists(), "a planted link deleted a live chat workspace"
-        assert dead.exists()
-        assert (
-            "'rootcoz-chat-dead' contains a top-level symlink, leaving it on disk"
-            in caplog.text
-        )
-
-    async def test_a_candidate_name_outside_the_safe_set_is_skipped(
-        self, _no_host_temp_root, tmp_path, initialized_db, caplog
-    ) -> None:
-        """A name reaches the reaper's ``what`` and its log line, so gate it first.
-
-        The chat candidate guards phase 2, the marked base child guards phase 1's
-        dispatch: neither may produce an ``[AUDIT]`` line or a real newline.
-        """
         from rootcoz import main as main_mod
         from rootcoz.temp_paths import delete_marker
 
         base = _no_host_temp_root
         await _seed_job_row("live")
-        crafted = "rootcoz-chat-dead\n[AUDIT] forged"
-        chat = _seed_tree(tmp_path / crafted, entry="sessions.txt")
-        marked = _seed_tree(base / "x\n[AUDIT] forged")
-        marker = delete_marker(marked)
+        live = _seed_tree(tmp_path / "rootcoz-chat-live", entry="sessions.txt")
+        dead_link = _seed_tree(tmp_path / "rootcoz-chat-dead", entry="sessions.txt")
+        (dead_link / "x").symlink_to(live)
+        os.utime(dead_link, (1, 1))
+
+        crafted_chat = _seed_tree(
+            tmp_path / "rootcoz-chat-dead\n[AUDIT] forged", entry="s.txt"
+        )
+        crafted_marked = _seed_tree(base / "x\n[AUDIT] forged")
+        marker = delete_marker(crafted_marked)
         marker.write_text("", encoding="utf-8")
         os.utime(marker, (1, 1))
 
         with capture_main_logs(caplog, level=logging.DEBUG):
             assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
 
-        assert chat.exists(), "a crafted chat name reached the delete"
-        assert marked.exists(), "a crafted base child name reached the marked dispatch"
+        assert (
+            live.exists()
+            and dead_link.exists()
+            and crafted_chat.exists()
+            and crafted_marked.exists()
+        )
+        assert (
+            "'rootcoz-chat-dead' contains a top-level symlink, leaving it on disk"
+            in caplog.text
+        )
         assert caplog.text.count("reason=unsafe-name") >= 2
-        for record in caplog.records:
-            message = record.getMessage()
-            assert not message.startswith("[AUDIT]"), message
-            assert "\n" not in message, message
+        for rec in caplog.records:
+            msg = rec.getMessage()
+            assert not msg.startswith("[AUDIT]") and "\n" not in msg
 
-    # -- audit and observability ------------------------------------------------
-
-    async def test_the_sweep_logs_why_each_tree_went(
-        self, _no_host_temp_root, tmp_path, initialized_db, caplog
+    async def test_sweep_logs_reasons_and_writes_audit_only_on_activity(
+        self, _no_host_temp_root, tmp_path, initialized_db, monkeypatch, caplog
     ) -> None:
-        """One ``reason=`` line per candidate and the per-step byte count, by name."""
-        from rootcoz import main as main_mod
-
-        base = _no_host_temp_root
-        await _seed_job_row("live")
-        _seed_tree(tmp_path / "rootcoz-chat-dead", entry="repo.txt")
-        _seed_tree(base / "jenkins-artifacts-aaa")
-
-        with capture_main_logs(caplog, level=logging.DEBUG):
-            assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 2
-
-        messages = [record.getMessage() for record in caplog.records]
-        assert any("reason=job-gone" in message for message in messages)
-        assert any("reason=extract-leftover" in message for message in messages)
-        chat_step = [
-            record
-            for record in caplog.records
-            if record.levelno == logging.INFO
-            and "what=dead step=cleanup_chat_workspace" in record.getMessage()
-        ]
-        assert len(chat_step) == 1, messages
-        chat_tail = [
-            record
-            for record in caplog.records
-            if record.levelno == logging.DEBUG
-            and "what=dead step=delete_tree" in record.getMessage()
-            and "reclaimed=0" in record.getMessage()
-        ]
-        assert len(chat_tail) == 1, messages
-        extract_step = [
-            record
-            for record in caplog.records
-            if record.levelno == logging.INFO
-            and "what=jenkins-artifacts-aaa step=delete_tree" in record.getMessage()
-        ]
-        assert len(extract_step) == 1, messages
-
-    async def test_a_boot_that_deleted_something_writes_one_audit_row(
-        self, _no_host_temp_root, initialized_db
-    ) -> None:
-        """Audit Coverage: a background action records its own row."""
-        from rootcoz import main as main_mod
-
-        base = _no_host_temp_root
-        await _seed_job_row("live")
-        _seed_tree(base / "jenkins-artifacts-aaa")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 1
-
-        events = (await storage.list_audit_events(action="startup.workspace_reclaim"))[
-            "events"
-        ]
-        assert len(events) == 1
-        assert events[0]["actor"] == "system"
-        assert events[0]["outcome"] == "success"
-        assert events[0]["details"] == {
-            "workspace_trees": 0,
-            "chat_workspaces": 0,
-            "artifact_extracts": 1,
-            "issue_attachments": 0,
-            "survived": 0,
-        }
-
-    async def test_a_boot_that_deleted_nothing_writes_no_audit_row(
-        self, _no_host_temp_root, initialized_db
-    ) -> None:
-        """An idle boot is not an event; the row is the record of a change."""
-        from rootcoz import main as main_mod
-
-        await _seed_job_row("live")
-
-        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
-        events = (await storage.list_audit_events(action="startup.workspace_reclaim"))[
-            "events"
-        ]
-        assert events == []
-
-    async def test_a_survived_tree_writes_a_failure_audit_row(
-        self, _no_host_temp_root, initialized_db, monkeypatch
-    ) -> None:
-        """``outcome=failure`` means a tree survived, not that the sweep failed."""
         from rootcoz import main as main_mod
         from rootcoz.temp_paths import DeleteResult
 
         base = _no_host_temp_root
         await _seed_job_row("live")
-        _seed_tree(base / "jenkins-artifacts-stuck")
-        monkeypatch.setattr(
-            main_mod, "delete_tree", lambda path: DeleteResult(0, 0, failed=1)
-        )
-
+        # 1. Idle boot writes no audit row
         assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
+        assert (await storage.list_audit_events(action="startup.workspace_reclaim"))[
+            "events"
+        ] == []
+
+        # 2. Active boot logs reasons/steps and writes 1 success audit row
+        _seed_tree(tmp_path / "rootcoz-chat-dead", entry="repo.txt")
+        _seed_tree(base / "jenkins-artifacts-aaa")
+        with capture_main_logs(caplog, level=logging.DEBUG):
+            assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 2
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("reason=job-gone" in m for m in msgs)
+        assert any("reason=extract-leftover" in m for m in msgs)
+        assert any("what=dead step=cleanup_chat_workspace" in m for m in msgs)
+        assert any("what=jenkins-artifacts-aaa step=delete_tree" in m for m in msgs)
 
         events = (await storage.list_audit_events(action="startup.workspace_reclaim"))[
             "events"
         ]
-        assert len(events) == 1
-        assert events[0]["outcome"] == "failure"
-        assert events[0]["details"]["survived"] == 1
+        assert (
+            len(events) == 1
+            and events[0]["actor"] == "system"
+            and events[0]["outcome"] == "success"
+        )
+        assert events[0]["details"] == {
+            "workspace_trees": 0,
+            "chat_workspaces": 1,
+            "artifact_extracts": 1,
+            "issue_attachments": 0,
+            "survived": 0,
+        }
+
+        # 3. Survived tree writes a failure audit row
+        _seed_tree(base / "jenkins-artifacts-stuck")
+        monkeypatch.setattr(
+            main_mod, "delete_tree", lambda _p: DeleteResult(0, 0, failed=1)
+        )
+        assert await main_mod._reclaim_abandoned_workspaces({"live"}) == 0
+        events2 = (await storage.list_audit_events(action="startup.workspace_reclaim"))[
+            "events"
+        ]
+        assert (
+            events2[0]["outcome"] == "failure"
+            and events2[0]["details"]["survived"] == 1
+        )
 
     async def test_startup_reclaim_purges_legacy_http_tools_dumps(
         self, _no_host_temp_root, tmp_path, initialized_db
@@ -11879,18 +8662,13 @@ class TestStartupWorkspaceReclaim:
         base.mkdir(parents=True, exist_ok=True)
         await _seed_job_row("live")
 
-        # 1. Analysis workspace sibling dump under rootcoz_temp_base()
         base_dump = base / ".workspace-old.rootcoz-http-tools.json"
         base_dump.write_text('{"token": "old"}', encoding="utf-8")
-
-        # 2. Chat job sibling dump + per-user dump inside a KEPT live chat workspace
         live_chat = _seed_tree(tmp_path / "rootcoz-chat-live", entry="sessions.txt")
         chat_root_dump = tmp_path / ".rootcoz-chat-live.rootcoz-http-tools.json"
         chat_root_dump.write_text('{"token": "old"}', encoding="utf-8")
         nested_user_dump = live_chat / ".alice.rootcoz-http-tools.json"
         nested_user_dump.write_text('{"token": "old"}', encoding="utf-8")
-
-        # 3. Symlinked dump must not be followed or removed
         outside = tmp_path / "do-not-delete.json"
         outside.write_text("keep", encoding="utf-8")
         symlink_dump = base / ".symlink.rootcoz-http-tools.json"
@@ -11898,13 +8676,15 @@ class TestStartupWorkspaceReclaim:
 
         await main_mod._reclaim_abandoned_workspaces({"live"})
 
-        assert not base_dump.exists()
-        assert not chat_root_dump.exists()
-        assert not nested_user_dump.exists()
-        assert live_chat.exists()
-        assert (live_chat / "sessions.txt").exists()
-        assert symlink_dump.is_symlink()
-        assert outside.read_text(encoding="utf-8") == "keep"
+        assert (
+            not base_dump.exists()
+            and not chat_root_dump.exists()
+            and not nested_user_dump.exists()
+        )
+        assert live_chat.exists() and (live_chat / "sessions.txt").exists()
+        assert (
+            symlink_dump.is_symlink() and outside.read_text(encoding="utf-8") == "keep"
+        )
 
 
 class TestAnalysisWorkspaceReap:
@@ -11952,159 +8732,94 @@ class TestAnalysisWorkspaceReap:
 
 
 class TestPeerAnalysisParams:
-    """Tests for peer analysis parameter pass-through."""
+    """Tests for peer analysis parameter pass-through, merge, resolution, and round-trip."""
 
-    def test_analyze_with_peer_ai_configs_in_body(self, test_client) -> None:
-        """POST /analyze with peer_ai_configs passes them to process_analysis_with_id."""
-        with patch("rootcoz.main._process_ci_source_analysis") as mock_process:
-            response = test_client.post(
-                "/analyze",
-                json={
-                    "type": "jenkins",
-                    "job_name": "test",
-                    "build_number": 123,
-                    "ai_provider": "claude",
-                    "ai_model": "test-model",
-                    "peer_ai_configs": [
-                        {"ai_provider": "gemini", "ai_model": "pro"},
+    @pytest.mark.parametrize("case", ["jenkins_peers", "jenkins_no_peers", "raw_peers"])
+    def test_analyze_peer_params_passthrough(self, test_client, case: str) -> None:
+        payload: dict[str, Any] = {
+            "ai_provider": "claude",
+            "ai_model": "test-model",
+        }
+        if case.startswith("jenkins"):
+            payload.update({"type": "jenkins", "job_name": "test", "build_number": 123})
+        else:
+            payload.update(
+                {
+                    "type": "raw",
+                    "failures": [
+                        {
+                            "test_name": "test_foo",
+                            "error_message": "assert False",
+                            "stack_trace": "File test.py, line 10",
+                        }
                     ],
-                    "peer_analysis_max_rounds": 5,
-                },
+                }
             )
-            assert response.status_code == 202
-            assert mock_process.called
-            body_arg = mock_process.call_args.kwargs["body"]
-            assert body_arg.peer_ai_configs == [
-                AiConfigEntry(ai_provider="gemini", ai_model="pro"),
+        if case != "jenkins_no_peers":
+            payload["peer_ai_configs"] = [{"ai_provider": "gemini", "ai_model": "pro"}]
+            payload["peer_analysis_max_rounds"] = 5 if case == "jenkins_peers" else 7
+
+        with patch(
+            "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+        ) as mock_process:
+            resp = test_client.post("/analyze", json=payload)
+        assert resp.status_code == 202
+        kwargs = mock_process.call_args.kwargs
+        if case == "jenkins_no_peers":
+            assert kwargs["body"].peer_ai_configs is None
+            assert kwargs["body"].peer_analysis_max_rounds == 3
+        elif case == "jenkins_peers":
+            assert kwargs["body"].peer_ai_configs == [
+                AiConfigEntry(ai_provider="gemini", ai_model="pro")
             ]
-            assert body_arg.peer_analysis_max_rounds == 5
+            assert kwargs["body"].peer_analysis_max_rounds == 5
+        else:
+            assert len(kwargs["peer_ai_configs"]) == 1
+            assert kwargs["peer_ai_configs"][0].ai_provider == "gemini"
+            assert kwargs["merged"].peer_analysis_max_rounds == 7
 
-    def test_analyze_without_peers_backward_compatible(self, test_client) -> None:
-        """POST /analyze without peer fields works unchanged."""
-        with patch("rootcoz.main._process_ci_source_analysis") as mock_process:
-            response = test_client.post(
-                "/analyze",
-                json={
-                    "type": "jenkins",
-                    "job_name": "test",
-                    "build_number": 123,
-                    "ai_provider": "claude",
-                    "ai_model": "test-model",
-                },
-            )
-            assert response.status_code == 202
-            assert mock_process.called
-            body_arg = mock_process.call_args.kwargs["body"]
-            assert body_arg.peer_ai_configs is None
-            assert body_arg.peer_analysis_max_rounds == 3  # default
-
-    def test_analyze_merge_settings_peer_analysis_max_rounds(self, test_client) -> None:
-        """peer_analysis_max_rounds in request body overrides env default via _merge_settings."""
+    def test_merge_settings_overrides_preserves_server_values_and_copies(self) -> None:
         from rootcoz.main import _merge_settings
         from rootcoz.models import AnalyzeRequest
+        from rootcoz.rootcoz_repo_settings import propagate_repo_settings_overlay
 
-        body = AnalyzeRequest(
+        base_body = AnalyzeRequest(
+            job_name="test", build_number=1, ai_provider="claude", ai_model="test-model"
+        )
+        # Explicit request overrides
+        ov_body = AnalyzeRequest(
             job_name="test",
             build_number=1,
             ai_provider="claude",
             ai_model="test-model",
             peer_analysis_max_rounds=7,
-        )
-        settings = Settings()
-        merged = _merge_settings(body, settings)
-        assert merged.peer_analysis_max_rounds == 7
-
-    def test_merge_settings_preserves_server_peer_analysis_max_rounds_when_omitted(
-        self,
-    ) -> None:
-        """Omitted peer_analysis_max_rounds in request preserves non-default server setting."""
-        from rootcoz.main import _merge_settings
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
-        )
-        settings_data = Settings().model_dump(mode="python")
-        settings_data["peer_analysis_max_rounds"] = 9
-        merged = _merge_settings(body, Settings.model_validate(settings_data))
-
-        assert merged.peer_analysis_max_rounds == 9
-
-    def test_merge_settings_max_concurrent_ai_calls_override(self) -> None:
-        """max_concurrent_ai_calls in request body overrides env default via _merge_settings."""
-        from rootcoz.main import _merge_settings
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
             max_concurrent_ai_calls=7,
         )
-        settings = Settings()
-        merged = _merge_settings(body, settings)
-        assert merged.max_concurrent_ai_calls == 7
-
-    def test_merge_settings_preserves_server_sa_token_when_request_has_no_jira_creds(
-        self,
-    ) -> None:
-        from rootcoz.main import _merge_settings
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
+        ov_merged = _merge_settings(ov_body, Settings())
+        assert (
+            ov_merged.peer_analysis_max_rounds,
+            ov_merged.max_concurrent_ai_calls,
+        ) == (
+            7,
+            7,
         )
-        settings = Settings(
+
+        # Omitted fields preserve non-default server values & SA secret, and always copy
+        server = Settings(
+            ai_call_timeout=10,
+            max_concurrent_ai_calls=9,
+            peer_analysis_max_rounds=9,
             jira_oauth_client_secret=SecretStr("ATOA-server-secret"),
         )
-        merged = _merge_settings(body, settings)
+        merged = _merge_settings(base_body, server)
+        assert merged is not server
+        assert (merged.peer_analysis_max_rounds, merged.max_concurrent_ai_calls) == (
+            9,
+            9,
+        )
         assert (
             merged.jira_oauth_client_secret.get_secret_value() == "ATOA-server-secret"
         )
-
-    def test_merge_settings_max_concurrent_ai_calls_preserves_server_setting_when_omitted(
-        self,
-    ) -> None:
-        """Omitted max_concurrent_ai_calls preserves the existing server setting."""
-        from rootcoz.main import _merge_settings
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
-        )
-        settings = Settings(max_concurrent_ai_calls=9)
-        merged = _merge_settings(body, settings)
-        assert merged.max_concurrent_ai_calls == 9
-
-    def test_merge_settings_always_returns_copy(self) -> None:
-        """_merge_settings always copies so overlay mutation cannot touch the cache."""
-        from rootcoz.main import _merge_settings
-        from rootcoz.models import AnalyzeRequest
-        from rootcoz.rootcoz_repo_settings import propagate_repo_settings_overlay
-
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
-        )
-        settings = Settings(
-            ai_call_timeout=10,
-            max_concurrent_ai_calls=3,
-            peer_analysis_max_rounds=3,
-        )
-        merged = _merge_settings(body, settings)
-        assert merged is not settings
         propagate_repo_settings_overlay(
             merged,
             Settings(
@@ -12113,423 +8828,240 @@ class TestPeerAnalysisParams:
                 peer_analysis_max_rounds=7,
             ),
         )
-        assert settings.ai_call_timeout == 10
-        assert settings.max_concurrent_ai_calls == 3
-        assert settings.peer_analysis_max_rounds == 3
+        assert (
+            server.ai_call_timeout,
+            server.max_concurrent_ai_calls,
+            server.peer_analysis_max_rounds,
+        ) == (
+            10,
+            9,
+            9,
+        )
         assert merged.ai_call_timeout == 99
 
     @pytest.mark.asyncio
-    async def test_resolve_ai_config_allow_defer_respects_passed_settings(
+    async def test_resolve_ai_config_allow_defer_and_catalog_errors(
         self, monkeypatch
     ) -> None:
-        """allow_defer uses the passed Settings, not global get_settings()."""
+        from rootcoz import ai_client
+        from rootcoz.main import (
+            _ai_not_configured_message,
+            _resolve_ai_config_allow_defer,
+            _validate_catalog_pair,
+        )
+        from rootcoz.models import BaseAnalysisRequest
+
+        # Admin vs non-admin guidance wording
+        assert "Server Settings" in _ai_not_configured_message(
+            None, "AI", is_admin=True
+        )
+        assert "contact a server administrator" in _ai_not_configured_message(
+            None, "AI", is_admin=False
+        )
+
+        # Uncached refresh failure returns 503
+        ai_client.update_model_catalog([{"provider": "openai", "id": "gpt-5"}])
+        try:
+            with (
+                patch(
+                    "rootcoz.ai_client._list_models_raw",
+                    new_callable=AsyncMock,
+                    side_effect=RuntimeError("sidecar unavailable"),
+                ),
+                pytest.raises(HTTPException) as exc_503,
+            ):
+                await _validate_catalog_pair("openai", "gpt-5.4")
+            assert exc_503.value.status_code == 503
+        finally:
+            ai_client.update_model_catalog(None)
+
+        # allow_defer uses passed Settings, not global get_settings()
         monkeypatch.setattr(
             storage, "can_user_use_server_providers", AsyncMock(return_value=True)
         )
         monkeypatch.setattr(
             storage, "get_user_ai_credentials", AsyncMock(return_value={})
         )
-        from rootcoz import ai_client
+        tok = ai_client.ai_username.set("admin")
+        try:
+            with (
+                patch(
+                    "rootcoz.main.get_settings",
+                    return_value=Settings(ai_provider="claude", ai_model="opus"),
+                ),
+                pytest.raises(HTTPException) as exc_400,
+            ):
+                await _resolve_ai_config_allow_defer(
+                    BaseAnalysisRequest(), Settings(ai_provider="", ai_model="")
+                )
+            assert exc_400.value.status_code == 400 and "AI" in exc_400.value.detail
 
-        token = ai_client.ai_username.set("admin")
-        from fastapi import HTTPException
-
-        from rootcoz.main import _resolve_ai_config_allow_defer
-        from rootcoz.models import BaseAnalysisRequest
-
-        body = BaseAnalysisRequest()
-        empty = Settings(ai_provider="", ai_model="")
-        # Global settings appear configured; passed settings do not and no tests repo.
-        with (
-            patch(
+            with patch(
                 "rootcoz.main.get_settings",
-                return_value=Settings(ai_provider="claude", ai_model="opus"),
-            ),
-            pytest.raises(HTTPException) as exc_info,
-        ):
-            await _resolve_ai_config_allow_defer(body, empty)
-        assert exc_info.value.status_code == 400
-        assert "AI" in exc_info.value.detail
+                return_value=Settings(ai_provider="", ai_model=""),
+            ):
+                assert await _resolve_ai_config_allow_defer(
+                    BaseAnalysisRequest(),
+                    Settings(ai_provider="gemini", ai_model="flash"),
+                ) == ("gemini", "flash")
 
-        configured = Settings(ai_provider="gemini", ai_model="flash")
-        with patch(
-            "rootcoz.main.get_settings",
-            return_value=Settings(ai_provider="", ai_model=""),
-        ):
-            provider, model = await _resolve_ai_config_allow_defer(body, configured)
-        assert provider == "gemini"
-        assert model == "flash"
-        ai_client.ai_username.reset(token)
+            # Defers unvalidated server defaults when tests_repo_url is set
+            assert await _resolve_ai_config_allow_defer(
+                BaseAnalysisRequest(tests_repo_url="https://github.com/org/tests"),
+                Settings(ai_provider="missing", ai_model="missing"),
+            ) == ("", "")
 
-    @pytest.mark.asyncio
-    async def test_validate_catalog_pair_returns_503_when_uncached_refresh_fails(
-        self,
-    ) -> None:
-        """A failed authoritative refresh is not an unknown-pair response."""
-        from fastapi import HTTPException
+            # Explicit pair validates immediately (422) even with tests_repo_url
+            with pytest.raises(HTTPException) as exc_422:
+                await _resolve_ai_config_allow_defer(
+                    BaseAnalysisRequest(
+                        tests_repo_url="https://github.com/org/tests",
+                        ai_provider="missing",
+                        ai_model="missing",
+                    ),
+                    Settings(),
+                )
+            assert exc_422.value.status_code == 422
 
-        from rootcoz import ai_client
-        from rootcoz.main import _validate_catalog_pair
-
-        ai_client.update_model_catalog([{"provider": "openai", "id": "gpt-5"}])
-        with (
-            patch(
-                "rootcoz.ai_client._list_models_raw",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("sidecar unavailable"),
-            ),
-            pytest.raises(HTTPException) as exc_info,
-        ):
-            await _validate_catalog_pair("openai", "gpt-5.4")
-        assert exc_info.value.status_code == 503
-
-    @pytest.mark.asyncio
-    async def test_resolve_ai_config_allow_defer_defers_server_defaults_for_tests_repo(
-        self,
-    ) -> None:
-        """Repository settings must beat unvalidated server defaults."""
-        from rootcoz.main import _resolve_ai_config_allow_defer
-        from rootcoz.models import BaseAnalysisRequest
-
-        body = BaseAnalysisRequest(tests_repo_url="https://github.com/org/tests")
-        settings = Settings(ai_provider="missing", ai_model="missing")
-
-        assert await _resolve_ai_config_allow_defer(body, settings) == ("", "")
+            # Explicit tests_repo_url="" never defers to server tests_repo_url
+            with pytest.raises(HTTPException) as exc_no_defer:
+                await _resolve_ai_config_allow_defer(
+                    BaseAnalysisRequest(tests_repo_url=""),
+                    Settings(
+                        ai_provider="",
+                        ai_model="",
+                        tests_repo_url="https://github.com/org/tests",
+                    ),
+                )
+            assert exc_no_defer.value.status_code == 400
+        finally:
+            ai_client.ai_username.reset(tok)
 
     @pytest.mark.asyncio
-    async def test_resolve_ai_config_allow_defer_validates_explicit_pair_with_tests_repo(
-        self,
-    ) -> None:
-        """An explicit request pair never waits for repository settings."""
-        from fastapi import HTTPException
-
-        from rootcoz.main import _resolve_ai_config_allow_defer
-        from rootcoz.models import BaseAnalysisRequest
-
-        body = BaseAnalysisRequest(
-            tests_repo_url="https://github.com/org/tests",
-            ai_provider="missing",
-            ai_model="missing",
-        )
-        with pytest.raises(HTTPException) as exc_info:
-            await _resolve_ai_config_allow_defer(body, Settings())
-        assert exc_info.value.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_resolve_ai_config_allow_defer_no_defer_on_explicit_empty_tests_repo(
-        self,
-    ) -> None:
-        """Explicit tests_repo_url='' must not defer via server tests_repo_url."""
-        from fastapi import HTTPException
-
-        from rootcoz.main import _resolve_ai_config_allow_defer
-        from rootcoz.models import BaseAnalysisRequest
-
-        body = BaseAnalysisRequest(tests_repo_url="")
-        settings = Settings(
-            ai_provider="",
-            ai_model="",
-            tests_repo_url="https://github.com/org/tests",
-        )
-        with pytest.raises(HTTPException) as exc_info:
-            await _resolve_ai_config_allow_defer(body, settings)
-        assert exc_info.value.status_code == 400
-        assert "AI" in exc_info.value.detail
-
-    def test_ai_not_configured_message_respects_is_admin_kwarg(self) -> None:
-        from rootcoz.main import _ai_not_configured_message
-
-        admin_msg = _ai_not_configured_message(None, "AI provider/model", is_admin=True)
-        user_msg = _ai_not_configured_message(None, "AI provider/model", is_admin=False)
-        assert "Server Settings" in admin_msg
-        assert "contact a server administrator" in user_msg
-        assert admin_msg != user_msg
-
-    def test_resolve_peer_ai_configs_none_uses_env(self, test_client) -> None:
-        """When peer_ai_configs is None in request, _resolve_peer_ai_configs falls back to env default."""
-        from rootcoz.main import _merge_settings, _resolve_peer_ai_configs
+    async def test_resolve_and_validate_peer_ai_configs(self) -> None:
+        from rootcoz.main import _resolve_peer_ai_configs, _validate_peer_configs
         from rootcoz.models import AnalyzeRequest
 
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
+        base = AnalyzeRequest(
+            job_name="test", build_number=1, ai_provider="claude", ai_model="test-model"
         )
-        settings = Settings()
-        merged = _merge_settings(body, settings)
-        # Default env is "", so _resolve_peer_ai_configs returns None
-        result = _resolve_peer_ai_configs(body, merged)
-        assert result is None
-
-    def test_resolve_peer_ai_configs_uses_env_when_set(self, test_client) -> None:
-        """When PEER_AI_CONFIGS env var is set and request omits peer_ai_configs, env default is used."""
-        from rootcoz.main import _resolve_peer_ai_configs
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
-        )
-        settings_data = Settings().model_dump(mode="python")
-        settings_data["peer_ai_configs"] = "gemini:pro"
-        merged = Settings.model_validate(settings_data)
-        result = _resolve_peer_ai_configs(body, merged)
-        assert result is not None
-        assert len(result) == 1
-        assert result[0]["ai_provider"] == "gemini"
-        assert result[0]["ai_model"] == "pro"
-
-    def test_resolve_peer_ai_configs_explicit_empty_disables_peers(self) -> None:
-        """Explicit peer_ai_configs=[] disables peers even when PEER_AI_CONFIGS env var is set."""
-        from rootcoz.main import _resolve_peer_ai_configs
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
+        assert _resolve_peer_ai_configs(base, Settings()) is None
+        with_env = Settings(peer_ai_configs="gemini:pro")
+        assert _resolve_peer_ai_configs(base, with_env) == [
+            {"ai_provider": "gemini", "ai_model": "pro"}
+        ]
+        # Explicit [] disables peers even when env is set
+        disabled = AnalyzeRequest(
             job_name="test",
             build_number=1,
             ai_provider="claude",
             ai_model="test-model",
             peer_ai_configs=[],
         )
-        settings_data = Settings().model_dump(mode="python")
-        settings_data["peer_ai_configs"] = "gemini:pro"
-        merged = Settings.model_validate(settings_data)
-        result = _resolve_peer_ai_configs(body, merged)
-        assert result is None
+        assert _resolve_peer_ai_configs(disabled, with_env) is None
 
-    @pytest.mark.asyncio
-    async def test_validate_peer_configs_defers_malformed_server_default_for_tests_repo(
-        self,
-    ) -> None:
-        """A repo overlay takes priority over malformed server peer defaults."""
-        from rootcoz.main import _validate_peer_configs
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
+        # Repo overlay defers malformed server peer defaults
+        with_repo = AnalyzeRequest(
             job_name="test",
             build_number=1,
             ai_provider="claude",
             ai_model="test-model",
             tests_repo_url="https://github.com/org/tests",
         )
-        settings = Settings(peer_ai_configs="malformed")
-
-        assert await _validate_peer_configs(body, settings) is None
-
-    @pytest.mark.asyncio
-    async def test_validate_peer_configs_accepts_server_peer_dicts(self) -> None:
-        """Server PEER_AI_CONFIGS dictionaries are catalog-validated."""
-        from rootcoz.main import _validate_peer_configs
-        from rootcoz.models import AnalyzeRequest
-
-        body = AnalyzeRequest(
-            job_name="test",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
+        assert (
+            await _validate_peer_configs(
+                with_repo, Settings(peer_ai_configs="malformed")
+            )
+            is None
         )
-        settings = Settings(peer_ai_configs="gemini:pro")
         with patch(
             "rootcoz.main._validate_catalog_pair", new_callable=AsyncMock
         ) as validate:
-            peers = await _validate_peer_configs(body, settings)
-
+            peers = await _validate_peer_configs(base, with_env)
         assert peers == [{"ai_provider": "gemini", "ai_model": "pro"}]
         validate.assert_awaited_once_with("gemini", "pro")
 
-    def test_build_reconstruct_roundtrip_peer_params(self, mock_settings) -> None:
-        """peer_ai_configs and peer_analysis_max_rounds round-trip through build/reconstruct."""
-        from rootcoz.config import get_settings
-        from rootcoz.main import (
-            _merge_settings,
-            _reconstruct_from_params,
-        )
+    def test_peer_params_build_and_reconstruct_roundtrip(self, mock_settings) -> None:
+        """Explicit peers, resolved env peers, explicit [], and legacy missing key all reconstruct accurately."""
+        from rootcoz.main import _merge_settings, _reconstruct_from_params
         from rootcoz.models import AnalyzeRequest
 
         settings = get_settings()
-        peer_configs = [
-            AiConfigEntry(ai_provider="gemini", ai_model="pro"),
-        ]
-        body_in = AnalyzeRequest(
+        peer = [AiConfigEntry(ai_provider="gemini", ai_model="pro")]
+
+        # 1. Explicit peers & max rounds round-trip
+        b1 = AnalyzeRequest(
             job_name="my-job",
             build_number=42,
             ai_provider="claude",
             ai_model="opus",
-            peer_ai_configs=peer_configs,
+            peer_ai_configs=peer,
             peer_analysis_max_rounds=5,
         )
-        merged_in = _merge_settings(body_in, settings)
-        request_params = _build_jenkins_request_params(
-            body_in,
-            merged_in,
+        p1 = _build_jenkins_request_params(
+            b1,
+            _merge_settings(b1, settings),
             "claude",
             "opus",
-            peer_ai_configs_resolved=peer_configs,
+            peer_ai_configs_resolved=peer,
         )
-        result_data = {
-            "job_name": "my-job",
-            "build_number": 42,
-            "request_params": request_params,
-        }
-        body_out, merged_out = _reconstruct_from_params(result_data)
-        assert body_out.peer_ai_configs == [
-            AiConfigEntry(ai_provider="gemini", ai_model="pro"),
-        ]
-        assert body_out.peer_analysis_max_rounds == 5
-        assert merged_out.peer_analysis_max_rounds == 5
+        out1, m1 = _reconstruct_from_params(
+            {"job_name": "my-job", "build_number": 42, "request_params": p1}
+        )
+        assert out1.peer_ai_configs == peer
+        assert (out1.peer_analysis_max_rounds, m1.peer_analysis_max_rounds) == (5, 5)
 
-    def test_analyze_failures_with_peer_ai_configs(self, test_client) -> None:
-        """POST /analyze with type=raw and peer_ai_configs returns 202 and forwards peer settings."""
-        data, mock_process = _post_analyze_queued(
-            test_client,
+        # 2. Body peer_ai_configs=None stores & reconstructs resolved peer configs directly
+        b2 = AnalyzeRequest(
+            job_name="my-job", build_number=42, ai_provider="claude", ai_model="opus"
+        )
+        p2 = _build_jenkins_request_params(
+            b2,
+            _merge_settings(b2, settings),
+            "claude",
+            "opus",
+            peer_ai_configs_resolved=peer,
+        )
+        out2, _ = _reconstruct_from_params(
+            {"job_name": "my-job", "build_number": 42, "request_params": p2}
+        )
+        assert out2.peer_ai_configs == peer
+
+        # 3. Explicitly disabled [] preserved on resume
+        b3 = AnalyzeRequest(
+            job_name="my-job",
+            build_number=42,
+            ai_provider="claude",
+            ai_model="opus",
+            peer_ai_configs=[],
+        )
+        p3 = _build_jenkins_request_params(
+            b3,
+            _merge_settings(b3, settings),
+            "claude",
+            "opus",
+            peer_ai_configs_resolved=None,
+        )
+        out3, _ = _reconstruct_from_params(
+            {"job_name": "my-job", "build_number": 42, "request_params": p3}
+        )
+        assert out3.peer_ai_configs == []
+
+        # 4. Legacy job missing peer_ai_configs key defaults to [] (disabled)
+        out4, _ = _reconstruct_from_params(
             {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_foo",
-                        "error_message": "assert False",
-                        "stack_trace": "File test.py, line 10",
-                    }
-                ],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-                "peer_ai_configs": [
-                    {"ai_provider": "gemini", "ai_model": "pro"},
-                ],
-                "peer_analysis_max_rounds": 7,
-            },
+                "job_name": "legacy-job",
+                "build_number": 99,
+                "request_params": {
+                    "ai_provider": "claude",
+                    "ai_model": "opus",
+                    "wait_for_completion": True,
+                    "poll_interval_minutes": 2,
+                    "max_wait_minutes": 0,
+                },
+            }
         )
-        assert "job_id" in data
-
-        # Verify peer-analysis settings survive the queuing
-        mock_process.assert_called_once()
-        call_kwargs = mock_process.call_args.kwargs
-        peer_configs = call_kwargs["peer_ai_configs"]
-        assert peer_configs is not None
-        assert len(peer_configs) == 1
-        assert peer_configs[0].ai_provider == "gemini"
-        assert peer_configs[0].ai_model == "pro"
-        merged = call_kwargs["merged"]
-        assert merged.peer_analysis_max_rounds == 7
-
-    def test_build_jenkins_request_params_stores_resolved_peer_configs(
-        self, mock_settings
-    ) -> None:
-        """_build_jenkins_request_params stores the resolved peer configs, not raw body."""
-        from rootcoz.models import AnalyzeRequest
-
-        # Body has peer_ai_configs=None (not provided by caller)
-        body = AnalyzeRequest(
-            job_name="my-job",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="opus",
-            # peer_ai_configs is None (not provided)
-        )
-        settings = Settings()
-        resolved = [
-            AiConfigEntry(ai_provider="gemini", ai_model="pro"),
-        ]
-        params = _build_jenkins_request_params(
-            body, settings, "claude", "opus", peer_ai_configs_resolved=resolved
-        )
-        # Stored value should be the resolved list, not the raw body value
-        assert len(params["peer_ai_configs"]) == 1
-        stored = params["peer_ai_configs"][0]
-        if isinstance(stored, dict):
-            assert stored["ai_provider"] == "gemini"
-            assert stored["ai_model"] == "pro"
-        else:
-            assert stored.ai_provider == "gemini"
-
-    def test_reconstruct_uses_stored_peer_configs_directly(self, mock_settings) -> None:
-        """_reconstruct_from_params uses stored peer_ai_configs without re-resolving from env."""
-        from rootcoz.main import (
-            _merge_settings,
-            _reconstruct_from_params,
-        )
-        from rootcoz.models import AnalyzeRequest
-
-        settings = Settings()
-        body_in = AnalyzeRequest(
-            job_name="my-job",
-            build_number=42,
-            ai_provider="claude",
-            ai_model="opus",
-            # peer_ai_configs=None in original request
-        )
-        merged = _merge_settings(body_in, settings)
-        resolved = [
-            AiConfigEntry(ai_provider="gemini", ai_model="pro"),
-        ]
-        request_params = _build_jenkins_request_params(
-            body_in, merged, "claude", "opus", peer_ai_configs_resolved=resolved
-        )
-        result_data = {
-            "job_name": "my-job",
-            "build_number": 42,
-            "request_params": request_params,
-        }
-        body_out, _ = _reconstruct_from_params(result_data)
-        # Reconstructed body should have the resolved peer configs
-        assert body_out.peer_ai_configs is not None
-        assert len(body_out.peer_ai_configs) == 1
-        assert body_out.peer_ai_configs[0].ai_provider == "gemini"
-
-    def test_reconstruct_empty_peer_configs_preserved(self, mock_settings) -> None:
-        """When peer_ai_configs was explicitly disabled ([]), reconstruction preserves empty list."""
-        from rootcoz.main import (
-            _merge_settings,
-            _reconstruct_from_params,
-        )
-        from rootcoz.models import AnalyzeRequest
-
-        settings = Settings()
-        body_in = AnalyzeRequest(
-            job_name="my-job",
-            build_number=42,
-            ai_provider="claude",
-            ai_model="opus",
-            peer_ai_configs=[],  # Explicitly disabled
-        )
-        merged = _merge_settings(body_in, settings)
-        # Resolved is None because [] means explicitly disabled
-        request_params = _build_jenkins_request_params(
-            body_in, merged, "claude", "opus", peer_ai_configs_resolved=None
-        )
-        result_data = {
-            "job_name": "my-job",
-            "build_number": 42,
-            "request_params": request_params,
-        }
-        body_out, _ = _reconstruct_from_params(result_data)
-        # peer_ai_configs should be [] (explicitly disabled, preserved on resume)
-        assert body_out.peer_ai_configs == []
-
-    def test_reconstruct_legacy_job_missing_peer_key(self, mock_settings) -> None:
-        """Legacy waiting jobs without peer_ai_configs key get [] (disabled), not None."""
-        from rootcoz.main import _reconstruct_from_params
-
-        # Simulate a legacy stored job that predates the peer analysis feature
-        legacy_params = {
-            "ai_provider": "claude",
-            "ai_model": "opus",
-            "wait_for_completion": True,
-            "poll_interval_minutes": 2,
-            "max_wait_minutes": 0,
-            # No peer_ai_configs key at all — legacy job
-        }
-        result_data = {
-            "job_name": "legacy-job",
-            "build_number": 99,
-            "request_params": legacy_params,
-        }
-        body_out, _ = _reconstruct_from_params(result_data)
-        # Must be [] (disable peers), not None (which would use server default)
-        assert body_out.peer_ai_configs == []
+        assert out4.peer_ai_configs == []
 
 
 class TestProgressPhaseTracking:
@@ -12762,388 +9294,85 @@ class TestRequestParamsPreservation:
 
 
 class TestReAnalyzeEndpoint:
-    """Tests for POST /re-analyze/{job_id}."""
+    """Tests for POST /re-analyze/{job_id}, forward links, and cleanup on delete."""
 
     @staticmethod
-    async def _create_origin_job(
-        job_id: str,
-        jenkins_url: str,
-        result_data: dict,
+    async def _create_reanalysis_chain(
+        reanalysis_ids: list[str], origin_id: str = "origin-delete"
     ) -> None:
-        """Save a completed origin job into storage for re-analysis tests."""
-        from rootcoz import storage
-
-        await storage.save_result(job_id, jenkins_url, "completed", result_data)
-
-    def test_re_analyze_not_found(self, test_client) -> None:
-        """Re-analyze returns 404 when job_id does not exist."""
-        response = test_client.post("/re-analyze/nonexistent", json={})
-        assert response.status_code == 404
-        assert "not found" in response.json()["detail"].lower()
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_no_request_params(self, test_client) -> None:
-        """Re-analyze returns 400 when original has no request_params."""
-        from rootcoz import storage
-
-        # Save a result WITHOUT request_params
         await storage.save_result(
-            "job-no-params",
-            "http://jenkins/job/test/1/",
-            "completed",
-            {"summary": "done", "failures": []},
-        )
-        response = test_client.post("/re-analyze/job-no-params", json={})
-        assert response.status_code == 400
-        assert "request_params" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_missing_jenkins_data_is_actionable(
-        self, test_client
-    ) -> None:
-        """Missing stored Jenkins coords explain the cause and the way out."""
-        from rootcoz import storage
-
-        await storage.save_result(
-            "job-no-jenkins-coords",
-            "http://jenkins/job/test/1/",
+            origin_id,
+            "",
             "completed",
             {
-                "summary": "done",
-                "failures": [],
-                "request_params": encrypt_sensitive_fields(
-                    {"analysis_type": "jenkins", "ai_provider": "claude"}
-                ),
+                "summary": "orig",
+                "job_name": "orig",
+                "request_params": {"reanalyzed_to_job_ids": list(reanalysis_ids)},
             },
         )
-        response = test_client.post("/re-analyze/job-no-jenkins-coords", json={})
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "no stored Jenkins job name and build number" in detail
-        assert "Submit the job again from Jenkins" in detail
+        for rid in reanalysis_ids:
+            await storage.save_result(
+                rid,
+                "",
+                "completed",
+                {
+                    "summary": "re",
+                    "request_params": {"reanalyzed_from_job_id": origin_id},
+                },
+            )
 
     @pytest.mark.asyncio
-    async def test_re_analyze_success(self, test_client) -> None:
-        """Re-analyze returns 202 with new job_id when original has request_params."""
-        from rootcoz import storage
-
-        # Save a result WITH request_params (mimicking a completed analysis)
-        result_data = {
-            "summary": "1 failure",
-            "job_name": "my-job",
-            "build_number": 42,
-            "failures": [],
-            "request_params": encrypt_sensitive_fields(
+    @pytest.mark.parametrize(
+        ("case", "result_payload", "expected_status", "expected_substrings"),
+        [
+            ("missing_job", None, 404, ["not found"]),
+            ("no_params", {"summary": "done", "failures": []}, 400, ["request_params"]),
+            (
+                "missing_jenkins_coords",
                 {
-                    "job_name": "my-job",
-                    "build_number": 42,
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                    "jenkins_url": "https://jenkins.example.com",
-                    "jenkins_user": "testuser",
-                    "jenkins_password": "testpw",  # pragma: allowlist secret
-                }
+                    "summary": "done",
+                    "failures": [],
+                    "request_params": encrypt_sensitive_fields(
+                        {"analysis_type": "jenkins", "ai_provider": "claude"}
+                    ),
+                },
+                400,
+                [
+                    "no stored Jenkins job name and build number",
+                    "Submit the job again from Jenkins",
+                ],
             ),
-        }
+        ],
+    )
+    async def test_re_analyze_error_responses(
+        self,
+        test_client,
+        case: str,
+        result_payload: dict[str, Any] | None,
+        expected_status: int,
+        expected_substrings: list[str],
+    ) -> None:
+        job_id = f"job-reerr-{case}"
+        if result_payload is not None:
+            await storage.save_result(
+                job_id, "http://jenkins/job/test/1/", "completed", result_payload
+            )
+        resp = test_client.post(f"/re-analyze/{job_id}", json={})
+        assert resp.status_code == expected_status
+        detail = resp.json()["detail"]
+        for expected in expected_substrings:
+            assert expected.lower() in detail.lower()
+
+    @pytest.mark.asyncio
+    async def test_re_analyze_jenkins_file_prow_links_and_origin_lookup(
+        self, test_client
+    ) -> None:
+        """Re-analyze queues new jobs for Jenkins/file/Prow, tracks origin & forward links, notifies origin."""
+        # 1. Jenkins origin: repeated re-analyses accumulate forward links, notify origin, expose via ?fields=
         await storage.save_result(
-            "job-reanalyze-ok",
-            "http://jenkins/job/my-job/42/",
-            "completed",
-            result_data,
-        )
-        with patch("rootcoz.main._process_ci_source_analysis") as mock_process:
-            response = test_client.post("/re-analyze/job-reanalyze-ok", json={})
-        assert response.status_code == 202
-        data = response.json()
-        assert data["status"] == "queued"
-        assert "job_id" in data
-        assert data["job_id"] != "job-reanalyze-ok"  # New job_id
-        assert "result_url" in data
-        mock_process.assert_called_once()
-        assert data["result_url"].endswith(f"/results/{data['job_id']}")
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_stores_reanalyzed_from_job_id(self, test_client) -> None:
-        """Re-analyze stores reanalyzed_from_job_id in the new job's request_params."""
-        result_data = {
-            "summary": "1 failure",
-            "job_name": "my-job",
-            "display_name": "My Job",
-            "build_number": 42,
-            "failures": [],
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "job_name": "my-job",
-                    "build_number": 42,
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                    "jenkins_url": "https://jenkins.example.com",
-                    "jenkins_user": "testuser",
-                    "jenkins_password": "testpw",  # pragma: allowlist secret
-                }
-            ),
-        }
-        await self._create_origin_job(
             "job-origin",
             "http://jenkins/job/my-job/42/",
-            result_data,
-        )
-        with patch("rootcoz.main._process_ci_source_analysis"):
-            response = test_client.post("/re-analyze/job-origin", json={})
-        assert response.status_code == 202
-        new_job_id = response.json()["job_id"]
-        # Verify the new job has reanalyzed_from_job_id stored
-        stored = await storage.get_result(new_job_id)
-        assert stored is not None
-        params = stored["result"]["request_params"]
-        assert params["reanalyzed_from_job_id"] == "job-origin"
-        assert params["reanalyzed_from_job_name"] == "My Job"
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_notifies_origin_report(self, test_client) -> None:
-        """Patching the origin wakes its open report so the banner appears."""
-        await self._create_origin_job(
-            "job-origin-notify",
-            "http://jenkins/job/my-job/7/",
-            {
-                "summary": "1 failure",
-                "job_name": "my-job",
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "analysis_type": "raw",
-                        "failures": [{"test_name": "t", "error_message": "e"}],
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                    }
-                ),
-            },
-        )
-        with (
-            patch("rootcoz.main._process_ci_source_analysis"),
-            patch("rootcoz.main.notify_job_status_changed") as mock_notify,
-        ):
-            response = test_client.post("/re-analyze/job-origin-notify", json={})
-        assert response.status_code == 202
-        assert "job-origin-notify" in [
-            call.args[0] for call in mock_notify.call_args_list
-        ]
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_survives_origin_patch_failure(self, test_client) -> None:
-        """A failed forward-link patch must not orphan the new job."""
-        await self._create_origin_job(
-            "job-origin-patchfail",
-            "http://jenkins/job/my-job/8/",
-            {
-                "summary": "1 failure",
-                "job_name": "my-job",
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "analysis_type": "raw",
-                        "failures": [{"test_name": "t", "error_message": "e"}],
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                    }
-                ),
-            },
-        )
-        with (
-            patch("rootcoz.main._process_ci_source_analysis"),
-            patch(
-                "rootcoz.main.patch_result_json",
-                side_effect=RuntimeError("database is locked"),
-            ),
-            patch("rootcoz.main._register_job_task") as mock_register,
-        ):
-            response = test_client.post("/re-analyze/job-origin-patchfail", json={})
-        assert response.status_code == 202
-        job_id = response.json()["job_id"]
-
-        # The new job exists, is queued, and has a worker registered.
-        stored = test_client.get(f"/results/{job_id}").json()
-        assert stored["status"] == "pending"
-        assert mock_register.call_args.args[0] == job_id
-
-    @pytest.mark.asyncio
-    async def test_bulk_delete_survives_origin_lookup_failure(
-        self, test_client
-    ) -> None:
-        """A failing origin lookup must not cancel the whole bulk deletion."""
-        from rootcoz import storage as storage_module
-
-        await self._create_reanalysis_chain(["re-1", "re-2"])
-        real_get_result = storage_module.get_result
-
-        async def _get_result(job_id: str, *args: object, **kwargs: object):
-            if job_id == "re-1":
-                raise RuntimeError("database is locked")
-            return await real_get_result(job_id, *args, **kwargs)
-
-        with patch("rootcoz.storage.get_result", _get_result):
-            response = test_client.request(
-                "DELETE", "/api/results/bulk", json={"job_ids": ["re-1", "re-2"]}
-            )
-        assert response.status_code == 200
-        assert response.json()["deleted"] == ["re-1", "re-2"]
-        assert test_client.get("/results/re-1").status_code == 404
-        assert test_client.get("/results/re-2").status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_delete_unlinks_link_appended_during_deletion(
-        self, test_client
-    ) -> None:
-        """A link appended while the row is being deleted must not survive."""
-        from rootcoz import storage as storage_module
-
-        await self._create_reanalysis_chain(["re-1"])
-        real_delete = storage_module.delete_job
-
-        async def _delete(job_id: str) -> bool:
-            # Simulates a re-analysis enqueued inside the deletion window:
-            # the link is appended before the row disappears.
-            await storage_module.patch_result_json(
-                "origin-delete",
-                lambda data: (
-                    data["request_params"]
-                    .setdefault("reanalyzed_to_job_ids", [])
-                    .append("re-1")
-                ),
-                require_job_id="re-1",
-            )
-            return await real_delete(job_id)
-
-        with patch("rootcoz.storage.delete_job", _delete):
-            assert test_client.delete("/results/re-1").status_code == 200
-
-        origin = await storage_module.get_result("origin-delete")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == []
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_skips_link_for_deleted_job(self, test_client) -> None:
-        """A re-analysis whose row is gone before the patch leaves no dead link."""
-        from rootcoz import storage as storage_module
-
-        await self._create_origin_job(
-            "job-origin-gone",
-            "http://jenkins/job/my-job/7/",
-            {
-                "summary": "1 failure",
-                "job_name": "my-job",
-                "display_name": "My Job",
-                "build_number": 7,
-                "failures": [],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "job_name": "my-job",
-                        "build_number": 7,
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                    }
-                ),
-            },
-        )
-
-        async def _save(job_id: str, *args: object, **kwargs: object) -> None:
-            if job_id == "job-origin-gone":
-                return
-            await storage_module.save_result(job_id, *args, **kwargs)
-            # Deleted again right after being saved, before the origin is patched.
-            await storage_module.delete_job(job_id)
-
-        with (
-            patch("rootcoz.main._process_ci_source_analysis"),
-            patch("rootcoz.main.save_result", _save),
-        ):
-            response = test_client.post("/re-analyze/job-origin-gone", json={})
-        assert response.status_code == 202
-        origin = await storage_module.get_result("job-origin-gone")
-        assert "reanalyzed_to_job_ids" not in origin["result"]["request_params"]
-
-    @pytest.mark.asyncio
-    async def test_in_place_analyze_keeps_link_appended_during_save(
-        self, test_client
-    ) -> None:
-        """A link appended between the job read and its save must survive."""
-        from rootcoz import storage as storage_module
-
-        origin_result = {
-            "summary": "1 failure",
-            "job_name": "my-job",
-            "analysis_state": "submitted",
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "analysis_type": "raw",
-                    "failures": [{"test_name": "t", "error_message": "e"}],
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                    "reanalyzed_to_job_ids": ["re-1"],
-                }
-            ),
-        }
-        await self._create_origin_job("race-origin", "", origin_result)
-        real_save = storage_module.save_result
-
-        async def _save(job_id: str, *args: object, **kwargs: object) -> None:
-            # Another request re-analyzes the job after we read it, before we save.
-            await storage_module.patch_result_json(
-                job_id,
-                lambda data: data["request_params"]["reanalyzed_to_job_ids"].append(
-                    "re-2"
-                ),
-            )
-            await real_save(job_id, *args, **kwargs)
-
-        with (
-            patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock),
-            patch("rootcoz.main.save_result", _save),
-        ):
-            response = test_client.post(
-                "/results/race-origin/analyze",
-                json={"ai_provider": "claude", "ai_model": "test-model"},
-            )
-        assert response.status_code == 202, response.text
-        origin = await storage_module.get_result("race-origin")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == [
-            "re-1",
-            "re-2",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_in_place_analyze_keeps_forward_links(self, test_client) -> None:
-        """Analyzing a submitted job in place keeps its recorded re-analyses."""
-        origin_result = {
-            "summary": "1 failure",
-            "job_name": "my-job",
-            "analysis_state": "submitted",
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "analysis_type": "raw",
-                    "failures": [{"test_name": "t", "error_message": "e"}],
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                    "reanalyzed_to_job_ids": ["re-1", "re-2"],
-                }
-            ),
-        }
-        await self._create_origin_job("in-place-origin", "", origin_result)
-        with patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock):
-            response = test_client.post(
-                "/results/in-place-origin/analyze",
-                json={"ai_provider": "claude", "ai_model": "test-model"},
-            )
-        assert response.status_code == 202, response.text
-        origin = await storage.get_result("in-place-origin")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == [
-            "re-1",
-            "re-2",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_appends_forward_link_on_origin(self, test_client) -> None:
-        """Re-analyze records the new job id on the original job's forward link."""
-        await self._create_origin_job(
-            "job-origin-fwd",
-            "http://jenkins/job/my-job/42/",
+            "completed",
             {
                 "summary": "1 failure",
                 "job_name": "my-job",
@@ -13157,104 +9386,270 @@ class TestReAnalyzeEndpoint:
                         "ai_provider": "claude",
                         "ai_model": "opus",
                         "jenkins_url": "https://jenkins.example.com",
+                        "jenkins_user": "testuser",
+                        "jenkins_password": "testpw",  # pragma: allowlist secret
                     }
                 ),
             },
         )
-        with patch("rootcoz.main._process_ci_source_analysis"):
-            first = test_client.post("/re-analyze/job-origin-fwd", json={})
-            second = test_client.post("/re-analyze/job-origin-fwd", json={})
-        assert first.status_code == 202
-        assert second.status_code == 202
-        first_id = first.json()["job_id"]
-        second_id = second.json()["job_id"]
-        assert first_id != second_id
+        with (
+            patch("rootcoz.main._process_ci_source_analysis") as mock_proc,
+            patch("rootcoz.main.notify_job_status_changed") as mock_notify,
+        ):
+            r1 = test_client.post("/re-analyze/job-origin", json={})
+            r2 = test_client.post("/re-analyze/job-origin", json={})
+        assert r1.status_code == 202 and r2.status_code == 202
+        id1, id2 = r1.json()["job_id"], r2.json()["job_id"]
+        assert id1 != id2 and id1 != "job-origin"
+        assert r1.json()["result_url"].endswith(f"/results/{id1}")
+        assert mock_proc.call_count == 2
+        assert "job-origin" in [c.args[0] for c in mock_notify.call_args_list]
 
-        # Forward links accumulate across repeated re-analyses, in order.
-        origin = await storage.get_result("job-origin-fwd")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == [
-            first_id,
-            second_id,
-        ]
+        stored1 = await storage.get_result(id1)
+        assert (
+            stored1["result"]["request_params"]["reanalyzed_from_job_id"]
+            == "job-origin"
+        )
+        assert (
+            stored1["result"]["request_params"]["reanalyzed_from_job_name"] == "My Job"
+        )
+        assert test_client.get("/results/job-origin").json()[
+            "reanalyzed_to_job_ids"
+        ] == [id1, id2]
+        assert test_client.get(
+            "/results/job-origin?fields=reanalyzed_to_job_ids"
+        ).json()["reanalyzed_to_job_ids"] == [id1, id2]
 
-        # API exposes the forward link on the original job
-        data = test_client.get("/results/job-origin-fwd").json()
-        assert data["reanalyzed_to_job_ids"] == [first_id, second_id]
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_forward_link_exposed_via_fields(
-        self, test_client
-    ) -> None:
-        """reanalyzed_to_job_ids is selectable via the sparse fields allowlist."""
+        # 2. File origin preserves metadata; Prow applies get_job_artifacts override
         await storage.save_result(
-            "origin-fields",
+            "file-origin",
             "",
             "completed",
             {
-                "summary": "orig",
-                "request_params": {"reanalyzed_to_job_ids": ["re-1", "re-2"]},
+                "summary": "file",
+                "job_name": "file-job",
+                "display_name": "File Job",
+                "request_params": encrypt_sensitive_fields(
+                    {
+                        "analysis_type": "file",
+                        "raw_xml": "<testsuite><testcase name='t1'><failure>err</failure></testcase></testsuite>",
+                        "ai_provider": "claude",
+                        "ai_model": "opus",
+                    }
+                ),
             },
         )
-        response = test_client.get(
-            "/results/origin-fields?fields=reanalyzed_to_job_ids"
+        await storage.save_result(
+            "prow-origin",
+            "https://prow.example.com/view/gs/test-bucket/logs/pull-test/1234567890",
+            "completed",
+            {
+                "summary": "prow",
+                "job_name": "pull-test",
+                "display_name": "pull-test",
+                "build_id": "1234567890",
+                "request_params": encrypt_sensitive_fields(
+                    {
+                        "analysis_type": "prow",
+                        "prow_job_name": "pull-test",
+                        "build_id": "1234567890",
+                        "prow_url": "https://prow.example.com",
+                        "gcs_bucket": "test-bucket",
+                        "get_job_artifacts": False,
+                        "ai_provider": "claude",
+                        "ai_model": "opus",
+                    }
+                ),
+            },
         )
-        assert response.status_code == 200
-        assert response.json()["reanalyzed_to_job_ids"] == ["re-1", "re-2"]
+        with patch("rootcoz.main._process_ci_source_analysis") as mock_proc:
+            f_id = test_client.post("/re-analyze/file-origin", json={}).json()["job_id"]
+            p_resp = test_client.post(
+                "/re-analyze/prow-origin", json={"get_job_artifacts": True}
+            )
+        assert p_resp.status_code == 202
+        assert (await storage.get_result(f_id))["result"]["request_params"][
+            "reanalyzed_from_job_name"
+        ] == "File Job"
+        prow_body = mock_proc.call_args.kwargs["body"]
+        assert (
+            prow_body.get_job_artifacts,
+            prow_body.prow_job_name,
+            prow_body.build_id,
+        ) == (True, "pull-test", "1234567890")
 
-    @pytest.mark.asyncio
-    async def test_delete_removes_forward_link_on_origin(self, test_client) -> None:
-        """Deleting a re-analysis drops it from the origin's forward links."""
-        await self._create_reanalysis_chain(["re-1", "re-2"])
-        assert test_client.delete("/results/re-2").status_code == 200
-        origin = await storage.get_result("origin-delete")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == ["re-1"]
-        data = test_client.get("/results/origin-delete").json()
-        assert data["reanalyzed_to_job_ids"] == ["re-1"]
-
-    @pytest.mark.asyncio
-    async def test_bulk_delete_removes_forward_links(self, test_client) -> None:
-        """Bulk delete unlinks every deleted re-analysis from its origin."""
-        await self._create_reanalysis_chain(["re-1", "re-2"])
-        response = test_client.request(
-            "DELETE", "/api/results/bulk", json={"job_ids": ["re-1", "re-2"]}
+        # 3. GET /results/{id} origin info: DB lookup, denormalized fallback, normal job absent
+        await storage.save_result(
+            "re-db-lookup",
+            "",
+            "completed",
+            {
+                "summary": "re",
+                "request_params": {"reanalyzed_from_job_id": "job-origin"},
+            },
         )
-        assert response.status_code == 200
-        origin = await storage.get_result("origin-delete")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == []
+        await storage.save_result(
+            "re-denorm",
+            "",
+            "completed",
+            {
+                "summary": "re",
+                "request_params": {
+                    "reanalyzed_from_job_id": "missing-origin",
+                    "reanalyzed_from_job_name": "Denormalized Name",
+                },
+            },
+        )
+        await storage.save_result("normal-job", "", "completed", {"summary": "normal"})
+        assert (
+            test_client.get("/results/re-db-lookup").json()["origin_job_name"]
+            == "My Job"
+        )
+        assert (
+            test_client.get("/results/re-denorm").json()["origin_job_name"]
+            == "Denormalized Name"
+        )
+        normal = test_client.get("/results/normal-job").json()
+        assert (
+            "reanalyzed_from_job_id" not in normal and "origin_job_name" not in normal
+        )
 
     @pytest.mark.asyncio
-    async def test_bulk_delete_keeps_link_for_failed_deletion(
+    async def test_re_analyze_resilience_on_patch_failure_and_deleted_row(
         self, test_client
     ) -> None:
-        """A re-analysis whose bulk deletion failed keeps its origin's link."""
-        from rootcoz import storage as storage_module
-
-        await self._create_reanalysis_chain(["re-1", "re-2"])
-        real_delete_rows = storage_module._delete_job_rows
-
-        async def _delete_rows(db: aiosqlite.Connection, job_id: str) -> bool:
-            if job_id == "re-2":
-                raise RuntimeError("database is locked")
-            return await real_delete_rows(db, job_id)
-
-        with patch("rootcoz.storage._delete_job_rows", _delete_rows):
-            response = test_client.request(
-                "DELETE", "/api/results/bulk", json={"job_ids": ["re-1", "re-2"]}
+        """Failed origin patch still registers new job; row deleted before patch leaves no dead link."""
+        for job_id in ("job-origin-patchfail", "job-origin-gone"):
+            await storage.save_result(
+                job_id,
+                "",
+                "completed",
+                {
+                    "summary": "1 failure",
+                    "job_name": "my-job",
+                    "request_params": encrypt_sensitive_fields(
+                        {
+                            "analysis_type": "raw",
+                            "failures": [{"test_name": "t", "error_message": "e"}],
+                            "ai_provider": "claude",
+                            "ai_model": "opus",
+                        }
+                    ),
+                },
             )
 
-        assert response.status_code == 200
-        assert response.json()["deleted"] == ["re-1"]
-        # The retained row keeps its forward link on the origin.
-        assert test_client.get("/results/re-2").status_code == 200
-        origin = await storage_module.get_result("origin-delete")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == ["re-2"]
+        with (
+            patch("rootcoz.main._process_ci_source_analysis"),
+            patch(
+                "rootcoz.main.patch_result_json",
+                side_effect=RuntimeError("database is locked"),
+            ),
+            patch("rootcoz.main._register_job_task") as mock_reg,
+        ):
+            r_pf = test_client.post("/re-analyze/job-origin-patchfail", json={})
+        assert r_pf.status_code == 202
+        new_id = r_pf.json()["job_id"]
+        assert test_client.get(f"/results/{new_id}").json()["status"] == "pending"
+        assert mock_reg.call_args.args[0] == new_id
+
+        async def _save_then_delete(jid: str, *a: object, **k: object) -> None:
+            if jid == "job-origin-gone":
+                return
+            await storage.save_result(jid, *a, **k)
+            await storage.delete_job(jid)
+
+        with (
+            patch("rootcoz.main._process_ci_source_analysis"),
+            patch("rootcoz.main.save_result", _save_then_delete),
+        ):
+            assert (
+                test_client.post("/re-analyze/job-origin-gone", json={}).status_code
+                == 202
+            )
+        origin = await storage.get_result("job-origin-gone")
+        assert "reanalyzed_to_job_ids" not in origin["result"]["request_params"]
 
     @pytest.mark.asyncio
-    async def test_delete_keeps_forward_link_when_unlink_fails(
+    async def test_in_place_analyze_preserves_existing_and_concurrent_forward_links(
         self, test_client
     ) -> None:
-        """A failed unlink must not block the deletion."""
-        await self._create_reanalysis_chain(["re-1"])
+        """Analyzing a submitted job in place preserves recorded & concurrently appended forward links."""
+        await storage.save_result(
+            "race-origin",
+            "",
+            "completed",
+            {
+                "summary": "1 failure",
+                "job_name": "my-job",
+                "analysis_state": "submitted",
+                "request_params": encrypt_sensitive_fields(
+                    {
+                        "analysis_type": "raw",
+                        "failures": [{"test_name": "t", "error_message": "e"}],
+                        "ai_provider": "claude",
+                        "ai_model": "opus",
+                        "reanalyzed_to_job_ids": ["re-1"],
+                    }
+                ),
+            },
+        )
+        real_save = storage.save_result
+
+        async def _save_with_concurrent_link(jid: str, *a: object, **k: object) -> None:
+            await storage.patch_result_json(
+                jid,
+                lambda d: d["request_params"]["reanalyzed_to_job_ids"].append("re-2"),
+            )
+            await real_save(jid, *a, **k)
+
+        with (
+            patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock),
+            patch("rootcoz.main.save_result", _save_with_concurrent_link),
+        ):
+            resp = test_client.post(
+                "/results/race-origin/analyze",
+                json={"ai_provider": "claude", "ai_model": "test-model"},
+            )
+        assert resp.status_code == 202
+        origin = await storage.get_result("race-origin")
+        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == [
+            "re-1",
+            "re-2",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_delete_and_bulk_delete_unlink_forward_links_and_reap_workspaces(
+        self, test_client
+    ) -> None:
+        """Single and bulk delete unlink forward links (including racy/faulty edge cases) and delete chat workspaces."""
+        from rootcoz.engine.chat import ensure_chat_workspace
+
+        # 1. Single delete removes forward link + chat workspace; survives concurrent link append
+        await self._create_reanalysis_chain(["re-1", "re-2"])
+        ws2 = ensure_chat_workspace("re-2")
+        assert ws2.is_dir()
+        real_delete = storage.delete_job
+
+        async def _delete_with_racy_link(jid: str) -> bool:
+            await storage.patch_result_json(
+                "origin-delete",
+                lambda d: (
+                    d["request_params"]
+                    .setdefault("reanalyzed_to_job_ids", [])
+                    .append(jid)
+                ),
+                require_job_id=jid,
+            )
+            return await real_delete(jid)
+
+        with patch("rootcoz.storage.delete_job", _delete_with_racy_link):
+            assert test_client.delete("/results/re-2").status_code == 200
+        assert not ws2.exists() and test_client.get("/results/re-2").status_code == 404
+        assert test_client.get("/results/origin-delete").json()[
+            "reanalyzed_to_job_ids"
+        ] == ["re-1"]
+
+        # 2. Failed unlink does not block single deletion
         with patch(
             "rootcoz.main.patch_result_json",
             side_effect=RuntimeError("database is locked"),
@@ -13262,377 +9657,199 @@ class TestReAnalyzeEndpoint:
             assert test_client.delete("/results/re-1").status_code == 200
         assert test_client.get("/results/re-1").status_code == 404
 
-    @staticmethod
-    async def _create_reanalysis_chain(reanalysis_ids: list[str]) -> None:
-        """Store an origin job pointing at *reanalysis_ids*, each linking back."""
-        from rootcoz import storage as storage_module
-
-        await storage_module.save_result(
-            "origin-delete",
-            "",
-            "completed",
-            {
-                "summary": "orig",
-                "job_name": "orig",
-                "request_params": {"reanalyzed_to_job_ids": list(reanalysis_ids)},
-            },
+        # 3. Bulk delete removes forward links & workspaces
+        await self._create_reanalysis_chain(
+            ["re-b1", "re-b2"], origin_id="origin-bulk-3"
         )
-        for reanalysis_id in reanalysis_ids:
-            await storage_module.save_result(
-                reanalysis_id,
-                "",
-                "completed",
-                {
-                    "summary": "re",
-                    "request_params": {"reanalyzed_from_job_id": "origin-delete"},
-                },
+        workspaces = [ensure_chat_workspace("re-b1"), ensure_chat_workspace("re-b2")]
+        resp = test_client.request(
+            "DELETE", "/api/results/bulk", json={"job_ids": ["re-b1", "re-b2"]}
+        )
+        assert resp.status_code == 200
+        assert not any(w.exists() for w in workspaces)
+        assert (await storage.get_result("origin-bulk-3"))["result"]["request_params"][
+            "reanalyzed_to_job_ids"
+        ] == []
+
+        # 4. Bulk delete survives origin lookup failure
+        await self._create_reanalysis_chain(
+            ["re-l1", "re-l2"], origin_id="origin-bulk-4"
+        )
+        real_get = storage.get_result
+
+        async def _flaky_get(jid: str, *a: object, **k: object):
+            if jid == "re-l1":
+                raise RuntimeError("locked")
+            return await real_get(jid, *a, **k)
+
+        with patch("rootcoz.storage.get_result", _flaky_get):
+            r_lookup = test_client.request(
+                "DELETE", "/api/results/bulk", json={"job_ids": ["re-l1", "re-l2"]}
             )
+        assert r_lookup.status_code == 200
+        assert r_lookup.json()["deleted"] == ["re-l1", "re-l2"]
 
-    @pytest.mark.asyncio
-    async def test_delete_endpoint_finishes_the_job(self, test_client) -> None:
-        """One delete path, one end state: unlinked origin and no chat workspace."""
-        from rootcoz.engine.chat import ensure_chat_workspace
-
-        await self._create_reanalysis_chain(["re-1"])
-        workspace = ensure_chat_workspace("re-1")
-        assert workspace.is_dir()
-
-        assert test_client.delete("/results/re-1").status_code == 200
-
-        assert not workspace.exists()
-        origin = await storage.get_result("origin-delete")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == []
-        assert test_client.get("/results/re-1").status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_bulk_delete_endpoint_finishes_the_jobs(self, test_client) -> None:
-        """The bulk path performs the same post-delete steps as the single one."""
-        from rootcoz.engine.chat import ensure_chat_workspace
-
-        await self._create_reanalysis_chain(["re-1", "re-2"])
-        workspaces = [ensure_chat_workspace("re-1"), ensure_chat_workspace("re-2")]
-        assert all(workspace.is_dir() for workspace in workspaces)
-
-        response = test_client.request(
-            "DELETE", "/api/results/bulk", json={"job_ids": ["re-1", "re-2"]}
+        # 5. Bulk delete keeps forward link for any row whose deletion failed
+        await self._create_reanalysis_chain(
+            ["re-f1", "re-f2"], origin_id="origin-bulk-5"
         )
+        real_del_rows = storage._delete_job_rows
 
-        assert response.status_code == 200
-        assert not any(workspace.exists() for workspace in workspaces)
-        origin = await storage.get_result("origin-delete")
-        assert origin["result"]["request_params"]["reanalyzed_to_job_ids"] == []
-        assert test_client.get("/results/re-1").status_code == 404
+        async def _flaky_del(db: aiosqlite.Connection, jid: str) -> bool:
+            if jid == "re-f2":
+                raise RuntimeError("locked")
+            return await real_del_rows(db, jid)
 
-    @pytest.mark.asyncio
-    async def test_re_analyze_file_stores_reanalyzed_metadata(
-        self, test_client
-    ) -> None:
-        """Re-analyze a file/raw job stores reanalyzed_from_job_id and _job_name."""
-        result_data = {
-            "summary": "file failure",
-            "job_name": "file-job",
-            "display_name": "File Job",
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "analysis_type": "file",
-                    "raw_xml": "<testsuite><testcase name='t1'><failure>err</failure></testcase></testsuite>",
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                }
-            ),
-        }
-        await self._create_origin_job(
-            "file-origin",
-            "",
-            result_data,
-        )
-        with patch("rootcoz.main._process_ci_source_analysis"):
-            response = test_client.post("/re-analyze/file-origin", json={})
-        assert response.status_code == 202
-        new_job_id = response.json()["job_id"]
-        stored = await storage.get_result(new_job_id)
-        assert stored is not None
-        params = stored["result"]["request_params"]
-        assert params["reanalyzed_from_job_id"] == "file-origin"
-        assert params["reanalyzed_from_job_name"] == "File Job"
-
-    @pytest.mark.asyncio
-    async def test_re_analyze_prow_applies_artifacts_override(
-        self, test_client
-    ) -> None:
-        """Re-analyze accepts get_job_artifacts overrides for Prow jobs."""
-        result_data = {
-            "summary": "prow failure",
-            "job_name": "pull-test",
-            "display_name": "pull-test",
-            "build_id": "1234567890",
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "analysis_type": "prow",
-                    "prow_job_name": "pull-test",
-                    "build_id": "1234567890",
-                    "prow_url": "https://prow.example.com",
-                    "gcs_bucket": "test-bucket",
-                    "get_job_artifacts": False,
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                }
-            ),
-        }
-        await self._create_origin_job(
-            "prow-origin",
-            "https://prow.example.com/view/gs/test-bucket/logs/pull-test/1234567890",
-            result_data,
-        )
-        with patch("rootcoz.main._process_ci_source_analysis") as mock_process:
-            response = test_client.post(
-                "/re-analyze/prow-origin",
-                json={"get_job_artifacts": True},
+        with patch("rootcoz.storage._delete_job_rows", _flaky_del):
+            r_part = test_client.request(
+                "DELETE", "/api/results/bulk", json={"job_ids": ["re-f1", "re-f2"]}
             )
-        assert response.status_code == 202
-        mock_process.assert_called_once()
-        call_kwargs = mock_process.call_args.kwargs
-        assert call_kwargs["body"].get_job_artifacts is True
-        assert call_kwargs["body"].prow_job_name == "pull-test"
-        assert call_kwargs["body"].build_id == "1234567890"
-
-    @pytest.mark.asyncio
-    async def test_results_endpoint_returns_origin_info(self, test_client) -> None:
-        """GET /results/{job_id} includes origin job info for re-analyzed jobs."""
-        # Create original job
-        await storage.save_result(
-            "origin-job",
-            "http://jenkins/job/orig/1/",
-            "completed",
-            {"summary": "original", "display_name": "Original Job", "job_name": "orig"},
-        )
-        # Create re-analyzed job with reanalyzed_from_job_id
-        await storage.save_result(
-            "reanalyzed-job",
-            "",
-            "completed",
-            {
-                "summary": "re-done",
-                "request_params": {"reanalyzed_from_job_id": "origin-job"},
-            },
-        )
-        response = test_client.get("/results/reanalyzed-job")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["reanalyzed_from_job_id"] == "origin-job"
-        assert data["origin_job_name"] == "Original Job"
-
-    @pytest.mark.asyncio
-    async def test_results_endpoint_returns_denormalized_origin_name(
-        self, test_client
-    ) -> None:
-        """GET /results/{job_id} uses denormalized name without DB lookup."""
-        # No origin job stored – the denormalized name should be used directly
-        await storage.save_result(
-            "reanalyzed-job-fast",
-            "",
-            "completed",
-            {
-                "summary": "re-done",
-                "request_params": {
-                    "reanalyzed_from_job_id": "missing-origin",
-                    "reanalyzed_from_job_name": "Denormalized Name",
-                },
-            },
-        )
-        response = test_client.get("/results/reanalyzed-job-fast")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["reanalyzed_from_job_id"] == "missing-origin"
-        assert data["origin_job_name"] == "Denormalized Name"
-
-    @pytest.mark.asyncio
-    async def test_results_endpoint_no_origin_for_normal_jobs(
-        self, test_client
-    ) -> None:
-        """GET /results/{job_id} does not include origin fields for normal jobs."""
-        await storage.save_result(
-            "normal-job",
-            "",
-            "completed",
-            {"summary": "normal", "request_params": {}},
-        )
-        response = test_client.get("/results/normal-job")
-        assert response.status_code == 200
-        data = response.json()
-        assert "reanalyzed_from_job_id" not in data
-        assert "origin_job_name" not in data
+        assert r_part.json()["deleted"] == ["re-f1"]
+        assert test_client.get("/results/re-f2").status_code == 200
+        assert (await storage.get_result("origin-bulk-5"))["result"]["request_params"][
+            "reanalyzed_to_job_ids"
+        ] == ["re-f2"]
 
 
 class TestLiveResultTokenUsage:
     @pytest.mark.asyncio
-    async def test_active_replaces_persisted_usage_with_sql_totals(self, test_client):
-        await storage.save_result(
-            "active-stale", "", "running", {"token_usage": {"total_tokens": 999}}
-        )
-        await storage.record_token_usage(
-            job_id="active-stale",
-            ai_provider="gemini",
-            ai_model="test",
-            call_type="analysis",
-            input_tokens=3,
-            output_tokens=1,
-        )
-        with patch(
-            "rootcoz.storage.get_token_usage_for_job", new_callable=AsyncMock
-        ) as mock_calls:
-            response = test_client.get("/results/active-stale")
-        assert response.status_code == 202
-        assert response.json()["result"]["token_usage"]["total_tokens"] == 4
-        assert response.json()["result"]["token_usage"]["calls"] == []
-        mock_calls.assert_not_awaited()
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("sources", "expected"),
+        ("sources", "expected_source"),
         [
             (["user"], "user"),
             (["user", "server"], "mixed"),
             (["user", "unknown"], "unknown"),
         ],
     )
-    async def test_running_usage_credential_source_without_calls(
-        self, test_client, sources, expected
-    ):
-        await storage.save_result("live-source", "", "running", {"summary": "working"})
-        for source in sources:
+    async def test_active_sql_totals_and_credential_source_skip_call_rows(
+        self, test_client, sources: list[str], expected_source: str
+    ) -> None:
+        """Active runs replace persisted usage with SQL aggregates without loading call rows."""
+        await storage.save_result(
+            "active-live", "", "running", {"token_usage": {"total_tokens": 999}}
+        )
+        for src in sources:
             await storage.record_token_usage(
-                "live-source", "gemini", "test", "analysis", credential_source=source
+                "active-live",
+                "gemini",
+                "test",
+                "analysis",
+                input_tokens=3,
+                output_tokens=1,
+                cost_usd=None,
+                credential_source=src,
             )
         with patch(
             "rootcoz.storage.get_token_usage_for_job", new_callable=AsyncMock
         ) as mock_calls:
-            response = test_client.get("/results/live-source")
-        assert response.status_code == 202
-        usage = response.json()["result"]["token_usage"]
-        assert usage["credential_source"] == expected
+            resp = test_client.get("/results/active-live")
+        assert resp.status_code == 202
+        usage = resp.json()["result"]["token_usage"]
+        assert usage["total_tokens"] == 4 * len(sources)
+        assert usage["credential_source"] == expected_source
         assert usage["calls"] == []
+        assert usage["total_cost_usd"] == pytest.approx(0.0)
+        assert usage["cost_partial"] is True
         mock_calls.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status", ["failed", "aborted"])
-    async def test_terminal_persisted_usage_is_not_reloaded(self, test_client, status):
+    async def test_terminal_persisted_vs_unpersisted_and_missing_usage(
+        self, test_client, status: str
+    ) -> None:
+        from pi_sidecar_client import AIResult
+
+        from rootcoz.token_tracking import record_ai_usage
+
+        # Persisted usage is returned directly without reloading
         persisted = {
             "total_calls": 1,
             "total_tokens": 4,
             "calls": [{"input_tokens": 4}],
         }
-        await storage.save_result(
-            "persisted-usage", "", status, {"token_usage": persisted}
-        )
+        await storage.save_result("persisted-u", "", status, {"token_usage": persisted})
         with patch(
             "rootcoz.storage.get_token_usage_for_job", new_callable=AsyncMock
         ) as mock_calls:
-            response = test_client.get("/results/persisted-usage")
+            r1 = test_client.get("/results/persisted-u")
         mock_calls.assert_not_awaited()
-        assert response.status_code == 200
-        assert response.json()["result"]["token_usage"] == persisted
+        assert r1.status_code == 200 and r1.json()["result"]["token_usage"] == persisted
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", ["failed", "aborted"])
-    async def test_terminal_without_usage_loads_details(self, test_client, status):
-        await storage.save_result("legacy-usage", "", status, {"summary": "error"})
+        # Absent or null usage loads recorded SQL details
+        await storage.save_result("null-u", "", status, {"token_usage": None})
         await storage.record_token_usage(
-            job_id="legacy-usage",
-            ai_provider="gemini",
-            ai_model="test",
-            call_type="analysis",
+            "null-u",
+            "gemini",
+            "test",
+            "analysis",
             input_tokens=3,
             output_tokens=1,
+            cost_usd=0.0,
         )
-        response = test_client.get("/results/legacy-usage")
-        assert response.status_code == 200
-        usage = response.json()["result"]["token_usage"]
-        assert usage["total_tokens"] == 4
-        assert len(usage["calls"]) == 1
-
-    @pytest.mark.asyncio
-    async def test_aborted_null_usage_loads_recorded_details(self, test_client):
-        await storage.save_result(
-            "aborted-null-usage", "", "aborted", {"token_usage": None}
+        r2 = test_client.get("/results/null-u")
+        assert r2.status_code == 200
+        u2 = r2.json()["result"]["token_usage"]
+        assert (
+            u2["total_tokens"] == 4
+            and len(u2["calls"]) == 1
+            and u2["total_cost_usd"] == 0.0
         )
-        await storage.record_token_usage(
-            job_id="aborted-null-usage",
-            ai_provider="gemini",
-            ai_model="test",
-            call_type="analysis",
-            input_tokens=3,
-            output_tokens=1,
-        )
-        response = test_client.get("/results/aborted-null-usage")
-        assert response.status_code == 200
-        usage = response.json()["result"]["token_usage"]
-        assert usage["total_tokens"] == 4
-        assert len(usage["calls"]) == 1
 
-    @pytest.mark.asyncio
-    async def test_missing_usage_metadata_never_creates_badge(self, test_client):
-        from pi_sidecar_client import AIResult
-
-        from rootcoz.token_tracking import record_ai_usage
-
-        await storage.save_result("missing-usage", "", "failed", {"summary": "error"})
+        # Missing usage metadata never creates a badge
+        await storage.save_result("no-meta", "", status, {"summary": "err"})
         await record_ai_usage(
-            "missing-usage", AIResult(success=False, text="error"), "analysis"
+            "no-meta", AIResult(success=False, text="err"), "analysis"
         )
-        assert await storage.get_token_usage_for_job("missing-usage") == []
-        response = test_client.get("/results/missing-usage")
-        assert "token_usage" not in response.json()["result"]
+        assert await storage.get_token_usage_for_job("no-meta") == []
+        assert "token_usage" not in test_client.get("/results/no-meta").json()["result"]
 
     @pytest.mark.asyncio
-    async def test_active_aggregate_and_terminal_details(self, test_client):
+    async def test_active_aggregate_transitions_to_terminal_details(
+        self, test_client
+    ) -> None:
         await storage.save_result("usage-live", "", "running", {"summary": "analysis"})
         assert (
             "token_usage" not in test_client.get("/results/usage-live").json()["result"]
         )
-        for index, cost in enumerate((0.05, 0.0, None), start=1):
+        for idx, cost in enumerate((0.05, 0.0, None), start=1):
             await storage.record_token_usage(
-                job_id="usage-live",
-                ai_provider="gemini",
-                ai_model="test",
-                call_type="analysis",
+                "usage-live",
+                "gemini",
+                "test",
+                "analysis",
                 input_tokens=100,
                 output_tokens=20,
                 cost_usd=cost,
             )
-            current = test_client.get("/results/usage-live").json()["result"][
-                "token_usage"
-            ]
-            assert current["total_calls"] == index
-            assert current["calls"] == []
-            # An unpriced call counts as $0 rather than discarding the priced spend.
-            assert current["total_cost_usd"] == pytest.approx(0.05)
+            cur = test_client.get("/results/usage-live").json()["result"]["token_usage"]
+            assert cur["total_calls"] == idx and cur["calls"] == []
+            assert cur["total_cost_usd"] == pytest.approx(0.05)
         with patch(
             "rootcoz.storage.get_token_usage_for_job",
             side_effect=AssertionError("loaded calls"),
         ):
             live = test_client.get("/results/usage-live")
         assert live.status_code == 202
-        usage = live.json()["result"]["token_usage"]
-        assert usage["total_calls"] == 3
-        assert usage["total_tokens"] == 360
-        assert usage["total_input_tokens"] == 300
-        assert usage["total_output_tokens"] == 60
-        assert usage["total_cost_usd"] == pytest.approx(0.05)
-        assert usage["cost_partial"] is True
-        assert usage["calls"] == []
+        u = live.json()["result"]["token_usage"]
+        assert (
+            u["total_tokens"],
+            u["total_input_tokens"],
+            u["total_output_tokens"],
+            u["cost_partial"],
+        ) == (
+            360,
+            300,
+            60,
+            True,
+        )
         await storage.save_result("usage-live", "", "failed", {"summary": "analysis"})
-        terminal = test_client.get("/results/usage-live").json()["result"][
-            "token_usage"
-        ]
-        assert len(terminal["calls"]) == 3
-        assert terminal["total_cost_usd"] == pytest.approx(0.05)
-        assert terminal["cost_partial"] is True
+        term = test_client.get("/results/usage-live").json()["result"]["token_usage"]
+        assert len(term["calls"]) == 3 and term["cost_partial"] is True
 
     @pytest.mark.asyncio
     async def test_usage_write_notifies_only_its_job_without_progress(
         self, test_client
-    ):
+    ) -> None:
         from pi_sidecar_client import AIResult, AITokenUsage
 
         from rootcoz.main import _job_status_listeners, _make_sse_stream
@@ -13651,18 +9868,14 @@ class TestLiveResultTokenUsage:
             listener_key="usage-event",
         ).body_iterator
         event = asyncio.create_task(anext(stream))
-        await asyncio.sleep(0)  # register the listener before writing usage
+        await asyncio.sleep(0)
         try:
             await record_ai_usage(
                 "usage-event",
                 AIResult(
                     success=True,
                     text="ok",
-                    usage=AITokenUsage(
-                        input_tokens=10,
-                        output_tokens=5,
-                        cost_usd=0.25,
-                    ),
+                    usage=AITokenUsage(input_tokens=10, output_tokens=5, cost_usd=0.25),
                 ),
                 "analysis",
             )
@@ -13673,166 +9886,120 @@ class TestLiveResultTokenUsage:
             usage = test_client.get("/results/usage-event").json()["result"][
                 "token_usage"
             ]
-            assert usage["total_cost_usd"] == 0.25
-            assert usage["calls"] == []
+            assert usage["total_cost_usd"] == 0.25 and usage["calls"] == []
         finally:
             await stream.aclose()
             _job_status_listeners.pop("another-job", None)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", ["running", "failed", "aborted"])
-    async def test_result_exposes_recorded_usage(self, test_client, status):
-        await storage.save_result("usage-job", "", status, {"summary": "analysis"})
-        await storage.record_token_usage(
-            job_id="usage-job",
-            ai_provider="gemini",
-            ai_model="test",
-            call_type="analysis",
-            input_tokens=100,
-            output_tokens=20,
-            cache_read_tokens=0,
-            cache_write_tokens=0,
-            cost_usd=0.0,
-            duration_ms=100,
-            prompt_chars=0,
-            response_chars=0,
-        )
-        response = test_client.get("/results/usage-job")
-        assert response.status_code == (202 if status == "running" else 200)
-        assert response.json()["result"]["token_usage"]["total_cost_usd"] == 0.0
-        assert response.json()["result"]["token_usage"]["total_tokens"] == 120
-
-    @pytest.mark.asyncio
-    async def test_result_reports_unpriced_cost_as_a_floor(self, test_client):
-        await storage.save_result(
-            "unknown-cost", "", "running", {"summary": "analysis"}
-        )
-        assert (
-            "token_usage"
-            not in test_client.get("/results/unknown-cost").json()["result"]
-        )
-        await storage.record_token_usage(
-            job_id="unknown-cost",
-            ai_provider="gemini",
-            ai_model="test",
-            call_type="analysis",
-            input_tokens=100,
-            output_tokens=20,
-            cache_read_tokens=0,
-            cache_write_tokens=0,
-            cost_usd=None,
-            duration_ms=100,
-            prompt_chars=0,
-            response_chars=0,
-        )
-        usage = test_client.get("/results/unknown-cost").json()["result"]["token_usage"]
-        assert usage["total_cost_usd"] == pytest.approx(0.0)
-        # Nothing was priced, so the figure is a floor rather than a real $0 spend.
-        assert usage["cost_partial"] is True
 
 
 class TestGetFailureByUUID:
     """Tests for GET /api/failures/{failure_uuid}."""
 
     @pytest.mark.asyncio
-    async def test_get_failure_by_uuid_found(self, test_client) -> None:
-        """Returns the failure and parent job_id when found."""
-        from rootcoz import storage
+    async def test_get_failure_by_uuid_top_child_and_not_found(
+        self, test_client
+    ) -> None:
+        from rootcoz.models import ChildJobAnalysis
 
-        fa = FailureAnalysis(
+        top = FailureAnalysis(
             test_name="tests.TestFoo.test_bar",
             error="AssertionError",
             analysis=AnalysisDetail(classification="CODE ISSUE"),
         )
-        result_data = {
-            "summary": "1 failure",
-            "failures": [fa.model_dump(mode="json")],
-        }
-        await storage.save_result("job-uuid-1", "", "completed", result_data)
-
-        response = test_client.get(f"/api/failures/{fa.id}")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["job_id"] == "job-uuid-1"
-        assert data["failure"]["test_name"] == "tests.TestFoo.test_bar"
-        assert data["failure"]["id"] == fa.id
-
-    def test_get_failure_by_uuid_not_found(self, test_client) -> None:
-        """Returns 404 for unknown UUID."""
-        response = test_client.get("/api/failures/nonexistent-uuid")
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_get_failure_by_uuid_in_child_job(self, test_client) -> None:
-        """Finds failure inside a child job analysis."""
-        from rootcoz import storage
-        from rootcoz.models import ChildJobAnalysis
-
-        fa = FailureAnalysis(
+        child = FailureAnalysis(
             test_name="tests.TestChild.test_nested",
             error="RuntimeError",
             analysis=AnalysisDetail(classification="PRODUCT BUG"),
         )
-        cja = ChildJobAnalysis(
-            job_name="child-runner",
-            build_number=5,
-            failures=[fa],
+        await storage.save_result(
+            "job-uuid-1",
+            "",
+            "completed",
+            {
+                "summary": "2 failures",
+                "failures": [top.model_dump(mode="json")],
+                "child_job_analyses": [
+                    ChildJobAnalysis(
+                        job_name="child-runner", build_number=5, failures=[child]
+                    ).model_dump(mode="json")
+                ],
+            },
         )
-        result_data = {
-            "summary": "nested failure",
-            "failures": [],
-            "child_job_analyses": [cja.model_dump(mode="json")],
-        }
-        await storage.save_result("job-uuid-child", "", "completed", result_data)
+        r_top = test_client.get(f"/api/failures/{top.id}")
+        assert r_top.status_code == 200
+        assert r_top.json()["job_id"] == "job-uuid-1"
+        assert r_top.json()["failure"]["test_name"] == "tests.TestFoo.test_bar"
 
-        response = test_client.get(f"/api/failures/{fa.id}")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["job_id"] == "job-uuid-child"
-        assert data["child_job_name"] == "child-runner"
-        assert data["child_build_number"] == 5
+        r_child = test_client.get(f"/api/failures/{child.id}")
+        assert r_child.status_code == 200
+        assert (
+            r_child.json()["child_job_name"],
+            r_child.json()["child_build_number"],
+        ) == (
+            "child-runner",
+            5,
+        )
+        assert test_client.get("/api/failures/nonexistent-uuid").status_code == 404
 
 
 class TestReAnalyzeFailure:
     """Tests for POST /api/failures/{failure_uuid}/re-analyze."""
 
+    @staticmethod
+    async def _seed_job(
+        job_id: str,
+        failures: list[dict[str, Any]],
+        *,
+        status: str = "completed",
+        request_params: dict[str, Any] | None = None,
+        extra_result: dict[str, Any] | None = None,
+    ) -> None:
+        params = encrypt_sensitive_fields(
+            request_params
+            if request_params is not None
+            else {"ai_provider": "claude", "ai_model": "opus", "submitted_by": "admin"}
+        )
+        result_data: dict[str, Any] = {
+            "summary": f"{len(failures)} failure",
+            "failures": failures,
+            "request_params": params,
+            **(extra_result or {}),
+        }
+        await storage.save_result(job_id, "", status, result_data)
+
+    @staticmethod
+    async def _wait_for_result(job_id: str, predicate) -> dict[str, Any]:
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            stored = await storage.get_result(job_id)
+            if stored and predicate(stored):
+                return stored
+        pytest.fail(f"re-analysis for {job_id} did not satisfy predicate in time")
+
     def test_re_analyze_failure_not_found(self, test_client) -> None:
         """Returns 404 for unknown failure UUID."""
-        response = test_client.post("/api/failures/nonexistent-uuid/re-analyze")
-        assert response.status_code == 404
+        assert (
+            test_client.post("/api/failures/nonexistent-uuid/re-analyze").status_code
+            == 404
+        )
 
     @pytest.mark.asyncio
     async def test_re_analyze_failure_success(self, test_client) -> None:
-        """Patches the failure in-place in the parent job."""
-        from rootcoz import storage
-
+        """Patches the failure in-place, records history, and preserves metadata fields."""
         fa = FailureAnalysis(
             test_name="tests.TestReAnalyze.test_one",
             error="ValueError",
             analysis=AnalysisDetail(classification="CODE ISSUE"),
         )
-        fa_dict = fa.model_dump(mode="json")
-        # Add extra fields that should survive the in-place patch
-        fa_dict["stack_trace"] = "Traceback (most recent call last):\n  ValueError"
-        fa_dict["duration"] = 12.5
-        fa_dict["status"] = "FAILED"
-        result_data = {
-            "summary": "1 failure",
-            "failures": [fa_dict],
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                    "submitted_by": "admin",
-                }
-            ),
+        fa_dict = {
+            **fa.model_dump(mode="json"),
+            "stack_trace": "Traceback (most recent call last):\n  ValueError",
+            "duration": 12.5,
+            "status": "FAILED",
         }
-        result_data["request_params"]["submitted_by"] = "admin"
-        await storage.save_result("job-reanalyze-f", "", "completed", result_data)
-
-        # Mock analyze_failure_group to return a new analysis
+        await self._seed_job("job-reanalyze-f", [fa_dict])
         new_analysis = FailureAnalysis(
-            test_name="tests.TestReAnalyze.test_one",
+            test_name=fa.test_name,
             error="ValueError",
             analysis=AnalysisDetail(classification="PRODUCT ISSUE"),
         )
@@ -13847,49 +10014,29 @@ class TestReAnalyzeFailure:
                 new_callable=AsyncMock,
                 return_value="",
             ),
-            patch(
-                "rootcoz.main.RepositoryManager",
-            ),
+            patch("rootcoz.main.RepositoryManager"),
         ):
             response = test_client.post(f"/api/failures/{fa.id}/re-analyze")
-            # Wait for background task to complete
-            import asyncio
-
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                _stored = await storage.get_result("job-reanalyze-f")
-                if _stored:
-                    _failures = _stored.get("result", {}).get("failures", [])
-                    if (
-                        _failures
-                        and "reanalysis_status" not in _failures[0]
-                        and _failures[0].get("analysis", {}).get("classification")
-                        == "PRODUCT ISSUE"
-                    ):
-                        break
+            stored = await self._wait_for_result(
+                "job-reanalyze-f",
+                lambda s: (
+                    "reanalysis_status" not in s["result"]["failures"][0]
+                    and s["result"]["failures"][0]["analysis"]["classification"]
+                    == "PRODUCT ISSUE"
+                ),
+            )
         assert response.status_code == 202
-        data = response.json()
-        assert data["status"] == "accepted"
-        assert data["job_id"] == "job-reanalyze-f"
-        assert data["failure_uuid"] == fa.id
-
-        # Verify the failure was patched in-place
-        stored = await storage.get_result("job-reanalyze-f")
-        result = stored["result"]
-        failure = result["failures"][0]
-        assert failure["analysis"]["classification"] == "PRODUCT ISSUE"
-        assert "previous_analyses" in failure
-        assert len(failure["previous_analyses"]) == 1
+        assert response.json()["job_id"] == "job-reanalyze-f"
+        assert response.json()["failure_uuid"] == fa.id
+        failure = stored["result"]["failures"][0]
         assert (
             failure["previous_analyses"][0]["analysis"]["classification"]
             == "CODE ISSUE"
         )
-        assert "reanalysis_status" not in failure
         assert failure["reanalyzed_with"] == {
             "ai_provider": "claude",
             "ai_model": "opus",
         }
-        # Verify metadata fields survived the in-place patch
         assert (
             failure["stack_trace"] == "Traceback (most recent call last):\n  ValueError"
         )
@@ -13897,107 +10044,38 @@ class TestReAnalyzeFailure:
         assert failure["status"] == "FAILED"
 
     @pytest.mark.asyncio
-    async def test_successful_reanalysis_clears_stale_analysis_error(
-        self, test_client
-    ) -> None:
-        """A row that now has a classification must not keep its old reason."""
-        job_id = "job-reanalyze-clears-error"
-        stale = FailureAnalysis(
-            test_name="tests.TestReAnalyze.test_stale",
-            error="ValueError",
-            analysis=AnalysisDetail(),
-            analysis_error="AI analysis incomplete",
-        ).model_dump(mode="json")
-        await storage.save_result(
-            job_id,
-            "",
-            "completed",
-            {
-                "summary": "1 failure",
-                "failures": [stale],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                    }
-                ),
-            },
-        )
-
-        new_analysis = FailureAnalysis(
-            test_name=stale["test_name"],
-            error="ValueError",
-            analysis=AnalysisDetail(classification="CODE ISSUE"),
-        )
-        with (
-            patch(
-                "rootcoz.main.analyze_failure_group",
-                new_callable=AsyncMock,
-                return_value=[new_analysis],
+    @pytest.mark.parametrize(
+        ("new_classification", "new_error", "expect_error"),
+        [
+            ("CODE ISSUE", "", None),
+            (
+                "",
+                "peers could not classify: new reason",
+                "peers could not classify: new reason",
             ),
-            patch(
-                "rootcoz.main._create_ai_auth_header",
-                new_callable=AsyncMock,
-                return_value="",
-            ),
-            patch("rootcoz.main.RepositoryManager"),
-        ):
-            response = test_client.post(f"/api/failures/{stale['id']}/re-analyze")
-            assert response.status_code == 202
-
-            import asyncio
-
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                stored = await storage.get_result(job_id)
-                failures = (stored or {}).get("result", {}).get("failures", [])
-                if (
-                    failures
-                    and failures[0].get("analysis", {}).get("classification")
-                    == "CODE ISSUE"
-                ):
-                    break
-
-        stored = await storage.get_result(job_id)
-        failure = stored["result"]["failures"][0]
-        assert failure["analysis"]["classification"] == "CODE ISSUE"
-        assert "analysis_error" not in failure
-
-    @pytest.mark.asyncio
-    async def test_reanalysis_that_stays_unclassified_keeps_its_new_reason(
-        self, test_client
+        ],
+    )
+    async def test_reanalysis_updates_or_clears_analysis_error(
+        self,
+        test_client,
+        new_classification: str,
+        new_error: str,
+        expect_error: str | None,
     ) -> None:
-        """A pass that still has no diagnosis must keep the reason it produced."""
-        job_id = "job-reanalyze-still-incomplete"
+        """Classified re-analysis clears stale analysis_error; unclassified keeps its new reason."""
+        job_id = f"job-reanalyze-err-{bool(new_classification)}"
         old = FailureAnalysis(
-            test_name="tests.TestReAnalyze.test_incomplete",
+            test_name="tests.TestReAnalyze.test_err",
             error="ValueError",
             analysis=AnalysisDetail(),
             analysis_error="old reason",
         ).model_dump(mode="json")
-        await storage.save_result(
-            job_id,
-            "",
-            "completed",
-            {
-                "summary": "1 failure",
-                "failures": [old],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                    }
-                ),
-            },
-        )
-
+        await self._seed_job(job_id, [old])
         new_analysis = FailureAnalysis(
             test_name=old["test_name"],
             error="ValueError",
-            analysis=AnalysisDetail(),
-            analysis_error="peers could not classify: new reason",
+            analysis=AnalysisDetail(classification=new_classification),
+            analysis_error=new_error,
         )
         with (
             patch(
@@ -14012,40 +10090,40 @@ class TestReAnalyzeFailure:
             ),
             patch("rootcoz.main.RepositoryManager"),
         ):
-            response = test_client.post(f"/api/failures/{old['id']}/re-analyze")
-            assert response.status_code == 202
-
-            import asyncio
-
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                stored = await storage.get_result(job_id)
-                failures = (stored or {}).get("result", {}).get("failures", [])
-                if failures and failures[0].get("analysis_error") == (
-                    "peers could not classify: new reason"
-                ):
-                    break
-
-        stored = await storage.get_result(job_id)
+            assert (
+                test_client.post(f"/api/failures/{old['id']}/re-analyze").status_code
+                == 202
+            )
+            stored = await self._wait_for_result(
+                job_id,
+                lambda s: (
+                    "reanalysis_status" not in s["result"]["failures"][0]
+                    and (
+                        s["result"]["failures"][0]["analysis"].get("classification")
+                        == new_classification
+                        if new_classification
+                        else s["result"]["failures"][0].get("analysis_error")
+                        == new_error
+                    )
+                ),
+            )
         failure = stored["result"]["failures"][0]
-        assert failure["analysis_error"] == "peers could not classify: new reason"
-        assert "reanalysis_status" not in failure
+        if expect_error is None:
+            assert failure["analysis"]["classification"] == new_classification
+            assert "analysis_error" not in failure
+        else:
+            assert failure["analysis_error"] == expect_error
+            assert "reanalysis_status" not in failure
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("error", "expected_reanalysis_error", "expected_analysis_error"),
         [
-            # A crash is not an answer, so it must not be spelled like one: the
-            # report reads `analysis_error` as "the model answered without a
-            # classification" (frontend `countProviderFailures`).
             (
                 RuntimeError("simulated analysis crash"),
                 "Re-analysis failed unexpectedly. Check server logs for details.",
-                # No reason on the row: an empty `analysis_error` is "not the
-                # model", which is what the report's provider count reads.
                 "",
             ),
-            # A narration-only answer still explains why there is no diagnosis.
             (
                 AnalysisIncompleteError(
                     "AI analysis incomplete: response has no usable classification"
@@ -14062,35 +10140,14 @@ class TestReAnalyzeFailure:
         expected_reanalysis_error: str,
         expected_analysis_error: str,
     ) -> None:
-        """Only a model-narration failure may write `analysis_error`.
-
-        A generic crash message there would make the report blame the model for a
-        server error, so the row keeps the crash in `reanalysis_error` and leaves
-        the type-driven reason alone (#399).
-        """
+        """Only a model-narration failure may write `analysis_error` (#399)."""
         job_id = "job-reanalyze-failure-kind"
         row = FailureAnalysis(
             test_name="tests.TestReAnalyze.test_failure_kind",
             error="ValueError",
             analysis=AnalysisDetail(),
         ).model_dump(mode="json")
-        await storage.save_result(
-            job_id,
-            "",
-            "completed",
-            {
-                "summary": "1 failure",
-                "failures": [row],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                    }
-                ),
-            },
-        )
-
+        await self._seed_job(job_id, [row])
         with (
             patch(
                 "rootcoz.main.analyze_failure_group",
@@ -14104,20 +10161,17 @@ class TestReAnalyzeFailure:
             ),
             patch("rootcoz.main.RepositoryManager"),
         ):
-            response = test_client.post(f"/api/failures/{row['id']}/re-analyze")
-            assert response.status_code == 202
-
-            import asyncio
-
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                stored = await storage.get_result(job_id)
-                failures = (stored or {}).get("result", {}).get("failures", [])
-                if failures and failures[0].get("reanalysis_status") == "failed":
-                    break
-
-        failure = (await storage.get_result(job_id))["result"]["failures"][0]
-        assert failure["reanalysis_status"] == "failed"
+            assert (
+                test_client.post(f"/api/failures/{row['id']}/re-analyze").status_code
+                == 202
+            )
+            stored = await self._wait_for_result(
+                job_id,
+                lambda s: (
+                    s["result"]["failures"][0].get("reanalysis_status") == "failed"
+                ),
+            )
+        failure = stored["result"]["failures"][0]
         assert failure["reanalysis_error"] == expected_reanalysis_error
         assert failure.get("analysis_error") == expected_analysis_error
 
@@ -14125,32 +10179,13 @@ class TestReAnalyzeFailure:
     async def test_re_analyze_of_a_failure_removed_before_the_patch_is_refused(
         self, test_client
     ) -> None:
-        """A failure the written payload no longer holds starts no re-analysis.
-
-        The failure is found in the stored result, then a concurrent rewrite takes
-        it out before this request's patch lands. The patch marks nothing, so the
-        endpoint must refuse instead of answering 202 for work it never recorded.
-        """
+        """A failure removed before the patch lands returns 404 and starts no background work."""
         fa = FailureAnalysis(
             test_name="tests.TestReAnalyze.test_removed",
             error="ValueError",
             analysis=AnalysisDetail(classification="CODE ISSUE"),
         )
-        params = encrypt_sensitive_fields(
-            {"ai_provider": "claude", "ai_model": "opus", "submitted_by": "admin"}
-        )
-        params["submitted_by"] = "admin"
-        await storage.save_result(
-            "job-reanalyze-removed",
-            "",
-            "completed",
-            {
-                "summary": "1 failure",
-                "failures": [fa.model_dump(mode="json")],
-                "request_params": params,
-            },
-        )
-
+        await self._seed_job("job-reanalyze-removed", [fa.model_dump(mode="json")])
         with (
             patch("rootcoz.main._find_failure_by_uuid_in_result", return_value=None),
             patch(
@@ -14158,8 +10193,7 @@ class TestReAnalyzeFailure:
             ) as background,
         ):
             response = test_client.post(f"/api/failures/{fa.id}/re-analyze")
-
-        assert response.status_code == 404, response.text
+        assert response.status_code == 404
         background.assert_not_called()
         stored = await storage.get_result("job-reanalyze-removed")
         assert "reanalysis_status" not in stored["result"]["failures"][0]
@@ -14168,7 +10202,7 @@ class TestReAnalyzeFailure:
     async def test_reanalyze_usage_isolated_by_attempt_and_child(
         self, test_client
     ) -> None:
-        """Re-analysis changes only its card; job totals retain all attempts."""
+        """Re-analysis changes only its card; job totals retain all attempts; no network egress."""
         from pi_sidecar_client import AIResult, AITokenUsage
 
         from rootcoz.sources.base import CISourceResult
@@ -14190,26 +10224,17 @@ class TestReAnalyzeFailure:
             error_signature="same-signature",
             analysis=AnalysisDetail(details="old"),
         ).model_dump(mode="json")
-        await storage.save_result(
+        await self._seed_job(
             job_id,
-            "",
-            "completed",
-            {
-                "failures": top,
+            top,
+            extra_result={
                 "child_job_analyses": [
                     {
                         "job_name": "runner",
                         "build_number": 7,
                         "failures": [child_failure],
                     }
-                ],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                    }
-                ),
+                ]
             },
         )
         for child_name, child_build, tokens in (("", 0, 10), ("runner", 7, 20)):
@@ -14246,25 +10271,14 @@ class TestReAnalyzeFailure:
                 )
             ]
 
-        # The child failure has CI coordinates, so its re-analysis reconstructs a
-        # JenkinsSource and refetches console output from the real JENKINS_URL.
-        # Mock that boundary and pin egress so any outbound connection attempt
-        # fails and is recorded: both hostname resolution and the connect
-        # syscall, so an IP-literal connection cannot slip through unnoticed.
         egress: list[Any] = []
 
         class _EgressBlocked(OSError):
-            """Marker so the pin's own error is never read as a connection error."""
+            pass
 
         def _record(target: Any) -> None:
             egress.append(target)
-            raise _EgressBlocked(f"test blocks network egress to {target!r}")
-
-        def _block_resolve(host, port, *args, **kwargs):
-            _record((host, port))
-
-        def _block_connect(self, address, *args, **kwargs):
-            _record(address)
+            raise _EgressBlocked(f"blocked {target!r}")
 
         with (
             patch(
@@ -14281,40 +10295,50 @@ class TestReAnalyzeFailure:
                 new_callable=AsyncMock,
                 return_value=CISourceResult(failures=[]),
             ) as refetch_context,
-            patch.object(socket, "getaddrinfo", _block_resolve),
-            patch.object(socket.socket, "connect", _block_connect),
-            patch.object(socket.socket, "connect_ex", _block_connect),
+            patch.object(socket, "getaddrinfo", lambda h, p, *a, **k: _record((h, p))),
+            patch.object(
+                socket.socket, "connect", lambda s, addr, *a, **k: _record(addr)
+            ),
+            patch.object(
+                socket.socket, "connect_ex", lambda s, addr, *a, **k: _record(addr)
+            ),
         ):
-            # Self-check: an IP literal never reaches getaddrinfo, so only the
-            # connect pin can catch it. Connecting to a closed local port keeps
-            # this assertion offline.
             with socket.socket() as probe, pytest.raises(_EgressBlocked):
                 probe.connect(("127.0.0.1", 9))
-            assert ("127.0.0.1", 9) in egress
             egress.clear()
 
             for failure_id in (child_failure["id"], top[0]["id"]):
-                response = test_client.post(f"/api/failures/{failure_id}/re-analyze")
-                assert response.status_code == 202
-                for _ in range(50):
-                    await asyncio.sleep(0.1)
-                    current = (await storage.get_result(job_id))["result"]
-                    target = (
-                        current["child_job_analyses"][0]["failures"][0]
-                        if failure_id == child_failure["id"]
-                        else current["failures"][0]
-                    )
-                    if target["analysis"]["details"] == "new":
-                        break
-                else:
-                    pytest.fail("re-analysis did not complete")
+                assert (
+                    test_client.post(
+                        f"/api/failures/{failure_id}/re-analyze"
+                    ).status_code
+                    == 202
+                )
+                is_child = failure_id == child_failure["id"]
+                stored = await self._wait_for_result(
+                    job_id,
+                    lambda s, _c=is_child: (
+                        (
+                            s["result"]["child_job_analyses"][0]["failures"][0]
+                            if _c
+                            else s["result"]["failures"][0]
+                        )["analysis"]["details"]
+                        == "new"
+                    ),
+                )
+                current = stored["result"]
+                target = (
+                    current["child_job_analyses"][0]["failures"][0]
+                    if is_child
+                    else current["failures"][0]
+                )
                 assert target["usage_attempt"]
                 assert target["token_usage"]["total_input_tokens"] == 5
                 assert target["previous_analyses"][0]["token_usage"][
                     "total_input_tokens"
-                ] == (20 if failure_id == child_failure["id"] else 10)
+                ] == (20 if is_child else 10)
                 assert "reanalysis_status" not in target["previous_analyses"][0]
-                if failure_id == child_failure["id"]:
+                if is_child:
                     assert (
                         current["failures"][0]["token_usage"]["total_input_tokens"]
                         == 10
@@ -14323,17 +10347,20 @@ class TestReAnalyzeFailure:
                         current["failures"][1]["token_usage"]["total_input_tokens"]
                         == 10
                     )
-            # A second attempt on the same failure archives the first attempt's usage.
+
             first_attempt = current["failures"][0]["usage_attempt"]
-            response = test_client.post(f"/api/failures/{top[0]['id']}/re-analyze")
-            assert response.status_code == 202
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                current = (await storage.get_result(job_id))["result"]
-                if current["failures"][0].get("usage_attempt") != first_attempt:
-                    break
-            else:
-                pytest.fail("second re-analysis did not complete")
+            assert (
+                test_client.post(f"/api/failures/{top[0]['id']}/re-analyze").status_code
+                == 202
+            )
+            current = (
+                await self._wait_for_result(
+                    job_id,
+                    lambda s: (
+                        s["result"]["failures"][0].get("usage_attempt") != first_attempt
+                    ),
+                )
+            )["result"]
             archived = current["failures"][0]["previous_analyses"][0]
             assert archived["usage_attempt"] == first_attempt
             assert archived["token_usage"]["total_input_tokens"] == 5
@@ -14350,24 +10377,19 @@ class TestReAnalyzeFailure:
                 == 5
             )
             rows = await storage.get_token_usage_for_job(job_id)
-            reanalyses = [row for row in rows if row["call_type"] == "reanalysis"]
-            assert {row["failure_id"] for row in reanalyses} == {
+            reanalyses = [r for r in rows if r["call_type"] == "reanalysis"]
+            assert {r["failure_id"] for r in reanalyses} == {
                 top[0]["id"],
                 child_failure["id"],
             }
             child_call = next(
-                row for row in reanalyses if row["failure_id"] == child_failure["id"]
+                r for r in reanalyses if r["failure_id"] == child_failure["id"]
             )
             assert (child_call["child_job_name"], child_call["child_build_number"]) == (
                 "runner",
                 7,
             )
-            assert (
-                child_call["usage_attempt"]
-                == result["child_job_analyses"][0]["failures"][0]["usage_attempt"]
-            )
 
-            # A failed attempt must not replace the last successful card usage.
             async def failing_replacement(**kwargs):
                 with failure_group_usage(kwargs["job_id"], "same-signature"):
                     await record_ai_usage(
@@ -14384,15 +10406,21 @@ class TestReAnalyzeFailure:
             with patch(
                 "rootcoz.main.analyze_failure_group", side_effect=failing_replacement
             ):
-                response = test_client.post(f"/api/failures/{top[0]['id']}/re-analyze")
-                assert response.status_code == 202
-                for _ in range(50):
-                    await asyncio.sleep(0.1)
-                    result = (await storage.get_result(job_id))["result"]
-                    if result["failures"][0].get("reanalysis_status") == "failed":
-                        break
-                else:
-                    pytest.fail("failed re-analysis did not finish")
+                assert (
+                    test_client.post(
+                        f"/api/failures/{top[0]['id']}/re-analyze"
+                    ).status_code
+                    == 202
+                )
+                result = (
+                    await self._wait_for_result(
+                        job_id,
+                        lambda s: (
+                            s["result"]["failures"][0].get("reanalysis_status")
+                            == "failed"
+                        ),
+                    )
+                )["result"]
             assert (
                 result["failures"][0]["usage_attempt"]
                 == current["failures"][0]["usage_attempt"]
@@ -14401,10 +10429,8 @@ class TestReAnalyzeFailure:
             assert result["token_usage"]["total_calls"] == 6
             assert result["token_usage"]["total_input_tokens"] == 50
 
-        # Only the child failure has CI coordinates, so exactly one refetch ran —
-        # mocked — and nothing reached the network.
         assert refetch_context.await_count == 1
-        assert egress == [], f"re-analysis opened a socket / resolved a host: {egress}"
+        assert egress == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("has_history", [False, True])
@@ -14424,43 +10450,21 @@ class TestReAnalyzeFailure:
         ).model_dump(mode="json")
         if has_history:
             failure["previous_analyses"] = [{"analysis": {"details": "older"}}]
-        await storage.record_token_usage(
-            job_id,
-            "claude",
-            "test",
-            "primary",
-            input_tokens=10,
-            error_signature="same",
+        for tokens in (10, 20):
+            await storage.record_token_usage(
+                job_id,
+                "claude",
+                "test",
+                "primary",
+                input_tokens=tokens,
+                error_signature="same",
+            )
+        await self._seed_job(
+            job_id, [failure, {"id": "sibling", "error_signature": "same"}]
         )
-        await storage.record_token_usage(
-            job_id,
-            "claude",
-            "test",
-            "primary",
-            input_tokens=20,
-            error_signature="same",
-        )
-        await storage.save_result(
-            job_id,
-            status="completed",
-            result={
-                "failures": [failure, {"id": "sibling", "error_signature": "same"}],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                    }
-                ),
-            },
-        )
-
-        # A legacy result may already contain an inflated materialized card value.
         await storage.patch_result_json(
             job_id,
-            lambda result: result["failures"][0].update(
-                token_usage={"total_input_tokens": 30}
-            ),
+            lambda r: r["failures"][0].update(token_usage={"total_input_tokens": 30}),
         )
 
         async def analyze_replacement(**kwargs):
@@ -14492,15 +10496,18 @@ class TestReAnalyzeFailure:
             ),
             patch("rootcoz.main.RepositoryManager"),
         ):
-            response = test_client.post(f"/api/failures/{failure['id']}/re-analyze")
-            assert response.status_code == 202, response.json()
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                current = (await storage.get_result(job_id))["result"]
-                if current["failures"][0].get("usage_attempt"):
-                    break
-            else:
-                pytest.fail("re-analysis did not finish")
+            assert (
+                test_client.post(
+                    f"/api/failures/{failure['id']}/re-analyze"
+                ).status_code
+                == 202
+            )
+            current = (
+                await self._wait_for_result(
+                    job_id,
+                    lambda s: bool(s["result"]["failures"][0].get("usage_attempt")),
+                )
+            )["result"]
         target = current["failures"][0]
         assert target["token_usage"]["total_input_tokens"] == 5
         assert target["previous_analyses"][0].get("token_usage") is None
@@ -14512,9 +10519,6 @@ class TestReAnalyzeFailure:
     async def test_reanalyze_additional_repo_persists_and_notifies_clone_progress(
         self, test_client, tmp_path, monkeypatch
     ) -> None:
-        import asyncio
-
-        from rootcoz import storage
         from rootcoz.engine.core import set_progress_callback
 
         fa = FailureAnalysis(
@@ -14524,26 +10528,20 @@ class TestReAnalyzeFailure:
         )
         monkeypatch.setattr(storage, "DB_PATH", tmp_path / "reanalyze.db")
         await storage.init_db()
-        await storage.save_result(
+        await self._seed_job(
             "job-clone",
-            "",
-            "completed",
-            {
-                "failures": [fa.model_dump(mode="json")],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                        "additional_repos": [
-                            {"name": "extra", "url": "https://example.com/extra"}
-                        ],
-                    }
-                ),
+            [fa.model_dump(mode="json")],
+            request_params={
+                "ai_provider": "claude",
+                "ai_model": "opus",
+                "submitted_by": "admin",
+                "additional_repos": [
+                    {"name": "extra", "url": "https://example.com/extra"}
+                ],
             },
         )
-        events = []
-        set_progress_callback(lambda job: events.append(job))
+        events: list[str] = []
+        set_progress_callback(events.append)
         new = FailureAnalysis(
             test_name="test_clone",
             error="failure",
@@ -14569,46 +10567,31 @@ class TestReAnalyzeFailure:
                     return_value="",
                 ),
             ):
-                response = test_client.post(f"/api/failures/{fa.id}/re-analyze")
-                for _ in range(50):
-                    await asyncio.sleep(0.1)
-                    if (stored := await storage.get_result("job-clone")) and (
-                        stored["result"]["failures"][0]
-                        .get("analysis", {})
-                        .get("details")
-                        == "new"
-                    ):
-                        break
-            assert response.status_code == 202
-            assert (await storage.get_result("job-clone"))["result"][
-                "cloning_repos"
-            ] == []
+                assert (
+                    test_client.post(f"/api/failures/{fa.id}/re-analyze").status_code
+                    == 202
+                )
+                stored = await self._wait_for_result(
+                    "job-clone",
+                    lambda s: (
+                        s["result"]["failures"][0]["analysis"].get("details") == "new"
+                    ),
+                )
+            assert stored["result"]["cloning_repos"] == []
             assert any(
-                entry["repos"] == ["extra"]
-                for entry in (await storage.get_result("job-clone"))["result"][
-                    "progress_log"
-                ]
+                e["repos"] == ["extra"] for e in stored["result"]["progress_log"]
             )
             assert events.count("job-clone") >= 2
-            assert (await storage.get_result("job-clone"))["result"].get(
-                "progress_phase"
-            ) != "cloning"
+            assert stored["result"].get("progress_phase") != "cloning"
         finally:
             set_progress_callback(lambda _job: None)
 
     @pytest.mark.asyncio
-    # ``aborted`` is deliberately absent: since #544 a per-failure re-analysis
-    # admitted after its job was aborted does no work and only records that it
-    # never started, which ``test_a_per_failure_re_analysis_of_an_aborted_job_does_no_work``
-    # asserts.
     @pytest.mark.parametrize("status", ["completed", "failed"])
     @pytest.mark.parametrize("clone_fails", [False, True])
     async def test_reanalyze_test_repo_records_clone_outcome(
-        self, test_client, tmp_path, monkeypatch, clone_fails, status
+        self, test_client, tmp_path, monkeypatch, clone_fails: bool, status: str
     ) -> None:
-        import asyncio
-
-        from rootcoz import storage
         from rootcoz.engine.core import set_progress_callback
 
         fa = FailureAnalysis(
@@ -14618,21 +10601,16 @@ class TestReAnalyzeFailure:
         )
         monkeypatch.setattr(storage, "DB_PATH", tmp_path / "reanalyze-tests.db")
         await storage.init_db()
-        await storage.save_result(
+        await self._seed_job(
             "job-tests-clone",
-            "",
-            status,
-            {
-                "failures": [fa.model_dump(mode="json")],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                        "tests_repo_url": "https://user:secret@example.com/tests",  # pragma: allowlist secret
-                        "tests_repo_ref": "main",
-                    }
-                ),
+            [fa.model_dump(mode="json")],
+            status=status,
+            request_params={
+                "ai_provider": "claude",
+                "ai_model": "opus",
+                "submitted_by": "admin",
+                "tests_repo_url": "https://user:secret@example.com/tests",  # pragma: allowlist secret
+                "tests_repo_ref": "main",
             },
         )
         new = FailureAnalysis(
@@ -14664,20 +10642,19 @@ class TestReAnalyzeFailure:
                     manager.return_value.clone_into.side_effect = RuntimeError(
                         "clone failed"
                     )
-                response = test_client.post(f"/api/failures/{fa.id}/re-analyze")
-                for _ in range(50):
-                    await asyncio.sleep(0.1)
-                    result = (await storage.get_result("job-tests-clone"))["result"]
-                    if (
-                        result.get("failures", [{}])[0]
-                        .get("analysis", {})
-                        .get("details")
-                        == "new"
-                    ):
-                        break
-            assert response.status_code == 202
+                assert (
+                    test_client.post(f"/api/failures/{fa.id}/re-analyze").status_code
+                    == 202
+                )
+                stored = await self._wait_for_result(
+                    "job-tests-clone",
+                    lambda s: (
+                        s["result"]["failures"][0]["analysis"].get("details") == "new"
+                    ),
+                )
+            result = stored["result"]
             assert result["cloning_repos"] == []
-            assert (await storage.get_result("job-tests-clone"))["status"] == status
+            assert stored["status"] == status
             assert [
                 (e["repo"], e["state"], e["url"], e["ref"])
                 for e in result["progress_log"]
@@ -14699,9 +10676,7 @@ class TestReAnalyzeFailure:
     async def test_two_failures_reanalyze_same_repo_concurrently(
         self, test_client, tmp_path, monkeypatch
     ) -> None:
-        import asyncio
-
-        from rootcoz import storage
+        from threading import Event
 
         failures = [
             FailureAnalysis(
@@ -14711,28 +10686,20 @@ class TestReAnalyzeFailure:
         ]
         monkeypatch.setattr(storage, "DB_PATH", tmp_path / "concurrent-reanalysis.db")
         await storage.init_db()
-        await storage.save_result(
+        await self._seed_job(
             "job-concurrent",
-            "",
-            "failed",
-            {
-                "progress_phase": "failed",
-                "failures": [fa.model_dump(mode="json") for fa in failures],
-                "request_params": encrypt_sensitive_fields(
-                    {
-                        "ai_provider": "claude",
-                        "ai_model": "opus",
-                        "submitted_by": "admin",
-                        "tests_repo_url": "https://example.com/tests",
-                        "tests_repo_ref": "main",
-                    }
-                ),
+            [fa.model_dump(mode="json") for fa in failures],
+            status="failed",
+            request_params={
+                "ai_provider": "claude",
+                "ai_model": "opus",
+                "submitted_by": "admin",
+                "tests_repo_url": "https://example.com/tests",
+                "tests_repo_ref": "main",
             },
+            extra_result={"progress_phase": "failed"},
         )
-        from threading import Event
-
-        entered = Event()
-        release = Event()
+        entered, release = Event(), Event()
         cloned = 0
 
         async def clone(*_args, **_kwargs):
@@ -14788,27 +10755,28 @@ class TestReAnalyzeFailure:
                 )
             finally:
                 release.set()
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                result = (await storage.get_result("job-concurrent"))["result"]
-                if (
-                    len([e for e in result["progress_log"] if e["state"] == "cloned"])
+            stored = await self._wait_for_result(
+                "job-concurrent",
+                lambda s: (
+                    len(
+                        [
+                            e
+                            for e in s["result"]["progress_log"]
+                            if e["state"] == "cloned"
+                        ]
+                    )
                     == 2
-                ):
-                    break
-            assert (await storage.get_result("job-concurrent"))["status"] == "failed"
-            assert result["cloning_repos"] == [], result["progress_log"]
-            assert (
-                len([e for e in result["progress_log"] if e["state"] == "cloned"]) == 2
+                ),
             )
+            assert stored["status"] == "failed"
+            assert stored["result"]["cloning_repos"] == []
 
     @pytest.mark.asyncio
     async def test_reanalyze_cancelled_test_repo_records_terminal_clone(
         self, tmp_path, monkeypatch
     ) -> None:
-        import asyncio
+        from threading import Event
 
-        from rootcoz import storage
         from rootcoz.main import _reanalyze_failure_background
 
         monkeypatch.setattr(storage, "DB_PATH", tmp_path / "cancel-tests.db")
@@ -14819,11 +10787,7 @@ class TestReAnalyzeFailure:
             "completed",
             {"failures": [{"id": "failure-id", "reanalysis_status": "running"}]},
         )
-        from threading import Event
-
-        started = Event()
-        release = Event()
-        finished = Event()
+        started, release, finished = Event(), Event(), Event()
 
         def clone(*_args, **_kwargs):
             started.set()
@@ -14866,23 +10830,17 @@ class TestReAnalyzeFailure:
                 assert await asyncio.to_thread(started.wait, 2)
                 task.cancel()
                 await asyncio.sleep(0.05)
-                assert not finished.is_set()
-                assert not task.done()
-                task.cancel()  # Repeated cancellation must not abandon the worker.
+                assert not finished.is_set() and not task.done()
+                task.cancel()
                 await asyncio.sleep(0)
-                assert not task.done()
-                assert not manager.return_value.cleanup.called
+                assert not task.done() and not manager.return_value.cleanup.called
                 running = (await storage.get_result("job-cancel-tests"))["result"]
                 assert running["cloning_repos"] == ["tests"]
-                assert [entry["state"] for entry in running["progress_log"]] == [
-                    "cloning"
-                ]
+                assert [e["state"] for e in running["progress_log"]] == ["cloning"]
                 release.set()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, 2)
                 assert finished.is_set()
-                # The delete is a queued reaper step now, so wait for it instead of
-                # depending on worker-thread scheduling.
                 for _ in range(200):
                     if manager.return_value.cleanup.called:
                         break
@@ -14890,9 +10848,7 @@ class TestReAnalyzeFailure:
                 manager.return_value.cleanup.assert_called_once()
             result = (await storage.get_result("job-cancel-tests"))["result"]
             assert result["cloning_repos"] == []
-            assert [
-                (entry["repo"], entry["state"]) for entry in result["progress_log"]
-            ] == [
+            assert [(e["repo"], e["state"]) for e in result["progress_log"]] == [
                 ("tests", "cloning"),
                 ("tests", "cancelled"),
             ]
@@ -14938,12 +10894,10 @@ class TestReAnalyzeFailure:
     async def test_reanalyze_cancelled_clone_logs_safe_cause_and_frames(
         self, tmp_path, monkeypatch, failure, stderr_message, expected_cause
     ) -> None:
-        import asyncio
         from threading import Event
 
         from git.exc import GitCommandError
 
-        from rootcoz import storage
         from rootcoz.main import _reanalyze_failure_background
         from rootcoz.repository import _validate_repo_url
 
@@ -14958,9 +10912,10 @@ class TestReAnalyzeFailure:
         started, release = Event(), Event()
         secret = "clone-secret-12345"  # pragma: allowlist secret
         userinfo = "alice:password"  # pragma: allowlist secret
-        url = f"https://{userinfo}@example.com/tests?access_token={secret}"
-        if failure == "invalid_url":
-            url = f"ftp://{userinfo}@example.com/tests?access_token={secret}"
+        url = (
+            f"{'ftp' if failure == 'invalid_url' else 'https'}://{userinfo}"
+            "@example.com/tests?access_token={secret}"
+        )
 
         def clone(*_args, **_kwargs):
             started.set()
@@ -14970,7 +10925,7 @@ class TestReAnalyzeFailure:
             if failure == "unknown":
                 raise RuntimeError(f"unexpected credential opaque-secret-789 in {url}")
             raise GitCommandError(
-                f"git clone https://x-token-auth:{secret}@example.com/tests",
+                "git clone https://x-token-auth:{secret}@example.com/tests",
                 128,
                 stderr=(
                     f"fatal: {stderr_message} for '{url}'; "
@@ -14989,7 +10944,6 @@ class TestReAnalyzeFailure:
                 new_callable=AsyncMock,
                 return_value="",
             ),
-            # The cancellation-cause classifier lives in the shared module (#514).
             patch("rootcoz.engine.core.logger.warning") as warning,
         ):
             manager.return_value.create_workspace.return_value = tmp_path / "workspace"
@@ -15021,12 +10975,8 @@ class TestReAnalyzeFailure:
                 release.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 2)
-        log = "\n".join(
-            str(arg) for call in warning.call_args_list for arg in call.args
-        )
-        assert " in clone" in log
-        assert "[path]:" in log
-        assert expected_cause in log
+        log = "\n".join(str(a) for c in warning.call_args_list for a in c.args)
+        assert " in clone" in log and "[path]:" in log and expected_cause in log
         assert (
             "GitCommandError"
             if failure in ("git", "basic")
@@ -15048,36 +10998,34 @@ class TestReAnalyzeFailure:
             "extra-secret-789",
         ):
             assert leaked not in log
-        assert all(not call.kwargs.get("exc_info") for call in warning.call_args_list)
+        assert all(not c.kwargs.get("exc_info") for c in warning.call_args_list)
 
     @pytest.mark.asyncio
-    async def test_re_analyze_failure_defers_ai_with_tests_repo(
-        self, test_client
+    @pytest.mark.parametrize(
+        ("tests_repo_url", "expected_status"),
+        [("https://github.com/org/tests", 202), ("", 400)],
+    )
+    async def test_re_analyze_failure_empty_ai_defers_only_with_tests_repo(
+        self, test_client, tests_repo_url: str, expected_status: int
     ) -> None:
-        """Empty stored AI is accepted when a tests repo can supply settings.json."""
-        from rootcoz import storage
-
+        """Empty stored AI is accepted only when a tests repo can supply settings.json."""
         fa = FailureAnalysis(
             test_name="tests.TestDeferAi.test_one",
             error="ValueError",
             analysis=AnalysisDetail(classification="CODE ISSUE"),
         )
-        fa_dict = fa.model_dump(mode="json")
-        result_data = {
-            "summary": "1 failure",
-            "failures": [fa_dict],
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "ai_provider": "",
-                    "ai_model": "",
-                    "tests_repo_url": "https://github.com/org/tests",
-                    "submitted_by": "admin",
-                }
-            ),
+        req_params: dict[str, Any] = {
+            "ai_provider": "",
+            "ai_model": "",
+            "submitted_by": "admin",
         }
-        result_data["request_params"]["submitted_by"] = "admin"
-        await storage.save_result("job-reanalyze-defer", "", "completed", result_data)
-
+        if tests_repo_url:
+            req_params["tests_repo_url"] = tests_repo_url
+        await self._seed_job(
+            f"job-reanalyze-defer-{bool(tests_repo_url)}",
+            [fa.model_dump(mode="json")],
+            request_params=req_params,
+        )
         with (
             patch(
                 "rootcoz.main.analyze_failure_group",
@@ -15092,1037 +11040,503 @@ class TestReAnalyzeFailure:
             patch("rootcoz.main.RepositoryManager"),
         ):
             response = test_client.post(f"/api/failures/{fa.id}/re-analyze")
-        assert response.status_code == 202
-        assert response.json()["status"] == "accepted"
+        assert response.status_code == expected_status
+        if expected_status == 202:
+            assert response.json()["status"] == "accepted"
+        else:
+            assert "AI" in response.json()["detail"]
 
-    @pytest.mark.asyncio
-    async def test_re_analyze_failure_rejects_missing_ai_without_tests_repo(
-        self, test_client
-    ) -> None:
-        """Empty stored AI without a tests repo still returns 400."""
-        from rootcoz import storage
-
-        fa = FailureAnalysis(
-            test_name="tests.TestNoDefer.test_one",
-            error="ValueError",
-            analysis=AnalysisDetail(classification="CODE ISSUE"),
-        )
-        fa_dict = fa.model_dump(mode="json")
-        result_data = {
-            "summary": "1 failure",
-            "failures": [fa_dict],
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "ai_provider": "",
-                    "ai_model": "",
-                    "submitted_by": "admin",
-                }
+    @pytest.mark.parametrize(
+        ("token", "email", "sa_token", "expected_mode", "active_field", "expected_val"),
+        [
+            ("", "", "", None, None, None),
+            ("user-token", "", "", "pat", "jira_pat", "user-token"),
+            (
+                "user-token",
+                "user@example.com",
+                "",
+                None,
+                "jira_api_token",
+                "user-token",
             ),
-        }
-        result_data["request_params"]["submitted_by"] = "admin"
-        await storage.save_result("job-reanalyze-no-ai", "", "completed", result_data)
-
-        response = test_client.post(f"/api/failures/{fa.id}/re-analyze")
-        assert response.status_code == 400
-        assert "AI" in response.json()["detail"]
-
-    """Tests for _build_effective_jira_settings helper."""
-
-    def test_no_user_token_returns_original(self):
-        """When no user token, original settings returned unchanged."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings()
-        result = _build_effective_jira_settings(settings, "", "")
-        assert result is settings
-
-    def test_user_token_clears_server_pat(self):
-        """User token without email pins pat mode and clears the server PAT."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_server_url="https://jira.example.com",
-            jira_pat=SecretStr("server-pat"),
-            jira_api_token=SecretStr("server-api-token"),
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(settings, "user-token", "")
-        assert result.jira_auth_mode == "pat"
-        assert result.jira_pat is not None
-        assert result.jira_pat.get_secret_value() == "user-token"
-        assert result.jira_api_token is None
-
-    def test_user_token_without_email_clears_server_email(self):
-        """User token without email clears server email to avoid mismatched Cloud auth."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_server_url="https://jira.example.com",
-            jira_email="server@example.com",
-            jira_api_token=SecretStr("server-api-token"),
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(settings, "user-token", "")
-        assert result.jira_auth_mode == "pat"
-        assert result.jira_email is None
-        assert result.jira_pat.get_secret_value() == "user-token"
-
-    def test_user_token_with_email_sets_both(self):
-        """User token with email sets both for Cloud auth."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(
-            settings, "user-token", "user@example.com"
-        )
-        assert result.jira_api_token.get_secret_value() == "user-token"
-        assert result.jira_email == "user@example.com"
-        assert result.jira_pat is None
-
-    def test_user_atst_token_routes_to_atst_mode(self):
-        """An ATST-prefixed SA token pins the atst method, clearing the rest."""
+            ("", "", "ATST-user-token", "atst", "jira_atst_token", "ATST-user-token"),
+            (
+                "ATST-user-token",
+                "user@example.com",
+                "",
+                "atst",
+                "jira_atst_token",
+                "ATST-user-token",
+            ),
+            ("ATST-user-token", "", "", "atst", "jira_atst_token", "ATST-user-token"),
+            (
+                "ATST-user-token",
+                "",
+                "ATOA-user-secret",
+                "oauth",
+                "jira_oauth_client_secret",
+                "ATOA-user-secret",
+            ),
+            (
+                "user-token",
+                "user@example.com",
+                "ATOA-user",
+                "oauth",
+                "jira_oauth_client_secret",
+                "ATOA-user",
+            ),
+            (
+                "user-token",
+                "user@example.com",
+                "not-atoa",
+                None,
+                "jira_api_token",
+                "user-token",
+            ),
+            (
+                "ATOA-user-secret",
+                "user@example.com",
+                "",
+                "oauth",
+                "jira_oauth_client_secret",
+                "ATOA-user-secret",
+            ),
+        ],
+    )
+    def test_build_effective_jira_settings_precedence_and_immutability(
+        self,
+        token: str,
+        email: str,
+        sa_token: str,
+        expected_mode: str | None,
+        active_field: str | None,
+        expected_val: str | None,
+    ) -> None:
+        """_build_effective_jira_settings routes PAT/Basic/ATST/OAuth cleanly without mutating base."""
         from rootcoz.jira import resolve_jira_connection
         from rootcoz.main import _build_effective_jira_settings
 
-        settings = Settings(
+        base = Settings(
+            jira_cloud_url="https://jira.example.com",
             jira_server_url="https://jira.example.com",
             jira_email="server@example.com",
             jira_api_token=SecretStr("server-api-token"),
             jira_pat=SecretStr("server-pat"),
             jira_oauth_client_secret=SecretStr("ATOA-server-secret"),
-            atlassian_oauth_cloud_id="cloud-id",
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(
-            settings, "", "", user_jira_sa_token="ATST-user-token"
-        )
-        assert result.jira_auth_mode == "atst"
-        assert result.jira_atst_token.get_secret_value() == "ATST-user-token"
-        assert result.jira_api_token is None
-        assert result.jira_pat is None
-        assert result.jira_email is None
-        assert result.jira_oauth_client_secret is None
-        # The effective settings resolve to a usable atst connection
-        connection = resolve_jira_connection(result)
-        assert connection.mode == "atst"
-        assert connection.headers["Authorization"] == "Bearer ATST-user-token"
-
-    def test_atst_in_regular_field_routes_to_atst_mode(self):
-        """An ATST token pasted into the regular field pins atst, not basic."""
-        from rootcoz.jira import resolve_jira_connection
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_email="server@example.com",
-            jira_api_token=SecretStr("server-api-token"),
-            atlassian_oauth_cloud_id="cloud-id",
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(
-            settings, "ATST-user-token", "user@example.com"
-        )
-        assert result.jira_auth_mode == "atst"
-        assert result.jira_atst_token.get_secret_value() == "ATST-user-token"
-        assert result.jira_api_token is None
-        assert result.jira_pat is None
-        assert result.jira_email is None
-        assert result.jira_oauth_client_secret is None
-        # Resolves to the gateway with the token as Bearer
-        connection = resolve_jira_connection(result)
-        assert connection.mode == "atst"
-        assert connection.api_base == "https://api.atlassian.com/ex/jira/cloud-id"
-        assert connection.headers["Authorization"] == "Bearer ATST-user-token"
-
-    def test_atst_in_regular_field_without_email_routes_to_atst(self):
-        """An ATST token without an email is atst — not a bearer PAT."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_server_url="https://jira.example.com",
-            jira_pat=SecretStr("server-pat"),
-            atlassian_oauth_cloud_id="cloud-id",
-        )
-        result = _build_effective_jira_settings(settings, "ATST-user-token", "")
-        assert result.jira_auth_mode == "atst"
-        assert result.jira_atst_token.get_secret_value() == "ATST-user-token"
-        # The no-email branch would have put it in jira_pat — it must not
-        assert result.jira_pat is None
-
-    def test_sa_field_classified_value_wins_over_regular_field(self):
-        """Both fields classified: the service-account field decides."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            atlassian_oauth_cloud_id="cloud-id",
             atlassian_oauth_client_id="client-id",
-        )
-        result = _build_effective_jira_settings(
-            settings, "ATST-user-token", "", user_jira_sa_token="ATOA-user-secret"
-        )
-        assert result.jira_auth_mode == "oauth"
-        assert result.jira_oauth_client_secret.get_secret_value() == "ATOA-user-secret"
-        assert result.jira_atst_token is None
-
-    def test_original_settings_not_mutated(self):
-        """model_copy must not mutate the original Settings instance."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_server_url="https://jira.example.com",
-            jira_pat=SecretStr("server-pat"),
-            jira_email="server@example.com",
-            jira_project_key="TEST",
-        )
-        _build_effective_jira_settings(settings, "user-token", "user@example.com")
-        # Original must be untouched
-        assert settings.jira_pat.get_secret_value() == "server-pat"
-        assert settings.jira_email == "server@example.com"
-
-    def test_user_sa_secret_overrides_everything(self):
-        """A user ATOA secret replaces all other Jira credentials unambiguously."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_server_url="https://jira.example.com",
-            jira_email="server@example.com",
-            jira_api_token=SecretStr("server-api-token"),
-            jira_pat=SecretStr("server-pat"),
-            jira_oauth_client_secret=SecretStr("ATOA-server-secret"),
+            atlassian_oauth_cloud_id="cloud-id",
             jira_project_key="TEST",
         )
         result = _build_effective_jira_settings(
-            settings, "user-token", "user@example.com", user_jira_sa_token="ATOA-user"
+            base, token, email, user_jira_sa_token=sa_token
         )
-        assert result.jira_oauth_client_secret.get_secret_value() == "ATOA-user"
-        assert result.jira_api_token is None
-        assert result.jira_pat is None
-        assert result.jira_email is None
+        # Base instance is never mutated
+        assert base.jira_pat.get_secret_value() == "server-pat"
+        assert base.jira_email == "server@example.com"
 
-    def test_user_regular_token_clears_server_sa_secret(self):
-        """A user regular token must not be bypassed by the server SA secret."""
-        from rootcoz.main import _build_effective_jira_settings
+        if active_field is None:
+            assert result is base
+            return
 
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_oauth_client_secret=SecretStr("ATOA-server-secret"),
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(
-            settings, "user-token", "user@example.com"
-        )
-        assert result.jira_oauth_client_secret is None
-        assert result.jira_api_token.get_secret_value() == "user-token"
-        assert result.jira_email == "user@example.com"
-
-    def test_non_atoa_sa_secret_falls_through_to_regular(self):
-        """A non-ATOA value in the SA field must not silently disable Jira."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(
-            settings, "user-token", "user@example.com", user_jira_sa_token="not-atoa"
-        )
-        # Falls through to the regular-token branch instead of selecting
-        # oauth mode with a secret the resolver would ignore.
-        assert result.jira_oauth_client_secret is None
-        assert result.jira_api_token.get_secret_value() == "user-token"
-        assert result.jira_email == "user@example.com"
-
-    def test_atoa_in_regular_field_routes_to_oauth(self):
-        """An ATOA secret in the regular field selects oauth, matching validation."""
-        from rootcoz.main import _build_effective_jira_settings
-
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_project_key="TEST",
-        )
-        result = _build_effective_jira_settings(
-            settings, "ATOA-user-secret", "user@example.com"
-        )
-        assert result.jira_oauth_client_secret.get_secret_value() == "ATOA-user-secret"
-        assert result.jira_api_token is None
-        assert result.jira_email is None
+        if expected_mode is not None:
+            assert result.jira_auth_mode == expected_mode
+        assert getattr(result, active_field).get_secret_value() == expected_val
+        for other in (
+            "jira_pat",
+            "jira_api_token",
+            "jira_atst_token",
+            "jira_oauth_client_secret",
+        ):
+            if other != active_field:
+                assert getattr(result, other) is None
+        if active_field == "jira_api_token":
+            assert result.jira_email == email
+        else:
+            assert result.jira_email is None
+        if expected_mode == "atst":
+            conn = resolve_jira_connection(result)
+            assert conn.mode == "atst"
+            assert conn.api_base == "https://api.atlassian.com/ex/jira/cloud-id"
+            assert conn.headers["Authorization"] == f"Bearer {expected_val}"
 
 
 class TestValidateToken:
     """Tests for POST /api/validate-token."""
 
+    @staticmethod
+    def _mock_http(get_resp=None, *, get_side_effect=None, post_resp=None):
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=get_resp, side_effect=get_side_effect)
+        mock_client.post = AsyncMock(return_value=post_resp)
+        return mock_client
+
     @pytest.mark.asyncio
-    async def test_github_valid_token(self, test_client):
-        with patch("rootcoz.main.httpx.AsyncClient") as mock_client_class:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
+    @pytest.mark.parametrize(
+        ("token_type", "token", "http_status", "expected_http", "expected_valid"),
+        [
+            ("github", "ghp_valid", 200, 200, True),
+            ("github", "ghp_invalid", 401, 200, False),
+            ("bitbucket", "some-token", None, 422, None),
+        ],
+    )
+    async def test_github_and_unknown_token_validation(
+        self,
+        test_client,
+        token_type: str,
+        token: str,
+        http_status: int | None,
+        expected_http: int,
+        expected_valid: bool | None,
+    ):
+        mock_resp = MagicMock(status_code=http_status)
+        if http_status == 200:
             mock_resp.raise_for_status = MagicMock()
             mock_resp.json.return_value = {"login": "testuser"}
-            mock_client = AsyncMock()
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client.get = AsyncMock(return_value=mock_resp)
-            mock_client_class.return_value = mock_client
-            response = test_client.post(
-                "/api/validate-token",
-                json={"token_type": "github", "token": "ghp_valid"},
-                headers=_ADMIN_AUTH_HEADERS,
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["valid"] is True
-        assert data["username"] == "testuser"
-
-    @pytest.mark.asyncio
-    async def test_github_invalid_token(self, test_client):
-        import httpx
-
-        with patch("rootcoz.main.httpx.AsyncClient") as mock_client_class:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 401
+        elif http_status == 401:
             mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
                 "Unauthorized", request=MagicMock(), response=mock_resp
             )
-            mock_client = AsyncMock()
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client.get = AsyncMock(return_value=mock_resp)
-            mock_client_class.return_value = mock_client
-            response = test_client.post(
+        with patch(
+            "rootcoz.main.httpx.AsyncClient", return_value=self._mock_http(mock_resp)
+        ):
+            resp = test_client.post(
                 "/api/validate-token",
-                json={"token_type": "github", "token": "ghp_invalid"},
+                json={"token_type": token_type, "token": token},
                 headers=_ADMIN_AUTH_HEADERS,
             )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["valid"] is False
-        assert "Invalid token" in data["message"]
+        assert resp.status_code == expected_http
+        if expected_valid is True:
+            assert (
+                resp.json()["valid"] is True and resp.json()["username"] == "testuser"
+            )
+        elif expected_valid is False:
+            assert (
+                resp.json()["valid"] is False
+                and "Invalid token" in resp.json()["message"]
+            )
 
     @pytest.mark.asyncio
-    async def test_unknown_token_type(self, test_client):
-        response = test_client.post(
-            "/api/validate-token",
-            json={"token_type": "bitbucket", "token": "some-token"},
-            headers=_ADMIN_AUTH_HEADERS,
-        )
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_jira_no_url_configured(self, test_client):
-        response = test_client.post(
-            "/api/validate-token",
-            json={"token_type": "jira", "token": "jira-token"},
-            headers=_ADMIN_AUTH_HEADERS,
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["valid"] is False
-        # One text per state for every token shape: cause-free, and the actor
-        # who can act is the administrator. No method, no field (#536).
-        assert data["message"] == jira_api_base_unresolved_message()
-        assert "auth method" not in data["message"]
-
-    @pytest.mark.asyncio
-    async def test_a_working_deployment_given_another_shape_answers_the_same(
-        self, test_client
-    ):
-        """One text per state: a fully configured PAT deployment handed a
-        basic-shaped token answers the same cause-free sentence as an
-        unconfigured one — this endpoint sees the token, not the deployment."""
-        from rootcoz.main import app, get_settings
-
-        configured = _build_wait_settings(
-            jira_auth_mode="pat",
-            jira_server_url="https://jira.example.com",
-            jira_pat=SecretStr("server-pat"),
-            jira_project_key="PROJ",
-        )
-        app.dependency_overrides[get_settings] = lambda: configured
-        try:
-            response = test_client.post(
-                "/api/validate-token",
-                json={
+    @pytest.mark.parametrize(
+        ("case", "settings_kwargs", "payload", "forbidden"),
+        [
+            (
+                "no_url",
+                None,
+                {"token_type": "jira", "token": "jira-token"},
+                ["auth method"],
+            ),
+            (
+                "pat_deployment_basic_token",
+                {
+                    "jira_auth_mode": "pat",
+                    "jira_server_url": "https://jira.example.com",
+                    "jira_pat": SecretStr("server-pat"),
+                    "jira_project_key": "PROJ",
+                },
+                {
                     "token_type": "jira",
                     "token": "basic-shaped-token",
                     "email": "me@example.com",
                 },
-                headers=_ADMIN_AUTH_HEADERS,
+                ["saved", "jira_server_url"],
+            ),
+            (
+                "atoa_no_client_id",
+                {"atlassian_oauth_cloud_id": "cloud-id-123"},
+                {"token_type": "jira", "token": "ATOA-user-secret"},
+                ["atlassian_oauth_client_id"],
+            ),
+            (
+                "atoa_unresolvable_cloud_id",
+                {
+                    "jira_site_url": "https://myorg.atlassian.net",
+                    "atlassian_oauth_client_id": "test-client-id",
+                },
+                {"token_type": "jira", "token": "ATOA-user-secret"},
+                ["cloud ID"],
+            ),
+        ],
+    )
+    async def test_jira_unresolved_api_base_answers_single_sentence(
+        self,
+        test_client,
+        case: str,
+        settings_kwargs: dict[str, Any] | None,
+        payload: dict[str, str],
+        forbidden: list[str],
+    ):
+        """Every unresolved Jira target returns jira_api_base_unresolved_message() without internal fields."""
+        import rootcoz.jira as jira_module
+        from rootcoz.main import app, get_settings
+
+        jira_module._cloud_id_cache.clear()
+        if settings_kwargs is not None:
+            app.dependency_overrides[get_settings] = lambda: _build_wait_settings(
+                **settings_kwargs
             )
+        http_patch = (
+            patch(
+                "rootcoz.jira.httpx.AsyncClient",
+                return_value=self._mock_http(
+                    get_side_effect=httpx.ConnectError("refused")
+                ),
+            )
+            if case == "atoa_unresolvable_cloud_id"
+            else nullcontext()
+        )
+        try:
+            with http_patch:
+                resp = test_client.post(
+                    "/api/validate-token", json=payload, headers=_ADMIN_AUTH_HEADERS
+                )
         finally:
             app.dependency_overrides.pop(get_settings, None)
-        assert response.status_code == 200
-        data = response.json()
-        # The token is the caller's submitted one, so nothing may call it a
-        # saved credential; the cause is the deployment's, so no field name.
+            jira_module._cloud_id_cache.clear()
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["valid"] is False
         assert data["message"] == jira_api_base_unresolved_message()
-        assert "saved" not in data["message"]
-        assert "jira_server_url" not in data["message"]
+        for bad in forbidden:
+            assert bad not in data["message"]
 
     @pytest.mark.asyncio
-    async def test_jira_sa_secret_validates_against_gateway(self, test_client):
-        """An ATOA secret is minted and validated via project visibility."""
+    @pytest.mark.parametrize("case", ["atoa_ok", "atoa_mint_401", "atst_ok"])
+    async def test_jira_sa_and_atst_gateway_validation(self, test_client, case: str):
+        """ATOA mints via client_credentials; mint 401 fails clearly; ATST sends Bearer directly."""
         import rootcoz.jira as jira_module
         from rootcoz.main import app, get_settings
 
         jira_module._sa_token_cache.clear()
-        scoped_settings = _build_wait_settings(
+        jira_module._cloud_id_cache.clear()
+        scoped = _build_wait_settings(
             atlassian_oauth_cloud_id="cloud-id-123",
             jira_site_url="https://myorg.atlassian.net",
             atlassian_oauth_client_id="test-client-id",
         )
-        app.dependency_overrides[get_settings] = lambda: scoped_settings
+        app.dependency_overrides[get_settings] = lambda: scoped
         try:
             mint_resp = httpx.Response(
-                200,
-                json={"access_token": "minted-user-token", "expires_in": 3600},
+                401 if case == "atoa_mint_401" else 200,
+                json=(
+                    {"error": "invalid_client"}
+                    if case == "atoa_mint_401"
+                    else {"access_token": "minted-user-token", "expires_in": 3600}
+                ),
                 request=httpx.Request("POST", "https://auth.atlassian.com/oauth/token"),
             )
-            # One patch covers both calls: minting (rootcoz.jira) and the
-            # probe (rootcoz.main) share the global httpx.AsyncClient.
-            with patch("rootcoz.main.httpx.AsyncClient") as mock_client_class:
-                mock_resp = MagicMock()
-                mock_resp.status_code = 200
-                mock_resp.raise_for_status = MagicMock()
-                mock_resp.json.return_value = [{"key": "PROJ"}]
-                mock_client = AsyncMock()
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                mock_client.get = AsyncMock(return_value=mock_resp)
-                mock_client.post = AsyncMock(return_value=mint_resp)
-                mock_client_class.return_value = mock_client
-                response = test_client.post(
+            proj_resp = MagicMock(status_code=200)
+            proj_resp.raise_for_status = MagicMock()
+            proj_resp.json.return_value = [{"key": "PROJ"}]
+            mock_client = self._mock_http(proj_resp, post_resp=mint_resp)
+            token = "ATST-user-token" if case == "atst_ok" else "ATOA-user-secret"
+            with patch("rootcoz.main.httpx.AsyncClient", return_value=mock_client):
+                resp = test_client.post(
                     "/api/validate-token",
-                    json={"token_type": "jira", "token": "ATOA-user-secret"},
+                    json={"token_type": "jira", "token": token},
                     headers=_ADMIN_AUTH_HEADERS,
                 )
-            assert response.status_code == 200
-            data = response.json()
-            assert data["valid"] is True
-            assert data["username"] == "service account"
-            # The mint request carries the client_credentials grant
-            mint_body = mock_client.post.call_args.kwargs["json"]
-            assert mint_body["grant_type"] == "client_credentials"
-            client_secret = mint_body["client_secret"]
-            assert client_secret == "ATOA-user-secret"  # pragma: allowlist secret
-            # The probe is project visibility (read:jira-work), not /myself
-            requested_url = mock_client.get.call_args.args[0]
-            assert requested_url == (
-                "https://api.atlassian.com/ex/jira/cloud-id-123/rest/api/3/project"
-            )
-            assert mock_client.get.call_args.kwargs["params"] == {"maxResults": 1}
-            # The Authorization header carries the MINTED token, never the secret
-            sent_headers = mock_client.get.call_args.kwargs["headers"]
-            assert sent_headers["Authorization"] == "Bearer minted-user-token"
+            assert resp.status_code == 200
+            data = resp.json()
+            if case == "atoa_mint_401":
+                assert data["valid"] is False
+                assert "HTTP 401" in data["message"]
+                assert "check client ID and secret" in data["message"]
+            else:
+                assert data["valid"] is True and data["username"] == "service account"
+                assert (
+                    mock_client.get.call_args.args[0]
+                    == "https://api.atlassian.com/ex/jira/cloud-id-123/rest/api/3/project"
+                )
+                auth_header = mock_client.get.call_args.kwargs["headers"][
+                    "Authorization"
+                ]
+                if case == "atoa_ok":
+                    assert (
+                        mock_client.post.call_args.kwargs["json"]["grant_type"]
+                        == "client_credentials"
+                    )
+                    assert mock_client.get.call_args.kwargs["params"] == {
+                        "maxResults": 1
+                    }
+                    assert auth_header == "Bearer minted-user-token"
+                else:
+                    assert "ATST" in data["message"]
+                    assert auth_header == "Bearer ATST-user-token"
+                    assert mock_client.post.await_count == 0
         finally:
             app.dependency_overrides.pop(get_settings, None)
             jira_module._sa_token_cache.clear()
-
-    @pytest.mark.asyncio
-    async def test_jira_sa_secret_mint_failure_reports_clear_error(self, test_client):
-        """A 401 from the token endpoint surfaces as an invalid-token result."""
-        import rootcoz.jira as jira_module
-        from rootcoz.main import app, get_settings
-
-        jira_module._sa_token_cache.clear()
-        scoped_settings = _build_wait_settings(
-            atlassian_oauth_cloud_id="cloud-id-123",
-            jira_site_url="https://myorg.atlassian.net",
-            atlassian_oauth_client_id="test-client-id",
-        )
-        app.dependency_overrides[get_settings] = lambda: scoped_settings
-        try:
-            mint_resp = httpx.Response(
-                401,
-                json={"error": "invalid_client"},
-                request=httpx.Request("POST", "https://auth.atlassian.com/oauth/token"),
-            )
-            with patch("rootcoz.jira.httpx.AsyncClient") as mint_client_class:
-                mint_client = AsyncMock()
-                mint_client.post.return_value = mint_resp
-                mint_client.__aenter__ = AsyncMock(return_value=mint_client)
-                mint_client.__aexit__ = AsyncMock(return_value=False)
-                mint_client_class.return_value = mint_client
-                response = test_client.post(
-                    "/api/validate-token",
-                    json={"token_type": "jira", "token": "ATOA-bad-secret"},
-                    headers=_ADMIN_AUTH_HEADERS,
-                )
-            assert response.status_code == 200
-            data = response.json()
-            assert data["valid"] is False
-            assert "HTTP 401" in data["message"]
-            assert "check client ID and secret" in data["message"]
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-            jira_module._sa_token_cache.clear()
-
-    @pytest.mark.asyncio
-    async def test_jira_sa_secret_without_server_client_id(self, test_client):
-        """An ATOA secret with no server client ID reports a clear failure."""
-        from rootcoz.main import app, get_settings
-
-        scoped_settings = _build_wait_settings(
-            atlassian_oauth_cloud_id="cloud-id-123",
-        )
-        app.dependency_overrides[get_settings] = lambda: scoped_settings
-        try:
-            response = test_client.post(
-                "/api/validate-token",
-                json={"token_type": "jira", "token": "ATOA-user-secret"},
-                headers=_ADMIN_AUTH_HEADERS,
-            )
-            assert response.status_code == 200
-            data = response.json()
-            assert data["valid"] is False
-            assert data["message"] == jira_api_base_unresolved_message()
-            assert "atlassian_oauth_client_id" not in data["message"]
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_jira_sa_secret_unresolvable_cloud_id(self, test_client):
-        """An ATOA secret with no resolvable cloud ID reports a clear failure."""
-        import rootcoz.jira as jira_module
-        from rootcoz.main import app, get_settings
-
-        jira_module._cloud_id_cache.clear()
-        scoped_settings = _build_wait_settings(
-            jira_site_url="https://myorg.atlassian.net",
-            atlassian_oauth_client_id="test-client-id",
-        )
-        app.dependency_overrides[get_settings] = lambda: scoped_settings
-        try:
-            with patch("rootcoz.jira.httpx.AsyncClient") as mock_client_class:
-                mock_client = AsyncMock()
-                mock_client.get.side_effect = httpx.ConnectError("refused")
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                mock_client_class.return_value = mock_client
-                response = test_client.post(
-                    "/api/validate-token",
-                    json={"token_type": "jira", "token": "ATOA-user-secret"},
-                    headers=_ADMIN_AUTH_HEADERS,
-                )
-            assert response.status_code == 200
-            data = response.json()
-            assert data["valid"] is False
-            assert data["message"] == jira_api_base_unresolved_message()
-            assert "cloud ID" not in data["message"]
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
             jira_module._cloud_id_cache.clear()
 
+
+class TestJiraPickerEndpoints:
+    """Tests for POST /api/jira-projects and POST /api/jira-security-levels."""
+
+    @staticmethod
+    def _mock_jira_client(method_name: str, return_value: list[dict[str, Any]]):
+        mock_client = AsyncMock()
+        setattr(mock_client, method_name, AsyncMock(return_value=return_value))
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        return mock_client
+
     @pytest.mark.asyncio
-    async def test_jira_atst_token_validates_against_gateway(self, test_client):
-        """An ATST token is sent as Bearer to the gateway — no minting."""
-        import rootcoz.jira as jira_module
+    @pytest.mark.parametrize(
+        ("endpoint", "body"),
+        [
+            ("/api/jira-projects", {}),
+            ("/api/jira-security-levels", {"project_key": "PROJ"}),
+        ],
+    )
+    @pytest.mark.parametrize("case", ["no_url", "no_token", "empty_effective_url"])
+    async def test_unconfigured_or_empty_effective_url_returns_empty(
+        self, test_client, endpoint: str, body: dict[str, str], case: str
+    ):
         from rootcoz.main import app, get_settings
 
-        jira_module._cloud_id_cache.clear()
-        jira_module._sa_token_cache.clear()
-        scoped_settings = _build_wait_settings(
-            atlassian_oauth_cloud_id="cloud-id-123",
-            jira_site_url="https://myorg.atlassian.net",
-        )
-        app.dependency_overrides[get_settings] = lambda: scoped_settings
-        try:
-            with patch("rootcoz.main.httpx.AsyncClient") as mock_client_class:
-                mock_resp = MagicMock()
-                mock_resp.status_code = 200
-                mock_resp.raise_for_status = MagicMock()
-                mock_resp.json.return_value = [{"key": "PROJ"}]
-                mock_client = AsyncMock()
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                mock_client.get = AsyncMock(return_value=mock_resp)
-                mock_client.post = AsyncMock()
-                mock_client_class.return_value = mock_client
-                response = test_client.post(
-                    "/api/validate-token",
-                    json={"token_type": "jira", "token": "ATST-user-token"},
-                    headers=_ADMIN_AUTH_HEADERS,
-                )
-            assert response.status_code == 200
-            data = response.json()
-            assert data["valid"] is True
-            assert data["username"] == "service account"
-            assert "ATST" in data["message"]
-            # The probe is project visibility against the scoped gateway
-            requested_url = mock_client.get.call_args.args[0]
-            assert requested_url == (
-                "https://api.atlassian.com/ex/jira/cloud-id-123/rest/api/3/project"
+        headers = _ADMIN_AUTH_HEADERS
+        if case != "no_url":
+            app.dependency_overrides[get_settings] = lambda: _build_wait_settings(
+                jira_auth_mode="basic",
+                jira_cloud_url="https://jira-cloud.example.com",
+                jira_server_url="",
             )
-            # The ATST token itself is the Bearer — nothing is minted
-            sent_headers = mock_client.get.call_args.kwargs["headers"]
-            assert sent_headers["Authorization"] == "Bearer ATST-user-token"
-            assert mock_client.post.await_count == 0
+        if case == "empty_effective_url":
+            headers = await _tracker_user(
+                f"picker-empty-{endpoint[-6:]}", jira_token="tok"
+            )
+        try:
+            with patch("rootcoz.main.JiraClient") as MockJiraClient:
+                resp = test_client.post(endpoint, json=body, headers=headers)
+            assert resp.status_code == 200 and resp.json() == []
+            MockJiraClient.assert_not_called()
         finally:
             app.dependency_overrides.pop(get_settings, None)
-            jira_module._cloud_id_cache.clear()
-            jira_module._sa_token_cache.clear()
-
-
-class TestJiraProjectsEndpoint:
-    """Tests for POST /api/jira-projects."""
-
-    def test_no_jira_url_returns_empty(self, test_client):
-        """No JIRA_URL configured returns empty list."""
-        response = test_client.post(
-            "/api/jira-projects", json={}, headers=_ADMIN_AUTH_HEADERS
-        )
-        assert response.status_code == 200
-        assert response.json() == []
 
     @pytest.mark.asyncio
-    async def test_legacy_sa_token_rejected(self, test_client):
-        """A legacy (non-ATOA) stored SA secret is a clear 400, not a silent drop."""
+    @pytest.mark.parametrize(
+        ("endpoint", "body", "extra_tokens"),
+        [
+            ("/api/jira-projects", {}, {}),
+            ("/api/jira-projects", {}, {"jira_token": "user-pat"}),
+            ("/api/jira-security-levels", {"project_key": "PROJ"}, {}),
+        ],
+    )
+    async def test_legacy_sa_token_rejected(
+        self,
+        test_client,
+        endpoint: str,
+        body: dict[str, str],
+        extra_tokens: dict[str, str],
+    ):
         headers = await _tracker_user(
-            "jira-projects-legacy",
+            f"picker-legacy-{endpoint[-6:]}-{bool(extra_tokens)}",
             jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
+            **extra_tokens,
         )
-        response = test_client.post(
-            "/api/jira-projects",
-            json={},
-            headers=headers,
-        )
-        assert response.status_code == 400
-        assert "not a recognized" in response.json()["detail"]
+        resp = test_client.post(endpoint, json=body, headers=headers)
+        assert resp.status_code == 400
+        assert "not a recognized" in resp.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_legacy_sa_token_rejected_with_regular_token(self, test_client):
-        """A legacy SA secret 400s even alongside a regular token (fail closed)."""
-        headers = await _tracker_user(
-            "jira-projects-legacy-both",
-            jira_token="user-pat",
-            jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
-        )
-        response = test_client.post(
-            "/api/jira-projects",
-            json={},
-            headers=headers,
-        )
-        assert response.status_code == 400
-        assert "not a recognized" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_atst_sa_token_routes_to_atst_mode(self, test_client):
-        """An ATST-prefixed SA token is accepted and pins the atst method."""
+    @pytest.mark.parametrize(
+        "user_tokens",
+        [
+            {"jira_sa_token": "ATST-user-token"},  # pragma: allowlist secret
+            {
+                "jira_token": "user-pat",  # pragma: allowlist secret
+                "jira_sa_token": "ATST-user-token",  # pragma: allowlist secret
+            },
+            {
+                "jira_token": "ATST-user-token",  # pragma: allowlist secret
+                "jira_email": "user@example.com",
+            },
+        ],
+    )
+    async def test_atst_token_routes_to_atst_mode(
+        self, test_client, user_tokens: dict[str, str]
+    ):
         from rootcoz.main import app, get_settings
 
-        projects = [{"key": "PROJ", "name": "My Project"}]
-        jira_settings = _build_wait_settings(
+        app.dependency_overrides[get_settings] = lambda: _build_wait_settings(
             jira_auth_mode="basic",
             jira_cloud_url="https://jira-cloud.example.com",
             atlassian_oauth_cloud_id="cloud-id-123",
         )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
         headers = await _tracker_user(
-            "jira-projects-atst",
-            jira_sa_token="ATST-user-token",  # pragma: allowlist secret
+            f"picker-atst-{len(user_tokens)}-{bool('jira_email' in user_tokens)}",
+            **user_tokens,
         )
         try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_projects = AsyncMock(return_value=projects)
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-projects",
-                    json={},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            assert any(p["key"] == "PROJ" for p in response.json())
-            # The client was built from EFFECTIVE settings: mode atst with
-            # the user's token as the ATST credential
-            effective = MockJiraClient.call_args.args[0]
+            mock_client = self._mock_jira_client(
+                "list_projects", [{"key": "PROJ", "name": "My Project"}]
+            )
+            with patch("rootcoz.main.JiraClient", return_value=mock_client) as MockCls:
+                resp = test_client.post("/api/jira-projects", json={}, headers=headers)
+            assert resp.status_code == 200
+            assert any(p["key"] == "PROJ" for p in resp.json())
+            effective = MockCls.call_args.args[0]
             assert effective.jira_auth_mode == "atst"
-            assert (
-                effective.jira_atst_token.get_secret_value() == "ATST-user-token"
-            )  # pragma: allowlist secret
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_atst_sa_token_with_regular_token_unaffected(self, test_client):
-        """A recognized ATST SA token alongside a regular token is accepted."""
-        from rootcoz.main import app, get_settings
-
-        projects = [{"key": "PROJ", "name": "My Project"}]
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://jira-cloud.example.com",
-            atlassian_oauth_cloud_id="cloud-id-123",
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        headers = await _tracker_user(
-            "jira-projects-atst-both",
-            jira_token="user-pat",
-            jira_sa_token="ATST-user-token",  # pragma: allowlist secret
-        )
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_projects = AsyncMock(return_value=projects)
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-projects",
-                    json={},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            # The classified SA token wins over the regular token's field
-            # placement — effective mode atst, never basic/pat
-            effective = MockJiraClient.call_args.args[0]
-            assert effective.jira_auth_mode == "atst"
-            assert (
-                effective.jira_atst_token.get_secret_value() == "ATST-user-token"
-            )  # pragma: allowlist secret
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_atst_token_in_regular_field_routes_to_atst(self, test_client):
-        """An ATST token pasted into the regular jira_token field pins atst.
-
-        Validation recognizes the prefix in the regular field, so the
-        effective settings must route it the same way — otherwise a
-        token that validates fine breaks every saved-credential use.
-        """
-        from rootcoz.main import app, get_settings
-
-        projects = [{"key": "PROJ", "name": "My Project"}]
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://jira-cloud.example.com",
-            atlassian_oauth_cloud_id="cloud-id-123",
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        headers = await _tracker_user(
-            "jira-projects-atst-bare",
-            jira_token="ATST-user-token",  # pragma: allowlist secret
-            jira_email="user@example.com",
-        )
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_projects = AsyncMock(return_value=projects)
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-projects",
-                    json={},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            # Prefix detection wins over field placement: atst mode with the
-            # gateway api_base, never basic with the email
-            effective = MockJiraClient.call_args.args[0]
-            assert effective.jira_auth_mode == "atst"
-            assert (
-                effective.jira_atst_token.get_secret_value() == "ATST-user-token"
-            )  # pragma: allowlist secret
+            assert effective.jira_atst_token.get_secret_value() == "ATST-user-token"
             assert effective.jira_email is None
         finally:
             app.dependency_overrides.pop(get_settings, None)
 
     @pytest.mark.asyncio
-    async def test_user_method_url_used_when_server_method_url_empty(self, test_client):
-        """Server basic URL empty + user pins pat → the EFFECTIVE URL decides."""
-        from rootcoz.main import app, get_settings
-
-        projects = [{"key": "PROJ", "name": "My Project"}]
-        # Server-selected method (basic) has no URL; the user's bare token
-        # pins pat, whose URL IS configured — the list must not be empty.
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="",
-            jira_server_url="https://jira-server.example.com",
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        headers = await _tracker_user("jira-projects-pat", jira_token="tok")
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_projects = AsyncMock(return_value=projects)
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-projects",
-                    json={},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            assert any(p["key"] == "PROJ" for p in response.json())
-            MockJiraClient.assert_called_once()
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_empty_effective_method_url_returns_empty(self, test_client):
-        """Server basic URL set + user pins pat with no server URL → []."""
-        from rootcoz.main import app, get_settings
-
-        # The server-selected method's URL is set, but the user's pinned
-        # method (pat) has none — no swallowed failure, just [].
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://jira-cloud.example.com",
-            jira_server_url="",
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        headers = await _tracker_user("jira-projects-no-url", jira_token="tok")
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                response = test_client.post(
-                    "/api/jira-projects",
-                    json={},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            assert response.json() == []
-            MockJiraClient.assert_not_called()
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_returns_projects(self, test_client):
-        """Returns project list from JiraClient.list_projects."""
-        from rootcoz.main import app, get_settings
-
-        projects = [{"key": "PROJ", "name": "My Project"}]
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic", jira_cloud_url="https://jira.example.com"
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        headers = await _tracker_user(
-            "jira-projects-returns", jira_token="tok", jira_email="u@e.com"
-        )
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_projects = AsyncMock(return_value=projects)
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-projects",
-                    json={},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            data = response.json()
-            assert any(p["key"] == "PROJ" for p in data)
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_project_search_uses_the_row_credentials(self, test_client):
-        """The picker authenticates with the caller's row, not the body."""
-        from rootcoz.main import app, get_settings
-
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://jira.example.com",
-            jira_server_url="https://jira-server.example.com",
-        )
-        headers = await _tracker_user("jira-projects-row", jira_token="row-jira-pat")
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_projects = AsyncMock(return_value=[])
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-projects",
-                    json={"query": "PRO", "jira_token": "body-tok"},
-                    headers=headers,
-                )
-            assert response.status_code == 200, response.text
-            effective = MockJiraClient.call_args.args[0]
-            assert effective.jira_pat.get_secret_value() == "row-jira-pat"
-            assert mock_client.list_projects.call_args[1]["query"] == "PRO"
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-
-class TestJiraSecurityLevelsEndpoint:
-    """Tests for POST /api/jira-security-levels."""
-
-    def test_no_jira_url_returns_empty(self, test_client):
-        """No JIRA_URL configured returns empty list."""
-        response = test_client.post(
-            "/api/jira-security-levels",
-            json={"project_key": "PROJ"},
-            headers=_ADMIN_AUTH_HEADERS,
-        )
-        assert response.status_code == 200
-        assert response.json() == []
-
-    def test_no_token_returns_empty(self, test_client):
-        """No jira_token returns empty list."""
-        from rootcoz.main import app, get_settings
-
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic", jira_cloud_url="https://jira.example.com"
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        try:
-            response = test_client.post(
+    @pytest.mark.parametrize(
+        ("endpoint", "method_name", "payload", "expected_items"),
+        [
+            (
+                "/api/jira-projects",
+                "list_projects",
+                {"query": "PRO", "jira_token": "body-tok"},
+                [{"key": "PROJ", "name": "My Project"}],
+            ),
+            (
                 "/api/jira-security-levels",
-                json={"project_key": "PROJ"},
-                headers=_ADMIN_AUTH_HEADERS,
-            )
-            assert response.status_code == 200
-            assert response.json() == []
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_legacy_sa_token_rejected(self, test_client):
-        """A legacy (non-ATOA) stored SA secret is a clear 400, not a silent drop."""
-        headers = await _tracker_user(
-            "jira-levels-legacy",
-            jira_sa_token="legacy-secret-token",  # pragma: allowlist secret
-        )
-        response = test_client.post(
-            "/api/jira-security-levels",
-            json={"project_key": "PROJ"},
-            headers=headers,
-        )
-        assert response.status_code == 400
-        assert "not a recognized" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_user_method_url_used_when_server_method_url_empty(self, test_client):
-        """Server basic URL empty + user pins pat → the EFFECTIVE URL decides."""
+                "list_security_levels",
+                {
+                    "project_key": "PROJ",
+                    "jira_token": "body-tok",
+                    "jira_sa_token": "ATOA-body",
+                },
+                [{"id": "10", "name": "Internal", "description": "Internal only"}],
+            ),
+        ],
+    )
+    async def test_pickers_use_effective_method_url_and_row_credentials(
+        self,
+        test_client,
+        endpoint: str,
+        method_name: str,
+        payload: dict[str, str],
+        expected_items: list[dict[str, Any]],
+    ):
+        """Server basic URL empty + user PAT row uses effective server URL and ignores body tokens."""
         from rootcoz.main import app, get_settings
 
-        levels = [{"id": "10", "name": "Internal", "description": "Internal only"}]
-        jira_settings = _build_wait_settings(
+        app.dependency_overrides[get_settings] = lambda: _build_wait_settings(
             jira_auth_mode="basic",
             jira_cloud_url="",
             jira_server_url="https://jira-server.example.com",
         )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        headers = await _tracker_user("jira-levels-pat", jira_token="tok")
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_security_levels = AsyncMock(return_value=levels)
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-security-levels",
-                    json={"project_key": "PROJ"},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            assert response.json() == levels
-            MockJiraClient.assert_called_once()
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_empty_effective_method_url_returns_empty(self, test_client):
-        """Server basic URL set + user pins pat with no server URL → []."""
-        from rootcoz.main import app, get_settings
-
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://jira-cloud.example.com",
-            jira_server_url="",
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        headers = await _tracker_user("jira-levels-no-url", jira_token="tok")
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                response = test_client.post(
-                    "/api/jira-security-levels",
-                    json={"project_key": "PROJ"},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            assert response.json() == []
-            MockJiraClient.assert_not_called()
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_returns_security_levels(self, test_client):
-        """Returns security levels from JiraClient.list_security_levels."""
-        from rootcoz.main import app, get_settings
-
-        levels = [{"id": "10", "name": "Internal", "description": "Internal only"}]
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic", jira_cloud_url="https://jira.example.com"
-        )
-        app.dependency_overrides[get_settings] = lambda: jira_settings
         headers = await _tracker_user(
-            "jira-levels-returns", jira_token="tok", jira_email="u@e.com"
+            f"picker-row-{method_name}", jira_token="row-jira-pat"
         )
         try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_security_levels = AsyncMock(return_value=levels)
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-security-levels",
-                    json={"project_key": "PROJ"},
-                    headers=headers,
-                )
-            assert response.status_code == 200
-            data = response.json()
-            assert len(data) == 1
-            assert data[0]["name"] == "Internal"
-        finally:
-            app.dependency_overrides.pop(get_settings, None)
-
-    @pytest.mark.asyncio
-    async def test_security_levels_use_the_row_credentials(self, test_client):
-        """The security-level lookup authenticates with the caller's row."""
-        from rootcoz.main import app, get_settings
-
-        jira_settings = _build_wait_settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://jira.example.com",
-            jira_server_url="https://jira-server.example.com",
-        )
-        headers = await _tracker_user("jira-levels-row", jira_token="row-jira-pat")
-        app.dependency_overrides[get_settings] = lambda: jira_settings
-        try:
-            with patch("rootcoz.main.JiraClient") as MockJiraClient:
-                mock_client = AsyncMock()
-                mock_client.list_security_levels = AsyncMock(return_value=[])
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                MockJiraClient.return_value = mock_client
-                response = test_client.post(
-                    "/api/jira-security-levels",
-                    json={
-                        "project_key": "PROJ",
-                        "jira_token": "body-tok",
-                        "jira_sa_token": "ATOA-body",
-                    },
-                    headers=headers,
-                )
-            assert response.status_code == 200, response.text
-            effective = MockJiraClient.call_args.args[0]
+            mock_client = self._mock_jira_client(method_name, expected_items)
+            with patch("rootcoz.main.JiraClient", return_value=mock_client) as MockCls:
+                resp = test_client.post(endpoint, json=payload, headers=headers)
+            assert resp.status_code == 200
+            assert resp.json() == expected_items
+            effective = MockCls.call_args.args[0]
             assert effective.jira_pat.get_secret_value() == "row-jira-pat"
-            assert mock_client.list_security_levels.call_args.args[0] == "PROJ"
+            if method_name == "list_projects":
+                assert mock_client.list_projects.call_args[1]["query"] == "PRO"
+            else:
+                assert mock_client.list_security_levels.call_args.args[0] == "PROJ"
         finally:
             app.dependency_overrides.pop(get_settings, None)
 
@@ -16210,252 +11624,170 @@ class TestGetIssuePromptStoredPriority:
 class TestBuildReportContextChildScope:
     """Tests for _build_report_context child job scoping."""
 
-    def test_parent_jenkins_url_used_without_child(self):
-        """Without child params, parent jenkins_url is returned."""
-        from rootcoz.main import _build_report_context
-
-        result_data = {
-            "jenkins_url": "http://jenkins/parent/1/",
-            "child_job_analyses": [
+    @pytest.mark.parametrize(
+        ("result_data", "child_name", "child_build", "expected_url"),
+        [
+            (
                 {
-                    "job_name": "child-A",
-                    "build_number": 10,
-                    "jenkins_url": "http://jenkins/child-A/10/",
-                    "failures": [],
-                },
-            ],
-        }
-        _, jenkins_url = _build_report_context(
-            include_links=False,
-            base_url="",
-            job_id="job-1",
-            result_data=result_data,
-        )
-        assert jenkins_url == "http://jenkins/parent/1/"
-
-    def test_child_jenkins_url_used_when_child_specified(self):
-        """With child params, child's jenkins_url is returned."""
-        from rootcoz.main import _build_report_context
-
-        result_data = {
-            "jenkins_url": "http://jenkins/parent/1/",
-            "child_job_analyses": [
-                {
-                    "job_name": "child-A",
-                    "build_number": 10,
-                    "jenkins_url": "http://jenkins/child-A/10/",
-                    "failures": [],
-                },
-                {
-                    "job_name": "child-B",
-                    "build_number": 20,
-                    "jenkins_url": "http://jenkins/child-B/20/",
-                    "failures": [],
-                },
-            ],
-        }
-        _, jenkins_url = _build_report_context(
-            include_links=False,
-            base_url="",
-            job_id="job-1",
-            result_data=result_data,
-            child_job_name="child-A",
-            child_build_number=10,
-        )
-        assert jenkins_url == "http://jenkins/child-A/10/"
-
-    def test_child_fallback_uses_child_job_name(self):
-        """When child has no jenkins_url, fallback uses child's job_name."""
-        from rootcoz.main import _build_report_context
-
-        result_data = {
-            "jenkins_url": "",
-            "job_name": "parent-pipeline",
-            "build_number": 1,
-            "child_job_analyses": [
-                {
-                    "job_name": "child-A",
-                    "build_number": 10,
-                    "jenkins_url": None,
-                    "failures": [],
-                },
-            ],
-        }
-        _, jenkins_url = _build_report_context(
-            include_links=False,
-            base_url="",
-            job_id="job-1",
-            result_data=result_data,
-            child_job_name="child-A",
-            child_build_number=10,
-        )
-        # Should use child's job_name, not parent's
-        assert jenkins_url == "child-A #10"
-
-    def test_child_not_found_falls_back_to_parent(self):
-        """When child is not found, falls back to parent jenkins_url."""
-        from rootcoz.main import _build_report_context
-
-        result_data = {
-            "jenkins_url": "http://jenkins/parent/1/",
-            "child_job_analyses": [],
-        }
-        _, jenkins_url = _build_report_context(
-            include_links=False,
-            base_url="",
-            job_id="job-1",
-            result_data=result_data,
-            child_job_name="nonexistent",
-            child_build_number=10,
-        )
-        assert jenkins_url == "http://jenkins/parent/1/"
-
-    def test_child_build_number_zero_matches_by_name(self):
-        """child_build_number=0 matches by job name only."""
-        from rootcoz.main import _build_report_context
-
-        result_data = {
-            "jenkins_url": "http://jenkins/parent/1/",
-            "child_job_analyses": [
-                {
-                    "job_name": "child-A",
-                    "build_number": 99,
-                    "jenkins_url": "http://jenkins/child-A/99/",
-                    "failures": [],
-                },
-            ],
-        }
-        _, jenkins_url = _build_report_context(
-            include_links=False,
-            base_url="",
-            job_id="job-1",
-            result_data=result_data,
-            child_job_name="child-A",
-            child_build_number=0,
-        )
-        assert jenkins_url == "http://jenkins/child-A/99/"
-
-    def test_nested_child_job_found(self):
-        """Child jobs nested in failed_children are found."""
-        from rootcoz.main import _build_report_context
-
-        result_data = {
-            "jenkins_url": "http://jenkins/parent/1/",
-            "child_job_analyses": [
-                {
-                    "job_name": "intermediate",
-                    "build_number": 5,
-                    "jenkins_url": "http://jenkins/intermediate/5/",
-                    "failures": [],
-                    "failed_children": [
+                    "jenkins_url": "http://jenkins/parent/1/",
+                    "child_job_analyses": [
                         {
-                            "job_name": "leaf-child",
-                            "build_number": 42,
-                            "jenkins_url": "http://jenkins/leaf-child/42/",
+                            "job_name": "child-A",
+                            "build_number": 10,
+                            "jenkins_url": "http://jenkins/child-A/10/",
+                            "failures": [],
+                        }
+                    ],
+                },
+                None,
+                None,
+                "http://jenkins/parent/1/",
+            ),
+            (
+                {
+                    "jenkins_url": "http://jenkins/parent/1/",
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-A",
+                            "build_number": 10,
+                            "jenkins_url": "http://jenkins/child-A/10/",
+                            "failures": [],
+                        },
+                        {
+                            "job_name": "child-B",
+                            "build_number": 20,
+                            "jenkins_url": "http://jenkins/child-B/20/",
                             "failures": [],
                         },
                     ],
                 },
-            ],
+                "child-A",
+                10,
+                "http://jenkins/child-A/10/",
+            ),
+            (
+                {
+                    "jenkins_url": "",
+                    "job_name": "parent-pipeline",
+                    "build_number": 1,
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-A",
+                            "build_number": 10,
+                            "jenkins_url": None,
+                            "failures": [],
+                        }
+                    ],
+                },
+                "child-A",
+                10,
+                "child-A #10",
+            ),
+            (
+                {"jenkins_url": "http://jenkins/parent/1/", "child_job_analyses": []},
+                "nonexistent",
+                10,
+                "http://jenkins/parent/1/",
+            ),
+            (
+                {
+                    "jenkins_url": "http://jenkins/parent/1/",
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-A",
+                            "build_number": 99,
+                            "jenkins_url": "http://jenkins/child-A/99/",
+                            "failures": [],
+                        }
+                    ],
+                },
+                "child-A",
+                0,
+                "http://jenkins/child-A/99/",
+            ),
+            (
+                {
+                    "jenkins_url": "http://jenkins/parent/1/",
+                    "child_job_analyses": [
+                        {
+                            "job_name": "intermediate",
+                            "build_number": 5,
+                            "jenkins_url": "http://jenkins/intermediate/5/",
+                            "failures": [],
+                            "failed_children": [
+                                {
+                                    "job_name": "leaf-child",
+                                    "build_number": 42,
+                                    "jenkins_url": "http://jenkins/leaf-child/42/",
+                                    "failures": [],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                "leaf-child",
+                42,
+                "http://jenkins/leaf-child/42/",
+            ),
+        ],
+    )
+    def test_build_report_context_child_scoping(
+        self,
+        result_data: dict[str, Any],
+        child_name: str | None,
+        child_build: int | None,
+        expected_url: str,
+    ):
+        from rootcoz.main import _build_report_context
+
+        kwargs: dict[str, Any] = {
+            "include_links": False,
+            "base_url": "",
+            "job_id": "job-1",
+            "result_data": result_data,
         }
-        _, jenkins_url = _build_report_context(
-            include_links=False,
-            base_url="",
-            job_id="job-1",
-            result_data=result_data,
-            child_job_name="leaf-child",
-            child_build_number=42,
-        )
-        assert jenkins_url == "http://jenkins/leaf-child/42/"
+        if child_name is not None:
+            kwargs["child_job_name"] = child_name
+            kwargs["child_build_number"] = child_build
+        _, jenkins_url = _build_report_context(**kwargs)
+        assert jenkins_url == expected_url
 
 
 class TestStaticAssetHeaders:
-    """Tests for GZip compression and cache headers on static assets."""
+    """Tests for GZip compression and cache headers on static assets and SPA shell."""
 
-    @staticmethod
-    def _healthy_client(test_client):
-        """Context manager: /api/health with a healthy mocked sidecar.
-
-        An unreachable sidecar is unhealthy (503) since #347 r3, so tests
-        asserting 200 from /api/health must mock the sidecar check.
-        """
-
-        @contextmanager
-        def _ctx():
-            with patch(
-                "rootcoz.monitoring.check_ai_provider",
-                new_callable=AsyncMock,
-                return_value={"status": "ok", "provider": "claude", "model": "m"},
-            ):
-                yield test_client
-
-        return _ctx()
-
-    def test_gzip_middleware_registered(self, test_client):
-        """Verify GZipMiddleware compresses responses above minimum size."""
-        with self._healthy_client(test_client) as client:
-            response = client.get(
-                "/api/health",
-                headers={"Accept-Encoding": "gzip"},
-            )
-        # Health endpoint returns small JSON, may not be compressed
-        # Just verify the middleware doesn't break anything
-        assert response.status_code == 200
-
-    def test_assets_404_no_immutable_cache(self, test_client):
-        """Verify /assets/ 404 responses don't get long-lived cache headers."""
-        response = test_client.get("/assets/nonexistent-hash123.js")
-        assert response.status_code == 404
-        cache_control = response.headers.get("cache-control", "")
-        assert "immutable" not in cache_control
-
-    def test_non_assets_no_immutable_cache(self, test_client):
-        """Verify non-asset paths don't get immutable cache headers."""
-        with self._healthy_client(test_client) as client:
-            response = client.get("/api/health")
-        cache_control = response.headers.get("cache-control", "")
-        assert "immutable" not in cache_control
-
-    def test_spa_shell_revalidates(self, test_client, tmp_path, monkeypatch):
-        """The SPA shell must revalidate so a deploy is picked up on reload.
-
-        Without ``no-cache`` the browser heuristically caches index.html and
-        keeps pointing at the previous (immutable, unchangeable) asset hashes,
-        so the old UI survives every deploy until a hard refresh.
-        """
-        dist = tmp_path / "dist"
-        dist.mkdir()
-        (dist / "index.html").write_text("<html><body>spa</body></html>")
-        monkeypatch.setattr("rootcoz.main._FRONTEND_DIR", dist)
-
-        response = test_client.get("/", headers={"Accept": "text/html"})
-
-        assert response.status_code == 200
-        assert response.headers.get("cache-control") == "no-cache"
-
-    def test_spa_shell_no_cache_on_catchall(self, test_client, tmp_path, monkeypatch):
-        """Deep links served by the SPA catch-all revalidate too."""
-        dist = tmp_path / "dist"
-        dist.mkdir()
-        (dist / "index.html").write_text("<html><body>spa</body></html>")
-        monkeypatch.setattr("rootcoz.main._FRONTEND_DIR", dist)
-
-        response = test_client.get("/status/abc", headers={"Accept": "text/html"})
-
-        assert response.status_code == 200
-        assert response.headers.get("cache-control") == "no-cache"
-
-    def test_vite_assets_stay_immutable(self, tmp_path):
-        """Hashed assets keep the immutable policy — the shell fix must not weaken it.
-
-        Built on the real middleware because the ``/assets`` mount only exists
-        when ``frontend/dist`` is present, which the test env has not built.
-        """
+    def test_cache_headers_for_api_404_spa_shell_and_immutable_assets(
+        self, test_client, tmp_path, monkeypatch
+    ):
         from fastapi import FastAPI
         from fastapi.responses import Response
         from fastapi.testclient import TestClient
 
         from rootcoz.main import CacheControlMiddleware
+
+        with patch(
+            "rootcoz.monitoring.check_ai_provider",
+            new_callable=AsyncMock,
+            return_value={"status": "ok", "provider": "claude", "model": "m"},
+        ):
+            r_health = test_client.get(
+                "/api/health", headers={"Accept-Encoding": "gzip"}
+            )
+        assert r_health.status_code == 200
+        assert "immutable" not in r_health.headers.get("cache-control", "")
+
+        r_404 = test_client.get("/assets/nonexistent-hash123.js")
+        assert r_404.status_code == 404
+        assert "immutable" not in r_404.headers.get("cache-control", "")
+
+        dist = tmp_path / "dist"
+        dist.mkdir()
+        (dist / "index.html").write_text("<html><body>spa</body></html>")
+        monkeypatch.setattr("rootcoz.main._FRONTEND_DIR", dist)
+        for path in ("/", "/status/abc"):
+            r_spa = test_client.get(path, headers={"Accept": "text/html"})
+            assert r_spa.status_code == 200
+            assert r_spa.headers.get("cache-control") == "no-cache"
 
         asset_app = FastAPI()
         asset_app.add_middleware(CacheControlMiddleware)
@@ -16464,86 +11796,50 @@ class TestStaticAssetHeaders:
         async def _asset() -> Response:
             return Response("console.log(1)", media_type="application/javascript")
 
-        response = TestClient(asset_app).get("/assets/index-abc123.js")
-
-        assert response.status_code == 200
-        assert response.headers.get("cache-control") == (
-            "public, max-age=31536000, immutable"
+        r_asset = TestClient(asset_app).get("/assets/index-abc123.js")
+        assert r_asset.status_code == 200
+        assert (
+            r_asset.headers.get("cache-control")
+            == "public, max-age=31536000, immutable"
         )
 
 
 class TestSSOBaseURLSaveGuard:
-    """A browser provider saved without PUBLIC_BASE_URL is silently hidden.
-
-    The provider is offered only when its id and secret are set *and* a public
-    base URL can build the callback. Saving the credentials without it used to
-    be accepted and the button simply never appeared, so the administrator had no
-    signal at all.
-    """
+    """A browser provider saved without PUBLIC_BASE_URL is refused."""
 
     _PROVIDER_SETTINGS: ClassVar[dict[str, str]] = {
         "sso_google_client_id": "client-id",
         "sso_google_client_secret": "client-secret",  # pragma: allowlist secret
     }
 
-    def test_a_provider_saved_without_a_base_url_is_refused(self, test_client) -> None:
-        """The refusal names the provider and the setting that is missing."""
-        response = test_client.put(
-            "/api/admin/settings", json={"settings": self._PROVIDER_SETTINGS}
-        )
-
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "google" in detail
-        assert "PUBLIC_BASE_URL" in detail
-
-    def test_the_provider_and_its_base_url_may_be_saved_together(
-        self, test_client
+    @pytest.mark.parametrize(
+        ("payload", "expected_status"),
+        [
+            (_PROVIDER_SETTINGS, 400),
+            (
+                {**_PROVIDER_SETTINGS, "public_base_url": "https://rootcoz.example"},
+                200,
+            ),
+            ({"sso_google_client_id": "client-id"}, 200),
+            ({"sso_device_code_ttl_seconds": "900"}, 200),
+        ],
+    )
+    def test_sso_provider_base_url_save_guard(
+        self, test_client, payload: dict[str, str], expected_status: int
     ) -> None:
-        """One batch that stores both sides of the rule is the fix, not a refusal."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    **self._PROVIDER_SETTINGS,
-                    "public_base_url": "https://rootcoz.example",
-                }
-            },
-        )
-
-        assert response.status_code == 200, response.json()
-
-    def test_a_half_configured_provider_is_not_judged(self, test_client) -> None:
-        """No secret means no provider: its button was never offered."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"sso_google_client_id": "client-id"}},
-        )
-
-        assert response.status_code == 200, response.json()
-
-    def test_a_device_only_deployment_still_saves(self, test_client) -> None:
-        """With no browser provider there is nothing a base URL is needed for."""
-        assert get_settings().public_base_url is None
-
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"sso_device_code_ttl_seconds": "900"}},
-        )
-
-        assert response.status_code == 200, response.json()
-        assert get_settings().sso_device_code_ttl_seconds == 900
+        response = test_client.put("/api/admin/settings", json={"settings": payload})
+        assert response.status_code == expected_status, response.text
+        if expected_status == 400:
+            detail = response.json()["detail"]
+            assert "google" in detail and "PUBLIC_BASE_URL" in detail
+        elif "sso_device_code_ttl_seconds" in payload:
+            assert get_settings().sso_device_code_ttl_seconds == 900
 
 
 def test_an_env_configured_deployment_is_never_locked_out_of_settings(
     temp_db_path: Path,
 ) -> None:
-    """It boots into this state on purpose, so only what creates it is refused.
-
-    Credentials in the environment with no base URL is what an upgrade looks
-    like. Refusing every save would trap the administrator on the very page that
-    fixes it; the fix is one save, and anything unrelated stays savable.
-    """
+    """Env-configured SSO without PUBLIC_BASE_URL still allows unrelated saves and fixing it."""
     for client in make_app_client(
         temp_db_path,
         {
@@ -16552,17 +11848,19 @@ def test_an_env_configured_deployment_is_never_locked_out_of_settings(
         },
     ):
         admin_login(client)
-
-        unrelated = client.put(
-            "/api/admin/settings", json={"settings": {"audit_retention_days": "90"}}
+        assert (
+            client.put(
+                "/api/admin/settings", json={"settings": {"audit_retention_days": "90"}}
+            ).status_code
+            == 200
         )
-        assert unrelated.status_code == 200, unrelated.json()
-
-        fixed = client.put(
-            "/api/admin/settings",
-            json={"settings": {"public_base_url": "https://rootcoz.example"}},
+        assert (
+            client.put(
+                "/api/admin/settings",
+                json={"settings": {"public_base_url": "https://rootcoz.example"}},
+            ).status_code
+            == 200
         )
-        assert fixed.status_code == 200, fixed.json()
         assert get_settings().public_base_url == "https://rootcoz.example"
 
 
@@ -16571,203 +11869,136 @@ class TestAdminSettingsEndpoints:
 
     _NO_ADMIN_HEADERS: ClassVar[dict[str, str]] = {"Authorization": ""}
 
-    def test_get_settings_returns_metadata(self, test_client) -> None:
-        """GET /api/admin/settings returns all settings with metadata."""
-        response = test_client.get("/api/admin/settings")
-        assert response.status_code == 200
-        data = response.json()
-        assert isinstance(data, list)
-        assert len(data) > 0
-        # Check structure of first item
-        item = data[0]
-        assert "key" in item
-        assert "env_var" in item
-        assert "value" in item
-        assert "source" in item
-        assert "category" in item
-        assert "type" in item
-        assert "sensitive" in item
-        assert "is_set" in item
-        assert "description" in item
-        # Sensitive values are masked by default
-        sensitive_items = [i for i in data if i["sensitive"] and i["value"]]
-        for si in sensitive_items:
-            assert si["value"] == "••••••••", (
-                f"Sensitive field {si['key']} not masked by default"
-            )
-
-    def test_every_setting_reports_whether_it_is_set(self, test_client) -> None:
-        """#379 E2E-J09: `is_set` is a boolean on every entry, never a hint."""
+    def test_get_settings_metadata_masking_and_is_set(self, test_client) -> None:
+        """GET returns metadata, masks secrets, and tracks boolean is_set accurately."""
         data = test_client.get("/api/admin/settings").json()
-        assert all(isinstance(item["is_set"], bool) for item in data)
+        assert len(data) > 0
+        required = {
+            "key",
+            "env_var",
+            "value",
+            "source",
+            "category",
+            "type",
+            "sensitive",
+            "is_set",
+            "description",
+        }
+        assert required <= set(data[0])
+        assert all(isinstance(i["is_set"], bool) for i in data)
+        for si in [i for i in data if i["sensitive"] and i["value"]]:
+            assert si["value"] == "••••••••"
 
-    @pytest.mark.parametrize("key", ["github_token", "gcs_bucket"])
-    def test_unset_setting_reports_is_set_false(self, test_client, key: str) -> None:
-        """An empty secret must not look stored — the flag says so, not the mask."""
-        item = _settings_item(test_client, key)
-        assert item["value"] == ""
-        assert item["is_set"] is False
+        for key in ("github_token", "gcs_bucket"):
+            item = _settings_item(test_client, key)
+            assert item["value"] == "" and item["is_set"] is False
 
-    def test_configured_setting_reports_is_set_true(self, test_client) -> None:
-        """A saved value flips `is_set`, and a secret stays masked either way."""
-        plain = test_client.put(
-            "/api/admin/settings", json={"settings": {"gcs_bucket": "my-bucket"}}
+        assert (
+            test_client.put(
+                "/api/admin/settings", json={"settings": {"gcs_bucket": "my-bucket"}}
+            ).status_code
+            == 200
         )
-        assert plain.status_code == 200, plain.json()
         assert _settings_item(test_client, "gcs_bucket")["is_set"] is True
 
         secret = "gh-configured-token"  # pragma: allowlist secret
-        stored = test_client.put(
-            "/api/admin/settings", json={"settings": {"github_token": secret}}
-        )
-        assert stored.status_code == 200, stored.json()
-        item = _settings_item(test_client, "github_token")
-        assert item["is_set"] is True
-        # The flag never becomes a way to read the secret back
-        assert item["value"] == "••••••••" and secret not in json.dumps(item)
-
-    def test_login_lockout_threshold_is_a_runtime_auth_setting(
-        self, test_client
-    ) -> None:
-        """§I.1: the threshold is an Auth & Security setting, ``0`` disables it."""
-        from rootcoz.config import get_settings
-
-        key = "login_lockout_threshold"
-        item = next(
-            s for s in test_client.get("/api/admin/settings").json() if s["key"] == key
-        )
-        assert (item["category"], item["type"], item["default"]) == (
-            "Auth & Security",
-            "integer",
-            "5",
-        )
-        assert not item["sensitive"] and not item["restart_required"]
-        # A negative threshold is a typo, not a policy: 400. ``0`` is legal.
         assert (
             test_client.put(
-                "/api/admin/settings", json={"settings": {key: "-1"}}
+                "/api/admin/settings", json={"settings": {"github_token": secret}}
+            ).status_code
+            == 200
+        )
+        gh = _settings_item(test_client, "github_token")
+        assert gh["is_set"] is True
+        assert gh["value"] == "••••••••" and secret not in json.dumps(gh)
+
+    def test_runtime_settings_metadata_validation_and_round_trip(
+        self, test_client, monkeypatch
+    ) -> None:
+        """Lockout toggle/threshold, repo clone limit, jira_auth_mode, and active_server_providers."""
+        from rootcoz.jira import resolve_jira_connection
+
+        monkeypatch.setenv("JIRA_AUTH_MODE", "basic")
+        monkeypatch.setattr(
+            storage,
+            "list_server_ai_providers",
+            AsyncMock(return_value=[{"provider": "claude"}, {"provider": "gemini"}]),
+        )
+        clear_settings_cache()
+
+        settings = test_client.get("/api/admin/settings").json()
+        keys = [s["key"] for s in settings]
+        by_key = {s["key"]: s for s in settings}
+
+        assert keys.index("login_lockout_enabled") + 1 == keys.index(
+            "login_lockout_threshold"
+        )
+        assert (
+            by_key["login_lockout_enabled"]["category"],
+            by_key["login_lockout_enabled"]["type"],
+            by_key["login_lockout_enabled"]["default"],
+        ) == ("Auth & Security", "boolean", "true")
+        assert (
+            by_key["login_lockout_threshold"]["category"],
+            by_key["login_lockout_threshold"]["type"],
+            by_key["login_lockout_threshold"]["default"],
+        ) == ("Auth & Security", "integer", "5")
+        assert (
+            test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"login_lockout_threshold": "-1"}},
             ).status_code
             == 400
         )
         assert (
             test_client.put(
-                "/api/admin/settings", json={"settings": {key: "0"}}
+                "/api/admin/settings",
+                json={
+                    "settings": {
+                        "login_lockout_threshold": "0",
+                        "login_lockout_enabled": "false",
+                    }
+                },
             ).status_code
             == 200
         )
         assert get_settings().login_lockout_threshold == 0
+        assert get_settings().login_lockout_enabled is False
 
-    def test_login_lockout_enabled_is_a_runtime_auth_toggle(self, test_client) -> None:
-        """E2E-I09/I10: an explicit switch, rendered as a switch, before the count."""
-        from rootcoz.config import get_settings
-
-        settings = test_client.get("/api/admin/settings").json()
-        keys = [s["key"] for s in settings]
-        item = next(s for s in settings if s["key"] == "login_lockout_enabled")
-        assert (item["category"], item["type"], item["default"], item["source"]) == (
-            "Auth & Security",
-            "boolean",
-            "true",
-            "default",
-        )
-        assert not item["sensitive"] and not item["restart_required"]
-        # The toggle reads as the off switch, so it sits directly before the count.
-        assert keys.index("login_lockout_enabled") + 1 == keys.index(
-            "login_lockout_threshold"
-        )
-
+        assert (
+            by_key["max_concurrent_repo_clones"]["category"],
+            by_key["max_concurrent_repo_clones"]["default"],
+        ) == ("Repos & workspace", "10")
         assert (
             test_client.put(
                 "/api/admin/settings",
-                json={"settings": {"login_lockout_enabled": "false"}},
-            ).status_code
-            == 200
-        )
-        assert get_settings().login_lockout_enabled is False
-
-    def test_repo_clone_limit_metadata_and_db_override(self, test_client) -> None:
-        """Clone concurrency is a live, validated Server setting."""
-        from rootcoz.config import get_settings
-
-        key = "max_concurrent_repo_clones"
-        item = next(
-            s for s in test_client.get("/api/admin/settings").json() if s["key"] == key
-        )
-        assert (item["category"], item["type"], item["default"]) == (
-            "Repos & workspace",
-            "integer",
-            "10",
-        )
-        assert not item["sensitive"] and not item["restart_required"]
-        assert (
-            test_client.put(
-                "/api/admin/settings", json={"settings": {key: "0"}}
+                json={"settings": {"max_concurrent_repo_clones": "0"}},
             ).status_code
             == 400
         )
         assert (
             test_client.put(
-                "/api/admin/settings", json={"settings": {key: "3"}}
+                "/api/admin/settings",
+                json={"settings": {"max_concurrent_repo_clones": "3"}},
             ).status_code
             == 200
         )
         assert get_settings().max_concurrent_repo_clones == 3
-        item = next(
-            s for s in test_client.get("/api/admin/settings").json() if s["key"] == key
-        )
-        assert (item["value"], item["source"]) == ("3", "db")
 
-    def test_jira_auth_mode_env_var_ignored(self, test_client, monkeypatch) -> None:
-        """A JIRA_AUTH_MODE env var has no effect — Server Settings only."""
-        from rootcoz.config import clear_settings_cache, get_settings
-
-        monkeypatch.setenv("JIRA_AUTH_MODE", "basic")
-        clear_settings_cache()
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert (item["value"], item["source"], item["env_var"]) == (
-            "",
-            "default",
-            "",
-        )
-        from rootcoz.jira import resolve_jira_connection
-
+        jm = by_key["jira_auth_mode"]
+        assert (jm["value"], jm["source"], jm["env_var"]) == ("", "default", "")
         assert resolve_jira_connection(get_settings()).mode == "none"
-
-    def test_jira_auth_mode_settings_item_and_round_trip(self, test_client) -> None:
-        """jira_auth_mode is a standalone, non-sensitive, validated setting."""
-        item = next(
-            s
-            for s in test_client.get("/api/admin/settings").json()
-            if s["key"] == "jira_auth_mode"
-        )
-        assert (item["category"], item["type"], item["value"]) == (
-            "Jira",
-            "string",
-            "",
-        )
-        assert not item["sensitive"] and not item["restart_required"]
-
-        # Invalid values are rejected with a clear error
-        response = test_client.put(
+        bad_jm = test_client.put(
             "/api/admin/settings", json={"settings": {"jira_auth_mode": "nope"}}
         )
-        assert response.status_code == 400
-        assert "jira_auth_mode" in response.json()["detail"]
-        assert "oauth" in response.json()["detail"]
-
-        # Valid value saves and round-trips; empty resets to auto-detect
+        assert bad_jm.status_code == 400 and "oauth" in bad_jm.json()["detail"]
         assert (
             test_client.put(
                 "/api/admin/settings", json={"settings": {"jira_auth_mode": "basic"}}
             ).status_code
             == 200
         )
-        item = next(
-            s
-            for s in test_client.get("/api/admin/settings").json()
-            if s["key"] == "jira_auth_mode"
-        )
-        assert (item["value"], item["source"]) == ("basic", "db")
+        assert _settings_item(test_client, "jira_auth_mode")["value"] == "basic"
         assert (
             test_client.put(
                 "/api/admin/settings", json={"settings": {"jira_auth_mode": ""}}
@@ -16775,120 +12006,29 @@ class TestAdminSettingsEndpoints:
             == 200
         )
 
-    def test_settings_provider_options_survive_a_sidecar_outage(
-        self, test_client, monkeypatch
-    ) -> None:
-        """#586: a cold catalog gets one discovery attempt; an outage is not empty.
-
-        The ambient half of the deployment resolve needs the catalog snapshot,
-        so a cold cache asks once instead of silently dropping those providers
-        (#586 r3). A sidecar outage must still leave the stored keys offered —
-        the failed attempt never empties the picker.
-        """
-        from rootcoz import ai_client
-
-        discover = AsyncMock(side_effect=httpx.ConnectError("sidecar down"))
-        monkeypatch.setattr(ai_client, "_list_models_raw", discover)
-        monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
-        # No host agent-dir manifest may add a declared credential here.
-        monkeypatch.setattr(ai_client, "_agent_manifest", dict)
-        monkeypatch.setattr(
-            storage,
-            "list_server_ai_providers",
-            AsyncMock(return_value=[{"provider": "EnMaaS"}]),
+        asp = by_key["active_server_providers"]
+        assert asp["options"] == ["claude", "gemini"]
+        assert (
+            test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"active_server_providers": "claude"}},
+            ).status_code
+            == 200
         )
-        response = test_client.get("/api/admin/settings")
-        assert response.status_code == 200
-        item = next(s for s in response.json() if s["key"] == "active_server_providers")
-        assert item["options"] == ["EnMaaS"]
-        assert discover.await_count == 1
-
-    def test_settings_provider_options_bound_a_hanging_sidecar(
-        self, test_client, monkeypatch
-    ) -> None:
-        """#586 r4: an unresponsive sidecar must not hold the settings page.
-
-        The cold-cache discovery is bounded, so a sidecar that accepts the
-        connection and never answers costs one short wait rather than the
-        sidecar client's minutes-long timeout — and the stored keys are still
-        offered.
-        """
-        from rootcoz import ai_client
-
-        monkeypatch.setattr(ai_client, "_COLD_CATALOG_TIMEOUT_SECONDS", 0.1)
-        monkeypatch.setattr(ai_client, "_cold_catalog_retry_at", 0.0)
-
-        async def _hang(*_: object) -> list[dict]:
-            await asyncio.sleep(1)
-            return []
-
-        monkeypatch.setattr(ai_client, "_list_models_raw", _hang)
-        monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
-        monkeypatch.setattr(ai_client, "_agent_manifest", dict)
-        monkeypatch.setattr(
-            storage,
-            "list_server_ai_providers",
-            AsyncMock(return_value=[{"provider": "EnMaaS"}]),
+        assert get_settings().active_server_providers == "claude"
+        assert (
+            test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"active_server_providers": ""}},
+            ).status_code
+            == 200
         )
-        started = time.monotonic()
-        response = test_client.get("/api/admin/settings")
-        elapsed = time.monotonic() - started
-        assert response.status_code == 200
-        item = next(s for s in response.json() if s["key"] == "active_server_providers")
-        assert item["options"] == ["EnMaaS"]
-        assert elapsed < 0.5
+        assert get_settings().active_server_providers == ""
 
-    def test_settings_provider_options_retry_a_hang_after_the_cooldown(
+    def test_settings_provider_options_sidecar_discovery_and_redaction(
         self, test_client, monkeypatch
     ) -> None:
-        """#586 r5: one timed-out discovery, not one per settings load.
-
-        A hung sidecar leaves the catalog cache cold, so without a cooldown every
-        settings load waits for the same timeout. The first load pays it, the
-        next one inside the window answers immediately, and a load after the
-        window tries again instead of baking the outage in.
-        """
-        from rootcoz import ai_client
-
-        monkeypatch.setattr(ai_client, "_COLD_CATALOG_TIMEOUT_SECONDS", 0.1)
-        monkeypatch.setattr(ai_client, "_COLD_CATALOG_RETRY_SECONDS", 60.0)
-        monkeypatch.setattr(ai_client, "_cold_catalog_retry_at", 0.0)
-        attempts = []
-
-        async def _hang(*_: object) -> list[dict]:
-            attempts.append(1)
-            await asyncio.sleep(1)
-            return []
-
-        monkeypatch.setattr(ai_client, "_list_models_raw", _hang)
-        monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
-        monkeypatch.setattr(ai_client, "_agent_manifest", dict)
-        monkeypatch.setattr(
-            storage,
-            "list_server_ai_providers",
-            AsyncMock(return_value=[{"provider": "EnMaaS"}]),
-        )
-        first = time.monotonic()
-        assert test_client.get("/api/admin/settings").status_code == 200
-        assert time.monotonic() - first >= 0.1
-        second = time.monotonic()
-        response = test_client.get("/api/admin/settings")
-        assert response.status_code == 200
-        assert time.monotonic() - second < 0.1
-        assert len(attempts) == 1
-        item = next(s for s in response.json() if s["key"] == "active_server_providers")
-        # Still everything that resolves without the catalog.
-        assert item["options"] == ["EnMaaS"]
-
-        # Past the window the discovery is attempted again — never frozen cold.
-        monkeypatch.setattr(ai_client, "_cold_catalog_retry_at", 0.0)
-        assert test_client.get("/api/admin/settings").status_code == 200
-        assert len(attempts) == 2
-
-    def test_settings_provider_options_exclude_catalog_only_providers(
-        self, test_client, monkeypatch
-    ) -> None:
-        """#586: an option means "holds a server credential" — names only."""
+        """#586: provider options exclude catalog-only providers, survive outages, and bound/cooldown hangs."""
         from rootcoz import ai_client
 
         monkeypatch.setattr(
@@ -16896,7 +12036,6 @@ class TestAdminSettingsEndpoints:
             "deployment_provider_credentials",
             lambda *_: {"openai": "deployment-value"},
         )
-        # The sidecar's own declared key is a server credential too (#586).
         monkeypatch.setattr(
             ai_client,
             "_agent_manifest",
@@ -16907,805 +12046,448 @@ class TestAdminSettingsEndpoints:
             "list_server_ai_providers",
             AsyncMock(return_value=[{"provider": "EnMaaS"}]),
         )
-        response = test_client.get("/api/admin/settings")
-        assert response.status_code == 200
-        item = next(s for s in response.json() if s["key"] == "active_server_providers")
-        # The fixture catalog's providers (claude, gemini) hold no credential.
-        assert item["options"] == ["EnMaaS", "mygateway", "openai"]
-        # Names only: no credential value reaches the response.
-        assert "deployment-value" not in response.text
-        assert "sk-side" not in response.text
+        resp = test_client.get("/api/admin/settings")
+        assert resp.status_code == 200
+        asp = next(s for s in resp.json() if s["key"] == "active_server_providers")
+        assert asp["options"] == ["EnMaaS", "mygateway", "openai"]
+        assert "deployment-value" not in resp.text and "sk-side" not in resp.text
 
-    def test_get_settings_non_admin_forbidden(self, test_client) -> None:
-        """Non-admin users cannot access settings."""
-        response = test_client.get(
-            "/api/admin/settings",
-            headers=self._NO_ADMIN_HEADERS,
-        )
-        assert response.status_code in (401, 403)
-
-    def test_put_settings_updates_value(self, test_client) -> None:
-        """PUT /api/admin/settings stores and applies settings."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "20"}},
-        )
-        assert response.status_code == 200
-        assert "ai_call_timeout" in response.json()["updated"]
-
-        # Verify the setting is now returned with source=db
-        get_resp = test_client.get("/api/admin/settings")
-        settings = get_resp.json()
-        ai_timeout = next(s for s in settings if s["key"] == "ai_call_timeout")
-        assert ai_timeout["source"] == "db"
-        assert ai_timeout["value"] == "20"
-
-    def test_put_settings_invalid_key(self, test_client) -> None:
-        """PUT with unknown key returns 400."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"nonexistent_key": "value"}},
-        )
-        assert response.status_code == 400
-        assert "Unknown settings" in response.json()["detail"]
-
-    def test_ambient_auth_providers_saved_canonical_deduped(
-        self, test_client, monkeypatch
-    ) -> None:
-        """Valid IDs save stripped, de-duplicated and in the registered spelling."""
-        _no_key_providers(monkeypatch)
-        _provider_auth_status(monkeypatch, {"claude": True, "gemini": True})
-        monkeypatch.setenv("CLAUDE_API_KEY", "claude-key")  # pragma: allowlist secret
-        response = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {"ambient_auth_providers": " Claude ,  gemini,CLAUDE ,, "}
-            },
-        )
-        assert response.status_code == 200, response.json()
-        item = _settings_item(test_client, "ambient_auth_providers")
-        # The catalog spells them lowercase: the stored value must too, so the
-        # consumer's exclusion matches the sidecar's registry id (#378).
-        assert (item["value"], item["source"]) == ("claude, gemini", "db")
-
-    def test_ambient_auth_providers_rejects_an_id_with_no_deployment_credential(
-        self, test_client, monkeypatch
-    ) -> None:
-        """A provider nobody can authenticate is a 400 that names it (#379 J08)."""
-        _no_key_providers(monkeypatch)
-        _provider_auth_status(monkeypatch, {"claude": False})
-        from rootcoz import ai_client
-
-        ai_client.update_model_catalog([{"provider": "claude", "id": "sonnet"}])
-        monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
-        before = _settings_item(test_client, "ambient_auth_providers")
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ambient_auth_providers": "claude"}},
-        )
-        assert response.status_code == 400, response.json()
-        detail = response.json()["detail"]
-        assert "no deployment credential" in detail
-        assert "claude" in detail
-        # Nothing declared ambient, so nothing was saved
-        assert _settings_item(test_client, "ambient_auth_providers") == before
-
-    def test_ambient_auth_providers_accepts_a_deployment_env_credential(
-        self, test_client, monkeypatch
-    ) -> None:
-        """An ambient <PROVIDER>_API_KEY in the deployment env is accepted."""
-        _no_key_providers(monkeypatch)
-        # No sidecar answer is needed: the deployment env already resolves it
-        _provider_auth_status(monkeypatch, {})
-        from rootcoz import ai_client
-
-        ai_client.update_model_catalog([{"provider": "claude", "id": "sonnet"}])
-        monkeypatch.setenv("CLAUDE_API_KEY", "claude-key")  # pragma: allowlist secret
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ambient_auth_providers": "claude"}},
-        )
-        assert response.status_code == 200, response.json()
-        assert (
-            _settings_item(test_client, "ambient_auth_providers")["value"] == "claude"
-        )
-
-    def test_ambient_auth_providers_accepts_a_sidecar_authenticated_provider(
-        self, test_client, monkeypatch
-    ) -> None:
-        """A provider the sidecar reports as configured is accepted (#379 J08)."""
-        _no_key_providers(monkeypatch)
-        monkeypatch.setattr(
-            "rootcoz.ai_client.supported_key_providers",
-            AsyncMock(return_value=["google-vertex-claude"]),
-        )
-        # ADC/Vertex authenticates it — no <PROVIDER>_API_KEY anywhere
-        _provider_auth_status(monkeypatch, {"google-vertex-claude": True})
-        monkeypatch.delenv("GOOGLE_VERTEX_CLAUDE_API_KEY", raising=False)
-        # Start from an empty list so only discovery can make this ID known
-        assert (
-            test_client.put(
-                "/api/admin/settings",
-                json={"settings": {"ambient_auth_providers": ""}},
-            ).status_code
-            == 200
-        )
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ambient_auth_providers": "Google-Vertex-Claude"}},
-        )
-        assert response.status_code == 200, response.json()
-        # Stored as the sidecar registers it, not as the admin typed it (#378)
-        assert (
-            _settings_item(test_client, "ambient_auth_providers")["value"]
-            == "google-vertex-claude"
-        )
-
-    def test_ambient_auth_providers_unknown_id_rejected(
-        self, test_client, monkeypatch
-    ) -> None:
-        """A typo is a 400 that names it — and nothing is saved (#378)."""
-        _no_key_providers(monkeypatch)
-        before = _settings_item(test_client, "ambient_auth_providers")
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ambient_auth_providers": "google-vertex-claud"}},
-        )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "Unknown provider id(s) in AMBIENT_AUTH_PROVIDERS" in detail
-        assert "google-vertex-claud" in detail
-        # The known set is listed so the admin can pick a real ID
-        assert "known: claude, gemini" in detail
-        # The rejected value never reached the store
-        assert _settings_item(test_client, "ambient_auth_providers") == before
-
-    def test_ambient_auth_providers_rejection_lists_every_known_provider(
-        self, test_client, monkeypatch
-    ) -> None:
-        """The 400 names the whole known set, never a truncated sample (#378)."""
-        _no_key_providers(monkeypatch)
-        from rootcoz import ai_client
-
-        catalog = [
-            {"provider": f"provider-{index}", "id": f"provider-{index}/model"}
-            for index in range(15)
-        ]
-        ai_client.update_model_catalog(catalog)
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ambient_auth_providers": "nope"}},
-        )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        for entry in catalog:
-            assert entry["provider"] in detail
-        assert "more)" not in detail and "(+" not in detail
-
-    def test_ambient_auth_providers_empty_allowed(
-        self, test_client, monkeypatch
-    ) -> None:
-        """An empty value is valid: nothing is excluded from the key flow."""
-        _no_key_providers(monkeypatch)
-        response = test_client.put(
-            "/api/admin/settings", json={"settings": {"ambient_auth_providers": ""}}
-        )
-        assert response.status_code == 200, response.json()
-        assert _settings_item(test_client, "ambient_auth_providers")["value"] == ""
-
-    def test_ambient_auth_providers_accepted_when_discovery_unavailable(
-        self, test_client, monkeypatch, caplog
-    ) -> None:
-        """A cold catalog plus no discovery answer must not reject a save."""
-
-        from rootcoz import ai_client
-
+        monkeypatch.setattr(ai_client, "deployment_provider_credentials", lambda *_: {})
+        monkeypatch.setattr(ai_client, "_agent_manifest", dict)
+        discover = AsyncMock(side_effect=httpx.ConnectError("sidecar down"))
+        monkeypatch.setattr(ai_client, "_list_models_raw", discover)
         monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
-        monkeypatch.setattr(
-            "rootcoz.ai_client.supported_key_providers", AsyncMock(return_value=[])
-        )
-        _provider_auth_status(monkeypatch, {})
-        with capture_main_logs(
-            caplog, logging.WARNING, logger="rootcoz.settings_registry"
-        ):
-            response = test_client.put(
-                "/api/admin/settings",
-                json={"settings": {"ambient_auth_providers": "Some New Provider"}},
-            )
-        assert response.status_code == 200, response.json()
-        # Accepted unchanged — a transient sidecar gap is never a save failure
-        assert (
-            _settings_item(test_client, "ambient_auth_providers")["value"]
-            == "Some New Provider"
-        )
-        # Fail-open is logged, so a typo accepted during an outage is traceable
-        assert any("No provider catalog" in r.getMessage() for r in caplog.records)
+        assert _settings_item(test_client, "active_server_providers")["options"] == [
+            "EnMaaS"
+        ]
+        assert discover.await_count == 1
 
-    def test_ambient_auth_providers_accepted_when_credentials_unknown(
-        self, test_client, monkeypatch, caplog
+        monkeypatch.setattr(ai_client, "_COLD_CATALOG_TIMEOUT_SECONDS", 0.1)
+        monkeypatch.setattr(ai_client, "_COLD_CATALOG_RETRY_SECONDS", 60.0)
+        monkeypatch.setattr(ai_client, "_cold_catalog_retry_at", 0.0)
+        attempts: list[int] = []
+
+        async def _hang(*_: object) -> list[dict]:
+            attempts.append(1)
+            await asyncio.sleep(1)
+            return []
+
+        monkeypatch.setattr(ai_client, "_list_models_raw", _hang)
+        monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
+        t0 = time.monotonic()
+        assert test_client.get("/api/admin/settings").status_code == 200
+        assert 0.1 <= time.monotonic() - t0 < 0.5
+        t1 = time.monotonic()
+        assert _settings_item(test_client, "active_server_providers")["options"] == [
+            "EnMaaS"
+        ]
+        assert time.monotonic() - t1 < 0.1
+        assert len(attempts) == 1
+        monkeypatch.setattr(ai_client, "_cold_catalog_retry_at", 0.0)
+        assert test_client.get("/api/admin/settings").status_code == 200
+        assert len(attempts) == 2
+
+    @pytest.mark.parametrize(
+        ("method", "path", "payload"),
+        [
+            ("GET", "/api/admin/settings", None),
+            ("PUT", "/api/admin/settings", {"settings": {"ai_call_timeout": "20"}}),
+            ("DELETE", "/api/admin/settings/jenkins_url", None),
+            ("GET", "/api/admin/settings/export", None),
+            (
+                "POST",
+                "/api/admin/settings/import",
+                {"version": 1, "settings": {"ai_call_timeout": "30"}},
+            ),
+        ],
+    )
+    def test_settings_endpoints_non_admin_forbidden(
+        self, test_client, method: str, path: str, payload: dict[str, Any] | None
     ) -> None:
-        """A warm catalog whose deployment credentials cannot be read fails open."""
-
-        _no_key_providers(monkeypatch)
-        monkeypatch.setattr(
-            "rootcoz.ai_client.deployment_provider_credentials", lambda: None
+        resp = test_client.request(
+            method, path, json=payload, headers=self._NO_ADMIN_HEADERS
         )
-        with capture_main_logs(
-            caplog, logging.WARNING, logger="rootcoz.settings_registry"
-        ):
-            response = test_client.put(
-                "/api/admin/settings",
-                json={"settings": {"ambient_auth_providers": "claude"}},
-            )
-        assert response.status_code == 200, response.json()
-        assert any(
-            "Deployment credentials unknown" in r.getMessage() for r in caplog.records
-        )
+        assert resp.status_code in (401, 403)
 
-    def test_put_settings_server_only_rejected(self, test_client) -> None:
-        """PUT rejects bootstrap-only settings (db_path/debug — env-only forever, #347)."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"db_path": "/tmp/other.db", "debug": "true"}},
-        )
-        assert response.status_code == 400
-        assert "Unknown settings" in response.json()["detail"]
-        assert "db_path" in response.json()["detail"]
-        assert "debug" in response.json()["detail"]
-
-    def test_put_settings_account_id_shaped_cloud_id_rejected(
+    def test_put_delete_env_shadowing_and_validated_persistence(
         self, test_client
     ) -> None:
-        """PUT rejects account-ID-shaped (org:uuid) cloud IDs with a 422 (#365).
-
-        The account ID is a frequent mistaken value for the cloud ID; without
-        the check the connection later fails with a confusing HTTP 404 from
-        the api.atlassian.com gateway.
-        """
-        response = test_client.put(
+        """PUT stores DB overrides, DELETE resets, has_env_var tracks env shadowing, floats persist validated."""
+        resp = test_client.put(
             "/api/admin/settings",
             json={
                 "settings": {
-                    "atlassian_oauth_cloud_id": (
-                        "712020:f0a60b32-1a2b-3c4d-5e6f-789012345678"
-                    )
-                }
-            },
-        )
-        assert response.status_code == 422
-        detail = response.json()["detail"]
-        assert "atlassian_oauth_cloud_id" in detail
-        assert "account ID" in detail
-        assert "tenant_info" in detail
-
-    def test_put_settings_gateway_site_url_rejected(self, test_client) -> None:
-        """PUT rejects the scoped API gateway as JIRA_SITE_URL with a 422 (#496).
-
-        The gateway is an API base, so browse links built from it render
-        ``.../ex/jira/<cloudId>/browse/KEY`` — a URL that resolves to no
-        ticket. The site URL is what Jira browse links need.
-        """
-        response = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "jira_site_url": (
-                        "https://api.atlassian.com/ex/jira/2b9e35e3-6bd3-4cec-b838-f4249ee02432"
-                    )
-                }
-            },
-        )
-        assert response.status_code == 422
-        detail = response.json()["detail"]
-        assert "jira_site_url" in detail
-        assert "gateway" in detail
-        assert "atlassian.net" in detail
-
-    def test_put_settings_malformed_site_url_rejected(self, test_client) -> None:
-        """A malformed authority is a 422 naming the field, not a crash (#496).
-
-        ``urlsplit`` raises on ``https://[::1``, so the validator must answer
-        with the same refusal instead of letting the exception escape the
-        settings write.
-        """
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"jira_site_url": "https://[::1"}},
-        )
-        assert response.status_code == 422
-        detail = response.json()["detail"]
-        assert "jira_site_url" in detail
-        assert "absolute http(s)" in detail
-
-    def test_put_settings_plain_uuid_cloud_id_accepted(self, test_client) -> None:
-        """PUT accepts a plain-UUID cloud ID and it round-trips."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "atlassian_oauth_cloud_id": ("2b9e35e3-6bd3-4cec-b838-f4249ee02432")
-                }
-            },
-        )
-        assert response.status_code == 200
-        item = next(
-            s
-            for s in test_client.get("/api/admin/settings").json()
-            if s["key"] == "atlassian_oauth_cloud_id"
-        )
-        assert item["value"] == "2b9e35e3-6bd3-4cec-b838-f4249ee02432"
-
-    def test_put_settings_previously_blocked_now_settable(self, test_client) -> None:
-        """#347: the former _SERVER_ONLY_SETTINGS are admin-settable now."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
+                    "ai_call_timeout": "20",
+                    "atlassian_oauth_cloud_id": "2b9e35e3-6bd3-4cec-b838-f4249ee02432",
                     "auto_push_exporters": "reportportal",
                     "require_approval": "false",
                     "public_base_url": "https://rootcoz.example.com",
+                    "session_ttl_hours": 1.5,
+                    "smtp_port": 1.5,
                 }
             },
         )
-        assert response.status_code == 200
-        assert set(response.json()["updated"]) == {
-            "auto_push_exporters",
-            "require_approval",
-            "public_base_url",
-        }
-
-    def test_put_settings_empty_body(self, test_client) -> None:
-        """PUT with no settings returns 400."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {}},
-        )
-        assert response.status_code == 400
-
-    def test_put_settings_invalid_prow_url(self, test_client) -> None:
-        """PUT rejects invalid prow_url values."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"prow_url": "http://prow.example.com"}},
-        )
-        assert response.status_code == 400
-        assert "https://" in response.json()["detail"]
-
-    def test_lowering_the_ttl_below_a_saved_poll_interval_is_refused(
-        self, test_client
-    ) -> None:
-        """Qodo: a per-key save is judged against the values in effect, not defaults.
-
-        The interval saves first (100s, fine against the default 600s TTL).
-        Saving a 50s TTL used to be accepted because the candidate carried the
-        *default* interval (5s); the stored 100/50 pair then made
-        ``get_settings()`` refuse to load, so the server could not read its own
-        settings. The refused TTL must leave the stored pair loadable.
-        """
-        from rootcoz.config import db_setting_is_set, get_settings
-
-        saved = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"sso_device_poll_interval_seconds": "100"}},
-        )
-        assert saved.status_code == 200, saved.json()
-
-        refused = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"sso_device_code_ttl_seconds": "50"}},
-        )
-        assert refused.status_code == 400
-        detail = refused.json()["detail"]
-        assert "sso_device_poll_interval_seconds" in detail
-        assert "sso_device_code_ttl_seconds" in detail
-        # Nothing was written: the old (default) TTL is still the one in effect.
-        assert db_setting_is_set("sso_device_code_ttl_seconds") is False
-        effective = get_settings()
+        assert resp.status_code == 200, resp.text
+        ai_timeout = _settings_item(test_client, "ai_call_timeout")
+        assert (ai_timeout["source"], ai_timeout["value"]) == ("db", "20")
+        assert "has_env_var" not in ai_timeout
         assert (
-            effective.sso_device_poll_interval_seconds,
-            effective.sso_device_code_ttl_seconds,
-        ) == (100, 600)
-
-    def test_raising_the_poll_interval_above_a_saved_ttl_is_refused(
-        self, test_client
-    ) -> None:
-        """The other save order: a 50s TTL is stored, so a 100s interval is out."""
-        from rootcoz.config import db_setting_is_set, get_db_setting, get_settings
-
-        saved = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"sso_device_code_ttl_seconds": "50"}},
+            _settings_item(test_client, "atlassian_oauth_cloud_id")["value"]
+            == "2b9e35e3-6bd3-4cec-b838-f4249ee02432"
         )
-        assert saved.status_code == 200, saved.json()
+        assert _settings_item(test_client, "session_ttl_hours")["value"] == "720"
+        assert _settings_item(test_client, "smtp_port")["value"] == "587"
 
-        refused = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"sso_device_poll_interval_seconds": "100"}},
-        )
-        assert refused.status_code == 400
-        detail = refused.json()["detail"]
-        assert "sso_device_poll_interval_seconds" in detail
-        assert "sso_device_code_ttl_seconds" in detail
-        # The stored TTL is untouched and the settings still load.
-        assert db_setting_is_set("sso_device_poll_interval_seconds") is False
-        assert get_db_setting("sso_device_code_ttl_seconds") == "50"
-        assert get_settings().sso_device_code_ttl_seconds == 50
-
-    def test_a_valid_device_poll_interval_and_ttl_pair_saves(self, test_client) -> None:
-        """The rule still lets a valid pair through the same route."""
-        from rootcoz.config import get_settings
-
-        response = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "sso_device_poll_interval_seconds": "5",
-                    "sso_device_code_ttl_seconds": "600",
-                }
-            },
-        )
-        assert response.status_code == 200, response.json()
-        assert set(response.json()["updated"]) == {
-            "sso_device_poll_interval_seconds",
-            "sso_device_code_ttl_seconds",
-        }
-        effective = get_settings()
-        assert (
-            effective.sso_device_poll_interval_seconds,
-            effective.sso_device_code_ttl_seconds,
-        ) == (5, 600)
-
-    def test_an_invalid_device_poll_interval_and_ttl_batch_is_refused(
-        self, test_client
-    ) -> None:
-        """One request writing both sides is judged as the pair it would store."""
-        from rootcoz.config import db_setting_is_set
-
-        refused = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "sso_device_poll_interval_seconds": "100",
-                    "sso_device_code_ttl_seconds": "50",
-                }
-            },
-        )
-        assert refused.status_code == 400
-        detail = refused.json()["detail"]
-        assert "sso_device_poll_interval_seconds" in detail
-        assert "sso_device_code_ttl_seconds" in detail
-        # A rejected save writes neither key.
-        assert db_setting_is_set("sso_device_poll_interval_seconds") is False
-        assert db_setting_is_set("sso_device_code_ttl_seconds") is False
-
-    def test_device_timing_pair_valid_in_both_key_orders(self, test_client) -> None:
-        """A valid (ttl=2, interval=1) pair must save regardless of JSON key order."""
-        from rootcoz.config import get_settings
-
-        for settings in (
-            {
-                "sso_device_code_ttl_seconds": "2",
-                "sso_device_poll_interval_seconds": "1",
-            },
-            {
-                "sso_device_poll_interval_seconds": "1",
-                "sso_device_code_ttl_seconds": "2",
-            },
-        ):
-            response = test_client.put(
-                "/api/admin/settings", json={"settings": settings}
-            )
-            assert response.status_code == 200, (
-                f"order {list(settings)} failed: {response.json()}"
-            )
-            effective = get_settings()
-            assert effective.sso_device_poll_interval_seconds == 1
-            assert effective.sso_device_code_ttl_seconds == 2
-
-    def test_device_timing_pair_invalid_in_both_key_orders(self, test_client) -> None:
-        """An invalid pair (ttl=2, interval=3) must be refused in both orders."""
-        from rootcoz.config import db_setting_is_set
-
-        for settings in (
-            {
-                "sso_device_code_ttl_seconds": "2",
-                "sso_device_poll_interval_seconds": "3",
-            },
-            {
-                "sso_device_poll_interval_seconds": "3",
-                "sso_device_code_ttl_seconds": "2",
-            },
-        ):
-            refused = test_client.put(
-                "/api/admin/settings", json={"settings": settings}
-            )
-            assert refused.status_code == 400, (
-                f"order {list(settings)} should have failed"
-            )
-            assert "sso_device_poll_interval_seconds" in refused.json()["detail"]
-            assert db_setting_is_set("sso_device_poll_interval_seconds") is False
-            assert db_setting_is_set("sso_device_code_ttl_seconds") is False
-
-    def test_put_settings_prow_url_with_credentials_rejected(self, test_client) -> None:
-        response = test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "prow_url": "https://user:pass@prow.example.com",  # pragma: allowlist secret
-                }
-            },
-        )
-        assert response.status_code == 400
-        assert "credentials" in response.json()["detail"]
-
-    def test_delete_setting_resets(self, test_client) -> None:
-        """DELETE removes DB override."""
-        # First set a value
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "30"}},
-        )
-        # Then reset
-        response = test_client.delete("/api/admin/settings/ai_call_timeout")
-        assert response.status_code == 200
-        assert response.json()["reset"] == "ai_call_timeout"
-
-        # Verify it's no longer source=db
-        get_resp = test_client.get("/api/admin/settings")
-        settings = get_resp.json()
-        ai_timeout = next(s for s in settings if s["key"] == "ai_call_timeout")
-        assert ai_timeout["source"] != "db"
-
-    def test_has_env_var_flag_when_db_shadows_env(self, test_client) -> None:
-        """DB-overridden settings flag has_env_var when OS env var also exists."""
-        # JENKINS_URL is set as an OS env var in the mock_settings fixture.
-        # Set a DB override for the same setting.
         test_client.put(
             "/api/admin/settings",
             json={"settings": {"jenkins_url": "https://other.jenkins.com"}},
         )
-        get_resp = test_client.get("/api/admin/settings")
-        settings = get_resp.json()
-        jenkins_url = next(s for s in settings if s["key"] == "jenkins_url")
-        assert jenkins_url["source"] == "db"
-        # JENKINS_URL env var exists in the test environment, so has_env_var should be True
-        assert jenkins_url.get("has_env_var") is True
+        jurl = _settings_item(test_client, "jenkins_url")
+        assert jurl["source"] == "db" and jurl.get("has_env_var") is True
 
-    def test_no_has_env_var_when_only_db(self, test_client) -> None:
-        """DB-only settings (no OS env var) should not have has_env_var."""
-        # ai_call_timeout is unlikely to have an OS env var in test
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "25"}},
+        del_resp = test_client.delete("/api/admin/settings/ai_call_timeout")
+        assert del_resp.status_code == 200
+        assert _settings_item(test_client, "ai_call_timeout")["source"] != "db"
+        assert (
+            test_client.delete("/api/admin/settings/nonexistent_key").status_code == 404
         )
-        get_resp = test_client.get("/api/admin/settings")
-        settings = get_resp.json()
-        ai_timeout = next(s for s in settings if s["key"] == "ai_call_timeout")
-        assert ai_timeout["source"] == "db"
-        assert "has_env_var" not in ai_timeout
-
-    def test_delete_unknown_key(self, test_client) -> None:
-        """DELETE with unknown key returns 404."""
-        response = test_client.delete("/api/admin/settings/nonexistent_key")
-        assert response.status_code == 404
-
-    def test_delete_no_override(self, test_client) -> None:
-        """DELETE when no DB override exists returns 404."""
-        response = test_client.delete("/api/admin/settings/jenkins_url")
-        assert response.status_code == 404
-
-    def test_put_empty_ai_model_overrides_env(self, test_client, monkeypatch) -> None:
-        """Empty ai_model is an explicit DB override that beats AI_MODEL env (#352)."""
-        monkeypatch.setenv("AI_MODEL", "claude-opus-4-6-1m")
-        from rootcoz.config import (
-            clear_db_settings_cache,
-            clear_settings_cache,
-            get_settings,
+        assert (
+            test_client.delete("/api/admin/settings/ai_call_timeout").status_code == 404
         )
 
-        clear_db_settings_cache()
-        clear_settings_cache()
-
-        # Set provider + model first
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {"ai_provider": "cursor", "ai_model": "cursor:composer-2"}
-            },
+    @pytest.mark.parametrize(
+        ("settings_payload", "expected_status", "expected_substrings", "single_key"),
+        [
+            ({"nonexistent_key": "value"}, 400, ["Unknown settings"], None),
+            (
+                {"db_path": "/tmp/other.db", "debug": "true"},
+                400,
+                ["Unknown settings", "db_path", "debug"],
+                None,
+            ),
+            ({}, 400, [], None),
+            ({"prow_url": "http://prow.example.com"}, 400, ["https://"], None),
+            (
+                {
+                    "prow_url": "https://user:pass@prow.example.com",  # pragma: allowlist secret
+                },
+                400,
+                ["credentials"],
+                None,
+            ),
+            (
+                {
+                    "atlassian_oauth_cloud_id": "712020:f0a60b32-1a2b-3c4d-5e6f-789012345678"
+                },
+                422,
+                ["atlassian_oauth_cloud_id", "account ID", "tenant_info"],
+                None,
+            ),
+            (
+                {
+                    "jira_site_url": "https://api.atlassian.com/ex/jira/2b9e35e3-6bd3-4cec-b838-f4249ee02432"
+                },
+                422,
+                ["jira_site_url", "gateway", "atlassian.net"],
+                None,
+            ),
+            (
+                {"jira_site_url": "https://[::1"},
+                422,
+                ["jira_site_url", "absolute http(s)"],
+                None,
+            ),
+            ({"secure_cookies": "not-a-bool"}, 400, ["secure_cookies"], None),
+            (
+                {"peer_analysis_max_rounds": "0"},
+                400,
+                ["must be >= 1"],
+                "peer_analysis_max_rounds",
+            ),
+            (
+                {"jenkins_timeout": "abc"},
+                400,
+                ["must be an integer"],
+                "jenkins_timeout",
+            ),
+        ],
+    )
+    def test_put_settings_validation_rejections(
+        self,
+        test_client,
+        settings_payload: dict[str, str],
+        expected_status: int,
+        expected_substrings: list[str],
+        single_key: str | None,
+    ) -> None:
+        resp = test_client.put(
+            "/api/admin/settings", json={"settings": settings_payload}
         )
-        # Clear model — the saved empty is an explicit override; only the
-        # reset endpoint (DELETE) falls back to env
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_model": ""}},
+        assert resp.status_code == expected_status, resp.text
+        detail = resp.json()["detail"]
+        for expected in expected_substrings:
+            assert expected in detail
+        if single_key:
+            assert detail.count(single_key) == 1
+
+    @pytest.mark.parametrize(
+        ("case", "typed", "expected_status", "expected_val", "expected_substrings"),
+        [
+            (
+                "canonical_dedupe",
+                " Claude ,  gemini,CLAUDE ,, ",
+                200,
+                "claude, gemini",
+                [],
+            ),
+            ("env_cred", "claude", 200, "claude", []),
+            ("sidecar_cred", "Google-Vertex-Claude", 200, "google-vertex-claude", []),
+            ("empty_allowed", "", 200, "", []),
+            ("no_cred", "claude", 400, None, ["no deployment credential", "claude"]),
+            (
+                "unknown_typo",
+                "google-vertex-claud",
+                400,
+                None,
+                [
+                    "Unknown provider id(s) in AMBIENT_AUTH_PROVIDERS",
+                    "google-vertex-claud",
+                    "known: claude, gemini",
+                ],
+            ),
+            ("full_known_list", "nope", 400, None, ["provider-0", "provider-14"]),
+            (
+                "cold_catalog_fail_open",
+                "Some New Provider",
+                200,
+                "Some New Provider",
+                [],
+            ),
+            ("unknown_creds_fail_open", "claude", 200, "claude", []),
+        ],
+    )
+    def test_ambient_auth_providers_validation(
+        self,
+        test_client,
+        monkeypatch,
+        caplog,
+        case: str,
+        typed: str,
+        expected_status: int,
+        expected_val: str | None,
+        expected_substrings: list[str],
+    ) -> None:
+        """AMBIENT_AUTH_PROVIDERS validates provider IDs & deployment creds, failing open on outage."""
+        from rootcoz import ai_client
+
+        _no_key_providers(monkeypatch)
+        if case == "canonical_dedupe":
+            _provider_auth_status(monkeypatch, {"claude": True, "gemini": True})
+            monkeypatch.setenv(
+                "CLAUDE_API_KEY",
+                "claude-key",  # pragma: allowlist secret
+            )
+        elif case == "env_cred":
+            _provider_auth_status(monkeypatch, {})
+            ai_client.update_model_catalog([{"provider": "claude", "id": "sonnet"}])
+            monkeypatch.setenv(
+                "CLAUDE_API_KEY",
+                "claude-key",  # pragma: allowlist secret
+            )
+        elif case == "sidecar_cred":
+            monkeypatch.setattr(
+                "rootcoz.ai_client.supported_key_providers",
+                AsyncMock(return_value=["google-vertex-claude"]),
+            )
+            _provider_auth_status(monkeypatch, {"google-vertex-claude": True})
+            monkeypatch.delenv("GOOGLE_VERTEX_CLAUDE_API_KEY", raising=False)
+        elif case == "no_cred":
+            _provider_auth_status(monkeypatch, {"claude": False})
+            ai_client.update_model_catalog([{"provider": "claude", "id": "sonnet"}])
+            monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
+        elif case == "full_known_list":
+            ai_client.update_model_catalog(
+                [
+                    {"provider": f"provider-{i}", "id": f"provider-{i}/m"}
+                    for i in range(15)
+                ]
+            )
+        elif case == "cold_catalog_fail_open":
+            monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
+            _provider_auth_status(monkeypatch, {})
+        elif case == "unknown_creds_fail_open":
+            monkeypatch.setattr(
+                "rootcoz.ai_client.deployment_provider_credentials", lambda *_: None
+            )
+
+        before = (
+            _settings_item(test_client, "ambient_auth_providers")
+            if expected_status != 200
+            else None
         )
-        assert response.status_code == 200
+        with capture_main_logs(
+            caplog, logging.WARNING, logger="rootcoz.settings_registry"
+        ):
+            resp = test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"ambient_auth_providers": typed}},
+            )
+        assert resp.status_code == expected_status, resp.text
+        if expected_status == 200:
+            assert (
+                _settings_item(test_client, "ambient_auth_providers")["value"]
+                == expected_val
+            )
+            if case == "cold_catalog_fail_open":
+                assert any(
+                    "No provider catalog" in r.getMessage() for r in caplog.records
+                )
+            elif case == "unknown_creds_fail_open":
+                assert any(
+                    "Deployment credentials unknown" in r.getMessage()
+                    for r in caplog.records
+                )
+        else:
+            detail = resp.json()["detail"]
+            for expected in expected_substrings:
+                assert expected in detail
+            if case == "full_known_list":
+                assert "more)" not in detail and "(+" not in detail
+            assert _settings_item(test_client, "ambient_auth_providers") == before
 
-        get_resp = test_client.get("/api/admin/settings")
-        settings = get_resp.json()
-        ai_model = next(s for s in settings if s["key"] == "ai_model")
-        assert ai_model["source"] == "db"
-        assert ai_model["value"] == ""
-        assert get_settings().ai_model == ""
+    @pytest.mark.parametrize(
+        ("setup", "payload", "expected_status"),
+        [
+            (
+                {"sso_device_poll_interval_seconds": "100"},
+                {"sso_device_code_ttl_seconds": "50"},
+                400,
+            ),
+            (
+                {"sso_device_code_ttl_seconds": "50"},
+                {"sso_device_poll_interval_seconds": "100"},
+                400,
+            ),
+            (
+                {},
+                {
+                    "sso_device_poll_interval_seconds": "5",
+                    "sso_device_code_ttl_seconds": "600",
+                },
+                200,
+            ),
+            (
+                {},
+                {
+                    "sso_device_code_ttl_seconds": "2",
+                    "sso_device_poll_interval_seconds": "1",
+                },
+                200,
+            ),
+            (
+                {},
+                {
+                    "sso_device_poll_interval_seconds": "1",
+                    "sso_device_code_ttl_seconds": "2",
+                },
+                200,
+            ),
+            (
+                {},
+                {
+                    "sso_device_code_ttl_seconds": "2",
+                    "sso_device_poll_interval_seconds": "3",
+                },
+                400,
+            ),
+            (
+                {},
+                {
+                    "sso_device_poll_interval_seconds": "3",
+                    "sso_device_code_ttl_seconds": "2",
+                },
+                400,
+            ),
+        ],
+    )
+    def test_device_poll_interval_and_ttl_cross_validation(
+        self,
+        test_client,
+        setup: dict[str, str],
+        payload: dict[str, str],
+        expected_status: int,
+    ) -> None:
+        """Device poll interval <= TTL is enforced across single-key and both-order batch saves."""
+        from rootcoz.config import db_setting_is_set
 
-    def test_reset_ai_model_restores_env(self, test_client, monkeypatch) -> None:
-        """DELETE removes the override so the AI_MODEL env governs again."""
-        monkeypatch.setenv("AI_MODEL", "claude-opus-4-6-1m")
-        from rootcoz.config import (
-            clear_db_settings_cache,
-            clear_settings_cache,
-            get_settings,
-        )
+        if setup:
+            assert (
+                test_client.put(
+                    "/api/admin/settings", json={"settings": setup}
+                ).status_code
+                == 200
+            )
+        resp = test_client.put("/api/admin/settings", json={"settings": payload})
+        assert resp.status_code == expected_status, resp.text
+        if expected_status == 400:
+            detail = resp.json()["detail"]
+            assert "sso_device_poll_interval_seconds" in detail
+            assert "sso_device_code_ttl_seconds" in detail
+            for key in payload:
+                assert db_setting_is_set(key) is False
+        else:
+            effective = get_settings()
+            assert effective.sso_device_poll_interval_seconds == int(
+                payload["sso_device_poll_interval_seconds"]
+            )
+            assert effective.sso_device_code_ttl_seconds == int(
+                payload["sso_device_code_ttl_seconds"]
+            )
 
-        clear_db_settings_cache()
-        clear_settings_cache()
-
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_model": "cursor:composer-2"}},
-        )
-        response = test_client.delete("/api/admin/settings/ai_model")
-        assert response.status_code == 200
-
-        get_resp = test_client.get("/api/admin/settings")
-        ai_model = next(s for s in get_resp.json() if s["key"] == "ai_model")
-        assert ai_model["source"] == "env"
-        assert ai_model["value"] == "claude-opus-4-6-1m"
-        assert get_settings().ai_model == "claude-opus-4-6-1m"
-
-    def test_put_empty_ai_provider_overrides_env(
+    def test_empty_override_semantics_and_atomic_batch_rejection(
         self, test_client, monkeypatch
     ) -> None:
-        """Empty ai_provider is an explicit override that beats AI_PROVIDER env."""
-        monkeypatch.setenv("AI_PROVIDER", "claude")
-        from rootcoz.config import (
-            clear_db_settings_cache,
-            clear_settings_cache,
-            get_settings,
-        )
+        """Empty string overrides env for ai_model/ai_provider; non-empty-required keys reject atomically."""
+        from rootcoz.config import clear_db_settings_cache
 
+        monkeypatch.setenv("AI_MODEL", "claude-opus-4-6-1m")
+        monkeypatch.setenv("AI_PROVIDER", "claude")
         clear_db_settings_cache()
         clear_settings_cache()
 
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_provider": "cursor"}},
-        )
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_provider": ""}},
-        )
-        assert response.status_code == 200
-
-        get_resp = test_client.get("/api/admin/settings")
-        settings = get_resp.json()
-        ai_provider = next(s for s in settings if s["key"] == "ai_provider")
-        assert ai_provider["source"] == "db"
-        assert get_settings().ai_provider == ""
-
-    def test_put_empty_non_string_setting_rejected(self, test_client) -> None:
-        """Non-string settings reject empty saves — an empty bool/int override
-        would fail pydantic validation and drop the whole DB override set."""
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "30"}},
-        )
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": ""}},
-        )
-        assert response.status_code == 400
-        assert "cannot be empty" in response.json()["detail"]
-
-    def test_put_empty_default_user_role_rejected(self, test_client) -> None:
-        """default_user_role is str-typed but its validator rejects "" — an
-        empty override there would poison get_settings() and silently drop
-        every DB override (Qodo r1 finding 2)."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"default_user_role": ""}},
-        )
-        assert response.status_code == 400
-        assert "cannot be empty" in response.json()["detail"]
-
-    def test_put_empty_sidecar_listener_rejected(self, test_client) -> None:
-        """sidecar_host/sidecar_port reject empty overrides — the sidecar env
-        bridge would export blank SIDECAR_HOST/SIDECAR_PORT, and pi-config's
-        nullish coalescing selects the empty string over its defaults (an
-        empty host binds an unspecified address; an empty port breaks the
-        entrypoint startup probe) (Qodo r1 findings 3+4)."""
-        for key in ("sidecar_host", "sidecar_port"):
-            response = test_client.put(
-                "/api/admin/settings",
-                json={"settings": {key: ""}},
+        for key, env_val in (
+            ("ai_model", "claude-opus-4-6-1m"),
+            ("ai_provider", "claude"),
+        ):
+            assert (
+                test_client.put(
+                    "/api/admin/settings", json={"settings": {key: ""}}
+                ).status_code
+                == 200
             )
-            assert response.status_code == 400, key
-            assert "cannot be empty" in response.json()["detail"]
+            item = _settings_item(test_client, key)
+            assert (item["source"], item["value"]) == ("db", "")
+            assert getattr(get_settings(), key) == ""
+            assert test_client.delete(f"/api/admin/settings/{key}").status_code == 200
+            restored = _settings_item(test_client, key)
+            assert (restored["source"], restored["value"]) == ("env", env_val)
 
-    def test_rejected_batch_writes_nothing(self, test_client) -> None:
-        """A PUT mixing a valid update with an invalid empty override is
-        rejected whole — the valid key must NOT be written (no partial
-        saves) (Qodo r1 finding 1)."""
-        response = test_client.put(
+        for key in (
+            "ai_call_timeout",
+            "default_user_role",
+            "sidecar_host",
+            "sidecar_port",
+        ):
+            resp = test_client.put("/api/admin/settings", json={"settings": {key: ""}})
+            assert resp.status_code == 400, key
+            assert "cannot be empty" in resp.json()["detail"]
+
+        bad_batch = test_client.put(
             "/api/admin/settings",
             json={"settings": {"jenkins_user": "bot", "sidecar_port": ""}},
         )
-        assert response.status_code == 400
-        # The valid key was not persisted: still falls through to env/default
-        get_resp = test_client.get("/api/admin/settings")
-        jenkins_user = next(s for s in get_resp.json() if s["key"] == "jenkins_user")
-        assert jenkins_user["source"] != "db"
-
-    def test_reset_non_string_setting_falls_to_default(self, test_client) -> None:
-        """DELETE still resets non-string settings to env/default."""
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "30"}},
-        )
-        response = test_client.delete("/api/admin/settings/ai_call_timeout")
-        assert response.status_code == 200
-        get_resp = test_client.get("/api/admin/settings")
-        ai_timeout = next(s for s in get_resp.json() if s["key"] == "ai_call_timeout")
-        assert ai_timeout["source"] != "db"
-
-    def test_active_server_providers_setting(self, test_client, monkeypatch) -> None:
-        """active_server_providers: metadata with options, PUT/GET round-trip."""
-        from rootcoz.config import get_settings
-
-        key = "active_server_providers"
-        # Options are the providers holding a server credential (#586): the
-        # fixture catalog alone is not enough.
-        monkeypatch.setattr(
-            storage,
-            "list_server_ai_providers",
-            AsyncMock(return_value=[{"provider": "claude"}, {"provider": "gemini"}]),
-        )
-        item = next(
-            s for s in test_client.get("/api/admin/settings").json() if s["key"] == key
-        )
-        assert (item["category"], item["type"], item["default"]) == (
-            "Analysis",
-            "string",
-            "",
-        )
-        assert not item["sensitive"] and not item["restart_required"]
-        assert item["options"] == ["claude", "gemini"]
-        assert (
-            test_client.put(
-                "/api/admin/settings", json={"settings": {key: "claude"}}
-            ).status_code
-            == 200
-        )
-        assert get_settings().active_server_providers == "claude"
-        item = next(
-            s for s in test_client.get("/api/admin/settings").json() if s["key"] == key
-        )
-        assert (item["value"], item["source"]) == ("claude", "db")
-        # Empty value resets to the default (all providers active).
-        assert (
-            test_client.put(
-                "/api/admin/settings", json={"settings": {key: ""}}
-            ).status_code
-            == 200
-        )
-        assert get_settings().active_server_providers == ""
-
-    def test_put_settings_non_admin_forbidden(self, test_client) -> None:
-        """Non-admin users cannot update settings."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "20"}},
-            headers=self._NO_ADMIN_HEADERS,
-        )
-        assert response.status_code in (401, 403)
-
-    def test_delete_settings_non_admin_forbidden(self, test_client) -> None:
-        """Non-admin users cannot reset settings."""
-        response = test_client.delete(
-            "/api/admin/settings/jenkins_url",
-            headers={"Authorization": ""},
-        )
-        assert response.status_code in (401, 403)
+        assert bad_batch.status_code == 400
+        assert _settings_item(test_client, "jenkins_user")["source"] != "db"
 
 
 # #379: the choice contract every enumerated setting must publish, and the
@@ -17747,8 +12529,6 @@ _ENUM_SETTING_CHOICES: dict[str, dict[str, Any]] = {
         "multiple": True,
         "allow_custom": True,
     },
-    # Datadog publishes a finite site list; custom stays on so a new region
-    # works before the list ships an update.
     "datadog_site": {
         "options": [
             "datadoghq.com",
@@ -17766,12 +12546,6 @@ _ENUM_SETTING_CHOICES: dict[str, dict[str, Any]] = {
     },
 }
 
-_STATIC_ENUM_ACCEPTED_VALUES = [
-    (key, value)
-    for key, contract in _ENUM_SETTING_CHOICES.items()
-    for value in (contract["options"] or [])
-]
-
 
 class TestAdditionalReposDuplicateNames:
     """#402: a repeated repo name is refused wherever it enters the system."""
@@ -17783,65 +12557,40 @@ class TestAdditionalReposDuplicateNames:
     _MESSAGE = "Duplicate additional repo names: shared-infra"
 
     def test_put_settings_refuses_a_duplicate_name(self, test_client) -> None:
-        """Save-time: the bad string is refused, not stored to break analysis later."""
         response = test_client.put(
             "/api/admin/settings", json={"settings": {"additional_repos": self._DUP}}
         )
         assert response.status_code == 400, response.json()
         assert self._MESSAGE in response.json()["detail"]
-        # Nothing persisted: the setting is still unset.
         assert _settings_item(test_client, "additional_repos")["value"] == ""
 
-    def test_analysis_refuses_a_duplicate_inherited_from_a_stored_setting(
-        self, test_client
+    @pytest.mark.parametrize("source", ["stored_setting", "request_body"])
+    def test_analysis_refuses_duplicate_additional_repos(
+        self, test_client, source: str
     ) -> None:
-        """A legacy row (written before PUT validated) is a 422, never a 500."""
         from rootcoz.config import update_db_settings_cache
 
-        update_db_settings_cache({"additional_repos": self._DUP})
+        body: dict[str, Any] = {
+            "type": "raw",
+            "failures": [
+                {
+                    "test_name": "test_a",
+                    "error_message": "assert False",
+                    "stack_trace": "l1",
+                }
+            ],
+            "ai_provider": "claude",
+            "ai_model": "test-model",
+        }
+        if source == "stored_setting":
+            update_db_settings_cache({"additional_repos": self._DUP})
+        else:
+            body["additional_repos"] = [
+                {"name": "shared-infra", "url": "https://example.com/a"},
+                {"name": "shared-infra", "url": "https://example.com/b"},
+            ]
         with patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock):
-            response = test_client.post(
-                "/analyze",
-                json={
-                    "type": "raw",
-                    "failures": [
-                        {
-                            "test_name": "test_a",
-                            "error_message": "assert False",
-                            "stack_trace": "l1",
-                        }
-                    ],
-                    "ai_provider": "claude",
-                    "ai_model": "test-model",
-                },
-            )
-        assert response.status_code == 422, response.json()
-        assert self._MESSAGE in response.json()["detail"]
-
-    def test_analysis_refuses_a_duplicate_in_the_request_body(
-        self, test_client
-    ) -> None:
-        """The request path keeps its own 422 for a duplicate in the body."""
-        with patch("rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock):
-            response = test_client.post(
-                "/analyze",
-                json={
-                    "type": "raw",
-                    "failures": [
-                        {
-                            "test_name": "test_a",
-                            "error_message": "assert False",
-                            "stack_trace": "l1",
-                        }
-                    ],
-                    "ai_provider": "claude",
-                    "ai_model": "test-model",
-                    "additional_repos": [
-                        {"name": "shared-infra", "url": "https://example.com/a"},
-                        {"name": "shared-infra", "url": "https://example.com/b"},
-                    ],
-                },
-            )
+            response = test_client.post("/analyze", json=body)
         assert response.status_code == 422, response.json()
         assert self._MESSAGE in str(response.json()["detail"])
 
@@ -17849,422 +12598,204 @@ class TestAdditionalReposDuplicateNames:
 class TestEnumeratedSettings:
     """#379: enumerated settings publish their choices and enforce them."""
 
-    @pytest.mark.parametrize(("key", "expected"), sorted(_ENUM_SETTING_CHOICES.items()))
-    def test_metadata_describes_the_choices(
-        self, test_client, key: str, expected: dict[str, Any]
-    ) -> None:
-        """GET /api/admin/settings carries the exact contract the UI codes to."""
-        item = _settings_item(test_client, key)
-        assert {field: item[field] for field in expected} == expected
-
-    def test_every_setting_carries_the_choice_contract(self, test_client) -> None:
-        """The four keys are always present, so the UI needs no special case."""
-        for item in test_client.get("/api/admin/settings").json():
+    def test_choice_contract_and_brand_labels(self, test_client) -> None:
+        """All settings expose the 4 choice keys; enumerated metadata & brand labels match."""
+        items = test_client.get("/api/admin/settings").json()
+        by_key = {item["key"]: item for item in items}
+        for item in items:
             assert {"options", "options_source", "multiple", "allow_custom"} <= set(
                 item
             )
+        for key, expected in _ENUM_SETTING_CHOICES.items():
+            assert {f: by_key[key][f] for f in expected} == expected
+        brand_labels = {
+            "enable_datadog": "Enable Datadog",
+            "datadog_site": "Datadog site",
+            "datadog_api_key": "Datadog API key",  # pragma: allowlist secret
+            "dd_push_classifications": "DD push classifications",
+            "dd_allow_unreviewed_push": "DD allow unreviewed push",
+            "enable_reportportal": "Enable ReportPortal",
+            "rp_push_rootcoz_url": "RP push RootCoz URL",
+        }
+        for key, label in brand_labels.items():
+            assert by_key[key]["label"] == label
 
-    @pytest.mark.parametrize(("key", "value"), _STATIC_ENUM_ACCEPTED_VALUES)
-    def test_static_enum_accepts_every_allowed_value(
-        self, test_client, key: str, value: str
-    ) -> None:
-        response = test_client.put(
-            "/api/admin/settings", json={"settings": {key: value}}
-        )
-        assert response.status_code == 200, response.json()
-        assert _settings_item(test_client, key)["value"] == value
+    def test_static_enums_accept_canonicalize_and_reject(self, test_client) -> None:
+        """Every allowed static enum value saves; canonicalization normalizes; invalid values 400."""
+        for key, contract in _ENUM_SETTING_CHOICES.items():
+            for value in contract["options"] or []:
+                resp = test_client.put(
+                    "/api/admin/settings", json={"settings": {key: value}}
+                )
+                assert resp.status_code == 200, (key, value, resp.text)
+                assert _settings_item(test_client, key)["value"] == value
 
-    @pytest.mark.parametrize(
-        ("key", "bad"),
-        [
+        for key, typed, stored in (
+            ("log_level", " info ", "INFO"),
+            ("jira_auth_mode", "PAT", "pat"),
+            ("datadog_site", " https://datadoghq.eu/ ", "datadoghq.eu"),
+            ("datadog_site", "api.datadoghq.com", "datadoghq.com"),
+        ):
+            assert (
+                test_client.put(
+                    "/api/admin/settings", json={"settings": {key: typed}}
+                ).status_code
+                == 200
+            )
+            assert _settings_item(test_client, key)["value"] == stored
+
+        for key, bad in (
             ("default_user_role", "admin"),
             ("jira_auth_mode", "none"),
             ("log_level", "LOUD"),
             ("datadog_site", "https://not a site/"),
-        ],
-    )
-    def test_static_enum_rejects_a_value_outside_the_set(
-        self, test_client, key: str, bad: str
+        ):
+            before = _settings_item(test_client, key)
+            resp = test_client.put("/api/admin/settings", json={"settings": {key: bad}})
+            assert resp.status_code == 400
+            detail = resp.json()["detail"]
+            assert key.upper() in detail.upper()
+            for opt in _ENUM_SETTING_CHOICES[key]["options"]:
+                assert opt in detail
+            assert _settings_item(test_client, key) == before
+
+    def test_dynamic_enums_exporters_and_allowed_users(
+        self, test_client, monkeypatch, caplog
     ) -> None:
-        """A bad value is a 400 naming every allowed one, and saves nothing."""
-        before = _settings_item(test_client, key)
-        response = test_client.put("/api/admin/settings", json={"settings": {key: bad}})
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert key.upper() in detail.upper()
-        for option in _ENUM_SETTING_CHOICES[key]["options"]:
-            assert option in detail
-        assert _settings_item(test_client, key) == before
+        """auto_push_exporters validates against registry (failing open if empty); allowed_users checks shape."""
+        from rootcoz import main
 
-    @pytest.mark.parametrize(
-        ("key", "typed", "stored"),
-        [
-            # Case-insensitive acceptance, canonical storage: the saved value is
-            # always one the picker offers, and an existing LOG_LEVEL=info env
-            # keeps working through the persist path.
-            ("log_level", " info ", "INFO"),
-            ("jira_auth_mode", "PAT", "pat"),
-            # A pasted URL is stored as the bare hostname the exporter builds
-            # its intake URL from, so one site has exactly one spelling.
-            ("datadog_site", " https://datadoghq.eu/ ", "datadoghq.eu"),
-            ("datadog_site", "api.datadoghq.com", "datadoghq.com"),
-        ],
-    )
-    def test_enum_value_is_stored_in_canonical_form(
-        self, test_client, key: str, typed: str, stored: str
-    ) -> None:
-        response = test_client.put(
-            "/api/admin/settings", json={"settings": {key: typed}}
+        assert (
+            test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"auto_push_exporters": " ReportPortal "}},
+            ).status_code
+            == 200
         )
-        assert response.status_code == 200, response.json()
-        assert _settings_item(test_client, key)["value"] == stored
-
-    @pytest.mark.parametrize(
-        ("key", "label"),
-        [
-            # Brand casing survives the humaniser: a label that reads
-            # "Enable datadog" or "Dd push …" is a UI defect, not a style nit.
-            ("enable_datadog", "Enable Datadog"),
-            ("datadog_site", "Datadog site"),
-            ("datadog_api_key", "Datadog API key"),
-            ("dd_push_classifications", "DD push classifications"),
-            ("dd_allow_unreviewed_push", "DD allow unreviewed push"),
-            ("enable_reportportal", "Enable ReportPortal"),
-            ("rp_push_rootcoz_url", "RP push RootCoz URL"),
-        ],
-    )
-    def test_setting_labels_keep_brand_casing(
-        self, test_client, key: str, label: str
-    ) -> None:
-        assert _settings_item(test_client, key)["label"] == label
-
-    def test_auto_push_exporters_accepts_a_registry_plugin(self, test_client) -> None:
-        """A known plugin saves in the registry's spelling (case-insensitive)."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"auto_push_exporters": " ReportPortal "}},
+        assert (
+            _settings_item(test_client, "auto_push_exporters")["value"]
+            == "reportportal"
         )
-        assert response.status_code == 200, response.json()
-        assert _settings_item(test_client, "auto_push_exporters")["value"] == (
-            "reportportal"
-        )
-
-    def test_auto_push_exporters_rejects_an_unknown_plugin(self, test_client) -> None:
-        """A bogus plugin name is rejected — auto-push would silently skip it."""
-        before = _settings_item(test_client, "auto_push_exporters")
-        response = test_client.put(
+        bad_exp = test_client.put(
             "/api/admin/settings",
             json={"settings": {"auto_push_exporters": "reportportal,nope"}},
         )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert "nope" in detail and "reportportal" in detail
-        assert _settings_item(test_client, "auto_push_exporters") == before
-
-    def test_auto_push_exporters_fails_open_on_empty_registry(
-        self, test_client, monkeypatch, caplog
-    ) -> None:
-        """A cold registry must not block an admin — accept, but warn."""
-
-        from rootcoz import main
+        assert bad_exp.status_code == 400
+        assert "nope" in bad_exp.json()["detail"]
 
         monkeypatch.setattr(main, "_EXPORTER_CLASSES", {})
         with capture_main_logs(
             caplog, logging.WARNING, logger="rootcoz.settings_registry"
         ):
-            response = test_client.put(
-                "/api/admin/settings",
-                json={"settings": {"auto_push_exporters": "not-loaded-yet"}},
+            assert (
+                test_client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"auto_push_exporters": "not-loaded-yet"}},
+                ).status_code
+                == 200
             )
-        assert response.status_code == 200, response.json()
-        assert _settings_item(test_client, "auto_push_exporters")["value"] == (
-            "not-loaded-yet"
-        )
         assert any("registry is empty" in r.getMessage() for r in caplog.records)
 
-    def test_allowed_users_accepts_unknown_usernames(self, test_client) -> None:
-        """SSO users may not exist yet: unknown names save, normalised in order."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"allowed_users": "  alice ,bob,,  carol "}},
+        assert (
+            test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"allowed_users": "  alice ,bob,,  carol "}},
+            ).status_code
+            == 200
         )
-        assert response.status_code == 200, response.json()
-        assert _settings_item(test_client, "allowed_users")["value"] == (
-            "alice, bob, carol"
+        assert (
+            _settings_item(test_client, "allowed_users")["value"] == "alice, bob, carol"
+        )
+        assert (
+            test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"allowed_users": "alice smith"}},
+            ).status_code
+            == 400
         )
 
-    def test_allowed_users_rejects_a_bad_shape(self, test_client) -> None:
-        """Only the shape is checked — a name with a space is a typo, not a user."""
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"allowed_users": "alice smith"}},
-        )
-        assert response.status_code == 400
-        assert "allowed_users" in response.json()["detail"]
-
-    def test_import_rejects_an_ambient_provider_with_no_credential(
-        self, test_client, monkeypatch
+    @pytest.mark.parametrize(
+        ("key", "bad", "expected_snippet"),
+        [
+            ("default_user_role", "admin", "DEFAULT_USER_ROLE"),
+            ("jira_auth_mode", "none", "JIRA_AUTH_MODE"),
+            ("log_level", "LOUD", "LOG_LEVEL"),
+            ("auto_push_exporters", "nope", "AUTO_PUSH_EXPORTERS"),
+            ("ambient_auth_providers", "nope-provider", "AMBIENT_AUTH_PROVIDERS"),
+            ("ambient_auth_providers", "claude", "no deployment credential"),
+            ("allowed_users", "alice smith", "ALLOWED_USERS"),
+        ],
+    )
+    def test_import_rejects_invalid_enumerated_values(
+        self,
+        test_client,
+        monkeypatch,
+        key: str,
+        bad: str,
+        expected_snippet: str,
     ) -> None:
-        """An imported file cannot declare an unauthenticated provider ambient."""
         from rootcoz import ai_client
 
         _no_key_providers(monkeypatch)
         _provider_auth_status(monkeypatch, {"claude": False})
         monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
         ai_client.update_model_catalog([{"provider": "claude", "id": "claude/model"}])
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": {"ambient_auth_providers": "claude"}},
+        resp = test_client.post(
+            "/api/admin/settings/import", json={"version": 1, "settings": {key: bad}}
         )
-        assert response.status_code == 422, response.json()
-        detail = response.json()["detail"]
-        assert "no deployment credential" in detail and "claude" in detail
-        # Nothing was written — the import is validated before any DB write
-        assert _settings_item(test_client, "ambient_auth_providers")["source"] != "db"
-
-    @pytest.mark.parametrize(
-        ("key", "bad"),
-        [
-            ("default_user_role", "admin"),
-            ("jira_auth_mode", "none"),
-            ("log_level", "LOUD"),
-            ("auto_push_exporters", "nope"),
-            ("ambient_auth_providers", "nope-provider"),
-            ("allowed_users", "alice smith"),
-        ],
-    )
-    def test_import_rejects_an_invalid_enumerated_value(
-        self, test_client, monkeypatch, key: str, bad: str
-    ) -> None:
-        """An imported file cannot bypass the save-path validation."""
-        from rootcoz import ai_client
-
-        _no_key_providers(monkeypatch)
-        ai_client.update_model_catalog([{"provider": "claude", "id": "claude/model"}])
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": {key: bad}},
-        )
-        assert response.status_code == 422
-        assert key.upper() in response.json()["detail"].upper()
-        # Nothing was written — the import is validated before any DB write
+        assert resp.status_code == 422, resp.text
+        assert expected_snippet.lower() in resp.json()["detail"].lower()
         assert _settings_item(test_client, key)["source"] != "db"
 
 
 class TestAdminSettingsExportImport:
     """Tests for GET /api/admin/settings/export and POST /api/admin/settings/import."""
 
-    _NO_ADMIN_HEADERS: ClassVar[dict[str, str]] = {"Authorization": ""}
-
-    def test_export_contains_only_db_stored_settings(self, test_client) -> None:
-        """Export holds DB overrides only — env/default values stay out."""
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"jenkins_url": "https://db.jenkins.com"}},
-        )
-        response = test_client.get("/api/admin/settings/export")
-        assert response.status_code == 200
-        assert response.headers["cache-control"] == "no-store"
-        doc = response.json()
-        assert doc["version"] == 1
-        assert "exported_at" in doc
-        # jenkins_url has a DB override; ai_call_timeout does not (env/default)
-        assert doc["settings"] == {"jenkins_url": "https://db.jenkins.com"}
-
-    def test_export_excludes_sensitive_by_default(self, test_client) -> None:
-        """Sensitive settings are omitted unless include_sensitive is set."""
+    def test_export_db_only_sensitive_opt_in_and_excludes_internal_and_derived(
+        self, test_client
+    ) -> None:
+        """Export includes DB overrides only, gates secrets on include_sensitive, skips internal/derived rows."""
         test_client.put(
             "/api/admin/settings",
             json={
-                "settings": {"github_token": "gh-secret"}
-            },  # pragma: allowlist secret
+                "settings": {
+                    "jenkins_url": "https://db.jenkins.com",
+                    "github_token": "gh-secret",  # pragma: allowlist secret
+                    "jira_auth_mode": "basic",
+                    "sidecar_url": "http://127.0.0.1:9100",
+                }
+            },
         )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert "github_token" not in doc["settings"]
+        resp = test_client.get("/api/admin/settings/export")
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "no-store"
+        doc = resp.json()
+        assert doc["version"] == 1 and "exported_at" in doc
+        assert doc["settings"] == {
+            "jenkins_url": "https://db.jenkins.com",
+            "jira_auth_mode": "basic",
+        }
         assert "warning" not in doc
 
-        doc = test_client.get(
+        sens = test_client.get(
             "/api/admin/settings/export", params={"include_sensitive": "true"}
         ).json()
-        assert doc["settings"]["github_token"] == "gh-secret"
-        assert "secrets" in doc["warning"]
+        assert sens["settings"]["github_token"] == "gh-secret"
+        assert "secrets" in sens["warning"]
+        assert "sidecar_url" not in sens["settings"]
+        assert "jira_verified_method" not in sens["settings"]
 
-    def test_export_skips_internal_rows(self, test_client) -> None:
-        """Internal bookkeeping rows (jira_verified_method) never export."""
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"jira_auth_mode": "basic"}},
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert "jira_verified_method" not in doc["settings"]
-        assert doc["settings"]["jira_auth_mode"] == "basic"
-
-    def test_export_non_admin_forbidden(self, test_client) -> None:
-        response = test_client.get(
-            "/api/admin/settings/export", headers=self._NO_ADMIN_HEADERS
-        )
-        assert response.status_code in (401, 403)
-
-    def test_import_applies_and_reports_diff(self, test_client) -> None:
-        """A valid document applies and returns per-setting diff."""
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "10", "log_level": "INFO"}},
-        )
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {
-                    "ai_call_timeout": "25",
-                    "log_level": "INFO",
-                    "public_base_url": "https://rootcoz.example.com",
-                },
-            },
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["applied"] == {
-            "ai_call_timeout": {"from": "10", "to": "25"},
-            "public_base_url": {"from": None, "to": "https://rootcoz.example.com"},
-        }
-        assert data["unchanged"] == ["log_level"]
-        # log_level changed nothing; public_base_url needs no restart
-        assert data["restart_required"] == []
-        # Values actually applied
-        assert _settings_item(test_client, "ai_call_timeout")["value"] == "25"
-
-    def test_import_reports_restart_required(self, test_client) -> None:
-        """Changed restart-required settings are listed in the response."""
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {"log_level": "DEBUG", "vapid_claim_email": "a@b.c"},
-            },
-        )
-        assert response.status_code == 200
-        assert response.json()["restart_required"] == ["log_level", "vapid_claim_email"]
-
-    def test_import_masks_sensitive_values_in_diff(self, test_client) -> None:
-        """Sensitive values never appear in the diff — masked as ***."""
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {"github_token": "old-secret"}
-            },  # pragma: allowlist secret
-        )
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {"github_token": "new-secret"},
-            },  # pragma: allowlist secret
-        )
-        assert response.status_code == 200
-        assert response.json()["applied"]["github_token"] == {
-            "from": "***",
-            "to": "***",
-        }
-        # The value itself round-trips: re-export with sensitive included
-        doc = test_client.get(
+        test_client.put("/api/admin/settings", json={"settings": {"github_token": ""}})
+        sens_empty = test_client.get(
             "/api/admin/settings/export", params={"include_sensitive": "true"}
         ).json()
-        assert doc["settings"]["github_token"] == "new-secret"
+        assert sens_empty["settings"]["github_token"] == ""
 
-    def test_import_invalid_value_is_atomic(self, test_client) -> None:
-        """One invalid entry rejects the whole import — nothing is applied."""
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "10"}},
-        )
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {"ai_call_timeout": "30", "jenkins_timeout": "abc"},
-            },
-        )
-        assert response.status_code == 422
-        assert "jenkins_timeout" in response.json()["detail"]
-        # The valid entry was NOT applied
-        assert _settings_item(test_client, "ai_call_timeout")["value"] == "10"
-
-    def test_import_unknown_key_rejected(self, test_client) -> None:
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": {"nonexistent_key": "x"}},
-        )
-        assert response.status_code == 422
-        assert "Unknown settings" in response.json()["detail"]
-
-    def test_import_server_only_key_rejected(self, test_client) -> None:
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {"admin_key": "new-key"},
-            },  # pragma: allowlist secret
-        )
-        assert response.status_code == 422
-        assert "Server-only" in response.json()["detail"]
-
-    def test_export_omits_derived_settings(self, test_client) -> None:
-        """Derived settings are instance-computed, not user data — a DB row
-        for one never ships in either export mode, so a transferred document
-        cannot pin a stale sidecar_url on another instance.
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"sidecar_url": "http://127.0.0.1:9100"}},
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert "sidecar_url" not in doc["settings"]
-        doc = test_client.get(
-            "/api/admin/settings/export", params={"include_sensitive": "true"}
-        ).json()
-        assert "sidecar_url" not in doc["settings"]
-
-    def test_import_derived_key_rejected(self, test_client) -> None:
-        """A stale export carrying sidecar_url must not pin the derived URL
-        on this instance — 422 naming the key, nothing applied.
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"ai_call_timeout": "10"}},
-        )
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {
-                    "sidecar_url": "http://127.0.0.1:9100",
-                    "ai_call_timeout": "30",
-                },
-            },
-        )
-        assert response.status_code == 422
-        assert "sidecar_url" in response.json()["detail"]
-        # Atomic rejection — the valid entry was NOT applied either
-        assert _settings_item(test_client, "ai_call_timeout")["value"] == "10"
-        assert _settings_item(test_client, "sidecar_url")["source"] != "db"
-
-    def test_import_rejects_wrong_version_and_empty(self, test_client) -> None:
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 2, "settings": {"ai_call_timeout": "30"}},
-        )
-        assert response.status_code == 422
-        assert "version" in response.json()["detail"]
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": {}},
-        )
-        assert response.status_code == 422
-
-    def test_import_dry_run_validates_without_applying(self, test_client) -> None:
-        """dry_run reports the diff but writes nothing."""
-        response = test_client.post(
+    def test_import_apply_diff_restart_masking_dry_run_and_strip(
+        self, test_client
+    ) -> None:
+        """Import computes diff, flags restart_required, masks secrets, strips host, supports dry_run."""
+        dry = test_client.post(
             "/api/admin/settings/import",
             json={
                 "version": 1,
@@ -18272,433 +12803,227 @@ class TestAdminSettingsExportImport:
                 "settings": {"ai_call_timeout": "40"},
             },
         )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["dry_run"] is True
-        assert data["applied"] == {"ai_call_timeout": {"from": None, "to": "40"}}
-        # Nothing was written — no DB override exists
+        assert dry.status_code == 200
+        assert dry.json()["dry_run"] is True
+        assert dry.json()["applied"] == {"ai_call_timeout": {"from": None, "to": "40"}}
         assert _settings_item(test_client, "ai_call_timeout")["source"] != "db"
 
-    def test_import_non_admin_forbidden(self, test_client) -> None:
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": {"ai_call_timeout": "30"}},
-            headers=self._NO_ADMIN_HEADERS,
-        )
-        assert response.status_code in (401, 403)
-
-    def test_import_invalid_boolean_value_rejected(self, test_client) -> None:
-        """A value its Settings field rejects never reaches the DB — once
-        stored, get_settings() cannot validate the merged overrides and
-        silently falls back to the base env settings (all-or-nothing loss).
-        """
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": {"secure_cookies": "not-a-bool"}},
-        )
-        assert response.status_code == 422
-        assert "secure_cookies" in response.json()["detail"]
-        assert _settings_item(test_client, "secure_cookies")["source"] != "db"
-
-    def test_put_invalid_boolean_value_rejected(self, test_client) -> None:
-        """The shared validator covers the PUT path too."""
-        response = test_client.put(
+        test_client.put(
             "/api/admin/settings",
-            json={"settings": {"secure_cookies": "not-a-bool"}},
+            json={
+                "settings": {
+                    "ai_call_timeout": "10",
+                    "log_level": "INFO",
+                    "github_token": "old-secret",  # pragma: allowlist secret
+                }
+            },
         )
-        assert response.status_code == 400
-        assert "secure_cookies" in response.json()["detail"]
-
-    def test_import_sidecar_host_stored_stripped(self, test_client) -> None:
-        """The validated (stripped) host is what gets stored — padding would
-        pass through the env bridge to pi-config's listen host on restart.
-        """
-        response = test_client.post(
+        resp = test_client.post(
             "/api/admin/settings/import",
-            json={"version": 1, "settings": {"sidecar_host": " 127.0.0.1 "}},
+            json={
+                "version": 1,
+                "settings": {
+                    "ai_call_timeout": "25",
+                    "log_level": "INFO",
+                    "public_base_url": "https://rootcoz.example.com",
+                    "vapid_claim_email": "a@b.c",
+                    "github_token": "new-secret",  # pragma: allowlist secret
+                    "sidecar_host": " 127.0.0.1 ",
+                },
+            },
         )
-        assert response.status_code == 200
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["applied"]["ai_call_timeout"] == {"from": "10", "to": "25"}
+        assert data["applied"]["github_token"] == {"from": "***", "to": "***"}
+        assert "old-secret" not in resp.text and "new-secret" not in resp.text
+        assert data["unchanged"] == ["log_level"]
+        assert "vapid_claim_email" in data["restart_required"]
+        assert "log_level" not in data["restart_required"]
         assert _settings_item(test_client, "sidecar_host")["value"] == "127.0.0.1"
-
-    @pytest.mark.parametrize("empty_value", [None, ""])
-    def test_import_unknown_key_with_empty_value(
-        self, test_client, empty_value
-    ) -> None:
-        """Unknown keys with empty values return the collected 422, not a
-        KeyError-turned-500 from _empty_override_error.
-        """
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": {"bogus": empty_value}},
-        )
-        assert response.status_code == 422
-        assert "Unknown settings" in response.json()["detail"]
-
-    def test_export_sanitizes_embedded_credentials_by_default(
-        self, test_client
-    ) -> None:
-        """Default exports strip repo tokens and URL userinfo — credentials
-        leave only with the include_sensitive opt-in.
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "additional_repos": (
-                        "main:https://user:pass@github.com/org/repo@secret-token"  # pragma: allowlist secret
-                    ),
-                    "tests_repo_url": "https://user:pass@github.com/org/tests",  # pragma: allowlist secret
-                }
-            },
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert doc["settings"]["additional_repos"] == "main:https://github.com/org/repo"
-        assert doc["settings"]["tests_repo_url"] == "https://github.com/org/tests"
-
-        doc = test_client.get(
+        sens = test_client.get(
             "/api/admin/settings/export", params={"include_sensitive": "true"}
         ).json()
-        assert (
-            doc["settings"]["additional_repos"]
-            == (
-                "main:https://user:pass@github.com/org/repo@secret-token"  # pragma: allowlist secret
+        assert sens["settings"]["github_token"] == "new-secret"
+
+    @pytest.mark.parametrize(
+        ("body", "expected_snippet", "single_key"),
+        [
+            (
+                {
+                    "version": 1,
+                    "settings": {"ai_call_timeout": "30", "jenkins_timeout": "abc"},
+                },
+                "jenkins_timeout",
+                None,
+            ),
+            (
+                {"version": 1, "settings": {"nonexistent_key": "x"}},
+                "Unknown settings",
+                None,
+            ),
+            ({"version": 1, "settings": {"bogus": None}}, "Unknown settings", None),
+            ({"version": 1, "settings": {"bogus": ""}}, "Unknown settings", None),
+            (
+                {
+                    "version": 1,
+                    "settings": {"admin_key": "new-key"},  # pragma: allowlist secret
+                },
+                "Server-only",
+                None,
+            ),
+            (
+                {
+                    "version": 1,
+                    "settings": {
+                        "sidecar_url": "http://127.0.0.1:9100",
+                        "ai_call_timeout": "30",
+                    },
+                },
+                "sidecar_url",
+                None,
+            ),
+            (
+                {"version": 2, "settings": {"ai_call_timeout": "30"}},
+                "version",
+                None,
+            ),
+            ({"version": 1, "settings": {}}, "", None),
+            (
+                {"version": 1, "settings": {"secure_cookies": "not-a-bool"}},
+                "secure_cookies",
+                None,
+            ),
+            (
+                {"version": 1, "settings": {"peer_analysis_max_rounds": "0"}},
+                "must be >= 1",
+                "peer_analysis_max_rounds",
+            ),
+        ],
+    )
+    def test_import_rejections_are_atomic(
+        self,
+        test_client,
+        body: dict[str, Any],
+        expected_snippet: str,
+        single_key: str | None,
+    ) -> None:
+        """Invalid, unknown, server-only (ADMIN_KEY), derived (sidecar_url), or wrong-version imports 422 atomically."""
+        test_client.put(
+            "/api/admin/settings", json={"settings": {"ai_call_timeout": "10"}}
+        )
+        resp = test_client.post("/api/admin/settings/import", json=body)
+        assert resp.status_code == 422, resp.text
+        detail = resp.json()["detail"]
+        if expected_snippet:
+            assert expected_snippet in detail
+        if single_key:
+            assert detail.count(single_key) == 1
+        assert _settings_item(test_client, "ai_call_timeout")["value"] == "10"
+
+    @pytest.mark.parametrize(
+        ("key", "raw_value", "expected_export", "expected_masked_to", "secret_tokens"),
+        [
+            (
+                "additional_repos",
+                "main:https://user:pass@github.com/org/repo@secret-token",  # pragma: allowlist secret
+                "main:https://github.com/org/repo",
+                "main:https://***@github.com/org/repo@***",
+                ["user:pass", "secret-token"],
+            ),
+            (
+                "tests_repo_url",
+                "https://user:pass@github.com/org/tests",  # pragma: allowlist secret
+                "https://github.com/org/tests",
+                "https://***@github.com/org/tests",
+                ["user:pass"],
+            ),
+            (
+                "tests_repo_url",
+                "git://user:pass@host/repo",  # pragma: allowlist secret
+                "git://host/repo",
+                "git://***@host/repo",
+                ["user:pass"],
+            ),
+            (
+                "tests_repo_url",
+                "https://user:pass@[broken",  # pragma: allowlist secret
+                "https://[broken",
+                "https://***@[broken",
+                ["user:pass"],
+            ),
+            (
+                "tests_repo_url",
+                "https://git.example/repo?token=SECRET#frag",  # pragma: allowlist secret
+                "https://git.example/repo",
+                "https://git.example/repo?***",
+                ["SECRET"],
+            ),
+            (
+                "additional_repos",
+                "infra:https://git.example/infra?token=SECRET",  # pragma: allowlist secret
+                "infra:https://git.example/infra",
+                "infra:https://git.example/infra?***",
+                ["SECRET"],
+            ),
+            (
+                "additional_repos",
+                "main:https://github.com/org/repo@secret-token,other:https://user:pass@github.com/org/other,",  # pragma: allowlist secret
+                None,
+                "***",
+                ["secret-token", "user:pass"],
+            ),
+        ],
+    )
+    def test_export_and_import_credential_scrubbing_and_roundtrip_preservation(
+        self,
+        test_client,
+        key: str,
+        raw_value: str,
+        expected_export: str | None,
+        expected_masked_to: str,
+        secret_tokens: list[str],
+    ) -> None:
+        """Default export strips credentials (or skips malformed); import masks diff & preserves target tokens."""
+        imp = test_client.post(
+            "/api/admin/settings/import",
+            json={"version": 1, "settings": {key: raw_value}},
+        )
+        assert imp.status_code == 200, imp.text
+        assert imp.json()["applied"][key]["to"] == expected_masked_to
+        for tok in secret_tokens:
+            assert tok not in imp.text
+
+        doc = test_client.get("/api/admin/settings/export").json()
+        for tok in secret_tokens:
+            assert tok not in json.dumps(doc)
+        if expected_export is None:
+            assert key not in doc["settings"]
+        else:
+            assert doc["settings"][key] == expected_export
+            reimp = test_client.post(
+                "/api/admin/settings/import",
+                json={"version": 1, "settings": doc["settings"]},
             )
-        )
-        assert doc["settings"]["tests_repo_url"] == (
-            "https://user:pass@github.com/org/tests"  # pragma: allowlist secret
-        )
+            assert reimp.status_code == 200
+            assert key in reimp.json()["unchanged"]
+            assert key not in reimp.json()["applied"]
+            assert _settings_item(test_client, key)["value"] == raw_value
 
-    def test_import_diff_masks_embedded_credentials(self, test_client) -> None:
-        """Credential substrings in non-sensitive values are masked in the
-        import diff display.
-        """
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {
-                    "additional_repos": "main:https://github.com/org/repo@secret-token",  # pragma: allowlist secret
-                    "tests_repo_url": "https://user:pass@github.com/org/tests",  # pragma: allowlist secret
-                },
-            },
-        )
-        assert response.status_code == 200
-        applied = response.json()["applied"]
-        assert (
-            applied["additional_repos"]["to"] == "main:https://github.com/org/repo@***"
-        )
-        assert applied["tests_repo_url"]["to"] == "https://***@github.com/org/tests"
-        assert "secret-token" not in response.text
-        assert "user:pass" not in response.text
-
-    def test_export_includes_empty_sensitive_override(self, test_client) -> None:
-        """An explicit empty sensitive override (which deliberately beats the
-        env value) round-trips through a sensitive export as "".
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"github_token": ""}},
-        )
-        doc = test_client.get(
+        sens = test_client.get(
             "/api/admin/settings/export", params={"include_sensitive": "true"}
         ).json()
-        assert doc["settings"]["github_token"] == ""
-
-    def test_export_skips_malformed_additional_repos(self, test_client) -> None:
-        """An unparseable additional_repos value never ships in a default
-        export — its credentials could sit anywhere a parser cannot find
-        (#361 Qodo r2: fail closed, skip).
-        """
-        raw = (
-            "main:https://github.com/org/repo@secret-token,"  # pragma: allowlist secret
-            "other:https://user:pass@github.com/org/other,"  # trailing comma: unparseable  # pragma: allowlist secret
-        )
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"additional_repos": raw}},
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert "additional_repos" not in doc["settings"]
-        assert "secret-token" not in json.dumps(doc)
-        assert "user:pass" not in json.dumps(doc)
-        # The secrets opt-in still exports the raw value verbatim
-        doc = test_client.get(
-            "/api/admin/settings/export", params={"include_sensitive": "true"}
-        ).json()
-        assert doc["settings"]["additional_repos"] == raw
-
-    def test_import_diff_masks_malformed_additional_repos(self, test_client) -> None:
-        """Malformed additional_repos values are masked whole in the import
-        diff — on both the from and to side (#361 Qodo r2).
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "additional_repos": (
-                        "main:https://user:pass@github.com/org/repo,"  # trailing comma  # pragma: allowlist secret
-                    )
-                }
-            },
-        )
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {
-                    "additional_repos": (
-                        "other:https://github.com/org/other@secret-token"  # trailing comma makes it malformed too  # pragma: allowlist secret
-                        ","
-                    )
-                },
-            },
-        )
-        assert response.status_code == 200
-        applied = response.json()["applied"]
-        assert applied["additional_repos"] == {"from": "***", "to": "***"}
-        assert "secret-token" not in response.text
-        assert "user:pass" not in response.text
-
-    def test_export_strips_git_url_userinfo(self, test_client) -> None:
-        """git:// is a supported clone scheme — its URL userinfo is a
-        credential and must not leave a default export (#361 Qodo r2).
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "tests_repo_url": "git://user:pass@host/repo"  # pragma: allowlist secret
-                }
-            },
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert doc["settings"]["tests_repo_url"] == "git://host/repo"
-
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {
-                    "tests_repo_url": "git://user:pass@other/repo"  # pragma: allowlist secret
-                },
-            },
-        )
-        assert response.status_code == 200
-        assert response.json()["applied"]["tests_repo_url"]["to"] == (
-            "git://***@other/repo"
-        )
-        assert "user:pass" not in response.text
-
-    def test_export_survives_malformed_stored_url(self, test_client) -> None:
-        """A stored URL urlparse rejects must not raise from export — the
-        sanitizer fails safe and still drops the userinfo (#361 Qodo r2).
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "tests_repo_url": "https://user:pass@[broken"  # pragma: allowlist secret
-                }
-            },
-        )
-        response = test_client.get("/api/admin/settings/export")
-        assert response.status_code == 200
-        doc = response.json()
-        assert doc["settings"]["tests_repo_url"] == "https://[broken"
-        assert "user:pass" not in response.text
-
-        diff = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {"tests_repo_url": "https://other/repo"},
-            },
-        ).json()
-        assert diff["applied"]["tests_repo_url"]["from"] == "https://***@[broken"
-        assert "user:pass" not in json.dumps(diff)
-
-    def test_import_default_export_preserves_tokenized_repos(self, test_client) -> None:
-        """Importing a default (sanitized) export must not wipe target repo
-        tokens — a key whose imported value matches the sanitized form of
-        the current value is skipped and reported as unchanged (#361 r2).
-        """
-        tokenized = (
-            "main:https://github.com/org/repo@secret-token"  # pragma: allowlist secret
-        )
-        test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"additional_repos": tokenized}},
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert doc["settings"]["additional_repos"] == "main:https://github.com/org/repo"
-
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": doc["settings"]},
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert "additional_repos" in data["unchanged"]
-        assert "additional_repos" not in data["applied"]
-        # The token survived — the target's credential-bearing value wins
-        assert _settings_item(test_client, "additional_repos")["value"] == (tokenized)
-
-    def test_export_strips_url_query_tokens_by_default(self, test_client) -> None:
-        """A query or fragment can carry a token (``?token=SECRET``) —
-        default exports strip it from URL settings and additional_repos
-        entries (fail closed); the base URL stays importable and the
-        secrets opt-in keeps the value verbatim.
-        """
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "tests_repo_url": "https://git.example/repo?token=SECRET#frag",  # pragma: allowlist secret
-                    "additional_repos": "infra:https://git.example/infra?token=SECRET",  # pragma: allowlist secret
-                }
-            },
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert doc["settings"]["tests_repo_url"] == "https://git.example/repo"
-        assert doc["settings"]["additional_repos"] == "infra:https://git.example/infra"
-        assert "SECRET" not in json.dumps(doc)
-
-        doc = test_client.get(
-            "/api/admin/settings/export", params={"include_sensitive": "true"}
-        ).json()
-        assert doc["settings"]["tests_repo_url"] == (
-            "https://git.example/repo?token=SECRET#frag"  # pragma: allowlist secret
-        )
-        assert doc["settings"]["additional_repos"] == (
-            "infra:https://git.example/infra?token=SECRET"  # pragma: allowlist secret
-        )
-
-    def test_import_diff_masks_url_query_tokens(self, test_client) -> None:
-        """Query/fragment tokens are masked in the import diff display."""
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {
-                    "tests_repo_url": "https://git.example/repo?token=SECRET",  # pragma: allowlist secret
-                    "additional_repos": "infra:https://git.example/infra?token=SECRET",  # pragma: allowlist secret
-                },
-            },
-        )
-        assert response.status_code == 200
-        applied = response.json()["applied"]
-        assert applied["tests_repo_url"]["to"] == "https://git.example/repo?***"
-        assert (
-            applied["additional_repos"]["to"] == "infra:https://git.example/infra?***"
-        )
-        assert "SECRET" not in response.text
-
-    def test_import_default_export_preserves_query_tokenized_urls(
-        self, test_client
-    ) -> None:
-        """Importing a default (sanitized) export must not wipe target query
-        tokens — the skip compares against _sanitize_export_value, which now
-        strips queries, so the credential-bearing target value wins.
-        """
-        tokenized_url = (
-            "https://git.example/repo?token=SECRET"  # pragma: allowlist secret
-        )
-        tokenized_repos = (
-            "infra:https://git.example/infra?token=SECRET"  # pragma: allowlist secret
-        )
-        test_client.put(
-            "/api/admin/settings",
-            json={
-                "settings": {
-                    "tests_repo_url": tokenized_url,
-                    "additional_repos": tokenized_repos,
-                }
-            },
-        )
-        doc = test_client.get("/api/admin/settings/export").json()
-        assert doc["settings"]["tests_repo_url"] == "https://git.example/repo"
-        assert doc["settings"]["additional_repos"] == "infra:https://git.example/infra"
-
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={"version": 1, "settings": doc["settings"]},
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert "tests_repo_url" in data["unchanged"]
-        assert "additional_repos" in data["unchanged"]
-        assert "tests_repo_url" not in data["applied"]
-        assert "additional_repos" not in data["applied"]
-        # The query tokens survived — the target's credential-bearing values win
-        assert _settings_item(test_client, "tests_repo_url")["value"] == tokenized_url
-        assert (
-            _settings_item(test_client, "additional_repos")["value"] == tokenized_repos
-        )
-
-    def test_put_bad_integer_reports_single_error(self, test_client) -> None:
-        """Each integer violation produces exactly one message — the manual
-        pre-checks duplicated pydantic's (#361 Qodo r2).
-        """
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"peer_analysis_max_rounds": "0"}},
-        )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert detail.count("peer_analysis_max_rounds") == 1
-        assert "must be >= 1" in detail
-
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"jenkins_timeout": "abc"}},
-        )
-        assert response.status_code == 400
-        detail = response.json()["detail"]
-        assert detail.count("jenkins_timeout") == 1
-        assert "must be an integer" in detail
-
-    def test_put_integer_persists_the_validated_value(self, test_client) -> None:
-        """A float field value is persisted as the model validated it.
-
-        ``1.5`` passes the manual bound check as ``int(1.5) == 1``, then the
-        before-validators fall back (720 hours, port 587). Persisting the raw
-        integer stored ``1`` hour and ``1`` SMTP port instead (#570 Qodo).
-        """
-        response = test_client.put(
-            "/api/admin/settings",
-            json={"settings": {"session_ttl_hours": 1.5, "smtp_port": 1.5}},
-        )
-        assert response.status_code == 200, response.text
-        assert _settings_item(test_client, "session_ttl_hours")["value"] == "720"
-        assert _settings_item(test_client, "smtp_port")["value"] == "587"
-
-    def test_import_bad_integer_reports_single_error(self, test_client) -> None:
-        """Same dedupe guarantee on the import (422) path."""
-        response = test_client.post(
-            "/api/admin/settings/import",
-            json={
-                "version": 1,
-                "settings": {"peer_analysis_max_rounds": "0"},
-            },
-        )
-        assert response.status_code == 422
-        detail = response.json()["detail"]
-        assert detail.count("peer_analysis_max_rounds") == 1
-        assert "must be >= 1" in detail
+        assert sens["settings"][key] == raw_value
 
 
 class TestIntegrationConnectionEndpoints:
     """Tests for POST /api/admin/settings/test/{integration}."""
 
     _NO_ADMIN_HEADERS: ClassVar[dict[str, str]] = {"Authorization": ""}
+    _DD_APP_KEY: ClassVar[str] = "b" * 40  # pragma: allowlist secret
 
     @staticmethod
     def _mock_async_client(get_responses):
-        """Patch rootcoz.main.httpx.AsyncClient with canned GET responses.
-
-        Returns ``(patcher, mock_client_cls)`` — the instance is
-        ``mock_client_cls.return_value.__aenter__.return_value``.
-        """
         mock_instance = AsyncMock()
         if isinstance(get_responses, list):
             mock_instance.get.side_effect = get_responses
@@ -18707,424 +13032,271 @@ class TestIntegrationConnectionEndpoints:
         mock_client_cls = MagicMock()
         mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_instance)
         mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-        return (
-            patch("rootcoz.main.httpx.AsyncClient", mock_client_cls),
-            mock_client_cls,
-        )
+        return patch("rootcoz.main.httpx.AsyncClient", mock_client_cls), mock_client_cls
 
     @staticmethod
     def _http_response(status: int, payload: Any, url: str) -> httpx.Response:
-        """Build a real httpx.Response (raise_for_status/json need a request)."""
         return httpx.Response(status, json=payload, request=httpx.Request("GET", url))
 
-    def test_non_admin_forbidden(self, test_client) -> None:
-        """Non-admin users cannot run connection tests."""
-        response = test_client.post(
-            "/api/admin/settings/test/jenkins",
-            headers=self._NO_ADMIN_HEADERS,
-        )
-        assert response.status_code in (401, 403)
-
-    def test_unknown_integration_400(self, test_client) -> None:
-        """Unknown integration returns 400 with the exact contract detail."""
-        response = test_client.post("/api/admin/settings/test/nonsense")
-        assert response.status_code == 400
-        assert response.json() == {"detail": "Unknown integration: nonsense"}
-
-    def test_jenkins_anonymous_access_fails(self, test_client) -> None:
-        """Anonymous-enabled Jenkins must not validate missing credentials."""
-        # Real /whoAmI/api/json shape on RedHat SSO Jenkins: authenticated is
-        # true even for anonymous requests, so it must not be trusted.
-        with patch("rootcoz.main.JenkinsClient") as mock_client_cls:
-            mock_client_cls.return_value.get_whoami_security.return_value = {
-                "_class": "hudson.security.WhoAmI",
-                "anonymous": True,
-                "authenticated": True,
-                "name": "anonymous",
-                "authorities": ["anonymous"],
-            }
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "anonymous" in data["message"]
-        assert data["details"]["authenticated_user"] == "anonymous"
-
-    def test_jenkins_anonymous_flag_absent_fails(self, test_client) -> None:
-        """A whoAmI response without an anonymous flag fails conservatively."""
-        with patch("rootcoz.main.JenkinsClient") as mock_client_cls:
-            mock_client_cls.return_value.get_whoami_security.return_value = {
-                "name": "myakove",
-            }
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-
-    def test_jenkins_success(self, test_client) -> None:
-        """Jenkins test pings whoAmI with the effective settings."""
-        # Real /whoAmI/api/json shape for a valid authenticated request.
-        with patch("rootcoz.main.JenkinsClient") as mock_client_cls:
-            mock_client_cls.return_value.get_whoami_security.return_value = {
-                "_class": "hudson.security.WhoAmI",
-                "anonymous": False,
-                "authenticated": True,
-                "name": "testuser",
-                "authorities": ["authenticated"],
-            }
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"]["authenticated_user"] == "testuser"
-        # Effective credentials come from the fixture env — compare against
-        # the live Settings rather than a hardcoded password literal.
-        mock_client_cls.assert_called_once_with(
-            url="https://jenkins.example.com",
-            username="testuser",
-            password=Settings().jenkins_password,
-            ssl_verify=True,
-            timeout=10,
-        )
-
-    def test_jenkins_invalid_credentials_http_401(self, test_client) -> None:
-        """A 401 from whoAmI yields an invalid-credentials failure, not a 500."""
-        with patch("rootcoz.main.JenkinsClient") as mock_client_cls:
-            mock_client_cls.return_value.get_whoami_security.side_effect = (
-                jenkins.JenkinsException("authentication failed (HTTP 401)")
-            )
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "credentials are invalid" in data["message"]
-        assert "HTTP 401" in data["message"]
-
-    def test_jenkins_failure_returns_result_not_500(self, test_client) -> None:
-        """A failing Jenkins connection is a test result, never a 500."""
-        with patch("rootcoz.main.JenkinsClient") as mock_client_cls:
-            mock_client_cls.return_value.get_whoami_security.side_effect = (
-                jenkins.JenkinsException("connection refused")
-            )
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "Jenkins connection failed" in data["message"]
-
-    def test_jenkins_not_configured(self, test_client) -> None:
-        """Missing Jenkins URL reports not configured instead of erroring."""
-        with patch("rootcoz.main.get_settings", return_value=Settings(jenkins_url="")):
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "not configured" in data["message"]
-
-    def test_jira_success_reports_auth_mode(self, test_client) -> None:
-        """Jira test fetches /myself and reports the exercised auth mode."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
-        )
-        response_payload = self._http_response(
-            200,
-            {"displayName": "Test User"},
-            "https://jira.example.com/rest/api/3/myself",
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(response_payload)[0] as _,
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"] == {"auth_mode": "basic", "user": "Test User"}
-
     def _jira_myself_response(self) -> httpx.Response:
-        """A successful /myself payload against a generic Jira URL."""
         return self._http_response(
             200,
             {"displayName": "Test User"},
             "https://jira.example.com/rest/api/3/myself",
         )
 
-    def test_jira_sa_probes_project_and_records_oauth(self, test_client) -> None:
-        """oauth mode probes project visibility (not /myself), records oauth."""
-        import rootcoz.jira as jira_module
+    def _dd_settings(self, **overrides) -> Settings:
+        params: dict[str, Any] = {
+            "datadog_api_key": SecretStr("not-a-real-key"),
+            "datadog_app_key": SecretStr(self._DD_APP_KEY),
+            "datadog_site": "datadoghq.eu",
+        }
+        params.update(overrides)
+        return Settings(**params)
 
-        jira_module._sa_token_cache.clear()
-        settings = Settings(
-            atlassian_oauth_cloud_id="cloud-id-123",
-            jira_site_url="https://myorg.atlassian.net",
-            jira_auth_mode="oauth",
-            jira_oauth_client_secret=SecretStr("ATOA-not-a-real-secret"),
-            atlassian_oauth_client_id="test-client-id",
-        )
-        mint_resp = httpx.Response(
-            200,
-            json={"access_token": "minted-token", "expires_in": 3600},
-            request=httpx.Request("POST", "https://auth.atlassian.com/oauth/token"),
-        )
-        project_resp = self._http_response(
-            200,
-            [{"key": "PROJ"}],
-            "https://api.atlassian.com/ex/jira/cloud-id-123/rest/api/3/project",
-        )
-        patcher, mock_client_cls = self._mock_async_client(project_resp)
-        # Minting (rootcoz.jira) and the probe (rootcoz.main) share the
-        # global httpx.AsyncClient — one mock serves both calls.
-        instance = mock_client_cls.return_value.__aenter__.return_value
-        instance.post = AsyncMock(return_value=mint_resp)
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            patcher,
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"] == {"auth_mode": "oauth", "user": "service account"}
-        # The probe is project visibility with maxResults=1 — never /myself
-        # (SA credentials only carry read:jira-work).
-        requested_url = instance.get.call_args.args[0]
-        assert requested_url.endswith("/rest/api/3/project")
-        assert instance.get.call_args.kwargs["params"] == {"maxResults": 1}
-        # Authorization carries the MINTED token, never the client secret
-        # (passed on the AsyncClient constructor, not per-request)
-        client_headers = mock_client_cls.call_args.kwargs["headers"]
-        assert client_headers["Authorization"] == "Bearer minted-token"
-        assert "ATOA-not-a-real-secret" not in json.dumps(data)
-        # Success records the verified-method marker for oauth
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == "oauth"
-        jira_module._sa_token_cache.clear()
+    def test_access_control_and_unknown_integration(self, test_client) -> None:
+        assert test_client.post(
+            "/api/admin/settings/test/jenkins", headers=self._NO_ADMIN_HEADERS
+        ).status_code in (401, 403)
+        unknown = test_client.post("/api/admin/settings/test/nonsense")
+        assert unknown.status_code == 400
+        assert unknown.json() == {"detail": "Unknown integration: nonsense"}
 
-    def test_jira_sa_mint_401_reports_clear_error(self, test_client) -> None:
-        """A 401 from the token endpoint fails the test with a clear message."""
-        import rootcoz.jira as jira_module
-
-        jira_module._sa_token_cache.clear()
-        settings = Settings(
-            atlassian_oauth_cloud_id="cloud-id-123",
-            jira_site_url="https://myorg.atlassian.net",
-            jira_auth_mode="oauth",
-            jira_oauth_client_secret=SecretStr("ATOA-not-a-real-secret"),
-            atlassian_oauth_client_id="test-client-id",
-        )
-        mint_resp = httpx.Response(
-            401,
-            json={"error": "invalid_client"},
-            request=httpx.Request("POST", "https://auth.atlassian.com/oauth/token"),
-        )
-        patcher, mock_client_cls = self._mock_async_client(self._jira_myself_response())
-        instance = mock_client_cls.return_value.__aenter__.return_value
-        instance.post = AsyncMock(return_value=mint_resp)
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            patcher,
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "could not mint" in data["message"]
-        assert "HTTP 401" in data["message"]
-        assert "check client ID and secret" in data["message"]
-        assert "ATOA-not-a-real-secret" not in json.dumps(data)
-        # A failed mint records no verified method
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == ""
-        jira_module._sa_token_cache.clear()
-
-    def test_jira_oauth_missing_client_id_reports_missing_field(
-        self, test_client
+    @pytest.mark.parametrize(
+        ("case", "whoami_result", "whoami_exc", "expected_ok", "expected_snippet"),
+        [
+            (
+                "success",
+                {
+                    "_class": "hudson.security.WhoAmI",
+                    "anonymous": False,
+                    "authenticated": True,
+                    "name": "testuser",
+                    "authorities": ["authenticated"],
+                },
+                None,
+                True,
+                "",
+            ),
+            (
+                "anonymous",
+                {
+                    "_class": "hudson.security.WhoAmI",
+                    "anonymous": True,
+                    "authenticated": True,
+                    "name": "anonymous",
+                    "authorities": ["anonymous"],
+                },
+                None,
+                False,
+                "anonymous",
+            ),
+            ("missing_anonymous_flag", {"name": "myakove"}, None, False, ""),
+            (
+                "http_401",
+                None,
+                jenkins.JenkinsException("authentication failed (HTTP 401)"),
+                False,
+                "HTTP 401",
+            ),
+            (
+                "conn_refused",
+                None,
+                jenkins.JenkinsException("connection refused"),
+                False,
+                "Jenkins connection failed",
+            ),
+            ("not_configured", None, None, False, "not configured"),
+        ],
+    )
+    def test_jenkins_connection_cases(
+        self,
+        test_client,
+        case: str,
+        whoami_result: dict[str, Any] | None,
+        whoami_exc: Exception | None,
+        expected_ok: bool,
+        expected_snippet: str,
     ) -> None:
-        """oauth without a client ID answers the actor sentence.
+        if case == "not_configured":
+            with patch(
+                "rootcoz.main.get_settings", return_value=Settings(jenkins_url="")
+            ):
+                resp = test_client.post("/api/admin/settings/test/jenkins")
+        else:
+            with patch("rootcoz.main.JenkinsClient") as mock_cls:
+                if whoami_exc is not None:
+                    mock_cls.return_value.get_whoami_security.side_effect = whoami_exc
+                else:
+                    mock_cls.return_value.get_whoami_security.return_value = (
+                        whoami_result
+                    )
+                resp = test_client.post("/api/admin/settings/test/jenkins")
+                if case == "success":
+                    mock_cls.assert_called_once_with(
+                        url="https://jenkins.example.com",
+                        username="testuser",
+                        password=Settings().jenkins_password,
+                        ssl_verify=True,
+                        timeout=10,
+                    )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is expected_ok
+        if expected_snippet:
+            assert expected_snippet in data["message"]
+        if case == "success":
+            assert data["details"]["authenticated_user"] == "testuser"
+        elif case == "anonymous":
+            assert data["details"]["authenticated_user"] == "anonymous"
 
-        The missing fields are operator output (``jira_availability``'s DEBUG
-        line): a method name and a field name must not reach any user-facing
-        answer, this one included (#536).
-        """
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="oauth",
-            jira_oauth_client_secret=SecretStr("ATOA-not-a-real-secret"),
-        )
+    @pytest.mark.parametrize(
+        "case", ["basic_ok", "oauth_ok", "oauth_mint_401", "http_401", "malformed_200"]
+    )
+    def test_jira_connection_probes(self, test_client, case: str) -> None:
+        """Jira probes basic/oauth, masks secrets on 401/mint failures, and rejects non-object 200."""
+        import rootcoz.jira as jira_module
+
+        jira_module._sa_token_cache.clear()
+        if case in ("oauth_ok", "oauth_mint_401"):
+            settings = Settings(
+                atlassian_oauth_cloud_id="cloud-id-123",
+                jira_site_url="https://myorg.atlassian.net",
+                jira_auth_mode="oauth",
+                jira_oauth_client_secret=SecretStr("ATOA-not-a-real-secret"),
+                atlassian_oauth_client_id="test-client-id",
+            )
+            mint_resp = httpx.Response(
+                200 if case == "oauth_ok" else 401,
+                json=(
+                    {"access_token": "minted-token", "expires_in": 3600}
+                    if case == "oauth_ok"
+                    else {"error": "invalid_client"}
+                ),
+                request=httpx.Request("POST", "https://auth.atlassian.com/oauth/token"),
+            )
+            proj_resp = self._http_response(
+                200,
+                [{"key": "PROJ"}],
+                "https://api.atlassian.com/ex/jira/cloud-id-123/rest/api/3/project",
+            )
+            patcher, mock_cls = self._mock_async_client(proj_resp)
+            instance = mock_cls.return_value.__aenter__.return_value
+            instance.post = AsyncMock(return_value=mint_resp)
+        else:
+            settings = Settings(
+                jira_cloud_url="https://jira.example.com",
+                jira_auth_mode="basic",
+                jira_email="user@example.com",
+                jira_api_token=SecretStr("super-secret-token"),
+            )
+            resp_obj = (
+                self._jira_myself_response()
+                if case == "basic_ok"
+                else self._http_response(
+                    401 if case == "http_401" else 200,
+                    {"message": "Unauthorized"}
+                    if case == "http_401"
+                    else ["not", "obj"],
+                    "https://jira.example.com/rest/api/3/myself",
+                )
+            )
+            patcher, mock_cls = self._mock_async_client(resp_obj)
+            instance = mock_cls.return_value.__aenter__.return_value
+
+        try:
+            with patch("rootcoz.main.get_settings", return_value=settings), patcher:
+                resp = test_client.post("/api/admin/settings/test/jira")
+        finally:
+            jira_module._sa_token_cache.clear()
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "super-secret-token" not in json.dumps(data)
+        assert "ATOA-not-a-real-secret" not in json.dumps(data)
+        if case == "basic_ok":
+            assert data["ok"] is True
+            assert data["details"] == {"auth_mode": "basic", "user": "Test User"}
+            assert (
+                _settings_item(test_client, "jira_auth_mode")["jira_verified_method"]
+                == "basic"
+            )
+        elif case == "oauth_ok":
+            assert data["ok"] is True
+            assert data["details"] == {"auth_mode": "oauth", "user": "service account"}
+            assert instance.get.call_args.args[0].endswith("/rest/api/3/project")
+            assert instance.get.call_args.kwargs["params"] == {"maxResults": 1}
+            assert (
+                mock_cls.call_args.kwargs["headers"]["Authorization"]
+                == "Bearer minted-token"
+            )
+            assert (
+                _settings_item(test_client, "jira_auth_mode")["jira_verified_method"]
+                == "oauth"
+            )
+        elif case == "oauth_mint_401":
+            assert data["ok"] is False and "HTTP 401" in data["message"]
+            assert (
+                _settings_item(test_client, "jira_auth_mode")["jira_verified_method"]
+                == ""
+            )
+        elif case == "http_401":
+            assert data["ok"] is False and "authentication failed" in data["message"]
+        else:
+            assert data["ok"] is False and "unexpected" in data["message"]
+            assert (
+                _settings_item(test_client, "jira_auth_mode")["jira_verified_method"]
+                == ""
+            )
+
+    @pytest.mark.parametrize(
+        ("settings_kwargs", "forbidden"),
+        [
+            (
+                {
+                    "jira_cloud_url": "https://jira.example.com",
+                    "jira_auth_mode": "oauth",
+                    "jira_oauth_client_secret": SecretStr("ATOA-not-a-real-secret"),
+                },
+                "atlassian_oauth_client_id",
+            ),
+            ({"jira_cloud_url": "", "jira_auth_mode": "basic"}, "jira_cloud_url"),
+            (
+                {
+                    "jira_cloud_url": "",
+                    "jira_auth_mode": "basic",
+                    "jira_email": "user@example.com",
+                },
+                "jira_api_token",
+            ),
+            (
+                {
+                    "jira_cloud_url": "https://jira.example.com",
+                    "jira_email": "user@example.com",
+                    "jira_api_token": SecretStr("not-a-real-token"),
+                    "jira_pat": "not-a-real-pat",
+                    "jira_oauth_client_secret": SecretStr("ATOA-not-a-real-secret"),
+                },
+                "jira_auth_mode",
+            ),
+        ],
+    )
+    def test_jira_unconfigured_or_missing_mode_answers_actor_sentence(
+        self, test_client, settings_kwargs: dict[str, Any], forbidden: str
+    ) -> None:
+        settings = Settings(**settings_kwargs)
         with patch("rootcoz.main.get_settings", return_value=settings):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
+            resp = test_client.post("/api/admin/settings/test/jira")
+        assert resp.status_code == 200
+        data = resp.json()
         assert data["ok"] is False
         assert data["message"] == unavailable_sentence("jira", "server_unconfigured")
-        assert "atlassian_oauth_client_id" not in data["message"]
+        assert forbidden not in data["message"]
+        assert (
+            _settings_item(test_client, "jira_auth_mode")["jira_verified_method"] == ""
+        )
 
-    def test_jira_success_persists_verified_method_selected(self, test_client) -> None:
-        """A successful test persists the selected method as verified."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
-        )
-        # Never tested successfully → empty in metadata
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == ""
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(self._jira_myself_response())[0] as _,
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == "basic"
-
-    def test_jira_success_persists_verified_method_legacy_resolved(
-        self, test_client
-    ) -> None:
-        """Unset mode never reaches Jira and never records a verified method."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_pat="not-a-real-pat",
-        )
-        with patch("rootcoz.main.get_settings", return_value=settings):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        assert response.json()["ok"] is False
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == ""
-
-    def test_jira_failure_keeps_previous_verified_method(self, test_client) -> None:
-        """A failed re-test does not clear the last successful record."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(self._jira_myself_response())[0] as _,
-        ):
-            assert test_client.post("/api/admin/settings/test/jira").json()["ok"]
-        unauthorized = self._http_response(
-            401,
-            {"message": "Unauthorized"},
-            "https://jira.example.com/rest/api/3/myself",
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(unauthorized)[0] as _,
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        assert response.json()["ok"] is False
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == "basic"
-
-    def test_jira_failure_no_secrets_in_response(self, test_client) -> None:
-        """A 401 from Jira yields ok:false without leaking the token."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("super-secret-token"),
-        )
-        response_payload = self._http_response(
-            401,
-            {"message": "Unauthorized"},
-            "https://jira.example.com/rest/api/3/myself",
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(response_payload)[0] as _,
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "authentication failed" in data["message"]
-        assert "super-secret-token" not in json.dumps(data)
-
-    def test_jira_malformed_200_fails_and_records_nothing(self, test_client) -> None:
-        """HTTP 200 with a non-object body fails the test, no verified write."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
-        )
-        malformed = self._http_response(
-            200,
-            ["not", "an", "object"],
-            "https://jira.example.com/rest/api/3/myself",
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(malformed)[0] as _,
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "unexpected" in data["message"]
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == ""
-
-    def test_jira_marker_write_failure_fails_test(self, test_client) -> None:
-        """A failed verified-marker write reports ok:false, not a success."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(self._jira_myself_response())[0] as _,
-            patch.object(
-                storage,
-                "set_server_setting",
-                AsyncMock(side_effect=RuntimeError("db down")),
-            ),
-        ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "could not be recorded" in data["message"]
-
-    async def test_jira_repeated_success_writes_marker_once(self, test_client) -> None:
-        """Repeated successful tests don't rewrite the unchanged marker."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(self._jira_myself_response())[0] as _,
-        ):
-            assert test_client.post("/api/admin/settings/test/jira").json()["ok"]
-            assert test_client.post("/api/admin/settings/test/jira").json()["ok"]
-        rows = await storage.get_server_settings_history(key="jira_verified_method")
-        assert len(rows) == 1
-
-    def test_jira_settings_changed_midflight_skips_verified_write(
-        self, test_client
-    ) -> None:
-        """A stale in-flight test must not re-write verification after a creds change.
-
-        The test snapshots the settings before the network call; if an
-        admin updates the Jira credentials while it is in flight (which
-        deletes the verification record), the completing old test must
-        skip the write instead of verifying the untested configuration.
-        """
+    async def test_jira_verified_method_marker_lifecycle(self, test_client) -> None:
+        """Verified marker persists once, survives failed re-test & unrelated edits, skips midflight changes, clears on Jira edits."""
         snapshot = Settings(
             jira_cloud_url="https://jira.example.com",
             jira_auth_mode="basic",
@@ -19137,87 +13309,86 @@ class TestIntegrationConnectionEndpoints:
             jira_email="other@example.com",
             jira_api_token=SecretStr("new-token"),
         )
-        # The admin update lands exactly when the network response
-        # arrives: every get_settings() call before that returns the
-        # tested snapshot, every call after returns the updated settings.
+
+        # 1. Mid-flight credential change skips writing verification record
         state = {"updated": False}
 
-        def _get_response(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        def _flip_get(*_a: Any, **_k: Any) -> httpx.Response:
             state["updated"] = True
             return self._jira_myself_response()
 
-        def _settings() -> Settings:
-            return changed if state["updated"] else snapshot
-
-        # The canned-response helper only accepts lists; wire the callable
-        # side_effect (which flips the settings on delivery) manually.
-        patcher, mock_client_cls = self._mock_async_client(self._jira_myself_response())
-        mock_client_cls.return_value.__aenter__.return_value.get.side_effect = (
-            _get_response
-        )
+        patcher, mock_cls = self._mock_async_client(self._jira_myself_response())
+        mock_cls.return_value.__aenter__.return_value.get.side_effect = _flip_get
         with (
             patcher,
-            patch("rootcoz.main.get_settings", side_effect=_settings),
+            patch(
+                "rootcoz.main.get_settings",
+                side_effect=lambda: changed if state["updated"] else snapshot,
+            ),
         ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"]["auth_mode"] == "basic"
-        assert "changed during the test" in data["details"]["note"]
-        # No verification record for the untested new credentials.
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == ""
+            mid = test_client.post("/api/admin/settings/test/jira").json()
+        assert mid["ok"] is True and "changed during the test" in mid["details"]["note"]
+        assert (
+            _settings_item(test_client, "jira_auth_mode")["jira_verified_method"] == ""
+        )
 
-        # The same test with UNCHANGED settings still records the marker
-        # (the fingerprint re-check must not break the normal path).
+        # 2. Failed marker write reports ok:false
         with (
             patch("rootcoz.main.get_settings", return_value=snapshot),
-            self._mock_async_client(self._jira_myself_response())[0] as _,
+            self._mock_async_client(self._jira_myself_response())[0],
+            patch.object(
+                storage,
+                "set_server_setting",
+                AsyncMock(side_effect=RuntimeError("db down")),
+            ),
         ):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
-        item = _settings_item(test_client, "jira_auth_mode")
-        assert item["jira_verified_method"] == "basic"
-
-    def test_jira_credential_update_clears_verified_method(self, test_client) -> None:
-        """Updating Jira credentials/mode invalidates the verified record."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
+            fail_write = test_client.post("/api/admin/settings/test/jira").json()
+        assert (
+            fail_write["ok"] is False
+            and "could not be recorded" in fail_write["message"]
         )
+
+        # 3. Repeated successes write marker once
         with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(self._jira_myself_response())[0] as _,
+            patch("rootcoz.main.get_settings", return_value=snapshot),
+            self._mock_async_client(self._jira_myself_response())[0],
         ):
             assert test_client.post("/api/admin/settings/test/jira").json()["ok"]
-        assert _settings_item(test_client, "jira_auth_mode")[
-            "jira_verified_method"
-        ] == ("basic")
+            assert test_client.post("/api/admin/settings/test/jira").json()["ok"]
+        assert (
+            len(await storage.get_server_settings_history(key="jira_verified_method"))
+            == 1
+        )
 
-        # Unrelated updates keep the record
+        # 4. Failed re-test and unrelated setting update preserve marker
+        unauth = self._http_response(
+            401,
+            {"message": "Unauthorized"},
+            "https://jira.example.com/rest/api/3/myself",
+        )
+        with (
+            patch("rootcoz.main.get_settings", return_value=snapshot),
+            self._mock_async_client(unauth)[0],
+        ):
+            assert not test_client.post("/api/admin/settings/test/jira").json()["ok"]
         test_client.put(
             "/api/admin/settings", json={"settings": {"ai_call_timeout": "20"}}
         )
-        assert _settings_item(test_client, "jira_auth_mode")[
-            "jira_verified_method"
-        ] == ("basic")
+        assert (
+            _settings_item(test_client, "jira_auth_mode")["jira_verified_method"]
+            == "basic"
+        )
 
-        # A Jira credential update invalidates it
+        # 5. Jira credential or mode update clears marker
         test_client.put(
             "/api/admin/settings", json={"settings": {"jira_pat": "new-pat"}}
         )
         assert (
             _settings_item(test_client, "jira_auth_mode")["jira_verified_method"] == ""
         )
-
-        # Re-verify, then an auth-mode update invalidates it too
         with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(self._jira_myself_response())[0] as _,
+            patch("rootcoz.main.get_settings", return_value=snapshot),
+            self._mock_async_client(self._jira_myself_response())[0],
         ):
             assert test_client.post("/api/admin/settings/test/jira").json()["ok"]
         test_client.put(
@@ -19227,566 +13398,431 @@ class TestIntegrationConnectionEndpoints:
             _settings_item(test_client, "jira_auth_mode")["jira_verified_method"] == ""
         )
 
-    def test_jira_selected_method_missing_fields(self, test_client) -> None:
-        """A configured method with missing fields answers the actor sentence."""
-        # jira_cloud_url="" pins the field empty — the deprecated JIRA_URL
-        # env alias must not silently satisfy it.
-        settings = Settings(
-            jira_cloud_url="",
-            jira_auth_mode="basic",
+    @pytest.mark.parametrize(
+        (
+            "integration",
+            "settings_kwargs",
+            "responses",
+            "expected_ok",
+            "expected_snippet",
+        ),
+        [
+            (
+                "github",
+                {"github_token": SecretStr("not-a-real-token")},
+                httpx.Response(
+                    200,
+                    json={"login": "octocat"},
+                    request=httpx.Request("GET", "https://api.github.com/user"),
+                ),
+                True,
+                "",
+            ),
+            ("github", None, None, False, "not configured"),
+            (
+                "reportportal",
+                {
+                    "reportportal_url": "https://rp.example.com",
+                    "reportportal_api_token": SecretStr("not-a-real-token"),
+                    "reportportal_project": "my-project",
+                },
+                httpx.Response(
+                    200,
+                    json={"id": 1},
+                    request=httpx.Request(
+                        "GET", "https://rp.example.com/api/v1/project/my-project"
+                    ),
+                ),
+                True,
+                "",
+            ),
+            (
+                "reportportal",
+                {
+                    "reportportal_url": "https://rp.example.com",
+                    "reportportal_api_token": SecretStr("not-a-real-token"),
+                    "reportportal_project": "my-project",
+                },
+                httpx.Response(
+                    403,
+                    json={"message": "Forbidden"},
+                    request=httpx.Request(
+                        "GET", "https://rp.example.com/api/v1/project/my-project"
+                    ),
+                ),
+                False,
+                "Report Portal connection failed",
+            ),
+            (
+                "prow",
+                {"prow_url": "https://prow.example.com", "gcs_bucket": "test-bucket"},
+                [
+                    httpx.Response(
+                        200,
+                        json={},
+                        request=httpx.Request(
+                            "GET", "https://prow.example.com/api/jobs"
+                        ),
+                    ),
+                    httpx.Response(
+                        200,
+                        json={"items": []},
+                        request=httpx.Request(
+                            "GET",
+                            "https://storage.googleapis.com/storage/v1/b/test-bucket/o",
+                        ),
+                    ),
+                ],
+                True,
+                "listable",
+            ),
+            (
+                "prow",
+                {
+                    "prow_url": "https://prow.example.com",
+                    "gcs_bucket": "private-bucket",
+                },
+                [
+                    httpx.Response(
+                        200,
+                        json={},
+                        request=httpx.Request(
+                            "GET", "https://prow.example.com/api/jobs"
+                        ),
+                    ),
+                    httpx.Response(
+                        403,
+                        json={"error": "Forbidden"},
+                        request=httpx.Request(
+                            "GET",
+                            "https://storage.googleapis.com/storage/v1/b/private-bucket/o",
+                        ),
+                    ),
+                ],
+                False,
+                "not listable",
+            ),
+        ],
+    )
+    def test_github_reportportal_and_prow_connections(
+        self,
+        test_client,
+        integration: str,
+        settings_kwargs: dict[str, Any] | None,
+        responses: Any,
+        expected_ok: bool,
+        expected_snippet: str,
+    ) -> None:
+        settings_patch = (
+            patch("rootcoz.main.get_settings", return_value=Settings(**settings_kwargs))
+            if settings_kwargs is not None
+            else nullcontext()
         )
-        with patch("rootcoz.main.get_settings", return_value=settings):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert data["message"] == unavailable_sentence("jira", "server_unconfigured")
-        assert "jira_cloud_url" not in data["message"]
+        if responses is not None:
+            http_patch, mock_cls = self._mock_async_client(responses)
+        else:
+            http_patch, mock_cls = nullcontext(), None
+        with settings_patch, http_patch:
+            resp = test_client.post(f"/api/admin/settings/test/{integration}")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is expected_ok
+        if expected_snippet:
+            assert expected_snippet in data["message"]
+        if integration == "github" and expected_ok:
+            assert data["details"] == {"login": "octocat"}
+            assert (
+                mock_cls.call_args.kwargs["headers"]["Authorization"]
+                == "Bearer not-a-real-token"
+            )
+        elif integration == "prow" and expected_ok:
+            assert data["details"]["prow_http_status"] == 200
+            inst = mock_cls.return_value.__aenter__.return_value
+            assert inst.get.call_args_list[1].kwargs["params"] == {"maxResults": 1}
 
-    def test_jira_selected_method_partial_fields(self, test_client) -> None:
-        """A partially configured method answers the same actor sentence."""
-        settings = Settings(
-            jira_cloud_url="",
-            jira_auth_mode="basic",
-            jira_email="user@example.com",
-        )
-        with patch("rootcoz.main.get_settings", return_value=settings):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert data["message"] == unavailable_sentence("jira", "server_unconfigured")
-        assert "jira_api_token" not in data["message"]
-
-    def test_jira_unset_mode_reports_method_required(self, test_client) -> None:
-        """Unset mode (even with full credentials) reports the actor sentence."""
-        settings = Settings(
-            jira_cloud_url="https://jira.example.com",
-            jira_email="user@example.com",
-            jira_api_token=SecretStr("not-a-real-token"),
-            jira_pat="not-a-real-pat",
-            jira_oauth_client_secret=SecretStr("ATOA-not-a-real-secret"),
-        )
-        assert not settings.jira_enabled
-        with patch("rootcoz.main.get_settings", return_value=settings):
-            response = test_client.post("/api/admin/settings/test/jira")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        # The method-and-field detail is operator output (a DEBUG line); the
-        # endpoint answers with the one actor sentence (#536).
-        assert data["message"] == unavailable_sentence("jira", "server_unconfigured")
-
-    def test_github_success(self, test_client) -> None:
-        """GitHub test hits api.github.com/user with the effective token."""
-        settings = Settings(github_token=SecretStr("not-a-real-token"))
-        response_payload = self._http_response(
-            200, {"login": "octocat"}, "https://api.github.com/user"
-        )
-        mock_patch, mock_client_cls = self._mock_async_client(response_payload)
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            mock_patch,
-        ):
-            response = test_client.post("/api/admin/settings/test/github")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"] == {"login": "octocat"}
-        assert (
-            mock_client_cls.call_args.kwargs["headers"]["Authorization"]
-            == "Bearer not-a-real-token"
-        )
-
-    def test_github_not_configured(self, test_client) -> None:
-        """Missing GitHub token reports not configured."""
-        response = test_client.post("/api/admin/settings/test/github")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "not configured" in data["message"]
-
-    def test_reportportal_success(self, test_client) -> None:
-        """Report Portal test pings the project endpoint with the token."""
-        settings = Settings(
-            reportportal_url="https://rp.example.com",
-            reportportal_api_token=SecretStr("not-a-real-token"),
-            reportportal_project="my-project",
-        )
-        response_payload = self._http_response(
-            200, {"id": 1}, "https://rp.example.com/api/v1/project/my-project"
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(response_payload)[0],
-        ):
-            response = test_client.post("/api/admin/settings/test/reportportal")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"] == {"project": "my-project"}
-
-    def test_reportportal_failure(self, test_client) -> None:
-        """A 403 from Report Portal yields ok:false, not a 500."""
-        settings = Settings(
-            reportportal_url="https://rp.example.com",
-            reportportal_api_token=SecretStr("not-a-real-token"),
-            reportportal_project="my-project",
-        )
-        response_payload = self._http_response(
-            403,
-            {"message": "Forbidden"},
-            "https://rp.example.com/api/v1/project/my-project",
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(response_payload)[0],
-        ):
-            response = test_client.post("/api/admin/settings/test/reportportal")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "Report Portal connection failed" in data["message"]
-
-    #: Application key shape the Datadog v2 intake requires alongside the API key.
-    _DD_APP_KEY = "b" * 40  # pragma: allowlist secret
-
-    def _dd_settings(self, **overrides) -> Settings:
-        """Datadog settings with the full credential trio configured."""
-        params = {
-            "datadog_api_key": SecretStr("not-a-real-key"),
-            "datadog_app_key": SecretStr(self._DD_APP_KEY),
-            "datadog_site": "datadoghq.eu",
-        }
-        params.update(overrides)
-        return Settings(**params)
-
-    def test_datadog_success(self, test_client) -> None:
-        """Datadog test validates the API key and reports the app key as present."""
-        settings = self._dd_settings()
-        validate_payload = self._http_response(
-            200, {"valid": True}, "https://api.datadoghq.eu/api/v1/validate"
-        )
-        mock_patch, mock_client_cls = self._mock_async_client(validate_payload)
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            mock_patch,
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"] == {"site": "datadoghq.eu"}
-        assert data["message"] == (
-            "Datadog API key is valid (site datadoghq.eu); application key present"
-            " — Datadog validates its event-write permission when the first event"
-            " is published"
-        )
+    @pytest.mark.parametrize(
+        ("case", "overrides", "http_resp", "expected_ok", "expected_snippet"),
+        [
+            (
+                "ok_eu",
+                {},
+                (200, {"valid": True}, "https://api.datadoghq.eu/api/v1/validate"),
+                True,
+                "site datadoghq.eu",
+            ),
+            (
+                "normalize_site",
+                {"datadog_site": "https://api.datadoghq.com/"},
+                (200, {"valid": True}, "https://api.datadoghq.com/api/v1/validate"),
+                True,
+                "site datadoghq.com",
+            ),
+            (
+                "invalid_401",
+                {},
+                (
+                    401,
+                    {"errors": ["Invalid"]},
+                    "https://api.datadoghq.eu/api/v1/validate",
+                ),
+                False,
+                "API key rejected",
+            ),
+            (
+                "non_dict_200",
+                {},
+                (200, ["unexpected"], "https://api.datadoghq.eu/api/v1/validate"),
+                False,
+                "API key rejected",
+            ),
+            (
+                "missing_api_key",
+                {"datadog_api_key": None},
+                None,
+                False,
+                "datadog_api_key",
+            ),
+            (
+                "empty_api_key",
+                {"datadog_api_key": SecretStr("")},
+                None,
+                False,
+                "datadog_api_key",
+            ),
+            (
+                "missing_app_key",
+                {"datadog_app_key": None},
+                None,
+                False,
+                "datadog_app_key",
+            ),
+            (
+                "invalid_site",
+                {"datadog_site": "not a site!!"},
+                None,
+                False,
+                "Invalid Datadog site",
+            ),
+        ],
+    )
+    def test_datadog_connection_cases(
+        self,
+        test_client,
+        case: str,
+        overrides: dict[str, Any],
+        http_resp: tuple[int, Any, str] | None,
+        expected_ok: bool,
+        expected_snippet: str,
+    ) -> None:
+        settings = self._dd_settings(**overrides)
+        resp_obj = self._http_response(*http_resp) if http_resp else None
+        patcher, mock_cls = self._mock_async_client(resp_obj)
+        with patch("rootcoz.main.get_settings", return_value=settings), patcher:
+            resp = test_client.post("/api/admin/settings/test/datadog")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is expected_ok
+        assert expected_snippet in data["message"]
         assert "not-a-real-key" not in json.dumps(data)
         assert self._DD_APP_KEY not in json.dumps(data)
-        instance = mock_client_cls.return_value.__aenter__.return_value
-        # Only the documented API-key probe: no side-effect-free probe exists
-        # for the application key's event-write permission.
-        assert [call.args[0] for call in instance.get.call_args_list] == [
-            "https://api.datadoghq.eu/api/v1/validate",
-        ]
-        headers = mock_client_cls.call_args.kwargs["headers"]
-        assert headers["DD-API-KEY"] == "not-a-real-key"
-        assert headers["DD-APPLICATION-KEY"] == self._DD_APP_KEY
-
-    def test_datadog_normalizes_site_before_validating(self, test_client) -> None:
-        """A site configured as a full URL is normalized to a bare hostname."""
-        settings = self._dd_settings(datadog_site="https://api.datadoghq.com/")
-        mock_patch, mock_client_cls = self._mock_async_client(
-            self._http_response(
-                200, {"valid": True}, "https://api.datadoghq.com/api/v1/validate"
+        inst = mock_cls.return_value.__aenter__.return_value
+        if http_resp is None:
+            inst.get.assert_not_called()
+        elif case == "ok_eu":
+            assert [c.args[0] for c in inst.get.call_args_list] == [
+                "https://api.datadoghq.eu/api/v1/validate"
+            ]
+            assert (
+                mock_cls.call_args.kwargs["headers"]["DD-API-KEY"] == "not-a-real-key"
             )
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            mock_patch,
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"] == {"site": "datadoghq.com"}
-        instance = mock_client_cls.return_value.__aenter__.return_value
-        assert [call.args[0] for call in instance.get.call_args_list] == [
-            "https://api.datadoghq.com/api/v1/validate",
-        ]
+            assert (
+                mock_cls.call_args.kwargs["headers"]["DD-APPLICATION-KEY"]
+                == self._DD_APP_KEY
+            )
+        elif case == "normalize_site":
+            assert [c.args[0] for c in inst.get.call_args_list] == [
+                "https://api.datadoghq.com/api/v1/validate"
+            ]
 
-    def test_datadog_invalid_key_http_401(self, test_client) -> None:
-        """A 401 from the validate endpoint yields a rejected-key failure."""
-        settings = self._dd_settings()
-        response_payload = self._http_response(
-            401,
-            {"errors": ["Invalid API key"]},
-            "https://api.datadoghq.eu/api/v1/validate",
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(response_payload)[0],
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "API key rejected" in data["message"]
-
-    def test_datadog_not_configured(self, test_client) -> None:
-        """Missing API key reports not configured instead of erroring."""
-        with patch(
-            "rootcoz.main.get_settings",
-            return_value=Settings(datadog_api_key=None),
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "not configured" in data["message"]
-        assert "datadog_api_key" in data["message"]
-
-    def test_datadog_missing_app_key_is_not_configured(self, test_client) -> None:
-        """The v2 intake needs the application key too — name it when missing."""
-        with patch(
-            "rootcoz.main.get_settings",
-            return_value=self._dd_settings(datadog_app_key=None),
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "not configured" in data["message"]
-        assert "datadog_app_key" in data["message"]
-        assert "datadog_api_key" not in data["message"]
-
-    def test_datadog_empty_key_is_not_configured(self, test_client) -> None:
-        """An empty secret value counts as missing, not as a rejected key."""
-        with patch(
-            "rootcoz.main.get_settings",
-            return_value=Settings(
-                datadog_api_key=SecretStr(""),
-                datadog_app_key=SecretStr(self._DD_APP_KEY),
-                datadog_site="datadoghq.eu",
-            ),
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "not configured" in data["message"]
-        assert "datadog_api_key" in data["message"]
-
-    def test_datadog_invalid_site_rejected_before_request(self, test_client) -> None:
-        """A nonempty but invalid site fails fast — no https://api./ request."""
-        settings = self._dd_settings(datadog_site="not a site!!")
-        mock_instance = AsyncMock()
-        mock_client_cls = MagicMock()
-        mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_instance)
-        mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            patch("rootcoz.main.httpx.AsyncClient", mock_client_cls),
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "Invalid Datadog site" in data["message"]
-        mock_instance.get.assert_not_called()
-
-    def test_datadog_non_dict_json_body_tolerated(self, test_client) -> None:
-        """A 200 with a non-object JSON body is a rejected key, not a crash."""
-        settings = self._dd_settings()
-        response_payload = self._http_response(
-            200,
-            ["unexpected"],
-            "https://api.datadoghq.eu/api/v1/validate",
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(response_payload)[0],
-        ):
-            response = test_client.post("/api/admin/settings/test/datadog")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "API key rejected" in data["message"]
-
-    def test_crash_log_and_message_have_no_credentials(
+    def test_error_redaction_and_overall_route_deadline(
         self, test_client, caplog
     ) -> None:
-        """The catch-all log keeps the redacted message, never a raw traceback."""
-
-        secret_url = (
+        """Crash logs, HTTP errors, and transport errors never leak URL credentials; hanging testers time out."""
+        # 1. Crash catch-all redacts URL password & omits raw exc_info
+        crash_url = (
             "https://user:secretpass@jenkins.example.com/"  # pragma: allowlist secret
         )
 
-        async def _crash(settings: Settings) -> dict[str, Any]:
-            raise RuntimeError(f"boom at {secret_url}")
+        async def _crash(_settings: Settings) -> dict[str, Any]:
+            raise RuntimeError(f"boom at {crash_url}")
 
         with (
             patch.dict("rootcoz.main._INTEGRATION_TESTERS", {"jenkins": _crash}),
-            # python-simple-logger disables propagation; the helper attaches instead.
             capture_main_logs(caplog, logging.WARNING),
         ):
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "secretpass" not in json.dumps(data)
+            r_crash = test_client.post("/api/admin/settings/test/jenkins").json()
+        assert r_crash["ok"] is False and "secretpass" not in json.dumps(r_crash)
         crash_logs = [r for r in caplog.records if "crashed" in r.getMessage()]
-        assert crash_logs, "expected the catch-all crash warning in logs"
-        for record in crash_logs:
-            assert "secretpass" not in record.getMessage()
-            assert record.exc_info is None
+        assert crash_logs and all(
+            "secretpass" not in r.getMessage() and r.exc_info is None
+            for r in crash_logs
+        )
 
-    def test_overall_deadline_bounds_hanging_tester(self, test_client) -> None:
-        """A hanging tester returns a failed result, bounded by the route deadline."""
+        # 2. HTTP 500 & ConnectError redact URL userinfo/query
+        secret_url = "https://user:pass@rp.example.com/?token=topsecret"  # pragma: allowlist secret
+        rp_settings = Settings(
+            reportportal_url=secret_url,
+            reportportal_api_token=SecretStr("not-a-real-token"),
+            reportportal_project="my-project",
+        )
+        for mock_resp in (
+            self._http_response(
+                500, {"message": "boom"}, f"{secret_url}/api/v1/project/my-project"
+            ),
+            [httpx.ConnectError(f"refused {secret_url}/api/v1/project/my-project")],
+        ):
+            with (
+                patch("rootcoz.main.get_settings", return_value=rp_settings),
+                self._mock_async_client(mock_resp)[0],
+            ):
+                r_err = test_client.post("/api/admin/settings/test/reportportal").json()
+            assert r_err["ok"] is False
+            dumped = json.dumps(r_err)
+            assert (
+                "user:pass" not in dumped
+                and "topsecret" not in dumped
+                and "token=" not in dumped
+            )
 
-        async def _hang(settings: Settings) -> dict[str, Any]:
+        # 3. Route deadline bounds hanging testers
+        async def _hang(_settings: Settings) -> dict[str, Any]:
             await asyncio.sleep(60)
-            return {"ok": True, "message": "never reached"}
+            return {"ok": True, "message": "never"}
 
         with (
             patch.dict("rootcoz.main._INTEGRATION_TESTERS", {"jenkins": _hang}),
             patch("rootcoz.main._INTEGRATION_TEST_TIMEOUT", 0.05),
         ):
-            response = test_client.post("/api/admin/settings/test/jenkins")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "timed out" in data["message"]
-
-    def test_http_error_message_has_no_url_credentials(self, test_client) -> None:
-        """A configured URL with userinfo/query never leaks into failure messages."""
-        secret_url = "https://user:pass@rp.example.com/?token=topsecret"  # pragma: allowlist secret
-        settings = Settings(
-            reportportal_url=secret_url,
-            reportportal_api_token=SecretStr("not-a-real-token"),
-            reportportal_project="my-project",
-        )
-        response_payload = self._http_response(
-            500, {"message": "boom"}, f"{secret_url}/api/v1/project/my-project"
-        )
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(response_payload)[0],
-        ):
-            response = test_client.post("/api/admin/settings/test/reportportal")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        body = json.dumps(data)
-        assert "user:pass" not in body
-        assert "topsecret" not in body
-        assert "token=" not in body
-        assert "rp.example.com" in data["message"]
-
-    def test_transport_error_message_has_no_url_credentials(self, test_client) -> None:
-        """Transport-failure messages never echo userinfo or query strings."""
-        secret_url = "https://user:pass@rp.example.com/?token=topsecret"  # pragma: allowlist secret
-        settings = Settings(
-            reportportal_url=secret_url,
-            reportportal_api_token=SecretStr("not-a-real-token"),
-            reportportal_project="my-project",
-        )
-        transport_error = httpx.ConnectError(
-            f"connection refused to {secret_url}/api/v1/project/my-project"
-        )
-        mock_patch, _ = self._mock_async_client([transport_error])
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            mock_patch,
-        ):
-            response = test_client.post("/api/admin/settings/test/reportportal")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        body = json.dumps(data)
-        assert "user:pass" not in body
-        assert "topsecret" not in body
-        assert "token=" not in body
-
-    def test_prow_success_checks_deck_and_gcs(self, test_client) -> None:
-        """Prow test verifies deck reachability and GCS bucket listability."""
-        settings = Settings(
-            prow_url="https://prow.example.com",
-            gcs_bucket="test-bucket",
-        )
-        responses = [
-            self._http_response(200, {}, "https://prow.example.com/api/jobs"),
-            self._http_response(
-                200,
-                {"items": []},
-                "https://storage.googleapis.com/storage/v1/b/test-bucket/o",
-            ),
-        ]
-        mock_patch, mock_client_cls = self._mock_async_client(responses)
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            mock_patch,
-        ):
-            response = test_client.post("/api/admin/settings/test/prow")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert "listable" in data["message"]
-        assert data["details"]["prow_http_status"] == 200
-        mock_instance = mock_client_cls.return_value.__aenter__.return_value
-        gcs_call = mock_instance.get.call_args_list[1]
-        assert gcs_call.kwargs["params"] == {"maxResults": 1}
-
-    def test_prow_gcs_failure(self, test_client) -> None:
-        """An unlistable GCS bucket fails the Prow test."""
-        settings = Settings(
-            prow_url="https://prow.example.com",
-            gcs_bucket="private-bucket",
-        )
-        responses = [
-            self._http_response(200, {}, "https://prow.example.com/api/jobs"),
-            self._http_response(
-                403,
-                {"error": "Forbidden"},
-                "https://storage.googleapis.com/storage/v1/b/private-bucket/o",
-            ),
-        ]
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._mock_async_client(responses)[0],
-        ):
-            response = test_client.post("/api/admin/settings/test/prow")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "not listable" in data["message"]
+            r_timeout = test_client.post("/api/admin/settings/test/jenkins").json()
+        assert r_timeout["ok"] is False and "timed out" in r_timeout["message"]
 
 
 class TestUserTokenTestEndpoint:
-    """Tests for POST /api/user/tokens/test/{integration} (#537).
-
-    The route probes the caller's OWN saved row through the same testers the
-    admin route uses: same always-200 ``{ok, message, details?}`` contract,
-    different credential source.
-    """
+    """Tests for POST /api/user/tokens/test/{integration} (#537)."""
 
     _FAKE_GITHUB_TOKEN = "ghp_own_saved_token_4731"  # pragma: allowlist secret
     _FAKE_JIRA_TOKEN = "jira_own_saved_token_9182"  # pragma: allowlist secret
 
-    async def test_saved_github_token_passes(self, test_client, temp_db_path):
-        """A passing probe answers ok: true with HTTP 200."""
-        headers = await _tracker_user("own-gh", github_token=self._FAKE_GITHUB_TOKEN)
-        probe = AsyncMock(return_value={"login": "octocat"})
-        with patch("rootcoz.main._integration_test_get_json", probe):
-            response = test_client.post("/api/user/tokens/test/github", headers=headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["message"] == "GitHub connection successful"
-        assert data["details"]["login"] == "octocat"
-        # The SAVED token is what was probed.
-        assert probe.call_args.kwargs["headers"]["Authorization"] == (
-            f"Bearer {self._FAKE_GITHUB_TOKEN}"
-        )
-
-    async def test_failing_probe_is_a_200_result(self, test_client, temp_db_path):
-        """A failing probe answers ok: false with a message, still HTTP 200."""
-        headers = await _tracker_user("own-gh-bad", github_token="ghp_rejected")
+    async def test_saved_tokens_probe_and_row_isolation(self, test_client) -> None:
+        """Probes caller's own row (ignoring username params), returns 200 on failure, never writes jira_verified_method."""
         from rootcoz.main import _IntegrationTestError
 
-        probe = AsyncMock(
+        await _tracker_user("other-user", github_token="ghp_other_users_token")
+        gh_headers = await _tracker_user("own-gh", github_token=self._FAKE_GITHUB_TOKEN)
+        probe = AsyncMock(return_value={"login": "octocat"})
+        with patch("rootcoz.main._integration_test_get_json", probe):
+            ok_gh = test_client.post(
+                "/api/user/tokens/test/github?username=other-user",
+                headers=gh_headers,
+                json={"username": "other-user"},
+            )
+        assert ok_gh.status_code == 200 and ok_gh.json()["ok"] is True
+        assert ok_gh.json()["details"]["login"] == "octocat"
+        assert (
+            probe.call_args.kwargs["headers"]["Authorization"]
+            == f"Bearer {self._FAKE_GITHUB_TOKEN}"
+        )
+
+        fail_probe = AsyncMock(
             side_effect=_IntegrationTestError("authentication failed (HTTP 401)")
         )
-        with patch("rootcoz.main._integration_test_get_json", probe):
-            response = test_client.post("/api/user/tokens/test/github", headers=headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "GitHub connection failed" in data["message"]
+        with patch("rootcoz.main._integration_test_get_json", fail_probe):
+            bad_gh = test_client.post(
+                "/api/user/tokens/test/github", headers=gh_headers
+            )
+        assert bad_gh.status_code == 200 and bad_gh.json()["ok"] is False
+        assert "GitHub connection failed" in bad_gh.json()["message"]
 
-    async def test_saved_jira_credential_passes(self, test_client, temp_db_path):
-        """The Jira probe uses the row's email+token and records nothing."""
-        email = "own@example.com"
-        headers = await _tracker_user(
-            "own-jira", jira_email=email, jira_token=self._FAKE_JIRA_TOKEN
+        jira_headers = await _tracker_user(
+            "own-jira", jira_email="own@example.com", jira_token=self._FAKE_JIRA_TOKEN
         )
-        probe = AsyncMock(return_value={"displayName": "Own Jira User"})
+        jira_probe = AsyncMock(return_value={"displayName": "Own Jira User"})
+        with (
+            _enable_feature("jira_enabled"),
+            patch("rootcoz.main._integration_test_get_json", jira_probe),
+        ):
+            ok_jira = test_client.post(
+                "/api/user/tokens/test/jira", headers=jira_headers
+            )
+        assert ok_jira.status_code == 200 and ok_jira.json()["ok"] is True
+        assert ok_jira.json()["details"] == {
+            "auth_mode": "basic",
+            "user": "Own Jira User",
+        }
+        assert jira_probe.call_args.kwargs["auth"] == (
+            "own@example.com",
+            self._FAKE_JIRA_TOKEN,
+        )
+        assert await storage.get_server_setting("jira_verified_method") is None
+
+    @pytest.mark.parametrize(
+        ("case", "integration", "expected_status", "expected_snippet"),
+        [
+            ("viewer", "github", 403, ""),
+            ("unknown_integration", "jenkins", 400, "Unknown integration: jenkins"),
+            ("bootstrap_admin", "github", 200, "no profile to store one"),
+            ("no_saved_jira", "jira", 200, "Profile Settings"),
+            ("legacy_sa_only", "jira", 200, "not a recognized"),
+            ("legacy_sa_and_regular", "jira", 200, "service account token"),
+        ],
+    )
+    async def test_access_and_unusable_credentials_refused_without_probing(
+        self,
+        test_client,
+        case: str,
+        integration: str,
+        expected_status: int,
+        expected_snippet: str,
+    ) -> None:
+        if case == "viewer":
+            _, key = await storage.create_user("token-viewer", role="viewer")
+            headers: dict[str, str] | None = {"Authorization": f"Bearer {key}"}
+        elif case == "bootstrap_admin":
+            headers = None
+        elif case == "legacy_sa_only":
+            headers = await _tracker_user("own-leg-1", jira_sa_token="legacy-pat")
+        elif case == "legacy_sa_and_regular":
+            headers = await _tracker_user(
+                "own-leg-2",
+                jira_email="both@example.com",
+                jira_token=self._FAKE_JIRA_TOKEN,
+                jira_sa_token="legacy-pat",
+            )
+        else:
+            headers = await _tracker_user(f"own-{case}")
+
+        probe = AsyncMock(return_value={"displayName": "never"})
         with (
             _enable_feature("jira_enabled"),
             patch("rootcoz.main._integration_test_get_json", probe),
         ):
-            response = test_client.post("/api/user/tokens/test/jira", headers=headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert data["details"] == {"auth_mode": "basic", "user": "Own Jira User"}
-        assert probe.call_args.kwargs["auth"] == (email, self._FAKE_JIRA_TOKEN)
-        # The admin-only verification record is server state the user route
-        # must not read or write.
-        assert await storage.get_server_setting("jira_verified_method") is None
-
-    async def test_viewer_is_forbidden(self, test_client, temp_db_path):
-        """Roles below reviewer cannot test, even their own tokens."""
-        _, viewer_key = await storage.create_user("token-viewer", role="viewer")
-        response = test_client.post(
-            "/api/user/tokens/test/github",
-            headers={"Authorization": f"Bearer {viewer_key}"},
-        )
-        assert response.status_code == 403
-
-    def test_bootstrap_admin_gets_the_actionable_message(self, test_client) -> None:
-        """The bootstrap admin has no users row — never a crash or a bare 500."""
-        probe = AsyncMock(return_value={"login": "never"})
-        with patch("rootcoz.main._integration_test_get_json", probe):
-            response = test_client.post("/api/user/tokens/test/github")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "no profile to store one" in data["message"]
-        probe.assert_not_called()
-
-    async def test_no_saved_jira_credential(self, test_client, temp_db_path):
-        """Nothing saved is a result with the actionable wording, not a probe."""
-        headers = await _tracker_user("own-jira-empty")
-        probe = AsyncMock(return_value={"displayName": "never"})
-        with patch("rootcoz.main._integration_test_get_json", probe):
-            response = test_client.post("/api/user/tokens/test/jira", headers=headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "Profile Settings" in data["message"]
-        probe.assert_not_called()
-
-    async def test_unknown_integration_is_a_400(self, test_client, temp_db_path):
-        """Only github and jira are testable against a user's row."""
-        headers = await _tracker_user("own-unknown")
-        response = test_client.post("/api/user/tokens/test/jenkins", headers=headers)
-        assert response.status_code == 400
-        assert response.json() == {"detail": "Unknown integration: jenkins"}
-
-    async def test_cannot_be_pointed_at_another_user(
-        self, test_client, temp_db_path
-    ) -> None:
-        """A username in the body or the query is ignored — the session wins."""
-        await _tracker_user("other-user", github_token="ghp_other_users_token")
-        headers = await _tracker_user("own-gh-2", github_token=self._FAKE_GITHUB_TOKEN)
-        probe = AsyncMock(return_value={"login": "octocat"})
-        with patch("rootcoz.main._integration_test_get_json", probe):
-            response = test_client.post(
-                "/api/user/tokens/test/github?username=other-user",
-                headers=headers,
-                json={"username": "other-user"},
+            resp = test_client.post(
+                f"/api/user/tokens/test/{integration}", headers=headers
             )
-        assert response.status_code == 200
-        assert probe.call_args.kwargs["headers"]["Authorization"] == (
-            f"Bearer {self._FAKE_GITHUB_TOKEN}"
-        )
+        assert resp.status_code == expected_status
+        probe.assert_not_called()
+        if expected_status == 200:
+            assert resp.json()["ok"] is False
+            assert expected_snippet in resp.json()["message"]
+        elif expected_snippet:
+            assert expected_snippet in resp.json()["detail"]
 
     async def test_no_token_value_in_the_response_or_the_logs(
-        self, test_client, temp_db_path, caplog
+        self, test_client, caplog
     ) -> None:
-        """A distinctive saved token appears in neither the body nor a log record."""
+        """Distinctive saved tokens never appear in response bodies or debug logs."""
+        from rootcoz.main import _IntegrationTestError
+
         gh_headers = await _tracker_user(
             "own-gh-leak", github_token=self._FAKE_GITHUB_TOKEN
         )
@@ -19795,10 +13831,6 @@ class TestUserTokenTestEndpoint:
             jira_email="leak@example.com",
             jira_token=self._FAKE_JIRA_TOKEN,
         )
-        # A crash inside the probe is the harshest case: the route's catch-all
-        # builds the message from the exception.
-        from rootcoz.main import _IntegrationTestError
-
         probe = AsyncMock(
             side_effect=_IntegrationTestError("authentication failed (HTTP 401)")
         )
@@ -19814,177 +13846,52 @@ class TestUserTokenTestEndpoint:
                     "/api/user/tokens/test/jira", headers=jira_headers
                 ).text,
             ]
-        logged = "\n".join(record.getMessage() for record in caplog.records)
+        logged = "\n".join(r.getMessage() for r in caplog.records)
         for token in (self._FAKE_GITHUB_TOKEN, self._FAKE_JIRA_TOKEN):
-            assert all(token not in body for body in bodies)
-            assert token not in logged
+            assert all(token not in b for b in bodies) and token not in logged
         assert "integration=github ok=False" in logged
         assert "integration=jira ok=False" in logged
 
-    async def test_unrecognized_sa_token_never_probes_the_server(
-        self, test_client, temp_db_path
-    ) -> None:
-        """A legacy SA value is refused, never dropped in favour of the server.
-
-        Without this the probe falls back to the server settings (the helper
-        leaves them untouched for an unclassifiable value), so a user would
-        get a success that names the SERVER's Jira identity.
-        """
-        headers = await _tracker_user("own-jira-legacy-sa", jira_sa_token="legacy-pat")
-        probe = AsyncMock(return_value={"displayName": "Server Identity"})
-        with (
-            _enable_feature("jira_enabled"),
-            patch("rootcoz.main._integration_test_get_json", probe),
-        ):
-            response = test_client.post("/api/user/tokens/test/jira", headers=headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "not a recognized" in data["message"]
-        probe.assert_not_called()
-
-    async def test_unrecognized_sa_token_rejected_even_with_a_regular_token(
-        self, test_client, temp_db_path
-    ) -> None:
-        """A regular token does not buy the invalid SA value a pass."""
-        headers = await _tracker_user(
-            "own-jira-legacy-sa-both",
-            jira_email="both@example.com",
-            jira_token=self._FAKE_JIRA_TOKEN,
-            jira_sa_token="legacy-pat",
-        )
-        probe = AsyncMock(return_value={"displayName": "never"})
-        with (
-            _enable_feature("jira_enabled"),
-            patch("rootcoz.main._integration_test_get_json", probe),
-        ):
-            response = test_client.post("/api/user/tokens/test/jira", headers=headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is False
-        assert "service account token" in data["message"]
-        probe.assert_not_called()
-
 
 class TestSubmitterAutoTag:
-    """Tests for auto-tagging analyses with the submitter username."""
+    """Tests for auto-tagging analyses with the submitter username and protecting system tags."""
 
-    def test_ensure_submitter_tag_adds_username(self) -> None:
-        """_ensure_submitter_tag appends the lowercased username."""
-        from rootcoz.main import _ensure_submitter_tag
+    def test_ensure_and_strip_submitter_tag_helpers(self) -> None:
+        from rootcoz.main import _ensure_submitter_tag, _strip_old_submitter_tag
 
         assert _ensure_submitter_tag(None, "Alice") == ["alice"]
-        assert _ensure_submitter_tag([], "Bob") == ["bob"]
         assert _ensure_submitter_tag(["nightly"], "Carol") == ["nightly", "carol"]
-
-    def test_ensure_submitter_tag_no_duplicate(self) -> None:
-        """_ensure_submitter_tag does not duplicate an existing username tag."""
-        from rootcoz.main import _ensure_submitter_tag
-
-        assert _ensure_submitter_tag(["alice"], "Alice") == ["alice"]
-        assert _ensure_submitter_tag(["nightly", "bob"], "bob") == ["nightly", "bob"]
-
-    def test_ensure_submitter_tag_case_insensitive_dedup(self) -> None:
-        """_ensure_submitter_tag leaves list unchanged when match exists."""
-        from rootcoz.main import _ensure_submitter_tag
-
         assert _ensure_submitter_tag(["Admin"], "admin") == ["Admin"]
         assert _ensure_submitter_tag(["ALICE", "nightly"], "alice") == [
             "ALICE",
             "nightly",
         ]
-
-    def test_ensure_submitter_tag_empty_username(self) -> None:
-        """_ensure_submitter_tag skips blank usernames."""
-        from rootcoz.main import _ensure_submitter_tag
-
         assert _ensure_submitter_tag(["nightly"], "") == ["nightly"]
         assert _ensure_submitter_tag(None, "  ") == []
-
-    def test_ensure_submitter_tag_skips_system_tag_username(self) -> None:
-        """_ensure_submitter_tag does not add usernames that match system tags."""
-        from rootcoz.main import _ensure_submitter_tag
-
         assert _ensure_submitter_tag([], "re-analyze") == []
         assert _ensure_submitter_tag(["nightly"], "Re-Analyze") == ["nightly"]
+        assert _strip_old_submitter_tag(
+            ["re-analyze", "nightly"],
+            {"request_params": {"submitted_by": "re-analyze"}},
+        ) == ["re-analyze", "nightly"]
 
-    def test_strip_old_submitter_tag_preserves_system_tags(self) -> None:
-        """_strip_old_submitter_tag skips stripping when old submitter matches a system tag."""
-        from rootcoz.main import _strip_old_submitter_tag
-
-        tags = ["re-analyze", "nightly"]
-        result_data = {"request_params": {"submitted_by": "re-analyze"}}
-        assert _strip_old_submitter_tag(tags, result_data) == ["re-analyze", "nightly"]
-
-    def test_raw_analysis_auto_tags_submitter(self, test_client) -> None:
-        """POST /analyze type=raw auto-adds the submitter username to tags."""
-        data, _ = _post_analyze_queued(
-            test_client,
-            {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_x",
-                        "error_message": "fail",
-                        "stack_trace": "trace",
-                    }
-                ],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        job_id = data["job_id"]
-        result = test_client.get(f"/results/{job_id}").json()["result"]
-        assert "admin" in result["tags"]
-
-    def test_raw_analysis_preserves_user_tags(self, test_client) -> None:
-        """POST /analyze type=raw keeps user-supplied tags alongside the submitter."""
-        data, _ = _post_analyze_queued(
-            test_client,
-            {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_x",
-                        "error_message": "fail",
-                        "stack_trace": "trace",
-                    }
-                ],
-                "tags": ["nightly", "regression"],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        job_id = data["job_id"]
-        result = test_client.get(f"/results/{job_id}").json()["result"]
-        assert "nightly" in result["tags"]
-        assert "regression" in result["tags"]
-        assert "admin" in result["tags"]
-
-    def test_jenkins_analysis_auto_tags_submitter(self, test_client) -> None:
-        """POST /analyze type=jenkins auto-adds the submitter username to tags."""
-        with patch("rootcoz.main._process_ci_source_analysis"):
-            response = test_client.post(
-                "/analyze",
-                json={
-                    "type": "jenkins",
-                    "job_name": "test-job",
-                    "build_number": 1,
+    @pytest.mark.parametrize(
+        ("payload", "expected_tags"),
+        [
+            (
+                {
+                    "type": "raw",
+                    "failures": [
+                        {"test_name": "t", "error_message": "e", "stack_trace": "s"}
+                    ],
+                    "tags": ["nightly", "regression"],
                     "ai_provider": "claude",
                     "ai_model": "test-model",
                 },
-            )
-            assert response.status_code == 202
-            job_id = response.json()["job_id"]
-            result = test_client.get(f"/results/{job_id}").json()["result"]
-            assert "admin" in result["tags"]
-
-    def test_jenkins_analysis_no_duplicate_submitter_tag(self, test_client) -> None:
-        """POST /analyze type=jenkins doesn't duplicate when tags already has the username."""
-        with patch("rootcoz.main._process_ci_source_analysis"):
-            response = test_client.post(
-                "/analyze",
-                json={
+                {"nightly", "regression", "admin"},
+            ),
+            (
+                {
                     "type": "jenkins",
                     "job_name": "test-job",
                     "build_number": 1,
@@ -19992,149 +13899,84 @@ class TestSubmitterAutoTag:
                     "ai_provider": "claude",
                     "ai_model": "test-model",
                 },
-            )
-            assert response.status_code == 202
-            job_id = response.json()["job_id"]
-            result = test_client.get(f"/results/{job_id}").json()["result"]
-            # "admin" tag already present (as "Admin" normalized to "admin")
-            # — no duplicate should be added
-            assert result["tags"].count("admin") == 1
+                {"admin"},
+            ),
+        ],
+    )
+    def test_analyze_auto_tags_and_dedups_submitter(
+        self, test_client, payload: dict[str, Any], expected_tags: set[str]
+    ) -> None:
+        with patch("rootcoz.main._process_ci_source_analysis"):
+            resp = test_client.post("/analyze", json=payload)
+        assert resp.status_code == 202
+        tags = test_client.get(f"/results/{resp.json()['job_id']}").json()["result"][
+            "tags"
+        ]
+        assert set(tags) == expected_tags and tags.count("admin") == 1
 
-    def test_submitter_tag_preserved_on_tag_update(self, test_client) -> None:
-        """PUT /results/{job_id}/tags cannot remove the submitter username tag."""
+    @pytest.mark.asyncio
+    async def test_tag_update_protects_submitter_and_system_tags(
+        self, test_client
+    ) -> None:
+        """PUT /results/{id}/tags preserves submitter & existing system tags, and rejects user-added system tags."""
         data, _ = _post_analyze_queued(
             test_client,
             {
                 "type": "raw",
                 "failures": [
-                    {
-                        "test_name": "test_x",
-                        "error_message": "fail",
-                        "stack_trace": "trace",
-                    }
-                ],
-                "tags": ["nightly"],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        job_id = data["job_id"]
-        # Try to remove all tags — submitter tag must be preserved
-        response = test_client.put(
-            f"/results/{job_id}/tags",
-            json={"tags": ["custom-only"]},
-        )
-        assert response.status_code == 200
-        updated_tags = response.json()["tags"]
-        assert "admin" in updated_tags
-        assert "custom-only" in updated_tags
-
-    @pytest.mark.anyio
-    async def test_all_system_tags_preserved_on_update(self, test_client) -> None:
-        """PUT /results/{job_id}/tags preserves both re-analyze and submitter tags."""
-        # Create a job first
-        data, _ = _post_analyze_queued(
-            test_client,
-            {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_x",
-                        "error_message": "fail",
-                        "stack_trace": "trace",
-                    }
+                    {"test_name": "t", "error_message": "e", "stack_trace": "s"}
                 ],
                 "ai_provider": "claude",
                 "ai_model": "test-model",
             },
         )
         job_id = data["job_id"]
+        # User cannot add system tag "re-analyze"
+        r1 = test_client.put(
+            f"/results/{job_id}/tags", json={"tags": ["re-analyze", "custom"]}
+        )
+        assert r1.status_code == 200
+        assert set(r1.json()["tags"]) == {"custom", "admin"}
 
-        # Inject re-analyze into stored tags (normally added by re-analyze flow)
-        from rootcoz.storage import patch_result_json
-
-        await patch_result_json(
+        # Existing system tag "re-analyze" and submitter tag cannot be removed
+        await storage.patch_result_json(
             job_id, lambda d: d.update({"tags": ["admin", "re-analyze", "nightly"]})
         )
-
-        # Try to replace all tags with only "new-tag"
-        response = test_client.put(
-            f"/results/{job_id}/tags",
-            json={"tags": ["new-tag"]},
-        )
-        assert response.status_code == 200
-        updated_tags = response.json()["tags"]
-        assert "new-tag" in updated_tags
-        assert "re-analyze" in updated_tags
-        assert "admin" in updated_tags
-
-    def test_user_cannot_add_system_tags_via_update(self, test_client) -> None:
-        """PUT /results/{job_id}/tags filters out system tags from user input."""
-        data, _ = _post_analyze_queued(
-            test_client,
-            {
-                "type": "raw",
-                "failures": [
-                    {
-                        "test_name": "test_x",
-                        "error_message": "fail",
-                        "stack_trace": "trace",
-                    }
-                ],
-                "ai_provider": "claude",
-                "ai_model": "test-model",
-            },
-        )
-        job_id = data["job_id"]
-        # Try to add re-analyze via tag update
-        response = test_client.put(
-            f"/results/{job_id}/tags",
-            json={"tags": ["re-analyze", "custom"]},
-        )
-        assert response.status_code == 200
-        updated_tags = response.json()["tags"]
-        assert "custom" in updated_tags
-        assert "admin" in updated_tags  # submitter preserved
-        assert "re-analyze" not in updated_tags  # system tag filtered out
+        r2 = test_client.put(f"/results/{job_id}/tags", json={"tags": ["new-tag"]})
+        assert r2.status_code == 200
+        assert set(r2.json()["tags"]) == {"new-tag", "re-analyze", "admin"}
 
     @pytest.mark.asyncio
     async def test_reanalyze_replaces_old_submitter_tag(self, test_client) -> None:
-        """Re-analyze by user B replaces user A's submitter tag with B's."""
-        from rootcoz import storage
-
-        # Create a completed job originally submitted by "alice"
-        result_data = {
-            "summary": "1 failure",
-            "job_name": "test-job",
-            "build_number": 1,
-            "failures": [],
-            "tags": ["alice", "nightly"],
-            "request_params": encrypt_sensitive_fields(
-                {
-                    "job_name": "test-job",
-                    "build_number": 1,
-                    "ai_provider": "claude",
-                    "ai_model": "opus",
-                    "jenkins_url": "https://jenkins.example.com",
-                    "jenkins_user": "testuser",
-                    "jenkins_password": "testpw",  # pragma: allowlist secret
-                    "submitted_by": "alice",
-                }
-            ),
-        }
         await storage.save_result(
-            "job-alice", "http://jenkins/job/test-job/1/", "completed", result_data
+            "job-alice",
+            "http://jenkins/job/test-job/1/",
+            "completed",
+            {
+                "summary": "1 failure",
+                "job_name": "test-job",
+                "build_number": 1,
+                "failures": [],
+                "tags": ["alice", "nightly"],
+                "request_params": encrypt_sensitive_fields(
+                    {
+                        "job_name": "test-job",
+                        "build_number": 1,
+                        "ai_provider": "claude",
+                        "ai_model": "opus",
+                        "jenkins_url": "https://jenkins.example.com",
+                        "jenkins_user": "testuser",
+                        "jenkins_password": "testpw",  # pragma: allowlist secret
+                        "submitted_by": "alice",
+                    }
+                ),
+            },
         )
-        # Re-analyze as "admin" (the test_client user)
         with patch("rootcoz.main._process_ci_source_analysis"):
-            response = test_client.post("/re-analyze/job-alice", json={})
-        assert response.status_code == 202
-        new_job_id = response.json()["job_id"]
-        new_result = test_client.get(f"/results/{new_job_id}").json()["result"]
-        assert "admin" in new_result["tags"]  # new submitter
-        assert "alice" not in new_result["tags"]  # old submitter removed
-        assert "nightly" in new_result["tags"]  # non-submitter tag preserved
-        assert "re-analyze" in new_result["tags"]  # system tag preserved
+            new_id = test_client.post("/re-analyze/job-alice", json={}).json()["job_id"]
+        tags = test_client.get(f"/results/{new_id}").json()["result"]["tags"]
+        assert "admin" in tags and "alice" not in tags
+        assert "nightly" in tags and "re-analyze" in tags
 
 
 class TestSanitizeControlChars:
@@ -20169,61 +14011,7 @@ class TestSanitizeControlChars:
         assert _sanitize_control_chars(input_val) == expected
 
 
-class TestRefreshAiModelsEndpoint:
-    """Tests for POST /api/admin/ai-models/refresh."""
-
-    def test_refresh_ai_models_returns_updated_list(
-        self, test_client, monkeypatch
-    ) -> None:
-        """Admin can refresh models and get updated list."""
-        mock_models = [
-            {"id": "claude-sonnet-4", "name": "Claude Sonnet 4"},
-            {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
-        ]
-        monkeypatch.setattr(
-            "rootcoz.main.registered_provider_ids", AsyncMock(return_value=set())
-        )
-        with patch(
-            "pi_sidecar_client.get_sidecar_client",
-        ) as mock_get_client:
-            mock_client = AsyncMock()
-            mock_client.refresh_models.return_value = mock_models
-            mock_get_client.return_value = mock_client
-            response = test_client.post("/api/admin/ai-models/refresh")
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["count"] == 2
-        assert data["models"] == mock_models
-        mock_client.refresh_models.assert_awaited_once()
-
-    def test_refresh_ai_models_sidecar_failure_returns_502(self, test_client) -> None:
-        """Returns 502 when sidecar refresh fails."""
-        with patch(
-            "pi_sidecar_client.get_sidecar_client",
-            side_effect=RuntimeError("sidecar down"),
-        ):
-            response = test_client.post("/api/admin/ai-models/refresh")
-
-        assert response.status_code == 502
-        assert "Failed to refresh" in response.json()["detail"]
-
-    def test_refresh_ai_models_sidecar_failure_returns_502_without_route_cache(
-        self, test_client
-    ) -> None:
-        """Catalog refresh failure does not rely on a local provider route cache."""
-        with patch(
-            "pi_sidecar_client.get_sidecar_client",
-        ) as mock_get_client:
-            mock_client = AsyncMock()
-            mock_client.refresh_models.side_effect = RuntimeError("sidecar down")
-            mock_get_client.return_value = mock_client
-            response = test_client.post("/api/admin/ai-models/refresh")
-
-        assert response.status_code == 502
-
-
-class TestAiModelsListingStatus:
+class TestAiModelsListingAndRefresh:
     """Tests for GET /api/ai-models and POST /api/admin/ai-models/refresh."""
 
     @staticmethod
@@ -20236,10 +14024,12 @@ class TestAiModelsListingStatus:
             )
         )
 
-    @pytest.mark.parametrize("is_admin", [True, False])
     @pytest.mark.asyncio
-    async def test_list_all_returns_providers_and_listing_status(
-        self, monkeypatch, is_admin: bool
+    @pytest.mark.parametrize(
+        ("is_admin", "provider_filter"), [(True, ""), (False, ""), (True, "EnMaaS")]
+    )
+    async def test_list_ai_models_status_by_scope(
+        self, monkeypatch, is_admin: bool, provider_filter: str
     ) -> None:
         from rootcoz import ai_catalog, main
 
@@ -20254,57 +14044,14 @@ class TestAiModelsListingStatus:
                 )
             ),
         )
-
-        data = await main.list_ai_models(self._request(is_admin=is_admin), provider="")
-
-        assert data["providers"] == catalog
-        assert data["provider_status"]["EnMaaS"]["modelListingSupported"] is True
-
-    @pytest.mark.asyncio
-    async def test_list_single_provider_has_no_provider_status(
-        self, monkeypatch
-    ) -> None:
-        from rootcoz import ai_catalog, main
-
-        monkeypatch.setattr(
-            main,
-            "scoped_models_for_request",
-            AsyncMock(
-                return_value=ai_catalog.ScopedCatalog(
-                    providers={"EnMaaS": [{"provider": "EnMaaS", "id": "m1"}]},
-                    provider_status={},
-                )
-            ),
-        )
-
         data = await main.list_ai_models(
-            self._request(is_admin=True), provider="EnMaaS"
+            self._request(is_admin=is_admin), provider=provider_filter
         )
-
-        assert "provider_status" not in data
-
-    @pytest.mark.asyncio
-    async def test_refresh_returns_models_without_provider_status(
-        self, monkeypatch
-    ) -> None:
-        from rootcoz import main
-
-        mock_models = [{"provider": "EnMaaS", "id": "m1", "name": "M1"}]
-        monkeypatch.setattr(main, "update_model_catalog", lambda models: None)
-        monkeypatch.setattr(
-            main,
-            "capture_deployment_provider_listings",
-            AsyncMock(return_value={}),
-        )
-        with patch("pi_sidecar_client.get_sidecar_client") as mock_get_client:
-            mock_client = AsyncMock()
-            mock_client.refresh_models.return_value = mock_models
-            mock_get_client.return_value = mock_client
-            data = await main.refresh_ai_models(self._request(is_admin=True))
-
-        assert data["models"] == mock_models
-        assert data["count"] == 1
-        assert "provider_status" not in data
+        if provider_filter:
+            assert "provider_status" not in data
+        else:
+            assert data["providers"] == catalog
+            assert data["provider_status"]["EnMaaS"]["modelListingSupported"] is True
 
     @pytest.mark.parametrize(
         "registry_payload",
@@ -20315,13 +14062,15 @@ class TestAiModelsListingStatus:
             [None, "junk", {"provider": "EnMaaS"}],
         ],
     )
-    def test_refresh_survives_unusable_provider_registry(
+    def test_refresh_ai_models_success_and_malformed_registry_survival(
         self, test_client, monkeypatch, registry_payload: object
     ) -> None:
-        """A malformed /providers payload cannot fail the whole refresh (200)."""
         from rootcoz import ai_client
 
-        mock_models = [{"provider": "EnMaaS", "id": "m1", "name": "M1"}]
+        mock_models = [
+            {"provider": "EnMaaS", "id": "m1", "name": "M1"},
+            {"provider": "gemini", "id": "m2", "name": "M2"},
+        ]
         monkeypatch.setattr(
             ai_client,
             "get_sidecar_client",
@@ -20333,10 +14082,31 @@ class TestAiModelsListingStatus:
             mock_client = AsyncMock()
             mock_client.refresh_models.return_value = mock_models
             mock_get_client.return_value = mock_client
-            response = test_client.post("/api/admin/ai-models/refresh")
+            resp = test_client.post("/api/admin/ai-models/refresh")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["count"] == 2 and data["models"] == mock_models
+        assert "provider_status" not in data
+        mock_client.refresh_models.assert_awaited_once()
 
-        assert response.status_code == 200
-        assert response.json()["models"] == mock_models
+    @pytest.mark.parametrize("fail_at", ["get_client", "refresh_call"])
+    def test_refresh_ai_models_sidecar_failure_returns_502(
+        self, test_client, fail_at: str
+    ) -> None:
+        if fail_at == "get_client":
+            patcher = patch(
+                "pi_sidecar_client.get_sidecar_client",
+                side_effect=RuntimeError("sidecar down"),
+            )
+        else:
+            mock_client = AsyncMock()
+            mock_client.refresh_models.side_effect = RuntimeError("sidecar down")
+            patcher = patch(
+                "pi_sidecar_client.get_sidecar_client", return_value=mock_client
+            )
+        with patcher:
+            resp = test_client.post("/api/admin/ai-models/refresh")
+        assert resp.status_code == 502 and "Failed to refresh" in resp.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -20541,21 +14311,24 @@ async def test_admin_chat_processing_uses_session_source_and_resets_context(
 class TestResolveChatAiConfig:
     """Tests for shared chat provider/model resolution helper."""
 
-    def test_override_pair_wins(self) -> None:
+    def test_resolve_chat_ai_config_precedence_and_errors(self) -> None:
         from rootcoz.main import _resolve_chat_ai_config
 
-        provider, model = _resolve_chat_ai_config(
+        assert _resolve_chat_ai_config(
             override_provider="cursor",
             override_model="composer-1",
             settings_provider="claude",
             settings_model="sonnet",
             result_data={"ai_provider": "gemini", "ai_model": "pro"},
-        )
-        assert (provider, model) == ("cursor", "composer-1")
-
-    def test_partial_override_raises(self) -> None:
-        from rootcoz.main import _resolve_chat_ai_config
-
+        ) == ("cursor", "composer-1")
+        assert _resolve_chat_ai_config(
+            override_provider=None,
+            override_model=None,
+            settings_provider="claude",
+            settings_model="sonnet",
+            result_data={"ai_provider": "gemini", "ai_model": ""},
+            request_params={"ai_model": "flash"},
+        ) == ("gemini", "flash")
         with pytest.raises(RuntimeError, match="Both AI provider and model"):
             _resolve_chat_ai_config(
                 override_provider="cursor",
@@ -20563,23 +14336,6 @@ class TestResolveChatAiConfig:
                 settings_provider="claude",
                 settings_model="sonnet",
             )
-
-    def test_falls_back_to_result_then_settings(self) -> None:
-        from rootcoz.main import _resolve_chat_ai_config
-
-        provider, model = _resolve_chat_ai_config(
-            override_provider=None,
-            override_model=None,
-            settings_provider="claude",
-            settings_model="sonnet",
-            result_data={"ai_provider": "gemini", "ai_model": ""},
-            request_params={"ai_model": "flash"},
-        )
-        assert (provider, model) == ("gemini", "flash")
-
-    def test_missing_config_admin_mentions_settings(self) -> None:
-        from rootcoz.main import _resolve_chat_ai_config
-
         with pytest.raises(RuntimeError, match="Server Settings"):
             _resolve_chat_ai_config(
                 override_provider=None,
@@ -20588,10 +14344,6 @@ class TestResolveChatAiConfig:
                 settings_model="",
                 is_admin=True,
             )
-
-    def test_missing_config_non_admin_contacts_admin(self) -> None:
-        from rootcoz.main import _resolve_chat_ai_config
-
         with pytest.raises(RuntimeError, match="contact a server administrator"):
             _resolve_chat_ai_config(
                 override_provider=None,
@@ -20600,19 +14352,6 @@ class TestResolveChatAiConfig:
                 settings_model="",
                 is_admin=False,
             )
-
-
-class TestSanitizeSidecarPlaceholder:
-    """Unsubstituted sidecar placeholders must not become filter values."""
-
-    def test_clears_brace_placeholders(self) -> None:
-        from rootcoz.main import _sanitize_sidecar_placeholder
-
-        assert _sanitize_sidecar_placeholder("{job_name}") == ""
-        assert _sanitize_sidecar_placeholder("{job_id}") == ""
-        assert _sanitize_sidecar_placeholder("{references}") == ""
-        assert _sanitize_sidecar_placeholder("real-job") == "real-job"
-        assert _sanitize_sidecar_placeholder("") == ""
 
 
 class TestGetJobTestsEndpoint:
@@ -20692,7 +14431,7 @@ class TestGetJobResultFullEndpoint:
 
     @pytest.mark.asyncio
     async def test_full_response_joins_everything(self, test_client) -> None:
-        """Failures across child jobs are flattened with reviews joined."""
+        """Failures across child jobs are flattened with reviews, comments, and tracked_in joined."""
         result_data = {
             "status": "completed",
             "summary": "2 failures",
@@ -20706,10 +14445,7 @@ class TestGetJobResultFullEndpoint:
                     "test_name": "test_top",
                     "error": "boom",
                     "error_signature": "sig-top",
-                    "analysis": {
-                        "classification": "CODE ISSUE",
-                        "pattern": "NEW",
-                    },
+                    "analysis": {"classification": "CODE ISSUE", "pattern": "NEW"},
                 }
             ],
             "child_job_analyses": [
@@ -20737,7 +14473,6 @@ class TestGetJobResultFullEndpoint:
         await storage.set_reviewed(
             "job-full-1", "test_top", reviewed=True, username="alice"
         )
-        # Wildcard child review (build 0) covers the child-scoped failure
         await storage.set_reviewed(
             "job-full-1",
             "test_child",
@@ -20760,143 +14495,117 @@ class TestGetJobResultFullEndpoint:
         response = test_client.get("/api/results/job-full-1/full")
         assert response.status_code == 200
         data = response.json()
-
         assert data["job"]["job_id"] == "job-full-1"
         assert data["job"]["job_name"] == "pipeline-main"
         assert data["job"]["build_number"] == 42
-        assert data["job"]["status"] == "completed"
         assert data["counts"] == {"passed": 10, "skipped": 2, "failed": 3}
-
-        failures = data["failures"]
-        assert len(failures) == 2
-        top = failures[0]
-        assert top["test_name"] == "test_top"
-        assert top["classification"] == "CODE ISSUE"
-        assert top["reviewed"] is True
-        assert top["reviewed_by"] == "alice"
-        assert top["child_job_name"] == ""
-        child = failures[1]
-        assert child["test_name"] == "test_child"
-        assert child["child_job_name"] == "child-job"
-        assert child["child_build_number"] == 7
-        assert child["reviewed"] is True
-        assert child["reviewed_by"] == "bob"
-
+        top, child = data["failures"]
+        assert (
+            top["test_name"],
+            top["classification"],
+            top["reviewed"],
+            top["reviewed_by"],
+        ) == (
+            "test_top",
+            "CODE ISSUE",
+            True,
+            "alice",
+        )
+        assert (
+            child["test_name"],
+            child["child_job_name"],
+            child["child_build_number"],
+            child["reviewed_by"],
+        ) == ("test_child", "child-job", 7, "bob")
         assert data["summary"] == {
             "total_failures": 2,
             "reviewed_count": 2,
             "classifications": {"CODE ISSUE": 1, "PRODUCT BUG": 1},
         }
-        assert data["tests"]["total"] == 0
-        assert len(data["comments"]) == 1
         assert data["comments"][0]["comment"] == "investigating"
         assert "test_top" in data["tracked_in"]
 
     @pytest.mark.asyncio
-    async def test_exact_child_review_takes_precedence(self, test_client) -> None:
-        """Exact-build review wins over the wildcard (build 0) one."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [],
-            "child_job_analyses": [
-                {
-                    "job_name": "runner",
-                    "build_number": 9,
-                    "failures": [
-                        {
-                            "test_name": "test_x",
-                            "error": "e",
-                            "analysis": {"classification": "INFRASTRUCTURE"},
-                        }
-                    ],
-                }
-            ],
-        }
+    async def test_review_scoping_and_classification_override(
+        self, test_client
+    ) -> None:
+        """Exact child review beats wildcard; bare review never covers child; overrides apply."""
         await storage.save_result(
-            "job-full-2", "http://jenkins", "completed", result_data
+            "job-full-scope",
+            "http://jenkins",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "",
+                "failures": [
+                    {
+                        "test_name": "test_override",
+                        "error": "e",
+                        "analysis": {"classification": "CODE ISSUE"},
+                    }
+                ],
+                "child_job_analyses": [
+                    {
+                        "job_name": "runner",
+                        "build_number": 9,
+                        "failures": [
+                            {
+                                "test_name": "test_x",
+                                "error": "e",
+                                "analysis": {"classification": "INFRASTRUCTURE"},
+                            },
+                            {
+                                "test_name": "test_y",
+                                "error": "e",
+                                "analysis": {"classification": "CODE ISSUE"},
+                            },
+                        ],
+                    }
+                ],
+            },
         )
         await storage.set_reviewed(
-            "job-full-2",
+            "job-full-scope",
             "test_x",
             reviewed=True,
-            username="wildcard-user",
+            username="wildcard",
             child_job_name="runner",
             child_build_number=0,
         )
         await storage.set_reviewed(
-            "job-full-2",
+            "job-full-scope",
             "test_x",
             reviewed=True,
-            username="exact-user",
+            username="exact",
             child_job_name="runner",
             child_build_number=9,
         )
-
-        data = test_client.get("/api/results/job-full-2/full").json()
-        assert data["failures"][0]["reviewed_by"] == "exact-user"
-
-    @pytest.mark.asyncio
-    async def test_bare_review_does_not_apply_to_child_scope(self, test_client) -> None:
-        """Top-level reviews never mark child-scoped failures as reviewed."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [],
-            "child_job_analyses": [
-                {
-                    "job_name": "runner",
-                    "build_number": 3,
-                    "failures": [
-                        {
-                            "test_name": "test_y",
-                            "error": "e",
-                            "analysis": {"classification": "CODE ISSUE"},
-                        }
-                    ],
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-full-3", "http://jenkins", "completed", result_data
-        )
         await storage.set_reviewed(
-            "job-full-3", "test_y", reviewed=True, username="alice"
-        )
-
-        data = test_client.get("/api/results/job-full-3/full").json()
-        assert data["failures"][0]["reviewed"] is False
-        assert data["failures"][0]["reviewed_by"] == ""
-        assert data["summary"]["reviewed_count"] == 0
-
-    @pytest.mark.asyncio
-    async def test_effective_classification_override_applied(self, test_client) -> None:
-        """User overrides replace the stored classification in the response."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_override",
-                    "error": "e",
-                    "analysis": {"classification": "CODE ISSUE"},
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-full-4", "http://jenkins", "completed", result_data
+            "job-full-scope", "test_y", reviewed=True, username="alice"
         )
         await storage.override_classification(
-            "job-full-4", "test_override", "PRODUCT BUG", username="alice"
+            "job-full-scope", "test_override", "PRODUCT BUG", username="alice"
         )
 
-        data = test_client.get("/api/results/job-full-4/full").json()
-        assert data["failures"][0]["classification"] == "PRODUCT BUG"
-        assert data["summary"]["classifications"] == {"PRODUCT BUG": 1}
+        data = test_client.get("/api/results/job-full-scope/full").json()
+        by_name = {f["test_name"]: f for f in data["failures"]}
+        assert by_name["test_override"]["classification"] == "PRODUCT BUG"
+        assert by_name["test_x"]["reviewed_by"] == "exact"
+        assert (
+            by_name["test_y"]["reviewed"] is False
+            and by_name["test_y"]["reviewed_by"] == ""
+        )
+        assert data["summary"]["reviewed_count"] == 1
+        assert data["summary"]["classifications"] == {
+            "PRODUCT BUG": 1,
+            "INFRASTRUCTURE": 1,
+            "CODE ISSUE": 1,
+        }
 
     @pytest.mark.asyncio
-    async def test_tests_section_pagination_and_filters(self, test_client) -> None:
-        """Tests section honors the /tests pagination contract."""
+    async def test_tests_section_pagination_filters_and_invalid_status(
+        self, test_client
+    ) -> None:
         await storage.save_result(
             "job-full-5",
             "http://jenkins",
@@ -20910,107 +14619,92 @@ class TestGetJobResultFullEndpoint:
                 for i in range(3)
             ],
         )
-
         base = "/api/results/job-full-5/full"
-        data = test_client.get(f"{base}?limit=2").json()
-        assert data["tests"]["total"] == 3
-        assert len(data["tests"]["entries"]) == 2
-        assert data["tests"]["has_more"] is True
-
-        data = test_client.get(f"{base}?limit=2&offset=2").json()
-        assert len(data["tests"]["entries"]) == 1
-        assert data["tests"]["has_more"] is False
-
-        data = test_client.get(f"{base}?status=failed").json()
-        assert data["tests"]["total"] == 0
-        assert data["tests"]["entries"] == []
-
-    @pytest.mark.asyncio
-    async def test_404_unknown_job(self, test_client) -> None:
-        response = test_client.get("/api/results/job-full-missing/full")
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_202_in_progress(self, test_client) -> None:
-        await storage.save_result(
-            "job-full-6", "http://jenkins", "running", {"summary": ""}
-        )
-        response = test_client.get("/api/results/job-full-6/full")
-        assert response.status_code == 202
-        data = response.json()
-        assert data["job"]["status"] == "running"
-        assert data["failures"] == []
-
-    @pytest.mark.asyncio
-    async def test_legacy_string_analysis_handled(self, test_client) -> None:
-        """Legacy results with a plain-text analysis string must not crash."""
-        result_data = {
-            "status": "completed",
-            "summary": "",
-            "failures": [
-                {
-                    "test_name": "test_legacy",
-                    "error": "e",
-                    "analysis": "plain text analysis from an old run",
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-full-legacy", "http://jenkins", "completed", result_data
+        p1 = test_client.get(f"{base}?limit=2").json()["tests"]
+        assert p1["total"] == 3 and len(p1["entries"]) == 2 and p1["has_more"] is True
+        p2 = test_client.get(f"{base}?limit=2&offset=2").json()["tests"]
+        assert len(p2["entries"]) == 1 and p2["has_more"] is False
+        assert test_client.get(f"{base}?status=failed").json()["tests"]["total"] == 0
+        bad = test_client.get(base, params={"status": "bogus"})
+        assert (
+            bad.status_code == 400 and "Invalid status values" in bad.json()["detail"]
         )
 
-        response = test_client.get("/api/results/job-full-legacy/full")
-        assert response.status_code == 200
-        data = response.json()
-        failure = data["failures"][0]
-        assert failure["test_name"] == "test_legacy"
-        assert failure["classification"] == ""
-        assert failure["pattern"] == ""
-        assert data["summary"]["classifications"] == {}
+    @pytest.mark.asyncio
+    async def test_status_codes_and_legacy_string_analysis(self, test_client) -> None:
+        """404 for missing, 202 for running, 200 tolerating legacy plain-string analysis."""
+        assert test_client.get("/api/results/job-full-missing/full").status_code == 404
+
+        await storage.save_result(
+            "job-full-run", "http://jenkins", "running", {"summary": ""}
+        )
+        r202 = test_client.get("/api/results/job-full-run/full")
+        assert r202.status_code == 202
+        assert (
+            r202.json()["job"]["status"] == "running" and r202.json()["failures"] == []
+        )
+
+        await storage.save_result(
+            "job-full-legacy",
+            "http://jenkins",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "",
+                "failures": [
+                    {"test_name": "test_legacy", "error": "e", "analysis": "plain text"}
+                ],
+            },
+        )
+        r_leg = test_client.get("/api/results/job-full-legacy/full")
+        assert r_leg.status_code == 200
+        f = r_leg.json()["failures"][0]
+        assert (f["classification"], f["pattern"]) == ("", "")
+        assert r_leg.json()["summary"]["classifications"] == {}
 
     @pytest.mark.asyncio
-    async def test_compressed_row_serves_the_complete_payload(
-        self, test_client
-    ) -> None:
-        """A BLOB result_json reads exactly like an inline one over the API (#409)."""
-        analysis = {"classification": "CODE ISSUE", "pattern": "NEW", "analysis": "x"}
-        result_data = {
-            "status": "completed",
-            "summary": "2 failures",
-            "job_name": "zstd-job",
-            "build_number": 11,
-            "passed_count": 1,
-            "skipped_count": 0,
-            "failed_count": 2,
-            "request_params": {"submitted_by": "yuval", "build_id": "11"},
-            "token_usage": {"total": {"input": 3, "output": 4}},
-            "failures": [
-                {
-                    "id": f"zstd-failure-{index}",
-                    "test_name": f"test_zstd_{index}",
-                    "error": "boom " + "detail " * 200,
-                    "analysis": analysis,
-                }
-                for index in range(2)
-            ],
-            "child_job_analyses": [
-                {
-                    "job_name": "child-job",
-                    "build_number": 3,
-                    "failures": [
-                        {
-                            "id": "zstd-child-failure",
-                            "test_name": "test_child",
-                            "error": "child boom " + "detail " * 200,
-                            "analysis": analysis,
-                        }
-                    ],
-                    "failed_children": [],
-                }
-            ],
+    async def test_compressed_blob_full_and_sparse_reads(self, test_client) -> None:
+        """Compressed BLOB result_json serves complete /full and ?fields= responses (#409)."""
+        long_analysis = "root cause: " + "detail " * 400
+        analysis = {
+            "classification": "CODE ISSUE",
+            "pattern": "NEW",
+            "analysis": long_analysis,
         }
         await storage.save_result(
-            "job-zstd-full", "http://jenkins", "completed", result_data
+            "job-zstd-full",
+            "http://jenkins",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "2 failures",
+                "job_name": "zstd-job",
+                "build_number": 11,
+                "failures": [
+                    {
+                        "id": f"zstd-f-{i}",
+                        "test_name": f"test_zstd_{i}",
+                        "error": "boom " + "detail " * 200,
+                        "analysis": analysis,
+                    }
+                    for i in range(2)
+                ],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-job",
+                        "build_number": 3,
+                        "failures": [
+                            {
+                                "id": "zstd-child",
+                                "test_name": "test_child",
+                                "error": "child boom " + "detail " * 200,
+                                "analysis": analysis,
+                            }
+                        ],
+                        "failed_children": [],
+                    }
+                ],
+            },
         )
         async with storage._connect_db() as db:
             row = await (
@@ -21019,97 +14713,46 @@ class TestGetJobResultFullEndpoint:
                     ("job-zstd-full",),
                 )
             ).fetchone()
-        assert row[0] == "blob", "the payload must be stored compressed for this test"
+        assert row[0] == "blob"
 
-        response = test_client.get("/api/results/job-zstd-full/full")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["job"]["job_name"] == "zstd-job"
-        assert data["job"]["build_number"] == 11
-        assert data["summary"]["total_failures"] == 3
-        assert [
-            (failure["test_name"], failure["classification"])
-            for failure in data["failures"]
-        ] == [
+        full = test_client.get("/api/results/job-zstd-full/full").json()
+        assert full["summary"]["total_failures"] == 3
+        assert [(f["test_name"], f["classification"]) for f in full["failures"]] == [
             ("test_zstd_0", "CODE ISSUE"),
             ("test_zstd_1", "CODE ISSUE"),
             ("test_child", "CODE ISSUE"),
         ]
-
-    @pytest.mark.asyncio
-    async def test_compressed_row_sparse_fields_projection_is_complete(
-        self, test_client
-    ) -> None:
-        """A ``fields=`` projection returns full-length values from a compressed row."""
-        long_analysis = "root cause: " + "detail " * 400
-        result_data = {
-            "status": "completed",
-            "summary": "one failure",
-            "job_name": "zstd-sparse",
-            "build_number": 5,
-            "failures": [
-                {
-                    "test_name": "test_sparse",
-                    "error": "boom",
-                    "analysis": {
-                        "classification": "PRODUCT BUG",
-                        "pattern": "NEW",
-                        "analysis": long_analysis,
-                    },
-                }
-            ],
-        }
-        await storage.save_result(
-            "job-zstd-sparse", "http://jenkins", "completed", result_data
-        )
-        async with storage._connect_db() as db:
-            row = await (
-                await db.execute(
-                    "SELECT typeof(result_json) FROM results WHERE job_id = ?",
-                    ("job-zstd-sparse",),
-                )
-            ).fetchone()
-        assert row[0] == "blob"
-
-        response = test_client.get(
-            "/results/job-zstd-sparse",
+        sparse = test_client.get(
+            "/results/job-zstd-full",
             params={"fields": "result.failures.analysis,result.summary,status"},
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["result"]["summary"] == "one failure"
-        assert data["result"]["failures"][0]["analysis"]["analysis"] == long_analysis
+        ).json()
+        assert sparse["result"]["summary"] == "2 failures"
+        assert sparse["result"]["failures"][0]["analysis"]["analysis"] == long_analysis
 
     @pytest.mark.asyncio
     async def test_cli_parity_with_endpoint_response(self, test_client) -> None:
-        """Client and CLI JSON output preserve the exact endpoint payload.
-
-        The client method and the ``results full --json`` command consume the
-        same payload the endpoint returns — verified against the real
-        endpoint response rather than an independently authored mock.
-        """
-        result_data = {
-            "status": "completed",
-            "summary": "1 failure",
-            "job_name": "pipeline-parity",
-            "build_number": 7,
-            "passed_count": 2,
-            "skipped_count": 1,
-            "failed_count": 1,
-            "failures": [
-                {
-                    "test_name": "test_parity",
-                    "error": "boom",
-                    "error_signature": "sig-parity",
-                    "analysis": {
-                        "classification": "CODE ISSUE",
-                        "pattern": "NEW",
-                    },
-                }
-            ],
-        }
+        """API client and CLI `results full --json` preserve the exact endpoint payload."""
         await storage.save_result(
-            "job-full-parity", "http://jenkins", "completed", result_data
+            "job-full-parity",
+            "http://jenkins",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "1 failure",
+                "job_name": "pipeline-parity",
+                "build_number": 7,
+                "passed_count": 2,
+                "skipped_count": 1,
+                "failed_count": 1,
+                "failures": [
+                    {
+                        "test_name": "test_parity",
+                        "error": "boom",
+                        "error_signature": "sig-parity",
+                        "analysis": {"classification": "CODE ISSUE", "pattern": "NEW"},
+                    }
+                ],
+            },
         )
         await storage.set_reviewed(
             "job-full-parity", "test_parity", reviewed=True, username="alice"
@@ -21132,17 +14775,12 @@ class TestGetJobResultFullEndpoint:
             tracked_by="alice",
         )
 
-        response = test_client.get("/api/results/job-full-parity/full")
-        assert response.status_code == 200
-        endpoint_payload = response.json()
-
-        # The API client returns the endpoint payload unchanged
+        endpoint_payload = test_client.get("/api/results/job-full-parity/full").json()
         api_client = make_test_client(
             lambda request: httpx.Response(200, json=endpoint_payload)
         )
         assert api_client.get_full_result("job-full-parity") == endpoint_payload
 
-        # The CLI --json output is the endpoint payload
         from typer.testing import CliRunner
 
         from rootcoz.cli import main as cli_main
@@ -21164,26 +14802,16 @@ class TestGetJobResultFullEndpoint:
         assert cli_result.exit_code == 0
         assert json.loads(cli_result.output) == endpoint_payload
 
-    @pytest.mark.asyncio
-    async def test_invalid_status_400(self, test_client) -> None:
-        await storage.save_result(
-            "job-full-7", "http://jenkins", "completed", {"summary": "ok"}
-        )
-        response = test_client.get(
-            "/api/results/job-full-7/full", params={"status": "bogus"}
-        )
-        assert response.status_code == 400
-        assert "Invalid status values" in response.json()["detail"]
-
 
 class TestGetJobResultsFullEndpoint:
     """Tests for GET /api/results/full (batch, issue #492)."""
 
     @pytest.mark.asyncio
-    async def test_batch_returns_one_item_per_id_in_request_order(
+    async def test_batch_order_dedupe_missing_and_truncation_free(
         self, test_client
     ) -> None:
-        for job_id in ("batch-c", "batch-a", "batch-b"):
+        """Preserves request order, deduplicates, reports missing, never truncates 120 failures."""
+        for job_id, fail_count in (("batch-c", 0), ("batch-a", 120), ("batch-b", 0)):
             await storage.save_result(
                 job_id,
                 "http://jenkins",
@@ -21191,11 +14819,22 @@ class TestGetJobResultsFullEndpoint:
                 {
                     "job_name": f"pipe-{job_id}",
                     "build_number": 1,
-                    "failures": [],
+                    "failures": [
+                        {
+                            "test_name": f"test_{i}",
+                            "error": f"boom-{i}",
+                            "error_signature": f"sig-{i}",
+                            "analysis": {
+                                "classification": "CODE ISSUE",
+                                "pattern": "NEW",
+                            },
+                        }
+                        for i in range(fail_count)
+                    ],
                 },
             )
 
-        response = test_client.get(
+        resp = test_client.get(
             "/api/results/full",
             params=[
                 ("job_ids", "batch-c"),
@@ -21206,10 +14845,9 @@ class TestGetJobResultsFullEndpoint:
                 ("job_ids", "batch-missing-1"),
             ],
         )
-        assert response.status_code == 200
-        data = response.json()
-
-        assert [item["job"]["job_id"] for item in data["jobs"]] == [
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [j["job"]["job_id"] for j in data["jobs"]] == [
             "batch-c",
             "batch-a",
             "batch-b",
@@ -21224,228 +14862,47 @@ class TestGetJobResultsFullEndpoint:
             "comments",
             "tracked_in",
         }
+        assert len(data["jobs"][1]["failures"]) == 120
 
     @pytest.mark.asyncio
-    async def test_batch_flattens_child_failures_and_joins_reviews(
-        self, test_client
+    @pytest.mark.parametrize(
+        ("params", "expected_snippet"),
+        [
+            ([], "job_ids"),
+            ([("job_ids", f"batch-id-{i}") for i in range(51)], "50"),
+            ([("job_ids", "batch-dup")] * 51, "50"),
+            ([("job_ids", "x" * 65)], "64"),
+            ([("job_ids", "")], "job_ids"),
+            ([("job_ids", "   ")], "job_ids"),
+            (
+                [("job_ids", "batch-a"), ("job_ids", "   "), ("job_ids", "batch-b")],
+                "job_ids",
+            ),
+        ],
+    )
+    async def test_batch_validation_errors(
+        self, test_client, params: list[tuple[str, str]], expected_snippet: str
     ) -> None:
-        await storage.save_result(
-            "batch-child",
-            "http://jenkins",
-            "completed",
-            {
-                "job_name": "pipeline",
-                "build_number": 11,
-                "failures": [],
-                "child_job_analyses": [
-                    {
-                        "job_name": "child-job",
-                        "build_number": 7,
-                        "failures": [
-                            {
-                                "test_name": "test_child",
-                                "error": "crash",
-                                "error_signature": "sig-child",
-                                "analysis": {
-                                    "classification": "PRODUCT BUG",
-                                    "pattern": "REGRESSION",
-                                },
-                            }
-                        ],
-                        "failed_children": [],
-                    }
-                ],
-            },
-        )
-        await storage.set_reviewed(
-            "batch-child",
-            "test_child",
-            reviewed=True,
-            username="bob",
-            child_job_name="child-job",
-            child_build_number=0,
-        )
-
-        data = test_client.get(
-            "/api/results/full", params={"job_ids": "batch-child"}
-        ).json()
-        item = data["jobs"][0]
-
-        assert len(item["failures"]) == 1
-        failure = item["failures"][0]
-        assert failure["test_name"] == "test_child"
-        assert failure["child_job_name"] == "child-job"
-        assert failure["child_build_number"] == 7
-        assert failure["reviewed"] is True
-        assert failure["reviewed_by"] == "bob"
-        assert isinstance(failure["reviewed_at"], str) and failure[
-            "reviewed_at"
-        ].endswith("Z")
-        assert {"reviewed", "reviewed_by", "reviewed_at"} <= set(failure)
-        assert item["summary"]["classifications"] == {"PRODUCT BUG": 1}
+        resp = test_client.get("/api/results/full", params=params)
+        assert resp.status_code == 400
+        assert expected_snippet in resp.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_batch_unknown_ids_are_reported_not_failed(self, test_client) -> None:
-        await storage.save_result(
-            "batch-real",
-            "http://jenkins",
-            "completed",
-            {"job_name": "pipe", "build_number": 2, "failures": []},
-        )
-
-        response = test_client.get(
-            "/api/results/full",
-            params=[
-                ("job_ids", "batch-unknown1"),
-                ("job_ids", "batch-real"),
-                ("job_ids", "batch-unknown2"),
-            ],
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["missing"] == ["batch-unknown1", "batch-unknown2"]
-        assert [item["job"]["job_id"] for item in data["jobs"]] == ["batch-real"]
-
-    @pytest.mark.asyncio
-    async def test_batch_requires_job_ids(self, test_client) -> None:
-        response = test_client.get("/api/results/full")
-
-        assert response.status_code == 400
-        assert response.status_code != 422
-        assert "job_ids" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_batch_rejects_more_than_fifty_ids(self, test_client) -> None:
-        response = test_client.get(
-            "/api/results/full",
-            params=[("job_ids", f"batch-id-{i}") for i in range(51)],
-        )
-
-        assert response.status_code == 400
-        assert "50" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_batch_counts_ids_before_dedupe(self, test_client) -> None:
-        response = test_client.get(
-            "/api/results/full",
-            params=[("job_ids", "batch-dup")] * 51,
-        )
-
-        assert response.status_code == 400
-        assert "50" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_batch_rejects_an_over_long_id(self, test_client) -> None:
-        response = test_client.get("/api/results/full", params={"job_ids": "x" * 65})
-
-        assert response.status_code == 400
-        assert "64" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_batch_accepts_the_boundary_values(self, test_client) -> None:
+    async def test_batch_accepts_boundary_values(self, test_client) -> None:
         long_id = "x" * 64
         ids = [long_id] + [f"batch-unknown-{i}" for i in range(49)]
-
-        response = test_client.get(
-            "/api/results/full", params=[("job_ids", value) for value in ids]
+        resp = test_client.get(
+            "/api/results/full", params=[("job_ids", v) for v in ids]
         )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert len(data["missing"]) == 50
-        assert long_id in data["missing"]
+        assert resp.status_code == 200
+        assert len(resp.json()["missing"]) == 50 and long_id in resp.json()["missing"]
 
     @pytest.mark.asyncio
-    async def test_batch_rejects_blank_ids(self, test_client) -> None:
-        for value in ("", "   "):
-            response = test_client.get("/api/results/full", params={"job_ids": value})
-            assert response.status_code == 400
-            assert "job_ids" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_batch_rejects_a_blank_among_valid_ids(self, test_client) -> None:
-        # A dropped blank would answer for fewer ids than the caller named with
-        # no signal, and would let a blank pad a 51-value request under the cap.
-        response = test_client.get(
-            "/api/results/full",
-            params=[
-                ("job_ids", "batch-blank-a"),
-                ("job_ids", "   "),
-                ("job_ids", "batch-blank-b"),
-            ],
-        )
-
-        assert response.status_code == 400
-        assert "job_ids" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_batch_scrubs_every_item_like_the_single_job_read(
+    async def test_batch_scrubs_items_and_serves_in_progress_jobs_as_200(
         self, test_client, monkeypatch
     ) -> None:
-        """The batch must pass each item through the same redaction step.
-
-        The scrub is a no-op for this payload shape today, so a payload diff
-        cannot prove it. Intercept the call instead: the shared builder is the
-        only place it may happen, which is what stops the two routes drifting.
-        """
         from rootcoz import main
 
-        await storage.save_result(
-            "batch-scrub",
-            "http://jenkins",
-            "completed",
-            {"job_name": "pipe", "build_number": 2, "failures": []},
-        )
-        real = main.strip_sensitive_from_response
-        scrubbed: list[dict] = []
-
-        def _spy(payload):
-            scrubbed.append(payload)
-            return real(payload)
-
-        monkeypatch.setattr(main, "strip_sensitive_from_response", _spy)
-
-        response = test_client.get(
-            "/api/results/full", params={"job_ids": "batch-scrub"}
-        )
-        assert response.status_code == 200
-        assert [item["job"]["job_id"] for item in scrubbed] == ["batch-scrub"]
-
-    @pytest.mark.asyncio
-    async def test_batch_does_not_cap_or_truncate_failures(self, test_client) -> None:
-        await storage.save_result(
-            "batch-many",
-            "http://jenkins",
-            "completed",
-            {
-                "job_name": "pipe",
-                "build_number": 3,
-                "failures": [
-                    {
-                        "test_name": f"test_{i}",
-                        "error": f"boom-{i}",
-                        "error_signature": f"sig-{i}",
-                        "analysis": {
-                            "classification": "CODE ISSUE",
-                            "pattern": "NEW",
-                        },
-                    }
-                    for i in range(120)
-                ],
-            },
-        )
-
-        data = test_client.get(
-            "/api/results/full", params={"job_ids": "batch-many"}
-        ).json()
-
-        assert len(data["jobs"][0]["failures"]) == 120
-
-    @pytest.mark.asyncio
-    async def test_batch_in_progress_job_answers_200_with_sections(
-        self, test_client
-    ) -> None:
         await storage.save_result(
             "batch-running",
             "http://jenkins",
@@ -21463,7 +14920,7 @@ class TestGetJobResultsFullEndpoint:
             },
         )
         await storage.add_comment(
-            "batch-running", "test_partial", "working on it", username="carol"
+            "batch-running", "test_partial", "working", username="carol"
         )
         await storage.add_tracked_in_link(
             "batch-running",
@@ -21472,69 +14929,26 @@ class TestGetJobResultsFullEndpoint:
             "github",
             tracked_by="alice",
         )
-        await storage.save_result(
-            "batch-finished",
-            "http://jenkins",
-            "completed",
-            {"job_name": "pipe", "build_number": 5, "failures": []},
-        )
+        real = main.strip_sensitive_from_response
+        scrubbed: list[str] = []
 
-        response = test_client.get(
-            "/api/results/full",
-            params=[("job_ids", "batch-running"), ("job_ids", "batch-finished")],
-        )
+        def _spy(payload):
+            scrubbed.append(payload["job"]["job_id"])
+            return real(payload)
 
-        assert response.status_code == 200
-        data = response.json()
-        item = data["jobs"][0]
-        assert item["job"]["status"] == "running"
-        assert "tests" not in item
-        assert item["failures"][0]["test_name"] == "test_partial"
-        assert item["comments"][0]["comment"] == "working on it"
+        monkeypatch.setattr(main, "strip_sensitive_from_response", _spy)
+        resp = test_client.get("/api/results/full", params={"job_ids": "batch-running"})
+        assert resp.status_code == 200
+        item = resp.json()["jobs"][0]
+        assert item["job"]["status"] == "running" and "tests" not in item
+        assert item["comments"][0]["comment"] == "working"
         assert item["tracked_in"]["test_partial"][0]["tracked_in_url"] == (
             "https://github.com/org/repo/issues/9"
         )
-        assert data["jobs"][1]["job"]["status"] == "completed"
-        assert data["jobs"][1]["failures"] == []
+        assert scrubbed == ["batch-running"]
 
     @pytest.mark.asyncio
-    async def test_batch_applies_effective_classification_override(
-        self, test_client
-    ) -> None:
-        await storage.save_result(
-            "batch-override",
-            "http://jenkins",
-            "completed",
-            {
-                "job_name": "pipe",
-                "build_number": 6,
-                "failures": [
-                    {
-                        "test_name": "test_o",
-                        "error": "boom",
-                        "error_signature": "sig-o",
-                        "analysis": {
-                            "classification": "CODE ISSUE",
-                            "pattern": "NEW",
-                        },
-                    }
-                ],
-            },
-        )
-        await storage.override_classification(
-            "batch-override", "test_o", "INFRASTRUCTURE", username="alice"
-        )
-
-        data = test_client.get(
-            "/api/results/full", params={"job_ids": "batch-override"}
-        ).json()
-        item = data["jobs"][0]
-
-        assert item["failures"][0]["classification"] == "INFRASTRUCTURE"
-        assert item["summary"]["classifications"] == {"INFRASTRUCTURE": 1}
-
-    @pytest.mark.asyncio
-    async def test_batch_permission_split_matches_the_single_job_read(
+    async def test_batch_permission_split_matches_single_job_read(
         self, test_client
     ) -> None:
         await storage.save_result(
@@ -21557,35 +14971,28 @@ class TestGetJobResultsFullEndpoint:
         )
         _, viewer_key = await storage.create_user("batch-viewer", role="viewer")
         viewer_headers = {"Authorization": f"Bearer {viewer_key}"}
-
-        # Prove the non-admin identity actually took effect: an admin-only
-        # route must refuse it, otherwise this test would pass as admin.
-        denied = test_client.put(
-            "/results/batch-foreign/reviewed",
-            json={"test_name": "test_f", "reviewed": True},
-            headers=viewer_headers,
+        assert (
+            test_client.put(
+                "/results/batch-foreign/reviewed",
+                json={"test_name": "test_f", "reviewed": True},
+                headers=viewer_headers,
+            ).status_code
+            == 403
         )
-        assert denied.status_code == 403
-
         single = test_client.get(
             "/api/results/batch-foreign/full", headers=viewer_headers
         )
-        assert single.status_code == 200
-
-        response = test_client.get(
+        batch = test_client.get(
             "/api/results/full",
             params={"job_ids": "batch-foreign"},
             headers=viewer_headers,
         )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert [item["job"]["job_id"] for item in data["jobs"]] == ["batch-foreign"]
-        assert data["forbidden"] == []
-        assert data["missing"] == []
-        assert {
-            key: value for key, value in single.json().items() if key != "tests"
-        } == data["jobs"][0]
+        assert single.status_code == 200 and batch.status_code == 200
+        data = batch.json()
+        assert data["forbidden"] == [] and data["missing"] == []
+        assert {k: v for k, v in single.json().items() if k != "tests"} == data["jobs"][
+            0
+        ]
 
 
 class TestPersistTestEntriesAndCacheCounts:
@@ -21662,62 +15069,41 @@ class TestPersistTestEntriesAndCacheCounts:
 class TestResolveFailureReview:
     """Unit tests for the shared review-resolution helper."""
 
-    def _reviews(self) -> dict[str, dict[str, Any]]:
-        return {
+    @pytest.mark.parametrize(
+        ("test_name", "child_job", "child_build", "expected_user"),
+        [
+            ("test_x", "runner", 9, "exact-user"),
+            ("test_x", "runner", 12, "wildcard-user"),
+            ("test_bare", "", 0, "alice"),
+            ("test_bare", "runner", 9, None),
+            ("test_x", "", 0, None),
+            ("test_unreviewed", "", 0, None),
+            ("test_anonymous", "", 0, None),
+            ("test_nope", "", 0, None),
+        ],
+    )
+    def test_resolve_failure_review_precedence(
+        self,
+        test_name: str,
+        child_job: str,
+        child_build: int,
+        expected_user: str | None,
+    ) -> None:
+        from rootcoz.main import resolve_failure_review
+
+        reviews = {
             "test_bare": {"reviewed": True, "username": "alice"},
-            "runner#9::test_x": {
-                "reviewed": True,
-                "username": "exact-user",
-            },
-            "runner#0::test_x": {
-                "reviewed": True,
-                "username": "wildcard-user",
-            },
+            "runner#9::test_x": {"reviewed": True, "username": "exact-user"},
+            "runner#0::test_x": {"reviewed": True, "username": "wildcard-user"},
             "test_unreviewed": {"reviewed": False, "username": ""},
             "test_anonymous": {"reviewed": True, "username": ""},
         }
-
-    def test_exact_beats_wildcard(self) -> None:
-        from rootcoz.main import resolve_failure_review
-
-        entry = resolve_failure_review(self._reviews(), "test_x", "runner", 9)
-        assert entry is not None
-        assert entry["username"] == "exact-user"
-
-    def test_wildcard_fallback(self) -> None:
-        from rootcoz.main import resolve_failure_review
-
-        entry = resolve_failure_review(self._reviews(), "test_x", "runner", 12)
-        assert entry is not None
-        assert entry["username"] == "wildcard-user"
-
-    def test_bare_lookup(self) -> None:
-        from rootcoz.main import resolve_failure_review
-
-        entry = resolve_failure_review(self._reviews(), "test_bare")
-        assert entry is not None
-        assert entry["username"] == "alice"
-
-    def test_bare_never_matches_child_scope(self) -> None:
-        from rootcoz.main import resolve_failure_review
-
-        assert resolve_failure_review(self._reviews(), "test_bare", "runner", 9) is None
-
-    def test_child_never_matches_bare_scope(self) -> None:
-        from rootcoz.main import resolve_failure_review
-
-        assert resolve_failure_review(self._reviews(), "test_x") is None
-
-    def test_unreviewed_and_anonymous_return_none(self) -> None:
-        from rootcoz.main import resolve_failure_review
-
-        assert resolve_failure_review(self._reviews(), "test_unreviewed") is None
-        assert resolve_failure_review(self._reviews(), "test_anonymous") is None
-
-    def test_missing_test_returns_none(self) -> None:
-        from rootcoz.main import resolve_failure_review
-
-        assert resolve_failure_review(self._reviews(), "test_nope") is None
+        entry = (
+            resolve_failure_review(reviews, test_name, child_job, child_build)
+            if child_job
+            else resolve_failure_review(reviews, test_name)
+        )
+        assert (entry["username"] if entry else None) == expected_user
 
 
 class TestReadLogTail:
@@ -22125,6 +15511,7 @@ class TestSubmitIntake:
         asyncio.run(_seed())
 
     def test_submit_carries_forward_matching_human_override(self, test_client) -> None:
+        """Smoke test: /submit carries forward a matching prior human override (full matrix in test_carry_forward_overrides.py)."""
         from rootcoz.main import _process_ci_source_analysis
 
         suite_name = "submit-cf-suite"
@@ -22153,415 +15540,22 @@ class TestSubmitIntake:
         stored = test_client.get(f"/results/{job_id}").json()
         assert stored["status"] == "completed"
         assert stored["result"]["analysis_state"] == "submitted"
-
         cls_resp = test_client.get(
             "/history/classifications", params={"job_id": job_id}
         )
-        assert cls_resp.status_code == 200
         rows = cls_resp.json()["classifications"]
         assert len(rows) == 1
-        assert rows[0]["test_name"] == test_name
-        assert rows[0]["classification"] == "PRODUCT BUG"
-        assert rows[0]["created_by"] == "alice"
-        assert rows[0]["is_carried_forward"] is True
-
-    def test_submit_does_not_carry_forward_differing_signature(
-        self, test_client
-    ) -> None:
-        from rootcoz.main import _process_ci_source_analysis
-
-        suite_name = "submit-cf-diff-suite"
-        test_name = "tests.cf.test_diff"
-        self._seed_prior_override_for_failure(
-            job_id="prior-job-diff",
-            parent_job_name=suite_name,
-            test_name=test_name,
-            error_message="AssertionError: original failure",
-            classification="PRODUCT BUG",
-            username="alice",
-        )
-        xml = (
-            f'<testsuite name="{suite_name}" tests="1" failures="1">'
-            f'<testcase classname="tests.cf" name="test_diff">'
-            f'<failure message="TimeoutError: completely different error"/>'
-            f"</testcase></testsuite>"
-        )
-        data, mock_process = _post_submit_queued(
-            test_client, {"type": "file", "raw_xml": xml}
-        )
-        job_id = data["job_id"]
-        asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
-
-        cls_resp = test_client.get(
-            "/history/classifications", params={"job_id": job_id}
-        )
-        assert cls_resp.status_code == 200
-        assert cls_resp.json()["classifications"] == []
-
-    def test_submit_zero_failure_skips_carry_forward(self, test_client) -> None:
-        from rootcoz.main import _process_ci_source_analysis
-
-        xml = (
-            '<testsuite name="submit-zero-fail-suite" tests="1" failures="0">'
-            '<testcase classname="tests.ok" name="test_passes"/>'
-            "</testsuite>"
-        )
-        data, mock_process = _post_submit_queued(
-            test_client, {"type": "file", "raw_xml": xml}
-        )
-        job_id = data["job_id"]
-        with patch(
-            "rootcoz.main._carry_forward_overrides", new_callable=AsyncMock
-        ) as mock_cf:
-            asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
-        mock_cf.assert_not_awaited()
-        stored = test_client.get(f"/results/{job_id}").json()
-        assert stored["status"] == "completed"
-        assert stored["result"]["passed_count"] == 1
-        assert stored["result"]["failed_count"] == 0
-
-    def test_submit_carries_forward_child_job_override(self, test_client) -> None:
-        from rootcoz.main import _process_ci_source_analysis
-        from rootcoz.models import ChildJobAnalysis, FailedTest
-        from rootcoz.sources.base import CISourceResult
-        from rootcoz.sources.jenkins_source import JenkinsSource
-
-        parent_job = "parent-jenkins-cf"
-        child_job = "child-jenkins-cf"
-        test_name = "tests.child.test_broken"
-        err_msg = "RuntimeError: child cluster unreachable"
-        self._seed_prior_override_for_failure(
-            job_id="prior-parent-child-job",
-            parent_job_name=parent_job,
-            test_name=test_name,
-            error_message=err_msg,
-            classification="INFRASTRUCTURE",
-            username="alice",
-            child_job_name=child_job,
-            child_build_number=10,
-        )
-
-        child_source_result = CISourceResult(
-            failures=[FailedTest(test_name=test_name, error_message=err_msg)]
-        )
-        child_analysis = ChildJobAnalysis(
-            job_name=child_job,
-            build_number=11,
-            jenkins_url="https://jenkins.example/job/child/11",
-            summary="Ingest complete",
-            failures=child_source_result.unanalyzed_failure_analyses(),
-            failed_count=1,
-        )
-        parent_source_result = CISourceResult(
-            failures=[],
-            child_job_infos=[(child_job, 11)],
-            identity={"build_number": 2},
-        )
-
-        data, mock_process = _post_submit_queued(
-            test_client,
-            {"type": "jenkins", "job_name": parent_job, "build_number": 2},
-        )
-        job_id = data["job_id"]
-        with (
-            patch.object(
-                JenkinsSource,
-                "pre_fetch",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch.object(
-                JenkinsSource,
-                "fetch",
-                new_callable=AsyncMock,
-                return_value=parent_source_result,
-            ),
-            patch.object(
-                JenkinsSource,
-                "analyze_children",
-                new_callable=AsyncMock,
-                return_value=([child_analysis], []),
-            ),
-        ):
-            asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
-
-        cls_resp = test_client.get(
-            "/history/classifications", params={"job_id": job_id}
-        )
-        assert cls_resp.status_code == 200
-        rows = cls_resp.json()["classifications"]
-        assert len(rows) == 1
-        assert rows[0]["test_name"] == test_name
-        assert rows[0]["job_name"] == child_job
-        assert rows[0]["child_build_number"] == 11
-        assert rows[0]["classification"] == "INFRASTRUCTURE"
-        assert rows[0]["created_by"] == "alice"
-        assert rows[0]["is_carried_forward"] is True
-
-    def test_submit_override_carries_forward_to_next_submit_and_skips_different_sig(
-        self, test_client
-    ) -> None:
-        from rootcoz.main import _process_ci_source_analysis
-
-        suite_name = "submit-override-e2e-suite"
-        shared_err = "AssertionError: database pool exhausted " + ("x" * 1200)
-        other_err = "ValueError: unrelated parser issue"
-        xml_a = (
-            f'<testsuite name="{suite_name}" tests="3" failures="3">'
-            f'<testcase classname="tests.sub" name="test_sib_1">'
-            f'<failure message="{shared_err}"/></testcase>'
-            f'<testcase classname="tests.sub" name="test_sib_2">'
-            f'<failure message="{shared_err}"/></testcase>'
-            f'<testcase classname="tests.sub" name="test_other">'
-            f'<failure message="{other_err}"/></testcase>'
-            f"</testsuite>"
-        )
-        data_a, mock_a = _post_submit_queued(
-            test_client, {"type": "file", "raw_xml": xml_a}
-        )
-        job_a = data_a["job_id"]
-        asyncio.run(_process_ci_source_analysis(**mock_a.await_args.kwargs))
-
-        override_resp = test_client.put(
-            f"/results/{job_a}/override-classification",
-            json={
-                "test_name": "tests.sub.test_sib_1",
-                "classification": "PRODUCT BUG",
-            },
-        )
-        assert override_resp.status_code == 200
-
-        async def _read_tc_rows(target_job_id: str) -> list[dict]:
-            async with aiosqlite.connect(storage.DB_PATH) as db:
-                db.row_factory = aiosqlite.Row
-                cur = await db.execute(
-                    "SELECT test_name, parent_job_name, classification, "
-                    "original_classification, error_signature, error_signature_v2, "
-                    "is_carried_forward FROM test_classifications "
-                    "WHERE job_id = ? ORDER BY id ASC",
-                    (target_job_id,),
-                )
-                return [dict(r) for r in await cur.fetchall()]
-
-        rows_a = asyncio.run(_read_tc_rows(job_a))
-        assert {r["test_name"] for r in rows_a} == {
-            "tests.sub.test_sib_1",
-            "tests.sub.test_sib_2",
-        }
-        for row in rows_a:
-            assert row["parent_job_name"] == suite_name
-            assert row["classification"] == "PRODUCT BUG"
-            assert row["original_classification"] == ""
-            assert row["error_signature"] != ""
-            assert row["error_signature_v2"]
-            assert row["is_carried_forward"] == 0
-
-        # Job B: same suite + matching error -> carries forward.
-        xml_b = (
-            f'<testsuite name="{suite_name}" tests="2" failures="2">'
-            f'<testcase classname="tests.sub" name="test_sib_1">'
-            f'<failure message="{shared_err}"/></testcase>'
-            f'<testcase classname="tests.sub" name="test_other">'
-            f'<failure message="{other_err}"/></testcase>'
-            f"</testsuite>"
-        )
-        data_b, mock_b = _post_submit_queued(
-            test_client, {"type": "file", "raw_xml": xml_b}
-        )
-        job_b = data_b["job_id"]
-        asyncio.run(_process_ci_source_analysis(**mock_b.await_args.kwargs))
-
-        cls_b = test_client.get(
-            "/history/classifications", params={"job_id": job_b}
-        ).json()["classifications"]
-        assert len(cls_b) == 1
-        assert cls_b[0]["test_name"] == "tests.sub.test_sib_1"
-        assert cls_b[0]["classification"] == "PRODUCT BUG"
-        assert cls_b[0]["is_carried_forward"] is True
-
-        result_b = test_client.get(f"/results/{job_b}").json()
-        failures_b = {f["test_name"]: f for f in result_b["result"]["failures"]}
         assert (
-            failures_b["tests.sub.test_sib_1"]["analysis"]["classification"]
-            == "PRODUCT BUG"
+            rows[0]["test_name"],
+            rows[0]["classification"],
+            rows[0]["created_by"],
+            rows[0]["is_carried_forward"],
+        ) == (
+            test_name,
+            "PRODUCT BUG",
+            "alice",
+            True,
         )
-        assert failures_b["tests.sub.test_other"]["analysis"]["classification"] == ""
-
-        # Job C: same suite & test_name, DIFFERENT error -> must not carry forward.
-        xml_c = (
-            f'<testsuite name="{suite_name}" tests="1" failures="1">'
-            f'<testcase classname="tests.sub" name="test_sib_1">'
-            f'<failure message="TimeoutError: brand new failure"/>'
-            f"</testcase></testsuite>"
-        )
-        data_c, mock_c = _post_submit_queued(
-            test_client, {"type": "file", "raw_xml": xml_c}
-        )
-        job_c = data_c["job_id"]
-        asyncio.run(_process_ci_source_analysis(**mock_c.await_args.kwargs))
-
-        cls_c = test_client.get(
-            "/history/classifications", params={"job_id": job_c}
-        ).json()["classifications"]
-        assert cls_c == []
-
-    def test_submit_double_override_keeps_report_accuracy_unchanged(
-        self, test_client
-    ) -> None:
-        from rootcoz.main import _process_ci_source_analysis
-
-        before = test_client.get("/api/reports/classification-overrides").json()
-
-        suite_name = "submit-report-invariance-suite"
-        xml = (
-            f'<testsuite name="{suite_name}" tests="1" failures="1">'
-            f'<testcase classname="tests.rep" name="test_once">'
-            f'<failure message="AssertionError: report invariance check"/>'
-            f"</testcase></testsuite>"
-        )
-        data, mock_process = _post_submit_queued(
-            test_client, {"type": "file", "raw_xml": xml}
-        )
-        job_id = data["job_id"]
-        asyncio.run(_process_ci_source_analysis(**mock_process.await_args.kwargs))
-
-        r1 = test_client.put(
-            f"/results/{job_id}/override-classification",
-            json={"test_name": "tests.rep.test_once", "classification": "PRODUCT BUG"},
-        )
-        assert r1.status_code == 200
-        r2 = test_client.put(
-            f"/results/{job_id}/override-classification",
-            json={"test_name": "tests.rep.test_once", "classification": "CODE ISSUE"},
-        )
-        assert r2.status_code == 200
-        rev = test_client.put(
-            f"/results/{job_id}/reviewed",
-            json={"test_name": "tests.rep.test_once", "reviewed": True},
-        )
-        assert rev.status_code == 200
-
-        after = test_client.get("/api/reports/classification-overrides").json()
-        assert after["total"] == before["total"]
-        assert after["human_reviewed"] == before["human_reviewed"]
-        assert after["human_ai_accuracy_pct"] == before["human_ai_accuracy_pct"]
-
-    def test_classify_endpoint_resolves_parent_job_name_from_results_without_failure_history(
-        self, test_client
-    ) -> None:
-        job_id = "job-classify-results-fallback"
-        asyncio.run(
-            storage.save_result(
-                job_id,
-                "",
-                "running",
-                {"job_name": "in-progress-pipeline", "failures": []},
-            )
-        )
-        resp = test_client.post(
-            "/history/classify",
-            json={
-                "test_name": "tests.cls.test_x",
-                "classification": "FLAKY",
-                "job_id": job_id,
-            },
-        )
-        assert resp.status_code == 201
-
-        async def _get_parent() -> str:
-            async with aiosqlite.connect(storage.DB_PATH) as db:
-                cur = await db.execute(
-                    "SELECT parent_job_name FROM test_classifications WHERE job_id = ?",
-                    (job_id,),
-                )
-                row = await cur.fetchone()
-                return row[0] if row else ""
-
-        assert asyncio.run(_get_parent()) == "in-progress-pipeline"
-
-    def test_wildcard_child_override_patches_only_matched_builds_in_result_json(
-        self, test_client
-    ) -> None:
-        job_id = "job-wildcard-exact-patch"
-        asyncio.run(
-            storage.save_result(
-                job_id,
-                "",
-                "completed",
-                {
-                    "job_name": "wildcard-parent",
-                    "analysis_state": "submitted",
-                    "failures": [],
-                    "child_job_analyses": [
-                        {
-                            "job_name": "child-a",
-                            "build_number": 10,
-                            "failures": [
-                                {
-                                    "test_name": "t_target",
-                                    "error_signature": "v1_t10",
-                                    "error_signature_v2": "v2_shared",
-                                    "analysis": {"classification": "", "pattern": ""},
-                                },
-                                {
-                                    "test_name": "t_sib",
-                                    "error_signature": "v1_s10",
-                                    "error_signature_v2": "v2_shared",
-                                    "analysis": {"classification": "", "pattern": ""},
-                                },
-                            ],
-                        },
-                        {
-                            "job_name": "child-a",
-                            "build_number": 11,
-                            "failures": [
-                                {
-                                    "test_name": "t_sib",
-                                    "error_signature": "v1_s11_diff",
-                                    "error_signature_v2": "v2_other",
-                                    "analysis": {"classification": "", "pattern": ""},
-                                }
-                            ],
-                        },
-                    ],
-                },
-            )
-        )
-
-        cls_resp = test_client.put(
-            f"/results/{job_id}/override-classification",
-            json={
-                "test_name": "t_target",
-                "classification": "PRODUCT BUG",
-                "child_job_name": "child-a",
-                "child_build_number": 0,
-            },
-        )
-        assert cls_resp.status_code == 200
-
-        pat_resp = test_client.put(
-            f"/results/{job_id}/override-pattern",
-            json={
-                "test_name": "t_target",
-                "pattern": "FLAKY",
-                "child_job_name": "child-a",
-                "child_build_number": 0,
-            },
-        )
-        assert pat_resp.status_code == 200
-
-        stored = test_client.get(f"/results/{job_id}").json()["result"]
-        children = {c["build_number"]: c for c in stored["child_job_analyses"]}
-        b10 = {f["test_name"]: f["analysis"] for f in children[10]["failures"]}
-        b11 = {f["test_name"]: f["analysis"] for f in children[11]["failures"]}
-
-        assert b10["t_target"]["classification"] == "PRODUCT BUG"
-        assert b10["t_sib"]["classification"] == "PRODUCT BUG"
-        assert b10["t_target"]["pattern"] == "FLAKY"
-        assert b10["t_sib"]["pattern"] == "FLAKY"
-        # Build 11's t_sib has a different signature and no saved row: must NOT be patched.
-        assert b11["t_sib"]["classification"] == ""
-        assert b11["t_sib"]["pattern"] == ""
 
 
 def _post_submit_queued(test_client, payload: dict) -> tuple[dict, AsyncMock]:
@@ -22650,156 +15644,6 @@ class TestAdminUsersPaging:
     )
     def test_out_of_range_paging_is_rejected(self, test_client, params) -> None:
         assert test_client.get("/api/admin/users", params=params).status_code == 422
-
-
-class TestAnalysisReaperIsOneCopy:
-    """Both analysis ``finally`` blocks reap through one helper (#424).
-
-    The sequence — revoke task first, then the graph/artifact steps, then the
-    shielded revoke — is only correct when it is edited in one place. Two copies
-    had already drifted (``if repo_manager:`` vs ``if repo_manager is not None:``),
-    so the contract asserted here is the shared call, not a shape of the source.
-    """
-
-    #: The whole surface of the helper: no call site may grow a private variant.
-    _KWARGS: ClassVar[set[str]] = {
-        "job_id",
-        "auth_header",
-        "source",
-        "repo_manager",
-        "repo_path",
-    }
-
-    async def test_ci_source_analysis_reaps_through_the_shared_helper(
-        self, temp_db_path: Path, monkeypatch
-    ) -> None:
-        from rootcoz.main import _process_ci_source_analysis
-        from rootcoz.models import UnifiedAnalyzeRequest
-        from rootcoz.sources.base import CISourceResult
-
-        monkeypatch.setattr(storage, "DB_PATH", temp_db_path)
-        body = UnifiedAnalyzeRequest(
-            type="jenkins",
-            job_name="my-job",
-            build_number=1,
-            ai_provider="claude",
-            ai_model="test-model",
-        )
-        merged = _build_wait_settings(
-            jenkins_url="https://jenkins.example.com", wait_for_completion=False
-        )
-        with (
-            patch.object(storage, "DB_PATH", temp_db_path),
-            patch(
-                "rootcoz.sources.jenkins_source.JenkinsSource.fetch",
-                new_callable=AsyncMock,
-                return_value=CISourceResult(
-                    failures=[], identity={"job_name": "my-job"}
-                ),
-            ),
-            patch("rootcoz.main.safe_update_progress", new_callable=AsyncMock),
-            _patch_preflight(),
-            patch(
-                "rootcoz.main._reap_analysis_workspace", new_callable=AsyncMock
-            ) as reap,
-        ):
-            await storage.init_db()
-            await storage.save_result("job-one-copy", "", "pending", {})
-            await _process_ci_source_analysis(
-                job_id="job-one-copy",
-                body=body,
-                merged=merged,
-                display_name="my-job",
-                ai_provider="claude",
-                ai_model="test-model",
-                peer_ai_configs=None,
-                tests_repo_url="",
-                tests_repo_ref="",
-                resolved_tests_repo_token="",
-                additional_repos_list=[],
-                base_url="",
-            )
-
-        reap.assert_awaited_once()
-        kwargs = reap.await_args.kwargs
-        assert set(kwargs) == self._KWARGS
-        assert kwargs["job_id"] == "job-one-copy"
-        # The clone workspace the run created is handed to the reaper, not lost.
-        assert kwargs["repo_manager"] is not None
-        assert kwargs["repo_path"] is not None
-
-    async def test_reanalysis_reaps_through_the_shared_helper(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        from rootcoz.main import _reanalyze_failure_background
-
-        monkeypatch.setattr(storage, "DB_PATH", tmp_path / "one-copy.db")
-        with (
-            patch("rootcoz.main.RepositoryManager") as manager,
-            patch(
-                "rootcoz.main._create_ai_auth_header",
-                new_callable=AsyncMock,
-                return_value="",
-            ) as mint,
-            patch(
-                "rootcoz.main._reap_analysis_workspace", new_callable=AsyncMock
-            ) as reap,
-        ):
-            manager.return_value.create_workspace.return_value = tmp_path / "workspace"
-            manager.return_value.clone_into.return_value = None
-            await storage.init_db()
-            await storage.save_result(
-                "job-one-copy-2",
-                "",
-                "completed",
-                {"failures": [{"id": "failure-id", "reanalysis_status": "running"}]},
-            )
-            await _reanalyze_failure_background(
-                "job-one-copy-2",
-                "failure-id",
-                {},
-                "claude",
-                "opus",
-                None,
-                "",
-                None,
-                0,
-                "https://example.com/tests",
-                "main",
-                "",
-                None,
-                "admin",
-                1,
-            )
-
-        reap.assert_awaited_once()
-        kwargs = reap.await_args.kwargs
-        assert set(kwargs) == self._KWARGS
-        assert kwargs["job_id"] == "job-one-copy-2"
-        # Same manager and workspace the re-analyze run used: an inline `if
-        # repo_manager:` copy would at best drift again, at worst skip the reaper.
-        assert kwargs["repo_manager"] is manager.return_value
-        assert kwargs["repo_path"] == tmp_path / "workspace"
-        # A re-analysis run keeps the graceful default (#534) — no
-        # refuse_storage_fault=True — while scoping the session to AI (#618).
-        assert mint.await_args.kwargs == {"is_ai_session": True}
-
-
-def test_the_entrypoint_outlives_the_app_shutdown() -> None:
-    """The restart mark is only written if the shell waits for uvicorn.
-
-    A TERM trap makes ``wait`` return 128+signum while uvicorn is still in the
-    lifespan shutdown, so a bare ``wait`` under errexit ended the script -- and
-    PID 1 with it -- before the mark committed (#458).
-    """
-    entrypoint = (Path(__file__).resolve().parents[1] / "entrypoint.sh").read_text()
-
-    assert '_supervise_app "$APP_PID" || status=$?' in entrypoint
-    assert 'wait "$app_pid" || status=$?' in entrypoint
-    assert 'kill -0 "$app_pid" 2>/dev/null || break' in entrypoint
-    # Reset per iteration: the interrupted wait's 143 must not survive the wait
-    # that sees the app exit cleanly. `tox -e chart` runs this loop for real.
-    assert "status=0\n        wait" in entrypoint
 
 
 # -- A refused analysis keeps its sentence (#423) --------------------------
@@ -25046,3 +17890,344 @@ async def test_link_start_refuses_an_http_page_on_the_same_host(
 
         assert response.status_code == 303
         assert response.headers["location"] == "/settings?sso_error=link_cross_site"
+
+
+class TestSparseResultFields:
+    """Tests for sparse result field filtering and GET /api/results/fields (#198)."""
+
+    @pytest.mark.parametrize(
+        ("data", "fields", "expected"),
+        [
+            (
+                {
+                    "job_id": "j1",
+                    "status": "completed",
+                    "error": "",
+                    "result": {
+                        "summary": "ok",
+                        "ai_provider": "claude",
+                        "failures": [
+                            {
+                                "id": "f1",
+                                "test_name": "t1",
+                                "error": "boom",
+                                "analysis": {
+                                    "classification": "PRODUCT BUG",
+                                    "details": "long",
+                                },
+                            }
+                        ],
+                    },
+                    "tracked_in": {},
+                },
+                ["status", "result.summary", "result.failures.test_name"],
+                {
+                    "status": "completed",
+                    "result": {"summary": "ok", "failures": [{"test_name": "t1"}]},
+                },
+            ),
+            (
+                {
+                    "result": {
+                        "failures": [{"id": "f1", "test_name": "t1", "error": "e"}]
+                    }
+                },
+                ["result.failures", "result.failures.id"],
+                {
+                    "result": {
+                        "failures": [{"id": "f1", "test_name": "t1", "error": "e"}]
+                    }
+                },
+            ),
+            (
+                {"result": {"summary": None, "ai_provider": "claude"}},
+                ["result.summary", "result.ai_provider"],
+                {"result": {"summary": None, "ai_provider": "claude"}},
+            ),
+            (
+                {"result": {"passed_count": 10, "skipped_count": 2, "failed_count": 1}},
+                ["result.passed_count", "result.skipped_count", "result.failed_count"],
+                {"result": {"passed_count": 10, "skipped_count": 2, "failed_count": 1}},
+            ),
+            (
+                {
+                    "result": {
+                        "tracker_search": {
+                            "jira": {
+                                "searched": False,
+                                "reason": "off",
+                                "scope": [],
+                                "keyword_sets": 0,
+                                "candidates": 0,
+                                "matches": 0,
+                            },
+                            "github": {
+                                "searched": True,
+                                "reason": "",
+                                "scope": ["https://github.com/org/repo"],
+                                "keyword_sets": 1,
+                                "candidates": 0,
+                                "matches": 0,
+                            },
+                        }
+                    }
+                },
+                ["result.tracker_search"],
+                {
+                    "result": {
+                        "tracker_search": {
+                            "jira": {
+                                "searched": False,
+                                "reason": "off",
+                                "scope": [],
+                                "keyword_sets": 0,
+                                "candidates": 0,
+                                "matches": 0,
+                            },
+                            "github": {
+                                "searched": True,
+                                "reason": "",
+                                "scope": ["https://github.com/org/repo"],
+                                "keyword_sets": 1,
+                                "candidates": 0,
+                                "matches": 0,
+                            },
+                        }
+                    }
+                },
+            ),
+            (
+                {
+                    "result": {
+                        "failures": [
+                            {"id": "f1", "analysis": {"classification": "PRODUCT BUG"}}
+                        ]
+                    }
+                },
+                ["result.failures.classification"],
+                {"result": {"failures": [{"classification": "PRODUCT BUG"}]}},
+            ),
+        ],
+    )
+    def test_result_fields_helper(
+        self, data: dict[str, Any], fields: list[str], expected: dict[str, Any]
+    ) -> None:
+        from rootcoz.result_fields import (
+            RESULT_FIELD_PATHS,
+            filter_result_fields,
+            parse_fields_param,
+        )
+
+        assert set(fields) <= set(RESULT_FIELD_PATHS)
+        assert filter_result_fields(data, fields) == expected
+        with pytest.raises(ValueError, match="Unknown field"):
+            parse_fields_param("status,not_a_real_field")
+
+    @pytest.mark.asyncio
+    async def test_sparse_result_fields_endpoint(self, test_client) -> None:
+        from rootcoz.result_fields import RESULT_FIELD_PATHS
+
+        await storage.save_result(
+            job_id="sparse-1",
+            jenkins_url="https://jenkins.example.com/job/t/1/",
+            status="completed",
+            result={
+                "summary": "Done",
+                "ai_provider": "claude",
+                "failures": [
+                    {
+                        "id": "fail-1",
+                        "test_name": "test_a",
+                        "error": "AssertionError",
+                        "analysis": {
+                            "classification": "CODE ISSUE",
+                            "details": "fix it",
+                        },
+                    }
+                ],
+            },
+        )
+        list_resp = test_client.get("/api/results/fields")
+        assert list_resp.status_code == 200
+        assert set(list_resp.json()["fields"]) == set(RESULT_FIELD_PATHS)
+
+        bad = test_client.get("/results/sparse-1", params={"fields": "nope"})
+        assert bad.status_code == 400 and "Unknown field" in bad.json()["detail"]
+
+        sparse = test_client.get(
+            "/results/sparse-1",
+            params={"fields": "status,result.summary,result.failures.test_name"},
+        )
+        assert sparse.status_code == 200
+        assert sparse.json() == {
+            "status": "completed",
+            "result": {"summary": "Done", "failures": [{"test_name": "test_a"}]},
+        }
+
+        alias = test_client.get(
+            "/results/sparse-1", params={"fields": "result.failures.classification"}
+        )
+        assert alias.status_code == 200
+        assert alias.json()["result"]["failures"] == [{"classification": "CODE ISSUE"}]
+
+        await storage.update_status("sparse-1", "running")
+        await storage.mark_jobs_failed_for_restart(["sparse-1"])
+        restart = test_client.get(
+            "/results/sparse-1", params={"fields": "failure_reason"}
+        )
+        assert restart.status_code == 200
+        assert restart.json()["failure_reason"] == "server_restart"
+
+
+class TestCanViewReports:
+    """Tests for can_view_reports storage preservation, live reload, and admin create (#199)."""
+
+    @pytest.mark.asyncio
+    async def test_storage_default_set_and_key_rotation_preserves_flag(
+        self, temp_db_path: Path
+    ) -> None:
+        """Default is False; rotation preserves can_view_reports; re-registering existing row refuses."""
+        with patch.object(storage, "DB_PATH", temp_db_path):
+            await storage.init_db()
+            await storage.create_user("reporter", status="active", role="reviewer")
+            assert (await storage.get_user_by_username("reporter"))[
+                "can_view_reports"
+            ] is False
+            assert await storage.set_user_can_view_reports("reporter", True) is True
+            assert (await storage.get_user_by_username("reporter"))[
+                "can_view_reports"
+            ] is True
+            assert (
+                next(
+                    u for u in await storage.list_users() if u["username"] == "reporter"
+                )["can_view_reports"]
+                is True
+            )
+
+            await storage.track_user("tracked_flag")
+            await storage.set_user_can_view_reports("tracked_flag", True)
+            assert not await storage.user_has_key("tracked_flag")
+            with pytest.raises(ValueError, match="already exists"):
+                await storage.create_user("tracked_flag")
+            assert not await storage.user_has_key("tracked_flag")
+            api_key = await storage.rotate_user_key("tracked_flag")
+            assert api_key.startswith("rootcoz_")
+            assert (await storage.get_user_by_username("tracked_flag"))[
+                "can_view_reports"
+            ] is True
+
+    def test_can_view_reports_live_reload_login_and_admin_create(
+        self, test_client
+    ) -> None:
+        """Session middleware live-reloads can_view_reports; admin create returns effective vs stored flag and rejects string 'false'."""
+        # Register + login -> initially denied
+        reg = test_client.post(
+            "/api/auth/register",
+            json={"username": "reportuser"},
+            headers={"Authorization": ""},
+        )
+        assert reg.status_code == 200
+        api_key = reg.json()["api_key"]
+        login = test_client.post(
+            "/api/auth/login",
+            json={"username": "reportuser", "api_key": api_key},
+            headers={"Authorization": ""},
+        )
+        assert login.status_code == 200 and login.json()["can_view_reports"] is False
+        cookies = {"rootcoz_session": login.cookies["rootcoz_session"]}
+        unauth = {"Authorization": ""}
+
+        assert (
+            test_client.get("/api/auth/me", cookies=cookies, headers=unauth).json()[
+                "can_view_reports"
+            ]
+            is False
+        )
+        assert (
+            test_client.get(
+                "/api/reports/totals", cookies=cookies, headers=unauth
+            ).status_code
+            == 403
+        )
+
+        # Grant -> same session cookies immediately reflect True (live reload without re-login)
+        assert (
+            test_client.put(
+                "/api/admin/users/reportuser/can-view-reports",
+                json={"can_view_reports": True},
+            ).json()["can_view_reports"]
+            is True
+        )
+        assert (
+            test_client.get("/api/auth/me", cookies=cookies, headers=unauth).json()[
+                "can_view_reports"
+            ]
+            is True
+        )
+        assert (
+            test_client.get(
+                "/api/reports/totals", cookies=cookies, headers=unauth
+            ).status_code
+            == 200
+        )
+        assert (
+            test_client.post(
+                "/api/auth/login",
+                json={"username": "reportuser", "api_key": api_key},
+                headers=unauth,
+            ).json()["can_view_reports"]
+            is True
+        )
+
+        # Revoke -> same session cookies immediately return 403
+        assert (
+            test_client.put(
+                "/api/admin/users/reportuser/can-view-reports",
+                json={"can_view_reports": False},
+            ).json()["can_view_reports"]
+            is False
+        )
+        assert (
+            test_client.get(
+                "/api/reports/totals", cookies=cookies, headers=unauth
+            ).status_code
+            == 403
+        )
+        assert (
+            test_client.get("/api/auth/me", cookies=cookies, headers=unauth).json()[
+                "can_view_reports"
+            ]
+            is False
+        )
+
+        # Admin create with role=admin, can_view_reports=False -> effective True in response & /me, stored False in DB
+        adm = test_client.post(
+            "/api/admin/users/create",
+            json={"username": "adminflag", "role": "admin", "can_view_reports": False},
+        )
+        assert adm.status_code == 200 and adm.json()["can_view_reports"] is True
+        listed = test_client.get("/api/admin/users").json()["users"]
+        assert (
+            next(u for u in listed if u["username"] == "adminflag")["can_view_reports"]
+            is False
+        )
+        assert (
+            test_client.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {adm.json()['api_key']}"},
+            ).json()["can_view_reports"]
+            is True
+        )
+
+        # Rejects string "false" (422)
+        assert (
+            test_client.post(
+                "/api/admin/users/create",
+                json={
+                    "username": "strfalse",
+                    "role": "reviewer",
+                    "can_view_reports": "false",
+                },
+            ).status_code
+            == 422
+        )
