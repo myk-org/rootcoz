@@ -3693,6 +3693,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # _job_tasks, and the mark needs the ids that were in flight.
         in_flight = list(_job_tasks)
         pending = list(_background_tasks)
+        _cancel_active_backup_threads()
         for task in pending:
             task.cancel()
         # Marking and draining share ONE budget, because they are one shutdown:
@@ -3722,6 +3723,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 # would cut a delete that had time to finish and leave its tree
                 # behind for the next boot's reclaim.
                 await wait_for_reaper()
+                await _wait_for_backup_threads(cancel_pending=True)
         unfinished = [task for task in pending if not task.done()]
         # The escape is the ceiling, and it fires for every way work can outlive
         # this lifespan: a tracked task that is not ``done()`` (a cancelled task
@@ -3731,11 +3733,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # it past the grace period. When everything finished inside the budget
         # this is skipped and the fast path below runs.
         reaper_busy = not reaper_idle()
-        if unfinished or reaper_busy:
+        backup_busy = not _backup_threads_idle()
+        if unfinished or reaper_busy or backup_busy:
             logger.warning(
                 f"Shutdown budget ({SHUTDOWN_DRAIN_SECONDS}s) expired or work is "
                 f"still running: abandoning {len(unfinished)} in-flight task(s)"
                 + (" and a running reaper delete" if reaper_busy else "")
+                + (" and running backup worker(s)" if backup_busy else "")
             )
             # Returning would hand the pod back to the grace deadline: uvicorn's
             # asyncio.run() cancels every task still on the loop and gathers it
@@ -17639,13 +17643,100 @@ _DB_BACKUP_ERROR_MAP: tuple[tuple[type[Exception], int, str, str, str, bool], ..
 )
 
 
+_active_backup_threads: set[
+    tuple[threading.Event, asyncio.AbstractEventLoop, asyncio.Event]
+] = set()
+_active_backup_cancels: set[threading.Event] = set()
+_active_backup_threads_lock = threading.Lock()
+
+
+def _start_tracked_backup_thread[T](
+    fn: Callable[[], T], *, cancel_event: threading.Event | None = None
+) -> asyncio.Future[T]:
+    """Run ``fn`` in the default executor while tracking the live worker thread."""
+    loop = asyncio.get_running_loop()
+    done_event = threading.Event()
+    async_done = asyncio.Event()
+    entry = (done_event, loop, async_done)
+    started = False
+
+    def _untrack() -> None:
+        with _active_backup_threads_lock:
+            _active_backup_threads.discard(entry)
+            if cancel_event is not None:
+                _active_backup_cancels.discard(cancel_event)
+        done_event.set()
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(async_done.set)
+
+    def _run() -> T:
+        nonlocal started
+        with _active_backup_threads_lock:
+            started = True
+        try:
+            return fn()
+        finally:
+            _untrack()
+
+    with _active_backup_threads_lock:
+        _active_backup_threads.add(entry)
+        if cancel_event is not None:
+            _active_backup_cancels.add(cancel_event)
+    try:
+        fut = loop.run_in_executor(None, _run)
+    except BaseException:
+        _untrack()
+        raise
+
+    def _on_done(done_fut: asyncio.Future[T]) -> None:
+        if not done_fut.cancelled():
+            return
+        with _active_backup_threads_lock:
+            if started:
+                return
+        _untrack()
+
+    fut.add_done_callback(_on_done)
+    return fut
+
+
+def _cancel_active_backup_threads() -> None:
+    """Signal all in-flight backup workers to abort during shutdown."""
+    with _active_backup_threads_lock:
+        cancels = list(_active_backup_cancels)
+    for ev in cancels:
+        ev.set()
+
+
+def _backup_threads_idle() -> bool:
+    """Return True when no tracked backup or cleanup executor thread is running."""
+    with _active_backup_threads_lock:
+        return not _active_backup_threads
+
+
+async def _wait_for_backup_threads(*, cancel_pending: bool = False) -> None:
+    """Wait until every tracked backup/cleanup worker thread has exited. When *cancel_pending* is True, signals all in-flight backup cancel events on each polling round while waiting."""
+    current_loop = asyncio.get_running_loop()
+    while True:
+        with _active_backup_threads_lock:
+            pending = list(_active_backup_threads)
+        if not pending:
+            return
+        if cancel_pending:
+            _cancel_active_backup_threads()
+        for done_event, entry_loop, async_done in pending:
+            if entry_loop is current_loop:
+                await async_done.wait()
+            else:
+                while not done_event.is_set():
+                    await asyncio.sleep(0.01)
+
+
 async def _run_shielded_off_loop_cleanup(fn: Callable[[], None], label: str) -> None:
     """Run sync cleanup off the event loop and await completion under shielding."""
-    task = asyncio.create_task(asyncio.to_thread(fn))
-    _background_tasks.add(task)
+    task = _start_tracked_backup_thread(fn)
 
-    def _done(done_task: asyncio.Task[Any]) -> None:
-        _background_tasks.discard(done_task)
+    def _done(done_task: asyncio.Future[Any]) -> None:
         if not done_task.cancelled():
             exc = done_task.exception()
             if exc is not None:
@@ -17843,8 +17934,7 @@ async def download_database_backup(request: Request) -> Response:
             raise db_backup.BackupCancelledError("Database backup cancelled")
         return created
 
-    def _finish_bg_task(task: asyncio.Task[Any]) -> None:
-        _background_tasks.discard(task)
+    def _finish_bg_task(task: asyncio.Future[Any]) -> None:
         if not task.cancelled():
             task.exception()
 
@@ -17874,10 +17964,9 @@ async def download_database_backup(request: Request) -> Response:
     try:
         # Transfer slot ownership to the worker thread until it hands back an artifact;
         # asyncio.wait() avoids cancelling the task so the worker always runs its cleanup.
-        backup_task: asyncio.Task[db_backup.DatabaseBackupArtifact] = (
-            asyncio.create_task(asyncio.to_thread(_run_backup))
+        backup_task = _start_tracked_backup_thread(
+            _run_backup, cancel_event=cancel_event
         )
-        _background_tasks.add(backup_task)
         backup_task.add_done_callback(_finish_bg_task)
         release_slot_in_finally = False
 
@@ -17901,8 +17990,9 @@ async def download_database_backup(request: Request) -> Response:
         disconnect_task: asyncio.Task[None] = asyncio.create_task(_watch_disconnect())
         disconnect_exc_handled = False
         try:
+            wait_tasks: set[asyncio.Future[Any]] = {backup_task, disconnect_task}
             done, _ = await asyncio.wait(
-                {backup_task, disconnect_task},
+                wait_tasks,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if disconnect_task in done:

@@ -428,21 +428,6 @@ def _finalize_delete_result(
     return DeleteResult(size, entries, failed)
 
 
-def _default_walk_max_fd_depth() -> int | None:
-    """Derive an open-FD nesting cap from RLIMIT_NOFILE, reserving FD headroom."""
-    try:
-        import resource
-    except ImportError:
-        return None
-    try:
-        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-    except OSError, ValueError:
-        return None
-    if soft <= 0 or soft == resource.RLIM_INFINITY:
-        return None
-    return max(1, soft // 2)
-
-
 def _walk_clear_dir_fd(
     dir_fd: int,
     display: str,
@@ -455,12 +440,11 @@ def _walk_clear_dir_fd(
 
     Returns ``(size, entries, not_descended, top_scanned)``. *skip_names* is
     applied at the top-level *dir_fd* only, never inside subdirectories.
-    When *max_depth* is set, limits open directory FD nesting to *max_depth*;
-    otherwise uses :func:`_default_walk_max_fd_depth`.
+    When *max_depth* is ``None``, traversal walks as deep as available file
+    descriptors allow (actual ``EMFILE``/``ENFILE`` errors are recorded via
+    the ``OSError`` path); callers such as backup staging can pass an explicit
+    *max_depth* cap.
     """
-    effective_max_depth = (
-        max_depth if max_depth is not None else _default_walk_max_fd_depth()
-    )
     try:
         with os.scandir(dir_fd) as it:
             top_children = [entry.name for entry in it if entry.name not in skip_names]
@@ -514,7 +498,7 @@ def _walk_clear_dir_fd(
                 entries += 1
                 continue
 
-            if effective_max_depth is not None and len(stack) >= effective_max_depth:
+            if max_depth is not None and len(stack) >= max_depth:
                 _record_delete_error(
                     failures,
                     child_display,
@@ -572,8 +556,10 @@ def clear_dir_fd(
 
     Caller retains ownership of *dir_fd* (it is not closed). Entries whose names
     appear in *skip_names* are skipped at the top level of *dir_fd* only. When
-    *max_depth* is set, caps open directory FD nesting at *max_depth*; otherwise
-    derives a cap from ``RLIMIT_NOFILE``.
+    *max_depth* is ``None``, traversal walks as deep as available file
+    descriptors allow (actual ``EMFILE``/``ENFILE`` errors are recorded via
+    the ``OSError`` path); callers such as backup staging can pass an explicit
+    *max_depth* cap.
     Uses the same failure-aggregation and warning semantics as :func:`delete_tree`.
     """
     failures: dict[int, tuple[set[str], str]] = {}

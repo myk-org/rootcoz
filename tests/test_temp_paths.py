@@ -1021,55 +1021,81 @@ def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, caplog) -> None:
     assert deep_file.exists()
 
 
-def test_delete_tree_removes_tree_deeper_than_128_levels(tmp_path) -> None:
-    """``delete_tree`` removes trees deeper than 128 levels when FDs are available."""
+def test_delete_tree_removes_tree_deeper_than_128_levels(tmp_path: Path) -> None:
+    """``delete_tree`` removes trees deeper than 128 levels without a ``soft // 2`` cap."""
     from rootcoz import temp_paths
 
-    cap = temp_paths._default_walk_max_fd_depth()
-    if cap is not None and cap <= 141:
-        pytest.skip(f"host RLIMIT_NOFILE cap ({cap}) <= 141")
-
+    depth = 135
     root = tmp_path / "very-deep-root"
     cur = root
-    for i in range(140):
+    for i in range(depth):
         cur = cur / f"d{i}"
     cur.mkdir(parents=True)
     (cur / "leaf.txt").write_text("deep-payload", encoding="utf-8")
 
-    result = temp_paths.delete_tree(root)
+    orig_rlimit: tuple[int, int] | None = None
+    if resource is not None:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            open_fds = len(os.listdir("/proc/self/fd"))
+        except OSError:
+            open_fds = 32
+        if (
+            soft >= 256
+            and (hard == resource.RLIM_INFINITY or hard >= 256)
+            and open_fds + depth + 10 <= 256
+        ):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+            orig_rlimit = (soft, hard)
+    try:
+        result = temp_paths.delete_tree(root)
+    finally:
+        if orig_rlimit is not None and resource is not None:
+            resource.setrlimit(resource.RLIMIT_NOFILE, orig_rlimit)
 
     assert result.failed == 0
     assert not root.exists()
-    assert result.entries >= 141
+    assert result.entries >= depth + 1
 
 
-@pytest.mark.skipif(resource is None, reason="POSIX resource module unavailable")
-@pytest.mark.parametrize(
-    ("rlimit", "expected"),
-    [
-        ("infinity", None),
-        ((0, 0), None),
-        ((16, 16), 8),
-        ((256, 256), 128),
-        ((257, 257), 128),
-        ((512, 512), 256),
-        ((1024, 1024), 512),
-    ],
-)
-def test_default_walk_max_fd_depth_boundaries(
-    monkeypatch: pytest.MonkeyPatch,
-    rlimit: tuple[int, int] | str,
-    expected: int | None,
+def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """``_default_walk_max_fd_depth`` handles RLIMIT_NOFILE boundary values."""
+    """``clear_dir_fd`` walks past 128 levels by default and enforces explicit ``max_depth``."""
     from rootcoz import temp_paths
 
-    assert resource is not None
-    resolved = (
-        (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
-        if rlimit == "infinity"
-        else rlimit
-    )
-    monkeypatch.setattr(resource, "getrlimit", lambda _which: resolved)
+    depth = 135
+    unlimited_root = tmp_path / "clear-unlimited"
+    cur = unlimited_root
+    for i in range(depth):
+        cur = cur / f"d{i}"
+    cur.mkdir(parents=True)
+    (cur / "leaf.txt").write_text("deep-payload", encoding="utf-8")
 
-    assert temp_paths._default_walk_max_fd_depth() == expected
+    dir_fd = os.open(unlimited_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        res_unlimited = temp_paths.clear_dir_fd(dir_fd, unlimited_root)
+    finally:
+        os.close(dir_fd)
+
+    assert res_unlimited.failed == 0
+    assert list(unlimited_root.iterdir()) == []
+    assert res_unlimited.entries >= depth + 1
+
+    capped_root = tmp_path / "clear-capped"
+    cur = capped_root
+    for i in range(depth):
+        cur = cur / f"d{i}"
+    cur.mkdir(parents=True)
+    deep_leaf = cur / "leaf.txt"
+    deep_leaf.write_text("deep-payload", encoding="utf-8")
+
+    dir_fd = os.open(capped_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        res_capped = temp_paths.clear_dir_fd(dir_fd, capped_root, max_depth=128)
+    finally:
+        os.close(dir_fd)
+
+    assert res_capped.failed > 0
+    assert "directory not descended" in caplog.text
+    assert deep_leaf.exists()

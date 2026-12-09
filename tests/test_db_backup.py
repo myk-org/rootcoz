@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -29,7 +30,12 @@ from starlette.requests import ClientDisconnect
 
 from rootcoz import db_backup, monitoring, storage
 from rootcoz.config import clear_db_settings_cache, get_settings
-from tests.conftest import admin_login, capture_main_logs, make_app_client
+from tests.conftest import (
+    admin_login,
+    build_test_env,
+    capture_main_logs,
+    make_app_client,
+)
 
 _FILENAME_RE = re.compile(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.zst$")
 _DISPOSITION_RE = re.compile(
@@ -1732,6 +1738,164 @@ class TestCreateCompressedDbBackup:
         assert tables == [("decoy_data",)]
         assert rows == [(1, "keep-me")]
 
+    def test_rename_staging_dir_before_quick_check_succeeds_without_sidecars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not Path("/proc/self/fd").is_dir():
+            pytest.skip("/proc/self/fd unavailable on this platform")
+
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchall() == [("wal",)]
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            conn.execute("INSERT INTO items (label) VALUES ('rename-proof')")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        renamed_dir = staging / "renamed-before-qc"
+        real_connect = db_backup.sqlite3.connect
+        real_verify = db_backup._verify_open_snapshot_inode
+        entries_before_qc: list[str] = []
+        entries_after_qc: list[str] = []
+
+        def _connect_with_rename(database: Any, *args: Any, **kwargs: Any):
+            if kwargs.get("uri") and "immutable=1" in str(database):
+                work_dirs = list(staging.glob("db-backup-*"))
+                assert len(work_dirs) == 1
+                os.rename(work_dirs[0], renamed_dir)
+                entries_before_qc.extend(p.name for p in renamed_dir.iterdir())
+            return real_connect(database, *args, **kwargs)
+
+        def _verify_and_record(*args: Any, **kwargs: Any) -> None:
+            entries_after_qc.extend(p.name for p in renamed_dir.iterdir())
+            real_verify(*args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", _connect_with_rename)
+        monkeypatch.setattr(
+            db_backup, "_verify_open_snapshot_inode", _verify_and_record
+        )
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+        try:
+            assert entries_before_qc
+            assert entries_after_qc
+            entries_final = [p.name for p in renamed_dir.iterdir()]
+            for names in (entries_before_qc, entries_after_qc, entries_final):
+                assert not any(
+                    n.endswith(("-wal", "-shm", "-journal")) for n in names
+                ), f"unexpected SQLite sidecars: {names}"
+
+            with artifact.open_archive_stream() as fh:
+                raw_db = zstd.decompress(fh.read())
+            restored = tmp_path / "restored.db"
+            restored.write_bytes(raw_db)
+            with contextlib.closing(sqlite3.connect(str(restored))) as rconn:
+                assert rconn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+                assert rconn.execute("SELECT label FROM items").fetchall() == [
+                    ("rename-proof",)
+                ]
+        finally:
+            artifact.cleanup()
+
+    def test_quick_check_decoy_db_swap_raises_staging_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not Path("/proc/self/fd").is_dir():
+            pytest.skip("/proc/self/fd unavailable on this platform")
+
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            conn.execute("INSERT INTO items (label) VALUES ('real')")
+            conn.commit()
+
+        decoy_path = tmp_path / "decoy.db"
+        shutil.copy2(db_path, decoy_path)
+        assert decoy_path.stat().st_ino != db_path.stat().st_ino
+
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        real_connect = db_backup.sqlite3.connect
+        intercepted = False
+
+        def _connect_decoy(database: Any, *args: Any, **kwargs: Any):
+            nonlocal intercepted
+            if kwargs.get("uri") and "immutable=1" in str(database):
+                intercepted = True
+                decoy_uri = f"{decoy_path.resolve().as_uri()}?mode=ro&immutable=1"
+                return real_connect(decoy_uri, uri=True)
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", _connect_decoy)
+
+        with pytest.raises(db_backup.BackupStagingError, match=r"(?i)inode"):
+            db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+
+        assert intercepted is True
+        assert _leaked_backup_dirs(staging, db_path.parent) == []
+
+    def test_source_exclusive_lock_during_setup_cancels_promptly(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchall() == [("wal",)]
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            conn.execute("INSERT INTO items (label) VALUES ('initial')")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        blocker = sqlite3.connect(str(db_path), isolation_level=None)
+        cancel_event = threading.Event()
+        started = threading.Event()
+        caught: list[BaseException] = []
+
+        def _worker() -> None:
+            assert db_backup.try_acquire_backup_slot() is True
+            try:
+                started.set()
+                db_backup.create_compressed_db_backup(
+                    db_path, temp_root=staging, cancel_event=cancel_event
+                )
+            except BaseException as exc:  # noqa: BLE001
+                caught.append(exc)
+            finally:
+                db_backup.release_backup_slot()
+
+        try:
+            blocker.execute("PRAGMA locking_mode=EXCLUSIVE")
+            blocker.execute("BEGIN EXCLUSIVE")
+            blocker.execute("INSERT INTO items (label) VALUES ('locked')")
+
+            worker = threading.Thread(target=_worker, daemon=True)
+            worker.start()
+            assert started.wait(2.0)
+            time.sleep(0.15)
+            assert worker.is_alive(), "backup should still be blocked on source lock"
+
+            cancel_started = time.monotonic()
+            cancel_event.set()
+            worker.join(timeout=2.0)
+            elapsed = time.monotonic() - cancel_started
+
+            assert not worker.is_alive(), "backup did not abort promptly on cancel"
+            assert elapsed < 2.0
+            assert len(caught) == 1
+            assert isinstance(caught[0], db_backup.BackupCancelledError)
+            assert _leaked_backup_dirs(staging, db_path.parent) == []
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+        finally:
+            cancel_event.set()
+            with contextlib.suppress(sqlite3.Error):
+                blocker.execute("ROLLBACK")
+            blocker.close()
+
 
 # ---------------------------------------------------------------------------
 # API endpoint tests: GET /api/admin/db-backup
@@ -2502,21 +2666,14 @@ class TestAdminDbBackupEndpoint:
                 if message["type"] == "http.response.start":
                     sent_statuses.append(message["status"])
 
-            loop = asyncio.get_running_loop()
-            before_bg = set(app_main._background_tasks)
             req_task = asyncio.create_task(app_main.app(scope, receive, send))
             assert await asyncio.to_thread(worker_entered.wait, 5.0)
-
-            bg_tasks = [
-                t
-                for t in app_main._background_tasks - before_bg
-                if t.get_loop() is loop
-            ]
-            assert len(bg_tasks) == 1
+            assert not app_main._backup_threads_idle()
 
             disconnect_event.set()
             await req_task
-            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await app_main._wait_for_backup_threads()
+            assert app_main._backup_threads_idle()
 
         asyncio.run(_drive_pre_header_disconnect())
 
@@ -2587,19 +2744,12 @@ class TestAdminDbBackupEndpoint:
             async def send(_message: dict[str, Any]) -> None:
                 pass
 
-            loop = asyncio.get_running_loop()
-            before_bg = set(app_main._background_tasks)
             req_task = asyncio.create_task(
                 app_main.app(scope, _make_asgi_receive(), send)
             )
             assert await asyncio.to_thread(worker_entered.wait, 5.0)
+            assert not app_main._backup_threads_idle()
 
-            bg_tasks = [
-                t
-                for t in app_main._background_tasks - before_bg
-                if t.get_loop() is loop
-            ]
-            assert len(bg_tasks) == 1
             req_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await req_task
@@ -2613,7 +2763,8 @@ class TestAdminDbBackupEndpoint:
                 db_backup.release_backup_slot()
 
             release_worker.set()
-            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await app_main._wait_for_backup_threads()
+            assert app_main._backup_threads_idle()
 
         asyncio.run(_cancel_while_worker_active())
 
@@ -3895,3 +4046,104 @@ class TestAdminDbBackupEndpoint:
             events[0]["details"]["bytes_sent"]
             < events[0]["details"]["compressed_bytes"]
         )
+
+
+class TestBackupLifespanShutdown:
+    @pytest.mark.asyncio
+    async def test_lifespan_shutdown_forces_exit_when_backup_thread_stalls(
+        self, temp_db_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz import main
+
+        started = threading.Event()
+        release = threading.Event()
+        cancel_event = threading.Event()
+        exited: list[int] = []
+
+        def _stalled_backup() -> None:
+            started.set()
+            release.wait(30)
+
+        async def _nothing(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        monkeypatch.setattr(main, "SHUTDOWN_DRAIN_SECONDS", 0.05)
+        monkeypatch.setattr(main.os, "_exit", exited.append)
+
+        tracked_fut: asyncio.Future[None] | None = None
+        env = build_test_env(DB_PATH=str(temp_db_path))
+        try:
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(storage, "DB_PATH", temp_db_path),
+                patch.object(main, "_compress_stored_results", _nothing),
+                patch.object(main, "_reclaim_abandoned_workspaces", _nothing),
+                patch.object(main, "_safe_preload_sidecar_models", _nothing),
+            ):
+                clear_db_settings_cache()
+                async with main.lifespan(main.app):
+                    tracked_fut = main._start_tracked_backup_thread(
+                        _stalled_backup, cancel_event=cancel_event
+                    )
+                    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+        finally:
+            release.set()
+            if tracked_fut is not None:
+                await asyncio.wait_for(tracked_fut, 5)
+            for task in list(main._background_tasks):
+                task.cancel()
+            if main._background_tasks:
+                await asyncio.gather(*main._background_tasks, return_exceptions=True)
+            main._background_tasks.clear()
+            main._job_tasks.clear()
+            clear_db_settings_cache()
+
+        assert cancel_event.is_set()
+        assert exited == [0]
+        assert main._backup_threads_idle() is True
+
+    @pytest.mark.asyncio
+    async def test_lifespan_shutdown_waits_cleanly_when_backup_thread_honors_cancel(
+        self, temp_db_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz import main
+
+        started = threading.Event()
+        cancel_event = threading.Event()
+        exited: list[int] = []
+
+        def _cooperative_backup() -> None:
+            started.set()
+            cancel_event.wait(30)
+
+        async def _nothing(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        monkeypatch.setattr(main, "SHUTDOWN_DRAIN_SECONDS", 5.0)
+        monkeypatch.setattr(main.os, "_exit", exited.append)
+
+        tracked_fut: asyncio.Future[None] | None = None
+        env = build_test_env(DB_PATH=str(temp_db_path))
+        try:
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(storage, "DB_PATH", temp_db_path),
+                patch.object(main, "_compress_stored_results", _nothing),
+                patch.object(main, "_reclaim_abandoned_workspaces", _nothing),
+                patch.object(main, "_safe_preload_sidecar_models", _nothing),
+            ):
+                clear_db_settings_cache()
+                async with main.lifespan(main.app):
+                    tracked_fut = main._start_tracked_backup_thread(
+                        _cooperative_backup, cancel_event=cancel_event
+                    )
+                    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+        finally:
+            cancel_event.set()
+            if tracked_fut is not None:
+                await asyncio.wait_for(tracked_fut, 5)
+            clear_db_settings_cache()
+
+        assert cancel_event.is_set()
+        assert main._backup_threads_idle() is True
+        assert exited == []

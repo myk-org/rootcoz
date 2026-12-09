@@ -37,6 +37,8 @@ _BACKUP_PAGES_PER_STEP = 1000
 _BACKUP_SLEEP_SECONDS = 0.05
 _QUICK_CHECK_PROGRESS_STEPS = 10_000
 _SQLITE_CONNECT_TIMEOUT_SECONDS = 60.0
+_SQLITE_SETUP_BUSY_TIMEOUT_SECONDS = 0.25
+_SQLITE_SETUP_RETRY_SLEEP_SECONDS = 0.05
 _STAGING_LOCK_FILENAME = ".rootcoz-db-backup-staging.lock"
 _STAGING_LOCK_INIT_FILENAME = ".rootcoz-db-backup-staging.lock.init"
 _STAGING_CLEANUP_MAX_FD_DEPTH = 128
@@ -186,6 +188,18 @@ def _is_disk_full_error(exc: BaseException) -> bool:
         ) or "database or disk is full" in str(exc).lower():
             return True
     return False
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True if *exc* indicates a transient SQLite busy or locked error."""
+    err_code = getattr(exc, "sqlite_errorcode", None)
+    if err_code is not None and (err_code & 0xFF) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    ):
+        return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 def _work_root_rejection_reason(
@@ -428,6 +442,48 @@ def _snapshot_connect_target(
             "Backup staging directory identity changed before SQLite connect"
         )
     return str(work_dir / "snapshot.db")
+
+
+def _verify_open_snapshot_inode(
+    work_dir: Path,
+    work_dir_id: tuple[int, int],
+    snap_init_fd: int,
+    snap_init_id: tuple[int, int],
+) -> None:
+    """Verify the open ``quick_check`` SQLite connection is bound to ``snap_init_id``.
+
+    Without /proc/self/fd, falls back to verifying the snapshot pathname still
+    resolves to the expected directory and inode identities.
+    """
+    try:
+        fd_names = os.listdir("/proc/self/fd")
+    except OSError:
+        try:
+            work_st = os.lstat(work_dir)
+            snap_st = os.lstat(work_dir / "snapshot.db")
+        except OSError as exc:
+            raise BackupStagingError(
+                "Backup snapshot verification failed inode check"
+            ) from exc
+        if not (
+            _matches_dir_identity(work_st, work_dir_id)
+            and stat.S_ISREG(snap_st.st_mode)
+            and (snap_st.st_dev, snap_st.st_ino) == snap_init_id
+        ):
+            raise BackupStagingError("Backup snapshot verification failed inode check")
+        return
+
+    snap_fd_name = str(snap_init_fd)
+    for name in fd_names:
+        if name == snap_fd_name:
+            continue
+        try:
+            fd_st = os.stat(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+        if stat.S_ISREG(fd_st.st_mode) and (fd_st.st_dev, fd_st.st_ino) == snap_init_id:
+            return
+    raise BackupStagingError("Backup snapshot verification failed inode check")
 
 
 def _cleanup_opened_staging_dir(
@@ -874,8 +930,20 @@ def create_compressed_db_backup(
         started = time.monotonic()
         src_uri = f"{db_path.resolve().as_uri()}?mode=rw"
 
-        def _backup_progress(_status: int, _remaining: int, _total: int) -> None:
+        busy_since: float | None = None
+
+        def _backup_progress(status: int, _remaining: int, _total: int) -> None:
+            nonlocal busy_since
             _check_cancelled()
+            # Bound a continuous BUSY/LOCKED streak (any progress resets the window) so a persistently locked source cannot livelock src.backup().
+            if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                now = time.monotonic()
+                if busy_since is None:
+                    busy_since = now
+                if now - busy_since >= _SQLITE_CONNECT_TIMEOUT_SECONDS:
+                    raise sqlite3.OperationalError("database is locked")
+            else:
+                busy_since = None
 
         snap_init_fd = os.open(
             "snapshot.db",
@@ -941,7 +1009,7 @@ def create_compressed_db_backup(
                                 sqlite3.connect(
                                     src_uri,
                                     uri=True,
-                                    timeout=_SQLITE_CONNECT_TIMEOUT_SECONDS,
+                                    timeout=_SQLITE_SETUP_BUSY_TIMEOUT_SECONDS,
                                     isolation_level=None,
                                 )
                             )
@@ -953,24 +1021,52 @@ def create_compressed_db_backup(
                             ) from exc
                         raise
 
+                    def _rollback_src() -> None:
+                        if src.in_transaction:
+                            with contextlib.suppress(sqlite3.Error):
+                                src.execute("ROLLBACK")
+
+                    src_stack.callback(_rollback_src)
+
                     # Pin a WAL read snapshot so concurrent commits do not restart the
                     # stepped backup in a livelock while still allowing writers through.
-                    journal_mode_row = src.execute("PRAGMA journal_mode").fetchone()
-                    if journal_mode_row and str(journal_mode_row[0]).lower() == "wal":
-
-                        def _rollback_src() -> None:
-                            if src.in_transaction:
-                                with contextlib.suppress(sqlite3.Error):
-                                    src.execute("ROLLBACK")
-
-                        src_stack.callback(_rollback_src)
-                        src.execute("BEGIN DEFERRED")
-                        src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                    setup_deadline = time.monotonic() + _SQLITE_CONNECT_TIMEOUT_SECONDS
+                    while True:
+                        _check_cancelled()
+                        try:
+                            journal_mode_row = src.execute(
+                                "PRAGMA journal_mode"
+                            ).fetchone()
+                            if (
+                                journal_mode_row
+                                and str(journal_mode_row[0]).lower() == "wal"
+                            ):
+                                src.execute("BEGIN DEFERRED")
+                                src.execute(
+                                    "SELECT 1 FROM sqlite_master LIMIT 1"
+                                ).fetchone()
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if not _is_sqlite_lock_error(exc):
+                                raise
+                            _rollback_src()
+                            _check_cancelled()
+                            remaining = setup_deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise
+                            sleep_for = min(
+                                _SQLITE_SETUP_RETRY_SLEEP_SECONDS, remaining
+                            )
+                            if cancel_event is not None:
+                                cancel_event.wait(sleep_for)
+                            else:
+                                time.sleep(sleep_for)
+                            _check_cancelled()
 
                     src.backup(
                         dst,
                         pages=_BACKUP_PAGES_PER_STEP,
-                        progress=_backup_progress if cancel_event is not None else None,
+                        progress=_backup_progress,
                         sleep=_BACKUP_SLEEP_SECONDS,
                     )
 
@@ -987,7 +1083,10 @@ def create_compressed_db_backup(
             ):
                 qc_uri = f"file:{proc_snap_path}?mode=ro&immutable=1"
             else:
-                qc_uri = f"{(work_dir / 'snapshot.db').resolve().as_uri()}?mode=ro&immutable=1"
+                qc_target = _snapshot_connect_target(work_dir, work_dir_fd, work_dir_id)
+                qc_uri = (
+                    f"{Path(os.path.abspath(qc_target)).as_uri()}?mode=ro&immutable=1"
+                )
 
             with contextlib.closing(sqlite3.connect(qc_uri, uri=True)) as qc_conn:
                 quick_check_done = threading.Event()
@@ -1049,6 +1148,9 @@ def create_compressed_db_backup(
                 page_count = qc_conn.execute("PRAGMA page_count").fetchone()[0]
                 page_size = qc_conn.execute("PRAGMA page_size").fetchone()[0]
                 expected_snap_bytes = int(page_count) * int(page_size)
+                _verify_open_snapshot_inode(
+                    work_dir, work_dir_id, snap_init_fd, snap_init_id
+                )
 
             filename = default_backup_filename()
             archive_path = work_dir / filename
