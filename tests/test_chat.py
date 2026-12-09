@@ -6415,8 +6415,9 @@ async def test_chat_turn_with_no_answer_still_fails_and_drops_the_session(
         monkeypatch, tmp_path, handle
     )
     assert success is False
-    # A user-keyed failure never echoes the provider body: the fixed signal does.
-    assert text == "AI call failed"
+    # A user-keyed failure never echoes the provider body: the fixed auth signal does.
+    assert text == "authentication required"
+    assert "Incorrect API key" not in text
     assert session_id is None
     # The freshly created session is deleted: nothing is left to resume.
     assert [r.method for r in requests] == ["POST", "POST", "DELETE"]

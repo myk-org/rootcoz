@@ -1589,6 +1589,7 @@ def test_support_chat_config_resolves_canonical_provider_casing_from_cached_cata
         "provider": expected_provider,
         "model": "rits/zai-org/glm-5-3",
         "allow_writes": False,
+        "thinking_level": "off",
     }
 
     history = client.get("/api/admin/support-chat", headers=_admin_headers())
