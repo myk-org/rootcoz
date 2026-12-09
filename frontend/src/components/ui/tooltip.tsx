@@ -16,7 +16,7 @@ const TooltipContent = React.forwardRef<
       sideOffset={sideOffset}
       collisionPadding={collisionPadding}
       className={cn(
-        "z-[250] max-w-sm whitespace-normal break-words overflow-hidden rounded-md bg-surface-elevated px-3 py-1.5 text-xs text-text-primary shadow-md animate-fade-in border border-border-muted",
+        "z-[250] max-w-[min(24rem,calc(100vw-1rem))] whitespace-normal break-words overflow-hidden rounded-md bg-surface-elevated px-3 py-1.5 text-xs text-text-primary shadow-md animate-fade-in border border-border-muted",
         className,
       )}
       {...props}

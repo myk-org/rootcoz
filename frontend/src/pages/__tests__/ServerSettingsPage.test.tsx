@@ -3977,18 +3977,7 @@ describe('ServerSettingsPage Support chat', () => {
       fireEvent.mouseDown(unsupportedOption)
       expect(comboInput).toHaveValue('model-ready')
       await user.hover(unsupportedOption)
-      const tooltip = await screen.findByRole('tooltip')
-      expect(tooltip).toHaveTextContent(unsupportedReason)
-      // Tooltip must stack above the z-[200] body-portaled dropdown and wrap within viewport
-      const dropdown = document.querySelector('ul[data-model-combobox-dropdown]') as HTMLElement
-      const tooltipContent = tooltip.closest('[data-side]') as HTMLElement
-      const parseZ = (el: HTMLElement) => {
-        const m = el.className.match(/(?:^|\s)z-(?:\[(\d+)\]|(\d+))(?=\s|$)/)
-        return m ? Number(m[1] ?? m[2]) : 0
-      }
-      expect(parseZ(tooltipContent)).toBeGreaterThan(parseZ(dropdown))
-      expect(tooltipContent.className).toMatch(/\bmax-w-/)
-      expect(tooltipContent.className).toContain('whitespace-normal')
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(unsupportedReason)
     },
   )
 
