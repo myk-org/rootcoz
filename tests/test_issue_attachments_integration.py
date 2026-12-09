@@ -831,6 +831,48 @@ class TestCapabilitiesAndOrchestration:
         assert refused.status_code == 400
         assert "profile" in refused.json()["detail"].lower()
 
+        # Concurrent _create_issue_from_text submissions competing for the last bytes of
+        # one owner's quota serialize cleanly: one succeeds and the second propagates quota refusal.
+        uid_race, _, _ = await _create_reviewer("race-owner")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO issue_attachments "
+                "(id, submission_id, job_id, owner_id, media_type, display_name, size_bytes, tracker, state) "
+                "VALUES (?, ?, '', ?, 'text/plain', 'seed.log', ?, 'github', 'stored')",
+                (str(uuid4()), str(uuid4()), uid_race, 500 * 1024 * 1024 - 10),
+            )
+        six_bytes = [IssueAttachmentUpload(filename="c.log", data_b64=_b64(b"123456"))]
+        cfg = get_settings()
+        with _github_issue_patch(77):
+            outcomes = await asyncio.gather(
+                main._create_issue_from_text(
+                    "github",
+                    "T",
+                    "B",
+                    username="race-owner",
+                    settings=cfg,
+                    github_token="ghp_tok",  # pragma: allowlist secret
+                    github_repo_url=cfg.feedback_repo_url,
+                    attachments=six_bytes,
+                ),
+                main._create_issue_from_text(
+                    "github",
+                    "T",
+                    "B",
+                    username="race-owner",
+                    settings=cfg,
+                    github_token="ghp_tok",  # pragma: allowlist secret
+                    github_repo_url=cfg.feedback_repo_url,
+                    attachments=six_bytes,
+                ),
+                return_exceptions=True,
+            )
+        successes = [o for o in outcomes if isinstance(o, dict)]
+        failures = [o for o in outcomes if isinstance(o, BaseException)]
+        assert len(successes) == 1
+        assert len(failures) == 1
+        assert "ceiling 500 MiB" in str(failures[0])
+
     async def test_jira_prepublished_links_partial_outcomes_adf_names_and_deadlines(
         self, integration_env, monkeypatch: pytest.MonkeyPatch
     ) -> None:

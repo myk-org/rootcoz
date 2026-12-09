@@ -1353,6 +1353,46 @@ class TestCredentialScrubbingHardening:
         assert "DUMMY_ARG_TOKEN" not in config_text
         assert "x-token-auth" not in config_text
 
+    @patch("rootcoz.repository._git_checkout")
+    @patch("rootcoz.repository.Repo")
+    @patch("rootcoz.repository._git_fetch")
+    def test_clone_into_sha_with_token_scrubs_credentials(
+        self,
+        mock_fetch: MagicMock,
+        mock_repo_cls: MagicMock,
+        _mock_checkout: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """Full-commit clone injects token on fetch remote and scrubs it in staging."""
+        manager = RepositoryManager()
+        sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
+        target = tmp_path / "my-repo"
+        staging = staging_of(target)
+        mock_repo_cls.init.side_effect = _init_creating_leaf(mock_repo_cls)
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/git"),
+            patch("rootcoz.repository.subprocess") as mock_subprocess,
+        ):
+            mock_subprocess.run.return_value.returncode = 0
+            manager.clone_into(
+                "https://github.com/org/repo",
+                target,
+                depth=1,
+                branch=sha,
+                token="tok123",  # pragma: allowlist secret
+            )
+
+        remote_url = mock_repo_cls.init.return_value.create_remote.call_args[0][1]
+        assert "tok123" in remote_url  # pragma: allowlist secret
+        mock_fetch.assert_called_once()
+        assert mock_fetch.call_args[0] == (staging, sha)
+        assert mock_fetch.call_args[1]["depth"] == 1
+        assert mock_fetch.call_args[1]["kill_after_timeout"] > 0
+        mock_subprocess.run.assert_called_once()
+        assert mock_subprocess.run.call_args[1]["cwd"] == staging
+        assert mock_subprocess.run.call_args[0][0][-1] == "https://github.com/org/repo"
+
     def test_clone_into_scrubs_credentials_on_error_path(
         self, ref_repo: dict, tmp_path: Path
     ) -> None:

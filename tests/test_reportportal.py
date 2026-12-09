@@ -1229,6 +1229,29 @@ class TestPushReportPortalEndpoint:
         if detail_substr:
             assert detail_substr in resp.json()["detail"].lower()
 
+    @pytest.mark.parametrize(
+        ("allow_unreviewed", "expected_status"),
+        [
+            pytest.param("false", 409, id="unreviewed-blocked-409"),
+            pytest.param("true", 200, id="unreviewed-allowed-when-enabled"),
+        ],
+    )
+    def test_legacy_push_unreviewed_gating(
+        self, allow_unreviewed: str, expected_status: int
+    ) -> None:
+        """Legacy /results/{job_id}/push-reportportal enforces RP_ALLOW_UNREVIEWED_PUSH."""
+        resp, _, mock_rp_class, _ = _post_rp(
+            stored=_stored_result(),
+            reviews={},
+            env_overrides={"RP_ALLOW_UNREVIEWED_PUSH": allow_unreviewed},
+        )
+        assert resp.status_code == expected_status
+        if expected_status == 409:
+            assert "RP_ALLOW_UNREVIEWED_PUSH=true" in resp.json()["detail"]
+            mock_rp_class.assert_not_called()
+        else:
+            mock_rp_class.assert_called_once()
+
     def test_endpoint_success_defaulted_history_and_verify_ssl(self):
         # Standard success + context-manager close + INFRASTRUCTURE history + verify_ssl=False
         resp, mock_rp, mock_rp_class, _ = _post_rp(

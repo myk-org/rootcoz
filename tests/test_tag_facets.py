@@ -351,6 +351,13 @@ class TestTagFacetsAPI:
                 ]
             )
         )
+        # Default tag_facets=[] preserves legacy OR semantics for ungrouped tags on /api/reports/totals.
+        legacy_rep = facet_client.get(
+            "/api/reports/totals", params={"tags": "aws,vsphere"}
+        )
+        assert legacy_rep.status_code == 200
+        assert legacy_rep.json()["total_jobs"] == 3
+
         facets_cfg = [
             _facet(
                 "platform",

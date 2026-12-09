@@ -2039,8 +2039,19 @@ class TestTestEntriesHistory:
             await storage.list_failed_test_names("suite", limit=10)
         _assert_plans(plans_10k, "10k-rows")
 
-        # Verify million-row sqlite_stat1 cardinality keeps using the covering & partial indexes.
+        # Verify base failure_history lookup indexes exist alongside test_entries indexes.
         async with aiosqlite.connect(setup_test_db) as db:
+            cursor = await db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+            existing_indexes = {row[0] for row in await cursor.fetchall()}
+            assert {
+                "idx_fh_test_name",
+                "idx_fh_error_signature",
+                "idx_fh_job_name",
+                "idx_fh_analyzed_at",
+                "idx_fh_job_test",
+            } <= existing_indexes
             await db.execute("DELETE FROM sqlite_stat1 WHERE tbl = 'test_entries'")
             await db.executemany(
                 "INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES (?, ?, ?)",

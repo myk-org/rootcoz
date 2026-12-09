@@ -665,7 +665,7 @@ class TestGcsHttpHelpers:
                 assert await fn(client, "http://example.com/file") == expected
 
     @pytest.mark.parametrize(
-        ("as_bytes", "response", "max_size"),
+        ("as_bytes", "response", "max_size", "expected_size"),
         [
             pytest.param(
                 False,
@@ -675,6 +675,7 @@ class TestGcsHttpHelpers:
                     headers={"content-length": str(_MAX_SIZE_FINISHED + 1)},
                 ),
                 _MAX_SIZE_FINISHED,
+                _MAX_SIZE_FINISHED + 1,
                 id="finished_content_length",
             ),
             pytest.param(
@@ -685,6 +686,7 @@ class TestGcsHttpHelpers:
                     headers={"content-length": str(_MAX_SIZE_BUILD_LOG + 1)},
                 ),
                 _MAX_SIZE_BUILD_LOG,
+                _MAX_SIZE_BUILD_LOG + 1,
                 id="build_log_content_length",
             ),
             pytest.param(
@@ -695,19 +697,22 @@ class TestGcsHttpHelpers:
                     headers={"content-length": str(_MAX_SIZE_JUNIT_XML + 1)},
                 ),
                 _MAX_SIZE_JUNIT_XML,
+                _MAX_SIZE_JUNIT_XML + 1,
                 id="junit_content_length",
             ),
             pytest.param(
                 False,
                 httpx.Response(200, text="x" * (_MAX_SIZE_FINISHED + 100)),
                 _MAX_SIZE_FINISHED,
+                _MAX_SIZE_FINISHED + 100,
                 id="oversized_body",
             ),
             pytest.param(
                 False,
-                httpx.Response(200, text="x" * 200),
-                50,
-                id="streaming_without_content_length",
+                httpx.Response(200, text="x" * 201),
+                200,
+                201,
+                id="streaming_without_content_length_boundary",
             ),
             pytest.param(
                 True,
@@ -715,21 +720,48 @@ class TestGcsHttpHelpers:
                     200, content=b"x", headers={"content-length": "999999999"}
                 ),
                 100,
+                999_999_999,
                 id="bytes_content_length",
+            ),
+            pytest.param(
+                False,
+                httpx.Response(200, text="x" * 200),
+                200,
+                None,
+                id="exact_limit_accepted",
             ),
         ],
     )
     async def test_fetch_gcs_oversize_aborts(
-        self, as_bytes: bool, response: httpx.Response, max_size: int
+        self,
+        as_bytes: bool,
+        response: httpx.Response,
+        max_size: int,
+        expected_size: int | None,
     ) -> None:
         fn = _fetch_gcs_bytes if as_bytes else _fetch_gcs_text
         transport = httpx.MockTransport(lambda req: response)
         async with httpx.AsyncClient(transport=transport) as client:
-            with pytest.raises(GCSOversizeError) as exc_info:
-                await fn(
-                    client, "http://example.com/big", label="test", max_size=max_size
+            if expected_size is None:
+                assert (
+                    await fn(
+                        client,
+                        "http://example.com/exact",
+                        label="test",
+                        max_size=max_size,
+                    )
+                    == "x" * max_size
                 )
-        assert exc_info.value.max_size == max_size
+            else:
+                with pytest.raises(GCSOversizeError) as exc_info:
+                    await fn(
+                        client,
+                        "http://example.com/big",
+                        label="test",
+                        max_size=max_size,
+                    )
+                assert exc_info.value.max_size == max_size
+                assert exc_info.value.size == expected_size
 
     async def test_list_gcs_objects_projection_filtering_and_non_dict_skip(
         self,
@@ -1700,14 +1732,14 @@ class TestArtifactPrioritization:
             {"name": f"{self._PREFIX}a/one.bin", "size": "600000"},
             {"name": f"{self._PREFIX}a/two.bin", "size": "600000"},
             {"name": f"{self._PREFIX}a/three.bin", "size": "600000"},
-            {"name": f"{self._PREFIX}step/junit.xml", "size": "500"},
+            {"name": f"{self._PREFIX}step/JUNIT_results.xml", "size": "500"},
         ]
 
         def handler(request: httpx.Request) -> httpx.Response:
             url = str(request.url)
             if "/storage/v1/" in url:
                 return httpx.Response(200, json={"items": items})
-            if url.endswith("step/junit.xml"):
+            if url.endswith("step/JUNIT_results.xml"):
                 return httpx.Response(200, text=JUNIT_XML_WITH_FAILURES)
             if url.endswith(".bin"):
                 return httpx.Response(200, content=b"x" * 600_000)
