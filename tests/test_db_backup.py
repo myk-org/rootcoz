@@ -490,10 +490,10 @@ class TestCreateCompressedDbBackup:
         )
         assert chosen == db_dir
 
-        # Skips symlink db_path.parent as well -> BackupStorageError when no real dir remains.
+        # Skips symlink db_path.parent as well -> BackupStagingError when no real dir remains.
         symlink_db_dir = tmp_path / "symlink-db-dir"
         symlink_db_dir.symlink_to(db_dir)
-        with pytest.raises(db_backup.BackupStorageError):
+        with pytest.raises(db_backup.BackupStagingError):
             db_backup._choose_work_root(
                 symlink_db_dir / "results.db",
                 temp_root=symlink_primary,
@@ -1201,7 +1201,7 @@ class TestCreateCompressedDbBackup:
         assert stat.S_IMODE(world_db_dir.stat().st_mode) == 0o777
 
         # Both primary and db_path.parent are 0o777 (world-writable, non-sticky) -> rejected.
-        with pytest.raises(db_backup.BackupStorageError):
+        with pytest.raises(db_backup.BackupStagingError):
             db_backup._choose_work_root(
                 world_db_dir / "results.db",
                 temp_root=world_primary,
@@ -1245,6 +1245,37 @@ class TestCreateCompressedDbBackup:
             )
             == sticky_primary
         )
+
+    def test_choose_work_root_enospc_on_mkdir_raises_storage_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        missing_primary = tmp_path / "missing-primary"
+        real_db_dir = tmp_path / "real-db-dir"
+        real_db_dir.mkdir()
+        symlink_db_dir = tmp_path / "symlink-db-dir"
+        symlink_db_dir.symlink_to(real_db_dir)
+
+        real_mkdir = Path.mkdir
+
+        def _enospc_mkdir(
+            path_self: Path,
+            mode: int = 0o777,
+            parents: bool = False,
+            exist_ok: bool = False,
+        ) -> None:
+            if path_self == missing_primary:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_mkdir(path_self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(Path, "mkdir", _enospc_mkdir)
+
+        with pytest.raises(db_backup.BackupStorageError) as exc_info:
+            db_backup._choose_work_root(
+                symlink_db_dir / "results.db",
+                temp_root=missing_primary,
+                required_bytes=64 * 1024,
+            )
+        assert not isinstance(exc_info.value, db_backup.BackupStagingError)
 
     def test_create_backup_pins_sqlite_destination_across_pre_open_staging_dir_swap(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1422,7 +1453,7 @@ class TestCreateCompressedDbBackup:
         os.chmod(group_db_dir, 0o770)
         assert stat.S_IMODE(group_db_dir.stat().st_mode) == 0o770
 
-        with pytest.raises(db_backup.BackupStorageError):
+        with pytest.raises(db_backup.BackupStagingError):
             db_backup._choose_work_root(
                 group_db_dir / "results.db",
                 temp_root=group_primary,
@@ -1458,7 +1489,7 @@ class TestCreateCompressedDbBackup:
             work_st = os.fstat(work_dir_fd)
             work_dir_id = (work_st.st_dev, work_st.st_ino)
             with pytest.raises(
-                db_backup.BackupStorageError, match="group-writable without sticky bit"
+                db_backup.BackupStagingError, match="group-writable without sticky bit"
             ):
                 db_backup._snapshot_connect_target(work_dir, work_dir_fd, work_dir_id)
         finally:
@@ -1684,7 +1715,7 @@ class TestCreateCompressedDbBackup:
         monkeypatch.setattr(db_backup.sqlite3, "connect", _redirect_dst_to_decoy)
 
         with pytest.raises(
-            db_backup.BackupStorageError, match="failed inode verification"
+            db_backup.BackupStagingError, match="failed inode verification"
         ):
             db_backup.create_compressed_db_backup(db_path, temp_root=staging)
 
@@ -1908,6 +1939,14 @@ class TestAdminDbBackupEndpoint:
                 "/mnt/secret-pvc",
             ),
             (
+                lambda: db_backup.BackupStagingError(
+                    "staging owner mismatch at /mnt/secret-staging/db-backup-1"
+                ),
+                500,
+                "staging_failed",
+                "/mnt/secret-staging",
+            ),
+            (
                 lambda: db_backup.BackupIntegrityError(
                     "corrupt page in /var/lib/secret-host/results.db"
                 ),
@@ -1928,6 +1967,7 @@ class TestAdminDbBackupEndpoint:
         api_client,
         temp_db_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
         exc_factory,
         expected_status: int,
         expected_reason: str,
@@ -1942,15 +1982,25 @@ class TestAdminDbBackupEndpoint:
 
         monkeypatch.setattr(db_backup, "create_compressed_db_backup", fail_backup)
 
-        resp = api_client.get(
-            "/api/admin/db-backup",
-            cookies=cookies,
-            headers=_SAME_ORIGIN_HEADERS,
-        )
+        with capture_main_logs(caplog, level=logging.WARNING):
+            resp = api_client.get(
+                "/api/admin/db-backup",
+                cookies=cookies,
+                headers=_SAME_ORIGIN_HEADERS,
+            )
         assert resp.status_code == expected_status
         detail = resp.json()["detail"]
         if forbidden_substring is not None:
             assert forbidden_substring not in detail
+        if expected_reason == "staging_failed":
+            assert detail == "Database backup staging failed."
+            assert "disk space" not in detail.lower()
+            assert any(
+                record.levelno == logging.ERROR
+                and "staging_failed" in record.getMessage()
+                and "/mnt/secret-staging/db-backup-1" in record.getMessage()
+                for record in caplog.records
+            )
         if expected_reason == "backup_failed":
             assert detail == "Database backup failed."
 
@@ -1963,6 +2013,56 @@ class TestAdminDbBackupEndpoint:
         assert events[0]["outcome"] == "failure"
         assert events[0]["target_id"] == temp_db_path.name
         assert events[0]["details"]["reason"] == expected_reason
+
+    def test_unsafe_staging_root_returns_500_staging_failed_not_507(
+        self,
+        tmp_path: Path,
+        _isolate_backup_state: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        world_db_dir = tmp_path / "world-writable-db-dir"
+        world_db_dir.mkdir()
+        db_path = world_db_dir / "results.db"
+        _isolate_backup_state.mkdir(parents=True, exist_ok=True)
+        os.chmod(_isolate_backup_state, 0o777)
+        os.chmod(world_db_dir, 0o777)
+        assert stat.S_IMODE(_isolate_backup_state.stat().st_mode) == 0o777
+        assert stat.S_IMODE(world_db_dir.stat().st_mode) == 0o777
+
+        with contextlib.contextmanager(make_app_client)(db_path) as client:
+            cookies = admin_login(client)
+            with capture_main_logs(caplog, level=logging.ERROR):
+                resp = client.get(
+                    "/api/admin/db-backup",
+                    cookies=cookies,
+                    headers=_SAME_ORIGIN_HEADERS,
+                )
+
+            assert resp.status_code == 500
+            detail = resp.json()["detail"]
+            assert detail == "Database backup staging failed."
+            assert "disk space" not in detail.lower()
+            assert str(_isolate_backup_state) not in detail
+            assert str(world_db_dir) not in detail
+            assert "world-writable" not in resp.text.lower()
+            assert str(_isolate_backup_state) not in resp.text
+            assert str(world_db_dir) not in resp.text
+            assert any(
+                record.levelno == logging.ERROR
+                and "staging_failed" in record.getMessage()
+                and "No safe writable staging directory" in record.getMessage()
+                and "world-writable without sticky bit" in record.getMessage()
+                for record in caplog.records
+            )
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+            assert _leaked_backup_dirs(_isolate_backup_state, world_db_dir) == []
+
+            events = _db_backup_audit_events()
+            assert len(events) == 1
+            assert events[0]["outcome"] == "failure"
+            assert events[0]["target_id"] == db_path.name
+            assert events[0]["details"]["reason"] == "staging_failed"
 
     def test_cantopen_on_existing_db_returns_500_not_404(
         self,

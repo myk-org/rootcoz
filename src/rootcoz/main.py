@@ -17610,6 +17610,7 @@ async def admin_server_status(request: Request) -> dict[str, Any]:
     )
 
 
+# (exc_type, status_code, audit_reason, audit_note, http_detail, log_as_error)
 _DB_BACKUP_ERROR_MAP: tuple[tuple[type[Exception], int, str, str, str, bool], ...] = (
     (
         db_backup.BackupStorageError,
@@ -17618,6 +17619,14 @@ _DB_BACKUP_ERROR_MAP: tuple[tuple[type[Exception], int, str, str, str, bool], ..
         "insufficient disk space",
         "Insufficient free disk space to create database backup.",
         False,
+    ),
+    (
+        db_backup.BackupStagingError,
+        500,
+        "staging_failed",
+        "staging failed",
+        "Database backup staging failed.",
+        True,
     ),
     (
         db_backup.BackupIntegrityError,

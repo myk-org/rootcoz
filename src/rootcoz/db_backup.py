@@ -58,6 +58,10 @@ class BackupStorageError(OSError):
     """Raised when no writable staging directory has enough free disk space."""
 
 
+class BackupStagingError(RuntimeError):
+    """Raised when backup staging cannot be safely prepared or verified."""
+
+
 class BackupIntegrityError(RuntimeError):
     """Raised when ``PRAGMA quick_check`` fails on the snapshot database."""
 
@@ -221,9 +225,15 @@ def _choose_work_root(
 
     seen: set[Path] = set()
     best_free = -1
+    rejections: list[str] = []
+    disk_full_exc: OSError | None = None
     rdonly_flag = getattr(os, "ST_RDONLY", 0)
     uid = os.getuid()
     has_proc_fd = Path("/proc/self/fd").is_dir()
+
+    def _skip(cand: Path, reason: str) -> None:
+        logger.debug("Skipping backup work root %s: %s", cand, reason)
+        rejections.append(f"{cand}: {reason}")
 
     for candidate, is_primary in candidates:
         try:
@@ -231,15 +241,14 @@ def _choose_work_root(
                 lstat_res = os.lstat(candidate)
             except FileNotFoundError:
                 if not is_primary:
-                    logger.debug(
-                        "Skipping backup work root %s: directory does not exist",
-                        candidate,
-                    )
+                    _skip(candidate, "directory does not exist")
                     continue
                 candidate.mkdir(parents=True, mode=0o700, exist_ok=True)
                 lstat_res = os.lstat(candidate)
         except OSError as exc:
-            logger.debug("Skipping backup work root %s: %s", candidate, exc)
+            if _is_disk_full_error(exc) and disk_full_exc is None:
+                disk_full_exc = exc
+            _skip(candidate, str(exc))
             continue
 
         rejection = _work_root_rejection_reason(
@@ -249,32 +258,28 @@ def _choose_work_root(
             require_owner=is_primary,
         )
         if rejection is not None:
-            logger.debug("Skipping backup work root %s: %s", candidate, rejection)
+            _skip(candidate, rejection)
             continue
 
         try:
             resolved = candidate.resolve()
         except OSError as exc:
-            logger.debug("Skipping backup work root %s: %s", candidate, exc)
+            _skip(candidate, str(exc))
             continue
         if resolved in seen:
             continue
         seen.add(resolved)
 
         if not os.access(candidate, os.W_OK | os.X_OK):
-            logger.debug("Skipping backup work root %s: not writable", candidate)
+            _skip(candidate, "not writable")
             continue
         try:
             vfs = os.statvfs(candidate)
         except OSError as exc:
-            logger.debug(
-                "Skipping backup work root %s: statvfs failed: %s", candidate, exc
-            )
+            _skip(candidate, f"statvfs failed: {exc}")
             continue
         if rdonly_flag and (vfs.f_flag & rdonly_flag):
-            logger.debug(
-                "Skipping backup work root %s: read-only filesystem", candidate
-            )
+            _skip(candidate, "read-only filesystem")
             continue
 
         free_bytes = vfs.f_bavail * vfs.f_frsize
@@ -288,10 +293,19 @@ def _choose_work_root(
             required_bytes,
         )
 
-    available = max(best_free, 0)
+    if best_free < 0:
+        if disk_full_exc is not None:
+            raise BackupStorageError(
+                "Disk space exhausted preparing backup staging directory: "
+                f"{disk_full_exc}"
+            ) from disk_full_exc
+        detail = f" ({'; '.join(rejections)})" if rejections else ""
+        raise BackupStagingError(
+            f"No safe writable staging directory available for database backup{detail}"
+        )
     raise BackupStorageError(
         f"Insufficient free disk space for database backup "
-        f"(required {required_bytes} bytes, available {available} bytes)"
+        f"(required {required_bytes} bytes, available {best_free} bytes)"
     )
 
 
@@ -392,25 +406,25 @@ def _snapshot_connect_target(
     try:
         parent_st = os.lstat(work_dir.parent)
     except OSError as exc:
-        raise BackupStorageError(
+        raise BackupStagingError(
             f"Cannot verify backup staging parent directory privacy: {exc}"
         ) from exc
     rejection = _work_root_rejection_reason(
         parent_st, uid=os.getuid(), require_private=True, require_owner=True
     )
     if rejection is not None:
-        raise BackupStorageError(
+        raise BackupStagingError(
             f"Backup staging directory cannot be pinned via /proc/self/fd and "
             f"parent directory is not private ({rejection})"
         )
     try:
         work_st = os.lstat(work_dir)
     except OSError as exc:
-        raise BackupStorageError(
+        raise BackupStagingError(
             f"Cannot verify backup staging directory identity: {exc}"
         ) from exc
     if not _matches_dir_identity(work_st, work_dir_id):
-        raise BackupStorageError(
+        raise BackupStagingError(
             "Backup staging directory identity changed before SQLite connect"
         )
     return str(work_dir / "snapshot.db")
@@ -834,7 +848,7 @@ def create_compressed_db_backup(
         work_dir_fd = os.open(work_dir, DIR_OPEN_FLAGS)
         work_dir_st = os.fstat(work_dir_fd)
         if work_dir_st.st_uid != os.geteuid():
-            raise BackupStorageError("Backup staging directory owner mismatch")
+            raise BackupStagingError("Backup staging directory owner mismatch")
         work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
         os.fchmod(work_dir_fd, 0o700)
         # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
@@ -897,11 +911,11 @@ def create_compressed_db_backup(
                     got_app_id = dst.execute("PRAGMA application_id").fetchone()
                     got_user_ver = dst.execute("PRAGMA user_version").fetchone()
                 except sqlite3.DatabaseError as exc:
-                    raise BackupStorageError(
+                    raise BackupStagingError(
                         "Backup snapshot destination failed inode verification"
                     ) from exc
                 if got_app_id != (seed_app_id,) or got_user_ver != (seed_user_ver,):
-                    raise BackupStorageError(
+                    raise BackupStagingError(
                         "Backup snapshot destination failed inode verification"
                     )
                 dst.execute("PRAGMA query_only = OFF")
@@ -917,7 +931,7 @@ def create_compressed_db_backup(
                     or hdr[:16] != b"SQLite format 3\x00"
                     or int.from_bytes(hdr[68:72], "big") != write_nonce
                 ):
-                    raise BackupStorageError(
+                    raise BackupStagingError(
                         "Backup snapshot destination failed inode verification"
                     )
                 with contextlib.ExitStack() as src_stack:
