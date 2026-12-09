@@ -100,17 +100,60 @@ def test_category_order_is_contiguous_and_emitted_in_metadata() -> None:
         assert item["category_order"] == expected_order[spec.category]
 
 
-def test_ci_sources_sections_collapsible_and_isolated_from_sso_providers() -> None:
-    """CI Sources sections are collapsible and never leak into FIELD_TO_SSO_PROVIDER (#769)."""
-    ci_rows = [
-        item
-        for item in settings_registry.get_settings_metadata()
-        if item["category"] == "CI Sources"
-    ]
-    assert {row["section"] for row in ci_rows} == {"jenkins", "prow"}
-    for row in ci_rows:
-        assert row["section_collapsible"] is True, row["key"]
-        assert row["key"] not in settings_registry.FIELD_TO_SSO_PROVIDER, row["key"]
+def test_dashboard_and_ci_sources_sections_metadata() -> None:
+    """Dashboard sits after Server; Jenkins and Prow are collapsible CI Sources (#749, #769)."""
+    assert settings_registry.CATEGORY_ORDER[:4] == (
+        "Server",
+        "Dashboard",
+        "CI Sources",
+        "Analysis",
+    )
+    assert "Jenkins" not in settings_registry.CATEGORY_ORDER
+    assert "Prow" not in settings_registry.CATEGORY_ORDER
+
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+
+    rules = by_key["metadata_rules_file"]
+    assert rules["category"] == "Dashboard"
+    assert rules["category_order"] == 1
+    assert rules["restart_required"] is True
+    assert "section" not in rules
+
+    ci_sections = {
+        "jenkins": (
+            "Jenkins",
+            (
+                "jenkins_url",
+                "jenkins_user",
+                "jenkins_password",
+                "jenkins_ssl_verify",
+                "jenkins_timeout",
+                "jenkins_artifacts_max_size_mb",
+                "wait_for_completion",
+                "poll_interval_minutes",
+                "max_wait_minutes",
+            ),
+        ),
+        "prow": (
+            "Prow",
+            (
+                "prow_url",
+                "gcs_bucket",
+                "prow_artifacts_max_size_mb",
+                "prow_artifact_max_file_size_mb",
+                "prow_artifacts_max_objects",
+            ),
+        ),
+    }
+    for section, (label, keys) in ci_sections.items():
+        for key in keys:
+            row = by_key[key]
+            assert row["category"] == "CI Sources", key
+            assert row["category_order"] == 2, key
+            assert row["section"] == section, key
+            assert row["section_label"] == label, key
+            assert row["section_collapsible"] is True, key
+            assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
     # Non-SSO collapsible sections must never leak into FIELD_TO_SSO_PROVIDER.
     assert set(settings_registry.FIELD_TO_SSO_PROVIDER) == set(

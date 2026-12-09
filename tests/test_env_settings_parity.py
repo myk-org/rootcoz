@@ -254,6 +254,7 @@ def test_sso_sections_and_conditional_visibility(client):
         "sso_device_poll_interval_seconds",
     ):
         assert by_key[generic]["section"] == "sso", generic
+        assert by_key[generic]["section_label"] == "SSO", generic
         assert "section_collapsible" not in by_key[generic], generic
 
     # Collapsible CI Sources sub-sections (#749, #769) — never treated as SSO providers.
