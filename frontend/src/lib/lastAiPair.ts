@@ -6,7 +6,7 @@ export type AiPair = { provider: string; model: string }
 /** A remembered pair tagged with the username it was read for. */
 export type AiPairEntry = { owner: string; pair: AiPair | null }
 
-const KEY_PREFIX = 'rootcoz_last_ai_pair'
+const KEY_PREFIX = 'rootcoz_last_chat_ai_pair'
 
 /**
  * Memoised snapshots, so readLastAiPair returns the SAME object while storage is

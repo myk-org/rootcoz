@@ -25,34 +25,23 @@ from rootcoz.settings_registry import (
 )
 
 
-def test_every_declared_provider_setting_exists() -> None:
-    """A typo in a provider's field name would silently never render."""
+def test_every_declared_provider_setting_exists_and_is_in_server_settings() -> None:
+    """Every declared provider setting must exist on Settings and render in Auth & Security."""
     fields = Settings.model_fields
-    for provider in PROVIDER_CLASSES:
-        for name in provider.settings_fields:
-            assert name in fields, f"{provider.name} declares unknown setting {name}"
-
-
-def test_every_provider_setting_is_offered_in_server_settings() -> None:
-    """Auth & Security is the only place an admin can set these."""
     category = _SETTINGS_CATEGORIES["Auth & Security"]
     for provider in PROVIDER_CLASSES:
         for name in provider.settings_fields:
+            assert name in fields, f"{provider.name} declares unknown setting {name}"
             assert name in category, f"{name} missing from Auth & Security"
 
 
-def test_every_declared_secret_is_masked() -> None:
-    """A secret that is not in the sensitive set is returned in plain text."""
+def test_every_provider_secret_is_declared_and_masked() -> None:
+    """Every provider secret must be declared in sensitive_settings and masked."""
+    declared = {n for p in PROVIDER_CLASSES for n in p.sensitive_settings}
     for provider in PROVIDER_CLASSES:
         for name in provider.sensitive_settings:
             assert name in provider.settings_fields
             assert name in _SENSITIVE_SETTINGS, f"{name} is not masked"
-
-
-def test_every_provider_secret_is_declared() -> None:
-    """The reverse direction: no provider secret is masked by luck alone."""
-    declared = {n for p in PROVIDER_CLASSES for n in p.sensitive_settings}
-    for provider in PROVIDER_CLASSES:
         secret = getattr(provider, "client_secret_setting", "")
         if secret:
             assert secret in declared, f"{provider.name} does not declare its secret"
