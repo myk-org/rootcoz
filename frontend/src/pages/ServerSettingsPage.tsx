@@ -56,12 +56,15 @@ import { ModelCombobox } from '@/components/shared/ModelCombobox'
 import { TestResultBanner } from '@/components/shared/TestResultBanner'
 import {
   analysisAiUnavailablePart,
+  disambiguateProviderLabels,
+  formatProviderLabel,
   isAnalysisAiAvailable,
   isModelReasoningSupported,
-  normalizeProvider,
+  refreshAdminProviderCatalog,
   useProviderCatalog,
-  useProviderModels,
+  visibleModels,
   type AnalysisAiUnavailablePart,
+  type ProviderStatus,
 } from '@/lib/providerCatalog'
 import { ServerProvidersCard } from '@/components/shared/ServerProvidersCard'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
@@ -69,7 +72,7 @@ import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
 import { emitSettingsChanged, isSupportChatSettingKey, onSettingsChanged } from '@/lib/supportChat'
 import { parseTagFacetsJson, serializeTagFacets } from '@/lib/tagFacets'
-import type { AiModelsResponse, ServerStatusDisk, TagFacet } from '@/types'
+import type { AiModel, AiModelsResponse, ServerStatusDisk, TagFacet } from '@/types'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -745,40 +748,47 @@ export function ServerSettingsPage() {
   // part it cannot serve: a provider it does not have, a model it does not offer, or a
   // listed model the sidecar opens no session for. The stored value is left as it is.
   const {
-    providers: aiProviders, providerStatus: aiProviderStatus, providerKeys: aiProviderKeys, loaded: aiCatalogLoaded,
+    providers: aiProviders,
+    providerStatus: aiProviderStatus,
+    originalIds: aiOriginalIds,
+    loaded: aiCatalogLoaded,
   } = useProviderCatalog()
   // A catalog that answered with no providers is still an answer; one that failed is not.
   const aiDefaultUnserved = savedAiProvider !== '' && aiCatalogLoaded &&
     !isAnalysisAiAvailable(aiProviders, aiProviderStatus, savedAiProvider, savedAiModel, false, canUseServerProviders, canUseFreeProviders)
     ? analysisAiUnavailablePart(aiProviders, aiProviderStatus, savedAiProvider, savedAiModel, canUseServerProviders, canUseFreeProviders)
     : null
-  const modelListingProvider = aiProviderKeys.includes(normalizeProvider(effectiveAiProvider)) ? effectiveAiProvider : ''
-  const { models: aiModels, refresh: refreshModels, refreshing: refreshingModels } = useProviderModels(modelListingProvider)
 
   // Support Chat model editing — paired exclusively with support_chat_provider (no fallback to ai_provider)
   const [supportChatModelEditing, setSupportChatModelEditing] = useState(false)
   const [supportChatModelValue, setSupportChatModelValue] = useState('')
   const savedSupportChatProvider = state.settings.find(s => s.key === 'support_chat_provider')?.value || ''
   const savedSupportChatModel = state.settings.find(s => s.key === 'support_chat_model')?.value || ''
-  const supportChatModelListingProvider = aiProviderKeys.includes(normalizeProvider(savedSupportChatProvider))
-    ? savedSupportChatProvider
-    : ''
-  const {
-    models: rawSupportChatModels,
-    refresh: refreshSupportChatModels,
-    refreshing: refreshingSupportChatModels,
-  } = useProviderModels(supportChatModelListingProvider)
-  // Support Chat uses server credentials exclusively — never offer user-key-only
-  // or session-unsupported models that Support Chat would reject at init/send.
-  const supportChatModels = useMemo(
-    () =>
-      rawSupportChatModels.filter(
-        m =>
-          (!m.credential_sources || m.credential_sources.includes('server')) &&
-          m.session_supported !== false,
-      ),
-    [rawSupportChatModels],
-  )
+
+  // Single shared admin model-catalog refresh handler used by both ai_model and support_chat_model.
+  const [refreshingCatalogModels, setRefreshingCatalogModels] = useState(false)
+  const catalogRefreshSeqRef = useRef(0)
+  const mountedRef = useRef(false)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const refreshCatalogModels = useCallback(async () => {
+    const seq = ++catalogRefreshSeqRef.current
+    setRefreshingCatalogModels(true)
+    try {
+      await refreshAdminProviderCatalog()
+    } catch (err) {
+      console.error('Failed to refresh AI models:', err)
+    } finally {
+      if (mountedRef.current && catalogRefreshSeqRef.current === seq) {
+        setRefreshingCatalogModels(false)
+      }
+    }
+  }, [])
+  const canUseServerModels = isAdmin || canUseServerProviders
 
   // Additional repos & tag facets structured editors — same draft contract as peers.
   const [reposDraft, setReposDraft] = useState<RepoWithId[] | null>(null)
@@ -1408,13 +1418,6 @@ export function ServerSettingsPage() {
   const testGenerationsRef = useRef<Record<string, number>>({})
   const tabEpochRef = useRef(0)
   const testingTargetsRef = useRef<Set<string>>(new Set())
-  const mountedRef = useRef(true)
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
 
   async function handleTestConnection(
     target: string,
@@ -1657,109 +1660,58 @@ export function ServerSettingsPage() {
         )
       }
 
-      if (setting.key === 'ai_model') {
+      if (setting.key === 'ai_model' || setting.key === 'support_chat_model') {
+        const isSupportChatModel = setting.key === 'support_chat_model'
         return (
-          <AiSettingRow
+          <AiModelSettingRow
             key={setting.key}
             setting={setting}
-            editing={aiModelEditing}
+            editing={isSupportChatModel ? supportChatModelEditing : aiModelEditing}
+            value={isSupportChatModel ? supportChatModelValue : aiModelValue}
+            provider={isSupportChatModel ? savedSupportChatProvider : effectiveAiProvider}
+            forceServer={isSupportChatModel}
+            disableUnsessionable
+            notConfiguredLabel={
+              isSupportChatModel ? 'Not configured' : 'Not configured (uses AI_MODEL env var)'
+            }
+            refreshAriaLabel={isSupportChatModel ? 'Refresh Support Chat models' : undefined}
             saveToDbNode={saveToDbNode(setting)}
-            onStartEdit={(v) => { setAiModelValue(v); setAiModelEditing(true) }}
-            onCancel={() => setAiModelEditing(false)}
-            onSave={() => handleSaveAiModel(aiModelValue)}
-            onReset={() => handleReset(setting.key)}
-            saving={state.saving}
-            historyKey={state.historyKey}
-            history={state.history}
-            historyLoading={state.historyLoading}
-            onShowHistory={() => handleShowHistory(setting.key)}
-            configureLabel="Configure model"
-            notConfiguredLabel="Not configured (uses AI_MODEL env var)"
-          >
-            <div className="flex items-center gap-2">
-              {/* Grows with the row so ~40-char model ids are readable;
-                  the refresh button beside it keeps its own size. */}
-              <ModelCombobox
-                value={aiModelValue}
-                onChange={setAiModelValue}
-                options={aiModels}
-                placeholder="Select model..."
-                className="min-w-0 flex-1 max-w-3xl"
-              />
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={refreshModels}
-                    disabled={refreshingModels || !effectiveAiProvider}
-                    className="h-8 w-8 shrink-0"
-                  >
-                    <RefreshCw className={`h-4 w-4 ${refreshingModels ? 'animate-spin' : ''}`} />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Refresh models from sidecar</TooltipContent>
-              </Tooltip>
-            </div>
-            {!effectiveAiProvider && (
-              <p className="text-xs text-signal-amber">Select a provider first to see available models</p>
-            )}
-          </AiSettingRow>
-        )
-      }
-
-      if (setting.key === 'support_chat_model') {
-        return (
-          <AiSettingRow
-            key={setting.key}
-            setting={setting}
-            editing={supportChatModelEditing}
-            saveToDbNode={saveToDbNode(setting)}
-            onStartEdit={(v) => { setSupportChatModelValue(v); setSupportChatModelEditing(true) }}
-            onCancel={() => {
-              setSupportChatModelEditing(false)
-              setSupportChatModelValue(savedSupportChatModel)
+            providers={aiProviders}
+            providerStatus={aiProviderStatus}
+            canUseServer={canUseServerModels}
+            canUseFree={canUseFreeProviders}
+            refreshing={refreshingCatalogModels}
+            onRefresh={refreshCatalogModels}
+            onStartEdit={(v) => {
+              if (isSupportChatModel) {
+                setSupportChatModelValue(v)
+                setSupportChatModelEditing(true)
+              } else {
+                setAiModelValue(v)
+                setAiModelEditing(true)
+              }
             }}
-            onSave={() => handleSaveSupportChatModel(supportChatModelValue)}
+            onChange={isSupportChatModel ? setSupportChatModelValue : setAiModelValue}
+            onCancel={() => {
+              if (isSupportChatModel) {
+                setSupportChatModelEditing(false)
+                setSupportChatModelValue(savedSupportChatModel)
+              } else {
+                setAiModelEditing(false)
+              }
+            }}
+            onSave={() =>
+              isSupportChatModel
+                ? handleSaveSupportChatModel(supportChatModelValue)
+                : handleSaveAiModel(aiModelValue)
+            }
             onReset={() => handleReset(setting.key)}
             saving={state.saving}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
             onShowHistory={() => handleShowHistory(setting.key)}
-            configureLabel="Configure model"
-            notConfiguredLabel="Not configured"
-          >
-            <div className="flex items-center gap-2">
-              <ModelCombobox
-                value={supportChatModelValue}
-                onChange={setSupportChatModelValue}
-                options={supportChatModels}
-                forceServer
-                disableUnsessionable
-                placeholder="Select model..."
-                className="min-w-0 flex-1 max-w-3xl"
-              />
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={refreshSupportChatModels}
-                    disabled={refreshingSupportChatModels || !savedSupportChatProvider}
-                    className="h-8 w-8 shrink-0"
-                    aria-label="Refresh Support Chat models"
-                  >
-                    <RefreshCw className={`h-4 w-4 ${refreshingSupportChatModels ? 'animate-spin' : ''}`} />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Refresh models from sidecar</TooltipContent>
-              </Tooltip>
-            </div>
-            {!savedSupportChatProvider && (
-              <p className="text-xs text-signal-amber">Select a provider first to see available models</p>
-            )}
-          </AiSettingRow>
+          />
         )
       }
 
@@ -2009,16 +1961,28 @@ export function ServerSettingsPage() {
               settingValue('support_chat_provider'),
               settingValue('support_chat_model'),
             ) === false)
+        const dynamic = setting.options_source
+          ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
+          : undefined
+        const isSupportChatProvider = setting.key === 'support_chat_provider'
+        const supportProviderLabels = isSupportChatProvider
+          ? disambiguateProviderLabels(
+              [...(dynamic?.options ?? []), setting.value],
+              aiOriginalIds,
+            )
+          : undefined
         return (
           <EnumSettingRow
             key={setting.key}
             setting={nonReasoningThinking ? { ...setting, value: 'off' } : setting}
             saveToDbNode={saveToDbNode(setting)}
-            dynamic={
-              setting.options_source
-                ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
+            dynamic={dynamic}
+            formatOptionLabel={
+              isSupportChatProvider
+                ? (value) => formatProviderLabel(value, aiOriginalIds, supportProviderLabels)
                 : undefined
             }
+            caseInsensitiveValueMatch={isSupportChatProvider}
             disabled={nonReasoningThinking}
             hint={nonReasoningThinking ? NON_REASONING_HINT : undefined}
             saving={state.saving}
@@ -2643,6 +2607,123 @@ function AiSettingRow({
   )
 }
 
+interface AiModelSettingRowProps {
+  setting: ServerSetting
+  editing: boolean
+  value: string
+  provider: string
+  forceServer?: boolean
+  disableUnsessionable?: boolean
+  notConfiguredLabel: string
+  refreshAriaLabel?: string
+  saveToDbNode?: React.ReactNode
+  providers: Record<string, AiModel[]>
+  providerStatus: Record<string, ProviderStatus>
+  canUseServer: boolean
+  canUseFree: boolean
+  refreshing: boolean
+  onRefresh: () => void
+  onStartEdit: (currentValue: string) => void
+  onChange: (value: string) => void
+  onCancel: () => void
+  onSave: () => void
+  onReset: () => void
+  saving: boolean
+  historyKey: string
+  history: HistoryEntry[]
+  historyLoading: boolean
+  onShowHistory: () => void
+}
+
+function AiModelSettingRow({
+  setting,
+  editing,
+  value,
+  provider,
+  forceServer = false,
+  disableUnsessionable = true,
+  notConfiguredLabel,
+  refreshAriaLabel,
+  saveToDbNode,
+  providers,
+  providerStatus,
+  canUseServer,
+  canUseFree,
+  refreshing,
+  onRefresh,
+  onStartEdit,
+  onChange,
+  onCancel,
+  onSave,
+  onReset,
+  saving,
+  historyKey,
+  history,
+  historyLoading,
+  onShowHistory,
+}: AiModelSettingRowProps) {
+  const trimmedProvider = provider.trim()
+  const options = useMemo(
+    () =>
+      trimmedProvider
+        ? visibleModels(providers, trimmedProvider, forceServer, providerStatus, canUseServer, canUseFree)
+        : [],
+    [providers, trimmedProvider, forceServer, providerStatus, canUseServer, canUseFree],
+  )
+  return (
+    <AiSettingRow
+      setting={setting}
+      editing={editing}
+      saveToDbNode={saveToDbNode}
+      onStartEdit={onStartEdit}
+      onCancel={onCancel}
+      onSave={onSave}
+      onReset={onReset}
+      saving={saving}
+      historyKey={historyKey}
+      history={history}
+      historyLoading={historyLoading}
+      onShowHistory={onShowHistory}
+      configureLabel="Configure model"
+      notConfiguredLabel={notConfiguredLabel}
+    >
+      <div className="flex items-center gap-2">
+        {/* Grows with the row so ~40-char model ids are readable;
+            the refresh button beside it keeps its own size. */}
+        <ModelCombobox
+          value={value}
+          onChange={onChange}
+          options={options}
+          forceServer={forceServer}
+          canUseServer={canUseServer}
+          canUseFree={canUseFree}
+          disableUnsessionable={disableUnsessionable}
+          placeholder="Select model..."
+          className="min-w-0 flex-1 max-w-3xl"
+        />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onRefresh}
+              disabled={refreshing || !trimmedProvider}
+              className="h-8 w-8 shrink-0"
+              aria-label={refreshAriaLabel}
+            >
+              <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Refresh models from sidecar</TooltipContent>
+        </Tooltip>
+      </div>
+      {!trimmedProvider && (
+        <p className="text-xs text-signal-amber">Select a provider first to see available models</p>
+      )}
+    </AiSettingRow>
+  )
+}
+
 // ---------------------------------------------------------------------------
 // Enumerated setting row (#379): a picker, never free text, so an admin cannot
 // guess a value the server already knows.
@@ -2653,6 +2734,8 @@ interface EnumSettingRowProps {
   saveToDbNode?: React.ReactNode
   /** Runtime choices for an options_source setting (undefined = fixed options). */
   dynamic?: DynamicOptions
+  formatOptionLabel?: (value: string) => string
+  caseInsensitiveValueMatch?: boolean
   disabled?: boolean
   hint?: string
   saving: boolean
@@ -2668,6 +2751,8 @@ interface EnumSettingRowProps {
 interface EnumPickerProps {
   setting: ServerSetting
   options: string[]
+  formatOptionLabel?: (value: string) => string
+  caseInsensitiveValueMatch?: boolean
   disabled?: boolean
   saving: boolean
   onSave: (value: string) => void
@@ -2677,6 +2762,8 @@ function EnumSettingRow({
   setting,
   saveToDbNode,
   dynamic,
+  formatOptionLabel,
+  caseInsensitiveValueMatch = false,
   disabled = false,
   hint,
   saving,
@@ -2719,7 +2806,15 @@ function EnumSettingRow({
           onSave={onSave}
         />
       ) : (
-        <SingleValuePicker setting={setting} options={options} disabled={disabled} saving={saving} onSave={onSave} />
+        <SingleValuePicker
+          setting={setting}
+          options={options}
+          formatOptionLabel={formatOptionLabel}
+          caseInsensitiveValueMatch={caseInsensitiveValueMatch}
+          disabled={disabled}
+          saving={saving}
+          onSave={onSave}
+        />
       )}
       {hint && <p className="text-xs text-text-tertiary">{hint}</p>}
       {setting.source === 'db' && setting.updated_by && (
@@ -2739,18 +2834,40 @@ function EnumSettingRow({
   )
 }
 
-function SingleValuePicker({ setting, options, disabled = false, saving, onSave }: EnumPickerProps) {
+function SingleValuePicker({
+  setting,
+  options,
+  formatOptionLabel,
+  caseInsensitiveValueMatch = false,
+  disabled = false,
+  saving,
+  onSave,
+}: EnumPickerProps) {
+  // When enabled, match a lowercased stored value to an unambiguous catalog
+  // spelling (e.g. stored "mygateway" vs option "MyGateway") so no duplicate row appears.
+  const matchedOption = (() => {
+    if (!setting.value) return ''
+    if (options.includes(setting.value)) return setting.value
+    if (!caseInsensitiveValueMatch) return ''
+    const lowered = setting.value.toLowerCase()
+    const matches = options.filter(opt => opt.toLowerCase() === lowered)
+    return matches.length === 1 ? matches[0] : ''
+  })()
+  const selectedValue = matchedOption || setting.value
   // A stored value the server no longer offers must stay visible (and
   // selectable) rather than silently vanish from the control.
-  const choices = setting.value && !options.includes(setting.value)
-    ? [...options, setting.value]
+  const choices = selectedValue && !options.includes(selectedValue)
+    ? [...options, selectedValue]
     : options
   return (
     <SearchableMultiSelect
       label={setting.env_var}
       multiple={false}
-      values={setting.value ? [setting.value] : []}
-      options={choices.map(value => ({ value }))}
+      values={selectedValue ? [selectedValue] : []}
+      options={choices.map(value => ({
+        value,
+        label: formatOptionLabel ? formatOptionLabel(value) : undefined,
+      }))}
       // Enumerated values the server lets an admin extend (a newly published
       // Datadog region) must be typable here too, not only pickable.
       allowCustom={setting.allow_custom}

@@ -651,6 +651,12 @@ export async function fetchModelsForProvider(provider: string): Promise<ModelOpt
   return res.models ?? []
 }
 
+/** Trigger a sidecar model refresh and invalidate the shared catalog cache. */
+export async function refreshAdminProviderCatalog(): Promise<void> {
+  await api.post('/api/admin/ai-models/refresh')
+  resetProviderCatalogCache()
+}
+
 /**
  * Provider models with admin refresh support.
  * Resets the shared catalog cache synchronously after refresh so mounted
@@ -704,8 +710,7 @@ export function useProviderModels(provider: string) {
     const startProviderSeq = providerSeqRef.current
     setRefreshing(true)
     try {
-      await api.post('/api/admin/ai-models/refresh')
-      resetProviderCatalogCache()
+      await refreshAdminProviderCatalog()
       if (
         mountedRef.current &&
         currentProvider &&

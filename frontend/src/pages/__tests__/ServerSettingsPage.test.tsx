@@ -28,13 +28,12 @@ vi.mock('@/lib/auth', () => ({
     canUseFreeProviders: false,
   }),
 }))
-/** Providers the page asked for a model listing — never one the catalog lacks (#591). */
-let modelListingCalls: string[] = []
 /** Mutable catalog, so a test can serve (or not serve) the stored default. */
 let catalog: {
   providers: Record<string, unknown[]>
   providerStatus: Record<string, unknown>
   providerKeys: string[]
+  originalIds?: Record<string, string>
   /** Succeeds with an answer — left absent for "no answer yet". */
   loaded?: boolean
 } = {
@@ -44,14 +43,6 @@ vi.mock('@/lib/providerCatalog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/providerCatalog')>()
   return {
     ...actual,
-    useProviderModels: (provider: string) => {
-      modelListingCalls.push(provider)
-      return {
-        models: (catalog.providers[provider] ?? []) as Array<{ id: string; name: string; credential_sources?: string[] }>,
-        refresh: vi.fn(),
-        refreshing: false,
-      }
-    },
     useProviderCatalog: () => catalog,
   }
 })
@@ -64,15 +55,26 @@ vi.mock('@/components/shared/ModelCombobox', () => ({
     className,
     options,
     forceServer,
+    disableUnsessionable,
   }: {
     className?: string
-    options?: Array<{ id: string }>
+    options?: Array<{ id: string; session_supported?: boolean; session_unsupported_reason?: string }>
     forceServer?: boolean
+    disableUnsessionable?: boolean
   }) => (
     <div
       data-testid="model-combobox"
       data-option-ids={(options ?? []).map((o) => o.id).join(',')}
+      data-disabled-session-ids={(options ?? [])
+        .filter((o) => o.session_supported === false)
+        .map((o) => o.id)
+        .join(',')}
+      data-unsupported-reasons={(options ?? [])
+        .filter((o) => o.session_supported === false && o.session_unsupported_reason)
+        .map((o) => `${o.id}:${o.session_unsupported_reason}`)
+        .join('|')}
       data-force-server={forceServer ? 'true' : 'false'}
+      data-disable-unsessionable={disableUnsessionable ? 'true' : 'false'}
       className={className}
     />
   ),
@@ -283,7 +285,6 @@ beforeEach(() => {
   vi.clearAllMocks()
   localStorage.clear()
   scrollIntoView.mockClear()
-  modelListingCalls = []
   // No catalog by default: the peer editor renders its empty pickers.
   catalog = { providers: {}, providerStatus: {}, providerKeys: [] }
   get.mockResolvedValue(baseSettings() as never)
@@ -2204,8 +2205,8 @@ describe('ServerSettingsPage AI default catalog check (#591)', () => {
 
     expect(within(providerRow).getByRole('status')).toHaveTextContent(/the provider catalog does not offer removed-provider/)
     expect(within(providerRow).getAllByText(/removed-provider/).length).toBeGreaterThan(0)
-    // No model listing for a provider the catalog does not offer — that is the 400.
-    expect(modelListingCalls).not.toContain('removed-provider')
+    // No per-provider model listing request for a provider the catalog does not offer.
+    expect(get).not.toHaveBeenCalledWith('/api/ai-models?provider=removed-provider')
     // The stored default is displayed, never cleared or rewritten by rendering.
     expect(put).not.toHaveBeenCalled()
     expect(persistSetting).not.toHaveBeenCalled()
@@ -2239,7 +2240,8 @@ describe('ServerSettingsPage AI default catalog check (#591)', () => {
     const providerRow = await openAiRow()
 
     expect(within(providerRow).queryByRole('status')).toBeNull()
-    expect(modelListingCalls).toContain('gemini')
+    fireEvent.click(within(row('ai_model')!).getByRole('button', { name: 'Configure model' }))
+    expect(within(row('ai_model')!).getByTestId('model-combobox')).toHaveAttribute('data-option-ids', 'gemini-2.5-pro')
   })
 
   it('blames the provider for a status-only provider entry absent from catalog', async () => {
@@ -4508,15 +4510,19 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       expect(shown('support_chat_allow_writes')).toBe(true)
       expect(emittedEvents).toHaveLength(1)
 
-      // support_chat_model requests model listing for support_chat_provider (claude),
-      // renders ModelCombobox, and excludes user-only models (#10)
-      expect(modelListingCalls).toContain('claude')
+      // support_chat_model reads from the shared catalog via visibleModels(forceServer=true),
+      // renders ModelCombobox with disableUnsessionable, and excludes user-only models (#10, #771)
       const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
       await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
       const combo = within(modelRow).getByTestId('model-combobox')
       expect(combo).toBeInTheDocument()
       expect(combo).toHaveAttribute('data-option-ids', 'sonnet')
       expect(combo).toHaveAttribute('data-force-server', 'true')
+      expect(combo).toHaveAttribute('data-disable-unsessionable', 'true')
+
+      // Shared refresh button triggers POST /api/admin/ai-models/refresh
+      await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
+      await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/ai-models/refresh'))
 
       // External SETTINGS_CHANGED_EVENT (e.g. from SupportProposalCard Apply) refreshes settings live
       const callsBefore = get.mock.calls.filter(([p]) => p === '/api/admin/settings').length
@@ -4532,4 +4538,109 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       window.removeEventListener(SETTINGS_CHANGED_EVENT, onSettingsEvent)
     }
   })
+
+  it.each([
+    {
+      label: 'mixed-case custom provider',
+      storedProvider: 'customgw',
+      catalogKey: 'CustomGW',
+      expectedProviderLabel: 'CustomGW',
+    },
+    {
+      label: 'built-in provider',
+      storedProvider: 'openai',
+      catalogKey: 'openai',
+      expectedProviderLabel: 'OpenAI',
+    },
+  ])(
+    'displays canonical $label spelling in support_chat_provider and keeps session-unsupported models visible and disabled in support_chat_model (#771)',
+    async ({ storedProvider, catalogKey, expectedProviderLabel }) => {
+      const user = userEvent.setup()
+      const unsupportedReason = 'Missing contextWindow/maxTokens in models.json'
+      const providerModels = [
+        {
+          id: 'model-ready',
+          name: 'Ready Model',
+          provider: catalogKey,
+          credential_sources: ['server'],
+          verified: true,
+          session_supported: true,
+        },
+        {
+          id: 'model-undeclared',
+          name: 'Undeclared Model',
+          provider: catalogKey,
+          credential_sources: ['server'],
+          verified: true,
+          session_supported: false,
+          session_unsupported_reason: unsupportedReason,
+        },
+        {
+          id: 'model-user-only',
+          name: 'User Only Model',
+          provider: catalogKey,
+          credential_sources: ['user'],
+          verified: true,
+          session_supported: true,
+        },
+      ]
+      catalog = {
+        providers: { [storedProvider]: providerModels },
+        providerStatus: {},
+        providerKeys: [storedProvider],
+        originalIds: { [storedProvider]: catalogKey },
+        loaded: true,
+      }
+
+      const settings = [
+        mk('enable_support_chat', 'Server', 'true', {
+          type: 'boolean',
+          label: 'Enable Support Chat',
+          section: 'support_chat',
+          section_label: 'Support Chat',
+          section_collapsible: false,
+        }),
+        mk('support_chat_provider', 'Server', storedProvider, {
+          label: 'Support Chat provider',
+          options_source: 'providers',
+          section: 'support_chat',
+          section_label: 'Support Chat',
+          section_collapsible: false,
+          visible_when: { key: 'enable_support_chat', in: ['true'] },
+        }),
+        mk('support_chat_model', 'Server', 'model-ready', {
+          label: 'Support Chat model',
+          section: 'support_chat',
+          section_label: 'Support Chat',
+          section_collapsible: false,
+          visible_when: { key: 'enable_support_chat', in: ['true'] },
+        }),
+      ]
+      get.mockImplementation(async (path: string) => {
+        if (path === '/api/admin/settings') return settings as never
+        if (path === '/api/ai-models') return { providers: { [catalogKey]: providerModels } } as never
+        return [] as never
+      })
+
+      renderRouted('/admin/settings?tab=Server')
+      await waitForRow('support_chat_provider')
+
+      // Canonical provider label shown in trigger and dropdown with no duplicate lowercased row
+      const providerTrigger = screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })
+      await waitFor(() => expect(providerTrigger).toHaveTextContent(expectedProviderLabel))
+      await user.click(providerTrigger)
+      expect(optionNames()).toEqual([expectedProviderLabel])
+
+      // support_chat_model includes both supported and session-unsupported server models (with reason)
+      // while excluding user-only models
+      const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+      await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
+      const combo = within(modelRow).getByTestId('model-combobox')
+      expect(combo).toHaveAttribute('data-option-ids', 'model-ready,model-undeclared')
+      expect(combo).toHaveAttribute('data-disabled-session-ids', 'model-undeclared')
+      expect(combo).toHaveAttribute('data-unsupported-reasons', `model-undeclared:${unsupportedReason}`)
+      expect(combo).toHaveAttribute('data-force-server', 'true')
+      expect(combo).toHaveAttribute('data-disable-unsessionable', 'true')
+    },
+  )
 })
