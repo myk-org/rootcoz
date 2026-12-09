@@ -365,4 +365,22 @@ describe('useAiSelection', () => {
     view.rerender(<Harness remember={false} />)
     await waitFor(() => expect(pair()).toBe('openai/gpt-4o'))
   })
+
+  it('drops a committed local pick when its grant is revoked while open, while keeping uncommitted drafts', async () => {
+    catalog = SERVER_CATALOG
+    auth.canUseServerProviders = true
+    const view = await mount({ provider: '', model: '', remember: false })
+
+    await click('pick complete')
+    await waitFor(() => expect(pair()).toBe('claude/sonnet'))
+
+    // Grant revoked while the form is open: committed pick drops back to default.
+    auth.canUseServerProviders = false
+    view.rerender(<Harness provider="" model="" remember={false} />)
+    await waitFor(() => expect(pair()).toBe('/'))
+
+    // Uncommitted typing draft stays on screen so pickers can flag it unavailable.
+    await click('type model')
+    await waitFor(() => expect(pair()).toBe('claude/sonn'))
+  })
 })

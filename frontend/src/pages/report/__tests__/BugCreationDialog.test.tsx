@@ -7,6 +7,7 @@ import { ReportProvider } from '../ReportContext'
 import { useReportDispatch, useReportState } from '../reportState'
 import { BugCreationDialog } from '../BugCreationDialog'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { ApiError } from '@/lib/api'
 import { SERVER_ACCESS_HELP } from '@/components/shared/CredentialSourceLabel'
 import type { Capabilities, IssueAttachmentSummary } from '@/types'
@@ -119,7 +120,7 @@ afterEach(() => {
 
 describe('BugCreationDialog AI picker', () => {
   it('starts on Server default (ignoring remembered chat pairs) and labels every provider option with its credential source', async () => {
-    localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'claude', model: 'sonnet' }))
+    writeLastAiPair('alice', { provider: 'claude', model: 'sonnet' })
     const user = userEvent.setup()
     await openPicker()
 
@@ -182,7 +183,7 @@ describe('BugCreationDialog AI picker', () => {
     await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
     await user.click(await screen.findByRole('option', { name: /sonnet/ }))
 
-    expect(localStorage.getItem('rootcoz_last_ai_pair:alice')).toBeNull()
+    expect(readLastAiPair('alice')).toBeNull()
     await user.click(screen.getByRole('button', { name: /continue/i }))
     await waitFor(() => expect(post).toHaveBeenCalled())
     expect(post).toHaveBeenCalledWith('/results/job-1/preview-github-issue',

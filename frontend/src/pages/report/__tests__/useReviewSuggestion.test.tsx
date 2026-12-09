@@ -4,6 +4,7 @@ import { useEffect } from 'react'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
 import { useAiSelection } from '@/lib/providerCatalog'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { useReviewSuggestion } from '../useReviewSuggestion'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
@@ -394,7 +395,7 @@ describe('scoped comment-intent AI selection', () => {
     ['selected complete pair', 'pick', { ai_provider: 'claude', ai_model: 'sonnet' }],
     ['provider without a model', 'pick-provider-only', {}],
   ])('handles %s on analyze-comment-intent without persisting to localStorage', async (_label, buttonId, expectedOverride) => {
-    localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'openai', model: 'gpt-4o' }))
+    writeLastAiPair('alice', { provider: 'openai', model: 'gpt-4o' })
     render(<ReportProvider><AiHarness /></ReportProvider>)
     // Starts on server default, ignoring remembered chat pair.
     expect(screen.getByText('/')).toBeDefined()
@@ -411,7 +412,7 @@ describe('scoped comment-intent AI selection', () => {
       })
     })
     // Never overwrites the user's chat-remembered pair.
-    expect(JSON.parse(localStorage.getItem('rootcoz_last_ai_pair:alice') ?? '{}')).toEqual({
+    expect(readLastAiPair('alice')?.pair).toEqual({
       provider: 'openai',
       model: 'gpt-4o',
     })

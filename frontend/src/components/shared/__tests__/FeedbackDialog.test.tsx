@@ -3,6 +3,7 @@ import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { FeedbackDialog } from '../FeedbackDialog'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import type { Capabilities, IssueAttachmentSummary } from '@/types'
 
 // The account row is the dialog's only credential source.
@@ -631,7 +632,7 @@ describe('FeedbackDialog', () => {
 
     await user.click(screen.getByLabelText('pick-provider'))
     await user.click(screen.getByLabelText('pick-model'))
-    expect(localStorage.getItem('rootcoz_last_ai_pair:alice')).toBeNull()
+    expect(readLastAiPair('alice')).toBeNull()
     await user.type(screen.getByLabelText('Description'), 'first session')
     await user.click(screen.getByRole('button', { name: /cancel/i }))
 
@@ -650,7 +651,7 @@ describe('FeedbackDialog', () => {
   })
 
   it('ignores any pair remembered in localStorage and starts on server default', async () => {
-    localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'claude', model: 'sonnet' }))
+    writeLastAiPair('alice', { provider: 'claude', model: 'sonnet' })
     mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
     mockGetFailedCalls.mockReturnValue([])
     const user = userEvent.setup()
