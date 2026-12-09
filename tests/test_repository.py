@@ -145,93 +145,31 @@ def clone_into_staging(url, directory, **_kwargs) -> MagicMock:
 
 
 class TestRepositoryManager:
-    """Tests for the RepositoryManager class."""
+    """Tests for RepositoryManager lifecycle, cleanup, workspace, and URL scheme guards."""
 
-    def test_init_empty_temp_dirs(self) -> None:
-        """Test that RepositoryManager initializes with empty temp_dirs list."""
+    @patch("rootcoz.repository._git_clone")
+    def test_clone_workspace_and_cleanup_lifecycle(self, mock_git: MagicMock) -> None:
+        """Init starts empty; clone/workspace track dirs under rootcoz temp; cleanup removes them."""
         manager = RepositoryManager()
         assert manager.temp_dirs == []
 
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_creates_temp_directory(self, mock_git: MagicMock) -> None:
-        """Test that clone creates a temporary directory."""
-        manager = RepositoryManager()
-        repo_url = "https://github.com/example/repo"
-
-        result = manager.clone(repo_url)
-
-        assert result.exists()
-        assert len(manager.temp_dirs) == 1
-        assert manager.temp_dirs[0] == result
-        mock_git.assert_called_once()
-
-        # Cleanup
-        manager.cleanup()
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_with_custom_depth(self, mock_git: MagicMock) -> None:
-        """Test that clone passes correct depth parameter."""
-        manager = RepositoryManager()
-        repo_url = "https://github.com/example/repo"
-        depth = 100
-
-        manager.clone(repo_url, depth=depth)
-
-        mock_git.assert_called_once()
-        call_kwargs = mock_git.call_args
-        assert call_kwargs[1]["depth"] == depth
-
-        # Cleanup
-        manager.cleanup()
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_multiple_repos(self, mock_git: MagicMock) -> None:
-        """Test cloning multiple repositories."""
-        manager = RepositoryManager()
-
-        path1 = manager.clone("https://github.com/example/repo1")
+        path1 = manager.clone("https://github.com/example/repo1", depth=100)
         path2 = manager.clone("https://github.com/example/repo2")
+        workspace = manager.create_workspace()
 
-        assert len(manager.temp_dirs) == 2
         assert path1 != path2
-        assert path1 in manager.temp_dirs
-        assert path2 in manager.temp_dirs
+        assert path1.parent.name == "rootcoz"
+        assert workspace.parent == manager.base_path
+        assert "workspace-" in workspace.name
+        assert manager.temp_dirs == [path1, path2, workspace]
         assert mock_git.call_count == 2
+        assert mock_git.call_args_list[0][1]["depth"] == 100
 
-        # Cleanup
+        # Manually removing one dir beforehand must not break cleanup.
+        path2.rmdir()
         manager.cleanup()
-
-    @patch("rootcoz.repository._git_clone")
-    def test_cleanup_removes_directories(self, _mock_git: MagicMock) -> None:
-        """Test that cleanup removes all temporary directories."""
-        manager = RepositoryManager()
-
-        path1 = manager.clone("https://github.com/example/repo1")
-        path2 = manager.clone("https://github.com/example/repo2")
-
-        # Directories should exist before cleanup
-        assert path1.exists()
-        assert path2.exists()
-
-        manager.cleanup()
-
-        # Directories should be removed after cleanup
         assert not path1.exists()
-        assert not path2.exists()
-        assert manager.temp_dirs == []
-
-    @patch("rootcoz.repository._git_clone")
-    def test_cleanup_handles_missing_directory(self, _mock_git: MagicMock) -> None:
-        """Test that cleanup handles already deleted directories gracefully."""
-        manager = RepositoryManager()
-
-        path = manager.clone("https://github.com/example/repo")
-
-        # Manually delete the directory
-        path.rmdir()
-
-        # Cleanup should not raise an error
-        manager.cleanup()
+        assert not workspace.exists()
         assert manager.temp_dirs == []
 
     def test_cleanup_keeps_a_dir_it_could_not_delete(
@@ -239,7 +177,6 @@ class TestRepositoryManager:
     ) -> None:
         """A partial cleanup keeps the survivor tracked so the next one retries it."""
         import errno
-        import os
 
         manager = RepositoryManager()
         kept = tmp_path / "kept"
@@ -259,98 +196,67 @@ class TestRepositoryManager:
             return real_unlink(path, *args, **kwargs)
 
         monkeypatch.setattr(os, "unlink", refuse_stuck)
-
         result = manager.cleanup()
-
         assert result.failed >= 1
         assert manager.temp_dirs == [kept], "a failed dir must stay tracked for retry"
         assert not gone.exists()
 
+    @pytest.mark.parametrize("raise_in_body", [False, True])
     @patch("rootcoz.repository._git_clone")
-    def test_context_manager_enter(self, _mock_git: MagicMock) -> None:
-        """Test context manager __enter__ returns self."""
-        manager = RepositoryManager()
-
-        with manager as ctx:
-            assert ctx is manager
-
-    @patch("rootcoz.repository._git_clone")
-    def test_context_manager_cleanup_on_exit(self, _mock_git: MagicMock) -> None:
-        """Test context manager cleans up on exit."""
-        path = None
-        with RepositoryManager() as manager:
-            path = manager.clone("https://github.com/example/repo")
-            assert path.exists()
-
-        # Directory should be cleaned up after context manager exits
-        assert not path.exists()
-
-    @patch("rootcoz.repository._git_clone")
-    def test_context_manager_cleanup_on_exception(self, _mock_git: MagicMock) -> None:
-        """Test context manager cleans up even when exception occurs."""
-        path = None
+    def test_context_manager_cleans_up(
+        self, _mock_git: MagicMock, raise_in_body: bool
+    ) -> None:
+        """Context manager returns self and removes temp dirs on normal exit or exception."""
+        path: Path | None = None
+        mgr = RepositoryManager()
         try:
-            with RepositoryManager() as manager:
-                path = manager.clone("https://github.com/example/repo")
-                raise ValueError("Test exception")
+            with mgr as ctx:
+                assert ctx is mgr
+                path = ctx.clone("https://github.com/example/repo")
+                assert path.exists()
+                if raise_in_body:
+                    raise ValueError("Test exception")
         except ValueError:
-            pass
+            assert raise_in_body
+        assert path is not None and not path.exists()
 
-        # Directory should be cleaned up after exception
-        assert path is not None
-        assert not path.exists()
-
+    @pytest.mark.parametrize(
+        "bad_url",
+        ["file:///etc/passwd", "ssh://git@github.com/org/repo"],
+    )
     @patch("rootcoz.repository._git_clone")
-    def test_clone_uses_rootcoz_temp_prefix(self, _mock_git: MagicMock) -> None:
-        """Test that cloned directories are under the rootcoz temp base path."""
-        manager = RepositoryManager()
-
-        path = manager.clone("https://github.com/example/repo")
-
-        assert path.parent.name == "rootcoz"
-
-        # Cleanup
-        manager.cleanup()
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_rejects_file_url(self, _mock_git: MagicMock) -> None:
-        """Test that clone rejects file:// URLs."""
+    def test_clone_and_clone_into_reject_disallowed_schemes(
+        self, _mock_git: MagicMock, bad_url: str, tmp_path: Path
+    ) -> None:
+        """Both clone() and clone_into() reject file:// and ssh:// URLs."""
         manager = RepositoryManager()
         with pytest.raises(ValueError, match="Only https:// and git://"):
-            manager.clone("file:///etc/passwd")
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_rejects_ssh_url(self, _mock_git: MagicMock) -> None:
-        """Test that clone rejects ssh:// URLs."""
-        manager = RepositoryManager()
+            manager.clone(bad_url)
         with pytest.raises(ValueError, match="Only https:// and git://"):
-            manager.clone("ssh://git@github.com/org/repo")
+            manager.clone_into(bad_url, tmp_path / "repo")
 
     @patch("rootcoz.repository._git_clone")
-    def test_clone_real_failure_handling(self, mock_git: MagicMock) -> None:
-        """Test that clone raises error for invalid repository."""
+    def test_clone_failure_propagates_and_cleanup_works(
+        self, mock_git: MagicMock
+    ) -> None:
         mock_git.side_effect = git.exc.GitCommandError("clone", 128)
         manager = RepositoryManager()
-
         with pytest.raises(git.exc.GitCommandError):
             manager.clone("https://invalid-url-that-does-not-exist.example.com/repo")
-
-        # Even on failure, cleanup should work
         manager.cleanup()
 
-
-class TestCloneInto:
-    """Tests for RepositoryManager.clone_into."""
-
     @patch("rootcoz.repository._git_clone")
-    def test_clone_into_creates_directory(self, mock_git: MagicMock, tmp_path) -> None:
-        """The clone lands in the staging tree, then the target holds it."""
+    def test_clone_into_stages_target_without_tracking_cleanup(
+        self, mock_git: MagicMock, tmp_path: Path
+    ) -> None:
+        """clone_into clones via staging onto target and does not add target to temp_dirs."""
         manager = RepositoryManager()
         target = tmp_path / "my-repo"
         mock_git.side_effect = clone_into_staging
         result = manager.clone_into("https://github.com/org/repo", target, depth=1)
         assert result == target
         assert target.exists()
+        assert target not in manager.temp_dirs
         mock_git.assert_called_once_with(
             "https://github.com/org/repo",
             staging_of(target),
@@ -358,297 +264,192 @@ class TestCloneInto:
             kill_after_timeout=ANY,
         )
 
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_not_tracked_for_cleanup(
-        self, _mock_git: MagicMock, tmp_path
-    ) -> None:
-        """Test that clone_into does NOT add directory to temp_dirs."""
-        manager = RepositoryManager()
-        target = tmp_path / "my-repo"
-        _mock_git.side_effect = clone_into_staging
-        manager.clone_into("https://github.com/org/repo", target)
-        assert target not in manager.temp_dirs
-
-    def test_clone_into_rejects_file_url(self, tmp_path) -> None:
-        """Test that clone_into rejects file:// URLs."""
-        manager = RepositoryManager()
-        with pytest.raises(ValueError, match="Only https:// and git://"):
-            manager.clone_into("file:///etc/passwd", tmp_path / "repo")
-
-    def test_clone_into_rejects_ssh_url(self, tmp_path) -> None:
-        """Test that clone_into rejects ssh:// URLs."""
-        manager = RepositoryManager()
-        with pytest.raises(ValueError, match="Only https:// and git://"):
-            manager.clone_into("ssh://git@github.com/org/repo", tmp_path / "repo")
-
 
 class TestCloneWithSslRetry:
     """Tests for SSL certificate retry logic."""
 
-    def test_clone_into_retries_on_ssl_error(self, tmp_path) -> None:
-        """clone_into retries with GIT_SSL_NO_VERIFY on cert failure."""
+    @pytest.mark.parametrize(
+        ("method", "stderr"),
+        [
+            pytest.param(
+                "clone_into",
+                "server verification failed: certificate signer not trusted",
+                id="clone_into_ssl",
+            ),
+            pytest.param(
+                "clone",
+                "SSL certificate problem: unable to get local issuer certificate",
+                id="clone_ssl_problem",
+            ),
+            pytest.param(
+                "clone",
+                "fatal: unable to access: certificate verify failed",
+                id="clone_cert_keyword",
+            ),
+        ],
+    )
+    def test_retries_with_ssl_no_verify_on_cert_errors(
+        self, tmp_path: Path, method: str, stderr: str
+    ) -> None:
         manager = RepositoryManager()
-        with patch("rootcoz.repository._git_clone") as mock_git_cls:
-            mock_clone = mock_git_cls
-            mock_clone.side_effect = clone_fails_then_succeeds(
-                GitCommandError(
-                    "git clone",
-                    128,
-                    stderr="server verification failed: certificate signer not trusted",
-                )
-            )
-            target = tmp_path / "repo"
-            manager.clone_into("https://example.com/repo", target)
-            assert mock_clone.call_count == 2
-            assert target.exists()
-            _, kwargs = mock_clone.call_args
-            assert kwargs.get("env", {}).get("GIT_SSL_NO_VERIFY") == "1"
-
-    def test_clone_into_does_not_retry_on_other_errors(self, tmp_path) -> None:
-        """Non-SSL errors are not retried."""
-        manager = RepositoryManager()
-        with patch("rootcoz.repository._git_clone") as mock_git_cls:
-            mock_clone = mock_git_cls
-            mock_clone.side_effect = GitCommandError(
-                "git clone", 128, stderr="repository not found"
-            )
-            with pytest.raises(GitCommandError):
-                manager.clone_into("https://example.com/repo", tmp_path / "repo")
-            assert mock_clone.call_count == 1
-
-    def test_clone_into_succeeds_without_retry(self, tmp_path) -> None:
-        """Successful clone doesn't trigger retry."""
-        manager = RepositoryManager()
-        with patch("rootcoz.repository._git_clone") as mock_git_cls:
-            mock_clone = mock_git_cls
-            mock_clone.side_effect = clone_into_staging
-            target = tmp_path / "repo"
-            manager.clone_into("https://example.com/repo", target)
-            assert mock_clone.call_count == 1
-            assert target.exists()
-
-    def test_clone_retries_on_ssl_error(self, tmp_path) -> None:
-        """clone() retries with GIT_SSL_NO_VERIFY on SSL cert failure."""
-        manager = RepositoryManager()
-        with patch("rootcoz.repository._git_clone") as mock_git_cls:
-            mock_clone = mock_git_cls
-            mock_clone.side_effect = [
-                GitCommandError(
-                    "git clone",
-                    128,
-                    stderr="SSL certificate problem: unable to get local issuer certificate",
-                ),
-                MagicMock(),
-            ]
-            manager.clone("https://example.com/repo")
-            assert mock_clone.call_count == 2
-            _, kwargs = mock_clone.call_args
-            assert kwargs.get("env", {}).get("GIT_SSL_NO_VERIFY") == "1"
-        manager.cleanup()
-
-    def test_clone_does_not_retry_on_other_errors(self) -> None:
-        """clone() non-SSL errors are not retried."""
-        manager = RepositoryManager()
-        with patch("rootcoz.repository._git_clone") as mock_git_cls:
-            mock_clone = mock_git_cls
-            mock_clone.side_effect = GitCommandError(
-                "git clone", 128, stderr="repository not found"
-            )
-            with pytest.raises(GitCommandError):
+        err = GitCommandError("git clone", 128, stderr=stderr)
+        with patch("rootcoz.repository._git_clone") as mock_clone:
+            if method == "clone_into":
+                mock_clone.side_effect = clone_fails_then_succeeds(err)
+                target = tmp_path / "repo"
+                manager.clone_into("https://example.com/repo", target)
+                assert target.exists()
+            else:
+                mock_clone.side_effect = [err, MagicMock()]
                 manager.clone("https://example.com/repo")
+                manager.cleanup()
+            assert mock_clone.call_count == 2
+            assert (
+                mock_clone.call_args[1].get("env", {}).get("GIT_SSL_NO_VERIFY") == "1"
+            )
+
+    @pytest.mark.parametrize("method", ["clone_into", "clone"])
+    def test_non_ssl_error_does_not_retry(self, tmp_path: Path, method: str) -> None:
+        """Non-SSL errors are never retried with GIT_SSL_NO_VERIFY."""
+        manager = RepositoryManager()
+        with patch("rootcoz.repository._git_clone") as mock_clone:
+            mock_clone.side_effect = GitCommandError(
+                "git clone", 128, stderr="repository not found"
+            )
+            with pytest.raises(GitCommandError):
+                if method == "clone_into":
+                    manager.clone_into("https://example.com/repo", tmp_path / "repo")
+                else:
+                    manager.clone("https://example.com/repo")
             assert mock_clone.call_count == 1
         manager.cleanup()
 
-    def test_clone_retries_on_certificate_keyword(self) -> None:
-        """clone() retries when stderr contains 'certificate'."""
-        manager = RepositoryManager()
-        with patch("rootcoz.repository._git_clone") as mock_git_cls:
-            mock_clone = mock_git_cls
-            mock_clone.side_effect = [
-                GitCommandError(
-                    "git clone",
-                    128,
-                    stderr="fatal: unable to access: certificate verify failed",
-                ),
-                MagicMock(),
-            ]
-            manager.clone("https://example.com/repo")
-            assert mock_clone.call_count == 2
-        manager.cleanup()
 
+class TestRepoNameAndDerivation:
+    """Tests for repo_name_from_url and derive_test_repo_name."""
 
-class TestCreateWorkspace:
-    """Tests for RepositoryManager.create_workspace."""
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://github.com/org/my-repo.git", "my-repo"),
+            ("https://github.com/org/my-repo", "my-repo"),
+            ("https://github.com/org/my-repo/", "my-repo"),
+            ("https://github.com/org/my-repo.git/", "my-repo"),
+            ("git://github.com/org/my-repo.git", "my-repo"),
+            ("https://github.com/org/my.git-tools.git", "my.git-tools"),
+            ("https://github.com/org/my.git-tools", "my.git-tools"),
+        ],
+    )
+    def test_repo_name_from_url(self, url: str, expected: str) -> None:
+        assert repo_name_from_url(url) == expected
 
-    def test_create_workspace_returns_path(self) -> None:
-        """create_workspace returns a Path under base_path."""
-        manager = RepositoryManager()
-        workspace = manager.create_workspace()
-        assert workspace.exists()
-        assert workspace.parent == manager.base_path
-        assert "workspace-" in workspace.name
-        manager.cleanup()
-
-    def test_create_workspace_tracked_for_cleanup(self) -> None:
-        """create_workspace adds path to temp_dirs."""
-        manager = RepositoryManager()
-        workspace = manager.create_workspace()
-        assert workspace in manager.temp_dirs
-        manager.cleanup()
-        assert not workspace.exists()
-
-
-class TestRepoNameFromUrl:
-    """Tests for the repo_name_from_url utility function."""
-
-    def test_https_url_with_git_suffix(self) -> None:
-        """Extract repo name from HTTPS URL ending in .git."""
-        assert repo_name_from_url("https://github.com/org/my-repo.git") == "my-repo"
-
-    def test_https_url_without_git_suffix(self) -> None:
-        """Extract repo name from HTTPS URL without .git."""
-        assert repo_name_from_url("https://github.com/org/my-repo") == "my-repo"
-
-    def test_url_with_trailing_slash(self) -> None:
-        """Strip trailing slash before extracting."""
-        assert repo_name_from_url("https://github.com/org/my-repo/") == "my-repo"
-
-    def test_url_with_trailing_slash_and_git(self) -> None:
-        """Strip trailing slash and .git."""
-        assert repo_name_from_url("https://github.com/org/my-repo.git/") == "my-repo"
-
-    def test_git_protocol_url(self) -> None:
-        """Extract from git:// URL."""
-        assert repo_name_from_url("git://github.com/org/my-repo.git") == "my-repo"
-
-    def test_preserves_git_in_middle(self) -> None:
-        """Preserve .git when it appears in the middle of the name."""
-        assert (
-            repo_name_from_url("https://github.com/org/my.git-tools.git")
-            == "my.git-tools"
-        )
-
-    def test_preserves_git_in_middle_no_suffix(self) -> None:
-        """Preserve .git in middle when there is no trailing .git suffix."""
-        assert (
-            repo_name_from_url("https://github.com/org/my.git-tools") == "my.git-tools"
-        )
-
-    def test_pydantic_httpurl(self) -> None:
-        """Works with pydantic HttpUrl objects."""
+    def test_repo_name_from_pydantic_httpurl(self) -> None:
         from pydantic import HttpUrl
 
-        url = HttpUrl("https://github.com/org/my-repo.git")
-        assert repo_name_from_url(url) == "my-repo"
+        assert (
+            repo_name_from_url(HttpUrl("https://github.com/org/my-repo.git"))
+            == "my-repo"
+        )
 
-
-class TestDeriveTestRepoName:
-    """Tests for derive_test_repo_name: name collision detection."""
-
-    def test_no_collision(self) -> None:
-        """When no additional repos, returns derived name from URL."""
-        from rootcoz.repository import derive_test_repo_name
-
-        name = derive_test_repo_name("https://github.com/org/my-tests.git", [])
-        assert name == "my-tests"
-
-    def test_collision_falls_back(self) -> None:
-        """When derived name collides with an additional repo, returns 'tests-repo-1'."""
+    @pytest.mark.parametrize(
+        ("url", "additional_names", "expected", "expected_prefix"),
+        [
+            pytest.param(
+                "https://github.com/org/my-tests.git",
+                [],
+                "my-tests",
+                None,
+                id="empty_additional",
+            ),
+            pytest.param(
+                "https://github.com/org/repo", None, "repo", None, id="none_additional"
+            ),
+            pytest.param(
+                "https://github.com/org/my-tests.git",
+                ["infra"],
+                "my-tests",
+                None,
+                id="no_collision",
+            ),
+            pytest.param(
+                "https://github.com/org/my-tests.git",
+                ["my-tests"],
+                "tests-repo-1",
+                None,
+                id="collision",
+            ),
+            pytest.param(
+                "https://github.com/org/my-repo",
+                ["my-repo", "tests-repo-1"],
+                None,
+                "tests-repo-",
+                id="fallback_avoids_collision",
+            ),
+            pytest.param(
+                "https://github.com/org/build-artifacts",
+                [],
+                None,
+                "tests-repo-",
+                id="reserved_name_empty_additional",
+            ),
+            pytest.param(
+                "https://github.com/org/build-artifacts",
+                None,
+                None,
+                "tests-repo-",
+                id="reserved_name_none_additional",
+            ),
+        ],
+    )
+    def test_derive_test_repo_name_cases(
+        self,
+        url: str,
+        additional_names: list[str] | None,
+        expected: str | None,
+        expected_prefix: str | None,
+    ) -> None:
         from rootcoz.models import AdditionalRepo
         from rootcoz.repository import derive_test_repo_name
 
-        additional = [
-            AdditionalRepo.model_validate(
-                {"name": "my-tests", "url": "https://github.com/org/my-tests"}
-            ),
-        ]
-        name = derive_test_repo_name("https://github.com/org/my-tests.git", additional)
-        assert name == "tests-repo-1"
-
-    def test_no_collision_different_name(self) -> None:
-        """No collision when additional repo has a different name."""
-        from rootcoz.models import AdditionalRepo
-        from rootcoz.repository import derive_test_repo_name
-
-        additional = [
-            AdditionalRepo.model_validate(
-                {"name": "infra", "url": "https://github.com/org/infra"}
-            ),
-        ]
-        name = derive_test_repo_name("https://github.com/org/my-tests.git", additional)
-        assert name == "my-tests"
-
-    def test_empty_additional_repos(self) -> None:
-        """Empty additional repos list causes no collision."""
-        from rootcoz.repository import derive_test_repo_name
-
-        name = derive_test_repo_name("https://github.com/org/repo", [])
-        assert name == "repo"
-
-    def test_none_additional_repos(self) -> None:
-        """None additional repos list causes no collision."""
-        from rootcoz.repository import derive_test_repo_name
-
-        name = derive_test_repo_name("https://github.com/org/repo", None)
-        assert name == "repo"
-
-    def test_fallback_also_avoids_collision(self) -> None:
-        """Fallback name avoids collision with 'tests-repo-1' too."""
-        from rootcoz.models import AdditionalRepo
-        from rootcoz.repository import derive_test_repo_name
-
-        repos = [
-            AdditionalRepo.model_validate(
-                {"name": "my-repo", "url": "https://github.com/org/my-repo"}
-            ),
-            AdditionalRepo.model_validate(
-                {"name": "tests-repo-1", "url": "https://github.com/org/other"}
-            ),
-        ]
-        result = derive_test_repo_name("https://github.com/org/my-repo", repos)
-        assert result != "my-repo"
-        assert result != "tests-repo-1"
-        assert result.startswith("tests-repo-")
-
-    def test_reserved_name_falls_back(self) -> None:
-        """Test repo URL with reserved basename gets a fallback name."""
-        from rootcoz.repository import derive_test_repo_name
-
-        result = derive_test_repo_name("https://github.com/org/build-artifacts", [])
-        assert result != "build-artifacts"
-        assert result.startswith("tests-repo-")
-
-    def test_reserved_name_falls_back_with_none_additional(self) -> None:
-        """Reserved name is blocked even when additional_repos is None."""
-        from rootcoz.repository import derive_test_repo_name
-
-        result = derive_test_repo_name("https://github.com/org/build-artifacts", None)
-        assert result != "build-artifacts"
-        assert result.startswith("tests-repo-")
+        additional = (
+            None
+            if additional_names is None
+            else [
+                AdditionalRepo.model_validate(
+                    {"name": n, "url": f"https://github.com/org/{n}"}
+                )
+                for n in additional_names
+            ]
+        )
+        result = derive_test_repo_name(url, additional)
+        if expected is not None:
+            assert result == expected
+        else:
+            assert expected_prefix is not None
+            assert result.startswith(expected_prefix)
+            assert result not in (additional_names or [])
+            assert result != "build-artifacts"
 
     def test_uuid_fallback_logs_warning(self) -> None:
         """When all 99 numeric candidates are taken, UUID fallback logs a warning."""
         from rootcoz.models import AdditionalRepo
         from rootcoz.repository import derive_test_repo_name
 
-        # Create additional repos that collide with the base name and all 99 numeric fallbacks
         repos = [
             AdditionalRepo.model_validate(
                 {"name": "my-repo", "url": "https://github.com/org/my-repo"}
             ),
-        ]
-        for i in range(1, 100):
-            repos.append(
+            *(
                 AdditionalRepo.model_validate(
                     {"name": f"tests-repo-{i}", "url": f"https://github.com/org/r{i}"}
-                ),
-            )
-
+                )
+                for i in range(1, 100)
+            ),
+        ]
         with patch("rootcoz.repository.logger") as mock_logger:
             result = derive_test_repo_name("https://github.com/org/my-repo", repos)
 
         assert result.startswith("tests-repo-")
-        # Should NOT match tests-repo-N where N is 1..99
         assert result not in {f"tests-repo-{i}" for i in range(1, 100)}
         mock_logger.warning.assert_called_once()
         assert "exhausted" in mock_logger.warning.call_args[0][0].lower()
@@ -736,112 +537,150 @@ class TestCloneWithSslRetryCleanup:
         assert residue.exists()
 
 
-class TestRedactUrl:
-    """Tests for redact_url credential stripping."""
+class TestUrlCredentialsAndShaHelpers:
+    """Tests for redact_url, _inject_token_into_url, _is_commit_sha, and _is_full_commit_sha."""
 
-    def test_no_credentials(self) -> None:
-        """URL without credentials is returned unchanged."""
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://github.com/org/repo", "https://github.com/org/repo"),
+            (
+                "https://user:pass@github.com/org/repo",  # pragma: allowlist secret
+                "https://***@github.com/org/repo",
+            ),
+            ("https://token@github.com/org/repo", "https://***@github.com/org/repo"),
+            (
+                "https://user:pass@github.com:8443/org/repo",  # pragma: allowlist secret
+                "https://***@github.com:8443/org/repo",
+            ),
+            ("git://github.com/org/repo", "git://github.com/org/repo"),
+        ],
+    )
+    def test_redact_url(self, url: str, expected: str) -> None:
         from rootcoz.repository import redact_url
 
-        assert (
-            redact_url("https://github.com/org/repo") == "https://github.com/org/repo"
-        )
+        assert redact_url(url) == expected
 
-    def test_username_and_password_redacted(self) -> None:
-        """Username and password are replaced with ***."""
-        from rootcoz.repository import redact_url
+    @pytest.mark.parametrize(
+        ("url", "token", "expected"),
+        [
+            (
+                "https://github.com/org/repo",
+                "tok123",  # pragma: allowlist secret
+                "https://x-token-auth:tok123@github.com/org/repo",  # pragma: allowlist secret
+            ),
+            (
+                "https://user:pass@github.com/org/repo",  # pragma: allowlist secret
+                "new_token",  # pragma: allowlist secret
+                "https://x-token-auth:new_token@github.com/org/repo",  # pragma: allowlist secret
+            ),
+            (
+                "https://gitlab.internal:8443/org/repo",
+                "tok123",  # pragma: allowlist secret
+                "https://x-token-auth:tok123@gitlab.internal:8443/org/repo",  # pragma: allowlist secret
+            ),
+            (
+                "git://github.com/org/repo",
+                "tok123",  # pragma: allowlist secret
+                "git://github.com/org/repo",
+            ),
+            ("https://github.com/org/repo", "", "https://github.com/org/repo"),
+            (
+                "https://github.com/org/repo.git",
+                "tok",  # pragma: allowlist secret
+                "https://x-token-auth:tok@github.com/org/repo.git",  # pragma: allowlist secret
+            ),
+        ],
+    )
+    def test_inject_token_into_url(self, url: str, token: str, expected: str) -> None:
+        from rootcoz.repository import _inject_token_into_url
 
-        result = redact_url("https://user:pass@github.com/org/repo")
-        assert "user" not in result
-        assert "pass" not in result
-        assert "***@github.com" in result
+        assert _inject_token_into_url(url, token) == expected
 
-    def test_username_only_redacted(self) -> None:
-        """Username-only auth is redacted."""
-        from rootcoz.repository import redact_url
-
-        result = redact_url("https://token@github.com/org/repo")
-        assert "token" not in result
-        assert "***@github.com" in result
-
-    def test_preserves_port(self) -> None:
-        """Port is preserved when credentials are redacted."""
-        from rootcoz.repository import redact_url
-
-        result = redact_url("https://user:pass@github.com:8443/org/repo")
-        assert ":8443" in result
-        assert "user" not in result
-
-    def test_git_protocol(self) -> None:
-        """git:// URLs without credentials are unchanged."""
-        from rootcoz.repository import redact_url
-
-        assert redact_url("git://github.com/org/repo") == "git://github.com/org/repo"
+    @pytest.mark.parametrize(
+        ("ref", "is_sha", "is_full"),
+        [
+            ("a" * 40, True, True),
+            (
+                "aBcDeF1234567890aBcDeF1234567890aBcDeF12",  # pragma: allowlist secret
+                True,
+                True,
+            ),
+            ("1234567890abcdef1234", True, False),  # pragma: allowlist secret
+            ("a" * 39, True, False),
+            ("a" * 14, True, False),
+            ("abc1234", True, False),
+            ("abc123", False, False),
+            ("a" * 41, False, False),
+            ("xyz1234", False, False),
+            ("main", False, False),
+            ("feature/my-branch", False, False),
+            ("v1.2.3", False, False),
+            ("release-1.8", False, False),
+            ("", False, False),
+        ],
+    )
+    def test_commit_sha_predicates(self, ref: str, is_sha: bool, is_full: bool) -> None:
+        assert _is_commit_sha(ref) is is_sha
+        assert _is_full_commit_sha(ref) is is_full
 
 
 class TestCloneBranchParameter:
     """Tests for passing branch parameter through clone functions."""
 
+    @pytest.mark.parametrize(
+        ("entrypoint", "branch", "expected_branch"),
+        [
+            ("helper", "develop", "develop"),
+            ("helper", "", None),
+            ("helper", None, None),
+            ("clone_into", "feature-x", "feature-x"),
+            ("clone_into", "", None),
+            ("clone", "release-1.0", "release-1.0"),
+            ("clone", "", None),
+        ],
+    )
     @patch("rootcoz.repository._git_clone")
-    def test_clone_with_ssl_retry_passes_branch(
-        self, mock_git: MagicMock, tmp_path
+    def test_branch_forwarding(
+        self,
+        mock_git: MagicMock,
+        tmp_path: Path,
+        entrypoint: str,
+        branch: str | None,
+        expected_branch: str | None,
     ) -> None:
-        """_clone_with_ssl_retry passes branch to the git clone when non-empty."""
         from rootcoz.repository import _clone_with_ssl_retry
 
-        clone_dir = tmp_path / "repo"
-        clone_dir.mkdir()
-        _clone_with_ssl_retry(
-            "https://example.com/repo", clone_dir, depth=1, branch="develop"
-        )
-        mock_git.assert_called_once_with(
-            "https://example.com/repo",
-            clone_dir,
-            depth=1,
-            branch="develop",
-            kill_after_timeout=ANY,
-        )
+        kwargs = {} if branch is None else {"branch": branch}
+        manager = RepositoryManager()
+        if entrypoint == "helper":
+            clone_dir = tmp_path / "repo"
+            clone_dir.mkdir()
+            _clone_with_ssl_retry(
+                "https://example.com/repo", clone_dir, depth=1, **kwargs
+            )
+        elif entrypoint == "clone_into":
+            mock_git.side_effect = clone_into_staging
+            manager.clone_into(
+                "https://github.com/org/repo", tmp_path / "my-repo", depth=1, **kwargs
+            )
+        else:
+            manager.clone("https://github.com/org/repo", depth=50, **kwargs)
+            manager.cleanup()
 
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_with_ssl_retry_no_branch_when_empty(
-        self, mock_git: MagicMock, tmp_path
-    ) -> None:
-        """_clone_with_ssl_retry does NOT pass branch when empty string."""
-        from rootcoz.repository import _clone_with_ssl_retry
-
-        clone_dir = tmp_path / "repo"
-        clone_dir.mkdir()
-        _clone_with_ssl_retry("https://example.com/repo", clone_dir, depth=1, branch="")
-        mock_git.assert_called_once_with(
-            "https://example.com/repo", clone_dir, depth=1, kill_after_timeout=ANY
-        )
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_with_ssl_retry_default_no_branch(
-        self, mock_git: MagicMock, tmp_path
-    ) -> None:
-        """_clone_with_ssl_retry without branch arg does not pass branch."""
-        from rootcoz.repository import _clone_with_ssl_retry
-
-        clone_dir = tmp_path / "repo"
-        clone_dir.mkdir()
-        _clone_with_ssl_retry("https://example.com/repo", clone_dir, depth=1)
-        mock_git.assert_called_once_with(
-            "https://example.com/repo", clone_dir, depth=1, kill_after_timeout=ANY
-        )
+        call_kwargs = mock_git.call_args[1]
+        if expected_branch is None:
+            assert "branch" not in call_kwargs
+        else:
+            assert call_kwargs["branch"] == expected_branch
 
     def test_clone_with_ssl_retry_passes_branch_on_ssl_retry(self, tmp_path) -> None:
         """branch is passed in BOTH the initial and the SSL retry git clone call."""
         from rootcoz.repository import _clone_with_ssl_retry
 
-        with patch("rootcoz.repository._git_clone") as mock_git_cls:
-            mock_clone = mock_git_cls
+        with patch("rootcoz.repository._git_clone") as mock_clone:
             mock_clone.side_effect = [
-                GitCommandError(
-                    "git clone",
-                    128,
-                    stderr="SSL certificate problem",
-                ),
+                GitCommandError("git clone", 128, stderr="SSL certificate problem"),
                 MagicMock(),
             ]
             target = tmp_path / "repo"
@@ -849,213 +688,17 @@ class TestCloneBranchParameter:
             _clone_with_ssl_retry(
                 "https://example.com/repo", target, depth=1, branch="main"
             )
-
             assert mock_clone.call_count == 2
-            # First call should have branch
-            first_call = mock_clone.call_args_list[0]
-            assert first_call[1].get("branch") == "main"
-            # Second (retry) call should also have branch
-            second_call = mock_clone.call_args_list[1]
-            assert second_call[1].get("branch") == "main"
-            assert second_call[1].get("env", {}).get("GIT_SSL_NO_VERIFY") == "1"
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_passes_branch(self, mock_git: MagicMock, tmp_path) -> None:
-        """clone_into forwards branch to _clone_with_ssl_retry."""
-        manager = RepositoryManager()
-        target = tmp_path / "my-repo"
-        mock_git.side_effect = clone_into_staging
-        manager.clone_into(
-            "https://github.com/org/repo", target, depth=1, branch="feature-x"
-        )
-        mock_git.assert_called_once_with(
-            "https://github.com/org/repo",
-            staging_of(target),
-            depth=1,
-            branch="feature-x",
-            kill_after_timeout=ANY,
-        )
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_no_branch_when_empty(
-        self, mock_git: MagicMock, tmp_path
-    ) -> None:
-        """clone_into does not pass branch when empty string."""
-        manager = RepositoryManager()
-        target = tmp_path / "my-repo"
-        mock_git.side_effect = clone_into_staging
-        manager.clone_into("https://github.com/org/repo", target, depth=1, branch="")
-        mock_git.assert_called_once_with(
-            "https://github.com/org/repo",
-            staging_of(target),
-            depth=1,
-            kill_after_timeout=ANY,
-        )
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_passes_branch(self, mock_git: MagicMock) -> None:
-        """clone forwards branch to _clone_with_ssl_retry."""
-        manager = RepositoryManager()
-        manager.clone("https://github.com/org/repo", depth=50, branch="release-1.0")
-        mock_git.assert_called_once()
-        call_kwargs = mock_git.call_args[1]
-        assert call_kwargs["branch"] == "release-1.0"
-        manager.cleanup()
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_no_branch_when_empty(self, mock_git: MagicMock) -> None:
-        """clone does not pass branch when empty string."""
-        manager = RepositoryManager()
-        manager.clone("https://github.com/org/repo", depth=50, branch="")
-        mock_git.assert_called_once()
-        call_kwargs = mock_git.call_args[1]
-        assert "branch" not in call_kwargs
-        manager.cleanup()
-
-
-class TestInjectTokenIntoUrl:
-    """Tests for _inject_token_into_url helper."""
-
-    def test_injects_token_into_https_url(self) -> None:
-        from rootcoz.repository import _inject_token_into_url
-
-        result = _inject_token_into_url(
-            "https://github.com/org/repo",
-            "tok123",  # pragma: allowlist secret
-        )
-        expected = "https://x-token-auth:tok123@github.com/org/repo"  # pragma: allowlist secret
-        assert result == expected
-
-    def test_replaces_existing_credentials(self) -> None:
-        from rootcoz.repository import _inject_token_into_url
-
-        result = _inject_token_into_url(
-            "https://user:pass@github.com/org/repo",  # pragma: allowlist secret
-            "new_token",  # pragma: allowlist secret
-        )
-        assert "user" not in result
-        assert "pass" not in result
-        assert "x-token-auth:new_token@github.com" in result  # pragma: allowlist secret
-
-    def test_preserves_port(self) -> None:
-        from rootcoz.repository import _inject_token_into_url
-
-        result = _inject_token_into_url(
-            "https://gitlab.internal:8443/org/repo",
-            "tok123",  # pragma: allowlist secret
-        )
-        assert (
-            "x-token-auth:tok123@gitlab.internal:8443" in result
-        )  # pragma: allowlist secret
-
-    def test_ignores_non_https_url(self) -> None:
-        from rootcoz.repository import _inject_token_into_url
-
-        result = _inject_token_into_url(
-            "git://github.com/org/repo",
-            "tok123",  # pragma: allowlist secret
-        )
-        assert result == "git://github.com/org/repo"
-
-    def test_empty_token_returns_original(self) -> None:
-        from rootcoz.repository import _inject_token_into_url
-
-        result = _inject_token_into_url("https://github.com/org/repo", "")
-        assert result == "https://github.com/org/repo"
-
-    def test_preserves_path_and_suffix(self) -> None:
-        from rootcoz.repository import _inject_token_into_url
-
-        result = _inject_token_into_url(
-            "https://github.com/org/repo.git",
-            "tok",  # pragma: allowlist secret
-        )
-        expected = "https://x-token-auth:tok@github.com/org/repo.git"  # pragma: allowlist secret
-        assert result == expected
-
-
-class TestIsCommitSha:
-    """Tests for _is_commit_sha utility function."""
-
-    def test_full_40_char_sha(self) -> None:
-        assert _is_commit_sha("a" * 40) is True
-
-    def test_short_7_char_sha(self) -> None:
-        assert _is_commit_sha("abc1234") is True
-
-    def test_mixed_case_sha(self) -> None:
-        assert (
-            _is_commit_sha(
-                "aBcDeF1234567890aBcDeF1234567890aBcDeF12"  # pragma: allowlist secret
+            assert mock_clone.call_args_list[0][1].get("branch") == "main"
+            assert mock_clone.call_args_list[1][1].get("branch") == "main"
+            assert (
+                mock_clone.call_args_list[1][1].get("env", {}).get("GIT_SSL_NO_VERIFY")
+                == "1"
             )
-            is True
-        )
-
-    def test_20_char_sha(self) -> None:
-        assert (
-            _is_commit_sha("1234567890abcdef1234") is True  # pragma: allowlist secret
-        )
-
-    def test_too_short_6_chars(self) -> None:
-        assert _is_commit_sha("abc123") is False
-
-    def test_too_long_41_chars(self) -> None:
-        assert _is_commit_sha("a" * 41) is False
-
-    def test_non_hex_chars(self) -> None:
-        assert _is_commit_sha("xyz1234") is False
-
-    def test_branch_name(self) -> None:
-        assert _is_commit_sha("main") is False
-
-    def test_branch_with_slash(self) -> None:
-        assert _is_commit_sha("feature/my-branch") is False
-
-    def test_tag_name(self) -> None:
-        assert _is_commit_sha("v1.2.3") is False
-
-    def test_empty_string(self) -> None:
-        assert _is_commit_sha("") is False
-
-    def test_release_branch(self) -> None:
-        assert _is_commit_sha("release-1.8") is False
-
-
-class TestIsFullCommitSha:
-    """Tests for the exactly-40 rule that decides the fetch-by-id path."""
-
-    def test_full_40_char_sha(self) -> None:
-        assert _is_full_commit_sha("a" * 40) is True
-
-    def test_full_40_char_sha_mixed_case(self) -> None:
-        assert (
-            _is_full_commit_sha(
-                "aBcDeF1234567890aBcDeF1234567890aBcDeF12"  # pragma: allowlist secret
-            )
-            is True
-        )
-
-    @pytest.mark.parametrize("length", [39, 14, 7])
-    def test_shorter_than_40_is_not_fetchable(self, length: int) -> None:
-        """git-fetch(1) takes a fully spelled object name only; an abbreviated id fails."""
-        assert _is_full_commit_sha("a" * length) is False
-
-    def test_empty_string(self) -> None:
-        assert _is_full_commit_sha("") is False
-
-    def test_branch_name(self) -> None:
-        assert _is_full_commit_sha("main") is False
 
 
 class TestCloneFailureReasonAcrossGitVersions:
-    """git versions word an absent ref differently; the label must not follow git.
-
-    Measured on the same failing checkout: git 2.39.5 (the container) says
-    ``fatal: reference is not a tree``, git 2.56 (the host) says ``fatal: unable
-    to read tree``. Matching only the newer wording labelled that failure "Git
-    command failed", so the by-id rung lost its fallback and the user saw the
-    generic label -- green on the host, wrong on the image.
-    """
+    """git versions word an absent ref differently; the label must not follow git."""
 
     @pytest.mark.parametrize(
         "stderr",
@@ -1070,45 +713,7 @@ class TestCloneFailureReasonAcrossGitVersions:
 
 
 class TestCloneShaFlow:
-    """A commit ref is fetched by id; the full clone is the fallback, not the first move."""
-
-    @patch("rootcoz.repository._git_checkout")
-    @patch("rootcoz.repository.Repo")
-    @patch("rootcoz.repository._git_fetch")
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_with_sha_fetches_the_object_by_id(
-        self,
-        mock_git: MagicMock,
-        mock_fetch: MagicMock,
-        mock_repo_cls: MagicMock,
-        mock_checkout: MagicMock,
-    ) -> None:
-        """clone() with a full SHA fetches the object itself -- no full clone."""
-        manager = RepositoryManager()
-        sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
-
-        manager.clone("https://github.com/org/repo", depth=50, branch=sha)
-
-        fetch_repo = mock_repo_cls.init.return_value
-        mock_repo_cls.init.assert_called_once_with(manager.temp_dirs[0])
-        fetch_repo.create_remote.assert_called_once_with(
-            "origin", "https://github.com/org/repo"
-        )
-        mock_fetch.assert_called_once()
-        assert mock_fetch.call_args[0] == (manager.temp_dirs[0], sha)
-        assert mock_fetch.call_args[1]["depth"] == 50
-        assert "filter_spec" not in mock_fetch.call_args[1]
-        assert mock_fetch.call_args[1]["kill_after_timeout"] > 0
-        assert mock_checkout.call_args[0] == (
-            manager.temp_dirs[0],
-            "--detach",
-            "FETCH_HEAD",
-        )
-        assert mock_checkout.call_args[1]["kill_after_timeout"] > 0
-        # The whole point: no full clone on the success path.
-        mock_git.assert_not_called()
-        manager.cleanup()
+    """Mocked SHA fallback behaviors not directly observable in local real-git tests."""
 
     @patch("rootcoz.repository._git_checkout")
     @patch("rootcoz.repository.Repo")
@@ -1124,7 +729,6 @@ class TestCloneShaFlow:
         """A server that refuses the object id is recovered by a blobless --no-checkout clone."""
         manager = RepositoryManager()
         sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
         mock_fetch.side_effect = GitCommandError(
             "git fetch",
             1,
@@ -1137,13 +741,11 @@ class TestCloneShaFlow:
             clone_into_staging(_url, directory)
 
         mock_git.side_effect = clone
-
         manager.clone("https://github.com/org/repo", depth=50, branch=sha)
 
         mock_git.assert_called_once()
         assert mock_git.call_args[1]["filter_spec"] == "blob:none"
         assert mock_git.call_args[1]["no_checkout"] is True
-        # The fetch rung left a .git/ behind and the fallback did not clone into it.
         assert seen == [False]
         mock_checkout.assert_called_once()
         assert mock_checkout.call_args[0][1] == sha
@@ -1165,7 +767,6 @@ class TestCloneShaFlow:
         """An absent commit names the repository, the ref and the cause -- no token."""
         manager = RepositoryManager()
         sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
         mock_fetch.side_effect = GitCommandError(
             "git fetch", 128, stderr="fatal: git upload-pack: not our ref"
         )
@@ -1185,35 +786,43 @@ class TestCloneShaFlow:
         assert sha in str(error)
         assert "https://github.com/org/repo" in str(error)
         assert "no branch of that name was found" in str(error)
-        # It never claims to know where the commit is *not*.
         assert "not reachable from any branch or tag" not in str(error)
         assert "tok123" not in str(error)  # pragma: allowlist secret
         manager.cleanup()
 
+    @pytest.mark.parametrize(
+        ("method", "fetch_stderr"),
+        [
+            pytest.param(
+                "clone",
+                "server verification failed: certificate signer not trusted",
+                id="clone_ssl_fallback",
+            ),
+            pytest.param(
+                "clone_into",
+                "error: Server does not allow request for unadvertised object",
+                id="clone_into_refusal_then_ssl",
+            ),
+        ],
+    )
     @patch("rootcoz.repository._git_checkout")
     @patch("rootcoz.repository.Repo")
     @patch("rootcoz.repository._git_fetch")
     @patch("rootcoz.repository._git_clone")
-    def test_the_ssl_label_falls_back_to_the_full_clone(
+    def test_sha_fallback_retries_ssl_and_propagates_to_checkout(
         self,
         mock_git: MagicMock,
         mock_fetch: MagicMock,
         mock_repo_cls: MagicMock,
         mock_checkout: MagicMock,
+        tmp_path: Path,
+        method: str,
+        fetch_stderr: str,
     ) -> None:
-        """A cert rejection on the by-id fetch must not regress today's recovery.
-
-        The full-clone rung retries with GIT_SSL_NO_VERIFY and propagates it to
-        checkout so promisor blob fetches also succeed on self-signed hosts.
-        """
+        """Full-clone SHA fallback retries with GIT_SSL_NO_VERIFY and propagates it to checkout."""
         manager = RepositoryManager()
         sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
-        mock_fetch.side_effect = GitCommandError(
-            "git fetch",
-            128,
-            stderr="server verification failed: certificate signer not trusted",
-        )
+        mock_fetch.side_effect = GitCommandError("git fetch", 128, stderr=fetch_stderr)
         mock_git.side_effect = clone_fails_then_succeeds(
             GitCommandError(
                 "git clone",
@@ -1222,14 +831,23 @@ class TestCloneShaFlow:
             )
         )
 
-        manager.clone("https://example.com/repo", depth=1, branch=sha)
+        if method == "clone_into":
+            mock_repo_cls.init.side_effect = _init_creating_leaf(mock_repo_cls)
+            manager.clone_into(
+                "https://example.com/repo", tmp_path / "repo", branch=sha
+            )
+        else:
+            manager.clone("https://example.com/repo", depth=1, branch=sha)
+            manager.cleanup()
 
-        clone = mock_git
-        assert clone.call_count == 2
-        assert clone.call_args[1]["env"] == {"GIT_SSL_NO_VERIFY": "1"}
+        assert mock_git.call_count == 2
+        for call in mock_git.call_args_list:
+            assert "depth" not in call[1] and "branch" not in call[1]
+            assert call[1]["filter_spec"] == "blob:none"
+            assert call[1]["no_checkout"] is True
+        assert mock_git.call_args[1]["env"] == {"GIT_SSL_NO_VERIFY": "1"}
         assert mock_checkout.call_args[0][1] == sha
         assert mock_checkout.call_args[1]["env"] == {"GIT_SSL_NO_VERIFY": "1"}
-        manager.cleanup()
 
     @patch("rootcoz.repository.Repo")
     @patch("rootcoz.repository._git_fetch")
@@ -1240,7 +858,6 @@ class TestCloneShaFlow:
         """A hung remote fails at once: a second rung would spend a second deadline."""
         manager = RepositoryManager()
         sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
         mock_fetch.side_effect = GitCommandError(
             "git fetch",
             -9,
@@ -1253,204 +870,6 @@ class TestCloneShaFlow:
         assert excinfo.value.label == "Clone timed out"
         mock_git.assert_not_called()
         manager.cleanup()
-
-    @patch("rootcoz.repository.Repo")
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_with_branch_uses_depth_and_branch(
-        self, mock_git: MagicMock, mock_repo_cls: MagicMock
-    ) -> None:
-        """clone() with a branch name uses --depth and --branch as before."""
-        manager = RepositoryManager()
-        manager.clone("https://github.com/org/repo", depth=50, branch="release-1.8")
-
-        mock_git.assert_called_once()
-        call_kwargs = mock_git.call_args[1]
-        assert call_kwargs["depth"] == 50
-        assert call_kwargs["branch"] == "release-1.8"
-        # No checkout call (Repo() not instantiated for checkout)
-        mock_repo_cls.return_value.git.checkout.assert_not_called()
-        manager.cleanup()
-
-    @patch("rootcoz.repository._git_checkout")
-    @patch("rootcoz.repository.Repo")
-    @patch("rootcoz.repository._git_fetch")
-    @patch("rootcoz.repository._git_clone")
-    def test_abbreviated_sha_skips_the_fetch_path(
-        self,
-        mock_git: MagicMock,
-        mock_fetch: MagicMock,
-        mock_repo_cls: MagicMock,
-        mock_checkout: MagicMock,
-    ) -> None:
-        """A 7-39 hex ref cannot be fetched by id; uses blobless --no-checkout clone."""
-        manager = RepositoryManager()
-        sha = "abc1234def5678"  # pragma: allowlist secret, 14 hex
-        assert len(sha) < 40
-        mock_git.side_effect = clone_into_staging
-
-        manager.clone("https://github.com/org/repo", depth=50, branch=sha)
-
-        mock_repo_cls.init.assert_not_called()
-        mock_fetch.assert_not_called()
-        clone_kwargs = mock_git.call_args[1]
-        assert "depth" not in clone_kwargs
-        assert "branch" not in clone_kwargs
-        assert clone_kwargs["filter_spec"] == "blob:none"
-        assert clone_kwargs["no_checkout"] is True
-        assert mock_checkout.call_args[0][1] == sha
-        manager.cleanup()
-
-    @patch("rootcoz.repository._git_checkout")
-    @patch("rootcoz.repository.Repo")
-    @patch("rootcoz.repository._git_fetch")
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_with_sha_fetches_the_object_by_id(
-        self,
-        mock_git: MagicMock,
-        mock_fetch: MagicMock,
-        mock_repo_cls: MagicMock,
-        mock_checkout: MagicMock,
-        tmp_path,
-    ) -> None:
-        """clone_into() with a full SHA fetches the object itself, then renames in place."""
-        manager = RepositoryManager()
-        sha = ("deadbeef1234567" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
-        target = tmp_path / "my-repo"
-        staging = staging_of(target)
-        mock_repo_cls.init.side_effect = _init_creating_leaf(mock_repo_cls)
-
-        manager.clone_into("https://github.com/org/repo", target, depth=1, branch=sha)
-
-        mock_repo_cls.init.assert_called_once_with(staging)
-        fetch_repo = mock_repo_cls.init.return_value
-        fetch_repo.create_remote.assert_called_once_with(
-            "origin", "https://github.com/org/repo"
-        )
-        mock_fetch.assert_called_once()
-        assert mock_fetch.call_args[0] == (staging, sha)
-        assert mock_fetch.call_args[1]["depth"] == 1
-        assert mock_fetch.call_args[1]["kill_after_timeout"] > 0
-        assert mock_checkout.call_args[0] == (staging, "--detach", "FETCH_HEAD")
-        mock_git.assert_not_called()
-        assert target.exists()
-        assert not staging.exists()
-
-    @patch("rootcoz.repository.Repo")
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_with_branch_uses_depth_and_branch(
-        self, mock_git: MagicMock, mock_repo_cls: MagicMock, tmp_path
-    ) -> None:
-        """clone_into() with a branch name preserves existing behavior."""
-        manager = RepositoryManager()
-        target = tmp_path / "my-repo"
-        mock_git.side_effect = clone_into_staging
-
-        manager.clone_into(
-            "https://github.com/org/repo", target, depth=1, branch="develop"
-        )
-
-        call = mock_git.call_args
-        assert call[0] == ("https://github.com/org/repo", staging_of(target))
-        assert call[1]["depth"] == 1
-        assert call[1]["branch"] == "develop"
-        # Bounded by the one clone deadline, not by a per-command ceiling.
-        assert call[1]["kill_after_timeout"] > 0
-
-    @patch("rootcoz.repository._git_checkout")
-    @patch("rootcoz.repository.Repo")
-    @patch("rootcoz.repository._git_fetch")
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_sha_with_token_scrubs_credentials(
-        self,
-        mock_git: MagicMock,
-        mock_fetch: MagicMock,
-        mock_repo_cls: MagicMock,
-        _mock_checkout: MagicMock,
-        tmp_path,
-    ) -> None:
-        """clone_into() with a SHA + token still scrubs the staging remote."""
-        manager = RepositoryManager()
-        sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
-        target = tmp_path / "my-repo"
-        staging = staging_of(target)
-        mock_repo_cls.init.side_effect = _init_creating_leaf(mock_repo_cls)
-
-        with (
-            patch("shutil.which", return_value="/usr/bin/git"),
-            patch("rootcoz.repository.subprocess") as mock_subprocess,
-        ):
-            mock_run = mock_subprocess.run
-            mock_run.return_value.returncode = 0
-            manager.clone_into(
-                "https://github.com/org/repo",
-                target,
-                depth=1,
-                branch=sha,
-                token="tok123",  # pragma: allowlist secret
-            )
-
-        # Token injected into the remote the fetch rung adds, never fetch argv.
-        remote_url = mock_repo_cls.init.return_value.create_remote.call_args[0][1]
-        assert "tok123" in remote_url  # pragma: allowlist secret
-        mock_fetch.assert_called_once()
-        assert mock_fetch.call_args[0] == (staging, sha)
-        assert mock_fetch.call_args[1]["depth"] == 1
-        assert mock_fetch.call_args[1]["kill_after_timeout"] > 0
-        # Credentials scrubbed against the staging tree
-        mock_run.assert_called_once()
-        assert mock_run.call_args[1]["cwd"] == staging
-        scrub_cmd = mock_run.call_args[0][0]
-        assert scrub_cmd[-1] == "https://github.com/org/repo"
-
-    @patch("rootcoz.repository._git_checkout")
-    @patch("rootcoz.repository.Repo")
-    @patch("rootcoz.repository._git_fetch")
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_sha_with_ssl_retry(
-        self,
-        mock_git: MagicMock,
-        mock_fetch: MagicMock,
-        mock_repo_cls: MagicMock,
-        mock_checkout: MagicMock,
-        tmp_path,
-    ) -> None:
-        """clone_into() with a SHA falls back to a blobless --no-checkout clone and retries on SSL."""
-        manager = RepositoryManager()
-        sha = ("abc1234def5678" * 3)[:40]  # pragma: allowlist secret
-        assert len(sha) == 40
-        target = tmp_path / "repo"
-        mock_repo_cls.init.side_effect = _init_creating_leaf(mock_repo_cls)
-        mock_fetch.side_effect = GitCommandError(
-            "git fetch",
-            1,
-            stderr="error: Server does not allow request for unadvertised object",
-        )
-        mock_clone = mock_git
-        mock_clone.side_effect = clone_fails_then_succeeds(
-            GitCommandError(
-                "git clone",
-                128,
-                stderr="server verification failed: certificate signer not trusted",
-            )
-        )
-
-        manager.clone_into("https://example.com/repo", target, branch=sha)
-
-        assert mock_clone.call_count == 2
-        # Both attempts resolve the ref locally: no depth, no branch, blobless --no-checkout.
-        for call in mock_clone.call_args_list:
-            assert "depth" not in call[1]
-            assert "branch" not in call[1]
-            assert call[1]["filter_spec"] == "blob:none"
-            assert call[1]["no_checkout"] is True
-        # Retry should have SSL disabled and propagate to checkout
-        _, kwargs = mock_clone.call_args
-        assert kwargs.get("env", {}).get("GIT_SSL_NO_VERIFY") == "1"
-        assert mock_checkout.call_count == 1
-        assert mock_checkout.call_args[0][1] == sha
-        assert mock_checkout.call_args[1]["env"] == {"GIT_SSL_NO_VERIFY": "1"}
 
 
 class TestCloneByRefTypeRealGit:
@@ -1784,50 +1203,36 @@ class TestCloneTimeoutIsEnforced:
 class TestCloneIntoWithToken:
     """Tests for clone_into with token parameter."""
 
+    @pytest.mark.parametrize(
+        ("extra_kwargs", "expected_url"),
+        [
+            pytest.param(
+                {"token": "tok123"},  # pragma: allowlist secret
+                "https://x-token-auth:tok123@github.com/org/repo",  # pragma: allowlist secret
+                id="with_token",
+            ),
+            pytest.param({}, "https://github.com/org/repo", id="without_token"),
+            pytest.param(
+                {"token": None}, "https://github.com/org/repo", id="none_token"
+            ),
+        ],
+    )
     @patch("rootcoz.repository._git_clone")
-    def test_clone_into_with_token_injects_into_url(
-        self, mock_git: MagicMock, tmp_path
+    def test_clone_into_token_handling(
+        self,
+        mock_git: MagicMock,
+        tmp_path: Path,
+        extra_kwargs: dict,
+        expected_url: str,
     ) -> None:
-        """clone_into with token injects it into the clone URL."""
         manager = RepositoryManager()
         target = tmp_path / "my-repo"
         mock_git.side_effect = clone_into_staging
         manager.clone_into(
-            "https://github.com/org/repo",
-            target,
-            depth=1,
-            token="tok123",  # pragma: allowlist secret
+            "https://github.com/org/repo", target, depth=1, **extra_kwargs
         )
         mock_git.assert_called_once_with(
-            "https://x-token-auth:tok123@github.com/org/repo",  # pragma: allowlist secret
-            staging_of(target),
-            depth=1,
-            kill_after_timeout=ANY,
-        )
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_without_token(self, mock_git: MagicMock, tmp_path) -> None:
-        """clone_into without token uses original URL."""
-        manager = RepositoryManager()
-        target = tmp_path / "my-repo"
-        mock_git.side_effect = clone_into_staging
-        manager.clone_into("https://github.com/org/repo", target, depth=1)
-        mock_git.assert_called_once_with(
-            "https://github.com/org/repo",
-            staging_of(target),
-            depth=1,
-            kill_after_timeout=ANY,
-        )
-
-    @patch("rootcoz.repository._git_clone")
-    def test_clone_into_with_none_token(self, mock_git: MagicMock, tmp_path) -> None:
-        """clone_into with None token uses original URL."""
-        manager = RepositoryManager()
-        target = tmp_path / "my-repo"
-        mock_git.side_effect = clone_into_staging
-        manager.clone_into("https://github.com/org/repo", target, depth=1, token=None)
-        mock_git.assert_called_once_with(
-            "https://github.com/org/repo",
+            expected_url,
             staging_of(target),
             depth=1,
             kill_after_timeout=ANY,
