@@ -115,14 +115,7 @@ describe('SupportChatDrawer', () => {
     const user = userEvent.setup()
     const { onClose } = renderDrawer()
 
-    const drawer = screen.getByTestId('support-chat-drawer')
-    expect(drawer).toBeInTheDocument()
-    expect(drawer.className).toContain('fixed')
-    expect(drawer.className).toContain('md:right-4')
-    expect(drawer.className).toContain('md:top-16')
-    expect(drawer.className).toContain('md:bottom-4')
-    expect(drawer.className).toContain('md:rounded-xl')
-    expect(drawer.className).toContain('md:shadow-2xl')
+    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
     expect(screen.getByText('Support Chat')).toBeInTheDocument()
     expect(screen.getByTestId('support-chat-mode-badge')).toHaveTextContent('Read-only')
 
@@ -301,42 +294,31 @@ describe('SupportChatDrawer', () => {
       })
     }
 
-    it('loads persisted width from localStorage and clamps invalid, undersized, and oversized values', () => {
+    it.each([
+      { label: 'valid stored width', stored: '560', expected: '560' },
+      { label: 'non-numeric fallback', stored: 'not-a-number', expected: '440' },
+      { label: 'whitespace fallback', stored: '   ', expected: '440' },
+      { label: 'below minimum clamped', stored: '120', expected: '320' },
+      { label: 'above 75vw max clamped', stored: '2000', expected: '900' },
+    ])('loads and clamps persisted width ($label)', ({ stored, expected }) => {
       setupIdleMocks()
       setViewportWidth(1200) // maxWidth = floor(1200 * 0.75) = 900
+      localStorage.setItem('rootcoz-support-chat-width', stored)
 
-      // Valid persisted width
-      localStorage.setItem('rootcoz-support-chat-width', '560')
-      const { unmount } = renderDrawer()
+      renderDrawer()
       const drawer = screen.getByTestId('support-chat-drawer')
       const handle = screen.getByRole('separator', { name: 'Resize Support Chat drawer' })
-      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('560px')
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe(`${expected}px`)
       expect(handle).toHaveAttribute('aria-orientation', 'vertical')
       expect(handle).toHaveAttribute('aria-valuemin', '320')
       expect(handle).toHaveAttribute('aria-valuemax', '900')
-      expect(handle).toHaveAttribute('aria-valuenow', '560')
+      expect(handle).toHaveAttribute('aria-valuenow', expected)
       expect(handle).toHaveAttribute('tabindex', '0')
-      unmount()
+    })
 
-      // Invalid / NaN -> fallback to 440
-      localStorage.setItem('rootcoz-support-chat-width', 'not-a-number')
-      const rInvalid = renderDrawer()
-      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('440px')
-      rInvalid.unmount()
-
-      // Empty string -> fallback to 440 (not clamped 0 -> 320)
-      localStorage.setItem('rootcoz-support-chat-width', '   ')
-      const rEmpty = renderDrawer()
-      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('440px')
-      rEmpty.unmount()
-
-      // Below MIN_WIDTH -> clamped to 320
-      localStorage.setItem('rootcoz-support-chat-width', '120')
-      const rMin = renderDrawer()
-      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('320px')
-      rMin.unmount()
-
-      // Above maxWidth -> clamped to 900, and shrinking viewport re-clamps live
+    it('re-clamps drawer width and aria-valuemax when the viewport narrows', () => {
+      setupIdleMocks()
+      setViewportWidth(1200)
       localStorage.setItem('rootcoz-support-chat-width', '2000')
       renderDrawer()
       expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('900px')

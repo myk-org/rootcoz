@@ -1542,8 +1542,26 @@ async def test_resolve_ai_selection_preferred_server_never_falls_back_to_user_ke
         )
 
 
+@pytest.mark.parametrize(
+    ("catalog_snapshot", "expected_provider"),
+    [
+        ([{"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"}], "EnMaaS"),
+        (None, "enmaas"),
+        (
+            [
+                {"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"},
+                {"provider": "enmaas", "id": "other-model"},
+            ],
+            "enmaas",
+        ),
+    ],
+    ids=["warm-unique", "cold-cache", "ambiguous-case-variants"],
+)
 def test_support_chat_config_resolves_canonical_provider_casing_from_cached_catalog(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    catalog_snapshot: list[dict[str, str]] | None,
+    expected_provider: str,
 ) -> None:
     """GET /api/admin/support-chat/config and history config match catalog casing."""
     _enable_support_chat(
@@ -1552,55 +1570,26 @@ def test_support_chat_config_resolves_canonical_provider_casing_from_cached_cata
         model="rits/zai-org/glm-5-3",
         allow_writes=False,
     )
-    # Settings lowercases support_chat_provider on load.
     assert get_settings().support_chat_provider == "enmaas"
 
-    # Never trigger live network catalog discovery from config endpoints.
     network_discovery = AsyncMock(
         side_effect=AssertionError("support_chat_config_payload must not hit network")
     )
     monkeypatch.setattr(ai_client, "_get_model_catalog", network_discovery)
+    monkeypatch.setattr(ai_client, "_model_catalog_cache", catalog_snapshot)
 
-    # 1. Warm catalog snapshot -> returns canonical mixed-case spelling ("EnMaaS")
-    monkeypatch.setattr(
-        ai_client,
-        "_model_catalog_cache",
-        [{"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"}],
-    )
     cfg = client.get("/api/admin/support-chat/config", headers=_admin_headers())
     assert cfg.status_code == 200
     assert cfg.json() == {
         "enabled": True,
         "configured": True,
-        "provider": "EnMaaS",
+        "provider": expected_provider,
         "model": "rits/zai-org/glm-5-3",
         "allow_writes": False,
     }
 
     history = client.get("/api/admin/support-chat", headers=_admin_headers())
     assert history.status_code == 200
-    assert history.json()["config"]["provider"] == "EnMaaS"
+    assert history.json()["config"]["provider"] == expected_provider
     assert history.json()["config"]["model"] == "rits/zai-org/glm-5-3"
-
-    # 2. Cold catalog snapshot -> falls back cleanly to stored value without blocking
-    monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
-    cold_cfg = client.get("/api/admin/support-chat/config", headers=_admin_headers())
-    assert cold_cfg.status_code == 200
-    assert cold_cfg.json()["provider"] == "enmaas"
-    assert cold_cfg.json()["configured"] is True
-
-    # 3. Ambiguous case-distinct catalog entries -> falls back cleanly without guessing
-    monkeypatch.setattr(
-        ai_client,
-        "_model_catalog_cache",
-        [
-            {"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"},
-            {"provider": "enmaas", "id": "other-model"},
-        ],
-    )
-    ambiguous_cfg = client.get(
-        "/api/admin/support-chat/config", headers=_admin_headers()
-    )
-    assert ambiguous_cfg.status_code == 200
-    assert ambiguous_cfg.json()["provider"] == "enmaas"
     network_discovery.assert_not_called()

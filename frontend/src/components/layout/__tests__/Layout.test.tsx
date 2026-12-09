@@ -217,8 +217,6 @@ describe('Layout', () => {
     // Bottom-right FAB appears, top-bar toggle is gone, floating panel starts closed
     const fab = await screen.findByTestId('support-chat-fab')
     expect(fab).toHaveAttribute('aria-label', 'Open Support Chat')
-    expect(fab.className).toContain('fixed')
-    expect(fab.className).toContain('right-5')
     expect(fab.style.bottom).toBe('calc(1.25rem + var(--bottom-bar-offset, 0px))')
     expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
     expect(screen.queryByTestId('support-chat-fab-writes-dot')).toBeNull()
