@@ -115,7 +115,14 @@ describe('SupportChatDrawer', () => {
     const user = userEvent.setup()
     const { onClose } = renderDrawer()
 
-    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+    const drawer = screen.getByTestId('support-chat-drawer')
+    expect(drawer).toBeInTheDocument()
+    expect(drawer.className).toContain('fixed')
+    expect(drawer.className).toContain('md:right-4')
+    expect(drawer.className).toContain('md:top-16')
+    expect(drawer.className).toContain('md:bottom-4')
+    expect(drawer.className).toContain('md:rounded-xl')
+    expect(drawer.className).toContain('md:shadow-2xl')
     expect(screen.getByText('Support Chat')).toBeInTheDocument()
     expect(screen.getByTestId('support-chat-mode-badge')).toHaveTextContent('Read-only')
 
@@ -263,5 +270,166 @@ describe('SupportChatDrawer', () => {
     } finally {
       window.removeEventListener(SETTINGS_CHANGED_EVENT, onSettingsEvent)
     }
+  })
+
+  describe('desktop resize handle', () => {
+    function setupIdleMocks() {
+      get.mockImplementation(async (path: string) =>
+        path.startsWith('/api/ai-models')
+          ? CATALOG
+          : {
+              messages: [],
+              proposals: [],
+              active_session_version: 'v1',
+              processing: false,
+              config: BASE_CONFIG,
+            },
+      )
+      post.mockResolvedValue({
+        session_id: 's1',
+        ai_provider: 'claude',
+        ai_model: 'claude-sonnet-4',
+        active_session_version: 'v1',
+      })
+    }
+
+    function setViewportWidth(value: number) {
+      Object.defineProperty(window, 'innerWidth', {
+        writable: true,
+        configurable: true,
+        value,
+      })
+    }
+
+    it('loads persisted width from localStorage and clamps invalid, undersized, and oversized values', () => {
+      setupIdleMocks()
+      setViewportWidth(1200) // maxWidth = floor(1200 * 0.75) = 900
+
+      // Valid persisted width
+      localStorage.setItem('rootcoz-support-chat-width', '560')
+      const { unmount } = renderDrawer()
+      const drawer = screen.getByTestId('support-chat-drawer')
+      const handle = screen.getByRole('separator', { name: 'Resize Support Chat drawer' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('560px')
+      expect(handle).toHaveAttribute('aria-orientation', 'vertical')
+      expect(handle).toHaveAttribute('aria-valuemin', '320')
+      expect(handle).toHaveAttribute('aria-valuemax', '900')
+      expect(handle).toHaveAttribute('aria-valuenow', '560')
+      expect(handle).toHaveAttribute('tabindex', '0')
+      unmount()
+
+      // Invalid / NaN -> fallback to 440
+      localStorage.setItem('rootcoz-support-chat-width', 'not-a-number')
+      const rInvalid = renderDrawer()
+      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('440px')
+      rInvalid.unmount()
+
+      // Empty string -> fallback to 440 (not clamped 0 -> 320)
+      localStorage.setItem('rootcoz-support-chat-width', '   ')
+      const rEmpty = renderDrawer()
+      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('440px')
+      rEmpty.unmount()
+
+      // Below MIN_WIDTH -> clamped to 320
+      localStorage.setItem('rootcoz-support-chat-width', '120')
+      const rMin = renderDrawer()
+      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('320px')
+      rMin.unmount()
+
+      // Above maxWidth -> clamped to 900, and shrinking viewport re-clamps live
+      localStorage.setItem('rootcoz-support-chat-width', '2000')
+      renderDrawer()
+      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('900px')
+
+      act(() => {
+        setViewportWidth(800) // nextMax = floor(800 * 0.75) = 600
+        window.dispatchEvent(new Event('resize'))
+      })
+      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('600px')
+      expect(screen.getByRole('separator', { name: 'Resize Support Chat drawer' })).toHaveAttribute(
+        'aria-valuemax',
+        '600',
+      )
+    })
+
+    it('drags to resize, persists to localStorage, and restores body styles cleanly', () => {
+      setupIdleMocks()
+      setViewportWidth(1280) // maxWidth = 960
+      renderDrawer()
+
+      const drawer = screen.getByTestId('support-chat-drawer')
+      const handle = screen.getByTestId('support-chat-resize-handle')
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+
+      // Start drag at clientX=800
+      fireEvent.pointerDown(handle, { button: 0, clientX: 800 })
+      expect(document.body.style.cursor).toBe('col-resize')
+      expect(document.body.style.userSelect).toBe('none')
+
+      // Drag left by 120px -> wider (440 + 120 = 560)
+      fireEvent.pointerMove(window, { clientX: 680 })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('560px')
+      expect(handle).toHaveAttribute('aria-valuenow', '560')
+
+      // Finish drag -> persists and restores body styles
+      fireEvent.pointerUp(window)
+      expect(document.body.style.cursor).toBe('')
+      expect(document.body.style.userSelect).toBe('')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('560')
+
+      // Double-click resets to 440px and persists
+      fireEvent.doubleClick(handle)
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+      expect(handle).toHaveAttribute('aria-valuenow', '440')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
+    })
+
+    it('restores body cursor and userSelect if unmounted mid-drag', () => {
+      setupIdleMocks()
+      setViewportWidth(1280)
+      const { unmount } = renderDrawer()
+
+      const handle = screen.getByTestId('support-chat-resize-handle')
+      fireEvent.pointerDown(handle, { button: 0, clientX: 800 })
+      expect(document.body.style.cursor).toBe('col-resize')
+      expect(document.body.style.userSelect).toBe('none')
+
+      unmount()
+      expect(document.body.style.cursor).toBe('')
+      expect(document.body.style.userSelect).toBe('')
+    })
+
+    it('supports keyboard ArrowLeft, ArrowRight, Enter, and Home resizing', () => {
+      setupIdleMocks()
+      setViewportWidth(1280)
+      renderDrawer()
+
+      const drawer = screen.getByTestId('support-chat-drawer')
+      const handle = screen.getByRole('separator', { name: 'Resize Support Chat drawer' })
+
+      // ArrowLeft widens by 24px (440 -> 464)
+      fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('464px')
+      expect(handle).toHaveAttribute('aria-valuenow', '464')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('464')
+
+      // ArrowRight narrows by 24px (464 -> 440 -> 416)
+      fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('416px')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('416')
+
+      // Enter resets to 440
+      fireEvent.keyDown(handle, { key: 'Enter' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
+
+      // Widen again then Home resets to 440
+      fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('464px')
+      fireEvent.keyDown(handle, { key: 'Home' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
+    })
   })
 })

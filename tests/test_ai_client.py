@@ -962,8 +962,10 @@ def test_format_chat_ai_user_error_generic_auth_admin() -> None:
         is_admin=True,
         ai_provider="claude",
     )
-    assert "claude" in msg.lower()
-    assert "server settings" in msg.lower()
+    assert msg == (
+        "claude authentication failed. Check provider credentials in "
+        "Server Settings → Analysis."
+    )
 
 
 def test_format_chat_ai_user_error_generic_auth_non_admin() -> None:
@@ -972,8 +974,108 @@ def test_format_chat_ai_user_error_generic_auth_non_admin() -> None:
         is_admin=False,
         ai_provider="gemini",
     )
-    assert "gemini" in msg.lower()
-    assert "administrator" in msg.lower()
+    assert msg == "gemini authentication failed. Contact an administrator."
+
+
+@pytest.mark.parametrize(
+    "raw_error",
+    [
+        "401 invalid API key",
+        "Error: 401 invalid API key (key=sk-secret-999999 at https://gateway.internal/v1)",
+        '{"error":{"code":"invalid_api_key","message":"Incorrect API key provided: sk-secret-999999"}}',
+        "Upstream returned API key rejected for sk-secret-999999",
+        '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+        "400 INVALID_ARGUMENT: API_KEY_INVALID (API key not valid)",
+        "Client error '401 Unauthorized' for url 'http://127.0.0.1:9100/sessions/abc/prompt'",
+        "HTTP 401: Unauthorized",
+        "status_code=401",
+    ],
+)
+def test_format_chat_ai_user_error_upstream_401_and_invalid_key_non_echoing(
+    monkeypatch: pytest.MonkeyPatch, raw_error: str
+) -> None:
+    monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
+
+    admin_msg = ai_client.format_chat_ai_user_error(
+        raw_error,
+        is_admin=True,
+        ai_provider="EnMaaS",
+        ai_model="rits/zai-org/glm-5-3",
+    )
+    assert admin_msg == (
+        "EnMaaS authentication failed. Check provider credentials in "
+        "Server Settings → Analysis."
+    )
+    assert "sk-secret-999999" not in admin_msg
+    assert "gateway.internal" not in admin_msg
+
+    user_msg = ai_client.format_chat_ai_user_error(
+        raw_error,
+        is_admin=False,
+        ai_provider="EnMaaS",
+        ai_model="rits/zai-org/glm-5-3",
+    )
+    assert user_msg == "EnMaaS authentication failed. Contact an administrator."
+    assert "sk-secret-999999" not in user_msg
+    assert "Server Settings" not in user_msg
+
+
+def test_format_chat_ai_user_error_resolves_canonical_provider_casing_from_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ai_client,
+        "_model_catalog_cache",
+        [{"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"}],
+    )
+    msg = ai_client.format_chat_ai_user_error(
+        "401 invalid API key",
+        is_admin=True,
+        ai_provider="enmaas",
+    )
+    assert msg == (
+        "EnMaaS authentication failed. Check provider credentials in "
+        "Server Settings → Analysis."
+    )
+
+    fallback = ai_client.format_chat_ai_user_error(
+        "401 invalid API key",
+        is_admin=True,
+        ai_provider="",
+    )
+    assert fallback == (
+        "AI authentication failed. Check provider credentials in "
+        "Server Settings → Analysis."
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_error",
+    [
+        "Client error '400 Bad Request' for url 'http://127.0.0.1:9100/sessions/401/prompt'",
+        "Connection refused on port 40100",
+        "Request req-401-xyz timed out after 401ms",
+        "Upstream err_401 happened",
+    ],
+)
+def test_format_chat_ai_user_error_401_substrings_do_not_false_positive(
+    raw_error: str,
+) -> None:
+    assert (
+        ai_client.format_chat_ai_user_error(
+            raw_error, is_admin=True, ai_provider="EnMaaS"
+        )
+        == "AI call failed. Please try again."
+    )
+
+
+def test_format_chat_ai_user_error_session_401_not_found_stays_expired() -> None:
+    assert (
+        ai_client.format_chat_ai_user_error(
+            "Session 401 not found", is_admin=True, ai_provider="EnMaaS"
+        )
+        == "AI session expired. Please try sending your message again."
+    )
 
 
 class _FakeResponse:

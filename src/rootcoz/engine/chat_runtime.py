@@ -2615,7 +2615,9 @@ class ChatRuntime:
     def support_chat_config_payload(self) -> dict[str, Any]:
         """Return live Support Chat configuration state for admin UI/CLI."""
         settings = self.host.get_settings()
-        provider = (settings.support_chat_provider or "").strip()
+        provider = ai_client.resolve_cached_provider_spelling(
+            settings.support_chat_provider
+        )
         model = (settings.support_chat_model or "").strip()
         return {
             "enabled": bool(settings.enable_support_chat),

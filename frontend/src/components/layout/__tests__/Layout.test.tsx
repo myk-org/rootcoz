@@ -186,22 +186,24 @@ describe('Layout', () => {
     expect(screen.getByText('Dashboard Content')).toBeDefined()
   })
 
-  it('does not fetch support-chat config or show Support button for non-admins', () => {
+  it('does not fetch support-chat config or show Support FAB for non-admins', () => {
     mockAuth.isAdmin = false
     renderLayout()
     expect(api.get).not.toHaveBeenCalledWith('/api/admin/support-chat/config')
+    expect(screen.queryByTestId('support-chat-fab')).toBeNull()
     expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
   })
 
-  it('shows Support button for admins when enabled, keeps drawer closed by default, persists across navigation, and closes when disabled', async () => {
+  it('shows floating bottom-right Support FAB for admins when enabled, hides FAB while panel is open, persists across navigation, and closes when disabled', async () => {
     mockAuth.isAdmin = true
     const user = userEvent.setup()
     let enabled = true
+    let allowWrites = false
     vi.mocked(api.get).mockImplementation(async (path: string) => {
       if (path === '/api/admin/support-chat/config') {
         return {
           enabled,
-          allow_writes: false,
+          allow_writes: allowWrites,
           provider: 'claude',
           model: 'sonnet',
           configured: true,
@@ -212,38 +214,55 @@ describe('Layout', () => {
 
     renderLayout('/')
 
-    // Toggle appears, drawer starts closed
-    const toggle = await screen.findByTestId('support-chat-toggle')
+    // Bottom-right FAB appears, top-bar toggle is gone, floating panel starts closed
+    const fab = await screen.findByTestId('support-chat-fab')
+    expect(fab).toHaveAttribute('aria-label', 'Open Support Chat')
+    expect(fab.className).toContain('fixed')
+    expect(fab.className).toContain('bottom-5')
+    expect(fab.className).toContain('right-5')
+    expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+    expect(screen.queryByTestId('support-chat-fab-writes-dot')).toBeNull()
     expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
 
-    // Clicking toggle opens drawer
-    await user.click(toggle)
+    // Clicking FAB opens floating panel and hides FAB while open
+    await user.click(fab)
     expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+    expect(screen.queryByTestId('support-chat-fab')).toBeNull()
 
-    // Navigating across routes via sidebar keeps drawer mounted & open
+    // Navigating across routes via sidebar keeps floating panel mounted & open
     await user.click(screen.getByText('History'))
     expect(await screen.findByText('History Content')).toBeInTheDocument()
     expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+    expect(screen.queryByTestId('support-chat-fab')).toBeNull()
 
-    // Disabling support chat via SETTINGS_CHANGED_EVENT auto-closes drawer & hides button
+    // Closing panel restores the FAB
+    await user.click(screen.getByRole('button', { name: 'Close Drawer' }))
+    expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
+    expect(await screen.findByTestId('support-chat-fab')).toBeInTheDocument()
+
+    // Re-open, then disable support chat via SETTINGS_CHANGED_EVENT -> auto-closes panel & hides FAB
+    await user.click(screen.getByTestId('support-chat-fab'))
+    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
     enabled = false
     act(() => {
       window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT))
     })
     await waitFor(() => {
       expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
-      expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+      expect(screen.queryByTestId('support-chat-fab')).toBeNull()
     })
 
-    // Re-enabling support chat via server 'settings' SSE topic refreshes config live (#17)
+    // Re-enabling support chat with allow_writes via server 'settings' SSE topic refreshes config live (#17)
     const settingsCall = mockUseSSE.mock.calls.find(([topic]) => topic === 'settings')
     expect(settingsCall).toBeDefined()
     const settingsEvents = settingsCall![1] as Record<string, () => void>
     enabled = true
+    allowWrites = true
     act(() => {
       settingsEvents['settings-changed']?.()
     })
-    expect(await screen.findByTestId('support-chat-toggle')).toBeInTheDocument()
+    expect(await screen.findByTestId('support-chat-fab')).toBeInTheDocument()
+    expect(screen.getByTestId('support-chat-fab-writes-dot')).toBeInTheDocument()
 
     // Out-of-order config response from an older request must NOT clobber a newer response (#4 r2)
     let resolveSlow!: (v: unknown) => void
@@ -268,6 +287,6 @@ describe('Layout', () => {
       // Stale older response says enabled: false — must be ignored!
       resolveSlow({ enabled: false, allow_writes: false, provider: '', model: '', configured: false })
     })
-    expect(screen.getByTestId('support-chat-toggle')).toBeInTheDocument()
+    expect(screen.getByTestId('support-chat-fab')).toBeInTheDocument()
   })
 })

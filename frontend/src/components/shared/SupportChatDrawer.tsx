@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { AlertTriangle, LifeBuoy, Settings2, X } from 'lucide-react'
 import { ChatUI, type ChatMessage } from '@/components/shared/ChatUI'
@@ -6,6 +6,39 @@ import { SupportProposalCard } from '@/components/shared/SupportProposalCard'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import type { SupportChatConfig, SupportChatProposal } from '@/types'
+
+const LS_WIDTH_KEY = 'rootcoz-support-chat-width'
+const DEFAULT_WIDTH = 440
+const MIN_WIDTH = 320
+const KEYBOARD_RESIZE_STEP = 24
+
+function getMaxWidth(): number {
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280
+  return Math.max(DEFAULT_WIDTH, Math.floor(viewportWidth * 0.75))
+}
+
+function clampWidth(value: number, maxWidth: number): number {
+  return Math.max(MIN_WIDTH, Math.min(maxWidth, Math.round(value)))
+}
+
+function readPersistedWidth(maxWidth: number): number {
+  try {
+    const saved = localStorage.getItem(LS_WIDTH_KEY)
+    if (saved === null || saved.trim() === '') return DEFAULT_WIDTH
+    const parsed = Number(saved)
+    return Number.isFinite(parsed) ? clampWidth(parsed, maxWidth) : DEFAULT_WIDTH
+  } catch {
+    return DEFAULT_WIDTH
+  }
+}
+
+function persistWidth(width: number): void {
+  try {
+    localStorage.setItem(LS_WIDTH_KEY, String(width))
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 export interface SupportChatDrawerProps {
   config: SupportChatConfig
@@ -23,6 +56,106 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   const [liveConfig, setLiveConfig] = useState<SupportChatConfig>(config)
   const [proposals, setProposals] = useState<SupportChatProposal[]>([])
   const [renderedMessageIds, setRenderedMessageIds] = useState<Set<number>>(() => new Set())
+  const [maxWidth, setMaxWidth] = useState<number>(() => getMaxWidth())
+  const [width, setWidth] = useState<number>(() => readPersistedWidth(getMaxWidth()))
+  const [isDragging, setIsDragging] = useState(false)
+
+  const widthRef = useRef(width)
+  const maxWidthRef = useRef(maxWidth)
+  const dragStartX = useRef(0)
+  const dragStartWidth = useRef(width)
+
+  useEffect(() => {
+    widthRef.current = width
+  }, [width])
+
+  useEffect(() => {
+    maxWidthRef.current = maxWidth
+  }, [maxWidth])
+
+  // Re-clamp width whenever the viewport resizes so the drawer never overflows.
+  useEffect(() => {
+    const handleResize = () => {
+      const nextMax = getMaxWidth()
+      maxWidthRef.current = nextMax
+      setMaxWidth(nextMax)
+      setWidth(prev => {
+        const clamped = clampWidth(prev, nextMax)
+        widthRef.current = clamped
+        return clamped
+      })
+    }
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
+  }, [])
+
+  const applyWidth = useCallback((nextWidth: number, persist: boolean) => {
+    const clamped = clampWidth(nextWidth, maxWidthRef.current)
+    widthRef.current = clamped
+    setWidth(clamped)
+    if (persist) {
+      persistWidth(clamped)
+    }
+  }, [])
+
+  const resetWidth = useCallback(() => {
+    applyWidth(DEFAULT_WIDTH, true)
+  }, [applyWidth])
+
+  const handleResizePointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    dragStartX.current = e.clientX
+    dragStartWidth.current = widthRef.current
+    setIsDragging(true)
+  }, [])
+
+  useEffect(() => {
+    if (!isDragging) return
+
+    const prevCursor = document.body.style.cursor
+    const prevUserSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const handlePointerMove = (e: PointerEvent) => {
+      // Left-edge handle on a right-side drawer: moving left increases width.
+      const delta = dragStartX.current - e.clientX
+      applyWidth(dragStartWidth.current + delta, false)
+    }
+
+    const handlePointerEnd = () => {
+      persistWidth(widthRef.current)
+      setIsDragging(false)
+    }
+
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', handlePointerEnd)
+    window.addEventListener('pointercancel', handlePointerEnd)
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerEnd)
+      window.removeEventListener('pointercancel', handlePointerEnd)
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevUserSelect
+    }
+  }, [isDragging, applyWidth])
+
+  const handleResizeKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        applyWidth(widthRef.current + KEYBOARD_RESIZE_STEP, true)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        applyWidth(widthRef.current - KEYBOARD_RESIZE_STEP, true)
+      } else if (e.key === 'Enter' || e.key === 'Home') {
+        e.preventDefault()
+        resetWidth()
+      }
+    },
+    [applyWidth, resetWidth],
+  )
 
   // Keep local config synced whenever Layout refreshes /api/admin/support-chat/config.
   useEffect(() => {
@@ -99,19 +232,39 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   const isConfigured = Boolean(liveConfig.configured && liveConfig.provider && liveConfig.model)
   const modelLabel = isConfigured ? `${liveConfig.provider} / ${liveConfig.model}` : 'Not configured'
 
+  const drawerStyle = { '--support-chat-width': `${width}px` } as CSSProperties
+
   return (
     <aside
       role="complementary"
       aria-label="Support Chat"
       data-testid="support-chat-drawer"
-      className="fixed inset-0 z-50 flex flex-col bg-surface-card md:static md:inset-auto md:z-auto md:h-full md:w-[440px] md:shrink-0 md:border-l md:border-border-default"
+      style={drawerStyle}
+      className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-surface-card md:inset-auto md:right-4 md:top-16 md:bottom-4 md:w-[var(--support-chat-width)] md:rounded-xl md:border md:border-border-default md:shadow-2xl"
     >
+      {/* Desktop left-edge resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Support Chat drawer"
+        aria-valuemin={MIN_WIDTH}
+        aria-valuemax={maxWidth}
+        aria-valuenow={width}
+        tabIndex={0}
+        data-testid="support-chat-resize-handle"
+        onPointerDown={handleResizePointerDown}
+        onDoubleClick={resetWidth}
+        onKeyDown={handleResizeKeyDown}
+        className={`hidden md:block absolute left-0 top-0 z-10 h-full w-1.5 cursor-col-resize touch-none transition-colors hover:bg-signal-blue/30 active:bg-signal-blue/50 focus-visible:outline-none focus-visible:bg-signal-blue/40 focus-visible:ring-1 focus-visible:ring-signal-blue ${isDragging ? 'bg-signal-blue/50' : ''}`}
+      />
       {/* Drawer Header */}
       <TooltipProvider delayDuration={200}>
-        <div className="shrink-0 border-b border-border-default px-4 py-3 space-y-2">
+        <div className="shrink-0 border-b border-border-default bg-surface-elevated/60 px-4 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              <LifeBuoy className="h-4 w-4 shrink-0 text-signal-blue" aria-hidden="true" />
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-glow-blue text-signal-blue">
+                <LifeBuoy className="h-4 w-4" aria-hidden="true" />
+              </span>
               <h2 className="font-display text-sm font-semibold text-text-primary truncate">
                 Support Chat
               </h2>

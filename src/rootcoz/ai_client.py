@@ -1279,6 +1279,19 @@ def _cached_catalog_provider_ids() -> list[str]:
     )
 
 
+def resolve_cached_provider_spelling(provider: str) -> str:
+    """Return the cached catalog's canonical spelling for *provider*, if unambiguous.
+
+    Reads only the in-memory ``_model_catalog_cache`` snapshot and never triggers
+    network discovery. Falls back to the stripped input when the cache is cold
+    or has zero/ambiguous case-insensitive matches.
+    """
+    cleaned = (provider or "").strip()
+    if not cleaned:
+        return ""
+    return _catalog_provider_spelling(_cached_catalog_provider_ids(), cleaned)
+
+
 # Pi's own models.json tolerance, mirrored: one optional leading UTF-8 BOM,
 # ``//`` line comments and trailing commas are accepted. String literals are
 # left untouched, so a ``"https://host"`` value survives. Block comments are
@@ -1797,6 +1810,33 @@ def _is_rootcoz_actionable_error(text: str) -> bool:
     )
 
 
+_PROVIDER_AUTH_ERROR_MARKERS: tuple[str, ...] = (
+    "authentication required",
+    "not authenticated",
+    "not logged in",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "api key rejected",
+    "api key not valid",
+    "invalid x-api-key",
+    "api_key_invalid",
+    "authentication_error",
+    "unauthorized",
+)
+# Standalone HTTP 401 status token — avoids matching URL path segments
+# (``/sessions/401/prompt``), hyphenated IDs (``req-401-xyz``), underscored
+# tokens (``err_401``), or larger numbers (``4010``).
+_HTTP_401_RE = re.compile(r"(?<![a-z0-9_/-])401(?![a-z0-9_/-])")
+
+
+def _is_provider_auth_error(lower_detail: str) -> bool:
+    """Match upstream provider 401 / invalid API key authentication failures."""
+    return any(
+        marker in lower_detail for marker in _PROVIDER_AUTH_ERROR_MARKERS
+    ) or bool(_HTTP_401_RE.search(lower_detail))
+
+
 def format_chat_ai_user_error(
     response_text: str,
     *,
@@ -1823,21 +1863,6 @@ def format_chat_ai_user_error(
         return text
     lower = text.lower()
 
-    friendly = normalize_provider(ai_provider)
-    generic_auth_markers = (
-        "authentication required",
-        "not authenticated",
-        "not logged in",
-    )
-    if any(s in lower for s in generic_auth_markers):
-        label = friendly or "AI"
-        if not is_admin:
-            return f"{label} authentication failed. Contact an administrator."
-        return (
-            f"{label} authentication failed. Check provider credentials in "
-            "Server Settings → AI."
-        )
-
     # True lost-session cases from sidecar ("Session <id> not found"), not URL paths
     if _is_lost_session_error(lower):
         return "AI session expired. Please try sending your message again."
@@ -1852,6 +1877,15 @@ def format_chat_ai_user_error(
     # chat, ask for a grant — so it must not be replaced by "please try again".
     if _is_rootcoz_actionable_error(text):
         return text
+
+    if _is_provider_auth_error(lower):
+        label = resolve_cached_provider_spelling(ai_provider) or "AI"
+        if not is_admin:
+            return f"{label} authentication failed. Contact an administrator."
+        return (
+            f"{label} authentication failed. Check provider credentials in "
+            "Server Settings → Analysis."
+        )
     return "AI call failed. Please try again."
 
 
@@ -3187,5 +3221,6 @@ __all__ = [
     "list_models",
     "normalize_provider",
     "public_provider_name",
+    "resolve_cached_provider_spelling",
     "resolve_catalog_pair",
 ]
