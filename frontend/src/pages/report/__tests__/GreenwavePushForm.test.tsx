@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { ReactNode } from 'react'
 import { api, ApiError } from '@/lib/api'
 import { StateCtx, initialState, type ReportState } from '../reportState'
 import { GreenwavePushForm } from '../GreenwavePushForm'
@@ -39,8 +40,21 @@ vi.mock('@/lib/auth', () => ({
   }),
 }))
 
-function renderForm(opts: { onPushed?: (res: ExporterPushResult | null) => void } = {}) {
-  return render(<GreenwavePushForm jobId="job-1" onPushed={opts.onPushed} />)
+function renderForm(
+  opts: {
+    onPushed?: (res: ExporterPushResult | null) => void
+    onDone?: () => void
+    footerActions?: ReactNode
+  } = {},
+) {
+  return render(
+    <GreenwavePushForm
+      jobId="job-1"
+      onPushed={opts.onPushed}
+      onDone={opts.onDone}
+      footerActions={opts.footerActions}
+    />,
+  )
 }
 
 function makeReportState(overrides: Partial<ReportState> = {}): ReportState {
@@ -231,7 +245,7 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.19')
   })
 
-  it('shows a concise missing-placeholder hint under empty inputs with unresolved templates and hides it once the user types', async () => {
+  it('pre-fills unresolved template drafts with inline placeholder hints and hides each hint once placeholders are replaced', async () => {
     const user = userEvent.setup()
     const state = makeReportState({
       result: makeResult(),
@@ -262,38 +276,48 @@ describe('GreenwavePushForm', () => {
     const subjectInput = screen.getByLabelText('Subject identifier (required)')
     const testcaseInput = screen.getByLabelText('Testcase (required)')
     const productVersionInput = screen.getByLabelText('Product version (required)')
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
 
     // {ver} fell back to metadata.version (stripping leading v), so Product version resolves with no hint
     expect(productVersionInput).toHaveValue('foo-v4.19')
     expect(productVersionInput.getAttribute('aria-describedby')).toBeNull()
 
-    // Subject identifier failed to resolve {tag} -> muted hint rendered & wired via aria-describedby
-    expect(subjectInput).toHaveValue('')
+    // Subject identifier pre-fills the editable draft and renders a build-tag hint via aria-describedby
+    expect(subjectInput).toHaveValue('hco-bundle-registry-container-{tag}')
     const subjectHintId = subjectInput.getAttribute('aria-describedby')
     expect(subjectHintId).toBeTruthy()
     const subjectHint = document.getElementById(subjectHintId!)
     expect(subjectHint).not.toBeNull()
     expect(subjectHint).toHaveClass('text-xs', 'text-text-tertiary')
     expect(subjectHint?.textContent).toBe(
-      'Template hco-bundle-registry-container-{tag} needs {tag} — add a build tag or enter a value.',
+      'Replace {tag} with the actual value — or add a build tag to this job.',
     )
-    expect(subjectHint?.querySelectorAll('code').length).toBe(2)
+    expect(subjectHint?.querySelectorAll('code').length).toBe(1)
 
-    // Testcase failed to resolve {team} and {tier} -> generic hint rendered & wired via aria-describedby
-    expect(testcaseInput).toHaveValue('')
+    // Testcase pre-fills the partially rendered draft ({job_name} resolved) with metadata-only hint
+    expect(testcaseInput).toHaveValue('{team}.{tier}.cnv-e2e-tier2')
     const testcaseHintId = testcaseInput.getAttribute('aria-describedby')
     expect(testcaseHintId).toBeTruthy()
     const testcaseHint = document.getElementById(testcaseHintId!)
     expect(testcaseHint?.textContent).toBe(
-      'Template {team}.{tier}.{job_name} needs {team} and {tier} — enter a value.',
+      'Replace {team} and {tier} with actual values.',
     )
 
-    // Typing a custom value into Subject identifier hides its hint while keeping Testcase's hint visible
-    await user.type(subjectInput, 'custom-nvr-1.0')
-    expect(subjectInput).toHaveValue('custom-nvr-1.0')
+    // Push stays disabled while placeholders remain
+    expect(pushButton).toBeDisabled()
+    expect(
+      screen.getByText('Replace placeholders in subject identifier and testcase to push.'),
+    ).toBeInTheDocument()
+
+    // Replacing {tag} with a concrete value hides Subject identifier's hint while keeping Testcase's hint visible
+    await user.clear(subjectInput)
+    await user.type(subjectInput, 'hco-bundle-registry-container-v4.19.48.rhel9-3')
+    expect(subjectInput).toHaveValue('hco-bundle-registry-container-v4.19.48.rhel9-3')
     expect(subjectInput.getAttribute('aria-describedby')).toBeNull()
     expect(document.getElementById(subjectHintId!)).toBeNull()
     expect(document.getElementById(testcaseHintId!)).not.toBeNull()
+    expect(pushButton).toBeDisabled()
+    expect(screen.getByText('Replace placeholders in testcase to push.')).toBeInTheDocument()
   })
 
   it('renders live multi-line WaiverDB comment preview with username, classifications, reviewers, and appends multi-line optional note live', () => {
@@ -417,10 +441,10 @@ describe('GreenwavePushForm', () => {
       </StateCtx.Provider>,
     )
 
-    // Unresolved {version} with no metadata.version resolves to '' and empty comment template stays ''
+    // Unresolved {version} with no metadata.version pre-fills editable draft 'ocp-{version}' and empty comment stays ''
     expect(screen.getByLabelText(/subject identifier/i)).toHaveValue('initial-42')
     expect(screen.getByLabelText(/testcase/i)).toHaveValue('initial.testcase')
-    expect(screen.getByLabelText(/product version/i)).toHaveValue('')
+    expect(screen.getByLabelText(/product version/i)).toHaveValue('ocp-{version}')
     expect(screen.getByLabelText(/waiver comment/i)).toHaveValue('')
 
     // User customizes subject and intentionally clears testcase
@@ -599,20 +623,22 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.20')
     unmount()
 
-    // Version-only child wins over parent (team/tier stay empty -> configured {team} templates fail closed to '')
+    // Version-only child wins over parent (team/tier stay unresolved -> partially rendered editable drafts, push disabled)
     render(
       <StateCtx.Provider value={state}>
         <GreenwavePushForm jobId="job-1" childJobName="child-version-only" childBuildNumber={8} />
       </StateCtx.Provider>,
     )
-    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('')
-    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('{team}-4.21-8')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('{team}.{tier}.child-version-only')
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.21')
     expect(screen.getByRole('button', { name: /push to greenwave/i })).toHaveProperty('disabled', true)
-    expect(screen.getByText('Fill in subject identifier and testcase to push.')).toBeDefined()
+    expect(
+      screen.getByText('Replace placeholders in subject identifier and testcase to push.'),
+    ).toBeDefined()
   })
 
-  it('opens empty and disables push when configured templates have missing placeholders, while unset templates still use generic fallbacks', () => {
+  it('pre-fills unresolved template drafts and disables push when configured templates have missing placeholders, while unset templates still use generic fallbacks', () => {
     const metadata: JobMetadata = {
       job_name: 'cnv-e2e-tier2',
       team: null,
@@ -621,7 +647,7 @@ describe('GreenwavePushForm', () => {
       labels: [],
     }
 
-    // Configured templates with missing {tag}, {tier}, {release} fail closed even though metadata.version='4.23'
+    // Configured templates with missing {tag}, {tier}, {release} pre-fill editable drafts even though metadata.version='4.23'
     const configuredState = makeReportState({
       result: makeResult(),
       metadata,
@@ -642,17 +668,21 @@ describe('GreenwavePushForm', () => {
       </StateCtx.Provider>,
     )
 
-    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('')
-    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
-    expect(screen.getByLabelText('Product version (required)')).toHaveValue('')
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue(
+      'hco-bundle-registry-container-{tag}',
+    )
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('cnv-qe.{tier}.cnv-e2e-tier2')
+    expect(screen.getByLabelText('Product version (required)')).toHaveValue('cnv-{release}')
 
     const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
     expect(pushButton).toHaveProperty('disabled', true)
     expect(
-      screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
+      screen.getByText(
+        'Replace placeholders in subject identifier, testcase, and product version to push.',
+      ),
     ).toBeDefined()
 
-    // Filling the 3 required fields directly enables Push to Greenwave
+    // Filling concrete values in the 3 required fields directly enables Push to Greenwave
     fillAllFields({ comment: '' })
     expect(pushButton).toHaveProperty('disabled', false)
     unmount()
@@ -909,6 +939,109 @@ describe('GreenwavePushForm', () => {
     await waitFor(() => expect(onPushed).toHaveBeenCalledOnce())
     expect(onPushed).toHaveBeenCalledWith(null)
   })
+
+  it('replaces the form and Push/Cancel buttons with the confirmation view and Done after a full success', async () => {
+    postSpy.mockResolvedValueOnce({
+      success: true,
+      message: 'Waiver submitted',
+      waived: 1,
+      details: { waiver_ids: [313835] },
+    } as never)
+    const onDone = vi.fn()
+    renderForm({
+      onDone,
+      footerActions: <button type="button">Cancel</button>,
+    })
+    fillAllFields()
+    fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText('Submitted waiver to Greenwave.')).toBeInTheDocument()
+    })
+    expect(screen.getByText('Waived: 1')).toBeInTheDocument()
+    expect(screen.getByText('Waiver IDs: 313835')).toBeInTheDocument()
+    expect(screen.queryByLabelText(/subject identifier/i)).toBeNull()
+    expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
+
+    const doneButton = screen.getByRole('button', { name: 'Done' })
+    fireEvent.click(doneButton)
+    expect(onDone).toHaveBeenCalledOnce()
+  })
+
+  it('omits the Done footer action after a full success when onDone is not provided', async () => {
+    postSpy.mockResolvedValueOnce({
+      success: true,
+      message: 'Waiver submitted',
+      waived: 1,
+      details: { waiver_ids: [313835] },
+    } as never)
+    renderForm({
+      footerActions: <button type="button">Cancel</button>,
+    })
+    fillAllFields()
+    fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText('Submitted waiver to Greenwave.')).toBeInTheDocument()
+    })
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
+  })
+
+  it.each([
+    {
+      label: 'API error',
+      setup: () =>
+        postSpy.mockRejectedValueOnce(
+          new ApiError(502, 'Bad Gateway', { detail: 'upstream down' }),
+        ),
+      expectedText: 'Failed to submit waiver to Greenwave.',
+    },
+    {
+      label: 'no-op (waived === 0)',
+      setup: () =>
+        postSpy.mockResolvedValueOnce({
+          success: true,
+          message: 'No waivable failures',
+          waived: 0,
+        } as never),
+      expectedText: 'No waiver was submitted to Greenwave.',
+    },
+    {
+      label: 'partial errors (errors.length > 0)',
+      setup: () =>
+        postSpy.mockResolvedValueOnce({
+          success: true,
+          message: 'Partial waiver',
+          waived: 1,
+          errors: ['waiver rejected for second test'],
+        } as never),
+      expectedText: 'waiver rejected for second test',
+    },
+  ])(
+    'keeps the form, Push, and Cancel visible for retry on $label',
+    async ({ setup, expectedText }) => {
+      setup()
+      const onDone = vi.fn()
+      renderForm({
+        onDone,
+        footerActions: <button type="button">Cancel</button>,
+      })
+      fillAllFields()
+      fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
+
+      await waitFor(() => {
+        expect(screen.getByText(expectedText)).toBeInTheDocument()
+      })
+      expect(screen.getByLabelText(/subject identifier/i)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
+      expect(onDone).not.toHaveBeenCalled()
+    },
+  )
 })
 
 describe('GreenwavePushForm live policy testcase suggestions', () => {
@@ -1089,10 +1222,10 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
     )
 
     expect(await screen.findByText('Policy testcases (3)')).toBeInTheDocument()
-    // Explicit template with missing {team} fails closed instead of auto-filling recommended_testcase
-    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('')
+    // Explicit template with missing {team} pre-fills editable draft instead of auto-filling recommended_testcase
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('{team}.cnv-e2e-tier2')
     expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDisabled()
-    expect(screen.getByText('Fill in testcase to push.')).toBeInTheDocument()
+    expect(screen.getByText('Replace placeholders in testcase to push.')).toBeInTheDocument()
 
     // Searchable policy testcase picker starts collapsed under explicit template and opens on click
     const toggleButton = screen.getByRole('button', { name: /Policy testcases \(3\)/ })
@@ -1808,5 +1941,194 @@ describe('GreenwavePushForm live policy testcase suggestions', () => {
         expect.objectContaining({ signal: expect.any(AbortSignal) }),
       ),
     )
+  })
+
+  it('pre-fills unresolved {tag} and {ver} drafts, omits literal placeholders from /greenwave-suggestions, and probes + enables push once replaced', async () => {
+    getSpy
+      .mockResolvedValueOnce(
+        makeSuggestionsResponse({
+          recommended_testcase: undefined,
+          recommendation_reason: 'ambiguous',
+          candidates: [],
+        }) as never,
+      )
+      .mockResolvedValue(
+        makeSuggestionsResponse({
+          recommended_testcase: 'cnv-qe.product-build.tier-2.storage',
+          recommendation_reason: 'matched_job_blocking',
+        }) as never,
+      )
+
+    const state = makeReportState({
+      result: makeResult(),
+      metadata: null,
+      greenwaveTagVars: undefined,
+      capabilities: makeCapabilities({
+        greenwave_policy_configured: true,
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '',
+          product_version: 'hco-bundle-registry-container-v{ver}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const subjectInput = screen.getByLabelText('Subject identifier (required)')
+    const productVersionInput = screen.getByLabelText('Product version (required)')
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+
+    // Pre-fills both unresolved template drafts with inline hints wired via aria-describedby and keeps Push disabled
+    expect(subjectInput).toHaveValue('hco-bundle-registry-container-{tag}')
+    expect(productVersionInput).toHaveValue('hco-bundle-registry-container-v{ver}')
+    const subjectHintId = subjectInput.getAttribute('aria-describedby')
+    const pvHintId = productVersionInput.getAttribute('aria-describedby')
+    expect(subjectHintId).toBeTruthy()
+    expect(pvHintId).toBeTruthy()
+    expect(document.getElementById(subjectHintId!)?.textContent).toBe(
+      'Replace {tag} with the actual value — or add a build tag to this job.',
+    )
+    expect(document.getElementById(pvHintId!)?.textContent).toBe(
+      'Replace {ver} with the actual value — or add a build tag to this job.',
+    )
+    expect(pushButton).toBeDisabled()
+    expect(
+      screen.getByText(
+        'Fill in testcase and replace placeholders in subject identifier and product version to push.',
+      ),
+    ).toBeInTheDocument()
+
+    // Initial /greenwave-suggestions call must NOT pass literal {tag} or {ver} placeholders
+    await waitFor(() =>
+      expect(getSpy).toHaveBeenCalledWith(
+        '/api/results/job-1/greenwave-suggestions',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    )
+    // After empty suggestions resolve, testcase falls back to job_name while placeholders still disable Push
+    expect(
+      await screen.findByText(
+        'Replace placeholders in subject identifier and product version to push.',
+      ),
+    ).toBeInTheDocument()
+    for (const [url] of getSpy.mock.calls) {
+      expect(String(url)).not.toContain('{tag}')
+      expect(String(url)).not.toContain('%7Btag%7D')
+      expect(String(url)).not.toContain('{ver}')
+      expect(String(url)).not.toContain('%7Bver%7D')
+    }
+
+    // Replacing {tag} and {ver} with concrete values hides hints, probes /greenwave-suggestions, and enables Push
+    fireEvent.change(subjectInput, {
+      target: { value: 'hco-bundle-registry-container-v4.19.48.rhel9-3' },
+    })
+    fireEvent.change(productVersionInput, {
+      target: { value: 'hco-bundle-registry-container-v4.19' },
+    })
+
+    expect(subjectInput.getAttribute('aria-describedby')).toBeNull()
+    expect(productVersionInput.getAttribute('aria-describedby')).toBeNull()
+    expect(document.getElementById(subjectHintId!)).toBeNull()
+    expect(document.getElementById(pvHintId!)).toBeNull()
+
+    await waitFor(() =>
+      expect(getSpy).toHaveBeenLastCalledWith(
+        '/api/results/job-1/greenwave-suggestions?subject_identifier=hco-bundle-registry-container-v4.19.48.rhel9-3&product_version=hco-bundle-registry-container-v4.19',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    )
+
+    expect(await screen.findByDisplayValue('cnv-qe.product-build.tier-2.storage')).toBeInTheDocument()
+    expect(pushButton).toBeEnabled()
+  })
+
+  it('catches uppercase literal placeholders like {TAG}, disables push, and shows the Replace {TAG} hint', () => {
+    const state = makeReportState({
+      result: makeResult(),
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{TAG}',
+          testcase: 'cnv-qe.product-build.tier-2.storage',
+          product_version: 'hco-bundle-registry-container-v4.19',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const subjectInput = screen.getByLabelText('Subject identifier (required)')
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+
+    expect(subjectInput).toHaveValue('hco-bundle-registry-container-{TAG}')
+    const subjectHintId = subjectInput.getAttribute('aria-describedby')
+    expect(subjectHintId).toBeTruthy()
+    expect(document.getElementById(subjectHintId!)?.textContent).toBe(
+      'Replace {TAG} with the actual value.',
+    )
+    expect(pushButton).toBeDisabled()
+    expect(
+      screen.getByText('Replace placeholders in subject identifier to push.'),
+    ).toBeInTheDocument()
+
+    fireEvent.change(subjectInput, {
+      target: { value: 'hco-bundle-registry-container-v4.19.48.rhel9-3' },
+    })
+    expect(subjectInput.getAttribute('aria-describedby')).toBeNull()
+    expect(pushButton).toBeEnabled()
+  })
+
+  it('guards synchronous rapid double-clicks from sending concurrent pushes and releases on failed/partial pushes for retry', async () => {
+    let rejectFirst!: (err: Error) => void
+    postSpy
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject
+          }) as never,
+      )
+      .mockResolvedValueOnce({
+        success: true,
+        message: 'Partial waiver',
+        waived: 1,
+        errors: ['waiver-2 failed'],
+      } as never)
+      .mockResolvedValueOnce({
+        success: true,
+        message: 'Waiver submitted',
+        waived: 1,
+        details: { waiver_ids: [99] },
+      } as never)
+
+    renderForm()
+    fillAllFields()
+
+    const pushButton = screen.getByRole('button', { name: /push to greenwave/i })
+    fireEvent.click(pushButton)
+    fireEvent.click(pushButton)
+
+    expect(postSpy).toHaveBeenCalledTimes(1)
+
+    rejectFirst(new ApiError(502, 'Bad Gateway', { detail: 'Greenwave unavailable' }))
+    expect(await screen.findByText(/greenwave unavailable/i)).toBeInTheDocument()
+
+    // Guard released after failure so retry runs; partial push also keeps form open and releases guard
+    fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText(/waiver-2 failed/i)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(3))
+    expect(await screen.findByText(/waiver submitted/i)).toBeInTheDocument()
   })
 })

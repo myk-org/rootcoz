@@ -275,7 +275,13 @@ describe('GreenwaveButton', () => {
     })
   })
 
-  it('renders waived count and waiver IDs on a successful push', async () => {
+  it('renders waived count and waiver IDs on a successful push, replaces Push/Cancel with Done, and closes on Done', async () => {
+    postSpy.mockResolvedValueOnce({
+      success: true,
+      message: 'Waiver created',
+      waived: 1,
+      details: { waiver_ids: [313835] },
+    } as never)
     renderButton()
     await openConfirmDialog()
     fillForm()
@@ -285,11 +291,23 @@ describe('GreenwaveButton', () => {
       expect(screen.getByText('Submitted waiver to Greenwave.')).toBeDefined()
     })
     expect(screen.getByText('Waived: 1')).toBeDefined()
-    expect(screen.getByText('Waiver IDs: 101')).toBeDefined()
+    expect(screen.getByText('Waiver IDs: 313835')).toBeDefined()
     expect(screen.queryByText(/Pushed:/i)).toBeNull()
+
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.querySelector('input')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
+    // Only the page-level trigger remains; the dialog's Push to Greenwave button is gone.
+    expect(screen.queryAllByRole('button', { name: 'Push to Greenwave' })).toHaveLength(0)
+
+    const doneButton = screen.getByRole('button', { name: 'Done' })
+    fireEvent.click(doneButton)
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
   })
 
-  it('renders a no-op amber result when success=true and waived=0', async () => {
+  it('renders a no-op amber result when success=true and waived=0 and keeps Push and Cancel for retry', async () => {
     postSpy.mockResolvedValue({ success: true, message: 'No waivable failures', waived: 0 } as never)
     renderButton()
     await openConfirmDialog()
@@ -301,9 +319,32 @@ describe('GreenwaveButton', () => {
     })
     expect(screen.getByText('No waivable failures')).toBeDefined()
     expect(screen.queryByText(/Failed to submit waiver/)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDefined()
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
   })
 
-  it('renders the server detail message on a 422 error', async () => {
+  it('keeps Push and Cancel visible when a push returns partial errors', async () => {
+    postSpy.mockResolvedValueOnce({
+      success: true,
+      message: 'Partial waiver',
+      waived: 1,
+      errors: ['second waiver rejected'],
+    } as never)
+    renderButton()
+    await openConfirmDialog()
+    fillForm()
+    fireEvent.click(formPushButton())
+
+    await waitFor(() => {
+      expect(screen.getByText('second waiver rejected')).toBeDefined()
+    })
+    expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDefined()
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
+  })
+
+  it('renders the server detail message on a 422 error and keeps Push and Cancel for retry', async () => {
     postSpy.mockRejectedValueOnce(
       new ApiError(422, 'Unprocessable Entity', { detail: 'testcase is required' }),
     )
@@ -316,6 +357,9 @@ describe('GreenwaveButton', () => {
       expect(screen.getByText('Failed to submit waiver to Greenwave.')).toBeDefined()
     })
     expect(screen.getByText('testcase is required')).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDefined()
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
   })
 
   it('renders Cancel beside Push to Greenwave in the pinned footer and closes on Cancel', async () => {

@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import {
   composeGreenwaveCommentPreview,
+  findLiteralPlaceholders,
   findUnresolvedTemplatePlaceholders,
+  placeholdersNeedBuildTag,
   renderGreenwaveTemplate,
+  renderGreenwaveTemplateDraft,
   resolveGreenwaveDefaults,
   resolveGreenwaveUnresolvedTemplates,
 } from '../greenwaveDefaults'
@@ -126,6 +129,67 @@ describe('findUnresolvedTemplatePlaceholders', () => {
     expect(findUnresolvedTemplatePlaceholders('{job_name}-{constructor}', { job_name: 'e2e' })).toEqual([
       'constructor',
     ])
+  })
+})
+
+describe('findLiteralPlaceholders', () => {
+  it('returns deduplicated placeholder names in order of appearance, including uppercase tokens like {TAG} and {VER}', () => {
+    expect(findLiteralPlaceholders('hco-bundle-registry-container-{tag}')).toEqual(['tag'])
+    expect(findLiteralPlaceholders('hco-bundle-registry-container-{TAG}-{VER}-{TAG}')).toEqual([
+      'TAG',
+      'VER',
+    ])
+    expect(findLiteralPlaceholders('{team}.{tier}.{team}-{v2_tag}-{OTHER}')).toEqual([
+      'team',
+      'tier',
+      'v2_tag',
+      'OTHER',
+    ])
+  })
+
+  it('returns empty array for null, undefined, blank, or static values', () => {
+    expect(findLiteralPlaceholders(undefined)).toEqual([])
+    expect(findLiteralPlaceholders(null)).toEqual([])
+    expect(findLiteralPlaceholders('   ')).toEqual([])
+    expect(findLiteralPlaceholders('hco-bundle-registry-container-v4.19.48.rhel9-3')).toEqual([])
+  })
+})
+
+describe('renderGreenwaveTemplateDraft', () => {
+  it('substitutes resolved placeholders while keeping unresolved placeholders verbatim', () => {
+    expect(
+      renderGreenwaveTemplateDraft('hco-bundle-registry-container-{tag}', {}),
+    ).toBe('hco-bundle-registry-container-{tag}')
+    expect(
+      renderGreenwaveTemplateDraft('{team}-{tag}', { team: ' net ' }),
+    ).toBe('net-{tag}')
+    expect(
+      renderGreenwaveTemplateDraft('{team}.{tier}.{job_name}', {
+        job_name: 'cnv-e2e-tier2',
+        tier: '   ',
+      }),
+    ).toBe('{team}.{tier}.cnv-e2e-tier2')
+    expect(
+      renderGreenwaveTemplateDraft('{job_name}-{constructor}', { job_name: 'e2e' }),
+    ).toBe('e2e-{constructor}')
+  })
+
+  it('returns empty string for null, undefined, or blank templates', () => {
+    expect(renderGreenwaveTemplateDraft(undefined, {})).toBe('')
+    expect(renderGreenwaveTemplateDraft(null, {})).toBe('')
+    expect(renderGreenwaveTemplateDraft('   ', {})).toBe('')
+  })
+})
+
+describe('placeholdersNeedBuildTag', () => {
+  it('returns false for metadata-only or uppercase placeholders and true for lowercase build-tag placeholders including ver', () => {
+    expect(placeholdersNeedBuildTag(['job_name', 'build_number', 'team', 'tier', 'version'])).toBe(false)
+    expect(placeholdersNeedBuildTag(['ver'])).toBe(true)
+    expect(placeholdersNeedBuildTag(['tag'])).toBe(true)
+    expect(placeholdersNeedBuildTag(['TAG'])).toBe(false)
+    expect(placeholdersNeedBuildTag(['buildTag'])).toBe(false)
+    expect(placeholdersNeedBuildTag(['team', 'ver'])).toBe(true)
+    expect(placeholdersNeedBuildTag([])).toBe(false)
   })
 })
 
@@ -914,7 +978,7 @@ describe('resolveGreenwaveDefaults', () => {
 })
 
 describe('resolveGreenwaveUnresolvedTemplates', () => {
-  it('reports configured templates with missing placeholders and returns null when resolved or unset', () => {
+  it('returns editable draft strings for configured templates with missing placeholders and null when resolved or unset', () => {
     const capabilities = makeCapabilities({
       greenwave_defaults: {
         subject_identifier: 'hco-bundle-registry-container-{tag}',
@@ -933,18 +997,12 @@ describe('resolveGreenwaveUnresolvedTemplates', () => {
         capabilities,
       }),
     ).toEqual({
-      subjectIdentifier: {
-        template: 'hco-bundle-registry-container-{tag}',
-        missingPlaceholders: ['tag'],
-      },
-      testcase: {
-        template: '{team}.{tier}.{job_name}',
-        missingPlaceholders: ['team', 'tier'],
-      },
+      subjectIdentifier: 'hco-bundle-registry-container-{tag}',
+      testcase: '{team}.{tier}.cnv-e2e-tier2',
       productVersion: null,
     })
 
-    // When metadata.version and tag ver are both absent, {ver} is reported missing
+    // When metadata.version and tag ver are both absent, {ver} returns the unresolved draft
     expect(
       resolveGreenwaveUnresolvedTemplates({
         result: makeResult(),
@@ -952,10 +1010,7 @@ describe('resolveGreenwaveUnresolvedTemplates', () => {
         greenwaveTagVars: null,
         capabilities,
       }).productVersion,
-    ).toEqual({
-      template: 'foo-v{ver}',
-      missingPlaceholders: ['ver'],
-    })
+    ).toBe('foo-v{ver}')
 
     // Blank / unset / invisible-only templates report null
     expect(

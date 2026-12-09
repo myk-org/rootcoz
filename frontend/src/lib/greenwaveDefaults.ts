@@ -11,15 +11,10 @@ export interface GreenwaveDefaults {
   waiverComment: string
 }
 
-export interface UnresolvedGreenwaveTemplate {
-  template: string
-  missingPlaceholders: string[]
-}
-
 export interface GreenwaveUnresolvedTemplates {
-  subjectIdentifier: UnresolvedGreenwaveTemplate | null
-  testcase: UnresolvedGreenwaveTemplate | null
-  productVersion: UnresolvedGreenwaveTemplate | null
+  subjectIdentifier: string | null
+  testcase: string | null
+  productVersion: string | null
 }
 
 export interface ResolveGreenwaveDefaultsParams {
@@ -147,9 +142,54 @@ function hasMetadataDimension(meta: JobMetadata | null | undefined): meta is Job
 }
 
 const GREENWAVE_TEMPLATE_PLACEHOLDER_RE = /\{([a-z][a-z0-9_]*)\}/g
+// Mirrors backend `_LITERAL_PLACEHOLDER_RE`: catches uppercase placeholders like `{TAG}` / `{VER}` too.
+const GREENWAVE_LITERAL_PLACEHOLDER_RE = /\{([A-Za-z][A-Za-z0-9_]*)\}/g
+// Pure metadata-derived vars that cannot come from a build tag.
+// (`{ver}` is excluded because it can be supplied by either a build tag or job metadata `version`.)
+const METADATA_ONLY_TEMPLATE_VARS = new Set([
+  'job_name',
+  'build_number',
+  'team',
+  'tier',
+  'version',
+])
 
 function placeholderValue(vars: Record<string, string>, name: string): string {
   return Object.hasOwn(vars, name) ? (vars[name] ?? '').trim() : ''
+}
+
+function extractPlaceholders(value: string | null | undefined, pattern: RegExp): string[] {
+  const trimmed = (value ?? '').trim()
+  if (!trimmed) return []
+
+  const found: string[] = []
+  const seen = new Set<string>()
+  for (const match of trimmed.matchAll(pattern)) {
+    const name = match[1]
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    found.push(name)
+  }
+  return found
+}
+
+/**
+ * Return true when any placeholder name can be satisfied by a build tag (i.e.
+ * a lowercase template variable not limited to built-in job/metadata-only
+ * variables; uppercase tokens like `{TAG}` cannot be filled by a build tag).
+ */
+export function placeholdersNeedBuildTag(placeholders: readonly string[]): boolean {
+  return placeholders.some(
+    (name) => !METADATA_ONLY_TEMPLATE_VARS.has(name) && /^[a-z][a-z0-9_]*$/.test(name),
+  )
+}
+
+/**
+ * Return the deduplicated list of `{name}` placeholder names literally present
+ * in `value`, in order of appearance (including uppercase tokens like `{TAG}`).
+ */
+export function findLiteralPlaceholders(value: string | null | undefined): string[] {
+  return extractPlaceholders(value, GREENWAVE_LITERAL_PLACEHOLDER_RE)
 }
 
 /**
@@ -161,20 +201,29 @@ export function findUnresolvedTemplatePlaceholders(
   template: string | null | undefined,
   vars: Record<string, string>,
 ): string[] {
-  const trimmed = (template ?? '').trim()
-  if (!trimmed) return []
+  return extractPlaceholders(template, GREENWAVE_TEMPLATE_PLACEHOLDER_RE).filter(
+    (name) => !placeholderValue(vars, name),
+  )
+}
 
-  const missing: string[] = []
-  const seen = new Set<string>()
-  for (const match of trimmed.matchAll(GREENWAVE_TEMPLATE_PLACEHOLDER_RE)) {
-    const name = match[1]
-    if (!name || seen.has(name)) continue
-    if (!placeholderValue(vars, name)) {
-      seen.add(name)
-      missing.push(name)
-    }
-  }
-  return missing
+/**
+ * Render an editable draft from a Greenwave template: substitutes any `{name}`
+ * placeholder that resolves via `vars`, while keeping unresolved `{name}`
+ * tokens verbatim so the user sees the expected format directly in the input.
+ */
+export function renderGreenwaveTemplateDraft(
+  template: string | null | undefined,
+  vars: Record<string, string>,
+): string {
+  const trimmed = (template ?? '').trim()
+  if (!trimmed) return ''
+
+  return trimmed
+    .replace(GREENWAVE_TEMPLATE_PLACEHOLDER_RE, (match, name: string) => {
+      const value = placeholderValue(vars, name)
+      return value || match
+    })
+    .trim()
 }
 
 /**
@@ -374,12 +423,11 @@ function buildGreenwaveTemplateContext({
 function inspectUnresolvedTemplate(
   template: string | undefined,
   vars: Record<string, string>,
-): UnresolvedGreenwaveTemplate | null {
+): string | null {
   const cleanedTemplate = sanitizeGatingIdentifier(template)
   if (!cleanedTemplate) return null
-  const missingPlaceholders = findUnresolvedTemplatePlaceholders(cleanedTemplate, vars)
-  if (missingPlaceholders.length === 0) return null
-  return { template: cleanedTemplate, missingPlaceholders }
+  if (findUnresolvedTemplatePlaceholders(cleanedTemplate, vars).length === 0) return null
+  return renderGreenwaveTemplateDraft(cleanedTemplate, vars)
 }
 
 /**

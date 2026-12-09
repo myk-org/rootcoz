@@ -70,6 +70,7 @@ export function GreenwaveButton({ jobId, childJobName, childBuildNumber, failure
             childJobName={childJobName}
             childBuildNumber={childBuildNumber}
             scrollable
+            onDone={() => setConfirmOpen(false)}
             footerActions={
               <Button variant="outline" onClick={() => setConfirmOpen(false)}>
                 Cancel

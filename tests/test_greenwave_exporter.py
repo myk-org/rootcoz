@@ -36,6 +36,7 @@ from rootcoz.exporters.greenwave_exporter import (
     _resolve_scope_identity,
     _sanitize_error,
     extract_greenwave_tag_vars,
+    find_literal_placeholders,
     normalize_waiverdb_api_base,
     render_greenwave_template,
     resolve_greenwave_defaults,
@@ -1599,6 +1600,104 @@ class TestGreenwaveExporterPush:
         assert calls == []
 
     @pytest.mark.parametrize(
+        ("field_name", "value", "expected_snippet"),
+        [
+            (
+                "subject_identifier",
+                "pkg-{tag}",
+                "Greenwave subject_identifier contains unresolved placeholder {tag}.",
+            ),
+            (
+                "product_version",
+                "pkg-v{ver}",
+                "Greenwave product_version contains unresolved placeholder {ver}.",
+            ),
+            (
+                "testcase",
+                "ci.{team}.gate",
+                "Greenwave testcase contains unresolved placeholder {team}.",
+            ),
+            (
+                "subject_identifier",
+                "hco-{tag}-v{ver}-{tag}",
+                "Greenwave subject_identifier contains unresolved placeholders {tag}, {ver}.",
+            ),
+            (
+                "subject_identifier",
+                "pkg-{TAG}",
+                "Greenwave subject_identifier contains unresolved placeholder {TAG}.",
+            ),
+            (
+                "product_version",
+                "pkg-v{VER}",
+                "Greenwave product_version contains unresolved placeholder {VER}.",
+            ),
+            (
+                "subject_identifier",
+                "hco-{TAG}-v{VER}-{TAG}-{tag}",
+                "Greenwave subject_identifier contains unresolved placeholders {TAG}, {VER}, {tag}.",
+            ),
+        ],
+    )
+    def test_push_unresolved_placeholder_fails_closed_with_prerequisite_error(
+        self, field_name: str, value: str, expected_snippet: str
+    ):
+        """Literal {placeholder} tokens fail closed before any WaiverDB call."""
+        settings = _make_settings()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            **{field_name: value},
+        )
+        with pytest.raises(ExporterPrerequisiteError) as exc_info:
+            GreenwaveExporter.validate_push_fields(ctx, settings=settings)
+        assert expected_snippet in str(exc_info.value)
+
+        exporter = GreenwaveExporter(settings)
+        with (
+            _mock_waiver_http() as calls,
+            pytest.raises(ExporterPrerequisiteError) as push_exc,
+        ):
+            _run_push(exporter, ctx)
+        assert expected_snippet in str(push_exc.value)
+        assert calls == []
+
+    def test_find_literal_placeholders_deduplicates_in_order(self):
+        """find_literal_placeholders returns deduplicated {Name}/{name} tokens in appearance order."""
+        assert find_literal_placeholders("pkg-{TAG}-v{ver}-{TAG}-{VER}-{0}") == [
+            "{TAG}",
+            "{ver}",
+            "{VER}",
+        ]
+        assert find_literal_placeholders("concrete-build-1.2.3") == []
+
+    def test_push_legitimate_values_without_placeholders_pass_validation(self):
+        """Concrete gating identifiers without {name} tokens pass validation and push."""
+        settings = _make_settings()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            subject_identifier="hco-bundle-registry-container-v4.19.48.rhel9-3",
+            product_version="cnv-4.19",
+            testcase="cnv-qe.product-build.tier-2.gating",
+        )
+        assert GreenwaveExporter.validate_push_fields(ctx, settings=settings) == (
+            "hco-bundle-registry-container-v4.19.48.rhel9-3",
+            "cnv-qe.product-build.tier-2.gating",
+            "cnv-4.19",
+            DEFAULT_COMMENT,
+        )
+        exporter = GreenwaveExporter(settings)
+        with _mock_waiver_http() as calls:
+            result = _run_push(exporter, ctx)
+        assert result.success is True
+        assert len(calls) == 1
+        assert (
+            calls[0][1]["subject_identifier"]
+            == "hco-bundle-registry-container-v4.19.48.rhel9-3"
+        )
+
+    @pytest.mark.parametrize(
         "classification",
         ["PRODUCT BUG", "CODE ISSUE", "INFRASTRUCTURE", "CUSTOM CLASS"],
     )
@@ -2532,6 +2631,47 @@ class TestGreenwaveExporterEndpoints:
                 )
             assert response.status_code == 422
             assert "GREENWAVE_SUBJECT_TYPE" in response.json()["detail"]
+            assert env.recorded_calls == []
+
+    @pytest.mark.parametrize(
+        ("field_name", "value", "token"),
+        [
+            ("subject_identifier", "pkg-{tag}", "{tag}"),
+            ("subject_identifier", "pkg-{TAG}", "{TAG}"),
+            ("product_version", "pkg-v{ver}", "{ver}"),
+            ("product_version", "pkg-v{VER}", "{VER}"),
+            ("testcase", "ci.{team}.gate", "{team}"),
+        ],
+    )
+    def test_push_endpoint_unresolved_placeholder_returns_422_without_waiverdb_call(
+        self, _init_db, temp_db_path, field_name: str, value: str, token: str
+    ):
+        """POST /push/greenwave rejects unresolved {placeholder} tokens with HTTP 422 and zero WaiverDB calls."""
+        from tests.conftest import admin_login, make_app_client
+
+        settings = _make_settings()
+        params = {
+            "subject_identifier": DEFAULT_SUBJECT,
+            "product_version": DEFAULT_PRODUCT_VERSION,
+            "testcase": DEFAULT_TESTCASE,
+            field_name: value,
+        }
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            with self._patch_live_greenwave_endpoint(
+                settings,
+                job_name="cnv-net-gating",
+                build_number="146",
+                job_metadata={"version": "4.23.0"},
+            ) as env:
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params=params,
+                )
+            assert response.status_code == 422
+            detail = response.json()["detail"]
+            assert field_name in detail
+            assert token in detail
             assert env.recorded_calls == []
 
     def test_push_greenwave_plumbs_and_normalizes_query_params(

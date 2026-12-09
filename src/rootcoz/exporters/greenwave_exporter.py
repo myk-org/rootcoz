@@ -78,6 +78,21 @@ _DEFAULT_TIMEOUT = 30.0
 _WAIVERDB_API_SUFFIX = "/api/v1.0"
 
 _GREENWAVE_TEMPLATE_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+_LITERAL_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_]*)\}")
+
+
+def find_literal_placeholders(value: str) -> list[str]:
+    """Return deduplicated literal ``{name}`` placeholders in appearance order."""
+    return list(
+        dict.fromkeys(
+            match.group(0) for match in _LITERAL_PLACEHOLDER_RE.finditer(value)
+        )
+    )
+
+
+def blank_if_placeholders(value: str) -> str:
+    """Return '' when ``value`` still contains literal ``{placeholder}`` tokens."""
+    return "" if value and find_literal_placeholders(value) else value
 
 
 @functools.lru_cache(maxsize=32)
@@ -518,7 +533,8 @@ class GreenwaveExporter(Exporter):
         Omitted (``None``) fields resolve via :func:`resolve_greenwave_defaults`.
         Explicitly supplied gating-identity fields (``subject_identifier``,
         ``testcase``, ``product_version``) are normalized directly without
-        falling back, so an explicit blank/invisible value still raises
+        falling back, so an explicit blank/invisible value or a literal
+        unresolved ``{placeholder}`` token still raises
         :class:`ExporterPrerequisiteError` (HTTP 422).
 
         ``waiver_comment`` is optional: omitted resolves from
@@ -576,6 +592,22 @@ class GreenwaveExporter(Exporter):
             and testcase is not None
             and product_version is not None
         )
+        for field_name, value in (
+            ("subject_identifier", subject_identifier),
+            ("testcase", testcase),
+            ("product_version", product_version),
+        ):
+            placeholders = find_literal_placeholders(value)
+            if placeholders:
+                if len(placeholders) == 1:
+                    raise ExporterPrerequisiteError(
+                        f"Greenwave {field_name} contains unresolved placeholder "
+                        f"{placeholders[0]}. Replace it with the actual value before pushing."
+                    )
+                raise ExporterPrerequisiteError(
+                    f"Greenwave {field_name} contains unresolved placeholders "
+                    f"{', '.join(placeholders)}. Replace them with the actual values before pushing."
+                )
         return subject_identifier, testcase, product_version, waiver_comment
 
     async def push(self, context: ExportContext) -> ExporterResult:

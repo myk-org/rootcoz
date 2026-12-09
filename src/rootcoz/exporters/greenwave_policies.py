@@ -32,7 +32,10 @@ from rootcoz.config import (
 )
 from rootcoz.exporters.base import ExporterPrerequisiteError
 from rootcoz.exporters.greenwave_auth import _scrub_exception_detail, _ssl_kwargs
-from rootcoz.exporters.greenwave_exporter import normalize_waiverdb_api_base
+from rootcoz.exporters.greenwave_exporter import (
+    blank_if_placeholders,
+    normalize_waiverdb_api_base,
+)
 from rootcoz.url_utils import has_whitespace_or_control
 from rootcoz.utils import (
     sanitize_gating_identifier,
@@ -874,8 +877,12 @@ async def suggest_greenwave_testcases(
     clean_subject_type = normalize_greenwave_subject_type(
         subject_type if subject_type is not None else settings.greenwave_subject_type
     )
-    clean_product_version = sanitize_gating_identifier(product_version) or ""
-    clean_subject_identifier = sanitize_gating_identifier(subject_identifier) or ""
+    clean_product_version = blank_if_placeholders(
+        sanitize_gating_identifier(product_version) or ""
+    )
+    clean_subject_identifier = blank_if_placeholders(
+        sanitize_gating_identifier(subject_identifier) or ""
+    )
     clean_job_name = strip_gating_text(job_name or "").strip()
     clean_team = strip_gating_text(team or "").strip()
     normalized_tier = _normalize_tier_value(tier)

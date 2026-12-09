@@ -26272,6 +26272,65 @@ class TestGreenwaveSsoModePush:
             assert missing_field in response.json()["detail"]
             mock_resolve.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        ("field_name", "value", "token"),
+        [
+            ("subject_identifier", "pkg-{tag}", "{tag}"),
+            ("product_version", "pkg-v{ver}", "{ver}"),
+            ("testcase", "ci.{team}.gate", "{team}"),
+        ],
+    )
+    def test_unresolved_placeholder_returns_422_before_resolving_sso(
+        self, temp_db_path: Path, field_name: str, value: str, token: str
+    ) -> None:
+        """Unresolved {placeholder} gating fields return HTTP 422 before SSO token exchange."""
+        from dataclasses import replace
+
+        params = {
+            "subject_identifier": "pkg-1.0-1.el10",
+            "testcase": "cnv-qe.product-build.tier-2.gating",
+            "product_version": "cnv-4.18",
+            "waiver_comment": "Known flake tracked in CNV-12345",
+            field_name: value,
+        }
+        ctx = replace(self._export_context(), **{field_name: value})
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch(
+                    "rootcoz.main._build_export_context",
+                    new_callable=AsyncMock,
+                    return_value=ctx,
+                ),
+                patch(
+                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
+                    new_callable=AsyncMock,
+                ) as mock_resolve,
+                patch("rootcoz.main._create_exporter") as mock_create,
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params=params,
+                )
+
+            assert response.status_code == 422, response.text
+            detail = response.json()["detail"]
+            assert field_name in detail
+            assert token in detail
+            mock_resolve.assert_not_awaited()
+            mock_create.assert_not_called()
+
     def test_empty_subject_type_returns_422_before_resolving_sso(
         self, temp_db_path: Path
     ) -> None:

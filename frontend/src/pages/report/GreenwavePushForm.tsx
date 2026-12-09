@@ -5,15 +5,18 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { api, extractApiDetail } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
+import { useSubmitGuard } from '@/lib/useSubmitGuard'
 import {
   composeGreenwaveCommentPreview,
+  findLiteralPlaceholders,
+  placeholdersNeedBuildTag,
   resolveGreenwaveDefaults,
   resolveGreenwaveUnresolvedTemplates,
   type GreenwaveDefaults,
-  type UnresolvedGreenwaveTemplate,
 } from '@/lib/greenwaveDefaults'
 import { useReportState } from './reportState'
-import { useExporterPush } from './useExporterPush'
+import { pushFullySucceeded, useExporterPush } from './useExporterPush'
+import { greenwavePushState } from './greenwavePushState'
 import { GreenwavePushResultView } from './GreenwavePushResultView'
 import type {
   ExporterPushResult,
@@ -28,16 +31,22 @@ interface GreenwavePushFormProps {
   childBuildNumber?: number
   /** Called after a push roundtrip; receives the result (null when the request failed). */
   onPushed?: (result: ExporterPushResult | null) => void
+  /** Called when the user dismisses the confirmation view after a successful push. */
+  onDone?: () => void
   /** Secondary actions rendered beside the Push button in the pinned footer (e.g. Cancel). */
   footerActions?: ReactNode
   /** When true, splits into a scrollable body and a pinned bottom footer (for dialogs). */
   scrollable?: boolean
 }
 
-function formatMissingFields(fields: string[]): string {
-  if (fields.length <= 1) return fields[0] ?? ''
-  if (fields.length === 2) return `${fields[0]} and ${fields[1]}`
-  return `${fields.slice(0, -1).join(', ')}, and ${fields[fields.length - 1]}`
+function listSeparator(index: number, total: number): string {
+  if (index === 0) return ''
+  if (total === 2) return ' and '
+  return index === total - 1 ? ', and ' : ', '
+}
+
+function joinList(items: readonly string[]): string {
+  return items.map((item, idx) => `${listSeparator(idx, items.length)}${item}`).join('')
 }
 
 const SUGGESTION_BADGE_BASE =
@@ -123,32 +132,28 @@ function getRecommendationBanner(
   }
 }
 
-const BUILTIN_METADATA_VARS = new Set(['job_name', 'build_number', 'team', 'tier', 'version'])
-
-function UnresolvedTemplateHint({
+function PlaceholderHint({
   id,
-  info,
+  placeholders,
 }: {
   id: string
-  info: UnresolvedGreenwaveTemplate
+  placeholders: readonly string[]
 }) {
-  const needsTag = info.missingPlaceholders.some((name) => !BUILTIN_METADATA_VARS.has(name))
-  const action = needsTag ? 'add a build tag or enter a value.' : 'enter a value.'
+  const needsTag = placeholdersNeedBuildTag(placeholders)
+  const target = placeholders.length === 1 ? 'the actual value' : 'actual values'
+  const suffix = needsTag
+    ? ` with ${target} — or add a build tag to this job.`
+    : ` with ${target}.`
   return (
     <p id={id} className="text-xs text-text-tertiary break-words">
-      Template <code className="font-mono break-all">{info.template}</code> needs{' '}
-      {info.missingPlaceholders.map((name, idx) => (
+      Replace{' '}
+      {placeholders.map((name, idx) => (
         <Fragment key={name}>
-          {idx > 0 &&
-            (info.missingPlaceholders.length === 2
-              ? ' and '
-              : idx === info.missingPlaceholders.length - 1
-                ? ', and '
-                : ', ')}
+          {listSeparator(idx, placeholders.length)}
           <code className="font-mono">{`{${name}}`}</code>
         </Fragment>
-      ))}{' '}
-      — {action}
+      ))}
+      {suffix}
     </p>
   )
 }
@@ -159,7 +164,7 @@ interface GreenwaveRequiredFieldProps {
   value: string
   placeholder: string
   onChange: (value: string) => void
-  unresolvedTemplate: UnresolvedGreenwaveTemplate | null
+  placeholders: readonly string[]
   children?: ReactNode
 }
 
@@ -169,10 +174,11 @@ function GreenwaveRequiredField({
   value,
   placeholder,
   onChange,
-  unresolvedTemplate,
+  placeholders,
   children,
 }: GreenwaveRequiredFieldProps) {
   const hintId = `${id}-hint`
+  const hasPlaceholders = placeholders.length > 0
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
@@ -183,9 +189,9 @@ function GreenwaveRequiredField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        aria-describedby={unresolvedTemplate ? hintId : undefined}
+        aria-describedby={hasPlaceholders ? hintId : undefined}
       />
-      {unresolvedTemplate && <UnresolvedTemplateHint id={hintId} info={unresolvedTemplate} />}
+      {hasPlaceholders && <PlaceholderHint id={hintId} placeholders={placeholders} />}
       {children}
     </div>
   )
@@ -203,6 +209,7 @@ export function GreenwavePushForm({
   childJobName,
   childBuildNumber,
   onPushed,
+  onDone,
   footerActions,
   scrollable = false,
 }: GreenwavePushFormProps) {
@@ -244,16 +251,26 @@ export function GreenwavePushForm({
   )
 
   const { push, pushing, result, error } = useExporterPush({ jobId, plugin: 'greenwave', childJobName, childBuildNumber })
+  const guardSubmit = useSubmitGuard()
   // Only store user-edited fields (including intentionally cleared ''); untouched
-  // fields read directly from resolvedDefaults so late-arriving context updates
-  // populate them without ever overwriting user input.
+  // fields read directly from resolvedDefaults (or an editable unresolved template
+  // draft) so late-arriving context updates populate them without overwriting user input.
   const [edits, setEdits] = useState<Partial<GreenwaveDefaults>>({})
-  const subjectIdentifier = edits.subjectIdentifier ?? resolvedDefaults.subjectIdentifier
-  const productVersion = edits.productVersion ?? resolvedDefaults.productVersion
+  const defaultSubject =
+    resolvedDefaults.subjectIdentifier || unresolvedTemplates.subjectIdentifier || ''
+  const defaultProductVersion =
+    resolvedDefaults.productVersion || unresolvedTemplates.productVersion || ''
+  const subjectIdentifier = edits.subjectIdentifier ?? defaultSubject
+  const productVersion = edits.productVersion ?? defaultProductVersion
   const comment = edits.waiverComment ?? resolvedDefaults.waiverComment
 
   const trimmedSubject = subjectIdentifier.trim()
   const trimmedProductVersion = productVersion.trim()
+  const subjectPlaceholders = findLiteralPlaceholders(trimmedSubject)
+  const productVersionPlaceholders = findLiteralPlaceholders(trimmedProductVersion)
+  const suggestionsSubject = subjectPlaceholders.length > 0 ? '' : trimmedSubject
+  const suggestionsProductVersion =
+    productVersionPlaceholders.length > 0 ? '' : trimmedProductVersion
 
   const policyConfigured = Boolean(capabilities?.greenwave_policy_configured)
   const suggestionsUrl = useMemo(() => {
@@ -263,11 +280,11 @@ export function GreenwavePushForm({
     if (childBuildNumber != null && childBuildNumber > 0) {
       params.set('child_build_number', String(childBuildNumber))
     }
-    if (trimmedSubject || edits.subjectIdentifier !== undefined) {
-      params.set('subject_identifier', trimmedSubject)
+    if (suggestionsSubject || edits.subjectIdentifier !== undefined) {
+      params.set('subject_identifier', suggestionsSubject)
     }
-    if (trimmedProductVersion || edits.productVersion !== undefined) {
-      params.set('product_version', trimmedProductVersion)
+    if (suggestionsProductVersion || edits.productVersion !== undefined) {
+      params.set('product_version', suggestionsProductVersion)
     }
     const qs = params.toString()
     return `/api/results/${encodeURIComponent(jobId)}/greenwave-suggestions${qs ? `?${qs}` : ''}`
@@ -276,8 +293,8 @@ export function GreenwavePushForm({
     jobId,
     childJobName,
     childBuildNumber,
-    trimmedSubject,
-    trimmedProductVersion,
+    suggestionsSubject,
+    suggestionsProductVersion,
     edits.subjectIdentifier,
     edits.productVersion,
   ])
@@ -372,7 +389,7 @@ export function GreenwavePushForm({
     ? (activeSuggestions?.recommended_testcase?.trim() ?? '')
     : ''
   const defaultTestcase = hasExplicitTestcaseTemplate
-    ? resolvedDefaults.testcase
+    ? resolvedDefaults.testcase || unresolvedTemplates.testcase || ''
     : autoSuggestedTestcase
       ? autoSuggestedTestcase
       : policyConfigured &&
@@ -421,19 +438,7 @@ export function GreenwavePushForm({
   }
 
   const trimmedTestcase = testcase.trim()
-
-  const subjectUnresolved =
-    edits.subjectIdentifier === undefined && !trimmedSubject
-      ? unresolvedTemplates.subjectIdentifier
-      : null
-  const testcaseUnresolved =
-    edits.testcase === undefined && !trimmedTestcase
-      ? unresolvedTemplates.testcase
-      : null
-  const productVersionUnresolved =
-    edits.productVersion === undefined && !trimmedProductVersion
-      ? unresolvedTemplates.productVersion
-      : null
+  const testcasePlaceholders = findLiteralPlaceholders(trimmedTestcase)
 
   const missingFields = [
     !trimmedSubject && 'subject identifier',
@@ -441,19 +446,61 @@ export function GreenwavePushForm({
     !trimmedProductVersion && 'product version',
   ].filter(Boolean) as string[]
 
-  const canPush = missingFields.length === 0
-  const disabledReason =
-    missingFields.length > 0 ? `Fill in ${formatMissingFields(missingFields)} to push.` : null
+  const placeholderFields = [
+    subjectPlaceholders.length > 0 && 'subject identifier',
+    testcasePlaceholders.length > 0 && 'testcase',
+    productVersionPlaceholders.length > 0 && 'product version',
+  ].filter(Boolean) as string[]
+
+  const canPush = missingFields.length === 0 && placeholderFields.length === 0
+  const disabledReason = (() => {
+    const reasons: string[] = []
+    if (missingFields.length > 0) {
+      reasons.push(`Fill in ${joinList(missingFields)}`)
+    }
+    if (placeholderFields.length > 0) {
+      reasons.push(`replace placeholders in ${joinList(placeholderFields)}`)
+    }
+    if (reasons.length === 0) return null
+    const combined = reasons.join(' and ')
+    return `${combined[0].toUpperCase()}${combined.slice(1)} to push.`
+  })()
 
   const handlePush = async () => {
     if (!canPush || pushing) return
-    const res = await push({
-      subject_identifier: subjectIdentifier,
-      testcase,
-      product_version: productVersion,
-      waiver_comment: comment,
+    await guardSubmit(async () => {
+      const res = await push({
+        subject_identifier: subjectIdentifier,
+        testcase,
+        product_version: productVersion,
+        waiver_comment: comment,
+      })
+      onPushed?.(res)
     })
-    onPushed?.(res)
+  }
+
+  const pushSucceeded =
+    pushFullySucceeded(result) && greenwavePushState(result, error)?.outcome === 'success'
+
+  if (pushSucceeded) {
+    return (
+      <div className={scrollable ? 'flex flex-col min-h-0 flex-1 gap-3' : 'space-y-4'}>
+        <div className={scrollable ? 'min-h-0 flex-1 overflow-y-auto pr-1' : undefined}>
+          <GreenwavePushResultView result={result} error={null} />
+        </div>
+        {onDone && (
+          <div
+            className={
+              scrollable
+                ? 'shrink-0 border-t border-border-default pt-3 flex justify-end'
+                : 'flex justify-end'
+            }
+          >
+            <Button onClick={onDone}>Done</Button>
+          </div>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -465,7 +512,7 @@ export function GreenwavePushForm({
           value={subjectIdentifier}
           placeholder="e.g. my-package-1.2.3-1.el9"
           onChange={(value) => setField('subjectIdentifier', value)}
-          unresolvedTemplate={subjectUnresolved}
+          placeholders={subjectPlaceholders}
         />
 
         <GreenwaveRequiredField
@@ -474,7 +521,7 @@ export function GreenwavePushForm({
           value={testcase}
           placeholder="e.g. ci.gating.e2e"
           onChange={(value) => setField('testcase', value)}
-          unresolvedTemplate={testcaseUnresolved}
+          placeholders={testcasePlaceholders}
         >
           {recommendationBanner && (
             <p className={recommendationBanner.className}>{recommendationBanner.text}</p>
@@ -587,7 +634,7 @@ export function GreenwavePushForm({
           value={productVersion}
           placeholder="e.g. product-1.0"
           onChange={(value) => setField('productVersion', value)}
-          unresolvedTemplate={productVersionUnresolved}
+          placeholders={productVersionPlaceholders}
         />
 
         <div className="space-y-1.5">

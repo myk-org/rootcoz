@@ -2851,6 +2851,73 @@ class TestSuggestGreenwaveTestcases:
         assert res["candidates"][1]["status"] == "policy"
         assert res["candidates"][1]["score"] > res["candidates"][0]["score"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("subject_identifier", "product_version", "expected_subject", "expected_pv"),
+        [
+            ("pkg-{tag}", "pkg-v{ver}", "", ""),
+            ("pkg-{TAG}", "pkg-v{VER}", "", ""),
+            (
+                "pkg-{tag}",
+                "hco-bundle-registry-container-v4.20.1",
+                "",
+                "hco-bundle-registry-container-v4.20.1",
+            ),
+            (
+                "hco-bundle-registry-container-v4.20.1-1",
+                "pkg-v{ver}",
+                "hco-bundle-registry-container-v4.20.1-1",
+                "",
+            ),
+        ],
+    )
+    async def test_placeholder_inputs_ignored_for_matching_and_decision_probe(
+        self,
+        subject_identifier: str,
+        product_version: str,
+        expected_subject: str,
+        expected_pv: str,
+    ):
+        """Literal {placeholder} inputs are treated as empty and never sent to POST /decision."""
+        decision_calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": SAMPLE_POLICIES})
+            decision_calls.append(str(request.url))
+            raise AssertionError(f"POST /decision must not be called: {request.url}")
+
+        settings = _make_settings(
+            greenwave_policy_url=POLICY_BASE,
+            greenwave_subject_type="product-build",
+        )
+        with _mock_async_http(handler):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="cnv-network-tier2",
+                product_version=product_version,
+                subject_identifier=subject_identifier,
+            )
+
+        assert decision_calls == []
+        assert res["decision_checked"] is False
+        assert res["subject_identifier"] == expected_subject
+        assert res["product_version"] == expected_pv
+        # When product_version had a placeholder, it wasn't used to filter out matching policies.
+        expected_testcases = (
+            {
+                "cnv-qe.product-build.tier-2.network-gating",
+                "cnv-qe.product-build.tier-1.storage-gating",
+            }
+            if expected_pv
+            else {
+                "cnv-qe.product-build.tier-2.network-gating",
+                "cnv-qe.product-build.tier-1.storage-gating",
+                "cnv-qe.product-build.tier-2.compute-gating",
+            }
+        )
+        assert {c["testcase"] for c in res["candidates"]} == expected_testcases
+
 
 def _create_viewer_and_login(client) -> None:
     """Create a viewer user as admin and switch the client session to that viewer."""
