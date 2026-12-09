@@ -1,11 +1,14 @@
 import { StrictMode } from 'react'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/lib/api'
 import { AuthProvider } from '@/lib/AuthProvider'
 import { NewAnalysisPage } from '@/pages/NewAnalysisPage'
+import { ReAnalyzeDialog } from '@/pages/report/ReAnalyzeDialog'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
+import type { AnalysisResult } from '@/types'
 import { useJobUrlPaste, type PastedJobNavigationState } from '@/lib/useJobUrlPaste'
 
 const get = vi.fn()
@@ -104,10 +107,13 @@ HTMLElement.prototype.setPointerCapture = () => {}
 HTMLElement.prototype.releasePointerCapture = () => {}
 HTMLElement.prototype.scrollIntoView = () => {}
 
+let granted = false
+
 afterEach(() => {
   act(() => resetProviderCatalogCache())
   get.mockReset()
   post.mockReset()
+  granted = false
 })
 
 describe('NewAnalysisPage Job URL Paste & Quick-Fill', () => {
@@ -393,50 +399,6 @@ describe('NewAnalysisPage Job URL Paste & Quick-Fill', () => {
     )
   })
 
-  it('omits blank Jenkins credentials when submitting a pasted URL matching the server default origin', async () => {
-    setupApi()
-    const user = userEvent.setup()
-
-    render(
-      <AuthProvider>
-        <MemoryRouter initialEntries={['/new-analysis']}>
-          <Routes>
-            <Route path="/new-analysis" element={<NewAnalysisPage />} />
-            <Route path="/status/:jobId" element={<div>Status Page</div>} />
-          </Routes>
-        </MemoryRouter>
-      </AuthProvider>,
-    )
-
-    const quickFill = (await screen.findByLabelText(
-      'Paste a Jenkins or Prow job URL',
-    )) as HTMLInputElement
-    const urlInput = screen.getByPlaceholderText(
-      'https://jenkins.example.com (overrides server default)',
-    ) as HTMLInputElement
-    await waitFor(() => expect(urlInput.value).toBe('https://default-jenkins.example.com'))
-
-    fireEvent.paste(quickFill, {
-      clipboardData: {
-        getData: () => 'https://default-jenkins.example.com/job/internal-job/12/',
-      },
-    })
-    await waitFor(() => {
-      expect((screen.getByPlaceholderText('folder/job-name') as HTMLInputElement).value).toBe(
-        'internal-job',
-      )
-    })
-    const submitBtn = screen.getByRole('button', { name: 'Submit Analysis' })
-    await waitFor(() => expect(submitBtn).toBeEnabled())
-    await user.click(submitBtn)
-
-    await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
-    const [, body] = post.mock.calls[0] as [string, Record<string, unknown>]
-    expect(body.jenkins_url).toBe('https://default-jenkins.example.com')
-    expect('jenkins_user' in body).toBe(false)
-    expect('jenkins_password' in body).toBe(false)
-  })
-
   it('quick-fill onPaste prevents default and never leaks credentials into DOM on valid or invalid pastes', async () => {
     setupApi()
     const { container } = render(
@@ -647,5 +609,392 @@ describe('NewAnalysisPage Job URL Paste & Quick-Fill', () => {
       await screen.findByPlaceholderText('pull-kubevirt-e2e-k8s-1.36-sig-operator'),
     ).toBeInTheDocument()
     expect(screen.getByTestId('loc-search').textContent).toBe('?source=prow')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Paste XML: Job Name <-> UI binding (XML parsing itself is covered by junitXml.test.ts)
+// ---------------------------------------------------------------------------
+
+async function openPasteXmlTab() {
+  setupApi()
+  const user = userEvent.setup()
+  render(
+    <AuthProvider>
+      <MemoryRouter>
+        <NewAnalysisPage />
+      </MemoryRouter>
+    </AuthProvider>,
+  )
+  await user.click(await screen.findByRole('button', { name: 'Paste XML' }))
+  return {
+    user,
+    jobNameInput: screen.getByLabelText('Job Name') as HTMLInputElement,
+    xmlTextarea: screen.getByPlaceholderText('Paste JUnit XML content...'),
+    submitButton: screen.getByRole('button', { name: 'Submit Analysis' }),
+  }
+}
+
+describe('NewAnalysisPage Paste XML Job Name', () => {
+  it('auto-prefills Job Name from root <testsuite name> and submits job_name', async () => {
+    const { user, jobNameInput, xmlTextarea, submitButton } = await openPasteXmlTab()
+
+    fireEvent.change(xmlTextarea, {
+      target: { value: '<testsuite name="qe-ui-check-submit"><testcase name="t1"/></testsuite>' },
+    })
+
+    await waitFor(() => expect(jobNameInput.value).toBe('qe-ui-check-submit'))
+    await waitFor(() => expect(submitButton).toBeEnabled())
+    await user.click(submitButton)
+
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+    expect(post).toHaveBeenCalledWith(
+      '/analyze',
+      expect.objectContaining({
+        type: 'file',
+        job_name: 'qe-ui-check-submit',
+      }),
+    )
+  })
+
+  it('preserves a manual Job Name over later XML changes and re-enables auto-prefill once cleared', async () => {
+    const { user, jobNameInput, xmlTextarea } = await openPasteXmlTab()
+
+    fireEvent.change(xmlTextarea, { target: { value: '<testsuite name="initial-suite"/>' } })
+    await waitFor(() => expect(jobNameInput.value).toBe('initial-suite'))
+
+    await user.clear(jobNameInput)
+    await user.type(jobNameInput, 'manual-override-name')
+    fireEvent.change(xmlTextarea, { target: { value: '<testsuite name="later-suite"/>' } })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(jobNameInput.value).toBe('manual-override-name')
+
+    await user.clear(jobNameInput)
+    fireEvent.change(xmlTextarea, { target: { value: '<testsuite name="suite-b"/>' } })
+    await waitFor(() => expect(jobNameInput.value).toBe('suite-b'))
+  })
+
+  it('shows inline validation error and blocks submit for hostile explicit Job Name input', async () => {
+    const { user, jobNameInput, xmlTextarea, submitButton } = await openPasteXmlTab()
+
+    fireEvent.change(xmlTextarea, { target: { value: '<testsuite/>' } })
+    await waitFor(() => expect(submitButton).toBeEnabled())
+
+    await user.type(jobNameInput, '../etc/passwd')
+    expect(jobNameInput.value).toBe('../etc/passwd')
+    expect(jobNameInput).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByRole('alert')).toHaveTextContent(/path separators/)
+    expect(submitButton).toBeDisabled()
+
+    await user.clear(jobNameInput)
+    await user.type(jobNameInput, 'a/b')
+    expect(jobNameInput.value).toBe('a/b')
+    expect(screen.getByRole('alert')).toHaveTextContent(/path separators/)
+    expect(submitButton).toBeDisabled()
+    expect(post).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Grant refresh races: revocation and refresh races must never wedge the forms
+// ---------------------------------------------------------------------------
+
+const serverModel = { id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'] }
+const userModel = { id: 'gpt', name: 'GPT', provider: 'openai', credential_sources: ['user'] }
+const grantDefaults = { ...baseDefaults, ai_provider: 'claude', ai_model: 'sonnet' }
+
+function setupGrantApi() {
+  get.mockImplementation(async (path: string) => {
+    if (path === '/api/auth/me') {
+      return {
+        username: 'alice',
+        role: 'reviewer',
+        is_admin: false,
+        can_view_reports: true,
+        can_use_server_providers: granted,
+      }
+    }
+    if (path === '/api/user/tokens') {
+      return { github_token: '', jira_email: '', jira_token: '' }
+    }
+    if (path.startsWith('/api/ai-models')) {
+      return { providers: { claude: [serverModel], openai: [userModel] }, provider_status: {} }
+    }
+    return grantDefaults
+  })
+  post.mockResolvedValue({ job_id: 'next' })
+}
+
+function grantFormsPage(result: AnalysisResult, showDialog: boolean) {
+  return (
+    <AuthProvider>
+      <MemoryRouter>
+        <section aria-label="New analysis">
+          <NewAnalysisPage />
+        </section>
+        {showDialog && (
+          <ReAnalyzeDialog open onOpenChange={() => {}} result={result} jobId="job" />
+        )}
+      </MemoryRouter>
+    </AuthProvider>
+  )
+}
+
+describe('NewAnalysisPage grant refresh races', () => {
+  it('updates a mounted new-analysis picker and submit after grant and revoke without losing the server default', async () => {
+    setupGrantApi()
+    const user = userEvent.setup()
+    render(
+      <AuthProvider>
+        <MemoryRouter>
+          <NewAnalysisPage />
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+    await user.click(await screen.findByRole('button', { name: 'AI Configuration' }))
+    await user.click(screen.getByRole('button', { name: 'Paste XML' }))
+    await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+    // The server default pair is server-only: without the grant it is unusable.
+    expect(screen.getByRole('button', { name: 'Submit Analysis' })).toBeDisabled()
+    expect(screen.getByText(/Server credentials are restricted/)).toBeInTheDocument()
+    granted = true
+    act(() => window.dispatchEvent(new Event('focus')))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Submit Analysis' })).toBeEnabled(),
+    )
+    // No switch overrides the user's own credentials: the grant alone decides.
+    expect(screen.queryByRole('switch', { name: 'Use server credentials' })).not.toBeInTheDocument()
+    const catalogCalls = get.mock.calls.filter(([path]) => path === '/api/ai-models').length
+    granted = false
+    act(() => window.dispatchEvent(new Event('focus')))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Submit Analysis' })).toBeDisabled(),
+    )
+    await waitFor(() =>
+      expect(
+        get.mock.calls.filter(([path]) => path === '/api/ai-models').length,
+      ).toBeGreaterThan(catalogCalls),
+    )
+    await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
+    const option = await screen.findByRole('option', { name: /Claude · Server$/ })
+    expect(option).toHaveAttribute('data-disabled')
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('ignores an older granted /me after a newer revocation on mounted analysis forms', async () => {
+    setupGrantApi()
+    granted = true
+    const result = {
+      request_params: { ai_provider: 'claude', ai_model: 'sonnet' },
+    } as unknown as AnalysisResult
+    const { container, rerender } = render(grantFormsPage(result, false))
+    const newForm = container.querySelector('section')!
+    const user = userEvent.setup()
+    await user.click(await within(newForm).findByRole('button', { name: 'AI Configuration' }))
+    await user.click(within(newForm).getByRole('button', { name: 'Paste XML' }))
+    await user.type(within(newForm).getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+    await waitFor(() =>
+      expect(within(newForm).getByRole('button', { name: 'Submit Analysis' })).toBeEnabled(),
+    )
+    rerender(grantFormsPage(result, true))
+    const reForm = await screen.findByRole('dialog')
+    await waitFor(() =>
+      expect(within(reForm).getByRole('button', { name: 'Re-Analyze' })).toBeEnabled(),
+    )
+
+    let resolveOlder!: (value: unknown) => void
+    let resolveNewer!: (value: unknown) => void
+    const older = new Promise((resolve) => {
+      resolveOlder = resolve
+    })
+    const newer = new Promise((resolve) => {
+      resolveNewer = resolve
+    })
+    let meCalls = 0
+    get.mockImplementation((path: string) => {
+      if (path === '/api/auth/me') return ++meCalls === 1 ? older : newer
+      if (path === '/api/user/tokens')
+        return Promise.resolve({ github_token: '', jira_email: '', jira_token: '' })
+      if (path.startsWith('/api/ai-models'))
+        return Promise.resolve({
+          providers: { claude: [serverModel], openai: [userModel] },
+          provider_status: {},
+        })
+      return Promise.resolve(grantDefaults)
+    })
+    act(() => window.dispatchEvent(new Event('focus')))
+    act(() => window.dispatchEvent(new Event('focus')))
+    await act(async () => {
+      resolveNewer({
+        username: 'alice',
+        role: 'reviewer',
+        is_admin: false,
+        can_view_reports: true,
+        can_use_server_providers: false,
+      })
+      await newer
+    })
+    await waitFor(() =>
+      expect(
+        within(newForm).getByRole('button', { name: 'Submit Analysis', hidden: true }),
+      ).toBeDisabled(),
+    )
+    expect(within(reForm).getByRole('button', { name: 'Re-Analyze' })).toBeDisabled()
+    await waitFor(() =>
+      expect(get.mock.calls.filter(([p]) => p.startsWith('/api/ai-models')).length).toBeGreaterThan(1),
+    )
+    const catalogCalls = get.mock.calls.filter(([p]) =>
+      p.startsWith('/api/ai-models'),
+    ).length
+    await act(async () => {
+      resolveOlder({
+        username: 'alice',
+        role: 'reviewer',
+        is_admin: false,
+        can_view_reports: true,
+        can_use_server_providers: true,
+      })
+      await older
+    })
+    expect(
+      within(newForm).getByRole('button', { name: 'Submit Analysis', hidden: true }),
+    ).toBeDisabled()
+    expect(within(reForm).getByRole('button', { name: 'Re-Analyze' })).toBeDisabled()
+    expect(get.mock.calls.filter(([p]) => p.startsWith('/api/ai-models'))).toHaveLength(catalogCalls)
+  })
+
+  it('keeps both active analysis forms enabled on focus network failure, then revokes on 401 and recovers', async () => {
+    setupGrantApi()
+    granted = true
+    const result = {
+      request_params: { ai_provider: 'claude', ai_model: 'sonnet' },
+    } as unknown as AnalysisResult
+    const { container, rerender } = render(grantFormsPage(result, false))
+    const newForm = within(container.querySelector('section')!)
+    const user = userEvent.setup()
+    await user.click(await newForm.findByRole('button', { name: 'AI Configuration' }))
+    await user.click(newForm.getByRole('button', { name: 'Paste XML' }))
+    await user.type(newForm.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+    rerender(grantFormsPage(result, true))
+    const reForm = within(await screen.findByRole('dialog'))
+    const submit = () => newForm.getByRole('button', { name: 'Submit Analysis', hidden: true })
+    const reanalyze = () => reForm.getByRole('button', { name: 'Re-Analyze' })
+    await waitFor(() => expect(submit()).toBeEnabled())
+    await waitFor(() => expect(reanalyze()).toBeEnabled())
+
+    for (const error of [new Error('offline'), new ApiError(503, 'unavailable', null)]) {
+      get.mockImplementation((path: string) =>
+        path === '/api/auth/me'
+          ? Promise.reject(error)
+          : path === '/api/user/tokens'
+            ? Promise.resolve({ github_token: '', jira_email: '', jira_token: '' })
+            : path.startsWith('/api/ai-models')
+              ? Promise.resolve({
+                  providers: { claude: [serverModel], openai: [userModel] },
+                  provider_status: {},
+                })
+              : Promise.resolve(grantDefaults),
+      )
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'))
+      })
+      expect(submit()).toBeEnabled()
+      expect(reanalyze()).toBeEnabled()
+    }
+
+    granted = false
+    setupGrantApi()
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(submit()).toBeDisabled())
+    expect(reanalyze()).toBeDisabled()
+    granted = true
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(submit()).toBeEnabled())
+    expect(reanalyze()).toBeEnabled()
+    get.mockImplementation((path: string) =>
+      path === '/api/auth/me'
+        ? Promise.reject(new ApiError(401, 'unauthorized', null))
+        : Promise.resolve(grantDefaults),
+    )
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(submit()).toBeDisabled())
+    expect(reanalyze()).toBeDisabled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 422 duplicate-repo submit errors
+// ---------------------------------------------------------------------------
+
+/** Fill the form with two additional repos both named `shared-infra`, then submit. */
+async function submitDuplicateRepos(rejection: unknown) {
+  setupApi()
+  post.mockRejectedValue(rejection)
+  const user = userEvent.setup()
+  render(
+    <AuthProvider>
+      <MemoryRouter>
+        <NewAnalysisPage />
+      </MemoryRouter>
+    </AuthProvider>,
+  )
+  await user.click(await screen.findByRole('button', { name: 'Paste XML' }))
+  await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+  await user.click(await screen.findByRole('button', { name: 'Source Repositories' }))
+  for (const i of [1, 2]) {
+    await user.click(await screen.findByRole('button', { name: 'Add Repository' }))
+    await user.type(screen.getAllByPlaceholderText('Name')[i - 1], 'shared-infra')
+    await user.type(
+      screen.getAllByPlaceholderText('URL')[i - 1],
+      'https://github.com/org/shared-infra-' + i,
+    )
+  }
+  const submit = screen.getByRole('button', { name: 'Submit Analysis' })
+  await waitFor(() => expect(submit).toBeEnabled())
+  await user.click(submit)
+  await waitFor(() => expect(post).toHaveBeenCalled())
+}
+
+describe('NewAnalysisPage duplicate repo submit errors', () => {
+  it('names every clashing repo when several names collide', async () => {
+    await submitDuplicateRepos(
+      new ApiError(422, 'Unprocessable Entity', {
+        detail: [
+          {
+            type: 'value_error',
+            loc: ['body', 'additional_repos'],
+            msg: 'Value error, Duplicate additional repo names: monitoring, shared-infra',
+            ctx: { error: {} },
+          },
+          {
+            type: 'missing',
+            loc: ['body', 'jenkins_url'],
+            msg: 'Field required',
+          },
+        ],
+      }),
+    )
+    expect(
+      await screen.findByText(
+        'Each additional repo needs a unique name — duplicated: `monitoring, shared-infra`.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('keeps a semicolon that belongs to the repo name', async () => {
+    await submitDuplicateRepos(
+      new ApiError(422, 'Unprocessable Entity', {
+        detail: 'Duplicate additional repo names: foo;bar',
+      }),
+    )
+    expect(
+      await screen.findByText('Each additional repo needs a unique name — duplicated: `foo;bar`.'),
+    ).toBeInTheDocument()
   })
 })

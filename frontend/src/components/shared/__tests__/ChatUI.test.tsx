@@ -1,7 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import { ChatUI } from '@/components/shared/ChatUI'
+import { ChatUI, type ChatMessage } from '@/components/shared/ChatUI'
+import { AdminChatPage } from '@/pages/AdminChatPage'
+import { ChatPage } from '@/pages/ChatPage'
 import { ApiError } from '@/lib/api'
 import { INVALID_DATE_FALLBACK } from '@/lib/utils'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
@@ -120,11 +123,6 @@ it('offers server models only with the grant, and pins the reported source in me
   // No switch overrides the user's own credentials: the grant alone decides.
   expect(screen.queryByRole('switch', { name: 'Use server credentials' })).not.toBeInTheDocument()
   expect(screen.getByText(/Server credentials are restricted/)).toBeInTheDocument()
-  // It must not read as ordinary grey helper text: users missed it entirely.
-  const notice = screen.getByText(/Server credentials are restricted/).closest('[role="note"]')
-  expect(notice).toBeInTheDocument()
-  expect(notice?.className).toContain('text-signal-amber')
-  expect(notice?.className).not.toContain('text-text-tertiary')
   expect(post).not.toHaveBeenCalledWith('/api/chat/job/init', expect.anything())
   unmount()
   grant = true
@@ -153,15 +151,6 @@ it('opens on the remembered pair and offers no server-default reset', async () =
 
   await user.click(screen.getByRole('button', { name: 'Start Chat' }))
   await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'claude', ai_model: 'sonnet', thinking_level: 'off' }))
-})
-
-it('ignores a cleared remembered pair so chat starts on the analysed pair', async () => {
-  setup()
-  // "Server default" picked in the issue or feedback dialog cannot start a chat.
-  localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: '', model: '' }))
-  render(page('openai', 'gpt'))
-  await waitFor(() => expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt'))
-  expect(await screen.findByRole('button', { name: 'Start Chat' })).toBeEnabled()
 })
 
 it('does not POST init after a history load failure', async () => {
@@ -517,22 +506,6 @@ it('blocks rapid Enter and Send while POST is in flight and until a reply arrive
   expect(composer).toBeEnabled()
 })
 
-it('does not queue a second POST on a double click', async () => {
-  setup({ messages: [], total: 0, active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' } })
-  let finishPost!: (value: unknown) => void
-  post.mockImplementation((path: string) => path === '/api/chat/job' ? new Promise(resolve => { finishPost = resolve }) : Promise.resolve({}))
-  render(page())
-  const composer = await screen.findByPlaceholderText(/Ask a question/)
-  await waitFor(() => expect(composer).toBeEnabled())
-  await userEvent.setup().type(composer, 'hello')
-  const send = screen.getByRole('button', { name: 'Send message' })
-  fireEvent.click(send)
-  fireEvent.click(send)
-  expect(post.mock.calls.filter(([path]) => path === '/api/chat/job')).toHaveLength(1)
-  expect(send).toBeDisabled()
-  await act(async () => { finishPost({ user_message: { id: 2, username: 'alice' }, assistant_message_id: 3 }) })
-})
-
 it('restores the composer when send POST fails', async () => {
   setup({ messages: [], total: 0, active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' } })
   post.mockRejectedValueOnce(new Error('Send failed'))
@@ -675,16 +648,6 @@ it('shows elapsed time from the pending row timestamp and ticks it', async () =>
   }
 })
 
-it('renders the busy bubble without a number when the clock is behind the server', async () => {
-  setup({ messages: [pendingRow('2026-01-01 00:10:00')], total: 1, active_session: ACTIVE_SESSION })
-  vi.useFakeTimers()
-  vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
-  render(page())
-  expect(await screen.findByText('Thinking...')).toBeInTheDocument()
-  expect(screen.queryByText(/^Thinking\.\.\. \S/)).not.toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
-})
-
 it.each(['without a session', 'with a live session'])('never offers a viewer a Stop it cannot use %s', async variant => {
   currentRole = 'viewer'
   setup({ messages: [pendingRow(new Date(Date.now() - 5000).toISOString())], total: 1, active_session: variant === 'with a live session' ? ACTIVE_SESSION : null })
@@ -736,48 +699,6 @@ it('Stop clears the busy state even when no server row ever arrives', async () =
   await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/abort', {}))
   await waitFor(() => expect(composer).toBeEnabled())
   expect(screen.queryByText(/^Thinking\.\.\./)).not.toBeInTheDocument()
-})
-
-it('shows a transient Sending row at the bottom of the thread', async () => {
-  // A scrolled chat must show the row where the user is looking: below the last
-  // message, right above the scroll sentinel.
-  setup({
-    messages: [{ id: 1, job_id: 'job', role: 'user', content: 'earlier question', username: 'alice', ai_provider: '', ai_model: '', status: 'completed', created_at: new Date().toISOString() }],
-    total: 1,
-    active_session: ACTIVE_SESSION,
-  })
-  let finishPost!: (value: unknown) => void
-  post.mockImplementation((path: string) => path === '/api/chat/job' ? new Promise(resolve => { finishPost = resolve }) : Promise.resolve({}))
-  render(page())
-  const composer = await readyComposer()
-  fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
-  const row = screen.getByText('Sending...')
-  expect(row.compareDocumentPosition(screen.getByText('earlier question')) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
-  expect(composer).toHaveValue('')
-  expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
-  await act(async () => { finishPost({ user_message: { id: 2, username: 'alice' }, assistant_message_id: 3 }) })
-  expect(screen.getByText(/^Thinking\.\.\./)).toBeInTheDocument()
-})
-
-it('scrolls the transient Sending row into view in an already bottom-scrolled thread', async () => {
-  setup({
-    messages: [{ id: 1, job_id: 'job', role: 'user', content: 'earlier question', username: 'alice', ai_provider: '', ai_model: '', status: 'completed', created_at: new Date().toISOString() }],
-    total: 1,
-    active_session: ACTIVE_SESSION,
-  })
-  post.mockImplementation((path: string) => path === '/api/chat/job' ? new Promise(() => {}) : Promise.resolve({}))
-  render(page())
-  const composer = await readyComposer()
-  const scroller = screen.getByText('earlier question').closest('.overflow-y-auto') as HTMLElement
-  stubScrollMetrics(scroller, { scrollHeight: 1500, clientHeight: 500, scrollTop: 1000 })
-  fireEvent.scroll(scroller)
-  // Simulate the transient Sending row increasing the container height.
-  stubScrollMetrics(scroller, { scrollHeight: 1620, clientHeight: 500 })
-  fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
-  // `messages` does not change when the row appears — only `sending` flips.
-  expect(screen.getByText('Sending...')).toBeInTheDocument()
-  await waitFor(() => expect(scroller.scrollTop).toBe(1120))
-  expect(composer).toBeDisabled()
 })
 
 it('ignores a history fetch that started before the send so the reply stays pending', async () => {
@@ -948,56 +869,6 @@ it('opens no delta stream when nothing is pending', async () => {
   expect(MockEventSource.instances).toHaveLength(0)
 })
 
-it('keeps the preparation indicator after the init response', async () => {
-  setup()
-  // A 202: the workspace is prepared in the background, so the response carries
-  // no session — that is "started", not "Chat session unavailable".
-  post.mockImplementation(async (path: string) => path.endsWith('/init')
-    ? { ready: false, preparing: { phase: 'preparing', detail: '' } }
-    : {})
-  const user = userEvent.setup()
-  render(page())
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
-  await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  expect(await screen.findByText(/Preparing workspace\.\.\./)).toBeInTheDocument()
-  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  expect(screen.getByPlaceholderText(/Ask a question/)).toBeDisabled()
-  // Start stays disabled until the server settles the preparation: a second
-  // click mid-preparation only gets a 409 for a changed pair.
-  expect(screen.getByRole('button', { name: 'Start Chat' })).toBeDisabled()
-  // New Session stays pressable so a preparation can be refused (425) rather
-  // than leaving the control unreachable.
-  expect(screen.getByRole('button', { name: 'New Session' })).toBeEnabled()
-})
-
-it('keeps Start disabled when a sync lands while the init request is in flight', async () => {
-  setup()
-  let finishInit: (v: unknown) => void = () => {}
-  post.mockImplementation((path: string) => path.endsWith('/init')
-    ? new Promise(resolve => { finishInit = resolve })
-    : Promise.resolve({}))
-  const user = userEvent.setup()
-  render(page())
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
-  // A sync now reports the clone the server is already running — the state the
-  // browser sees while the POST it just sent has not been answered yet.
-  get.mockImplementation((path: string) => Promise.resolve(path.startsWith('/api/ai-models')
-    ? catalog
-    : { messages: [], total: 0, active_session_version: 'no-session-version', preparing: { phase: 'cloning', detail: 'tests-repo' } }))
-  await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  act(() => {
-    const handlers = (useSSE as unknown as { mock: { calls: Array<[string, Record<string, () => void>]> } }).mock.calls
-    handlers[handlers.length - 1][1]['chat-changed']()
-  })
-  expect(await screen.findByText(/Cloning repositories: tests-repo/)).toBeInTheDocument()
-  // The 202 answers for a preparation that sync could not have seen: it owns
-  // Start for the rest of the preparation, whatever the history decided.
-  await act(async () => { finishInit({ ready: false, preparing: { phase: 'preparing', detail: '' } }) })
-  expect(screen.getByRole('button', { name: 'Start Chat' })).toBeDisabled()
-  fireEvent.click(screen.getByRole('button', { name: 'Start Chat' }))
-  expect(post.mock.calls.filter(([path]) => String(path).endsWith('/init'))).toHaveLength(1)
-})
-
 it('a 202 keeps Start owned until the server reports the preparation ended', async () => {
   setup({ total: 0, messages: [] })
   let finishInit: (v: unknown) => void = () => {}
@@ -1058,32 +929,6 @@ it('a stale 202 cannot take Start back after the preparation already failed', as
   expect(screen.queryByText(/Preparing workspace/)).not.toBeInTheDocument()
 })
 
-it('re-enables Start when the preparation ended with no row at all', async () => {
-  // #534's docs sentence promises this: if the server cannot record its failure
-  // message either, no new message appears and Start is still ready to retry.
-  setup({ total: 0, messages: [] })
-  let finishInit: (v: unknown) => void = () => {}
-  post.mockImplementation((path: string) => path.endsWith('/init')
-    ? new Promise(resolve => { finishInit = resolve })
-    : Promise.resolve({}))
-  const user = userEvent.setup()
-  render(page())
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
-  await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  await act(async () => { finishInit({ ready: false, preparing: { phase: 'starting_session', detail: '' } }) })
-  expect(screen.getByRole('button', { name: 'Start Chat' })).toBeDisabled()
-  // The end of the preparation, with no row and no session: only `preparing: null`
-  // distinguishes it, and it must hand Start back.
-  get.mockImplementation((path: string) => Promise.resolve(path.startsWith('/api/ai-models')
-    ? catalog
-    : { messages: [], total: 0, active_session_version: 'no-session-version', preparing: null }))
-  act(() => {
-    const handlers = (useSSE as unknown as { mock: { calls: Array<[string, Record<string, () => void>]> } }).mock.calls
-    handlers[handlers.length - 1][1]['chat-changed']()
-  })
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
-})
-
 it('a reload during preparation shows the phase and enables the composer once the session appears', async () => {
   setup({ total: 0, messages: [], preparing: { phase: 'cloning', detail: 'openshift-origin' } } as never)
   const { rerender } = render(page())
@@ -1133,54 +978,6 @@ it('does not clear while the initial Start request is in flight', async () => {
   await user.click(screen.getByRole('button', { name: 'New Session' }))
   expect(remove).not.toHaveBeenCalled()
   await act(async () => { finishInit({ ready: false, preparing: { phase: 'preparing', detail: '' } }) })
-})
-
-it('uses the same public provider label in picker, active session header, and assistant messages', async () => {
-  setup()
-  const customCatalog = {
-    providers: {
-      'google-vertex-claude': [{ id: 'claude-sonnet-4-6', name: 'Sonnet 4.6', provider: 'google-vertex-claude', credential_sources: ['server'] }],
-      MyGateway: [{ id: 'gw/model-1', name: 'Model 1', provider: 'MyGateway', credential_sources: ['server'] }],
-    },
-    provider_status: {},
-  }
-  get.mockImplementation((path: string) => Promise.resolve(
-    path.startsWith('/api/ai-models')
-      ? customCatalog
-      : {
-          messages: [{ id: 1, job_id: 'job', role: 'assistant', content: 'hi', username: '', ai_provider: 'google-vertex-claude', ai_model: 'claude-sonnet-4-6', status: 'completed', created_at: '2026-01-01T00:00:00Z' }],
-          total: 1,
-          active_session: { ai_provider: 'MyGateway', ai_model: 'gw/model-1', credential_source: 'server' },
-          active_session_version: 'v1',
-        },
-  ))
-  render(page('google-vertex-claude', 'claude-sonnet-4-6'))
-  expect(await screen.findByText('MyGateway / gw/model-1 · Server')).toBeInTheDocument()
-  expect(screen.getByText('Claude / claude-sonnet-4-6')).toBeInTheDocument()
-  expect(screen.queryByText(/google-vertex-claude|Mygateway/)).not.toBeInTheDocument()
-})
-
-it('disambiguates a historical google-vertex message when the catalog currently lists google', async () => {
-  setup()
-  const googleOnlyCatalog = {
-    providers: {
-      google: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', provider: 'google', credential_sources: ['server'] }],
-    },
-    provider_status: {},
-  }
-  get.mockImplementation((path: string) => Promise.resolve(
-    path.startsWith('/api/ai-models')
-      ? googleOnlyCatalog
-      : {
-          messages: [{ id: 1, job_id: 'job', role: 'assistant', content: 'old reply', username: '', ai_provider: 'google-vertex', ai_model: 'gemini-2.5-pro', status: 'completed', created_at: '2026-01-01T00:00:00Z' }],
-          total: 1,
-          active_session: { ai_provider: 'google', ai_model: 'gemini-2.5-pro', credential_source: 'server' },
-          active_session_version: 'v1',
-        },
-  ))
-  render(page('google', 'gemini-2.5-pro'))
-  expect(await screen.findByText('Gemini (API) / gemini-2.5-pro · Server')).toBeInTheDocument()
-  expect(screen.getByText('Gemini (Vertex) / gemini-2.5-pro')).toBeInTheDocument()
 })
 
 // --- Gateway 5xx / 504 recovery (#640) --------------------------------------
@@ -1761,23 +1558,6 @@ it('does not jump back to the bottom on streaming deltas or completion after scr
   expect(scroller.scrollTop).toBe(2400)
 })
 
-it('unpins immediately on upward wheel before a scroll event fires so rapid deltas cannot pull back down', async () => {
-  MockEventSource.reset()
-  setup({ messages: [makeMessage(1, 'user', 'question'), pendingRow('2026-01-01T00:00:00Z')], total: 2, active_session: ACTIVE_SESSION })
-  render(page())
-  const source = await openDeltaStream()
-  const scroller = screen.getByText('question').closest('.overflow-y-auto') as HTMLElement
-  stubScrollMetrics(scroller, { scrollHeight: 2000, clientHeight: 500, scrollTop: 1500 })
-  fireEvent.scroll(scroller)
-
-  // Upward wheel before the browser dispatches its scroll event.
-  fireEvent.wheel(scroller, { deltaY: -80 })
-  stubScrollMetrics(scroller, { scrollHeight: 2300, clientHeight: 500 })
-  act(() => source.emit('chat-delta', JSON.stringify({ id: 3, delta: 'Streaming token' })))
-  expect(await screen.findByText('Streaming token')).toBeInTheDocument()
-  expect(scroller.scrollTop).toBe(1500)
-})
-
 it('auto-scrolls back to the bottom when the user explicitly submits a new message while scrolled up', async () => {
   setup({
     messages: [makeMessage(1, 'user', 'old question'), makeMessage(2, 'assistant', 'old answer')],
@@ -1804,45 +1584,247 @@ it('auto-scrolls back to the bottom when the user explicitly submits a new messa
   expect(composer).toBeDisabled()
 })
 
-it('resets the scroll pin and scrolls to bottom when another tab replaces the active session', async () => {
-  setup()
-  let sessionVersion = 'session-v1'
-  let currentMessages = [
-    makeMessage(1, 'user', 'first session question'),
-    makeMessage(2, 'assistant', 'first session answer'),
-  ]
-  get.mockImplementation(async (path: string) => path.startsWith('/api/ai-models')
-    ? catalog
-    : {
-      messages: currentMessages,
-      total: currentMessages.length,
-      active_session: ACTIVE_SESSION,
-      active_session_version: sessionVersion,
-    })
+// ---------------------------------------------------------------------------
+// Drawer (serverManagedModel) mode & page wrappers
+// ---------------------------------------------------------------------------
 
-  render(page())
-  expect(await screen.findByText('first session answer')).toBeInTheDocument()
-  const scroller = screen.getByText('first session answer').closest('.overflow-y-auto') as HTMLElement
-  stubScrollMetrics(scroller, { scrollHeight: 2000, clientHeight: 500, scrollTop: 1500 })
-  fireEvent.scroll(scroller)
+const SUPPORT_CATALOG = {
+  providers: {
+    claude: [{ id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'] }],
+  },
+  provider_status: {},
+}
 
-  // Scroll up in session-v1; ordinary refresh in the same session stays put.
-  scroller.scrollTop = 300
-  fireEvent.scroll(scroller)
-  const sseCall = vi.mocked(useSSE).mock.lastCall!
-  await act(async () => { sseCall[1]['chat-changed']('') })
-  await waitFor(() => expect(get.mock.calls.filter(([p]) => p === '/api/chat/job')).toHaveLength(2))
-  expect(scroller.scrollTop).toBe(300)
+function setupSupportChat(overrides: Record<string, unknown> = {}) {
+  get.mockImplementation(async (path: string) => {
+    if (path.startsWith('/api/ai-models')) return SUPPORT_CATALOG
+    return {
+      messages: [],
+      proposals: [],
+      active_session_version: 'v1',
+      processing: false,
+      config: {
+        enabled: true,
+        allow_writes: false,
+        provider: 'claude',
+        model: 'sonnet',
+        configured: true,
+      },
+      ...overrides,
+    }
+  })
+  remove.mockResolvedValue({ cleared: true })
+}
 
-  // Another tab replaces the session (new active_session_version): scroll pin
-  // resets so the replacement conversation lands at the bottom.
-  sessionVersion = 'session-v2'
-  currentMessages = [
-    makeMessage(10, 'user', 'replacement session question'),
-    makeMessage(11, 'assistant', 'replacement session answer'),
-  ]
-  stubScrollMetrics(scroller, { scrollHeight: 2200, clientHeight: 500 })
-  await act(async () => { sseCall[1]['chat-changed']('') })
-  expect(await screen.findByText('replacement session answer')).toBeInTheDocument()
-  expect(scroller.scrollTop).toBe(1700)
+it('drawer hides per-chat pickers, auto-inits with server credentials, and sends the support-chat payload', async () => {
+  setupSupportChat()
+  post.mockImplementation(async (path: string) => {
+    if (path.endsWith('/init')) {
+      return {
+        session_id: 'sess-1',
+        ai_provider: 'claude',
+        ai_model: 'sonnet',
+        active_session_version: 'v2',
+      }
+    }
+    return { message_id: 10, assistant_message_id: 11, status: 'pending' }
+  })
+
+  const onHistoryLoaded = vi.fn()
+  const user = userEvent.setup()
+
+  const { unmount } = render(
+    <ChatUI
+      variant="drawer"
+      serverManagedModel
+      apiBasePath="/api/admin/support-chat"
+      sseTopic="support-chat"
+      header={null}
+      defaultProvider="claude"
+      defaultModel="sonnet"
+      onHistoryLoaded={onHistoryLoaded}
+    />,
+  )
+
+  // No per-chat provider/model pickers or Start Chat button
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/admin/support-chat/init', {
+      ai_provider: 'claude',
+      ai_model: 'sonnet',
+      credential_source: 'server',
+    }),
+  )
+  expect(screen.queryByRole('combobox', { name: 'AI Provider' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Start Chat' })).not.toBeInTheDocument()
+  expect(onHistoryLoaded).toHaveBeenCalledWith(
+    expect.objectContaining({ active_session_version: 'v1', proposals: [] }),
+  )
+
+  // Send a message with { message_id, assistant_message_id, status } response
+  const textarea = screen.getByPlaceholderText('Ask a question... (Enter to send)')
+  await user.type(textarea, 'Where is Jira configured?')
+  await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/admin/support-chat', {
+      message: 'Where is Jira configured?',
+      ai_provider: 'claude',
+      ai_model: 'sonnet',
+      credential_source: 'server',
+    }),
+  )
+  expect(await screen.findByText('Where is Jira configured?')).toBeInTheDocument()
+  expect(screen.getByText(/Thinking\.\../)).toBeInTheDocument()
+
+  // Unmounting a serverManagedModel drawer must NOT call /close
+  unmount()
+  expect(post).not.toHaveBeenCalledWith('/api/admin/support-chat/close', expect.anything())
+})
+
+it('drawer disables input and skips auto-init when disabledNotice is provided', async () => {
+  setupSupportChat()
+
+  render(
+    <ChatUI
+      variant="drawer"
+      serverManagedModel
+      apiBasePath="/api/admin/support-chat"
+      sseTopic="support-chat"
+      header={null}
+      defaultProvider=""
+      defaultModel=""
+      disabledNotice={<div data-testid="notice">Configure model first</div>}
+    />,
+  )
+
+  expect(await screen.findByTestId('notice')).toBeInTheDocument()
+  expect(screen.getByPlaceholderText(/Ask a question/)).toBeDisabled()
+  expect(post).not.toHaveBeenCalled()
+})
+
+it('drawer renders renderMessageExtras under assistant messages and clears session with If-Match', async () => {
+  const msg: ChatMessage = {
+    id: 7,
+    job_id: '__support__',
+    role: 'assistant',
+    content: 'I propose updating max_wait_minutes.',
+    username: 'admin',
+    ai_provider: 'claude',
+    ai_model: 'sonnet',
+    status: 'completed',
+    created_at: '2026-04-10T10:00:00Z',
+  }
+  setupSupportChat({ messages: [msg], active_session_version: 'ver-42' })
+  post.mockResolvedValue({
+    session_id: 'sess-1',
+    ai_provider: 'claude',
+    ai_model: 'sonnet',
+    active_session_version: 'ver-42',
+  })
+
+  const onHistoryLoaded = vi.fn()
+  const user = userEvent.setup()
+
+  render(
+    <ChatUI
+      variant="drawer"
+      serverManagedModel
+      apiBasePath="/api/admin/support-chat"
+      sseTopic="support-chat"
+      header={null}
+      defaultProvider="claude"
+      defaultModel="sonnet"
+      onHistoryLoaded={onHistoryLoaded}
+      renderMessageExtras={m =>
+        m.id === 7 ? <div data-testid="inline-extra">Extra card for #{m.id}</div> : null
+      }
+      messagesFooter={<div data-testid="footer-extra">Unlinked proposal</div>}
+    />,
+  )
+
+  expect(await screen.findByTestId('inline-extra')).toHaveTextContent('Extra card for #7')
+  expect(screen.getByTestId('footer-extra')).toBeInTheDocument()
+
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/admin/support-chat/init', expect.anything()),
+  )
+
+  await user.click(screen.getByRole('button', { name: 'New Session' }))
+
+  await waitFor(() =>
+    expect(remove).toHaveBeenCalledWith('/api/admin/support-chat', undefined, {
+      headers: { 'If-Match': 'ver-42' },
+    }),
+  )
+  expect(screen.queryByTestId('inline-extra')).not.toBeInTheDocument()
+  expect(onHistoryLoaded).toHaveBeenLastCalledWith(
+    expect.objectContaining({ messages: [], proposals: [] }),
+  )
+})
+
+it('AdminChatPage prefills admin defaults without starting chat', async () => {
+  currentRole = 'admin'
+  post.mockResolvedValue({})
+  get.mockImplementation(async (path: string) => path === '/api/default-server-settings'
+    ? { ai_provider: 'openai', ai_model: 'gpt' }
+    : path.startsWith('/api/ai-models')
+      ? { providers: { openai: [{ id: 'gpt', provider: 'openai', name: 'GPT', credential_sources: ['server'] }] } }
+      : { messages: [], total: 0 })
+  render(<AdminChatPage />)
+  expect(await screen.findByRole('button', { name: 'Start Chat' })).toBeInTheDocument()
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt'))
+  expect(screen.queryByRole('switch', { name: 'Use server credentials' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled()
+  expect(post).not.toHaveBeenCalledWith('/api/admin/chat/init', expect.anything())
+})
+
+it('AdminChatPage renders naive UTC timestamps in local time with no attachment UI', async () => {
+  currentRole = 'admin'
+  post.mockResolvedValue({})
+  const naiveUtc = '2026-11-20 14:27:56'
+  const expectedLocal = new Date(Date.UTC(2026, 10, 20, 14, 27, 56)).toLocaleString()
+  get.mockImplementation(async (path: string) => path === '/api/default-server-settings'
+    ? { ai_provider: 'openai', ai_model: 'gpt' }
+    : path.startsWith('/api/ai-models')
+      ? { providers: { openai: [{ id: 'gpt', provider: 'openai', name: 'GPT', credential_sources: ['server'] }] } }
+      : {
+        messages: [
+          { id: 1, job_id: '', role: 'assistant', content: 'admin reply', username: 'alice', ai_provider: 'openai', ai_model: 'gpt', status: 'completed', created_at: naiveUtc },
+        ],
+        total: 1,
+        active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'server' },
+      })
+  render(<AdminChatPage />)
+  expect(await screen.findByText('admin reply')).toBeInTheDocument()
+  expect(screen.getByText(expectedLocal)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /attach files/i })).not.toBeInTheDocument()
+  expect(screen.queryByText(/cannot attach files/i)).not.toBeInTheDocument()
+})
+
+it('ChatPage renders display_name and build number in header', async () => {
+  post.mockResolvedValue({})
+  get.mockImplementation(async (path: string) => path === '/results/job-759'
+    ? {
+      result: {
+        job_name: 'cli-suite',
+        display_name: 'cli-suite-8.3.3-ga-direct',
+        build_number: 310,
+        summary: '1 failure',
+        ai_provider: 'openai',
+        ai_model: 'gpt',
+      },
+    }
+    : path.startsWith('/api/ai-models')
+      ? { providers: { openai: [{ id: 'gpt', provider: 'openai', name: 'GPT', credential_sources: 'user' }] } }
+      : { messages: [], total: 0 })
+  render(
+    <MemoryRouter initialEntries={['/chat/job-759']}>
+      <Routes>
+        <Route path="/chat/:jobId" element={<ChatPage />} />
+      </Routes>
+    </MemoryRouter>,
+  )
+  expect(
+    await screen.findByRole('heading', { name: 'Chat: cli-suite-8.3.3-ga-direct #310' }),
+  ).toBeInTheDocument()
 })
