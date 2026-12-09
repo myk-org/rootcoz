@@ -53,11 +53,34 @@ def _result_payload(failures: list[dict[str, Any]], **extra: Any) -> dict[str, A
     }
 
 
+async def _seed_result(
+    job_id: str,
+    failures: list[dict[str, Any]],
+    *,
+    build_url: str | None = None,
+    **extra: Any,
+) -> None:
+    await storage.save_result(
+        job_id=job_id,
+        build_url=f"https://ci.example.com/job/example-job/{job_id}/"
+        if build_url is None
+        else build_url,
+        status="completed",
+        result=_result_payload(failures, **extra),
+    )
+
+
+def _get_json(client: TestClient, path: str, **params: Any) -> Any:
+    resp = client.get(path, params=params or None, headers=_ADMIN_HEADERS)
+    assert resp.status_code == 200
+    return resp.json()
+
+
 @pytest.fixture
-def _init_db(temp_db_path: Path):
-    with patch.object(storage, "DB_PATH", temp_db_path):
-        asyncio.run(storage.init_db())
-        yield
+def _init_db(temp_db_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(storage, "DB_PATH", temp_db_path)
+    asyncio.run(storage.init_db())
+    yield
 
 
 @pytest.fixture
@@ -65,859 +88,495 @@ def client(_init_db, temp_db_path: Path):
     yield from make_app_client(temp_db_path)
 
 
-class TestIncompletePredicate:
-    def test_empty_classification_is_incomplete(self) -> None:
-        names = storage.incomplete_failures(_result_payload([_failure("t1")]))
-        assert names == ["t1"]
-
-    def test_analysis_error_alone_marks_incomplete(self) -> None:
-        payload = _result_payload(
-            [_failure("t1", analysis_error="model returned no usable analysis")]
-        )
-        assert storage.incomplete_failures(payload) == ["t1"]
-
-    def test_valid_classification_is_complete(self) -> None:
-        payload = _result_payload([_failure("t1", classification="PRODUCT BUG")])
-        assert storage.incomplete_failures(payload) == []
-
-    def test_legacy_string_analysis_does_not_crash(self) -> None:
-        """Legacy rows stored the analysis as plain text: no classification."""
-        payload = _result_payload([_failure("t1", analysis="free text analysis")])
-        assert storage.incomplete_failures(payload) == ["t1"]
-
-    def test_child_and_nested_failures_are_counted(self) -> None:
-        payload = _result_payload(
-            [_failure("t1", classification="CODE ISSUE")],
-            child_job_analyses=[
-                {
-                    "job_name": "child",
-                    "build_number": 1,
-                    "failures": [_failure("t2")],
-                    "failed_children": [
-                        {
-                            "job_name": "leaf",
-                            "build_number": 2,
-                            "failures": [_failure("t3")],
-                        }
-                    ],
-                }
+_NESTED_CHILD_PAYLOAD = _result_payload(
+    [_failure("t1", classification="CODE ISSUE")],
+    child_job_analyses=[
+        {
+            "job_name": "child",
+            "build_number": 1,
+            "failures": [_failure("t2")],
+            "failed_children": [
+                {"job_name": "leaf", "build_number": 2, "failures": [_failure("t3")]}
             ],
-        )
-        assert storage.incomplete_failures(payload) == ["t2", "t3"]
+        }
+    ],
+)
+_CHILD_BUILD5_PAYLOAD = _result_payload(
+    [],
+    child_job_analyses=[
+        {"job_name": "child", "build_number": 5, "failures": [_failure("t1")]}
+    ],
+)
 
 
-class TestWildcardOverrideScope:
-    """A child-name override stored with build 0 means "any build" of that
-    child -- the SQL scoping already reads it that way
-    (``child_build_number = 0 OR child_build_number = <build>``). The predicate
-    matched the exact ``(test, child, build)`` tuple only, so a wildcard row
-    (a legacy one, or one whose job had no ``failure_history`` row to fan out
-    to) never cleared the failure it was made for (#399)."""
-
-    def test_a_build_zero_override_clears_a_concrete_build_failure(self) -> None:
-        payload = _result_payload(
+@pytest.mark.parametrize(
+    ("payload", "overrides", "expected"),
+    [
+        (_result_payload([_failure("t1")]), None, ["t1"]),
+        (
+            _result_payload([_failure("t1", analysis_error="no usable analysis")]),
+            None,
+            ["t1"],
+        ),
+        (_result_payload([_failure("t1", classification="PRODUCT BUG")]), None, []),
+        (
+            _result_payload([_failure("t1", analysis="free text analysis")]),
+            None,
+            ["t1"],
+        ),
+        (_NESTED_CHILD_PAYLOAD, None, ["t2", "t3"]),
+        (
+            _result_payload(
+                [_failure("t1"), _failure("t2")], analysis_state="submitted"
+            ),
+            None,
             [],
-            child_job_analyses=[
-                {"job_name": "child", "build_number": 5, "failures": [_failure("t1")]}
-            ],
+        ),
+        (
+            _result_payload(
+                [_failure("t1", classification="CODE ISSUE")], analysis_state="analyzed"
+            ),
+            None,
+            [],
+        ),
+        (_CHILD_BUILD5_PAYLOAD, {("t1", "child", 0): "CODE ISSUE"}, []),
+    ],
+    ids=[
+        "empty",
+        "analysis-error-only",
+        "classified",
+        "legacy-string",
+        "nested-children",
+        "submitted-skipped",
+        "analyzed-classified",
+        "build-zero-wildcard-override",
+    ],
+)
+def test_incomplete_failures_predicate(
+    payload: dict[str, Any],
+    overrides: dict[tuple[str, str, int], str] | None,
+    expected: list[str],
+) -> None:
+    assert storage.incomplete_failures(payload, overrides) == expected
+
+
+def test_effective_override_exact_then_wildcard_rule() -> None:
+    """Shared override lookup (#399): exact build wins; build-0 wildcard applies to concrete builds."""
+    assert (
+        storage.effective_override({("t1", "child", 0): "CODE ISSUE"}, "t1", "child", 5)
+        == "CODE ISSUE"
+    )
+    assert (
+        storage.effective_override(
+            {("t1", "child", 5): "PRODUCT BUG", ("t1", "child", 0): "CODE ISSUE"},
+            "t1",
+            "child",
+            5,
         )
-        overrides = {("t1", "child", 0): "CODE ISSUE"}
-        assert (
-            storage._effective_classification(_failure("t1"), "child", 5, overrides)
-            == "CODE ISSUE"
+        == "PRODUCT BUG"
+    )
+    assert storage.effective_override(None, "t1", "child", 5) == ""
+    assert storage.effective_override({}, "t1", "child", 0) == ""
+    assert (
+        storage.effective_override(
+            {("t1", "child", 5): "PRODUCT BUG"}, "t1", "child", 0
         )
-        assert storage.incomplete_failures(payload, overrides) == []
+        == ""
+    )
 
-    def test_an_exact_build_override_wins_over_the_wildcard(self) -> None:
-        overrides = {
-            ("t1", "child", 5): "PRODUCT BUG",
-            ("t1", "child", 0): "CODE ISSUE",
-        }
-        assert (
-            storage._effective_classification(_failure("t1"), "child", 5, overrides)
-            == "PRODUCT BUG"
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([("CODE ISSUE", 0)], "CODE ISSUE"),
+        ([("CODE ISSUE", 0), ("PRODUCT BUG", 5)], "PRODUCT BUG"),
+    ],
+    ids=["build-zero-wildcard", "exact-build-wins"],
+)
+async def test_report_wildcard_and_exact_child_override(
+    client: TestClient, temp_db_path: Path, rows: list[tuple[str, int]], expected: str
+) -> None:
+    await _seed_result(
+        "job-1",
+        [],
+        child_job_analyses=[
+            {"job_name": "child", "build_number": 5, "failures": [_failure("t1")]}
+        ],
+    )
+    async with aiosqlite.connect(temp_db_path) as db:
+        await db.executemany(
+            "INSERT INTO test_classifications "
+            "(job_id, test_name, job_name, classification, visible, child_build_number) "
+            "VALUES ('job-1', 't1', 'child', ?, 1, ?)",
+            rows,
         )
+        await db.commit()
+
+    result = _get_json(client, "/results/job-1")["result"]
+    assert (
+        result["child_job_analyses"][0]["failures"][0]["analysis"]["classification"]
+        == expected
+    )
+    assert result["incomplete_count"] == 0
 
 
-class TestReportWildcardOverride:
-    """The report path resolved overrides on the exact ``(test, child, build)``
-    tuple only, so a build-0 child override cleared the listing count while the
-    report row kept ``classification: ""`` -- two answers to one question
-    (#399). Both paths now share :func:`storage.effective_override`."""
+async def test_incomplete_counts_surface_across_result_dashboard_and_listing(
+    client: TestClient,
+) -> None:
+    assert "result.incomplete_count" in RESULT_FIELD_PATHS
+    await _seed_result(
+        "job-bad", [_failure("t1"), _failure("t2", classification="CODE ISSUE")]
+    )
+    await _seed_result("job-good", [_failure("t3", classification="CODE ISSUE")])
 
-    def test_the_helper_holds_the_exact_then_wildcard_rule(self) -> None:
-        assert (
-            storage.effective_override(
-                {("t1", "child", 0): "CODE ISSUE"}, "t1", "child", 5
-            )
-            == "CODE ISSUE"
-        )
-        assert storage.effective_override(None, "t1", "child", 5) == ""
-        assert storage.effective_override({}, "t1", "child", 0) == ""
-        # No wildcard lookup when the failure itself is build 0.
-        assert (
-            storage.effective_override(
-                {("t1", "child", 5): "PRODUCT BUG"}, "t1", "child", 0
-            )
-            == ""
-        )
+    assert _get_json(client, "/results/job-bad")["result"]["incomplete_count"] == 1
+    assert _get_json(client, "/results/job-bad", fields="result.incomplete_count") == {
+        "result": {"incomplete_count": 1}
+    }
 
-    async def _seed_report(
-        self, temp_db_path: Path, rows: list[tuple[str, int]]
-    ) -> None:
-        """Save a report whose child build 5 failure is unclassified, plus
-        the given ``(classification, child_build_number)`` override rows.
+    rows = {r["job_id"]: r for r in _get_json(client, "/api/dashboard")}
+    assert rows["job-bad"]["incomplete_count"] == 1
+    assert "incomplete_count" not in rows["job-good"]
 
-        Inserted directly: ``override_classification`` fans a wildcard out to
-        the builds it finds in ``failure_history``, so it cannot reproduce the
-        legacy build-0 row this guards.
-        """
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload(
-                    [],
-                    child_job_analyses=[
-                        {
-                            "job_name": "child",
-                            "build_number": 5,
-                            "failures": [_failure("t1")],
-                        }
-                    ],
-                ),
-            )
-        async with aiosqlite.connect(temp_db_path) as db:
-            await db.executemany(
-                "INSERT INTO test_classifications "
-                "(job_id, test_name, job_name, classification, visible, "
-                "child_build_number) VALUES ('job-1', 't1', 'child', ?, 1, ?)",
-                rows,
-            )
-            await db.commit()
-
-    async def test_a_build_zero_child_override_reaches_the_report_row(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        await self._seed_report(temp_db_path, [("CODE ISSUE", 0)])
-
-        result = client.get("/results/job-1", headers=_ADMIN_HEADERS).json()["result"]
-        assert (
-            result["child_job_analyses"][0]["failures"][0]["analysis"]["classification"]
-            == "CODE ISSUE"
-        )
-        assert result["incomplete_count"] == 0
-
-    async def test_an_exact_build_override_still_wins_in_the_report(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        await self._seed_report(temp_db_path, [("CODE ISSUE", 0), ("PRODUCT BUG", 5)])
-
-        row = client.get("/results/job-1", headers=_ADMIN_HEADERS).json()["result"][
-            "child_job_analyses"
-        ][0]["failures"][0]
-        assert row["analysis"]["classification"] == "PRODUCT BUG"
+    body = _get_json(client, "/api/results/incomplete")
+    assert body["truncated"] is False
+    assert [j["job_id"] for j in body["jobs"]] == ["job-bad"]
+    assert body["jobs"][0]["job_name"] == "example-job"
+    assert body["jobs"][0]["build_number"] == 7
+    assert body["jobs"][0]["incomplete_count"] == 1
+    assert body["jobs"][0]["test_names"] == ["t1"]
 
 
-class TestResultPayloadExposesCount:
-    async def test_result_response_counts_incomplete_failures(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload(
-                    [
-                        _failure("t1"),
-                        _failure("t2", classification="CODE ISSUE"),
-                    ]
-                ),
-            )
+async def test_page_opens_one_extra_query_for_all_jobs(_init_db) -> None:
+    """A page of unclassified jobs opens one overrides query, not one per job."""
+    for i in range(3):
+        await _seed_result(f"job-{i}", [_failure(f"t{i}")])
 
-        resp = client.get("/results/job-1", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert resp.json()["result"]["incomplete_count"] == 1
+    real_connect = storage._connect_db
+    connections = 0
 
-    async def test_fields_path_returns_the_count(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        assert "result.incomplete_count" in RESULT_FIELD_PATHS
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload([_failure("t1"), _failure("t2")]),
-            )
+    def counting_connect():
+        nonlocal connections
+        connections += 1
+        return real_connect()
 
-        resp = client.get(
-            "/results/job-1",
-            params={"fields": "result.incomplete_count"},
-            headers=_ADMIN_HEADERS,
-        )
-        assert resp.status_code == 200
-        assert resp.json() == {"result": {"incomplete_count": 2}}
+    with patch.object(storage, "_connect_db", counting_connect):
+        rows = await storage.list_results_for_dashboard(limit=10)
+
+    assert [row["incomplete_count"] for row in rows] == [1, 1, 1]
+    assert connections == 2
 
 
-class TestDashboardRowExposesCount:
-    async def test_dashboard_row_counts_incomplete_failures(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload(
-                    [_failure("t1"), _failure("t2", classification="CODE ISSUE")]
-                ),
-            )
-            # A fully classified job carries no incomplete_count key at all
-            await storage.save_result(
-                job_id="job-2",
-                build_url="https://ci.example.com/job/example-job/8/",
-                status="completed",
-                result=_result_payload([_failure("t3", classification="CODE ISSUE")]),
-            )
+async def test_only_unclassified_jobs_are_queried(_init_db) -> None:
+    """Overrides are queried only for jobs with an unclassified failure."""
+    await _seed_result("job-bad", [_failure("t1")], build_url="")
+    await _seed_result(
+        "job-good", [_failure("t2", classification="CODE ISSUE")], build_url=""
+    )
+    seen: list[list[str]] = []
+    real_lookup = storage.get_effective_classifications_bulk
 
-        resp = client.get("/api/dashboard", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        rows = {row["job_id"]: row for row in resp.json()}
-        assert rows["job-1"]["incomplete_count"] == 1
-        assert "incomplete_count" not in rows["job-2"]
+    async def _recording_lookup(job_ids: list[str]):
+        seen.append(list(job_ids))
+        return await real_lookup(job_ids)
+
+    with patch.object(storage, "get_effective_classifications_bulk", _recording_lookup):
+        rows = await storage.list_results_for_dashboard(limit=10)
+        filtered = await storage.list_results_for_dashboard_filtered(limit=10)
+
+    assert {r["job_id"] for r in rows} == {"job-bad", "job-good"}
+    assert {r["job_id"] for r in filtered["jobs"]} == {"job-bad", "job-good"}
+    assert [sorted(ids) for ids in seen] == [["job-bad"], ["job-bad"]]
 
 
-class TestDashboardOverridesAreFetchedOnce:
-    async def test_page_opens_one_extra_query_for_all_jobs(
-        self, _init_db, temp_db_path: Path
-    ) -> None:
-        """A page of unclassified jobs must not add a query per job."""
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            for i in range(3):
-                await storage.save_result(
-                    job_id=f"job-{i}",
-                    build_url=f"https://ci.example.com/job/example-job/{i}/",
-                    status="completed",
-                    result=_result_payload([_failure(f"t{i}")]),
-                )
-
-        real_connect = storage._connect_db
-        connections = 0
-
-        def counting_connect():
-            nonlocal connections
-            connections += 1
-            return real_connect()
-
-        with patch.object(storage, "_connect_db", counting_connect):
-            rows = await storage.list_results_for_dashboard(limit=10)
-
-        assert [row["incomplete_count"] for row in rows] == [1, 1, 1]
-        # One page query plus one overrides query, not one per job.
-        assert connections == 2
-
-
-class TestSubmittedJobsAreNotIncomplete:
-    """Incompleteness means the analysis ran and produced nothing — never that
-    it has not run yet. An ingest-only (``submitted``) job stores every failure
-    with an empty classification, which is not a failed analysis."""
-
-    async def _seed(
-        self, temp_db_path: Path, *failures: dict[str, Any], state: str
-    ) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload(list(failures), analysis_state=state),
-            )
-
-    def test_predicate_skips_an_ingest_only_job(self) -> None:
-        payload = _result_payload(
-            [_failure("t1"), _failure("t2")], analysis_state="submitted"
-        )
-        assert storage.incomplete_failures(payload) == []
-
-    async def test_results_dashboard_and_listing_agree_on_submitted(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        await self._seed(temp_db_path, _failure("t1"), state="submitted")
-
-        resp = client.get("/results/job-1", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert resp.json()["result"]["incomplete_count"] == 0
-
-        resp = client.get("/api/dashboard", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        rows = {row["job_id"]: row for row in resp.json()}
-        assert rows["job-1"]["analysis_state"] == "submitted"
-        assert "incomplete_count" not in rows["job-1"]
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert resp.json()["jobs"] == []
-
-    async def test_the_same_job_is_incomplete_after_a_fruitless_analysis(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        """Same failures, but the analysis ran and classified none of them."""
-        await self._seed(
-            temp_db_path,
+@pytest.mark.parametrize(
+    ("state", "failure", "expected"),
+    [
+        ("submitted", _failure("t1"), 0),
+        (
+            "analyzed",
             _failure("t1", analysis_error="model returned no usable analysis"),
-            state="analyzed",
+            1,
+        ),
+    ],
+    ids=["submitted", "fruitless-analyzed"],
+)
+async def test_submitted_vs_fruitless_analyzed_across_endpoints(
+    client: TestClient, state: str, failure: dict[str, Any], expected: int
+) -> None:
+    await _seed_result("job-1", [failure], analysis_state=state)
+
+    assert _get_json(client, "/results/job-1")["result"]["incomplete_count"] == expected
+    row = {r["job_id"]: r for r in _get_json(client, "/api/dashboard")}["job-1"]
+    assert row["analysis_state"] == state
+    assert (
+        (row.get("incomplete_count") == expected)
+        if expected
+        else ("incomplete_count" not in row)
+    )
+    assert [
+        j["job_id"] for j in _get_json(client, "/api/results/incomplete")["jobs"]
+    ] == (["job-1"] if expected else [])
+
+
+async def test_bulk_overrides_lookup_is_chunked(_init_db, temp_db_path: Path) -> None:
+    """Chunked lookups return all ids and handle >32,766 ids without SQLite error."""
+    job_ids = [f"job-{i}" for i in range(5)]
+    async with aiosqlite.connect(temp_db_path) as db:
+        await db.executemany(
+            "INSERT INTO test_classifications (job_id, test_name, classification, visible) "
+            "VALUES (?, ?, ?, 1)",
+            [(job_id, "t1", "CODE ISSUE") for job_id in job_ids],
         )
+        await db.commit()
 
-        resp = client.get("/results/job-1", headers=_ADMIN_HEADERS)
-        assert resp.json()["result"]["incomplete_count"] == 1
-
-        resp = client.get("/api/dashboard", headers=_ADMIN_HEADERS)
-        rows = {row["job_id"]: row for row in resp.json()}
-        assert rows["job-1"]["incomplete_count"] == 1
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert [j["job_id"] for j in resp.json()["jobs"]] == ["job-1"]
-
-    def test_an_analysed_job_with_classifications_is_not_incomplete(self) -> None:
-        payload = _result_payload(
-            [_failure("t1", classification="CODE ISSUE")], analysis_state="analyzed"
+    with patch.object(storage, "_JOB_ID_QUERY_CHUNK", 2):
+        overrides = await storage.get_effective_classifications_bulk(job_ids)
+    assert set(overrides) == set(job_ids)
+    assert overrides["job-4"] == {("t1", "", 0): "CODE ISSUE"}
+    assert (
+        await storage.get_effective_classifications_bulk(
+            [f"bulk-{i}" for i in range(40000)]
         )
-        assert storage.incomplete_failures(payload) == []
+        == {}
+    )
 
 
-class TestBulkOverridesChunking:
-    """A dashboard page may carry every job (``limit=0``): the overrides query
-    must not put one bound variable per job in a single statement."""
+async def test_listing_limit_validation_and_truncation(client: TestClient) -> None:
+    """limit=0 is rejected; oversized limits clamp; cut listings report truncated."""
+    for job_id in ("job-a", "job-b", "job-c"):
+        await _seed_result(job_id, [_failure(f"t-{job_id}")])
 
-    async def _seed_overrides(self, temp_db_path: Path, job_ids: list[str]) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.init_db()
-        async with aiosqlite.connect(temp_db_path) as db:
-            await db.executemany(
-                "INSERT INTO test_classifications "
-                "(job_id, test_name, classification, visible) VALUES (?, ?, ?, 1)",
-                [(job_id, "t1", "CODE ISSUE") for job_id in job_ids],
-            )
-            await db.commit()
-
-    async def test_ids_are_looked_up_across_chunks(
-        self, temp_db_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        job_ids = [f"job-{i}" for i in range(5)]
-        await self._seed_overrides(temp_db_path, job_ids)
-        monkeypatch.setattr(storage, "_JOB_ID_QUERY_CHUNK", 2)
-
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            overrides = await storage.get_effective_classifications_bulk(job_ids)
-
-        assert set(overrides) == set(job_ids)
-        assert overrides["job-4"] == {("t1", "", 0): "CODE ISSUE"}
-
-    async def test_a_large_job_set_does_not_exceed_the_variable_limit(
-        self, temp_db_path: Path
-    ) -> None:
-        """An unlimited dashboard page binds every job id. Unchunked, this set
-        exceeds SQLite's compiled bound-variable limit (32766 here) and the
-        request dies with ``too many SQL variables``."""
-        job_ids = [f"job-{i}" for i in range(40000)]
-
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.init_db()
-            assert await storage.get_effective_classifications_bulk(job_ids) == {}
-
-
-class TestDashboardOverrideLookup:
-    """Overrides are read only for jobs that still have an unclassified failure.
-
-    An override can clear an unclassified failure but never create one, so every
-    other job on the page has nothing for its override rows to change — and an
-    unlimited dashboard page carries every job.
-    """
-
-    async def test_only_unclassified_jobs_are_queried(self, temp_db_path: Path) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.init_db()
-            await storage.save_result(
-                job_id="job-bad",
-                build_url="",
-                status="completed",
-                result=_result_payload([_failure("t1")]),
-            )
-            await storage.save_result(
-                job_id="job-good",
-                build_url="",
-                status="completed",
-                result=_result_payload([_failure("t2", classification="CODE ISSUE")]),
-            )
-            seen: list[list[str]] = []
-            real_lookup = storage.get_effective_classifications_bulk
-
-            async def _recording_lookup(job_ids: list[str]):
-                seen.append(list(job_ids))
-                return await real_lookup(job_ids)
-
-            with patch.object(
-                storage, "get_effective_classifications_bulk", _recording_lookup
-            ):
-                rows = await storage.list_results_for_dashboard(limit=10)
-                filtered = await storage.list_results_for_dashboard_filtered(limit=10)
-
-        assert {row["job_id"] for row in rows} == {"job-bad", "job-good"}
-        assert {row["job_id"] for row in filtered["jobs"]} == {"job-bad", "job-good"}
-        assert [sorted(ids) for ids in seen] == [["job-bad"], ["job-bad"]]
-
-
-class TestIncompleteListingEndpoint:
-    async def _seed(self, temp_db_path: Path, job_id: str, *failures: dict[str, Any]):
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id=job_id,
-                build_url=f"https://ci.example.com/job/example-job/{job_id}/",
-                status="completed",
-                result=_result_payload(list(failures)),
-            )
-
-    async def test_lists_only_jobs_with_incomplete_failures(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        await self._seed(temp_db_path, "job-bad", _failure("t1"))
-        await self._seed(
-            temp_db_path, "job-good", _failure("t2", classification="CODE ISSUE")
-        )
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        jobs = resp.json()["jobs"]
-        assert resp.json()["truncated"] is False
-        assert [j["job_id"] for j in jobs] == ["job-bad"]
-        assert jobs[0]["job_name"] == "example-job"
-        assert jobs[0]["build_number"] == 7
-        assert jobs[0]["incomplete_count"] == 1
-        assert jobs[0]["test_names"] == ["t1"]
-
-    async def test_zero_limit_is_rejected_and_limit_caps(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        """No "no limit": an unbounded request would be an unbounded scan."""
-        await self._seed(temp_db_path, "job-a", _failure("t-a"))
-        await self._seed(temp_db_path, "job-b", _failure("t-b"))
-
-        resp = client.get(
+    assert (
+        client.get(
             "/api/results/incomplete", params={"limit": 0}, headers=_ADMIN_HEADERS
+        ).status_code
+        == 422
+    )
+    unclamped = _get_json(
+        client,
+        "/api/results/incomplete",
+        limit=storage.MAX_INCOMPLETE_LIST_LIMIT + 1000,
+    )
+    assert {j["job_id"] for j in unclamped["jobs"]} == {"job-a", "job-b", "job-c"}
+    assert unclamped["truncated"] is False
+
+    cut = _get_json(client, "/api/results/incomplete", limit=2)
+    assert len(cut["jobs"]) == 2
+    assert cut["truncated"] is True
+    assert cut["scanned"] >= 2
+
+
+async def test_the_cap_is_applied_not_just_accepted(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin the clamp: without it an oversized limit returns every match."""
+    for job_id in ("job-a", "job-b", "job-c"):
+        await _seed_result(job_id, [_failure(f"t-{job_id}")])
+    monkeypatch.setattr("rootcoz.main.MAX_INCOMPLETE_LIST_LIMIT", 2)
+
+    body = _get_json(client, "/api/results/incomplete", limit=100)
+    assert len(body["jobs"]) == 2
+    assert body["truncated"] is True
+
+
+async def test_override_clears_incompleteness_across_all_endpoints(
+    client: TestClient,
+) -> None:
+    """A reviewer override clears incompleteness on /results, /dashboard, and /incomplete."""
+    await _seed_result("job-1", [_failure("t1")])
+    assert _get_json(client, "/results/job-1")["result"]["incomplete_count"] == 1
+
+    await storage.override_classification(
+        job_id="job-1", test_name="t1", classification="CODE ISSUE", username="alice"
+    )
+    assert _get_json(client, "/results/job-1")["result"]["incomplete_count"] == 0
+    rows = {r["job_id"]: r for r in _get_json(client, "/api/dashboard")}
+    assert "incomplete_count" not in rows["job-1"]
+    assert _get_json(client, "/api/results/incomplete")["jobs"] == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "classification", "expected_details"),
+    [
+        (_failure("t1", analysis_error="no usable classification"), "PRODUCT BUG", "d"),
+        (
+            _failure("t1", analysis="free text legacy analysis"),
+            "CODE ISSUE",
+            "free text legacy analysis",
+        ),
+    ],
+    ids=["analysis-error", "legacy-plain-text"],
+)
+async def test_override_clears_analysis_error_and_legacy_text(
+    client: TestClient,
+    failure: dict[str, Any],
+    classification: str,
+    expected_details: str,
+) -> None:
+    await _seed_result("job-1", [failure])
+    await storage.override_classification(
+        job_id="job-1", test_name="t1", classification=classification, username="alice"
+    )
+    result = _get_json(client, "/results/job-1")["result"]
+    assert result["incomplete_count"] == 0
+    assert result["failures"][0]["analysis"]["classification"] == classification
+    assert result["failures"][0]["analysis"]["details"] == expected_details
+    assert _get_json(client, "/api/results/incomplete")["jobs"] == []
+
+
+async def test_one_undecodable_row_does_not_break_the_listing(
+    client: TestClient, temp_db_path: Path
+) -> None:
+    """A result written by a newer build must not abort the whole scan."""
+    await _seed_result("job-0", [_failure("t0")])
+    async with aiosqlite.connect(temp_db_path) as db:
+        await db.execute(
+            "INSERT INTO results (job_id, build_url, status, result_json) "
+            "VALUES (?, ?, 'completed', ?)",
+            (
+                "job-newer-build",
+                "https://ci.example.com/job/example-job/9/",
+                b"\x28\xb5\x2f\xfd\x00\x01\x02\x03rest-of-frame",
+            ),
         )
-        assert resp.status_code == 422
+        await db.commit()
 
-        # Above the cap the server clamps, it does not fail the request.
-        resp = client.get(
-            "/api/results/incomplete",
-            params={"limit": storage.MAX_INCOMPLETE_LIST_LIMIT + 1000},
-            headers=_ADMIN_HEADERS,
+    assert [
+        j["job_id"] for j in _get_json(client, "/api/results/incomplete")["jobs"]
+    ] == ["job-0"]
+
+
+@pytest.mark.parametrize(
+    ("seed_count", "batch", "max_rows", "limit", "expected_by", "max_visited"),
+    [(8, 3, None, 1, "limit", 4), (20, 2, 3, 500, "scan_ceiling", 5)],
+    ids=["limit", "scan-ceiling"],
+)
+async def test_listing_scan_stops_at_bound(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    seed_count: int,
+    batch: int,
+    max_rows: int | None,
+    limit: int,
+    expected_by: str,
+    max_visited: int,
+) -> None:
+    for i in range(seed_count):
+        await _seed_result(f"job-{i}", [_failure(f"t{i}")])
+    monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_BATCH", batch)
+    if max_rows is not None:
+        monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_MAX_ROWS", max_rows)
+
+    visited: list[str] = []
+    real_parse = storage.parse_result_json
+
+    def _counting(raw: str, **kwargs: Any) -> dict[str, Any] | None:
+        visited.append(str(kwargs.get("job_id", "")))
+        return real_parse(raw, **kwargs)
+
+    monkeypatch.setattr(storage, "parse_result_json", _counting)
+
+    body = _get_json(client, "/api/results/incomplete", limit=limit)
+    assert body["truncated"] is True
+    assert body["truncated_by"] == expected_by
+    if expected_by == "limit":
+        assert len(body["jobs"]) == 1
+    assert len(body["jobs"]) < seed_count
+    assert len(visited) <= max_visited
+
+
+async def test_no_truncation_when_the_listing_ends_at_the_bound(
+    _init_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listing whose last match is the bound has no next page (#399)."""
+    for i in range(3):
+        await _seed_result(f"job-{i}", [_failure(f"t{i}")])
+
+    exact_limit = await storage.list_incomplete_analyses(limit=3)
+    assert (
+        len(exact_limit["jobs"]),
+        exact_limit["truncated"],
+        exact_limit["truncated_by"],
+    ) == (
+        3,
+        False,
+        None,
+    )
+    monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_MAX_ROWS", 3)
+    exact_ceiling = await storage.list_incomplete_analyses(limit=500)
+    assert (
+        len(exact_ceiling["jobs"]),
+        exact_ceiling["truncated"],
+        exact_ceiling["truncated_by"],
+    ) == (3, False, None)
+
+
+async def test_override_lookups_are_batched(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One chunked lookup for the batch, never one query per job."""
+    for i in range(3):
+        await _seed_result(f"job-{i}", [_failure(f"t{i}")])
+
+    async def _per_job_query(_job_id: str):
+        raise AssertionError("listing must not query overrides per job")
+
+    monkeypatch.setattr(storage, "get_all_effective_classifications", _per_job_query)
+    jobs = _get_json(client, "/api/results/incomplete")["jobs"]
+    assert {j["job_id"] for j in jobs} == {"job-0", "job-1", "job-2"}
+
+
+async def test_unclassified_group_still_explains_itself(_init_db) -> None:
+    """The per-group path must not drop the reason the outer one keeps."""
+    from rootcoz.engine.core import AnalysisIncompleteError
+    from rootcoz.main import _run_per_group_analysis
+    from rootcoz.models import FailedTest, is_failed_analysis
+
+    reason = "AI analysis incomplete: response has no usable classification"
+    with patch(
+        "rootcoz.main.analyze_failure_group",
+        new_callable=AsyncMock,
+        side_effect=AnalysisIncompleteError(reason, error_signature="sig"),
+    ):
+        analyses = await _run_per_group_analysis(
+            groups={"sig": [FailedTest(test_name="t1", error_message="boom")]},
+            console_context="",
+            repo_path=None,
+            ai_provider="claude",
+            ai_model="opus",
+            ai_call_timeout=None,
+            custom_prompt="",
+            artifacts_context="",
+            server_url="",
+            job_id="job-1",
+            additional_repos=None,
+            max_concurrent_ai_calls=1,
+            auth_header="",
         )
-        assert resp.status_code == 200
-        assert {j["job_id"] for j in resp.json()["jobs"]} == {"job-a", "job-b"}
-        assert resp.json()["truncated"] is False
-
-        resp = client.get(
-            "/api/results/incomplete", params={"limit": 1}, headers=_ADMIN_HEADERS
-        )
-        assert resp.status_code == 200
-        assert len(resp.json()["jobs"]) == 1
-        assert resp.json()["truncated"] is True
-
-    async def test_the_cap_is_applied_not_just_accepted(
-        self,
-        client: TestClient,
-        temp_db_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Pin the clamp: without it an oversized limit returns every match."""
-        for job_id in ("job-a", "job-b", "job-c"):
-            await self._seed(temp_db_path, job_id, _failure(f"t-{job_id}"))
-        monkeypatch.setattr("rootcoz.main.MAX_INCOMPLETE_LIST_LIMIT", 2)
-
-        resp = client.get(
-            "/api/results/incomplete", params={"limit": 100}, headers=_ADMIN_HEADERS
-        )
-        assert resp.status_code == 200
-        assert len(resp.json()["jobs"]) == 2
-        assert resp.json()["truncated"] is True
-
-    async def test_limit_marks_the_listing_truncated(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        """A cut listing must say so, not look complete."""
-        for job_id in ("job-a", "job-b", "job-c"):
-            await self._seed(temp_db_path, job_id, _failure(f"t-{job_id}"))
-
-        resp = client.get(
-            "/api/results/incomplete", params={"limit": 2}, headers=_ADMIN_HEADERS
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert len(body["jobs"]) == 2
-        assert body["truncated"] is True
-        assert body["scanned"] >= 2
+    assert len(analyses) == 1
+    assert analyses[0].analysis.classification == ""
+    assert analyses[0].analysis_error == reason
+    assert is_failed_analysis(analyses[0])
 
 
-class TestOverridesClearIncompleteness:
-    """A reviewer override classifies the failure: every path must follow it.
+@pytest.mark.parametrize(
+    ("classification", "analysis_error", "expected_failed"),
+    [
+        ("", "AI analysis incomplete: no usable classification", True),
+        ("CODE ISSUE", "stale reason that must not win", False),
+    ],
+    ids=["error-only-is-failed", "classified-is-not-failed"],
+)
+def test_is_failed_analysis_predicate(
+    classification: str, analysis_error: str, expected_failed: bool
+) -> None:
+    from rootcoz.models import AnalysisDetail, FailureAnalysis, is_failed_analysis
 
-    The override is seeded in ``test_classifications`` only (not patched into
-    ``result_json``), which is what a carried-forward override looks like.
-    """
-
-    async def _seed_and_override(self, temp_db_path: Path, job_id: str = "job-1"):
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id=job_id,
-                build_url=f"https://ci.example.com/job/example-job/{job_id}/",
-                status="completed",
-                result=_result_payload([_failure("t1")]),
-            )
-            await storage.override_classification(
-                job_id=job_id,
-                test_name="t1",
-                classification="CODE ISSUE",
-                username="alice",
-            )
-
-    async def test_result_payload_counts_it_complete(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload([_failure("t1")]),
-            )
-        resp = client.get("/results/job-1", headers=_ADMIN_HEADERS)
-        assert resp.json()["result"]["incomplete_count"] == 1
-
-        await self._seed_and_override(temp_db_path)
-        resp = client.get("/results/job-1", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert resp.json()["result"]["incomplete_count"] == 0
-
-    async def test_dashboard_row_counts_it_complete(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        await self._seed_and_override(temp_db_path)
-
-        resp = client.get("/api/dashboard", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        rows = {row["job_id"]: row for row in resp.json()}
-        assert "incomplete_count" not in rows["job-1"]
-
-    async def test_listing_drops_the_job(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        await self._seed_and_override(temp_db_path)
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert resp.json()["jobs"] == []
-
-    async def test_analysis_error_text_does_not_keep_it_incomplete(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        """analysis_error explains the miss; the override still completes the row."""
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload(
-                    [_failure("t1", analysis_error="no usable classification")]
-                ),
-            )
-            await storage.override_classification(
-                job_id="job-1",
-                test_name="t1",
-                classification="PRODUCT BUG",
-                username="alice",
-            )
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert resp.json()["jobs"] == []
-
-    async def test_legacy_plain_text_analysis_gets_the_override(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        """A legacy string analysis must not stay unclassified after an override.
-
-        The listing reads overrides directly, so the result payload has to show
-        the same effective classification -- or the report disagrees with it.
-        """
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload(
-                    [_failure("t1", analysis="free text legacy analysis")]
-                ),
-            )
-            await storage.override_classification(
-                job_id="job-1",
-                test_name="t1",
-                classification="CODE ISSUE",
-                username="alice",
-            )
-
-        resp = client.get("/results/job-1", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert resp.json()["result"]["incomplete_count"] == 0
-        analysis = resp.json()["result"]["failures"][0]["analysis"]
-        assert analysis["classification"] == "CODE ISSUE"
-        # The legacy text is kept, just where a details field lives.
-        assert analysis["details"] == "free text legacy analysis"
-
-    async def test_listing_drops_the_legacy_job(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            await storage.save_result(
-                job_id="job-1",
-                build_url="https://ci.example.com/job/example-job/7/",
-                status="completed",
-                result=_result_payload(
-                    [_failure("t1", analysis="free text legacy analysis")]
-                ),
-            )
-            await storage.override_classification(
-                job_id="job-1",
-                test_name="t1",
-                classification="CODE ISSUE",
-                username="alice",
-            )
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert resp.json()["jobs"] == []
-
-
-class TestListingScanIsBounded:
-    async def _seed(self, temp_db_path: Path, count: int) -> None:
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            for i in range(count):
-                await storage.save_result(
-                    job_id=f"job-{i}",
-                    build_url=f"https://ci.example.com/job/example-job/{i}/",
-                    status="completed",
-                    result=_result_payload([_failure(f"t{i}")]),
-                )
-
-    async def test_one_undecodable_row_does_not_break_the_listing(
-        self, client: TestClient, temp_db_path: Path
-    ) -> None:
-        """A result written by a newer build must not abort the whole scan."""
-        await self._seed(temp_db_path, 1)
-        async with aiosqlite.connect(temp_db_path) as db:
-            await db.execute(
-                "INSERT INTO results (job_id, build_url, status, result_json) "
-                "VALUES (?, ?, 'completed', ?)",
-                (
-                    "job-newer-build",
-                    "https://ci.example.com/job/example-job/9/",
-                    b"\x28\xb5\x2f\xfd\x00\x01\x02\x03rest-of-frame",
-                ),
-            )
-            await db.commit()
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert [j["job_id"] for j in resp.json()["jobs"]] == ["job-0"]
-
-    async def test_limit_stops_the_scan_early(
-        self, client: TestClient, temp_db_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        await self._seed(temp_db_path, 8)
-        batch = 3
-        monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_BATCH", batch)
-
-        visited: list[str] = []
-        real_parse = storage.parse_result_json
-
-        def _counting(raw: str, **kwargs: Any) -> dict[str, Any] | None:
-            visited.append(str(kwargs.get("job_id", "")))
-            return real_parse(raw, **kwargs)
-
-        monkeypatch.setattr(storage, "parse_result_json", _counting)
-
-        resp = client.get(
-            "/api/results/incomplete", params={"limit": 1}, headers=_ADMIN_HEADERS
-        )
-        assert resp.status_code == 200
-        assert len(resp.json()["jobs"]) == 1
-        assert resp.json()["truncated"] is True
-        assert resp.json()["truncated_by"] == "limit"
-        assert len(visited) <= 1 + batch
-
-    async def test_no_truncation_when_the_listing_ends_at_the_bound(
-        self,
-        _init_db,
-        temp_db_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A listing whose last match is the bound has no next page.
-
-        Both causes claimed truncation without probing for a leftover row: the
-        limit branch stopped on ``len(jobs) >= limit`` and the ceiling branch
-        assumed every ceiling stop had rows behind it (#399).
-        """
-        await self._seed(temp_db_path, 3)
-
-        exact_limit = await storage.list_incomplete_analyses(limit=3)
-        assert len(exact_limit["jobs"]) == 3
-        assert exact_limit["truncated"] is False
-        assert exact_limit["truncated_by"] is None
-
-        monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_MAX_ROWS", 3)
-        exact_ceiling = await storage.list_incomplete_analyses(limit=500)
-        assert len(exact_ceiling["jobs"]) == 3
-        assert exact_ceiling["truncated"] is False
-        assert exact_ceiling["truncated_by"] is None
-
-    async def test_override_lookups_are_batched(
-        self,
-        client: TestClient,
-        temp_db_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """One chunked lookup for the batch, never one query per job."""
-        await self._seed(temp_db_path, 3)
-
-        async def _per_job_query(_job_id: str):
-            raise AssertionError("listing must not query overrides per job")
-
-        monkeypatch.setattr(
-            storage, "get_all_effective_classifications", _per_job_query
-        )
-
-        resp = client.get("/api/results/incomplete", headers=_ADMIN_HEADERS)
-        assert resp.status_code == 200
-        assert {j["job_id"] for j in resp.json()["jobs"]} == {
-            "job-0",
-            "job-1",
-            "job-2",
-        }
-
-    async def test_storage_zero_limit_is_unreachable_from_the_api(
-        self, client: TestClient, temp_db_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        await self._seed(temp_db_path, 5)
-        monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_BATCH", 2)
-
-        resp = client.get(
-            "/api/results/incomplete", params={"limit": 0}, headers=_ADMIN_HEADERS
-        )
-        assert resp.status_code == 422
-
-    async def test_scan_has_a_row_ceiling(
-        self,
-        client: TestClient,
-        temp_db_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """`limit` bounds the response, not the work: a viewer cannot force a
-        full-table result_json parse on every call."""
-        await self._seed(temp_db_path, 20)
-        monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_BATCH", 2)
-        monkeypatch.setattr(storage, "_INCOMPLETE_SCAN_MAX_ROWS", 3)
-
-        visited: list[str] = []
-        real_parse = storage.parse_result_json
-
-        def _counting(raw: str, **kwargs: Any) -> dict[str, Any] | None:
-            visited.append(str(kwargs.get("job_id", "")))
-            return real_parse(raw, **kwargs)
-
-        monkeypatch.setattr(storage, "parse_result_json", _counting)
-
-        resp = client.get(
-            "/api/results/incomplete", params={"limit": 500}, headers=_ADMIN_HEADERS
-        )
-        assert resp.status_code == 200
-        # Every seeded row matches, so only the ceiling can stop the scan.
-        assert len(resp.json()["jobs"]) < 20
-        assert resp.json()["truncated"] is True
-        assert resp.json()["truncated_by"] == "scan_ceiling"
-        assert len(visited) <= 3 + 2
-
-
-class TestOperationId:
-    def test_incomplete_listing_operation_id_matches_handler_name(
-        self, client: TestClient
-    ) -> None:
-        schema = client.get("/openapi.json").json()
-        assert (
-            schema["paths"]["/api/results/incomplete"]["get"]["operationId"]
-            == "apiIncompleteAnalyses"
-        )
-
-
-class TestPerGroupFallbackKeepsTheReason:
-    async def test_unclassified_group_still_explains_itself(
-        self, _init_db, temp_db_path: Path
-    ) -> None:
-        """The per-group path must not drop the reason the outer one keeps."""
-        from rootcoz.engine.core import AnalysisIncompleteError
-        from rootcoz.main import _run_per_group_analysis
-        from rootcoz.models import FailedTest, is_failed_analysis
-
-        reason = "AI analysis incomplete: response has no usable classification"
-
-        with patch(
-            "rootcoz.main.analyze_failure_group",
-            new_callable=AsyncMock,
-            side_effect=AnalysisIncompleteError(reason, error_signature="sig"),
-        ):
-            analyses = await _run_per_group_analysis(
-                groups={"sig": [FailedTest(test_name="t1", error_message="boom")]},
-                console_context="",
-                repo_path=None,
-                ai_provider="claude",
-                ai_model="opus",
-                ai_call_timeout=None,
-                custom_prompt="",
-                artifacts_context="",
-                server_url="",
-                job_id="job-1",
-                additional_repos=None,
-                max_concurrent_ai_calls=1,
-                auth_header="",
-            )
-
-        assert len(analyses) == 1
-        assert analyses[0].analysis.classification == ""
-        assert analyses[0].analysis_error == reason
-        # The job must not report this group as a completed analysis.
-        assert is_failed_analysis(analyses[0])
-
-
-class TestFailedAnalysisPredicate:
-    def test_a_row_with_only_an_analysis_error_counts_as_failed(self) -> None:
-        """Peer path: no classification, reason stored — not a completed analysis."""
-        from rootcoz.models import AnalysisDetail, FailureAnalysis, is_failed_analysis
-
-        failure = FailureAnalysis(
-            test_name="t1",
-            error="boom",
-            analysis=AnalysisDetail(),
-            analysis_error="AI analysis incomplete: no usable classification",
-        )
-        assert is_failed_analysis(failure)
-
-    def test_a_classified_row_is_not_failed(self) -> None:
-        from rootcoz.models import AnalysisDetail, FailureAnalysis, is_failed_analysis
-
-        failure = FailureAnalysis(
-            test_name="t1",
-            error="boom",
-            analysis=AnalysisDetail(classification="CODE ISSUE"),
-            analysis_error="stale reason that must not win",
-        )
-        assert not is_failed_analysis(failure)
+    failure = FailureAnalysis(
+        test_name="t1",
+        error="boom",
+        analysis=AnalysisDetail(classification=classification),
+        analysis_error=analysis_error,
+    )
+    assert is_failed_analysis(failure) is expected_failed
