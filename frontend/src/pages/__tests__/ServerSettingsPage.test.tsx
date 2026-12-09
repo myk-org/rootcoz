@@ -50,35 +50,6 @@ vi.mock('@/components/shared/ServerProvidersCard', () => ({
   ServerProvidersCard: () => <div data-testid="server-providers-card" />,
 }))
 vi.mock('@/components/shared/ProviderSelect', () => ({ ProviderSelect: () => null }))
-vi.mock('@/components/shared/ModelCombobox', () => ({
-  ModelCombobox: ({
-    className,
-    options,
-    forceServer,
-    disableUnsessionable,
-  }: {
-    className?: string
-    options?: Array<{ id: string; session_supported?: boolean; session_unsupported_reason?: string }>
-    forceServer?: boolean
-    disableUnsessionable?: boolean
-  }) => (
-    <div
-      data-testid="model-combobox"
-      data-option-ids={(options ?? []).map((o) => o.id).join(',')}
-      data-disabled-session-ids={(options ?? [])
-        .filter((o) => o.session_supported === false)
-        .map((o) => o.id)
-        .join(',')}
-      data-unsupported-reasons={(options ?? [])
-        .filter((o) => o.session_supported === false && o.session_unsupported_reason)
-        .map((o) => `${o.id}:${o.session_unsupported_reason}`)
-        .join('|')}
-      data-force-server={forceServer ? 'true' : 'false'}
-      data-disable-unsessionable={disableUnsessionable ? 'true' : 'false'}
-      className={className}
-    />
-  ),
-}))
 
 interface TestSetting {
   key: string
@@ -2241,7 +2212,8 @@ describe('ServerSettingsPage AI default catalog check (#591)', () => {
 
     expect(within(providerRow).queryByRole('status')).toBeNull()
     fireEvent.click(within(row('ai_model')!).getByRole('button', { name: 'Configure model' }))
-    expect(within(row('ai_model')!).getByTestId('model-combobox')).toHaveAttribute('data-option-ids', 'gemini-2.5-pro')
+    fireEvent.focus(within(row('ai_model')!).getByRole('combobox'))
+    expect(screen.getByRole('option', { name: /gemini-2\.5-pro/ })).toBeInTheDocument()
   })
 
   it('blames the provider for a status-only provider entry absent from catalog', async () => {
@@ -4511,14 +4483,13 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       expect(emittedEvents).toHaveLength(1)
 
       // support_chat_model reads from the shared catalog via visibleModels(forceServer=true),
-      // renders ModelCombobox with disableUnsessionable, and excludes user-only models (#10, #771)
+      // renders real ModelCombobox, and excludes user-only models (#10, #771)
       const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
       await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
-      const combo = within(modelRow).getByTestId('model-combobox')
-      expect(combo).toBeInTheDocument()
-      expect(combo).toHaveAttribute('data-option-ids', 'sonnet')
-      expect(combo).toHaveAttribute('data-force-server', 'true')
-      expect(combo).toHaveAttribute('data-disable-unsessionable', 'true')
+      const comboInput = within(modelRow).getByRole('combobox')
+      await user.click(comboInput)
+      expect(screen.getByRole('option', { name: /sonnet/ })).toBeInTheDocument()
+      expect(screen.queryByRole('option', { name: /user-only-opus/ })).not.toBeInTheDocument()
 
       // Shared refresh button triggers POST /api/admin/ai-models/refresh
       await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
@@ -4545,16 +4516,18 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       storedProvider: 'customgw',
       catalogKey: 'CustomGW',
       expectedProviderLabel: 'CustomGW',
+      searchQuery: 'customgw',
     },
     {
-      label: 'built-in provider',
-      storedProvider: 'openai',
-      catalogKey: 'openai',
-      expectedProviderLabel: 'OpenAI',
+      label: 'hyphenated built-in provider',
+      storedProvider: 'amazon-bedrock',
+      catalogKey: 'amazon-bedrock',
+      expectedProviderLabel: 'Amazon Bedrock',
+      searchQuery: 'amazon-bedrock',
     },
   ])(
-    'displays canonical $label spelling in support_chat_provider and keeps session-unsupported models visible and disabled in support_chat_model (#771)',
-    async ({ storedProvider, catalogKey, expectedProviderLabel }) => {
+    'formats $label in support_chat_provider (searchable by exact ID) and renders disabled session-unsupported models with tooltip reason in real ModelCombobox (#771)',
+    async ({ storedProvider, catalogKey, expectedProviderLabel, searchQuery }) => {
       const user = userEvent.setup()
       const unsupportedReason = 'Missing contextWindow/maxTokens in models.json'
       const providerModels = [
@@ -4625,22 +4598,77 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       renderRouted('/admin/settings?tab=Server')
       await waitForRow('support_chat_provider')
 
-      // Canonical provider label shown in trigger and dropdown with no duplicate lowercased row
+      // Canonical provider label shown in trigger and dropdown with no duplicate lowercased row,
+      // and searchable by the exact machine ID (e.g. "amazon-bedrock" -> "Amazon Bedrock").
       const providerTrigger = screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })
       await waitFor(() => expect(providerTrigger).toHaveTextContent(expectedProviderLabel))
       await user.click(providerTrigger)
       expect(optionNames()).toEqual([expectedProviderLabel])
+      fireEvent.change(searchBox('SUPPORT_CHAT_PROVIDER'), { target: { value: searchQuery } })
+      expect(optionNames()).toEqual([expectedProviderLabel])
+      fireEvent.keyDown(searchBox('SUPPORT_CHAT_PROVIDER'), { key: 'Escape' })
 
-      // support_chat_model includes both supported and session-unsupported server models (with reason)
-      // while excluding user-only models
+      // Real ModelCombobox shows supported model enabled, session-unsupported model disabled with
+      // aria-disabled="true" + tooltip reason, and omits user-only models.
       const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
       await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
-      const combo = within(modelRow).getByTestId('model-combobox')
-      expect(combo).toHaveAttribute('data-option-ids', 'model-ready,model-undeclared')
-      expect(combo).toHaveAttribute('data-disabled-session-ids', 'model-undeclared')
-      expect(combo).toHaveAttribute('data-unsupported-reasons', `model-undeclared:${unsupportedReason}`)
-      expect(combo).toHaveAttribute('data-force-server', 'true')
-      expect(combo).toHaveAttribute('data-disable-unsessionable', 'true')
+      const comboInput = within(modelRow).getByRole('combobox')
+      await user.click(comboInput)
+
+      const readyOption = screen.getByRole('option', { name: /model-ready/ })
+      expect(readyOption).not.toHaveAttribute('aria-disabled', 'true')
+      expect(screen.queryByRole('option', { name: /model-user-only/ })).not.toBeInTheDocument()
+
+      const unsupportedOption = screen.getByRole('option', { name: /model-undeclared/ })
+      expect(unsupportedOption).toHaveAttribute('aria-disabled', 'true')
+      // Clicking the disabled option must not select it
+      fireEvent.mouseDown(unsupportedOption)
+      expect(comboInput).toHaveValue('model-ready')
+      // Hovering reveals the unsupported reason in the Radix tooltip
+      await user.hover(unsupportedOption)
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(unsupportedReason)
     },
   )
+
+  it('keeps case-distinct providers distinguishable and survives prototype-key providers before catalog load (#771)', async () => {
+    const user = userEvent.setup()
+    // Empty plain-object catalog + prototype-key provider ("constructor") must not crash
+    catalog = { providers: {}, providerStatus: {}, providerKeys: [], loaded: false }
+    const settings = [
+      mk('enable_support_chat', 'Server', 'true', {
+        type: 'boolean',
+        label: 'Enable Support Chat',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+      }),
+      mk('support_chat_provider', 'Server', 'constructor', {
+        label: 'Support Chat provider',
+        options_source: 'providers',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+        visible_when: { key: 'enable_support_chat', in: ['true'] },
+      }),
+      mk('support_chat_model', 'Server', '', {
+        label: 'Support Chat model',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+        visible_when: { key: 'enable_support_chat', in: ['true'] },
+      }),
+    ]
+    get.mockImplementation(async (path: string) => {
+      if (path === '/api/admin/settings') return settings as never
+      if (path === '/api/ai-models') return { providers: { Foo: [], foo: [] } } as never
+      return [] as never
+    })
+
+    renderRouted('/admin/settings?tab=Server')
+    await waitForRow('support_chat_provider')
+
+    const providerTrigger = screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })
+    await user.click(providerTrigger)
+    expect(optionNames()).toEqual(['Foo', 'foo', 'constructor'])
+  })
 })

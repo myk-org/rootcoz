@@ -1965,11 +1965,27 @@ export function ServerSettingsPage() {
           ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
           : undefined
         const isSupportChatProvider = setting.key === 'support_chat_provider'
+        const providerChoices = isSupportChatProvider
+          ? [...(dynamic?.options ?? []), ...(setting.value ? [setting.value] : [])]
+          : []
+        const caseCollidingProviders = new Set<string>()
+        if (isSupportChatProvider) {
+          const spellingsByFold = new Map<string, Set<string>>()
+          for (const rawId of providerChoices) {
+            const fold = rawId.toLowerCase()
+            let bucket = spellingsByFold.get(fold)
+            if (!bucket) {
+              bucket = new Set<string>()
+              spellingsByFold.set(fold, bucket)
+            }
+            bucket.add(rawId)
+          }
+          for (const [fold, spellings] of spellingsByFold) {
+            if (spellings.size > 1) caseCollidingProviders.add(fold)
+          }
+        }
         const supportProviderLabels = isSupportChatProvider
-          ? disambiguateProviderLabels(
-              [...(dynamic?.options ?? []), setting.value],
-              aiOriginalIds,
-            )
+          ? disambiguateProviderLabels(providerChoices, aiOriginalIds)
           : undefined
         return (
           <EnumSettingRow
@@ -1979,7 +1995,12 @@ export function ServerSettingsPage() {
             dynamic={dynamic}
             formatOptionLabel={
               isSupportChatProvider
-                ? (value) => formatProviderLabel(value, aiOriginalIds, supportProviderLabels)
+                ? (value) =>
+                    // Keep exact spelling when case-distinct variants coexist
+                    // (e.g. both "Foo" and "foo") so admins can tell them apart.
+                    caseCollidingProviders.has(value.toLowerCase())
+                      ? value
+                      : formatProviderLabel(value, aiOriginalIds, supportProviderLabels)
                 : undefined
             }
             caseInsensitiveValueMatch={isSupportChatProvider}
@@ -2665,10 +2686,10 @@ function AiModelSettingRow({
   const trimmedProvider = provider.trim()
   const options = useMemo(
     () =>
-      trimmedProvider
+      editing && trimmedProvider
         ? visibleModels(providers, trimmedProvider, forceServer, providerStatus, canUseServer, canUseFree)
         : [],
-    [providers, trimmedProvider, forceServer, providerStatus, canUseServer, canUseFree],
+    [editing, providers, trimmedProvider, forceServer, providerStatus, canUseServer, canUseFree],
   )
   return (
     <AiSettingRow

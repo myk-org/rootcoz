@@ -121,8 +121,17 @@ export function SearchableMultiSelect({
 
   const trimmed = query.trim()
   const ranked = options
-    // The label is what the admin reads, so it is what they type.
-    .map(option => ({ option, score: matchScore(option.label ?? option.value, trimmed) }))
+    // Search both the human-readable label and the exact machine value so
+    // admins can type either "Amazon Bedrock" or "amazon-bedrock".
+    .map(option => {
+      const labelScore = option.label ? matchScore(option.label, trimmed) : null
+      const valueScore = matchScore(option.value, trimmed)
+      const score =
+        labelScore === null ? valueScore
+          : valueScore === null ? labelScore
+            : Math.min(labelScore, valueScore)
+      return { option, score }
+    })
     .filter(entry => entry.score !== null)
     // Stable sort: equal scores keep the order the server sent.
     .sort((a, b) => (a.score as number) - (b.score as number))

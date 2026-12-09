@@ -4,6 +4,7 @@ import {
   buildProviderOptions,
   fetchModelsForProvider,
   isAnalysisAiAvailable,
+  refreshAdminProviderCatalog,
   resetProviderCatalogCache,
   usableModels,
   useCatalogProviderLabels,
@@ -434,6 +435,57 @@ describe('providerCatalog unified module', () => {
       })
       await waitFor(() => expect(result.current.providerKeys).toEqual(['prov3']))
       expect(getMock).toHaveBeenCalledTimes(3)
+    })
+
+    it('refreshAdminProviderCatalog waits for the triggered catalog GET before resolving and usableModels ignores prototype keys', async () => {
+      // Prototype keys on a plain object must never throw
+      expect(usableModels({}, 'constructor', true, {})).toEqual([])
+      expect(visibleModels({}, 'toString', false, {}, true, false)).toEqual([])
+
+      let resolveReload!: (v: AiModelsResponse) => void
+      let fetchCount = 0
+      getMock.mockImplementation(() => {
+        fetchCount++
+        if (fetchCount === 1) {
+          return Promise.resolve({
+            providers: { openai: [{ id: 'm1', name: 'M1', provider: 'openai', credential_sources: ['server'] }] },
+            provider_status: {},
+          } satisfies AiModelsResponse)
+        }
+        return new Promise<AiModelsResponse>((r) => {
+          resolveReload = r
+        })
+      })
+      postMock.mockResolvedValue({ ok: true })
+
+      const { result } = renderHook(() => useProviderCatalog())
+      await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m1']))
+
+      let settled = false
+      const refreshPromise = refreshAdminProviderCatalog().then(() => {
+        settled = true
+      })
+
+      // POST finishes, GET is still pending -> refreshPromise must stay unsettled
+      await waitFor(() => expect(fetchCount).toBe(2))
+      expect(settled).toBe(false)
+
+      await act(async () => {
+        resolveReload({
+          providers: {
+            openai: [
+              { id: 'm1', name: 'M1', provider: 'openai', credential_sources: ['server'] },
+              { id: 'm2', name: 'M2', provider: 'openai', credential_sources: ['server'] },
+            ],
+          },
+          provider_status: {},
+        })
+        await refreshPromise
+      })
+
+      expect(settled).toBe(true)
+      expect(getMock).toHaveBeenCalledTimes(2)
+      await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m1', 'm2']))
     })
   })
 })
