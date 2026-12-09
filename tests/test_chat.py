@@ -6414,10 +6414,22 @@ async def test_chat_turn_with_no_answer_still_fails_and_drops_the_session(
     (success, text, session_id), requests, _warnings = await _chat_turn(
         monkeypatch, tmp_path, handle
     )
+    from rootcoz import ai_client
+
     assert success is False
-    # A user-keyed failure never echoes the provider body: the fixed auth signal does.
-    assert text == "authentication required"
+    # A user-keyed failure never echoes the provider body: the fixed auth signal
+    # flows through format_chat_ai_user_error into the user-visible chat sentence.
     assert "Incorrect API key" not in text
+    assert (
+        ai_client.format_chat_ai_user_error(
+            text,
+            is_admin=False,
+            ai_provider="openai",
+            ai_model="m",
+            credential_source="user",
+        )
+        == "openai authentication failed. Check your API key in Profile Settings."
+    )
     assert session_id is None
     # The freshly created session is deleted: nothing is left to resume.
     assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
