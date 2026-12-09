@@ -12,6 +12,7 @@ const SUPPORT_CHAT_SETTING_KEYS = new Set([
   'enable_support_chat',
   'support_chat_provider',
   'support_chat_model',
+  'support_chat_thinking_level',
   'support_chat_allow_writes',
 ])
 

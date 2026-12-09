@@ -49,12 +49,15 @@ import {
 } from 'lucide-react'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
+import { NON_REASONING_HINT } from '@/components/shared/ThinkingLevelPicker'
+import { parsePeerConfigString, serializePeerConfigs } from '@/lib/peerConfigs'
 import { ProviderSelect } from '@/components/shared/ProviderSelect'
 import { ModelCombobox } from '@/components/shared/ModelCombobox'
 import { TestResultBanner } from '@/components/shared/TestResultBanner'
 import {
   analysisAiUnavailablePart,
   isAnalysisAiAvailable,
+  isModelReasoningSupported,
   normalizeProvider,
   useProviderCatalog,
   useProviderModels,
@@ -387,42 +390,6 @@ const initialState: PageState = {
 // ---------------------------------------------------------------------------
 // Parse / serialize helpers
 // ---------------------------------------------------------------------------
-
-function splitOutsideBrackets(raw: string): string[] {
-  const parts: string[] = []
-  let current = ''
-  let depth = 0
-  for (const ch of raw) {
-    if (ch === '[') { depth++; current += ch }
-    else if (ch === ']') { depth--; current += ch }
-    else if (ch === ',' && depth === 0) { parts.push(current); current = '' }
-    else { current += ch }
-  }
-  if (current) parts.push(current)
-  return parts
-}
-
-function parsePeerConfigString(raw: string): PeerConfigWithId[] {
-  if (!raw || !raw.trim()) return []
-  const result: PeerConfigWithId[] = []
-  for (const entry of splitOutsideBrackets(raw)) {
-    const trimmed = entry.trim()
-    if (!trimmed.includes(':')) continue
-    const [provider, ...modelParts] = trimmed.split(':')
-    const ai_provider = provider.trim()
-    const ai_model = modelParts.join(':').trim()
-    if (!ai_provider || !ai_model) continue
-    result.push({ id: crypto.randomUUID(), ai_provider, ai_model })
-  }
-  return result
-}
-
-function serializePeerConfigs(configs: PeerConfigWithId[]): string {
-  return configs
-    .filter(c => c.ai_provider && c.ai_model)
-    .map(c => `${c.ai_provider}:${c.ai_model}`)
-    .join(',')
-}
 
 function parseAdditionalReposString(raw: string): RepoWithId[] {
   if (!raw || !raw.trim()) return []
@@ -1906,6 +1873,7 @@ export function ServerSettingsPage() {
               peerConfigs={peers}
               setPeerConfigs={setPeers}
               addLabel="Add peer configuration"
+              primaryThinkingLevel={settingValue('ai_thinking_level') || 'off'}
             />
             {(peersDirty || setting.source === 'db') && (
               <div className="flex items-center gap-2 pt-1">
@@ -2028,16 +1996,31 @@ export function ServerSettingsPage() {
 
       // ---- Enumerated settings: a picker, not a free-text box (#379) ----
       if (setting.options?.length || setting.options_source) {
+        const nonReasoningThinking =
+          (setting.key === 'ai_thinking_level' &&
+            isModelReasoningSupported(
+              aiProviders,
+              settingValue('ai_provider'),
+              settingValue('ai_model'),
+            ) === false) ||
+          (setting.key === 'support_chat_thinking_level' &&
+            isModelReasoningSupported(
+              aiProviders,
+              settingValue('support_chat_provider'),
+              settingValue('support_chat_model'),
+            ) === false)
         return (
           <EnumSettingRow
             key={setting.key}
-            setting={setting}
+            setting={nonReasoningThinking ? { ...setting, value: 'off' } : setting}
             saveToDbNode={saveToDbNode(setting)}
             dynamic={
               setting.options_source
                 ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
                 : undefined
             }
+            disabled={nonReasoningThinking}
+            hint={nonReasoningThinking ? NON_REASONING_HINT : undefined}
             saving={state.saving}
             resetting={state.resettingKey === setting.key}
             historyKey={state.historyKey}
@@ -2670,6 +2653,8 @@ interface EnumSettingRowProps {
   saveToDbNode?: React.ReactNode
   /** Runtime choices for an options_source setting (undefined = fixed options). */
   dynamic?: DynamicOptions
+  disabled?: boolean
+  hint?: string
   saving: boolean
   resetting: boolean
   historyKey: string
@@ -2683,6 +2668,7 @@ interface EnumSettingRowProps {
 interface EnumPickerProps {
   setting: ServerSetting
   options: string[]
+  disabled?: boolean
   saving: boolean
   onSave: (value: string) => void
 }
@@ -2691,6 +2677,8 @@ function EnumSettingRow({
   setting,
   saveToDbNode,
   dynamic,
+  disabled = false,
+  hint,
   saving,
   resetting,
   historyKey,
@@ -2726,12 +2714,14 @@ function EnumSettingRow({
           options={options}
           disabledOptions={dynamic?.disabled ?? {}}
           loading={dynamic?.status === 'loading'}
+          disabled={disabled}
           saving={saving}
           onSave={onSave}
         />
       ) : (
-        <SingleValuePicker setting={setting} options={options} saving={saving} onSave={onSave} />
+        <SingleValuePicker setting={setting} options={options} disabled={disabled} saving={saving} onSave={onSave} />
       )}
+      {hint && <p className="text-xs text-text-tertiary">{hint}</p>}
       {setting.source === 'db' && setting.updated_by && (
         <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
       )}
@@ -2749,7 +2739,7 @@ function EnumSettingRow({
   )
 }
 
-function SingleValuePicker({ setting, options, saving, onSave }: EnumPickerProps) {
+function SingleValuePicker({ setting, options, disabled = false, saving, onSave }: EnumPickerProps) {
   // A stored value the server no longer offers must stay visible (and
   // selectable) rather than silently vanish from the control.
   const choices = setting.value && !options.includes(setting.value)
@@ -2764,7 +2754,7 @@ function SingleValuePicker({ setting, options, saving, onSave }: EnumPickerProps
       // Enumerated values the server lets an admin extend (a newly published
       // Datadog region) must be typable here too, not only pickable.
       allowCustom={setting.allow_custom}
-      disabled={saving}
+      disabled={saving || disabled}
       placeholder="Not set"
       onChange={next => onSave(next[0])}
     />
@@ -2776,6 +2766,7 @@ function MultiValuePicker({
   options,
   disabledOptions,
   loading,
+  disabled = false,
   saving,
   onSave,
 }: EnumPickerProps & {
@@ -2795,7 +2786,7 @@ function MultiValuePicker({
       }))}
       loading={loading}
       allowCustom={setting.allow_custom}
-      disabled={saving}
+      disabled={saving || disabled}
       placeholder={loading ? 'Loading choices…' : 'Add…'}
       onChange={next => onSave(next.join(','))}
     />

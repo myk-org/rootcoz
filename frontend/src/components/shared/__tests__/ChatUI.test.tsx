@@ -103,7 +103,7 @@ it('loads history without POST init and starts only with a valid catalog pair', 
   await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
   await user.click(await screen.findByRole('option', { name: /gpt.*User/i }))
   await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'openai', ai_model: 'gpt' }))
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'openai', ai_model: 'gpt', thinking_level: 'off' }))
   expect(screen.queryByRole('combobox', { name: 'AI Provider' })).not.toBeInTheDocument()
   expect(screen.getByText('OpenAI / gpt · User')).toBeInTheDocument()
   await user.type(screen.getByPlaceholderText(/Ask a question/), 'hello')
@@ -131,7 +131,7 @@ it('offers server models only with the grant, and pins the reported source in me
   render(page('claude', 'sonnet'))
   await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
   await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'claude', ai_model: 'sonnet' }))
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'claude', ai_model: 'sonnet', thinking_level: 'off' }))
   await user.type(screen.getByPlaceholderText(/Ask a question/), 'hello')
   await user.click(screen.getByRole('button', { name: 'Send message' }))
   expect(post).toHaveBeenCalledWith('/api/chat/job', { message: 'hello', ai_provider: 'claude', ai_model: 'sonnet' })
@@ -152,7 +152,7 @@ it('opens on the remembered pair and offers no server-default reset', async () =
   await user.keyboard('{Escape}')
 
   await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'claude', ai_model: 'sonnet' }))
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'claude', ai_model: 'sonnet', thinking_level: 'off' }))
 })
 
 it('ignores a cleared remembered pair so chat starts on the analysed pair', async () => {
@@ -299,7 +299,7 @@ it('keeps orphaned history readable but requires Start before sending', async ()
   expect(screen.getByPlaceholderText(/Ask a question/)).toBeDisabled()
   expect(remove).not.toHaveBeenCalled()
   await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'openai', ai_model: 'gpt' })
+  expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'openai', ai_model: 'gpt', thinking_level: 'off' })
   expect(remove).not.toHaveBeenCalled()
 })
 
@@ -556,7 +556,7 @@ it('accepts manual model IDs only when a user key cannot list models', async () 
   await user.type(screen.getByRole('combobox', { name: 'AI Model' }), 'manual-id')
   expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled()
   await user.click(screen.getByRole('button', { name: 'Start Chat' }))
-  expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'openrouter', ai_model: 'manual-id' })
+  expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'openrouter', ai_model: 'manual-id', thinking_level: 'off' })
 })
 
 it('does not delete a same-metadata replacement started in another tab before preflight', async () => {

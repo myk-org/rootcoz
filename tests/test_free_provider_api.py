@@ -390,7 +390,14 @@ async def test_removed_free_pair_retires_server_chat_session(tmp_path, monkeypat
         ai_model="glm-5-3",
         session_id="sess-1",
     )
-    await storage.save_ai_session_source("sess-1", "freechatter", "EnMaaS", "server")
+    await storage.save_ai_session_source(
+        "sess-1",
+        "freechatter",
+        "EnMaaS",
+        "server",
+        thinking_level="off",
+        backup_models_locked=True,
+    )
 
     # Pair still declared → session usable.
     session = await _available_chat_session("job-1", "freechatter")

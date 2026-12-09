@@ -256,7 +256,10 @@ async def test_call_ai_passes_exact_catalog_pair_to_sidecar(
     finally:
         ai_client.ai_username.reset(token)
     assert result.credential_source == "server"
-    call.assert_awaited_once_with("prompt", ai_provider=provider, ai_model=model)
+    assert result.thinking_level == "off"
+    call.assert_awaited_once_with(
+        "prompt", ai_provider=provider, ai_model=model, thinking_level="off"
+    )
 
 
 @pytest.mark.asyncio
