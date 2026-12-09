@@ -156,8 +156,12 @@ _ESCAPED_LINK_LABEL_RE = re.compile(r"\\([\[\]|{}])")
 # Single-pass linear-time inline grammar using possessive quantifiers and
 # bracket-excluding character classes to eliminate catastrophic backtracking.
 _INLINE_RE = re.compile(
+    # Paired backslashes (\\) and escaped opening brackets (\[) as literal text
+    # so even/odd backslash runs before `[` are resolved in O(n) without letting
+    # any bracket link alternative match an escaped `[`.
+    r"(?P<escaped>\\\\|\\\[)"
     # Double-backtick inline code (allows single backticks inside)
-    r"``(?P<code2>(?:[^`\n]|`(?!`))++)``"
+    r"|``(?P<code2>(?:[^`\n]|`(?!`))++)``"
     # Single-backtick inline code
     r"|`(?P<code1>[^`\n]++)`"
     # Jira wiki monospace {{...}} (allows escaped \{ and \})
@@ -165,8 +169,7 @@ _INLINE_RE = re.compile(
     # Markdown link [text](url) with balanced single-level parens in URL
     r"|\[(?P<md_text>[^\[\]\n]++)\]\([ \t]*+(?P<md_url>(?:[^()\s]++|\([^()\s]*+\))++)[ \t]*+\)"
     # Jira wiki link [text|url] (allows escaped delimiters in label & IPv6 brackets in URL)
-    # (?<!\\) prevents re-entering wiki_text at escaped \[ tokens already consumed by the body
-    r"|(?<!\\)\[(?P<wiki_text>(?:\\[\[\]|{}]|[^\[\]|\n])++)\|(?P<wiki_url>(?:\[[0-9a-fA-F:.%]++\]|[^\[\]\n])++)\]"
+    r"|\[(?P<wiki_text>(?:\\\\|\\[\[\]|{}]|[^\[\]|\n])++)\|(?P<wiki_url>(?:\[[0-9a-fA-F:.%]++\]|[^\[\]\n])++)\]"
     # Jira wiki bare HTTP(S) URL link [http(s)://...]
     r"|\[(?P<bare_url>https?://(?:\[[0-9a-fA-F:.%]++\]|[^\[\]\n])++)\]"
     # Markdown bold **...**
@@ -230,61 +233,81 @@ def _parse_inlines(text: str, *, depth: int = 0) -> tuple[Inline, ...]:
         return (Text(_unescape_braces(text)),)
 
     nodes: list[Inline] = []
+    text_buf: list[str] = []
+
+    def _flush_text() -> None:
+        if text_buf:
+            nodes.append(Text("".join(text_buf)))
+            text_buf.clear()
+
     pos = 0
     for match in _INLINE_RE.finditer(text):
         if match.start() > pos:
             chunk = _unescape_braces(text[pos : match.start()])
             if chunk:
-                nodes.append(Text(chunk))
+                text_buf.append(chunk)
 
-        if (code2 := match.group("code2")) is not None:
+        if (escaped := match.group("escaped")) is not None:
+            text_buf.append(escaped)
+        elif (code2 := match.group("code2")) is not None:
+            _flush_text()
             nodes.append(CodeSpan(_strip_commonmark_code_padding(code2)))
         elif (code1 := match.group("code1")) is not None:
+            _flush_text()
             nodes.append(CodeSpan(_strip_commonmark_code_padding(code1)))
         elif (wiki_mono := match.group("wiki_mono")) is not None:
+            _flush_text()
             nodes.append(CodeSpan(_unescape_braces(wiki_mono)))
         elif (md_text := match.group("md_text")) is not None:
             href = sanitize_http_href(match.group("md_url"))
             label = _unescape_braces(md_text)
             if href:
+                _flush_text()
                 nodes.append(Link(text=label, href=href))
             elif label:
-                nodes.append(Text(label))
+                text_buf.append(label)
         elif (wiki_text := match.group("wiki_text")) is not None:
             href = sanitize_http_href(match.group("wiki_url"))
             label = _ESCAPED_LINK_LABEL_RE.sub(r"\1", wiki_text)
             if href:
+                _flush_text()
                 nodes.append(Link(text=label, href=href))
             elif label:
-                nodes.append(Text(label))
+                text_buf.append(label)
         elif (bare_url := match.group("bare_url")) is not None:
             href = sanitize_http_href(bare_url)
             if href:
+                _flush_text()
                 # Never reuse raw bare_url as visible label: userinfo must be stripped.
                 nodes.append(Link(text=href, href=href))
             else:
                 safe_fallback = strip_url_userinfo(bare_url)
                 if safe_fallback:
-                    nodes.append(Text(safe_fallback))
+                    text_buf.append(safe_fallback)
         elif (strong_md := match.group("strong_md")) is not None:
             children = _parse_inlines(strong_md, depth=depth + 1)
             if children:
+                _flush_text()
                 nodes.append(Strong(children))
         elif (strong_under := match.group("strong_under")) is not None:
             children = _parse_inlines(strong_under, depth=depth + 1)
             if children:
+                _flush_text()
                 nodes.append(Strong(children))
         elif (strong_wiki := match.group("strong_wiki")) is not None:
             children = _parse_inlines(strong_wiki, depth=depth + 1)
             if children:
+                _flush_text()
                 nodes.append(Strong(children))
         elif (em_text := match.group("em_text")) is not None:
             children = _parse_inlines(em_text, depth=depth + 1)
             if children:
+                _flush_text()
                 nodes.append(Em(children))
         elif (strike := match.group("strike")) is not None:
             children = _parse_inlines(strike, depth=depth + 1)
             if children:
+                _flush_text()
                 nodes.append(Strike(children))
 
         pos = match.end()
@@ -292,7 +315,8 @@ def _parse_inlines(text: str, *, depth: int = 0) -> tuple[Inline, ...]:
     if pos < len(text):
         tail = _unescape_braces(text[pos:])
         if tail:
-            nodes.append(Text(tail))
+            text_buf.append(tail)
+    _flush_text()
     return tuple(nodes)
 
 

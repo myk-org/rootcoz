@@ -807,12 +807,55 @@ class TestInlinesAndSecurity:
         assert ipv6_wiki == "[host|https://[::1]/d?f%5B0%5D=a%7Cb]"
 
     def test_escaped_opening_bracket_is_not_a_wiki_link(self) -> None:
-        md = r"\[label|https://example.com]"
-        assert text_to_jira_wiki(md) == md
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        nodes = _adf_text_nodes(adf)
-        assert nodes == [{"type": "text", "text": md}]
+        # Odd backslash counts before `[` escape it: no link mark in ADF,
+        # byte-identical text in wiki output.
+        for md in (
+            r"\[label|https://example.com]",
+            r"\[https://label.example/path|https://dest.example]",
+            r"\[https://dest.example]",
+            r"\[label](https://dest.example)",
+            r"\\\[label|https://example.com]",
+        ):
+            assert text_to_jira_wiki(md) == md
+            adf = text_to_adf(md)
+            _assert_valid_adf(adf)
+            assert _adf_text_nodes(adf) == [{"type": "text", "text": md}]
+
+    def test_paired_backslashes_before_link_keep_link(self) -> None:
+        # Even backslash counts before `[` stay literal text and the link
+        # behind them still resolves to its intended destination.
+        for md, label, dest in (
+            (r"\\[label|https://example.com]", "label", "https://example.com"),
+            (r"\\\\[label|https://example.com]", "label", "https://example.com"),
+            (
+                r"\\[https://label.example/path|https://dest.example]",
+                "https://label.example/path",
+                "https://dest.example",
+            ),
+        ):
+            wiki = text_to_jira_wiki(md)
+            assert f"[{label}|{dest}]" in wiki
+            adf = text_to_adf(md)
+            _assert_valid_adf(adf)
+            nodes = _adf_text_nodes(adf)
+            assert nodes[0] == {"type": "text", "text": md[: md.index("[")]}
+            assert nodes[1] == {
+                "type": "text",
+                "text": label,
+                "marks": [{"type": "link", "attrs": {"href": dest}}],
+            }
+
+        table_md = (
+            "| H1 | H2 |\n| --- | --- |\n" + r"| \\[label|https://example.com] | ok |"
+        )
+        assert "[label|https://example.com]" in text_to_jira_wiki(table_md)
+        table_adf = text_to_adf(table_md)
+        _assert_valid_adf(table_adf)
+        assert {
+            "type": "text",
+            "text": "label",
+            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
+        } in _adf_text_nodes(table_adf)
 
     def test_unsafe_links_degrade_to_plain_text(self) -> None:
         for md in (
@@ -898,6 +941,8 @@ class TestAdversarialPerformance:
             "[a](http://x" * 2000,
             r"\[" * 5000,
             r"\\[" * 5000,
+            r"\\\[" * 5000,
+            r"[\[" * 5000,
             "> " * 100 + "deep",
             "\n".join(f"{'  ' * i}- item" for i in range(1000)),
         ],
