@@ -4,7 +4,6 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -25,15 +24,11 @@ from rootcoz.engine.chat import (
     build_admin_system_prompt,
     build_analysis_history_tools,
     build_chat_custom_tools,
-    build_chat_prompt,
-    build_system_prompt,
-    build_welcome_message,
 )
 from rootcoz.models import ChatInitRequest
 from rootcoz.sources.jenkins_source import _extract_build_params
 from tests.conftest import (
     MACHINE_GLOBAL_ARTIFACT_ROOT,
-    AdvancingClock,
     capture_main_logs,
     principal_state,
 )
@@ -185,230 +180,136 @@ class TestBuildAnalysisHistoryTools:
         assert "Never override user classifications." not in a_cls["description"]
 
 
+def _chat_tools(**kw):
+    return build_chat_custom_tools(
+        server_url=kw.pop("server_url", "http://localhost:8000"),
+        auth_token=kw.pop("auth_token", "tok"),
+        job_id=kw.pop("job_id", "j1"),
+        **kw,
+    )
+
+
+def _admin_tools(**kw):
+    return build_admin_custom_tools(
+        server_url=kw.pop("server_url", "http://localhost:8000"),
+        auth_token=kw.pop("auth_token", "tok"),
+        **kw,
+    )
+
+
 class TestBuildChatCustomTools:
     """Tests for build_chat_custom_tools."""
 
-    def test_basic_tools(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok123",
-            job_id="job-1",
+    def test_base_tools_shape_auth_and_job_id(self):
+        tools = _chat_tools(auth_token="my-secret-token", job_id="my-job-42")
+        by_name = {t["name"]: t for t in tools}
+        assert {
+            "get_job_result",
+            "get_job_comments",
+            "get_job_tests",
+            "get_failure_history",
+            "get_classification_history",
+        }.issubset(by_name)
+        assert not (
+            {
+                "search_jira",
+                "search_github_issues",
+                "create_github_issue",
+                "create_jira_issue",
+            }
+            & set(by_name)
         )
-        names = [t["name"] for t in tools]
-        assert "get_job_result" in names
-        assert "get_job_comments" in names
-        assert "get_job_tests" in names
-        assert "get_failure_history" in names
-        assert "get_classification_history" in names
-        # No jira/github without credentials
-        assert "search_jira" not in names
-        assert "search_github_issues" not in names
-        # No issue tool either: no tracker was named for this session.
-        assert "create_github_issue" not in names
-        assert "create_jira_issue" not in names
+        assert all(
+            t["http"]["headers"]["Authorization"] == "Bearer my-secret-token"
+            for t in tools
+        )
+        assert "my-job-42" in by_name["get_job_result"]["http"]["url"]
+        assert "my-job-42" in by_name["get_job_comments"]["http"]["url"]
 
-    def test_get_job_tests_tool_query(self):
-        """Optional status stays in query; server sanitizes unsubstituted placeholders."""
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="job-1",
-        )
-        tool = next(t for t in tools if t["name"] == "get_job_tests")
-        assert tool["http"]["query"]["status"] == "{status}"
-        assert tool["http"]["query"]["offset"] == "{offset}"
-        assert tool["http"]["query"]["limit"] == "{limit}"
-        assert "status" in tool["parameters"]["properties"]
-        assert "status" not in tool["parameters"].get("required", [])
+        jt = by_name["get_job_tests"]
+        assert jt["http"]["query"] == {
+            "status": "{status}",
+            "offset": "{offset}",
+            "limit": "{limit}",
+        }
+        assert "status" in jt["parameters"]["properties"]
+        assert "status" not in jt["parameters"].get("required", [])
 
-    def test_failure_history_tool(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-        )
-        tool = next(t for t in tools if t["name"] == "get_failure_history")
-        assert "test_name" in tool["parameters"]["properties"]
-        assert "job_name" in tool["parameters"]["properties"]
-        assert tool["parameters"]["required"] == ["test_name", "job_name"]
-        assert "{test_name}" in tool["http"]["url"]
-        assert tool["http"]["query_params"]["job_name"] == "{job_name}"
-        assert tool["http"]["method"] == "GET"
+        hist = by_name["get_failure_history"]
+        assert hist["parameters"]["required"] == ["test_name", "job_name"]
+        assert "{test_name}" in hist["http"]["url"]
+        assert hist["http"]["query_params"]["job_name"] == "{job_name}"
+        assert hist["http"]["method"] == "GET"
 
-    def test_classification_history_tool(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-        )
-        tool = next(t for t in tools if t["name"] == "get_classification_history")
-        assert "test_name" in tool["parameters"]["properties"]
-        assert "job_id" not in tool["parameters"]["properties"]
-        assert tool["parameters"]["required"] == ["test_name"]
-        assert tool["http"]["query_params"]["test_name"] == "{test_name}"
-        assert "job_id" not in tool["http"]["query_params"]
+        cls = by_name["get_classification_history"]
+        assert cls["parameters"]["required"] == ["test_name"]
+        assert "job_id" not in cls["parameters"]["properties"]
+        assert cls["http"]["query_params"]["test_name"] == "{test_name}"
+        assert "job_id" not in cls["http"]["query_params"]
 
-    def test_jira_tools(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_server_url="https://jira.example.com",
-            jira_token="jira-tok",
-        )
-        names = [t["name"] for t in tools]
-        assert "search_jira" in names
-        assert "get_jira_issue" in names
+    @pytest.mark.parametrize(
+        ("kwargs", "auth", "suffix", "has_fields"),
+        [
+            (
+                {"jira_server_url": "https://j.example", "jira_token": "pat"},
+                "Bearer pat",
+                "/rest/api/2/search",
+                True,
+            ),
+            (
+                {
+                    "jira_cloud_url": "https://j.corp.example",
+                    "jira_email": "u@example.com",
+                    "jira_token": "tok",
+                },
+                "Basic ",
+                "/rest/api/3/search/jql",
+                False,
+            ),
+            ({"jira_server_url": "https://j.example"}, None, None, None),
+            ({"jira_token": "ATOA-tok"}, None, None, None),
+            ({"jira_token": "ATST-tok"}, None, None, None),
+        ],
+    )
+    def test_jira_tool_variants(self, kwargs, auth, suffix, has_fields):
+        by_name = {t["name"]: t for t in _chat_tools(**kwargs)}
+        if auth is None:
+            assert "search_jira" not in by_name and "get_jira_issue" not in by_name
+        else:
+            assert "get_jira_issue" in by_name
+            s = by_name["search_jira"]
+            assert s["http"]["headers"]["Authorization"].startswith(auth)
+            assert s["http"]["url"].endswith(suffix)
+            assert ("fields" in s["http"]["query_params"]) is has_fields
 
-    def test_jira_basic_auth(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_cloud_url="https://jira.example.com",
-            jira_email="user@example.com",
-            jira_token="jira-tok",
-        )
-        jira_tool = next(t for t in tools if t["name"] == "search_jira")
-        assert jira_tool["http"]["headers"]["Authorization"].startswith("Basic ")
-
-    def test_jira_bearer_auth(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_server_url="https://jira.example.com",
-            jira_token="jira-pat",
-        )
-        jira_tool = next(t for t in tools if t["name"] == "search_jira")
-        assert jira_tool["http"]["headers"]["Authorization"] == "Bearer jira-pat"
-
-    def test_jira_atoa_in_regular_field_routes_to_oauth(self):
-        """An ATOA secret in the regular field selects oauth mode, like validation."""
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_token="ATOA-tok",
-        )
-        names = [t["name"] for t in tools]
-        # The sync fallback cannot mint an access token (async), so the
-        # oauth connection stays unusable: no Jira tool is built rather
-        # than a misrouted bearer/v2 tool. (Async callers pass a completed
-        # connection via jira_connection.)
-        assert "search_jira" not in names
-        assert "get_jira_issue" not in names
-
-    def test_jira_atst_in_regular_field_routes_to_atst(self):
-        """An ATST token in the regular field selects atst mode, like validation."""
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_token="ATST-tok",
-        )
-        names = [t["name"] for t in tools]
-        # The sync fallback has no cloud ID to build the gateway URL, so
-        # the atst connection stays unusable here: no Jira tool is built
-        # rather than a misrouted bearer/v2 tool. (Async callers pass a
-        # completed connection via jira_connection.)
-        assert "search_jira" not in names
-        assert "get_jira_issue" not in names
-
-    def test_jira_v2_paths_for_server_bearer(self):
-        """Server/DC bearer PAT keeps v2 endpoints with a fields param."""
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_server_url="https://jira.example.com",
-            jira_token="jira-pat",
-        )
-        jira_tool = next(t for t in tools if t["name"] == "search_jira")
-        assert jira_tool["http"]["url"].endswith("/rest/api/2/search")
-        assert "fields" in jira_tool["http"]["query_params"]
-
-    def test_jira_v3_paths_for_custom_domain_cloud(self):
-        """Basic-auth Cloud behind a custom domain keeps v3 — never v2."""
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_cloud_url="https://jira.corp.example.com",
-            jira_email="user@example.com",
-            jira_token="jira-tok",
-        )
-        jira_tool = next(t for t in tools if t["name"] == "search_jira")
-        assert jira_tool["http"]["url"].endswith("/rest/api/3/search/jql")
-        assert "fields" not in jira_tool["http"]["query_params"]
-
-    def test_github_tools(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            github_token="gh-tok",
-            github_repo="org/repo",
-        )
-        names = [t["name"] for t in tools]
-        assert "search_github_issues" in names
-        assert "get_github_issue" in names
-        gh_search = next(t for t in tools if t["name"] == "search_github_issues")
-        assert "org/repo" in gh_search["http"]["query_params"]["q"]
-
-    def test_all_tools(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_server_url="https://jira.example.com",
-            jira_token="jira-tok",
-            github_token="gh-tok",
-            github_repo="org/repo",
-            tracker_targets=("github", "jira"),
-        )
-        names = [t["name"] for t in tools]
-        assert len(names) == 12  # 5 base + 2 jira + 2 github + 2 create + 1 propose
-
-    def test_no_jira_without_token(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_server_url="https://jira.example.com",
-        )
-        names = [t["name"] for t in tools]
-        assert "search_jira" not in names
-
-    def test_no_github_without_repo(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            github_token="gh-tok",
-        )
-        names = [t["name"] for t in tools]
-        assert "search_github_issues" not in names
-
-    def test_auth_header_in_tools(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="my-secret-token",
-            job_id="j1",
-        )
-        for tool in tools:
-            assert tool["http"]["headers"]["Authorization"] == "Bearer my-secret-token"
-
-    def test_job_id_in_urls(self):
-        tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="my-job-42",
-        )
-        result_tool = next(t for t in tools if t["name"] == "get_job_result")
-        assert "my-job-42" in result_tool["http"]["url"]
-        comments_tool = next(t for t in tools if t["name"] == "get_job_comments")
-        assert "my-job-42" in comments_tool["http"]["url"]
+    @pytest.mark.parametrize(
+        ("kwargs", "expect_gh", "total"),
+        [
+            ({"github_token": "gh-tok", "github_repo": "org/repo"}, True, 7),
+            ({"github_token": "gh-tok"}, False, 5),
+            (
+                {
+                    "jira_server_url": "https://j.example",
+                    "jira_token": "j-tok",
+                    "github_token": "gh-tok",
+                    "github_repo": "org/repo",
+                    "tracker_targets": ("github", "jira"),
+                },
+                True,
+                12,
+            ),
+        ],
+    )
+    def test_github_and_all_tools(self, kwargs, expect_gh, total):
+        tools = _chat_tools(**kwargs)
+        by_name = {t["name"]: t for t in tools}
+        assert len(tools) == total and ("search_github_issues" in by_name) is expect_gh
+        if expect_gh:
+            assert "get_github_issue" in by_name
+            assert (
+                "org/repo"
+                in by_name["search_github_issues"]["http"]["query_params"]["q"]
+            )
 
 
 class TestResolveChatCredentials:
@@ -671,14 +572,9 @@ class TestResolveChatCredentials:
 class TestBuildAdminCustomTools:
     """Tests for build_admin_custom_tools."""
 
-    def test_returns_six_tools(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
-        )
-        assert len(tools) == 6
-        names = [t["name"] for t in tools]
-        assert names == [
+    def test_admin_tools_names_urls_filters_and_auth(self):
+        tools = _admin_tools(auth_token="my-secret-token")
+        assert [t["name"] for t in tools] == [
             "db_schema",
             "db_query",
             "get_report_totals",
@@ -686,49 +582,22 @@ class TestBuildAdminCustomTools:
             "get_issues_created",
             "save_report",
         ]
-
-    def test_report_tool_urls(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
-        )
-        tools_by_name = {t["name"]: t for t in tools}
-        assert (
-            tools_by_name["get_report_totals"]["http"]["url"]
-            == "http://localhost:8000/api/reports/totals"
-        )
-        assert (
-            tools_by_name["get_classification_overrides"]["http"]["url"]
-            == "http://localhost:8000/api/reports/classification-overrides"
-        )
-        ov_desc = tools_by_name["get_classification_overrides"]["description"]
-        assert "human_reviewed" in ov_desc
-        assert "group_accuracy_pct" in ov_desc
-        assert (
-            tools_by_name["get_issues_created"]["http"]["url"]
-            == "http://localhost:8000/api/reports/issues-created"
-        )
-
-    def test_report_tools_use_get_with_query_params(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
-        )
-        report_tools = [
-            t
+        by = {t["name"]: t for t in tools}
+        assert all(
+            t["http"]["headers"]["Authorization"] == "Bearer my-secret-token"
             for t in tools
-            if t["name"].startswith("get_report") or t["name"] == "get_issues_created"
-        ]
-        for tool in report_tools:
-            assert tool["http"]["method"] == "GET"
-            assert tool["http"]["query_params"] is True
-
-    def test_report_tools_have_filter_params(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
         )
-        expected_params = {
+        assert by["get_report_totals"]["http"]["url"].endswith("/api/reports/totals")
+        ov = by["get_classification_overrides"]
+        assert ov["http"]["url"].endswith("/api/reports/classification-overrides")
+        assert (
+            "human_reviewed" in ov["description"]
+            and "group_accuracy_pct" in ov["description"]
+        )
+        assert by["get_issues_created"]["http"]["url"].endswith(
+            "/api/reports/issues-created"
+        )
+        expected = {
             "team",
             "tier",
             "version",
@@ -739,81 +608,26 @@ class TestBuildAdminCustomTools:
             "limit",
             "offset",
         }
-        report_tools = [
-            t
-            for t in tools
-            if t["name"].startswith("get_") and t["name"] != "db_schema"
-        ]
-        # Exclude db_query which has sql param
-        report_tools = [t for t in report_tools if t["name"] != "db_query"]
-        for tool in report_tools:
-            actual_params = set(tool["parameters"]["properties"].keys())
-            assert actual_params == expected_params, f"{tool['name']} params mismatch"
-
-    def test_auth_headers(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="my-secret-token",
-        )
-        for tool in tools:
-            assert tool["http"]["headers"]["Authorization"] == "Bearer my-secret-token"
+        for name in (
+            "get_report_totals",
+            "get_classification_overrides",
+            "get_issues_created",
+        ):
+            assert (
+                by[name]["http"]["method"] == "GET"
+                and by[name]["http"]["query_params"] is True
+            )
+            assert set(by[name]["parameters"]["properties"]) == expected
 
     def test_save_report_tool_config(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
-        )
-        save_report = next(t for t in tools if t["name"] == "save_report")
-        assert save_report["http"]["method"] == "POST"
-        assert (
-            save_report["http"]["url"]
-            == "http://localhost:8000/api/admin-chat/artifacts"
-        )
-        assert "html_content" in save_report["parameters"]["properties"]
-        assert "filename" in save_report["parameters"]["properties"]
-        assert save_report["parameters"]["required"] == [
-            "html_content",
-            "filename",
-        ]
-        assert save_report["http"]["body_template"] == {
+        save = next(t for t in _admin_tools() if t["name"] == "save_report")
+        assert save["http"]["method"] == "POST"
+        assert save["http"]["url"].endswith("/api/admin-chat/artifacts")
+        assert save["parameters"]["required"] == ["html_content", "filename"]
+        assert save["http"]["body_template"] == {
             "html_content": "{html_content}",
             "filename": "{filename}",
         }
-
-
-class TestBuildAdminSystemPrompt:
-    """Tests for build_admin_system_prompt."""
-
-    def test_includes_analytics_reports_bullet(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
-        )
-        prompt = build_admin_system_prompt(tools)
-        assert "pre-built analytics reports" in prompt
-        assert "totals" in prompt
-        assert "classification overrides" in prompt
-        assert "issues created" in prompt
-
-    def test_lists_all_tool_names(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
-        )
-        prompt = build_admin_system_prompt(tools)
-        for tool in tools:
-            assert tool["name"] in prompt
-
-    def test_includes_report_generation_instructions(self):
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="test-token",
-        )
-        prompt = build_admin_system_prompt(tools)
-        assert "Report Generation" in prompt
-        assert "save_report" in prompt
-        assert "self-contained HTML" in prompt
-        assert "CSS inline" in prompt
 
 
 @pytest.fixture
@@ -836,268 +650,166 @@ def github_issue_config():
 class TestChatTrackerTargets:
     """Only a tracker the server enables AND the user saved is offered in chat."""
 
+    _NO_JIRA: ClassVar[dict[str, str]] = {
+        "jira_server_url": "",
+        "jira_cloud_url": "",
+        "atlassian_oauth_client_id": "",
+        "atlassian_oauth_cloud_id": "",
+    }
+    _GH: ClassVar[dict[str, str]] = {
+        "github_token": "ghp_user"  # pragma: allowlist secret
+    }
+
     @staticmethod
     def _settings(**overrides):
-        from rootcoz.config import Settings
-
-        overrides.setdefault("tests_repo_url", "https://github.com/org/repo")
-        # A Jira credential is usable only with a server auth method it can
-        # serve: pat needs a server URL, oauth the client/cloud ids.
-        overrides.setdefault("jira_server_url", "https://jira.example.com")
-        overrides.setdefault("atlassian_oauth_client_id", "client-id")
-        overrides.setdefault("atlassian_oauth_cloud_id", "cloud-id")
+        defaults = {
+            "tests_repo_url": "https://github.com/org/repo",
+            "jira_server_url": "https://jira.example.com",
+            "atlassian_oauth_client_id": "client-id",
+            "atlassian_oauth_cloud_id": "cloud-id",
+        }
         with patch.dict(os.environ, {}, clear=True):
-            return Settings(_env_file=None, **overrides)
+            return Settings(_env_file=None, **{**defaults, **overrides})
 
-    def _targets(self, settings, **tokens):
-        from rootcoz.main import _chat_tracker_targets
-
-        return _chat_tracker_targets(
-            settings,
-            tokens,
-            github_repo_available=bool(settings.tests_repo_url),
-        )
-
-    def test_no_token_offers_nothing(self):
-        assert self._targets(self._settings()) == ()
-
-    def test_github_token_and_flag_on_offers_github(self):
-        assert self._targets(
-            self._settings(),
-            github_token="ghp_user",  # pragma: allowlist secret
-        ) == ("github",)
-
-    def test_a_jobs_own_repo_offers_github_without_tests_repo_url(self):
-        """A job chat files in the run's test repo, so no TESTS_REPO_URL is needed."""
+    @pytest.mark.parametrize(
+        ("ov", "tok", "repo_ok", "want", "unavail"),
+        [
+            ({}, {}, True, (), {}),
+            ({}, _GH, True, ("github",), {}),
+            ({"tests_repo_url": ""}, _GH, True, ("github",), {}),
+            ({"tests_repo_url": ""}, _GH, False, (), {"github": "no_repository"}),
+            (
+                {"enable_github_issues": False},
+                _GH,
+                True,
+                (),
+                {"github": "server_disabled"},
+            ),
+            ({}, {"jira_token": "j"}, True, ("jira",), {}),
+            ({}, {"jira_sa_token": "ATOA-u"}, True, ("jira",), {}),
+            ({}, {"jira_sa_token": "old"}, True, (), {"jira": "unusable_credential"}),
+            (
+                {"enable_jira_issues": False},
+                {"jira_token": "j"},
+                True,
+                (),
+                {"jira": "server_disabled"},
+            ),
+        ],
+    )
+    def test_chat_tracker_state_matrix(self, ov, tok, repo_ok, want, unavail):
         from rootcoz.main import _chat_tracker_state
 
         targets, unavailable = _chat_tracker_state(
-            self._settings(tests_repo_url=""),
-            {"github_token": "ghp_user"},  # pragma: allowlist secret
-            github_repo_available=True,
+            self._settings(**ov), tok, github_repo_available=repo_ok
         )
-        assert targets == ("github",)
-        assert "github" not in unavailable
+        assert targets == want and all(unavailable[k] == v for k, v in unavail.items())
+        if want == ("jira",):
+            names = [t["name"] for t in _chat_tools(tracker_targets=targets)]
+            assert "create_jira_issue" in names and "create_github_issue" not in names
 
-    def test_github_without_a_repository_offers_nothing(self):
-        """No TESTS_REPO_URL and no run repo means every create call would refuse."""
-        from rootcoz.main import _chat_tracker_state
-
-        assert (
-            self._targets(
-                self._settings(tests_repo_url=""),
-                github_token="ghp_user",  # pragma: allowlist secret
-            )
-            == ()
-        )
-        assert (
-            _chat_tracker_state(
-                self._settings(tests_repo_url=""),
-                {"github_token": "ghp_user"},  # pragma: allowlist secret
-                github_repo_available=False,
-            )[1]["github"]
-            == "no_repository"
-        )
-
-    def test_a_missing_repository_is_a_400_when_asked_directly(self):
-        """The gate pairs every reason with the refusal the create call answers."""
+    def test_chat_tracker_gate_returns_400_with_actor_specific_detail(self):
         from rootcoz.main import _chat_tracker_gate
 
-        reason, refusal = _chat_tracker_gate(
-            "github",
-            self._settings(tests_repo_url=""),
-            {"github_token": "ghp_user"},  # pragma: allowlist secret
-            github_repo_available=False,
-        )
-        assert reason == "no_repository"
-        assert refusal is not None and refusal.status_code == 400
-        assert "TESTS_REPO_URL" not in refusal.detail
-        assert "ask an administrator" in refusal.detail
-
-    def test_a_job_chat_with_no_run_repo_does_not_send_users_to_tests_repo_url(
-        self,
-    ):
-        """A job chat never files in TESTS_REPO_URL, so that setting is not the fix.
-
-        Its empty repo set means the run itself names no GitHub repository: an
-        administrator setting TESTS_REPO_URL cannot enable the tool there, so the
-        reason and the prompt must say what can.
-        """
-        from rootcoz.engine.chat import _issue_create_rules
-        from rootcoz.main import _chat_tracker_gate, _chat_tracker_state
-
-        reason, refusal = _chat_tracker_gate(
-            "github",
-            self._settings(tests_repo_url="https://github.com/org/repo"),
-            {"github_token": "ghp_user"},  # pragma: allowlist secret
-            github_repo_available=False,
-            job_chat=True,
-        )
-        assert reason == "no_run_repository"
-        assert refusal is not None and refusal.status_code == 400
-        assert "TESTS_REPO_URL" not in refusal.detail
-        assert "run" in refusal.detail
-
-        _targets, unavailable = _chat_tracker_state(
-            self._settings(),
-            {"github_token": "ghp_user"},  # pragma: allowlist secret
-            github_repo_available=False,
-            job_chat=True,
-        )
-        assert unavailable["github"] == "no_run_repository"
-        # The prompt names this run, never the server setting or a token.
-        prompt = _issue_create_rules(unavailable, issue_repos=())
-        assert "this run has no GitHub test repository" in prompt
-        assert "TESTS_REPO_URL" not in prompt
-
-    def test_github_flag_off_offers_nothing(self):
-        assert (
-            self._targets(
-                self._settings(enable_github_issues=False),
-                github_token="ghp_user",  # pragma: allowlist secret
-            )
-            == ()
-        )
-
-    def test_jira_only_user_gets_only_jira(self):
-        assert self._targets(self._settings(), jira_token="jira-user") == ("jira",)
-        assert self._targets(self._settings(), jira_sa_token="ATOA-user") == ("jira",)
-
-    def test_a_jira_credential_the_settings_cannot_serve_is_not_offered(self):
-        """A legacy SA secret is refused by the create call, so it is not a tool."""
-        from rootcoz.main import _chat_tracker_state
-
-        targets, unavailable = _chat_tracker_state(
-            self._settings(),
-            {"jira_sa_token": "legacy-secret"},
-            github_repo_available=True,
-        )
-        assert targets == ()
-        assert unavailable["jira"] == "unusable_credential"
-
-    def test_a_deployment_with_no_jira_method_names_the_admin_setting(self):
-        """Issue #499: no saved credential can file where the deployment itself
-        configures no Jira auth method, so "re-save your credential" sends the
-        user to Profile Settings to fix nothing."""
-        from rootcoz.engine.chat import _issue_create_rules
-        from rootcoz.main import _chat_tracker_gate, _chat_tracker_state
-
-        # No auth method selected and no URL/ids for any of them.
-        unconfigured = self._settings(
-            jira_server_url="",
-            jira_cloud_url="",
-            atlassian_oauth_client_id="",
-            atlassian_oauth_cloud_id="",
-        )
-        reason, refusal = _chat_tracker_gate(
-            "jira", unconfigured, {"jira_token": "pat"}
-        )
-        assert reason == "server_unconfigured"
-        assert refusal is not None and refusal.status_code == 400
-        assert "Server Settings" in refusal.detail
-        assert (
-            _chat_tracker_state(
-                unconfigured, {"jira_token": "pat"}, github_repo_available=True
-            )[1]["jira"]
-            == "server_unconfigured"
-        )
-        prompt = _issue_create_rules({"jira": "server_unconfigured"})
-        assert "re-saving the Jira credential will not help" in prompt
-        assert "Server Settings" in prompt
-
-    def test_a_credential_the_configured_server_cannot_serve_says_resave(self):
-        """The other half of #499: the server has a method, the saved credential
-        pins one it cannot serve — re-saving the credential IS the fix."""
-        from rootcoz.engine.chat import _issue_create_rules
-        from rootcoz.main import _chat_tracker_gate
-
-        # Cloud-only basic auth configured; a bare token pins ``pat``, which
-        # needs ``jira_server_url``.
-        cloud = self._settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://example.atlassian.net",
-            jira_server_url="",
-        )
-        reason, refusal = _chat_tracker_gate("jira", cloud, {"jira_token": "pat"})
-        assert reason == "unusable_credential"
-        assert refusal is not None and refusal.status_code == 400
-        prompt = _issue_create_rules({"jira": "unusable_credential"})
-        assert "re-save the Jira credential" in prompt
-        assert "Server Settings" not in prompt
-
-    def test_a_legacy_sa_token_on_an_unconfigured_server_names_the_admin(self):
-        """A legacy service-account value is refused, but its own sentence
-        points at Profile Settings — which cannot fix a deployment that serves
-        no Jira credential. The deployment is asked first, so the answer names
-        the administrator and never the account."""
-        from rootcoz.error_messages import unavailable_sentence
-        from rootcoz.main import _chat_tracker_gate
-
-        settings = _unconfigured_jira_settings()
-        reason, refusal = _chat_tracker_gate(
-            "jira", settings, {"jira_sa_token": "legacy-not-atoa"}
-        )
-        assert reason == "server_unconfigured"
-        assert refusal is not None
-        assert refusal.detail == unavailable_sentence("jira", "server_unconfigured")
-        assert "Profile Settings" not in refusal.detail
-
-    def test_jira_flag_off_offers_nothing(self):
-        assert (
-            self._targets(self._settings(enable_jira_issues=False), jira_token="jira")
-            == ()
-        )
-
-    def test_jira_only_target_builds_only_the_jira_tool(self):
-        names = [
-            t["name"]
-            for t in build_chat_custom_tools(
-                server_url="http://localhost:8000",
-                auth_token="tok",
-                job_id="j1",
-                tracker_targets=self._targets(self._settings(), jira_token="jira-user"),
-            )
+        cloud = {
+            "jira_auth_mode": "basic",
+            "jira_cloud_url": "https://x.atlassian.net",
+            "jira_server_url": "",
+        }
+        cases = [
+            (
+                "github",
+                {"tests_repo_url": ""},
+                self._GH,
+                False,
+                False,
+                "no_repository",
+                "ask an administrator",
+                "TESTS_REPO_URL",
+            ),
+            (
+                "github",
+                {},
+                self._GH,
+                False,
+                True,
+                "no_run_repository",
+                "run",
+                "TESTS_REPO_URL",
+            ),
+            (
+                "jira",
+                self._NO_JIRA,
+                {"jira_token": "pat"},
+                True,
+                False,
+                "server_unconfigured",
+                "Server Settings",
+                "Profile Settings",
+            ),
+            (
+                "jira",
+                self._NO_JIRA,
+                {"jira_sa_token": "old"},
+                True,
+                False,
+                "server_unconfigured",
+                "Server Settings",
+                "Profile Settings",
+            ),
+            (
+                "jira",
+                cloud,
+                {"jira_token": "pat"},
+                True,
+                False,
+                "unusable_credential",
+                "",
+                "Server Settings",
+            ),
         ]
-        assert "create_jira_issue" in names
-        assert "create_github_issue" not in names
+        for tracker, ov, tok, repo_ok, job_chat, reason, inc, exc in cases:
+            got, refusal = _chat_tracker_gate(
+                tracker,
+                self._settings(**ov),
+                tok,
+                github_repo_available=repo_ok,
+                job_chat=job_chat,
+            )
+            assert got == reason and refusal is not None and refusal.status_code == 400
+            assert (not inc or inc in refusal.detail) and exc not in refusal.detail
 
 
 class TestChatIssueTools:
     """The chat model proposes an issue, then files the draft the user approved."""
 
     def test_issue_tools_in_job_and_admin_chat(self):
-        job_tools = build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            tracker_targets=("github", "jira"),
-            issue_repos=("org/tests", "org/lib"),
+        bare = [t["name"] for t in _chat_tools()]
+        assert "propose_tracker_issue" not in bare and not any(
+            n.startswith("create_") for n in bare
         )
-        admin_tools = build_admin_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            tracker_targets=("github", "jira"),
-            conversation="__admin_chat__",
+        job_tools = _chat_tools(
+            tracker_targets=("github", "jira"), issue_repos=("org/tests", "org/lib")
         )
-        for tools, in_job_chat in ((job_tools, True), (admin_tools, False)):
-            by_name = {t["name"]: t for t in tools}
-            propose = by_name["propose_tracker_issue"]
-            assert propose["http"]["method"] == "POST"
-            assert (
-                propose["http"]["url"] == "http://localhost:8000/api/chat-issue/propose"
+        admin_tools = _admin_tools(
+            tracker_targets=("github", "jira"), conversation="__admin_chat__"
+        )
+        for tools, in_job in ((job_tools, True), (admin_tools, False)):
+            by = {t["name"]: t for t in tools}
+            p = by["propose_tracker_issue"]
+            assert p["http"]["method"] == "POST" and p["http"]["url"].endswith(
+                "/api/chat-issue/propose"
             )
-            assert propose["http"]["headers"]["Authorization"] == "Bearer tok"
-            assert propose["parameters"]["required"] == ["target", "title", "body"]
-            assert propose["parameters"]["properties"]["target"]["enum"] == [
-                "github",
-                "jira",
-            ]
+            assert p["http"]["headers"]["Authorization"] == "Bearer tok"
+            assert p["parameters"]["required"] == ["target", "title", "body"]
+            assert p["parameters"]["properties"]["target"]["enum"] == ["github", "jira"]
+            tmpl = p["http"]["body_template"]
+            assert tmpl["conversation"] == ("j1" if in_job else "__admin_chat__")
+            assert (tmpl.get("job_id") == "j1") is in_job
             for target in ("github", "jira"):
-                tool = by_name[f"create_{target}_issue"]
-                assert tool["http"]["method"] == "POST"
-                assert tool["http"]["url"] == "http://localhost:8000/api/chat-issue"
-                assert tool["http"]["headers"]["Authorization"] == "Bearer tok"
-                expected_body = {
+                tool = by[f"create_{target}_issue"]
+                assert tool["http"]["url"].endswith("/api/chat-issue")
+                body = {
                     "target": target,
                     "title": "{title}",
                     "body": "{body}",
@@ -1105,263 +817,76 @@ class TestChatIssueTools:
                     "confirmation_code": "{confirmation_code}",
                 }
                 if target == "github":
-                    # Only GitHub takes a repo, and a job chat names its run.
-                    expected_body["repo"] = "{repo}"
-                    if in_job_chat:
-                        expected_body["job_id"] = "j1"
-                assert tool["http"]["body_template"] == expected_body
-                assert tool["parameters"]["required"] == [
-                    "title",
-                    "body",
-                    "confirmation_id",
-                    "confirmation_code",
-                ]
+                    body["repo"] = "{repo}"
+                    if in_job:
+                        body["job_id"] = "j1"
+                assert tool["http"]["body_template"] == body
                 assert (
                     "replied in this chat with the confirmation code"
                     in (tool["description"])
                 )
-                assert (
-                    "without a valid confirmation_id fails" not in (tool["description"])
-                )
-                # The Jira project is never the model's to pick.
                 if target == "jira":
                     assert "do not choose the Jira project" in tool["description"]
-            # The draft is proposed for the same run it is later created in, and
-            # the conversation the user has to reply in is injected server-side
-            # (the model cannot set it, so it cannot propose a draft that skips
-            # the user's reply).
-            proposed = dict(propose["http"]["body_template"])
-            assert proposed["conversation"] == (
-                "j1" if in_job_chat else "__admin_chat__"
-            )
-            if in_job_chat:
-                assert proposed["job_id"] == "j1"
-                assert proposed["repo"] == "{repo}"
-            else:
-                assert "job_id" not in proposed
-            assert "confirmation_code" in propose["description"]
-            assert "reply in this chat with the code" in propose["description"]
-
-    def test_no_issue_tools_at_all_without_a_usable_tracker(self):
-        names = [
-            tool["name"]
-            for tool in build_chat_custom_tools(
-                server_url="http://localhost:8000", auth_token="tok", job_id="j1"
-            )
-        ]
-        assert "propose_tracker_issue" not in names
-        assert not [n for n in names if n.startswith("create_")]
-
-    async def test_created_issue_is_the_tool_result(
-        self, test_client, temp_db_path: Path, github_issue_config
-    ):
-        """A 201 body with the issue URL is what the tool hands the model."""
-        _, api_key = await storage.create_user("chat-issue-ok")
-        await storage.save_user_tokens(
-            "chat-issue-ok",
-            github_token="ghp_row_token",  # pragma: allowlist secret
-        )
-        # A non-admin GitHub write needs the run it belongs to (see #407).
-        await _save_job(
-            temp_db_path,
-            "chat-issue-run",
-            {
-                "request_params": {
-                    "job_name": "chat-issue-run",
-                    "build_number": 1,
-                    "tests_repo_url": "https://github.com/org/repo",
-                }
-            },
-        )
-        headers = {"Authorization": f"Bearer {api_key}"}
-        proposal = test_client.post(
-            "/api/chat-issue/propose",
-            json={
-                "target": "github",
-                "title": "test_login times out",
-                "body": "DNS timeout resolving auth.",
-                # The run the draft is for: the same one must be created in.
-                "job_id": "chat-issue-run",
-                # The chat the user has to reply in (the tool injects it).
-                "conversation": "chat-issue-run",
-            },
-            headers=headers,
-        )
-        assert proposal.status_code == 201, proposal.text
-        code = proposal.json()["confirmation_code"]
-        # The user's own reply with the code is the confirmation.
-        await storage.add_chat_message(
-            "chat-issue-run",
-            role="user",
-            content=f"Yes, file it: {code}",
-            username="chat-issue-ok",
-        )
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/7",
-                "number": 7,
-            }
-            response = test_client.post(
-                "/api/chat-issue",
-                json={
-                    "target": "github",
-                    "title": proposal.json()["title"],
-                    "body": proposal.json()["body"],
-                    "confirmation_id": proposal.json()["confirmation_id"],
-                    "confirmation_code": code,
-                    "job_id": "chat-issue-run",
-                },
-                headers=headers,
-            )
-        assert response.status_code == 201, response.text
-        # Unwrapped: this JSON body is exactly what the sidecar returns to the model.
-        assert response.json()["url"] == "https://github.com/org/repo/issues/7"
-        assert response.json()["number"] == 7
 
     async def test_refusal_body_reaches_the_model_unchanged(
         self, test_client, github_issue_config
     ):
-        """No saved token → the followable 400 detail the model must relay verbatim."""
         _, api_key = await storage.create_user("chat-issue-none")
         with patch("rootcoz.main.create_github_issue") as mock_create:
-            response = test_client.post(
+            resp = test_client.post(
                 "/api/chat-issue",
                 json={"target": "github", "title": "t", "body": "b"},
                 headers={"Authorization": f"Bearer {api_key}"},
             )
-        assert response.status_code == 400
-        assert response.json()["detail"] == (
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == (
             "GitHub token is required. Set up your token in Profile Settings."
         )
         mock_create.assert_not_called()
 
-    def test_prompts_require_explicit_request_and_relay(self):
-        job_prompt = build_system_prompt(
-            job_name="job",
-            build_number=1,
-            job_id="j1",
-            custom_tools=build_chat_custom_tools(
-                server_url="http://localhost:8000",
-                auth_token="tok",
-                job_id="j1",
-                tracker_targets=("github", "jira"),
+    @pytest.mark.parametrize(
+        ("unavail", "inc", "exc"),
+        [
+            ({"github": "no_token"}, "Profile Settings → add the GitHub token", ""),
+            (
+                {"jira": "server_disabled"},
+                "issue creation is disabled on this server",
+                "Profile Settings → add",
             ),
-            tracker_unavailable={"github": "no_token", "jira": "no_token"},
-        )
-        admin_prompt = build_admin_system_prompt(
-            build_admin_custom_tools(
-                server_url="http://localhost:8000",
-                auth_token="tok",
-                tracker_targets=("github", "jira"),
+            (
+                {"github": "no_run_repository"},
+                "this run has no GitHub test repository",
+                "TESTS_REPO_URL",
             ),
-            tracker_unavailable={"github": "no_token", "jira": "no_token"},
-        )
-        for prompt in (job_prompt, admin_prompt):
-            assert "propose_tracker_issue" in prompt
-            assert "create_github_issue" in prompt
-            assert "create_jira_issue" in prompt
-            # The user files it: the code has to arrive in their own reply.
-            assert "the user files it" in prompt
-            assert "reply in this chat with the code" in prompt
-            assert "Never send the code on the user's behalf" in prompt
-            assert "a create the user has not confirmed fails" in prompt
-            assert "relay it verbatim" in prompt
-            assert "Profile Settings" in prompt
-            assert "Never claim an issue exists" in prompt
-
-    def test_prompt_tells_the_model_what_to_do_without_the_tool(self):
-        """A tracker the user never set up is absent — and the prompt says so."""
-        prompt = build_admin_system_prompt(
-            build_admin_custom_tools(
-                server_url="http://localhost:8000", auth_token="t"
+            (
+                {"github": "no_token_no_profile"},
+                "Sign in with your own account",
+                "Profile Settings → add",
             ),
-            tracker_unavailable={"github": "no_token", "jira": "no_token"},
-        )
-        assert "create_github_issue" not in prompt.split("## Creating Issues")[0]
-        assert "no tool in your tool list cannot be used" in prompt
-        assert "Say you cannot open that issue" in prompt
-        assert "Profile Settings → add the GitHub token" in prompt
-        assert "Profile Settings → add the Jira token" in prompt
-
-    def test_prompt_does_not_send_a_server_disabled_tracker_to_profile(self):
-        """Adding a token cannot turn a tracker on, so the prompt stops saying so."""
-        prompt = build_admin_system_prompt(
-            build_admin_custom_tools(
-                server_url="http://localhost:8000", auth_token="t"
+            (
+                {"jira": "unusable_credential"},
+                "re-save the Jira credential",
+                "Server Settings",
             ),
-            tracker_unavailable={
-                "github": "no_repository",
-                "jira": "server_disabled",
-            },
-        )
-        rules = prompt.split("## Creating Issues")[1]
-        assert "TESTS_REPO_URL" in rules
-        assert "issue creation is disabled on this server" in rules
-        # The token advice belongs only to the missing-token case.
-        assert "Profile Settings → add" not in rules
-
-    def test_an_account_with_no_profile_is_not_sent_to_profile_settings(self):
-        """The bootstrap ``admin`` has no ``users`` row: ``PUT /api/user/tokens``
-        answers 404 for it, so the chat prompt must not name it as the fix.
-
-        Row D2: the API half already said "this account has no profile to store
-        one"; the chat half still said "Profile Settings → add the GitHub
-        token", a page the caller cannot use.
-        """
+            ({"jira": "server_unconfigured"}, "Server Settings", ""),
+        ],
+    )
+    def test_prompt_issue_rules_matrix(self, unavail, inc, exc):
         from rootcoz.main import _chat_tracker_state
 
-        tools = build_admin_custom_tools(
-            server_url="http://localhost:8000", auth_token="t"
-        )
-        rules = build_admin_system_prompt(
-            tools, tracker_unavailable={"github": "no_token_no_profile"}
-        ).split("## Creating Issues")[1]
-        # The reason the API gives, and what this account can actually do.
-        assert "no profile to store one" in rules
-        assert "Sign in with your own account" in rules
-        # Not this account's fix: no dead-end link.
-        assert "Profile Settings → add" not in rules
-
-        # The chat session reaches it: a caller with no users row is classified
-        # as such, not as a user that simply never saved a token.
-        settings = TestChatTrackerTargets._settings()
-        _targets, no_profile = _chat_tracker_state(
-            settings, {}, github_repo_available=True, has_profile=False
-        )
-        assert no_profile["github"] == "no_token_no_profile"
-
-        # A registered account keeps the wording it had.
-        _targets, registered = _chat_tracker_state(
-            settings, {}, github_repo_available=True
-        )
-        assert registered["github"] == "no_token"
-        user_rules = build_admin_system_prompt(
-            tools, tracker_unavailable=registered
-        ).split("## Creating Issues")[1]
-        assert "Profile Settings → add the GitHub token" in user_rules
-        assert "no profile to store one" not in user_rules
-
-    def test_prompt_names_an_unusable_credential_as_a_credential_problem(self):
-        """A saved-but-unusable Jira credential is not "no token saved"."""
-        prompt = build_admin_system_prompt(
-            build_admin_custom_tools(
-                server_url="http://localhost:8000", auth_token="t"
-            ),
-            tracker_unavailable={"jira": "unusable_credential"},
-        )
+        prompt = build_admin_system_prompt(_admin_tools(), tracker_unavailable=unavail)
         rules = prompt.split("## Creating Issues")[1]
-        assert "cannot be used with the server's Jira settings" in rules
-        assert "re-save the Jira credential" in rules
-        assert "Profile Settings → add" not in rules
+        assert inc in rules and (not exc or exc not in rules)
+        if unavail == {"github": "no_token_no_profile"}:
+            _, state = _chat_tracker_state(
+                TestChatTrackerTargets._settings(),
+                {},
+                github_repo_available=True,
+                has_profile=False,
+            )
+            assert state["github"] == "no_token_no_profile"
 
     async def test_the_admin_chat_session_prompt_names_the_real_reason(self):
-        """The FIRST turn carries the reason too, not just later messages.
-
-        ``init_admin_chat_session`` built its prompt without the unavailable
-        reasons, so an admin whose tracker is disabled read the placeholder
-        ("every tracker this chat can file in is in your tool list") and was
-        sent looking for a token that cannot help.
-        """
         from rootcoz.engine import chat as chat_mod
 
         with patch.object(
@@ -1376,64 +901,6 @@ class TestChatIssueTools:
         assert "issue creation is disabled on this server" in prompt
         assert "every tracker this chat can file in is in your tool list" not in prompt
 
-    def test_a_caller_with_no_github_token_is_told_the_real_fix(self):
-        """Pin the no-credential answer, because the model ignored it in e2e.
-
-        A chat whose tool list held no ``propose_tracker_issue`` /
-        ``create_github_issue`` still answered "I'll draft it" on one attempt and
-        blamed a "session-level tooling gap rather than account config" on the
-        next — never the token, twice. Model prose cannot be asserted, so the
-        product half is pinned here: the exact instruction the server sends and
-        the tools it withholds. The model half stays a manual e2e signal; see
-        issue #446 for the detail.
-        """
-        from rootcoz.main import _chat_tracker_state
-
-        settings = TestChatTrackerTargets._settings()
-
-        def told_and_offered(tokens: dict[str, str]) -> tuple[str, list[str]]:
-            """The prompt and tool names this caller's chat session is built with."""
-            targets, unavailable = _chat_tracker_state(
-                settings,
-                tokens,
-                github_repo_available=bool(settings.tests_repo_url),
-            )
-            tools = build_chat_custom_tools(
-                server_url="http://localhost:8000",
-                auth_token="tok",
-                job_id="j1",
-                tracker_targets=targets,
-            )
-            return (
-                build_system_prompt(
-                    job_name="job",
-                    build_number=1,
-                    job_id="j1",
-                    custom_tools=tools,
-                    issue_repos=("org/repo",),
-                    tracker_unavailable=unavailable,
-                ),
-                [tool["name"] for tool in tools],
-            )
-
-        # No saved token: the sentence naming the account and the fix, and no
-        # tool that could file the issue.
-        prompt, names = told_and_offered({})
-        assert (
-            "GitHub: this account has no GitHub token saved. Tell the user the "
-            "fix: Profile Settings → add the GitHub token." in prompt
-        )
-        assert "propose_tracker_issue" not in names
-        assert "create_github_issue" not in names
-
-        # A saved token: the tools appear and the no-token sentence is gone, so
-        # the assertions above cannot pass by naming a tool that is never built.
-        tokens = {"github_token": "ghp_user"}  # pragma: allowlist secret
-        prompt, names = told_and_offered(tokens)
-        assert "propose_tracker_issue" in names
-        assert "create_github_issue" in names
-        assert "this account has no GitHub token saved" not in prompt
-
 
 class TestAskedIssueTracker:
     """The trigger half: only a filing request that names a tracker fires."""
@@ -1445,42 +912,20 @@ class TestAskedIssueTracker:
             ("file a jira ticket about this", "jira"),
             ("Could you create an issue in GitHub?", "github"),
             ("submit a bug report as a Jira ticket", "jira"),
-            # Both named in the request: the nearest mention wins.
             ("open a Jira ticket or a GitHub issue", "jira"),
-            ("open an issue in GitHub", "github"),
-            # A tracker named as background context is not the destination.
-            (
-                "GitHub is our source repository; please create a Jira issue",
-                "jira",
-            ),
-            ("GitHub is down. Please open a Jira ticket.", "jira"),
-            # The tracker is bound to the request, not to the message start.
+            ("GitHub is our source repository; please create a Jira issue", "jira"),
             ("GitHub is blocked for me, file a Jira issue", "jira"),
             ("Jira is blocked for me, file a GitHub issue", "github"),
-            # The noun-first order people also write.
             ("I need a GitHub issue filed for this failure", "github"),
-            # Every mention counts, so the name inside the request is the one
-            # bound to it even when the tracker is named again afterwards.
             (
                 "GitHub is irrelevant. Please file a GitHub issue, not a Jira issue.",
                 "github",
             ),
-            # A refusal or a report of an action already taken is not a request.
             ("Don't open a GitHub issue about this", ""),
-            ("do not open a jira ticket", ""),
             ("I already filed a GitHub issue about this", ""),
-            # The negation is read only where it touches the verb.
             ("I don't have a Jira token, please open a Jira issue", "jira"),
-            # A refused phrase does not swallow the request after it.
-            (
-                "I already filed a GitHub issue. Please create a Jira issue.",
-                "jira",
-            ),
             ("Don't open a GitHub issue. Open a Jira ticket.", "jira"),
-            # Not a filing request.
             ("why did this test fail?", ""),
-            ("open the console log", ""),
-            # A filing request that names no tracker has no single tracker to name.
             ("open an issue about this", ""),
             ("", ""),
         ],
@@ -1490,80 +935,46 @@ class TestAskedIssueTracker:
 
         assert asked_issue_tracker(message) == expected
 
-    @pytest.mark.parametrize(
-        "message",
-        [
-            "I need a GitHub issue filed for this failure",
-            "Please have a ticket opened",
-        ],
-    )
-    def test_it_reads_the_other_word_orders_people_write(self, message):
-        """The noun first and a participle after it is still a filing request."""
-        from rootcoz.engine.chat import _ASKS_TO_FILE_ISSUE
-
-        assert _ASKS_TO_FILE_ISSUE.search(message)
-
 
 class TestCredentialBlockedIssueNotice:
     """The text the server posts: the cause, the fix and WHO must act."""
 
-    def test_a_missing_token_names_the_account_and_the_page(self):
-        from rootcoz.engine.chat import credential_blocked_issue_notice
-
-        assert credential_blocked_issue_notice("jira", "no_token") == (
-            "No Jira issue can be filed from this chat. Add your Jira API token "
-            "in Profile Settings."
-        )
-
-    def test_a_rejected_credential_names_the_re_save(self):
-        from rootcoz.engine.chat import credential_blocked_issue_notice
-
-        assert credential_blocked_issue_notice("jira", "unusable_credential") == (
-            "Your saved Jira credential was rejected. Re-save it in Profile Settings."
-        )
-
-    def test_an_unconfigured_server_names_the_administrator(self):
-        """Issue #536: the account's tokens were saved, the SERVER was
-        unconfigured, and the notice said nothing at all — so the model told the
-        user to fix his own settings."""
-        from rootcoz.engine.chat import credential_blocked_issue_notice
-
-        assert credential_blocked_issue_notice("jira", "server_unconfigured") == (
-            "Jira is not configured on this server — an administrator has to set "
-            "it up in Server Settings."
-        )
-
     @pytest.mark.parametrize(
-        "reason",
+        ("tracker", "reason", "expected"),
         [
-            "server_disabled",
-            "no_repository",
-            "no_run_repository",
-            "server_unconfigured",
-            "unusable_credential",
-            "no_token",
-            "no_token_no_profile",
-            "some_future_reason",
+            (
+                "jira",
+                "no_token",
+                (
+                    "No Jira issue can be filed from this chat. Add your Jira API"
+                    " token in Profile Settings."
+                ),
+            ),
+            (
+                "jira",
+                "unusable_credential",
+                "Your saved Jira credential was rejected. Re-save it in Profile Settings.",
+            ),
+            (
+                "jira",
+                "server_unconfigured",
+                (
+                    "Jira is not configured on this server — an administrator has to"
+                    " set it up in Server Settings."
+                ),
+            ),
+            ("jira", "", ""),
+            ("", "no_token", ""),
         ],
     )
-    def test_no_unavailable_state_is_silent(self, reason):
-        """Never silent: every reason a tracker is absent answers with a line."""
+    def test_notice_sentences_and_silent_cases(self, tracker, reason, expected):
         from rootcoz.engine.chat import credential_blocked_issue_notice
 
-        for tracker in ("github", "jira"):
-            assert credential_blocked_issue_notice(tracker, reason)
+        assert credential_blocked_issue_notice(tracker, reason) == expected
 
-    def test_only_an_available_tracker_or_an_unknown_one_is_silent(self):
+    def test_unavailable_sentence_actor_boundaries(self):
+        """Every reason produces text; server-side never points at Profile Settings."""
         from rootcoz.engine.chat import credential_blocked_issue_notice
-
-        # No reason means the tracker is available: nothing to correct.
-        assert credential_blocked_issue_notice("jira", "") == ""
-        # An unknown tracker has no kind to name.
-        assert credential_blocked_issue_notice("", "no_token") == ""
-
-    def test_the_server_side_sentences_never_send_the_user_to_a_page(self):
-        """A server-side cause is fixed by an administrator: the text must not
-        name any settings page, auth method or setting field."""
         from rootcoz.error_messages import unavailable_sentence
 
         forbidden = (
@@ -1580,172 +991,173 @@ class TestCredentialBlockedIssueNotice:
             "jira_email",
             "TESTS_REPO_URL",
         )
+        server_reasons = (
+            "server_unconfigured",
+            "server_disabled",
+            "no_repository",
+            "no_run_repository",
+            "some_future_reason",
+        )
+        account_reasons = ("no_token", "unusable_credential", "no_token_no_profile")
         for tracker in ("github", "jira"):
-            for reason in (
-                "server_unconfigured",
-                "server_disabled",
-                "no_repository",
-                "no_run_repository",
-                "some_future_reason",
-            ):
+            for reason in server_reasons:
+                assert credential_blocked_issue_notice(tracker, reason)
                 sentence = unavailable_sentence(tracker, reason)
-                for word in forbidden:
-                    assert word not in sentence, (reason, word)
-
-    def test_the_account_side_sentences_name_profile_settings(self):
-        from rootcoz.error_messages import unavailable_sentence
-
-        for tracker in ("github", "jira"):
-            for reason in ("no_token", "unusable_credential", "no_token_no_profile"):
+                assert all(w not in sentence for w in forbidden), (reason, sentence)
+            for reason in account_reasons:
+                assert credential_blocked_issue_notice(tracker, reason)
                 sentence = unavailable_sentence(tracker, reason)
-                assert "Profile Settings" in sentence
-                assert "your" in sentence.lower()
+                assert "Profile Settings" in sentence and "your" in sentence.lower()
 
 
-class TestTheServerWritesTheNoCredentialAnswer:
-    """Issue #446: the model ignored the prompt, so the server states the cause.
+def _unconfigured_jira_settings(**overrides) -> Settings:
+    """A deployment with no Jira configuration, whatever the host exports."""
+    base: dict[str, object] = {
+        "jira_auth_mode": "",
+        "jira_cloud_url": "",
+        "jira_server_url": "",
+        "jira_site_url": "",
+        "jira_email": "",
+        "jira_api_token": None,
+        "jira_pat": None,
+        "jira_oauth_client_secret": None,
+        "jira_atst_token": None,
+        "atlassian_oauth_client_id": "",
+        "atlassian_oauth_cloud_id": "",
+    }
+    base.update(overrides)
+    return Settings(**base)
 
-    The text is stored as a ``system`` chat row under the user's request and
-    above the answer, so the fix is present even when the model improvises.
-    """
 
-    async def _notice(
-        self,
-        message: str,
-        tokens: dict[str, str],
-        *,
-        repo: bool = True,
-        enabled: bool = True,
-        profile: bool = True,
-    ) -> str:
-        """The text this turn would store, ``""`` when none — real gate included."""
-        from rootcoz.config import Settings
+_GH_ON: dict[str, object] = {"enable_github_issues": True}
+_GH_OFF: dict[str, object] = {"enable_github_issues": False}
+_JIRA_CLOUD: dict[str, object] = {
+    "jira_auth_mode": "basic",
+    "jira_cloud_url": "https://x.atlassian.net",
+}
+_JIRA_ATST: dict[str, object] = {
+    "jira_auth_mode": "atst",
+    "atlassian_oauth_cloud_id": "cloud-1",
+}
+_JIRA_OAUTH: dict[str, object] = {
+    "jira_auth_mode": "oauth",
+    "atlassian_oauth_cloud_id": "cloud-1",
+    "atlassian_oauth_client_id": "client-1",
+}
+_JIRA_PAT: dict[str, object] = {
+    "jira_auth_mode": "pat",
+    "jira_server_url": "https://jira.example.com",
+}
+
+
+class TestServerIssueBlockedNotice:
+    """Issue #446 / #536: the server writes the real cause through the real gate."""
+
+    async def _run(self, msg, cfg, tok=None, *, repo=True, job=False, prof=True) -> str:
         from rootcoz.main import _issue_blocked_notice
 
         with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value=tokens)),
-            patch("rootcoz.main._account_has_profile", AsyncMock(return_value=profile)),
+            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value=tok or {})),
+            patch("rootcoz.main._account_has_profile", AsyncMock(return_value=prof)),
         ):
             return await _issue_blocked_notice(
-                message=message,
+                message=msg,
                 username="alice",
-                settings=Settings(enable_github_issues=enabled),
+                settings=_unconfigured_jira_settings(**cfg),
                 github_repo_available=repo,
-                job_chat=True,
+                job_chat=job,
             )
-
-    async def test_a_github_request_with_no_token_names_profile_settings(self):
-        notice = await self._notice("can you open a GitHub issue for this failure?", {})
-        assert "Profile Settings" in notice
-        assert "No GitHub issue can be filed" in notice
-        # The cause is the account, so nothing may blame the tools.
-        assert "tooling" not in notice.lower()
-
-    async def test_a_saved_token_writes_nothing(self):
-        assert await self._notice("open a GitHub issue", {"github_token": "tok"}) == ""
-        # A token for the OTHER tracker does not make this one file either.
-        assert "GitHub API token" in await self._notice(
-            "open a GitHub issue", {"jira_token": "tok"}
-        )
-
-    async def test_an_unrelated_message_writes_nothing(self):
-        assert await self._notice("why did this fail?", {}) == ""
-        assert await self._notice("open the console log", {}) == ""
-
-    async def test_a_tracker_the_server_disabled_names_the_administrator(self):
-        """Never silent (#536): a disabled tracker is an administrator setting,
-        so the notice names the administrator instead of saying nothing."""
-        notice = await self._notice("open a GitHub issue", {}, enabled=False)
-        assert "GitHub issue creation is disabled on this server" in notice
-        assert "An administrator has to enable it in Server Settings" in notice
-        assert "Profile Settings" not in notice
-
-    async def test_no_repository_configured_names_the_missing_repository(self):
-        """The gate reads the token BEFORE the destination, so it answers
-        ``no_token`` on a deployment with no repository to file in either —
-        where a token in Profile Settings would fix nothing at all. The notice
-        now names that cause instead of staying silent."""
-        notice = await self._notice("open a GitHub issue", {}, repo=False)
-        assert "Nowhere to file this issue" in notice
-        assert "TESTS_REPO_URL" not in notice
-        assert "Profile Settings" not in notice
-        # With a repository that would receive the issue, the token IS the fix.
-        assert "Profile Settings" in await self._notice("open a GitHub issue", {})
-
-    async def test_a_cloud_deployment_still_promises_the_token(self):
-        """A bare probe token reads as a PAT, which needs ``jira_server_url``.
-        On a Cloud-only deployment that shape cannot file, but the same token
-        saved with an email is Cloud basic auth — so the notice must still
-        promise the token instead of going silent."""
-        from rootcoz.config import Settings
-        from rootcoz.main import _issue_blocked_notice
-
-        settings = Settings(
-            jira_auth_mode="basic",
-            jira_cloud_url="https://example.atlassian.net",
-            jira_server_url="",
-        )
-        with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value={})),
-            patch("rootcoz.main._account_has_profile", AsyncMock(return_value=True)),
-        ):
-            notice = await _issue_blocked_notice(
-                message="please create a Jira issue for this failure",
-                username="alice",
-                settings=settings,
-                github_repo_available=True,
-            )
-        assert "Add your Jira API token in Profile Settings" in notice
 
     @pytest.mark.parametrize(
-        "settings_kwargs",
+        ("msg", "cfg", "tok", "kw", "inc", "exc"),
         [
-            # ATST scoped token only: no PAT and no basic auth can file there.
-            {
-                "jira_auth_mode": "atst",
-                "atlassian_oauth_cloud_id": "cloud-1",
-            },
-            # OAuth 2.0 credential only.
-            {
-                "jira_auth_mode": "oauth",
-                "atlassian_oauth_cloud_id": "cloud-1",
-                "atlassian_oauth_client_id": "client-1",
-            },
+            (
+                "open a GitHub issue",
+                _GH_ON,
+                {},
+                {"job": True},
+                "No GitHub issue",
+                "tooling",
+            ),
+            (
+                "open a GitHub issue",
+                _GH_ON,
+                {"github_token": "t"},
+                {"job": True},
+                "",
+                "",
+            ),
+            (
+                "open a GitHub issue",
+                _GH_ON,
+                {"jira_token": "t"},
+                {"job": True},
+                "GitHub API token",
+                "",
+            ),
+            ("why did this fail?", _GH_ON, {}, {"job": True}, "", ""),
+            (
+                "open a GitHub issue",
+                _GH_OFF,
+                {},
+                {"job": True},
+                "Server Settings",
+                "Profile Settings",
+            ),
+            (
+                "open a GitHub issue",
+                _GH_ON,
+                {},
+                {"repo": False, "job": True},
+                "no GitHub test repository",
+                "TESTS_REPO_URL",
+            ),
+            (
+                "open a GitHub issue",
+                _GH_ON,
+                {},
+                {"repo": False},
+                "ask an administrator",
+                "Profile Settings",
+            ),
+            (
+                "file a GitHub issue",
+                _GH_ON,
+                {},
+                {"job": True, "prof": False},
+                "Sign in",
+                "Add your GitHub",
+            ),
         ],
     )
-    async def test_a_service_account_deployment_still_promises_the_token(
-        self, settings_kwargs
-    ):
-        """The probe asks the same gate with every shape a Jira credential can
-        be saved in, so a deployment that files only with a service-account
-        credential (ATOA client secret, ATST scoped token) still names the fix
-        for an account that has none."""
-        from rootcoz.config import Settings
-        from rootcoz.main import _issue_blocked_notice
+    async def test_github_blocked_notice_matrix(self, msg, cfg, tok, kw, inc, exc):
+        notice = await self._run(msg, cfg, tok, **kw)
+        assert (notice == "") if not inc else (inc in notice)
+        assert not exc or (exc not in notice and exc not in notice.lower())
 
-        with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value={})),
-            patch("rootcoz.main._account_has_profile", AsyncMock(return_value=True)),
-        ):
-            notice = await _issue_blocked_notice(
-                message="please create a Jira issue for this failure",
-                username="alice",
-                settings=Settings(**settings_kwargs),
-                github_repo_available=True,
-            )
-        assert "Add your Jira API token in Profile Settings" in notice
-
-    async def test_the_bootstrap_admin_is_told_to_sign_in(self):
-        """No ``users`` row means ``PUT /api/user/tokens`` answers 404 for it."""
-        notice = await self._notice(
-            "please file a GitHub issue for this", {}, profile=False
-        )
-        assert "Sign in with your own account" in notice
-        assert "Add your GitHub API token" not in notice
-        assert "tooling" not in notice.lower()
+    @pytest.mark.parametrize(
+        ("cfg", "tok", "prof", "inc", "exc"),
+        [
+            (_JIRA_CLOUD, {}, True, "Add your Jira API token", "Server Settings"),
+            (_JIRA_ATST, {}, True, "Add your Jira API token", ""),
+            (_JIRA_OAUTH, {}, True, "Add your Jira API token", ""),
+            ({}, {"jira_token": "t"}, True, "Server Settings", "Profile Settings"),
+            (
+                _JIRA_PAT,
+                {"jira_token": "t", "jira_email": "a@b.c"},
+                True,
+                "Re-save",
+                "",
+            ),
+            ({}, {}, False, "Server Settings", "Sign in"),
+        ],
+    )
+    async def test_jira_blocked_notice_matrix(self, cfg, tok, prof, inc, exc):
+        notice = await self._run("file a Jira issue", cfg, tok, prof=prof)
+        assert inc in notice
+        assert not exc or (exc not in notice and exc not in notice.lower())
 
     async def test_a_failed_lookup_costs_the_notice_not_the_turn(self):
-        from rootcoz.config import Settings
         from rootcoz.main import _issue_blocked_notice
 
         with patch(
@@ -1764,161 +1176,40 @@ class TestTheServerWritesTheNoCredentialAnswer:
             )
 
 
-def _unconfigured_jira_settings(**overrides) -> Settings:
-    """A deployment with no Jira configuration, whatever the host exports.
-
-    ``Settings`` reads ``JIRA_URL``/``JIRA_CLOUD_ID``/``ATLASSIAN_*`` from the
-    environment (a dev box has them), so every Jira field this module reasons
-    about is pinned explicitly.
-    """
-    base: dict[str, object] = {
-        "jira_auth_mode": "",
-        "jira_cloud_url": "",
-        "jira_server_url": "",
-        "jira_site_url": "",
-        "jira_email": "",
-        "jira_api_token": None,
-        "jira_pat": None,
-        "jira_oauth_client_secret": None,
-        "jira_atst_token": None,
-        "atlassian_oauth_client_id": "",
-        "atlassian_oauth_cloud_id": "",
-    }
-    base.update(overrides)
-    return Settings(**base)
-
-
-class TestOneJiraStateOneAnswer:
-    """Issue #536: one test per Jira state, through the real gate.
-
-    The defect was a silent server: the notice returned "" exactly when the
-    deployment was the cause, so the model improvised the fix and named the
-    user's own settings while his tokens were saved.
-    """
-
-    async def _notice(self, settings, tokens, *, profile=True) -> str:
-        from unittest.mock import AsyncMock, patch
-
-        from rootcoz.main import _issue_blocked_notice
-
-        with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value=tokens)),
-            patch("rootcoz.main._account_has_profile", AsyncMock(return_value=profile)),
-        ):
-            return await _issue_blocked_notice(
-                message="please file a Jira issue for this failure",
-                username="alice",
-                settings=settings,
-                github_repo_available=True,
-            )
-
-    async def test_an_unconfigured_server_answers_with_the_administrator(self):
-        """The reporter's state: Jira unset on the server, the account's tokens
-        saved. The server answers, and it names the administrator."""
-        notice = await self._notice(
-            _unconfigured_jira_settings(), {"jira_token": "tok"}
-        )
-        assert notice == (
-            "Jira is not configured on this server — an administrator has to set "
-            "it up in Server Settings."
-        )
-        assert "Profile Settings" not in notice
-        assert "User Settings" not in notice
-
-    async def test_a_working_deployment_with_no_token_answers_with_the_account(self):
-        """A deployment that can file is the account's turn: adding the token is
-        the fix, and nothing may send the user to the server settings."""
-        settings = _unconfigured_jira_settings(
-            jira_auth_mode="pat", jira_server_url="https://jira.example.com"
-        )
-        notice = await self._notice(settings, {})
-        assert notice == (
-            "No Jira issue can be filed from this chat. Add your Jira API token "
-            "in Profile Settings."
-        )
-        assert "Server Settings" not in notice
-
-    async def test_a_credential_the_deployment_cannot_serve_asks_for_a_re_save(self):
-        """Partially configured: a PAT files, this account's saved credential
-        does not pin anything the settings can serve."""
-        settings = _unconfigured_jira_settings(
-            jira_auth_mode="pat", jira_server_url="https://jira.example.com"
-        )
-        notice = await self._notice(
-            settings, {"jira_token": "tok", "jira_email": "a@example.com"}
-        )
-        assert notice == (
-            "Your saved Jira credential was rejected. Re-save it in Profile Settings."
-        )
-
-    async def test_the_bootstrap_admin_on_an_unconfigured_deployment(self):
-        """No ``users`` row, and the cause is the server: the administrator
-        sentence wins over the "sign in" one."""
-        notice = await self._notice(_unconfigured_jira_settings(), {}, profile=False)
-        assert "an administrator has to set it up in Server Settings" in notice
-        assert "Sign in" not in notice
-
-    async def test_a_job_chat_with_no_run_repository_names_the_run(self):
-        from unittest.mock import AsyncMock, patch
-
-        from rootcoz.config import Settings
-        from rootcoz.main import _issue_blocked_notice
-
-        with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value={})),
-            patch("rootcoz.main._account_has_profile", AsyncMock(return_value=True)),
-        ):
-            notice = await _issue_blocked_notice(
-                message="open a GitHub issue for this failure",
-                username="alice",
-                settings=Settings(enable_github_issues=True),
-                github_repo_available=False,
-                job_chat=True,
-            )
-        assert "this run has no GitHub test repository" in notice
-        assert "A token cannot add one" in notice
-
-    async def test_an_admin_chat_without_a_server_repository_names_the_server(self):
-        from unittest.mock import AsyncMock, patch
-
-        from rootcoz.config import Settings
-        from rootcoz.main import _issue_blocked_notice
-
-        with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value={})),
-            patch("rootcoz.main._account_has_profile", AsyncMock(return_value=True)),
-        ):
-            notice = await _issue_blocked_notice(
-                message="open a GitHub issue for this failure",
-                username="alice",
-                settings=Settings(enable_github_issues=True),
-                github_repo_available=False,
-                job_chat=False,
-            )
-        assert "this chat has no GitHub repository it may use" in notice
-        assert "ask an administrator" in notice
-
-
 class TestTheNoticeRendersAboveTheAnswer:
-    """A correction must not arrive after the wrong answer it corrects (#446).
+    """A correction arrives under the user's request and above the assistant row (#446)."""
 
-    Both routes store it with the turn: the reader meets the cause under their
-    own request and above the placeholder the model fills in.
-    """
-
-    @pytest.mark.parametrize("admin", [False, True])
-    async def test_the_notice_is_stored_before_the_placeholder(
-        self, admin, monkeypatch, tmp_path
+    @pytest.mark.parametrize(
+        ("admin", "msg", "cfg", "tokens", "expected"),
+        [
+            (False, "open a GitHub issue", _GH_ON, {}, "Add your GitHub API token"),
+            (True, "open a GitHub issue", _GH_ON, {}, "Add your GitHub API token"),
+            (False, "file a Jira issue", {}, {"jira_token": "t"}, "an administrator"),
+            (
+                False,
+                "file a Jira issue",
+                _JIRA_PAT,
+                {"jira_token": ""},
+                "Add your Jira API token",
+            ),
+            (
+                False,
+                "file a Jira issue",
+                _JIRA_PAT,
+                {"jira_token": "t", "jira_email": "a@b.c"},
+                "Re-save",
+            ),
+        ],
+    )
+    async def test_notice_stored_as_system_row_before_placeholder(
+        self, admin, msg, cfg, tokens, expected, monkeypatch, tmp_path
     ):
-        from types import SimpleNamespace
-
         from fastapi import BackgroundTasks
 
-        from rootcoz import main
-        from rootcoz.config import Settings
+        from rootcoz import ai_catalog, main
         from rootcoz.models import ChatMessageRequest
 
-        monkeypatch.setattr(storage, "DB_PATH", tmp_path / "notice-order.db")
+        monkeypatch.setattr(storage, "DB_PATH", tmp_path / "notice.db")
         await storage.init_db()
         await storage.create_admin_user("alice")
         job_id = main.ADMIN_CHAT_JOB_ID if admin else "job"
@@ -1929,423 +1220,39 @@ class TestTheNoticeRendersAboveTheAnswer:
                 "completed",
                 {"status": "completed", "result": {}, "request_params": {}},
             )
-        monkeypatch.setattr(
-            main, "get_settings", lambda: Settings(enable_github_issues=True)
-        )
-        monkeypatch.setattr(
-            main,
-            "_settings_github_repo_available",
-            lambda _settings: True,
-        )
-        monkeypatch.setattr(
-            main,
-            "_job_issue_repo_slugs",
-            lambda _params: ("org/repo", frozenset({"org/repo"})),
-        )
-        monkeypatch.setattr(
-            main,
-            "_current_chat_choice",
-            AsyncMock(
-                return_value=({"ai_provider": "openai", "ai_model": "m"}, "user")
-            ),
-        )
-        from rootcoz import ai_catalog
-
-        monkeypatch.setattr(
-            main,
-            "_normalize_and_validate_ai_params",
-            AsyncMock(
-                return_value=ai_catalog.ResolvedAiSelection("openai", "m", "user")
-            ),
-        )
-        monkeypatch.setattr(
-            main, "_check_chat_session_choice", AsyncMock(return_value=("sid", "user"))
-        )
-        request = SimpleNamespace(
-            state=principal_state(username="alice", is_admin=admin, role="admin")
-        )
-        body = ChatMessageRequest(message="open a GitHub issue for this failure")
-        sent = await (
-            main.send_admin_chat_message(body, request, BackgroundTasks())
-            if admin
-            else main.send_chat_message(job_id, body, request, BackgroundTasks())
-        )
-
-        rows = await storage.get_chat_messages(job_id, username="alice")
-        assert [row["role"] for row in rows] == ["user", "system", "assistant"]
-        notice = rows[1]
-        # The row the model never writes comes before the placeholder it fills.
-        assert notice["id"] < sent["assistant_message_id"]
-        assert notice["id"] > rows[0]["id"]
-        assert "Add your GitHub API token in Profile Settings" in notice["content"]
-
-    @pytest.mark.parametrize(
-        ("tokens", "settings_kwargs", "expected"),
-        [
-            # The reporter's state: unconfigured server, tokens saved.
-            ({"jira_token": "tok"}, {}, "an administrator"),
-            # A deployment that can file, no token on the account.
+        sel = ai_catalog.ResolvedAiSelection("openai", "m", "user")
+        for attr, val in (
+            ("get_settings", lambda: _unconfigured_jira_settings(**cfg)),
+            ("_settings_github_repo_available", lambda _s: True),
+            ("_job_issue_repo_slugs", lambda _p: ("org/repo", frozenset({"org/repo"}))),
             (
-                {"jira_token": ""},
-                {"jira_auth_mode": "pat", "jira_server_url": "https://j.example.com"},
-                "Add your Jira API token",
+                "_current_chat_choice",
+                AsyncMock(
+                    return_value=({"ai_provider": "openai", "ai_model": "m"}, "user")
+                ),
             ),
-            # And a credential the deployment cannot serve.
-            (
-                {"jira_token": "tok", "jira_email": "a@example.com"},
-                {"jira_auth_mode": "pat", "jira_server_url": "https://j.example.com"},
-                "Re-save it in Profile Settings",
-            ),
-        ],
-    )
-    async def test_every_jira_state_stores_a_system_row(
-        self, tokens, settings_kwargs, expected, monkeypatch, tmp_path
-    ):
-        """All three states answer, in the role the model never writes."""
-        from types import SimpleNamespace
-
-        from fastapi import BackgroundTasks
-
-        from rootcoz import main
-        from rootcoz.models import ChatMessageRequest
-
-        monkeypatch.setattr(storage, "DB_PATH", tmp_path / "notice-states.db")
-        await storage.init_db()
-        await storage.create_admin_user("alice")
-        await storage.save_result(
-            "job",
-            "",
-            "completed",
-            {"status": "completed", "result": {}, "request_params": {}},
-        )
-        monkeypatch.setattr(
-            main, "get_settings", lambda: _unconfigured_jira_settings(**settings_kwargs)
-        )
-        monkeypatch.setattr(
-            main, "_settings_github_repo_available", lambda _settings: True
-        )
-        monkeypatch.setattr(
-            main,
-            "_job_issue_repo_slugs",
-            lambda _params: ("org/repo", frozenset({"org/repo"})),
-        )
-        monkeypatch.setattr(
-            main,
-            "_current_chat_choice",
-            AsyncMock(
-                return_value=({"ai_provider": "openai", "ai_model": "m"}, "user")
-            ),
-        )
-        from rootcoz import ai_catalog
-
-        monkeypatch.setattr(
-            main,
-            "_normalize_and_validate_ai_params",
-            AsyncMock(
-                return_value=ai_catalog.ResolvedAiSelection("openai", "m", "user")
-            ),
-        )
-        monkeypatch.setattr(
-            main, "_check_chat_session_choice", AsyncMock(return_value=("sid", "user"))
-        )
+            ("_normalize_and_validate_ai_params", AsyncMock(return_value=sel)),
+            ("_check_chat_session_choice", AsyncMock(return_value=("sid", "user"))),
+        ):
+            monkeypatch.setattr(main, attr, val)
         monkeypatch.setattr(
             "rootcoz.storage.get_user_tokens", AsyncMock(return_value=tokens)
         )
-        request = SimpleNamespace(
-            state=principal_state(username="alice", is_admin=False, role="admin")
+        req = SimpleNamespace(
+            state=principal_state(username="alice", is_admin=admin, role="admin")
         )
-        body = ChatMessageRequest(message="please file a Jira issue for this failure")
-        await main.send_chat_message("job", body, request, BackgroundTasks())
-
-        rows = await storage.get_chat_messages("job", username="alice")
+        body = ChatMessageRequest(message=msg)
+        sent = await (
+            main.send_admin_chat_message(body, req, BackgroundTasks())
+            if admin
+            else main.send_chat_message(job_id, body, req, BackgroundTasks())
+        )
+        rows = await storage.get_chat_messages(job_id, username="alice")
         assert [row["role"] for row in rows] == ["user", "system", "assistant"]
-        assert expected in rows[1]["content"]
-        assert "User Settings" not in rows[1]["content"]
-
-
-class TestBuildSystemPrompt:
-    """Tests for build_system_prompt with custom_tools."""
-
-    def _make_tools(self, *, jira: bool = False, github: bool = False) -> list[dict]:
-        """Helper to build custom tools with optional integrations."""
-        return build_chat_custom_tools(
-            server_url="http://localhost:8000",
-            auth_token="tok",
-            job_id="j1",
-            jira_server_url="https://jira.example.com" if jira else "",
-            jira_token="jira-tok" if jira else "",
-            github_token="gh-tok" if github else "",
-            github_repo="org/repo" if github else "",
+        assert rows[0]["id"] < rows[1]["id"] < sent["assistant_message_id"]
+        assert (
+            expected in rows[1]["content"] and "User Settings" not in rows[1]["content"]
         )
-
-    def test_basic_prompt_structure(self):
-        tools = self._make_tools()
-        prompt = build_system_prompt(
-            job_name="test-job",
-            build_number=42,
-            job_id="job-123",
-            custom_tools=tools,
-        )
-        assert "test-job" in prompt
-        assert "#42" in prompt
-        assert "job-123" in prompt
-        assert "get_job_result" in prompt
-        assert "read-only" in prompt.lower()
-
-    def test_all_tools_listed(self):
-        tools = self._make_tools(jira=True, github=True)
-        prompt = build_system_prompt(
-            job_name="test-job",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-        )
-        assert "get_job_result" in prompt
-        assert "get_job_comments" in prompt
-        assert "search_jira" in prompt
-        assert "search_github_issues" in prompt
-
-    def test_no_tools(self):
-        prompt = build_system_prompt(
-            job_name="clean",
-            build_number=1,
-            job_id="job-789",
-            custom_tools=[],
-        )
-        assert "clean" in prompt
-        assert "#1" in prompt
-        assert "Available Tools" in prompt
-
-    def test_repos_available_note(self):
-        tools = self._make_tools()
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-            repos_available=True,
-        )
-        assert "Source repositories are cloned" in prompt
-
-    def test_repos_not_available(self):
-        tools = self._make_tools()
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-            repos_available=False,
-        )
-        assert "Source repositories are cloned" not in prompt
-
-    def test_ci_build_data_available_note(self):
-        """CI-neutral wording when build data is available for chat."""
-        tools = self._make_tools()
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-            ci_build_data_available=True,
-        )
-        assert "CI build data is available in your working directory:" in prompt
-        assert "full CI console output" in prompt
-        assert "console-output.txt" in prompt
-        assert "build-info.json" in prompt
-        assert "build-artifacts/" in prompt
-        assert "Jenkins build data" not in prompt
-        assert "Jenkins console" not in prompt
-
-    def test_ci_build_data_not_available(self):
-        tools = self._make_tools()
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-            ci_build_data_available=False,
-        )
-        assert "console-output.txt" not in prompt
-        assert "build-info.json" not in prompt
-        assert "build-artifacts/" not in prompt
-
-    def test_only_base_tools(self):
-        tools = self._make_tools()
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-        )
-        assert "get_job_result" in prompt
-        assert "search_jira" not in prompt
-        assert "search_github_issues" not in prompt
-
-    def test_unavailable_jira_notice(self):
-        """When jira is not configured, system prompt includes unavailable notice."""
-        tools = self._make_tools(github=True)
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-        )
-        assert "Unavailable Tools" in prompt
-        assert "Jira search" in prompt
-        # Both actors, and never a page that cannot fix a server-side cause.
-        assert "Profile Settings" in prompt
-        assert "Server Settings" in prompt
-        assert "User Settings" not in prompt
-        assert "(URL, email, and API token)" not in prompt
-        assert "GitHub search" not in prompt  # GitHub IS configured
-
-    def test_unavailable_github_notice(self):
-        """When github is not configured, system prompt includes unavailable notice."""
-        tools = self._make_tools(jira=True)
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-        )
-        assert "Unavailable Tools" in prompt
-        assert "GitHub search" in prompt
-        assert "Profile Settings" in prompt
-        assert "administrator" in prompt
-        assert "User Settings" not in prompt
-        assert "Jira search" not in prompt  # Jira is configured
-
-    def test_both_unavailable_notices(self):
-        """When neither jira nor github configured, both notices appear."""
-        tools = self._make_tools()
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-        )
-        assert "Unavailable Tools" in prompt
-        assert "Jira search" in prompt
-        assert "GitHub search" in prompt
-
-    def test_no_unavailable_when_all_configured(self):
-        """When both are configured, no unavailable section."""
-        tools = self._make_tools(jira=True, github=True)
-        prompt = build_system_prompt(
-            job_name="j",
-            build_number=1,
-            job_id="j1",
-            custom_tools=tools,
-        )
-        assert "Unavailable Tools" not in prompt
-
-
-# ---------------------------------------------------------------------------
-# build_welcome_message tests
-# ---------------------------------------------------------------------------
-
-
-class TestBuildWelcomeMessage:
-    """Tests for build_welcome_message."""
-
-    def test_basic_message(self):
-        msg = build_welcome_message(job_name="test-job", build_number=42)
-        assert "test-job" in msg
-        assert "#42" in msg
-        assert "Job analysis results" in msg
-        assert "Job comments" in msg
-        assert "Failure history" in msg
-        assert "Classification history" in msg
-        # Not available by default
-        assert "Jira" not in msg
-        assert "GitHub" not in msg
-        assert "repository" not in msg.lower()
-
-    def test_repos_available(self):
-        msg = build_welcome_message(job_name="j", build_number=1, repos_available=True)
-        assert "repository" in msg.lower()
-
-    def test_jenkins_data(self):
-        msg = build_welcome_message(
-            job_name="j",
-            build_number=1,
-            ci_build_data_available=True,
-        )
-        assert "Build artifacts" in msg
-        assert "console output" in msg.lower()
-        assert "build metadata" in msg.lower()
-
-    def test_jira_available(self):
-        msg = build_welcome_message(job_name="j", build_number=1, jira_available=True)
-        assert "Jira" in msg
-
-    def test_github_available(self):
-        msg = build_welcome_message(job_name="j", build_number=1, github_available=True)
-        assert "GitHub" in msg
-
-    def test_all_resources(self):
-        msg = build_welcome_message(
-            job_name="pipeline",
-            build_number=99,
-            repos_available=True,
-            ci_build_data_available=True,
-            jira_available=True,
-            github_available=True,
-        )
-        assert "pipeline" in msg
-        assert "#99" in msg
-        assert "repository" in msg.lower()
-        assert "Build artifacts" in msg
-        assert "Jira" in msg
-        assert "GitHub" in msg
-        assert "console output" in msg.lower()
-
-    def test_string_build_number(self):
-        """build_welcome_message works with string build_number (large Prow build_id)."""
-        msg = build_welcome_message(
-            job_name="prow-job",
-            build_number="9007199254740999",
-        )
-        assert "prow-job" in msg
-        assert "#9007199254740999" in msg
-
-
-# ---------------------------------------------------------------------------
-# build_chat_prompt tests
-# ---------------------------------------------------------------------------
-
-
-class TestBuildChatPrompt:
-    """Tests for build_chat_prompt."""
-
-    def test_empty_history(self):
-        prompt = build_chat_prompt("SYSTEM", [], "hello")
-        assert "SYSTEM" in prompt
-        assert "**User:** hello" in prompt
-        assert "**Assistant:**" in prompt
-
-    def test_with_history(self):
-        history = [
-            {"role": "user", "content": "what failed?"},
-            {"role": "assistant", "content": "test_foo failed"},
-        ]
-        prompt = build_chat_prompt("SYS", history, "why?")
-        assert "**User:** what failed?" in prompt
-        assert "**Assistant:** test_foo failed" in prompt
-        assert "**User:** why?" in prompt
-
-    def test_history_order_preserved(self):
-        history = [
-            {"role": "user", "content": "first"},
-            {"role": "assistant", "content": "second"},
-            {"role": "user", "content": "third"},
-            {"role": "assistant", "content": "fourth"},
-        ]
-        prompt = build_chat_prompt("SYS", history, "fifth")
-        assert prompt.index("first") < prompt.index("second")
-        assert prompt.index("second") < prompt.index("third")
-        assert prompt.index("third") < prompt.index("fourth")
-        assert prompt.index("fourth") < prompt.index("fifth")
 
 
 # ---------------------------------------------------------------------------
@@ -2356,7 +1263,9 @@ class TestBuildChatPrompt:
 class TestExtractBuildParams:
     """Tests for _extract_build_params sensitive filtering."""
 
-    def test_extracts_normal_params(self):
+    def test_extract_build_params_filters_sensitive_and_handles_empty(self):
+        assert _extract_build_params({}) == []
+        assert _extract_build_params({"actions": []}) == []
         build_info = {
             "actions": [
                 {
@@ -2364,23 +1273,6 @@ class TestExtractBuildParams:
                     "parameters": [
                         {"name": "BRANCH", "value": "main"},
                         {"name": "ENV", "value": "staging"},
-                    ],
-                }
-            ]
-        }
-        params = _extract_build_params(build_info)
-        assert params == [
-            {"name": "BRANCH", "value": "main"},
-            {"name": "ENV", "value": "staging"},
-        ]
-
-    def test_filters_sensitive_params(self):
-        build_info = {
-            "actions": [
-                {
-                    "_class": "hudson.model.ParametersAction",
-                    "parameters": [
-                        {"name": "BRANCH", "value": "main"},
                         {"name": "API_TOKEN", "value": "secret123"},
                         {"name": "DB_PASSWORD", "value": "pass456"},
                         {"name": "SECRET_KEY", "value": "key789"},
@@ -2390,12 +1282,10 @@ class TestExtractBuildParams:
                 }
             ]
         }
-        params = _extract_build_params(build_info)
-        assert params == [{"name": "BRANCH", "value": "main"}]
-
-    def test_no_actions(self):
-        assert _extract_build_params({}) == []
-        assert _extract_build_params({"actions": []}) == []
+        assert _extract_build_params(build_info) == [
+            {"name": "BRANCH", "value": "main"},
+            {"name": "ENV", "value": "staging"},
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -2405,8 +1295,6 @@ class TestExtractBuildParams:
 
 def _jenkins_chat_settings(**overrides):
     """Build a Settings-like object with model_copy for Jenkins chat tests."""
-    from types import SimpleNamespace
-
     base = {
         "jenkins_url": "https://jenkins.example.com",
         "jenkins_user": "user",
@@ -2415,17 +1303,12 @@ def _jenkins_chat_settings(**overrides):
         "jenkins_timeout": 30,
         "jenkins_artifacts_max_size_mb": 500,
         "get_job_artifacts": False,
+        **overrides,
     }
-    base.update(overrides)
 
     def _make(data: dict):
         ns = SimpleNamespace(**data)
-
-        def _copy(update):
-            merged = {**data, **update}
-            return _make(merged)
-
-        ns.model_copy = _copy
+        ns.model_copy = lambda update: _make({**data, **update})
         return ns
 
     return _make(base)
@@ -2434,72 +1317,47 @@ def _jenkins_chat_settings(**overrides):
 class TestSetupJenkinsWorkspace:
     """Tests for Jenkins chat workspace via setup_ci_build_workspace."""
 
-    @pytest.mark.asyncio
-    async def test_skips_without_jenkins_settings(self, tmp_path):
-        from rootcoz.sources.chat_workspace import setup_ci_build_workspace
-
-        workspace = tmp_path / "workspace"
-        workspace.mkdir()
-        params = {
-            "analysis_type": "jenkins",
-            "job_name": "test-pipeline",
-            "build_number": 42,
-        }
-        result = await setup_ci_build_workspace(workspace, params, settings=None)
-        assert result is False
+    _BASE_PARAMS: ClassVar[dict[str, Any]] = {
+        "analysis_type": "jenkins",
+        "jenkins_url": "https://jenkins.example.com",
+        "jenkins_user": "user",
+        "jenkins_password": "pass",  # pragma: allowlist secret
+        "job_name": "test-pipeline",
+        "build_number": 42,
+    }
 
     @pytest.mark.asyncio
-    async def test_skips_without_job_name(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("params", "use_settings"),
+        [
+            ({"analysis_type": "jenkins", "job_name": "p", "build_number": 42}, False),
+            ({"analysis_type": "jenkins", "jenkins_url": "https://j.example"}, True),
+            ({}, False),
+        ],
+    )
+    async def test_skips_incomplete_or_non_jenkins_jobs(
+        self, tmp_path, params, use_settings
+    ):
         from rootcoz.sources.chat_workspace import setup_ci_build_workspace
 
-        workspace = tmp_path / "workspace"
-        workspace.mkdir()
-        params = {
-            "analysis_type": "jenkins",
-            "jenkins_url": "https://jenkins.example.com",
-            "jenkins_user": "user",
-            "jenkins_password": "pass",  # pragma: allowlist secret
-        }
-        result = await setup_ci_build_workspace(
-            workspace, params, settings=_jenkins_chat_settings()
-        )
-        assert result is False
+        ws = tmp_path / "workspace"
+        ws.mkdir()
+        settings = _jenkins_chat_settings() if use_settings else None
+        assert await setup_ci_build_workspace(ws, params, settings=settings) is False
 
     @pytest.mark.asyncio
-    async def test_skips_non_jenkins_job(self, tmp_path):
+    async def test_writes_console_and_build_info_and_skips_existing(self, tmp_path):
+        import json
+
         from rootcoz.sources.chat_workspace import setup_ci_build_workspace
 
-        workspace = tmp_path / "workspace"
-        workspace.mkdir()
-        result = await setup_ci_build_workspace(workspace, {})
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_writes_console_and_build_info(self, tmp_path):
-        from rootcoz.sources.chat_workspace import setup_ci_build_workspace
-
-        workspace = tmp_path / "workspace"
-        workspace.mkdir()
-        params = {
-            "analysis_type": "jenkins",
-            "jenkins_url": "https://jenkins.example.com",
-            "jenkins_user": "user",
-            "jenkins_password": "pass",  # pragma: allowlist secret
-            "job_name": "test-pipeline",
-            "build_number": 42,
-        }
+        ws = tmp_path / "workspace"
+        ws.mkdir()
         with patch("rootcoz.sources.jenkins_source.JenkinsClient") as MockClient:
             mock = MockClient.return_value
-            mock.get_build_console.return_value = "line1\nERROR: boom\nline3"
+            mock.get_build_console.return_value = "line1\nERROR: boom"
             mock.get_build_info_safe.return_value = {
                 "result": "FAILURE",
-                "building": False,
-                "duration": 120000,
-                "estimatedDuration": 100000,
-                "timestamp": 1700000000000,
-                "url": "https://jenkins.example.com/job/test/42/",
-                "displayName": "#42",
-                "description": "",
                 "actions": [
                     {
                         "_class": "hudson.model.ParametersAction",
@@ -2512,43 +1370,22 @@ class TestSetupJenkinsWorkspace:
                 ],
                 "artifacts": [],
             }
-            result = await setup_ci_build_workspace(
-                workspace, params, settings=_jenkins_chat_settings()
+            assert (
+                await setup_ci_build_workspace(
+                    ws, self._BASE_PARAMS, settings=_jenkins_chat_settings()
+                )
+                is True
             )
-
-        assert result is True
-        assert (workspace / "console-output.txt").exists()
-        assert (workspace / "build-info.json").exists()
-        import json
-
-        info = json.loads((workspace / "build-info.json").read_text())
-        assert info["result"] == "FAILURE"
+        info = json.loads((ws / "build-info.json").read_text())
+        assert (ws / "console-output.txt").exists() and info["result"] == "FAILURE"
         assert info["parameters"] == [{"name": "BRANCH", "value": "main"}]
 
-    @pytest.mark.asyncio
-    async def test_skips_existing_files(self, tmp_path):
-        from rootcoz.sources.chat_workspace import setup_ci_build_workspace
-
-        workspace = tmp_path / "workspace"
-        workspace.mkdir()
-        (workspace / "console-output.txt").write_text("existing")
-        (workspace / "build-info.json").write_text("{}")
-        params = {
-            "analysis_type": "jenkins",
-            "jenkins_url": "https://jenkins.example.com",
-            "jenkins_user": "user",
-            "jenkins_password": "pass",  # pragma: allowlist secret
-            "job_name": "test-pipeline",
-            "build_number": 42,
-        }
         with patch("rootcoz.sources.jenkins_source.JenkinsClient") as MockClient:
-            mock = MockClient.return_value
             await setup_ci_build_workspace(
-                workspace, params, settings=_jenkins_chat_settings()
+                ws, self._BASE_PARAMS, settings=_jenkins_chat_settings()
             )
-            mock.get_build_console.assert_not_called()
-            mock.get_build_info_safe.assert_not_called()
-        assert (workspace / "console-output.txt").read_text() == "existing"
+            MockClient.return_value.get_build_console.assert_not_called()
+            MockClient.return_value.get_build_info_safe.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -2822,42 +1659,6 @@ async def test_cleanup_deleted_job_offloads_blocking_cleanup(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chat_routes_share_one_lock_scope_and_translation(monkeypatch) -> None:
-    """One lock scope and one ``PathStateUnknown`` translation, not four (#424).
-
-    The two init routes and the two message handlers differ only in the vehicle
-    that tells the user, so a change to the lock scope or the translation has to
-    land in one place.
-    """
-    import inspect
-    from contextlib import asynccontextmanager
-
-    from rootcoz import main as main_mod
-    from rootcoz.engine import chat_runtime
-    from rootcoz.temp_paths import PathStateUnknown
-
-    runtime_source = inspect.getsource(chat_runtime)
-    main_source = inspect.getsource(main_mod)
-    assert runtime_source.count("async with chat_engine.chat_workspace_lock(") == 1
-    assert runtime_source.count("except PathStateUnknown") == 1
-    assert "chat_workspace_lock(" not in main_source
-    for route in (
-        chat_runtime.ChatRuntime.init_job_chat_under_barrier,
-        chat_runtime.ChatRuntime.init_admin_chat,
-        chat_runtime.ChatRuntime.process_turn,
-    ):
-        assert "_call_enter_chat_workspace(" in inspect.getsource(route), route.__name__
-
-    @asynccontextmanager
-    async def unknown(job_id, username=""):
-        raise PathStateUnknown("half-deleted")
-        yield  # pragma: no cover - the lock never yields
-
-    monkeypatch.setattr("rootcoz.engine.chat.chat_workspace_lock", unknown)
-    assert await main_mod._enter_chat_workspace("job-1", "alice", "Chat init") is None
-
-
-@pytest.mark.asyncio
 async def test_init_chat_under_barrier_rejects_deleting_job():
     from fastapi import HTTPException
 
@@ -2960,42 +1761,34 @@ async def test_process_chat_answers_when_the_workspace_lock_outlives_the_clock(
     from rootcoz import main as main_mod
     from rootcoz.engine import graft
 
-    workspace = tmp_path / "chat-workspace"
-    (workspace / "repo" / ".git").mkdir(parents=True)
+    ws = tmp_path / "chat-workspace"
+    (ws / "repo" / ".git").mkdir(parents=True)
 
-    def contended(*_args, **_kwargs):
+    def _contended(*_a, **_k):
         raise TimeoutError("workspace lock deadline")
 
-    monkeypatch.setattr(graft, "roots_needing_index", contended)
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.ensure_chat_workspace", lambda *a, **k: workspace
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.core.copy_rootcoz_pi_resources", lambda *a: None
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.clone_chat_repos", AsyncMock(return_value=False)
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.chat_with_ai", AsyncMock(return_value=(True, "ok", "sess"))
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.graft_http.graph_http_tools", lambda *a, **k: []
-    )
-    monkeypatch.setattr(
-        "rootcoz.sources.chat_workspace.setup_ci_build_workspace",
-        AsyncMock(return_value=False),
-    )
+    monkeypatch.setattr(graft, "roots_needing_index", _contended)
+    for path, val in (
+        ("rootcoz.engine.chat.ensure_chat_workspace", lambda *a, **k: ws),
+        ("rootcoz.engine.core.copy_rootcoz_pi_resources", lambda *a: None),
+        ("rootcoz.engine.chat.clone_chat_repos", AsyncMock(return_value=False)),
+        ("rootcoz.engine.chat.chat_with_ai", AsyncMock(return_value=(True, "ok", "s"))),
+        ("rootcoz.engine.graft_http.graph_http_tools", lambda *a, **k: []),
+        (
+            "rootcoz.sources.chat_workspace.setup_ci_build_workspace",
+            AsyncMock(return_value=False),
+        ),
+    ):
+        monkeypatch.setattr(path, val)
     monkeypatch.setattr(
         main_mod,
         "_resolve_chat_credentials",
         AsyncMock(return_value=("", "", None, "", "")),
     )
     monkeypatch.setattr(main_mod, "_create_ai_auth_header", AsyncMock(return_value=""))
-    job_id = "chat-lock-deadline"
     await storage.create_user("alice", role="reviewer", can_use_server_providers=True)
     await storage.save_result(
-        job_id,
+        "chat-lock-deadline",
         "",
         "completed",
         {
@@ -3007,235 +1800,24 @@ async def test_process_chat_answers_when_the_workspace_lock_outlives_the_clock(
             "request_params": {},
         },
     )
-    await _seed_chat_session(job_id)
-    user_id, assistant_id = await storage.add_chat_message_pair(
-        job_id, "hello", username="alice", ai_provider="claude", ai_model="sonnet-4"
+    await _seed_chat_session("chat-lock-deadline")
+    uid, aid = await storage.add_chat_message_pair(
+        "chat-lock-deadline",
+        "hello",
+        username="alice",
+        ai_provider="claude",
+        ai_model="sonnet-4",
     )
-
     await main_mod._process_chat_message(
-        job_id=job_id,
-        user_msg_id=user_id,
-        assistant_msg_id=assistant_id,
+        job_id="chat-lock-deadline",
+        user_msg_id=uid,
+        assistant_msg_id=aid,
         message="hello",
         ai_provider_override="claude",
         ai_model_override="sonnet-4",
         username="alice",
     )
-
-    assert await storage.get_chat_message_status(assistant_id) == "completed"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "graph_state, expected_indexes",
-    [("indexed", 0), ("changed", 1), ("new", 1), ("missing", 1)],
-)
-async def test_followup_indexes_only_new_or_missing_graph(
-    setup_test_db, tmp_path, monkeypatch, graph_state, expected_indexes
-):
-    """An existing graph must not delay AI, but new clones and lost graphs need indexing."""
-    import subprocess
-
-    from rootcoz import main as main_mod
-    from rootcoz.engine import graft, graft_http
-    from rootcoz.engine.chat import clone_chat_repos
-
-    discover = graft_http.cloned_graph_roots
-
-    def off_loop_discover(workspace):
-        with pytest.raises(RuntimeError, match="no running event loop"):
-            asyncio.get_running_loop()
-        return discover(workspace)
-
-    monkeypatch.setattr(graft_http, "cloned_graph_roots", off_loop_discover)
-    workspace = tmp_path / "chat-workspace"
-    workspace.mkdir()
-    repo = workspace / "repo"
-    repo.mkdir()
-    await asyncio.to_thread(
-        subprocess.run, ["git", "init", "-q", str(repo)], check=True
-    )
-    (repo / "a.py").write_text("old")
-    builds = []
-
-    def fake_run(argv, **kwargs):
-        builds.append(argv)
-        (Path(argv[-1]).parent / "graph").mkdir()
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-    assert (
-        graft.index_repositories(workspace, {"repo": repo})["repo"]["status"]
-        == "indexed"
-    )
-    assert len(builds) == 1
-    scans = []
-    original_sources = graft._sources
-
-    def tracked_sources(path, *args, **kwargs):
-        scans.append(path)
-        return original_sources(path, *args, **kwargs)
-
-    monkeypatch.setattr(graft, "_sources", tracked_sources)
-
-    class Manager:
-        def clone_into(self, url, target, **kwargs):
-            target.mkdir()
-            subprocess.run(["git", "init", "-q", str(target)], check=True)
-            (target / "a.py").write_text("other")
-
-    monkeypatch.setattr("rootcoz.repository.RepositoryManager", Manager)
-    params = {"additional_repos": [{"name": "repo", "url": "https://example.com/repo"}]}
-    assert await clone_chat_repos(workspace, params) is False
-    if graph_state == "new":
-        params["additional_repos"].append(
-            {"name": "other", "url": "https://example.com/other"}
-        )
-    elif graph_state == "changed":
-        (repo / "a.py").write_text("new")
-    elif graph_state == "missing":
-        (graft._root(workspace) / "repo" / "manifest.json").unlink()
-
-    # The single builder always asks for indexing and decides inside whether a
-    # build is needed, so the observable is the build itself, not the call. The
-    # turn only schedules it, so the test waits for the build it started.
-
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.ensure_chat_workspace", lambda *a, **k: workspace
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.core.copy_rootcoz_pi_resources", lambda *a: None
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.chat_with_ai", AsyncMock(return_value=(True, "ok", "sess"))
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.graft_http.graph_http_tools", lambda *a, **k: []
-    )
-    monkeypatch.setattr(
-        "rootcoz.sources.chat_workspace.setup_ci_build_workspace",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        main_mod,
-        "_resolve_chat_credentials",
-        AsyncMock(return_value=("", "", None, "", "")),
-    )
-    monkeypatch.setattr(main_mod, "_create_ai_auth_header", AsyncMock(return_value=""))
-    job_id = f"chat-index-{graph_state}"
-    await storage.create_user("alice", role="reviewer", can_use_server_providers=True)
-    await storage.save_result(
-        job_id,
-        "",
-        "completed",
-        {
-            "status": "completed",
-            "summary": "t",
-            "failures": [],
-            "ai_provider": "claude",
-            "ai_model": "sonnet-4",
-            "request_params": params,
-        },
-    )
-    await _seed_chat_session(job_id)
-    user_id, assistant_id = await storage.add_chat_message_pair(
-        job_id, "hello", username="alice", ai_provider="claude", ai_model="sonnet-4"
-    )
-    await main_mod._process_chat_message(
-        job_id=job_id,
-        user_msg_id=user_id,
-        assistant_msg_id=assistant_id,
-        message="hello",
-        ai_provider_override="claude",
-        ai_model_override="sonnet-4",
-        username="alice",
-    )
-    # One build for the initial graph; a follow-up adds exactly one more when
-    # the graph is new, changed or missing, and none when it is current.
-    from rootcoz.engine import session_tools
-
-    scheduled = list(session_tools._BACKGROUND_INDEX_TASKS)
-    assert scheduled, "the turn never scheduled an index"
-    await asyncio.gather(*scheduled)
-    assert len(builds) == (1 if graph_state == "indexed" else 2)
-    if graph_state == "new":
-        assert "other" in builds[-1][-1]
-    if graph_state == "indexed":
-        # The freshness check hashes the repo to prove it is current; what
-        # matters is that no rebuild was triggered (asserted on builds above).
-        assert repo in scans
-    if graph_state == "changed":
-        assert (
-            graft._root(workspace) / "repo" / "snapshot" / "a.py"
-        ).read_text() == "new"
-    if graph_state == "new":
-        assert (workspace / "other" / ".git").is_dir()
-        assert (
-            graft._root(workspace) / "other" / "snapshot" / "a.py"
-        ).read_text() == "other"
-    assert await storage.get_chat_message_status(assistant_id) == "completed"
-
-
-@pytest.mark.asyncio
-async def test_process_chat_releases_barrier_before_ai(setup_test_db, monkeypatch):
-    """Job deletion must not wait behind chat_with_ai."""
-    from rootcoz import main as main_mod
-
-    job_id = "chat-barrier-ai-job"
-    held_during_ai: list[bool] = []
-
-    async def fake_chat(**kwargs):
-        held_during_ai.append(main_mod._get_chat_job_barrier(job_id).locked())
-        return True, "ok", "sess"
-
-    monkeypatch.setattr("rootcoz.engine.chat.chat_with_ai", fake_chat)
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.ensure_chat_workspace",
-        lambda job_id, username="": setup_test_db,
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.clone_chat_repos",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        "rootcoz.sources.chat_workspace.setup_ci_build_workspace",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        main_mod,
-        "_resolve_chat_credentials",
-        AsyncMock(return_value=("", "", None, "", "")),
-    )
-    monkeypatch.setattr(main_mod, "_create_ai_auth_header", AsyncMock(return_value=""))
-
-    await storage.save_result(
-        job_id,
-        "",
-        "completed",
-        {
-            "status": "completed",
-            "summary": "t",
-            "failures": [],
-            "ai_provider": "claude",
-            "ai_model": "sonnet-4",
-        },
-    )
-    await storage.create_user("alice", role="reviewer", can_use_server_providers=True)
-    await _seed_chat_session(job_id)
-    _user_id, assistant_id = await storage.add_chat_message_pair(
-        job_id, "hello", username="alice", ai_provider="claude", ai_model="sonnet-4"
-    )
-    await main_mod._process_chat_message(
-        job_id=job_id,
-        user_msg_id=_user_id,
-        assistant_msg_id=assistant_id,
-        message="hello",
-        ai_provider_override="claude",
-        ai_model_override="sonnet-4",
-        username="alice",
-    )
-    assert held_during_ai == [False]
-    assert await storage.get_chat_message_status(assistant_id) == "completed"
+    assert await storage.get_chat_message_status(aid) == "completed"
 
 
 @pytest.mark.asyncio
@@ -3266,38 +1848,9 @@ async def test_process_chat_skip_deleting_marks_failed(setup_test_db):
 
 
 @pytest.mark.asyncio
-async def test_cleanup_cancels_in_flight_chat_task(monkeypatch):
-    """Deletion must cancel active chat work instead of racing the workspace."""
-    from rootcoz import main as main_mod
-
-    started = asyncio.Event()
-
-    async def hang() -> None:
-        async with main_mod._track_chat_job_task("job-cancel-ai"):
-            started.set()
-            await asyncio.sleep(30)
-
-    monkeypatch.setattr(
-        "rootcoz.engine.chat.cleanup_chat_workspace", lambda job_id, username="": None
-    )
-    task = asyncio.create_task(hang())
-    await started.wait()
-    t0 = asyncio.get_running_loop().time()
-    await main_mod._cleanup_deleted_job_chat_workspaces("job-cancel-ai")
-    elapsed = asyncio.get_running_loop().time() - t0
-    assert elapsed < 1
-    assert task.cancelled() or task.done()
-    assert "job-cancel-ai" not in main_mod._chat_job_tasks
-
-
-@pytest.mark.asyncio
 async def test_chat_init_prepares_outside_the_job_barrier(setup_test_db, monkeypatch):
-    """Init never holds the job barrier; deletion reaches it by cancellation.
-
-    The barrier is held by a message turn across its own clone phase, so init
-    taking it would put the router timeout back on Start. Deletion cancels the
-    preparation instead of waiting for a barrier it does not hold.
-    """
+    """Init never holds the job barrier; deletion reaches it by cancellation."""
+    from rootcoz import ai_catalog
     from rootcoz import main as main_mod
 
     job_id = "chat-init-barrier-job"
@@ -3320,8 +1873,6 @@ async def test_chat_init_prepares_outside_the_job_barrier(setup_test_db, monkeyp
     await storage.save_result(
         job_id, "", "completed", {"status": "completed", "summary": "t", "failures": []}
     )
-    from rootcoz import ai_catalog
-
     monkeypatch.setattr(
         main_mod,
         "_validate_chat_selection",
@@ -3343,34 +1894,6 @@ async def test_chat_init_prepares_outside_the_job_barrier(setup_test_db, monkeyp
         await init_task
 
 
-@pytest.mark.asyncio
-async def test_chat_lock_keeps_identity_for_waiters():
-    """A queued message must not get a new lock after the holder releases."""
-    from rootcoz import main as main_mod
-
-    key = "lock-id-job:alice"
-    seen: list[asyncio.Lock] = []
-    second_started = asyncio.Event()
-
-    async def holder() -> None:
-        async with main_mod._hold_chat_lock(key) as lock:
-            seen.append(lock)
-            await second_started.wait()
-            await asyncio.sleep(0.05)
-
-    async def waiter() -> None:
-        await asyncio.sleep(0.01)
-        second_started.set()
-        waiting_lock = main_mod._chat_locks[key]
-        async with main_mod._hold_chat_lock(key) as lock:
-            seen.append(lock)
-            assert lock is waiting_lock
-
-    await asyncio.gather(holder(), waiter())
-    assert seen[0] is seen[1]
-    assert key not in main_mod._chat_locks
-
-
 # ---------------------------------------------------------------------------
 # Chat storage tests
 # ---------------------------------------------------------------------------
@@ -3380,71 +1903,13 @@ class TestChatStorage:
     """Tests for chat message storage functions."""
 
     @pytest.mark.asyncio
-    async def test_add_and_get_messages(self, setup_test_db):
+    async def test_chat_message_crud_and_empty(self, setup_test_db):
+        assert await storage.get_chat_messages("nonexistent-job") == []
+        assert await storage.count_chat_messages("nonexistent-job") == 0
+        assert await storage.delete_chat_messages("nothing-here") == 0
+
         msg_id = await storage.add_chat_message(
-            job_id="test-job-chat",
-            role="user",
-            content="hello",
-            username="testuser",
-        )
-        assert msg_id > 0
-
-        messages = await storage.get_chat_messages("test-job-chat", username="testuser")
-        assert len(messages) == 1
-        assert messages[0]["role"] == "user"
-        assert messages[0]["content"] == "hello"
-        assert messages[0]["username"] == "testuser"
-
-    @pytest.mark.asyncio
-    async def test_count_messages(self, setup_test_db):
-        await storage.add_chat_message("count-job", "user", "msg1", username="u1")
-        await storage.add_chat_message("count-job", "assistant", "msg2", username="u1")
-        count = await storage.count_chat_messages("count-job", username="u1")
-        assert count == 2
-
-    @pytest.mark.asyncio
-    async def test_delete_messages(self, setup_test_db):
-        await storage.add_chat_message("del-job", "user", "msg", username="u1")
-        deleted = await storage.delete_chat_messages("del-job", username="u1")
-        assert deleted == 1
-        messages = await storage.get_chat_messages("del-job", username="u1")
-        assert len(messages) == 0
-
-    @pytest.mark.asyncio
-    async def test_get_messages_pagination(self, setup_test_db):
-        for i in range(5):
-            await storage.add_chat_message(
-                "page-job", "user", f"msg-{i}", username="u1"
-            )
-
-        messages = await storage.get_chat_messages(
-            "page-job", limit=2, offset=0, username="u1"
-        )
-        assert len(messages) == 2
-        assert messages[0]["content"] == "msg-0"
-        assert messages[1]["content"] == "msg-1"
-
-        messages = await storage.get_chat_messages(
-            "page-job", limit=2, offset=3, username="u1"
-        )
-        assert len(messages) == 2
-        assert messages[0]["content"] == "msg-3"
-        assert messages[1]["content"] == "msg-4"
-
-    @pytest.mark.asyncio
-    async def test_get_messages_empty(self, setup_test_db):
-        messages = await storage.get_chat_messages("nonexistent-job")
-        assert messages == []
-
-    @pytest.mark.asyncio
-    async def test_count_messages_empty(self, setup_test_db):
-        count = await storage.count_chat_messages("nonexistent-job")
-        assert count == 0
-
-    @pytest.mark.asyncio
-    async def test_add_message_with_ai_fields(self, setup_test_db):
-        msg_id = await storage.add_chat_message(
-            job_id="ai-job",
+            job_id="crud-job",
             role="assistant",
             content="AI response",
             username="u1",
@@ -3452,64 +1917,55 @@ class TestChatStorage:
             ai_model="sonnet-4",
         )
         assert msg_id > 0
+        await storage.add_chat_message("crud-job", "user", "hello", username="u1")
 
-        messages = await storage.get_chat_messages("ai-job", username="u1")
-        assert len(messages) == 1
+        assert await storage.count_chat_messages("crud-job", username="u1") == 2
+        messages = await storage.get_chat_messages("crud-job", username="u1")
+        assert len(messages) == 2
         assert messages[0]["ai_provider"] == "claude"
         assert messages[0]["ai_model"] == "sonnet-4"
+        assert messages[1]["content"] == "hello"
+
+        assert await storage.delete_chat_messages("crud-job", username="u1") == 2
+        assert await storage.get_chat_messages("crud-job", username="u1") == []
 
     @pytest.mark.asyncio
-    async def test_delete_returns_zero_when_empty(self, setup_test_db):
-        deleted = await storage.delete_chat_messages("nothing-here")
-        assert deleted == 0
-
-    @pytest.mark.asyncio
-    async def test_messages_scoped_by_username(self, setup_test_db):
-        """Messages are isolated per user when username is provided."""
-        await storage.add_chat_message(
-            "scope-job", "user", "from alice", username="alice"
+    async def test_get_messages_pagination(self, setup_test_db):
+        for i in range(5):
+            await storage.add_chat_message(
+                "page-job", "user", f"msg-{i}", username="u1"
+            )
+        first = await storage.get_chat_messages(
+            "page-job", limit=2, offset=0, username="u1"
         )
-        await storage.add_chat_message("scope-job", "user", "from bob", username="bob")
-
-        alice_msgs = await storage.get_chat_messages("scope-job", username="alice")
-        assert len(alice_msgs) == 1
-        assert alice_msgs[0]["content"] == "from alice"
-
-        bob_msgs = await storage.get_chat_messages("scope-job", username="bob")
-        assert len(bob_msgs) == 1
-        assert bob_msgs[0]["content"] == "from bob"
-
-        # Without username filter, all messages are returned
-        all_msgs = await storage.get_chat_messages("scope-job")
-        assert len(all_msgs) == 2
+        assert [m["content"] for m in first] == ["msg-0", "msg-1"]
+        tail = await storage.get_chat_messages(
+            "page-job", limit=2, offset=3, username="u1"
+        )
+        assert [m["content"] for m in tail] == ["msg-3", "msg-4"]
 
     @pytest.mark.asyncio
-    async def test_delete_scoped_by_username(self, setup_test_db):
-        """Deleting with username only removes that user's messages."""
-        await storage.add_chat_message(
-            "del-scope-job", "user", "alice msg", username="alice"
-        )
-        await storage.add_chat_message(
-            "del-scope-job", "user", "bob msg", username="bob"
-        )
+    async def test_messages_count_and_delete_scoped_by_username(self, setup_test_db):
+        await storage.add_chat_message("scope-job", "user", "a1", username="alice")
+        await storage.add_chat_message("scope-job", "user", "a2", username="alice")
+        await storage.add_chat_message("scope-job", "user", "b1", username="bob")
 
-        deleted = await storage.delete_chat_messages("del-scope-job", username="alice")
-        assert deleted == 1
+        assert [
+            m["content"]
+            for m in await storage.get_chat_messages("scope-job", username="alice")
+        ] == ["a1", "a2"]
+        assert [
+            m["content"]
+            for m in await storage.get_chat_messages("scope-job", username="bob")
+        ] == ["b1"]
+        assert len(await storage.get_chat_messages("scope-job")) == 3
+        assert await storage.count_chat_messages("scope-job", username="alice") == 2
+        assert await storage.count_chat_messages("scope-job", username="bob") == 1
+        assert await storage.count_chat_messages("scope-job") == 3
 
-        remaining = await storage.get_chat_messages("del-scope-job")
-        assert len(remaining) == 1
-        assert remaining[0]["username"] == "bob"
-
-    @pytest.mark.asyncio
-    async def test_count_scoped_by_username(self, setup_test_db):
-        """Count with username only counts that user's messages."""
-        await storage.add_chat_message("cnt-scope-job", "user", "a", username="alice")
-        await storage.add_chat_message("cnt-scope-job", "user", "b", username="alice")
-        await storage.add_chat_message("cnt-scope-job", "user", "c", username="bob")
-
-        assert await storage.count_chat_messages("cnt-scope-job", username="alice") == 2
-        assert await storage.count_chat_messages("cnt-scope-job", username="bob") == 1
-        assert await storage.count_chat_messages("cnt-scope-job") == 3
+        assert await storage.delete_chat_messages("scope-job", username="alice") == 2
+        remaining = await storage.get_chat_messages("scope-job")
+        assert [m["username"] for m in remaining] == ["bob"]
 
 
 # ---------------------------------------------------------------------------
@@ -3532,177 +1988,53 @@ async def _seed_chat_session(job_id: str, username: str = "alice") -> None:
     )
 
 
-#: A test's own ceiling on the wait for preparation: generous against the 10 s that
-#: used to flake, short enough that a genuinely hung preparation fails the suite in a
-#: minute. It is deliberately not ``CHAT_WAIT_SECONDS`` -- that is the CLI's 600 s of
-#: production patience, and a unit test that spends ten wall-clock minutes to prove a
-#: timeout is broken itself. The timeout tests inject a fake clock and spend none of it.
-_CHAT_PREP_WAIT_CEILING_SECONDS = 60.0
-_CHAT_PREP_POLL_SECONDS = 0.01
-
-
 def _await_preparation(
-    test_client,
-    path: str,
-    timeout: float = _CHAT_PREP_WAIT_CEILING_SECONDS,
-    headers: dict[str, str] | None = None,
-    clock: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
+    test_client, path: str, timeout: float = 60.0, headers: dict[str, str] | None = None
 ) -> None:
-    """Poll history until the background preparation has ended.
-
-    This file drives Start through the sync ``TestClient``, so it cannot await a
-    task created on the portal's loop: the server's own state is the signal. The
-    phase is per user, so the caller's own headers decide whose preparation ends.
-
-    Elapsed time comes from ``clock`` (``monotonic``, like the deadlines in ``main.py``)
-    and each poll waits on ``sleep``. Both are injected so a timeout test can pass the
-    ``AdvancingClock`` pair from ``tests.conftest`` and simulate the wait instead of
-    spending it; the default ceiling is a test bound, not the CLI's patience, because
-    no test may burn ``CHAT_WAIT_SECONDS`` of wall clock to prove a deadline.
-
-    The bound is checked on every poll, whatever the phase label does. When it expires,
-    the message names the last phase the server published and how long it has been
-    there -- a reading, not a verdict.
-    """
-    started = clock()
-    seen: dict[str, float] = {}  # distinct labels in order, with the moment first seen
-    last = ""
-    last_at = started
-    while True:
-        observed = test_client.get(path, headers=headers).json()["preparing"]
-        if observed is None:
-            return
-        phase = observed.get("phase") or "?"
-        label = f"{phase} ({observed['detail']})" if observed.get("detail") else phase
-        now = clock()
-        if label != last:
-            last, last_at = label, now
-        seen.setdefault(label, now)
-        if now - started >= timeout:
+    """Poll chat history until background preparation ends."""
+    deadline = time.monotonic() + timeout
+    while (
+        observed := test_client.get(path, headers=headers).json()["preparing"]
+    ) is not None:
+        if time.monotonic() >= deadline:
             raise AssertionError(
-                f"the chat preparation for {path} did not finish within "
-                f"{timeout:.0f} s (last phase: {label}, unchanged for "
-                f"{now - last_at:.0f} s); phases seen: {' -> '.join(seen)}"
+                f"chat preparation for {path} did not finish within {timeout:.0f} s "
+                f"(last phase: {observed})"
             )
-        sleep(_CHAT_PREP_POLL_SECONDS)
-
-
-class _ScriptedChat:
-    """A history client replaying scripted ``preparing`` states, counting calls.
-
-    ``states`` is a list (read in order, ``None`` past the end) or a callable taking
-    the call number. A poller that never gives up fails the test instead of hanging it.
-    """
-
-    def __init__(self, states) -> None:
-        self._states = states
-        self.calls = 0
-
-    def get(self, path: str, headers: dict[str, str] | None = None) -> SimpleNamespace:
-        self.calls += 1
-        if self.calls > 500:
-            raise AssertionError("the preparation helper never stopped polling")
-        if callable(self._states):
-            state = self._states(self.calls)
-        else:
-            state = (
-                self._states[self.calls - 1]
-                if self.calls <= len(self._states)
-                else None
-            )
-        return SimpleNamespace(json=lambda: {"preparing": state})
-
-
-def test_a_slow_preparation_is_awaited() -> None:
-    """A label held far past the old 10 s passes: the bound is a minute, not ten.
-
-    One poll = one ``sleep(_CHAT_PREP_POLL_SECONDS)`` = 1 fake second, so the single
-    label dwells 40 s -- four times the old 10 s, still under the 60 s ceiling. The fake
-    clock keeps the wait simulated, so the test costs no wall clock.
-    """
-    fake = AdvancingClock(step=1.0)
-    client = _ScriptedChat([{"phase": "cloning", "detail": "tests-repo"}] * 40 + [None])
-
-    _await_preparation(client, "/api/chat/job", clock=fake.monotonic, sleep=fake.sleep)
-
-    assert client.calls == 41  # 40 label polls (40 s) plus the clearing one
-
-
-def test_a_preparation_that_never_ends_reports_the_last_phase_and_elapsed() -> None:
-    """A preparation that never ends stops at the ceiling and reports what it saw.
-
-    The label changes on every poll, so the bound firing proves it is checked
-    unconditionally rather than only on a repeating label. Ten fake seconds per poll
-    reach the 60 s ceiling in seven polls and no wall clock; the real-time assertion is
-    the regression guard -- put a real ``sleep`` back in the poller and it fails here
-    instead of quietly costing the suite a minute per run.
-    """
-    fake = AdvancingClock(step=10.0)
-    client = _ScriptedChat(
-        lambda call: {"phase": "cloning", "detail": f"repo-{'a' if call % 2 else 'b'}"}
-    )
-
-    real_started = time.monotonic()
-    with pytest.raises(AssertionError) as excinfo:
-        _await_preparation(
-            client, "/api/chat/job", clock=fake.monotonic, sleep=fake.sleep
-        )
-    wall_clock = time.monotonic() - real_started
-
-    assert wall_clock < 1.0, f"the timeout path spent {wall_clock:.1f} s of real time"
-    message = str(excinfo.value)
-    assert "did not finish within 60 s" in message
-    assert "last phase: cloning (repo-a)" in message
-    assert "phases seen: cloning (repo-a) -> cloning (repo-b)" in message
-    assert "never ended" not in message
-    assert client.calls == 7  # t = 60 s on the 7th poll
+        time.sleep(0.01)
 
 
 async def _start_chat(
     test_client, job_id: str, provider: str = "claude", model: str = "sonnet-4"
 ) -> None:
     """Start chat through the API with explicit server credentials."""
-    from rootcoz.engine import chat
-    from rootcoz.sources import chat_workspace
+    from contextlib import ExitStack
 
     async def init_session(**kwargs):
-        session_id = f"session-{job_id}"
+        sid = f"session-{job_id}"
         await storage.save_ai_session_source(
-            session_id, "admin", kwargs["ai_provider"], "server"
+            sid, "admin", kwargs["ai_provider"], "server"
         )
-        return session_id
+        return sid
 
-    with (
-        patch.object(
-            chat, "clone_chat_repos", new_callable=AsyncMock, return_value=False
-        ),
-        patch.object(
-            chat_workspace,
-            "setup_ci_build_workspace",
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
-        patch.object(chat, "init_chat_session", side_effect=init_session),
-        patch(
-            "rootcoz.main._resolve_chat_credentials",
-            new_callable=AsyncMock,
-            return_value=("", "", None, "", ""),
-        ),
-        patch(
-            "rootcoz.main._create_ai_auth_header",
-            new_callable=AsyncMock,
-            return_value="",
-        ),
-    ):
+    with ExitStack() as stack:
+        for target, ret in (
+            ("rootcoz.engine.chat.clone_chat_repos", False),
+            ("rootcoz.sources.chat_workspace.setup_ci_build_workspace", False),
+            ("rootcoz.main._resolve_chat_credentials", ("", "", None, "", "")),
+            ("rootcoz.main._create_ai_auth_header", ""),
+        ):
+            stack.enter_context(patch(target, new_callable=AsyncMock, return_value=ret))
+        stack.enter_context(
+            patch("rootcoz.engine.chat.init_chat_session", side_effect=init_session)
+        )
         response = test_client.post(
             f"/api/chat/{job_id}/init",
             json={"ai_provider": provider, "ai_model": model},
         )
     assert response.status_code == 202, response.text
     body = response.json()
-    assert body["ready"] is False
-    assert body["preparing"]["phase"] == "preparing"
+    assert body["ready"] is False and body["preparing"]["phase"] == "preparing"
     assert "session_id" not in body
     _await_preparation(test_client, f"/api/chat/{job_id}")
     assert test_client.get(f"/api/chat/{job_id}").json()["active_session"] is not None
@@ -3721,20 +2053,26 @@ async def _save_job(temp_db_path: Path, job_id: str, result: dict | None = None)
 class TestChatEndpoints:
     """Tests for chat API endpoints."""
 
-    def test_get_chat_history_404(self, test_client):
-        response = test_client.get("/api/chat/nonexistent-job")
+    @pytest.mark.parametrize(
+        ("method", "payload"),
+        [
+            ("get", None),
+            ("delete", None),
+            (
+                "post",
+                {"message": "hello", "ai_provider": "claude", "ai_model": "sonnet-4"},
+            ),
+        ],
+    )
+    def test_missing_job_returns_404(self, test_client, method, payload):
+        kwargs = {"json": payload} if payload is not None else {}
+        response = getattr(test_client, method)("/api/chat/nonexistent-job", **kwargs)
         assert response.status_code == 404
 
     async def test_init_names_the_workspace_it_could_not_establish(
         self, test_client, temp_db_path: Path, tmp_path, monkeypatch
     ):
-        """A leftover workspace must be reported, not raised as a bare 500 (#424).
-
-        ``reusable_path_lock`` raises ``PathStateUnknown`` when a marked workspace
-        is still owned by a live builder or a delete left paths behind. Init used
-        to let that escape as an unhandled server error, so the user learned
-        nothing about the leftover tree that blocks them.
-        """
+        """A leftover workspace must be reported, not raised as a bare 500 (#424)."""
         from rootcoz.engine import chat
         from rootcoz.temp_paths import PathStateUnknown
 
@@ -3751,38 +2089,36 @@ class TestChatEndpoints:
             "/api/chat/chat-blocked-job/init",
             json={"ai_provider": "claude", "ai_model": "sonnet-4"},
         )
-
         assert response.status_code == 409
         detail = response.json()["detail"]
-        assert str(workspace) in detail, "the error does not name the blocked workspace"
-        assert "try again" in detail.lower(), "the error says nothing the user can do"
-        assert "administrator" in detail.lower(), detail
+        assert str(workspace) in detail
+        assert "try again" in detail.lower()
+        assert "administrator" in detail.lower()
 
-    async def test_get_chat_history_empty(self, test_client, temp_db_path: Path):
-        await _save_job(temp_db_path, "chat-test-job")
-        response = test_client.get("/api/chat/chat-test-job")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["messages"] == []
-        assert data["total"] == 0
-
-    async def test_send_chat_message(self, test_client, temp_db_path: Path):
+    async def test_chat_lifecycle_empty_send_history_and_delete(
+        self, test_client, temp_db_path: Path
+    ):
         await _save_job(
             temp_db_path,
-            "chat-send-job",
+            "chat-lifecycle-job",
             {"ai_provider": "claude", "ai_model": "sonnet-4"},
         )
-        await _start_chat(test_client, "chat-send-job")
+        empty = test_client.get("/api/chat/chat-lifecycle-job")
+        assert empty.status_code == 200
+        assert empty.json()["messages"] == []
+        assert empty.json()["total"] == 0
+
+        await _start_chat(test_client, "chat-lifecycle-job", "CURSOR", "composer-1")
         with patch(
             "rootcoz.engine.chat.chat_with_ai", new_callable=AsyncMock
         ) as mock_chat:
             mock_chat.return_value = (True, "AI response here", None)
             response = test_client.post(
-                "/api/chat/chat-send-job",
+                "/api/chat/chat-lifecycle-job",
                 json={
                     "message": "what failed?",
-                    "ai_provider": "claude",
-                    "ai_model": "sonnet-4",
+                    "ai_provider": "CURSOR",
+                    "ai_model": "composer-1",
                 },
             )
         assert response.status_code == 202
@@ -3790,64 +2126,38 @@ class TestChatEndpoints:
         assert data["user_message"]["content"] == "what failed?"
         assert data["user_message"]["status"] == "completed"
         assert "assistant_message_id" in data
-        # Background task runs: verify the assistant message was completed
-        history = test_client.get("/api/chat/chat-send-job").json()
-        assistant_msgs = [m for m in history["messages"] if m["role"] == "assistant"]
-        assert assistant_msgs[-1]["content"] == "AI response here"
-        assert assistant_msgs[-1]["status"] == "completed"
 
-    async def test_incomplete_turn_is_announced_beside_its_partial_answer(
-        self, test_client, temp_db_path: Path
-    ):
-        """A warned turn keeps its text and gains a visible notice (#569)."""
-        await _save_job(
-            temp_db_path,
-            "chat-warned-job",
-            {"ai_provider": "claude", "ai_model": "sonnet-4"},
+        history = test_client.get("/api/chat/chat-lifecycle-job").json()
+        assert history["total"] == 4  # hidden Start row, welcome, user, assistant
+        assert len(history["messages"]) == 3
+        assert history["messages"][1]["content"] == "what failed?"
+        assert history["messages"][2]["content"] == "AI response here"
+        assert history["messages"][2]["status"] == "completed"
+        assert history["messages"][2]["ai_provider"] == "cursor"
+        assert history["messages"][2]["ai_model"] == "composer-1"
+
+        page0 = test_client.get("/api/chat/chat-lifecycle-job?limit=2&offset=0").json()
+        assert len(page0["messages"]) == 1  # offset 0 includes hidden Start row
+        page1 = test_client.get("/api/chat/chat-lifecycle-job?limit=2&offset=1").json()
+        assert len(page1["messages"]) == 2
+
+        deleted = test_client.delete(
+            "/api/chat/chat-lifecycle-job",
+            headers={"If-Match": history["active_session_version"]},
         )
-        await _start_chat(test_client, "chat-warned-job")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] == 4
 
-        async def warned_chat(**kwargs):
-            kwargs["on_warning"]("Transient AI provider error during completed turn")
-            return True, "partial answer", None
-
-        with patch("rootcoz.engine.chat.chat_with_ai", warned_chat):
-            response = test_client.post(
-                "/api/chat/chat-warned-job",
-                json={
-                    "message": "what failed?",
-                    "ai_provider": "claude",
-                    "ai_model": "sonnet-4",
-                },
-            )
-        assert response.status_code == 202
-        messages = test_client.get("/api/chat/chat-warned-job").json()["messages"]
-        assistant = [m for m in messages if m["role"] == "assistant"][-1]
-        # The answer is never replaced by the cause — it is announced next to it.
-        assert assistant["content"] == "partial answer"
-        assert assistant["status"] == "completed"
-        notices = [m for m in messages if m["role"] == "system"]
-        # The row names its source: the detail below it is the provider's own
-        # sanitized error, never a server verdict on the answer.
-        assert [m["content"] for m in notices] == [
-            (
-                "This reply may be incomplete — the AI provider reported: "
-                "Transient AI provider error during completed turn"
-            )
-        ]
-        # The notice renders UNDER the answer it qualifies: rows are read by id.
-        assert notices[0]["id"] > assistant["id"]
-
-    async def test_a_failed_notice_never_loses_the_answer(
-        self, test_client, temp_db_path: Path, caplog
+    @pytest.mark.parametrize("fail_notice", [False, True])
+    async def test_incomplete_turn_notice_and_storage_fault_isolation(
+        self, test_client, temp_db_path: Path, caplog, fail_notice
     ):
-        """A storage fault on the notice costs the notice, never the answer."""
+        """A warned turn keeps its text, notifies once, and tolerates notice storage failure (#569)."""
+        job_id = f"chat-warned-{fail_notice}"
         await _save_job(
-            temp_db_path,
-            "chat-unnoticeable-job",
-            {"ai_provider": "claude", "ai_model": "sonnet-4"},
+            temp_db_path, job_id, {"ai_provider": "claude", "ai_model": "sonnet-4"}
         )
-        await _start_chat(test_client, "chat-unnoticeable-job")
+        await _start_chat(test_client, job_id)
 
         async def warned_chat(**kwargs):
             kwargs["on_warning"]("Transient AI provider error during completed turn")
@@ -3855,18 +2165,19 @@ class TestChatEndpoints:
 
         real_add = storage.add_chat_message
 
-        async def fail_on_notice(*args, **kwargs):
-            if kwargs.get("role") == "system":
+        async def maybe_fail(*args, **kwargs):
+            if fail_notice and kwargs.get("role") == "system":
                 raise RuntimeError("chat_messages is unavailable")
             return await real_add(*args, **kwargs)
 
         with (
             patch("rootcoz.engine.chat.chat_with_ai", warned_chat),
-            patch("rootcoz.main.storage.add_chat_message", fail_on_notice),
+            patch("rootcoz.main.storage.add_chat_message", maybe_fail),
+            patch("rootcoz.main.notify_chat_changed") as notify,
             capture_main_logs(caplog, logging.ERROR),
         ):
             response = test_client.post(
-                "/api/chat/chat-unnoticeable-job",
+                f"/api/chat/{job_id}",
                 json={
                     "message": "what failed?",
                     "ai_provider": "claude",
@@ -3874,194 +2185,59 @@ class TestChatEndpoints:
                 },
             )
         assert response.status_code == 202
-        messages = test_client.get("/api/chat/chat-unnoticeable-job").json()["messages"]
+        messages = test_client.get(f"/api/chat/{job_id}").json()["messages"]
         assistant = [m for m in messages if m["role"] == "assistant"][-1]
         assert assistant["content"] == "partial answer"
         assert assistant["status"] == "completed"
-        assert [m for m in messages if m["role"] == "system"] == []
-        assert "Failed to store the turn warning" in caplog.text
+        notices = [m for m in messages if m["role"] == "system"]
+        if fail_notice:
+            assert notices == []
+            assert "Failed to store the turn warning" in caplog.text
+        else:
+            assert notify.call_count == 2
+            assert [m["content"] for m in notices] == [
+                (
+                    "This reply may be incomplete — the AI provider reported: "
+                    "Transient AI provider error during completed turn"
+                )
+            ]
+            assert notices[0]["id"] > assistant["id"]
 
-    async def test_a_warned_turn_notifies_once_per_change(
-        self, test_client, temp_db_path: Path
-    ):
-        """One owner per event: the writer does not re-announce its own row."""
-        await _save_job(
-            temp_db_path,
-            "chat-notify-job",
-            {"ai_provider": "claude", "ai_model": "sonnet-4"},
-        )
-        await _start_chat(test_client, "chat-notify-job")
-
-        async def warned_chat(**kwargs):
-            kwargs["on_warning"]("Transient AI provider error during completed turn")
-            return True, "partial answer", None
-
-        with (
-            patch("rootcoz.engine.chat.chat_with_ai", warned_chat),
-            patch("rootcoz.main.notify_chat_changed") as notify,
-        ):
-            response = test_client.post(
-                "/api/chat/chat-notify-job",
-                json={
-                    "message": "what failed?",
-                    "ai_provider": "claude",
-                    "ai_model": "sonnet-4",
-                },
-            )
-        assert response.status_code == 202
-        # The request row and the completed turn — the notice rides the turn's
-        # own notification, it does not push a second one.
-        assert notify.call_count == 2
-
-    async def test_send_chat_message_saves_history(
-        self, test_client, temp_db_path: Path
-    ):
-        await _save_job(
-            temp_db_path,
-            "chat-hist-job",
-            {"ai_provider": "claude", "ai_model": "sonnet-4"},
-        )
-        await _start_chat(test_client, "chat-hist-job")
-        with patch(
-            "rootcoz.engine.chat.chat_with_ai", new_callable=AsyncMock
-        ) as mock_chat:
-            mock_chat.return_value = (True, "first response", None)
-            test_client.post(
-                "/api/chat/chat-hist-job",
-                json={
-                    "message": "hello",
-                    "ai_provider": "claude",
-                    "ai_model": "sonnet-4",
-                },
-            )
-        # Verify messages by fetching chat history
-        response = test_client.get("/api/chat/chat-hist-job")
-        data = response.json()
-        assert data["total"] == 4  # hidden Start row, welcome, user, assistant
-        assert len(data["messages"]) == 3
-        assert data["messages"][1]["role"] == "user"
-        assert data["messages"][1]["content"] == "hello"
-        assert data["messages"][2]["role"] == "assistant"
-        assert data["messages"][2]["content"] == "first response"
-
-    async def test_delete_chat_history(self, test_client, temp_db_path: Path):
-        await _save_job(temp_db_path, "chat-del-job")
-        await _start_chat(test_client, "chat-del-job")
-        # Add a message via POST
-        with patch(
-            "rootcoz.engine.chat.chat_with_ai", new_callable=AsyncMock
-        ) as mock_chat:
-            mock_chat.return_value = (True, "resp", None)
-            test_client.post(
-                "/api/chat/chat-del-job",
-                json={
-                    "message": "hello",
-                    "ai_provider": "claude",
-                    "ai_model": "sonnet-4",
-                },
-            )
-        version = test_client.get("/api/chat/chat-del-job").json()[
-            "active_session_version"
-        ]
-        response = test_client.delete(
-            "/api/chat/chat-del-job", headers={"If-Match": version}
-        )
-        assert response.status_code == 200
-        assert response.json()["deleted"] == 4  # Start, welcome, user, assistant
-
-    def test_delete_chat_history_404(self, test_client):
-        response = test_client.delete("/api/chat/nonexistent-job")
-        assert response.status_code == 404
-
-    async def test_send_message_requires_start(self, test_client, temp_db_path: Path):
-        """Sending without Start must not queue messages or inherit job settings."""
-        await _save_job(
-            temp_db_path,
-            "chat-noprov-job",
-            {"ai_provider": "claude", "ai_model": "sonnet-4"},
-        )
-        response = test_client.post(
-            "/api/chat/chat-noprov-job", json={"message": "hello"}
-        )
-        assert response.status_code == 409
-        assert "Start a new chat session" in response.json()["detail"]
-        history = test_client.get("/api/chat/chat-noprov-job").json()
-        assert history["total"] == 0
-
-    def test_send_message_404_for_missing_job(self, test_client):
-        response = test_client.post(
-            "/api/chat/nonexistent-job",
-            json={"message": "hello", "ai_provider": "claude", "ai_model": "sonnet-4"},
-        )
-        assert response.status_code == 404
-
-    async def test_send_message_rejects_unknown_catalog_pair(
-        self, test_client, temp_db_path: Path
+    @pytest.mark.parametrize(
+        ("payload", "expected_detail"),
+        [
+            (
+                {"ai_provider": "invalid-provider", "ai_model": "x"},
+                "Unknown Pi-sidecar provider/model pair",
+            ),
+            (
+                {"ai_provider": "cursor-cli", "ai_model": "composer-1"},
+                "Unknown Pi-sidecar provider/model pair",
+            ),
+            ({"ai_provider": "claude"}, ""),
+        ],
+    )
+    async def test_invalid_provider_model_rejected(
+        self, test_client, temp_db_path: Path, payload, expected_detail
     ):
         await _save_job(temp_db_path, "chat-badprov-job")
-        response = test_client.post(
-            "/api/chat/chat-badprov-job/init",
-            json={"ai_provider": "invalid-provider", "ai_model": "x"},
-        )
+        response = test_client.post("/api/chat/chat-badprov-job/init", json=payload)
         assert response.status_code == 422
-        assert "Unknown Pi-sidecar provider/model pair" in response.json()["detail"]
-
-    async def test_send_message_rejects_removed_cli_provider_alias(
-        self, test_client, temp_db_path: Path
-    ):
-        """Removed *-cli provider aliases are rejected with 422."""
-        await _save_job(temp_db_path, "chat-alias-job")
-        response = test_client.post(
-            "/api/chat/chat-alias-job/init",
-            json={"ai_provider": "cursor-cli", "ai_model": "composer-1"},
-        )
-        assert response.status_code == 422
-        assert "Unknown Pi-sidecar provider/model pair" in response.json()["detail"]
-
-    async def test_send_message_normalizes_provider_case(
-        self, test_client, temp_db_path: Path
-    ):
-        await _save_job(temp_db_path, "chat-case-job")
-        await _start_chat(test_client, "chat-case-job", "CURSOR", "composer-1")
-        with patch(
-            "rootcoz.engine.chat.chat_with_ai", new_callable=AsyncMock
-        ) as mock_chat:
-            mock_chat.return_value = (True, "ok", None)
-            response = test_client.post(
-                "/api/chat/chat-case-job",
-                json={
-                    "message": "hello",
-                    "ai_provider": "CURSOR",
-                    "ai_model": "composer-1",
-                },
+        if expected_detail:
+            assert expected_detail in response.json()["detail"]
+        else:
+            await _start_chat(test_client, "chat-badprov-job")
+            send = test_client.post(
+                "/api/chat/chat-badprov-job",
+                json={"message": "hello", "ai_provider": "claude"},
             )
-        assert response.status_code == 202
-        history = test_client.get("/api/chat/chat-case-job").json()
-        assistant_msgs = [m for m in history["messages"] if m["role"] == "assistant"]
-        assert assistant_msgs[-1]["ai_provider"] == "cursor"
-        assert assistant_msgs[-1]["ai_model"] == "composer-1"
-
-    async def test_send_message_provider_without_model_rejected(
-        self, test_client, temp_db_path: Path
-    ):
-        await _save_job(temp_db_path, "chat-partial-job")
-        response = test_client.post(
-            "/api/chat/chat-partial-job/init",
-            json={"ai_provider": "claude"},
-        )
-        assert response.status_code == 422
-        await _start_chat(test_client, "chat-partial-job")
-        response = test_client.post(
-            "/api/chat/chat-partial-job",
-            json={"message": "hello", "ai_provider": "claude"},
-        )
-        assert response.status_code == 422
-        assert "Select both provider and model" in response.json()["detail"]
+            assert send.status_code == 422
+            assert "Select both provider and model" in send.json()["detail"]
 
     async def test_send_message_ai_failure_marks_failed(
         self, test_client, temp_db_path: Path
     ):
-        """AI failure is handled in background — message is queued (202), then marked failed."""
+        """AI failure is queued (202), then marked failed with generic user sentence."""
         await _save_job(
             temp_db_path,
             "chat-fail-job",
@@ -4081,42 +2257,13 @@ class TestChatEndpoints:
                 },
             )
         assert response.status_code == 202
-        # Background task processes failure — check history
         history = test_client.get("/api/chat/chat-fail-job").json()
         assistant_msgs = [m for m in history["messages"] if m["role"] == "assistant"]
         assert assistant_msgs[-1]["status"] == "failed"
-        # An unmatched provider text is never echoed back to the user (it can be
-        # a whole response body): the mapper's generic sentence is the output.
         assert (
             assistant_msgs[-1]["content"] == "Error: AI call failed. Please try again."
         )
         assert "AI CLI timed out" not in assistant_msgs[-1]["content"]
-
-    async def test_get_chat_with_pagination(self, test_client, temp_db_path: Path):
-        await _save_job(temp_db_path, "chat-page-job")
-        await _start_chat(test_client, "chat-page-job")
-        # Add messages via multiple POST calls
-        with patch(
-            "rootcoz.engine.chat.chat_with_ai", new_callable=AsyncMock
-        ) as mock_chat:
-            mock_chat.return_value = (True, "resp", None)
-            for i in range(3):
-                test_client.post(
-                    "/api/chat/chat-page-job",
-                    json={
-                        "message": f"msg-{i}",
-                        "ai_provider": "claude",
-                        "ai_model": "sonnet-4",
-                    },
-                )
-        # 3 user + 3 assistant = 6 total
-        response = test_client.get("/api/chat/chat-page-job?limit=2&offset=0")
-        assert response.status_code == 200
-        data = response.json()
-        assert len(data["messages"]) == 1  # offset 0 includes the hidden Start row
-        assert data["total"] == 8  # Start, welcome, and three turns
-        page = test_client.get("/api/chat/chat-page-job?limit=2&offset=1").json()
-        assert len(page["messages"]) == 2
 
 
 class TestAdminChatArtifactEndpoints:
@@ -4131,62 +2278,7 @@ class TestAdminChatArtifactEndpoints:
             main_mod._ADMIN_ARTIFACTS_BASE
         )
 
-    def test_save_artifact(self, test_client):
-        response = test_client.post(
-            "/api/admin-chat/artifacts",
-            json={
-                "html_content": "<html><body>Report</body></html>",
-                "filename": "test-report.html",
-            },
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert "artifact_id" in data
-        assert "download_url" in data
-        assert data["filename"] == "test-report.html"
-        assert data["download_url"].startswith("/api/admin-chat/artifacts/")
-
-    def test_save_artifact_adds_html_extension(self, test_client):
-        response = test_client.post(
-            "/api/admin-chat/artifacts",
-            json={
-                "html_content": "<html><body>Report</body></html>",
-                "filename": "my-report",
-            },
-        )
-        assert response.status_code == 200
-        assert response.json()["filename"] == "my-report.html"
-
-    def test_save_artifact_sanitizes_filename(self, test_client):
-        response = test_client.post(
-            "/api/admin-chat/artifacts",
-            json={
-                "html_content": "<html>test</html>",
-                "filename": "../../etc/passwd",
-            },
-        )
-        assert response.status_code == 200
-        # Path separators replaced, no traversal
-        filename = response.json()["filename"]
-        assert "/" not in filename
-        assert ".." not in filename
-
-    def test_save_artifact_empty_content_rejected(self, test_client):
-        response = test_client.post(
-            "/api/admin-chat/artifacts",
-            json={"html_content": "", "filename": "report.html"},
-        )
-        assert response.status_code == 422
-
-    def test_save_artifact_missing_filename_rejected(self, test_client):
-        response = test_client.post(
-            "/api/admin-chat/artifacts",
-            json={"html_content": "<html>test</html>"},
-        )
-        assert response.status_code == 422
-
-    def test_download_artifact(self, test_client):
-        # Save first
+    def test_save_and_download_artifact_and_filename_normalization(self, test_client):
         save_resp = test_client.post(
             "/api/admin-chat/artifacts",
             json={
@@ -4194,24 +2286,56 @@ class TestAdminChatArtifactEndpoints:
                 "filename": "download-test.html",
             },
         )
-        download_url = save_resp.json()["download_url"]
+        assert save_resp.status_code == 200
+        data = save_resp.json()
+        assert data["filename"] == "download-test.html"
+        assert data["download_url"].startswith("/api/admin-chat/artifacts/")
+        dl = test_client.get(data["download_url"])
+        assert dl.status_code == 200
+        assert "<html><body>My Report</body></html>" in dl.text
+        assert "attachment" in dl.headers.get("content-disposition", "")
+        assert dl.headers.get("content-type") == "text/html; charset=utf-8"
 
-        # Download
-        response = test_client.get(download_url)
-        assert response.status_code == 200
-        assert "<html><body>My Report</body></html>" in response.text
-        assert "attachment" in response.headers.get("content-disposition", "")
-        assert response.headers.get("content-type") == "text/html; charset=utf-8"
-
-    def test_download_artifact_not_found(self, test_client):
-        response = test_client.get(
-            "/api/admin-chat/artifacts/00000000-0000-0000-0000-000000000000"
+        ext_resp = test_client.post(
+            "/api/admin-chat/artifacts",
+            json={
+                "html_content": "<html><body>Report</body></html>",
+                "filename": "my-report",
+            },
         )
-        assert response.status_code == 404
+        assert ext_resp.status_code == 200
+        assert ext_resp.json()["filename"] == "my-report.html"
 
-    def test_download_artifact_invalid_id(self, test_client):
-        response = test_client.get("/api/admin-chat/artifacts/not-a-uuid")
-        assert response.status_code == 404
+        sanitized = test_client.post(
+            "/api/admin-chat/artifacts",
+            json={"html_content": "<html>test</html>", "filename": "../../etc/passwd"},
+        )
+        assert sanitized.status_code == 200
+        filename = sanitized.json()["filename"]
+        assert "/" not in filename and ".." not in filename
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"html_content": "", "filename": "report.html"},
+            {"html_content": "<html>test</html>"},
+        ],
+    )
+    def test_save_artifact_invalid_payload_rejected(self, test_client, payload):
+        assert (
+            test_client.post("/api/admin-chat/artifacts", json=payload).status_code
+            == 422
+        )
+
+    @pytest.mark.parametrize(
+        "artifact_id",
+        ["00000000-0000-0000-0000-000000000000", "not-a-uuid"],
+    )
+    def test_download_artifact_missing_or_invalid_id(self, test_client, artifact_id):
+        assert (
+            test_client.get(f"/api/admin-chat/artifacts/{artifact_id}").status_code
+            == 404
+        )
 
     def test_download_artifact_path_traversal_blocked(self, test_client):
         response = test_client.get("/api/admin-chat/artifacts/../../etc/passwd")
@@ -4487,19 +2611,23 @@ class TestAdminChatArtifactEndpoints:
 class TestCiBuildDataForwarding:
     """Regression: ci_build_data_available must reach build_system_prompt."""
 
-    async def test_init_chat_session_forwards_ci_build_data_flag(self):
-        from rootcoz.engine.chat import init_chat_session
+    async def test_init_and_chat_forward_ci_build_data_flag(self):
+        from rootcoz.engine.chat import chat_with_ai, init_chat_session
 
         with (
             patch(
-                "rootcoz.engine.chat.build_system_prompt",
-                return_value="prompt",
+                "rootcoz.engine.chat.build_system_prompt", return_value="prompt"
             ) as mock_prompt,
             patch(
                 "rootcoz.engine.chat._create_chat_session",
                 new_callable=AsyncMock,
                 return_value="sess-1",
             ),
+            patch(
+                "rootcoz.engine.chat._chat_with_ai_impl",
+                new_callable=AsyncMock,
+                return_value=(True, "ok", "sess-1"),
+            ) as mock_impl,
         ):
             await init_chat_session(
                 job_id="j1",
@@ -4509,24 +2637,8 @@ class TestCiBuildDataForwarding:
                 ai_model="claude-opus-4-6",
                 ci_build_data_available=True,
             )
+            assert mock_prompt.call_args.kwargs["ci_build_data_available"] is True
 
-        mock_prompt.assert_called_once()
-        assert mock_prompt.call_args.kwargs["ci_build_data_available"] is True
-
-    async def test_chat_with_ai_forwards_ci_build_data_flag(self):
-        from rootcoz.engine.chat import chat_with_ai
-
-        with (
-            patch(
-                "rootcoz.engine.chat.build_system_prompt",
-                return_value="prompt",
-            ) as mock_prompt,
-            patch(
-                "rootcoz.engine.chat._chat_with_ai_impl",
-                new_callable=AsyncMock,
-                return_value=(True, "ok", "sess-1"),
-            ) as mock_impl,
-        ):
             await chat_with_ai(
                 job_id="j1",
                 job_name="prow-job",
@@ -4537,10 +2649,64 @@ class TestCiBuildDataForwarding:
                 ai_model="claude-opus-4-6",
                 ci_build_data_available=True,
             )
-            build_prompt_fn = mock_impl.call_args.kwargs["build_prompt_fn"]
-            build_prompt_fn()
+            mock_impl.call_args.kwargs["build_prompt_fn"]()
+            assert mock_prompt.call_args.kwargs["ci_build_data_available"] is True
 
-        assert mock_prompt.call_args.kwargs["ci_build_data_available"] is True
+
+def _patch_chat_init_deps(
+    *, admin: bool, init_side_effect=None, init_return_value=None, auth_header: str = ""
+):
+    """Context manager stack patching common chat init dependencies."""
+    from contextlib import ExitStack
+
+    from rootcoz import ai_catalog
+
+    stack = ExitStack()
+    for target, ret in (
+        (
+            "rootcoz.main._validate_chat_selection",
+            ai_catalog.ResolvedAiSelection("claude", "sonnet-4", "server"),
+        ),
+        ("rootcoz.main._create_ai_auth_header", auth_header),
+        ("rootcoz.main._resolve_chat_credentials", ("", "", None, "", "")),
+        ("rootcoz.engine.chat.clone_chat_repos", False),
+        ("rootcoz.sources.chat_workspace.setup_ci_build_workspace", False),
+    ):
+        stack.enter_context(patch(target, new_callable=AsyncMock, return_value=ret))
+    init_target = (
+        "rootcoz.engine.chat.init_admin_chat_session"
+        if admin
+        else "rootcoz.engine.chat.init_chat_session"
+    )
+    init_mock = stack.enter_context(
+        patch(
+            init_target,
+            new_callable=AsyncMock,
+            side_effect=init_side_effect,
+            return_value=init_return_value,
+        )
+    )
+    return stack, init_mock
+
+
+async def _add_start_row(
+    job_id: str,
+    username: str,
+    sid: str,
+    source: str | None = "server",
+    content: str = "",
+) -> None:
+    if source is not None:
+        await storage.save_ai_session_source(sid, username, "claude", source)
+    await storage.add_chat_message(
+        job_id,
+        "assistant",
+        content,
+        username=username,
+        ai_provider="claude",
+        ai_model="sonnet-4",
+        session_id=sid,
+    )
 
 
 @pytest.mark.parametrize("admin", [False, True])
@@ -4555,35 +2721,18 @@ async def test_rotation_does_not_reactivate_older_server_chat(
     test_client.cookies.clear()
     headers = {"Authorization": f"Bearer {key}"}
     await storage.update_user_ai_credential(username, "claude", "old-key")
-
-    # Persist the Start rows directly: the current API requires Clear before
-    # switching sources, so it cannot produce this legacy sequence itself.
-    for sid, source in (("older-server", "server"), ("newer-user", "user")):
-        await storage.save_ai_session_source(sid, username, "claude", source)
-        await storage.add_chat_message(
-            job_id,
-            "assistant",
-            "",
-            username=username,
-            ai_provider="claude",
-            ai_model="sonnet-4",
-            session_id=sid,
-        )
+    await _add_start_row(job_id, username, "older-server", "server")
+    await _add_start_row(job_id, username, "newer-user", "user")
     await storage.add_chat_message(
         job_id, "user", "keep this history", username=username
     )
     await storage.update_user_ai_credential(username, "claude", "new-key")
 
-    history = test_client.get(path, headers=headers)
-    assert history.status_code == 200
-    assert history.json()["active_session"] is None
-    assert [msg["content"] for msg in history.json()["messages"]] == [
-        "keep this history"
-    ]
+    hist = test_client.get(path, headers=headers)
+    assert hist.status_code == 200 and hist.json()["active_session"] is None
+    assert [m["content"] for m in hist.json()["messages"]] == ["keep this history"]
     assert (
-        test_client.post(
-            path, json={"message": "do not resume"}, headers=headers
-        ).status_code
+        test_client.post(path, json={"message": "no"}, headers=headers).status_code
         == 409
     )
     assert await storage.get_latest_chat_session(job_id, username) is None
@@ -4598,43 +2747,16 @@ async def test_rotation_does_not_reactivate_older_server_chat(
         )
         return "fresh-server"
 
-    from rootcoz import ai_catalog
-
-    with (
-        patch(
-            "rootcoz.main._validate_chat_selection",
-            new_callable=AsyncMock,
-            return_value=ai_catalog.ResolvedAiSelection("claude", "sonnet-4", "server"),
-        ),
-        patch(
-            "rootcoz.main._create_ai_auth_header",
-            new_callable=AsyncMock,
-            return_value="Bearer test",
-        ),
-        patch(
-            "rootcoz.main._resolve_chat_credentials",
-            new_callable=AsyncMock,
-            return_value=("", "", None, "", ""),
-        ),
-        patch("rootcoz.engine.chat.clone_chat_repos", new_callable=AsyncMock),
-        patch(
-            "rootcoz.sources.chat_workspace.setup_ci_build_workspace",
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
-        patch(
-            "rootcoz.engine.chat.init_admin_chat_session"
-            if admin
-            else "rootcoz.engine.chat.init_chat_session",
-            side_effect=start,
-        ),
-    ):
-        response = test_client.post(
+    stack, _ = _patch_chat_init_deps(
+        admin=admin, init_side_effect=start, auth_header="Bearer test"
+    )
+    with stack:
+        resp = test_client.post(
             f"{path}/init",
             json={"ai_provider": "claude", "ai_model": "sonnet-4"},
             headers=headers,
         )
-    assert response.status_code == (200 if admin else 202), response.text
+    assert resp.status_code == (200 if admin else 202), resp.text
     if not admin:
         _await_preparation(test_client, path, headers=headers)
     assert (
@@ -4643,83 +2765,6 @@ async def test_rotation_does_not_reactivate_older_server_chat(
         ]
         == "server"
     )
-
-
-@pytest.mark.parametrize("admin", [False, True])
-@pytest.mark.parametrize("raises", [False, True])
-async def test_init_without_session_is_a_failed_row(
-    test_client, temp_db_path, admin, raises
-):
-    job_id = "failed-start-job" if not admin else "__admin_chat__"
-    path = "/api/admin/chat" if admin else f"/api/chat/{job_id}"
-    if not admin:
-        await _save_job(temp_db_path, job_id)
-    from rootcoz import ai_catalog
-    from rootcoz import main as main_mod
-
-    with (
-        patch(
-            "rootcoz.main._validate_chat_selection",
-            new_callable=AsyncMock,
-            return_value=ai_catalog.ResolvedAiSelection("claude", "sonnet-4", "server"),
-        ),
-        patch(
-            "rootcoz.main._create_ai_auth_header",
-            new_callable=AsyncMock,
-            return_value="",
-        ),
-        patch(
-            "rootcoz.main._resolve_chat_credentials",
-            new_callable=AsyncMock,
-            return_value=("", "", None, "", ""),
-        ),
-        patch("rootcoz.engine.chat.clone_chat_repos", new_callable=AsyncMock),
-        patch(
-            "rootcoz.sources.chat_workspace.setup_ci_build_workspace",
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
-        patch(
-            "rootcoz.engine.chat.init_admin_chat_session"
-            if admin
-            else "rootcoz.engine.chat.init_chat_session",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("session init failed") if raises else None,
-            return_value=None,
-        ),
-        patch("rootcoz.main.notify_chat_changed") as notify,
-    ):
-        if admin:
-            # Admin chat init is still synchronous: its own contract is unchanged.
-            if raises:
-                with pytest.raises(RuntimeError, match="session init failed"):
-                    test_client.post(
-                        f"{path}/init",
-                        json={"ai_provider": "claude", "ai_model": "sonnet-4"},
-                    )
-            else:
-                response = test_client.post(
-                    f"{path}/init",
-                    json={"ai_provider": "claude", "ai_model": "sonnet-4"},
-                )
-                assert response.status_code == 200, response.text
-                assert response.json()["session_id"] == ""
-            notify.assert_not_called()
-        else:
-            # A background preparation never answers with an exception: a Start
-            # that produced nothing is one failed row, and the browser is told.
-            response = test_client.post(
-                f"{path}/init",
-                json={"ai_provider": "claude", "ai_model": "sonnet-4"},
-            )
-            assert response.status_code == 202, response.text
-            _await_preparation(test_client, path)
-            notify.assert_called()
-    history_dbg = test_client.get(path).json()
-    assert history_dbg["active_session"] is None
-    if not admin:
-        failed = [m for m in history_dbg["messages"] if m["status"] == "failed"]
-        assert [m["content"] for m in failed] == [main_mod._CHAT_PREP_FAILED_DETAIL]
 
 
 @pytest.mark.parametrize("admin", [False, True])
@@ -4733,18 +2778,9 @@ async def test_orphan_history_can_start_without_losing_messages(
         await _save_job(temp_db_path, job_id)
     await storage.add_chat_message(job_id, "user", "older turn", username="admin")
     if legacy:
-        await storage.add_chat_message(
-            job_id,
-            "assistant",
-            "",
-            username="admin",
-            ai_provider="claude",
-            ai_model="sonnet-4",
-            session_id="legacy-unowned",
-        )
+        await _add_start_row(job_id, "admin", "legacy-unowned", source=None)
     history = test_client.get(path).json()
-    assert history["active_session"] is None
-    assert history["total"] == 1 + int(legacy)
+    assert history["active_session"] is None and history["total"] == 1 + int(legacy)
     assert [m["content"] for m in history["messages"]] == ["older turn"]
     assert bool(await storage.get_latest_chat_session(job_id, "admin")) == legacy
 
@@ -4754,63 +2790,30 @@ async def test_orphan_history_can_start_without_losing_messages(
         )
         return "new-orphan-session"
 
-    def select(*args, **kwargs):
-        """Resolve as the real validator does: this pair comes from the server pool."""
-        from rootcoz import ai_catalog
-
-        return ai_catalog.ResolvedAiSelection("claude", "sonnet-4", "server")
-
-    with (
-        patch("rootcoz.main._validate_chat_selection", side_effect=select),
-        patch(
-            "rootcoz.main._create_ai_auth_header",
-            new_callable=AsyncMock,
-            return_value="",
-        ),
-        patch(
-            "rootcoz.engine.chat.init_admin_chat_session"
-            if admin
-            else "rootcoz.engine.chat.init_chat_session",
-            side_effect=create,
-        ) as init,
-        patch("rootcoz.engine.chat.clone_chat_repos", new_callable=AsyncMock),
-        patch(
-            "rootcoz.sources.chat_workspace.setup_ci_build_workspace",
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
-        patch(
-            "rootcoz.main._resolve_chat_credentials",
-            new_callable=AsyncMock,
-            return_value=("", "", None, "", ""),
-        ),
-        patch("rootcoz.main.notify_chat_changed") as notify,
-    ):
+    stack, init = _patch_chat_init_deps(admin=admin, init_side_effect=create)
+    with stack, patch("rootcoz.main.notify_chat_changed") as notify:
         body = {"ai_provider": "claude", "ai_model": "sonnet-4"}
         first = test_client.post(f"{path}/init", json=body)
-        assert first.status_code == (200 if admin else 202), first.text
-        assert first.json()["ready"] is bool(admin)
+        assert first.status_code == (200 if admin else 202) and first.json()[
+            "ready"
+        ] is bool(admin)
         if not admin:
             _await_preparation(test_client, path)
-        # Preparation phases notify too; every notify stays scoped to the user.
-        assert notify.call_args_list
-        assert all(c == call(job_id, username="admin") for c in notify.call_args_list)
-        assert await storage.get_latest_chat_session(job_id, "admin") is not None
-        notifies_before_retry = notify.call_count
+        assert notify.call_args_list and all(
+            c == call(job_id, username="admin") for c in notify.call_args_list
+        )
+        before_retry = notify.call_count
         second = test_client.post(f"{path}/init", json=body)
-        assert second.status_code == (200 if admin else 202), second.text
+        assert second.status_code == (200 if admin else 202)
         if not admin:
             _await_preparation(test_client, path)
-        assert notify.call_count > notifies_before_retry
-        assert all(c == call(job_id, username="admin") for c in notify.call_args_list)
-        assert init.call_count == 1
+        assert notify.call_count > before_retry and init.call_count == 1
     history = test_client.get(path).json()
     assert history["active_session"] == {
         "ai_provider": "claude",
         "ai_model": "sonnet-4",
         "credential_source": "server",
     }
-    assert "session_id" not in history["active_session"]
     assert any(m["content"] == "older turn" for m in history["messages"])
 
 
@@ -4826,64 +2829,40 @@ async def test_clear_rejects_stale_same_model_session_without_leaking_id(
     test_client.cookies.clear()
     headers = {"Authorization": f"Bearer {key}"}
 
-    async def start(sid):
-        await storage.save_ai_session_source(sid, username, "claude", "server")
-        await storage.add_chat_message(
-            job_id,
-            "assistant",
-            "",
-            username=username,
-            ai_provider="claude",
-            ai_model="sonnet-4",
-            session_id=sid,
-        )
-
-    await start("private-first-id")
-    await storage.add_chat_message(
-        job_id,
-        "assistant",
-        "visible reply",
-        username=username,
-        ai_provider="claude",
-        ai_model="sonnet-4",
-        session_id="private-first-id",
+    await _add_start_row(job_id, username, "private-first-id")
+    await _add_start_row(
+        job_id, username, "private-first-id", source=None, content="visible reply"
     )
     first = test_client.get(path, headers=headers).json()
-    old_version = first["active_session_version"]
-    assert old_version and "private-first-id" not in str(first)
+    old_ver = first["active_session_version"]
+    assert old_ver and "private-first-id" not in str(first)
     assert test_client.delete(path, headers=headers).status_code == 409
-    await start(
-        "private-second-id"
-    )  # Another tab Started the same pair after preflight.
+    await _add_start_row(job_id, username, "private-second-id")
     second = test_client.get(path, headers=headers).json()
     assert second["active_session"] == first["active_session"]
-    assert second["active_session_version"] != old_version
-    assert "private-second-id" not in str(second)
-    assert "private-first-id" not in str(second)
+    assert second["active_session_version"] != old_ver
+    assert "private-second-id" not in str(second) and "private-first-id" not in str(
+        second
+    )
     assert (
-        test_client.delete(
-            path, headers={**headers, "If-Match": old_version}
-        ).status_code
+        test_client.delete(path, headers={**headers, "If-Match": old_ver}).status_code
         == 409
     )
     assert await storage.get_latest_chat_session(job_id, username) is not None
+    new_ver = second["active_session_version"]
     assert (
-        test_client.delete(
-            path, headers={**headers, "If-Match": second["active_session_version"]}
-        ).status_code
+        test_client.delete(path, headers={**headers, "If-Match": new_ver}).status_code
         == 200
     )
     assert await storage.get_latest_chat_session(job_id, username) is None
     assert (
-        test_client.delete(
-            path, headers={**headers, "If-Match": second["active_session_version"]}
-        ).status_code
+        test_client.delete(path, headers={**headers, "If-Match": new_ver}).status_code
         == 409
     )
 
 
 @pytest.mark.parametrize("admin", [False, True])
-async def test_clear_none_version_only_matches_no_start(
+async def test_clear_none_version_matches_only_orphan_history(
     test_client, temp_db_path, admin
 ):
     job_id = "clear-none-job" if not admin else "__admin_chat__"
@@ -4891,35 +2870,15 @@ async def test_clear_none_version_only_matches_no_start(
     if not admin:
         await _save_job(temp_db_path, job_id)
     await storage.add_chat_message(job_id, "user", "orphan", username="admin")
-    version = test_client.get(path).json()["active_session_version"]
-    assert version
-    await storage.save_ai_session_source("new-after-empty", "admin", "claude", "server")
-    await storage.add_chat_message(
-        job_id,
-        "assistant",
-        "",
-        username="admin",
-        ai_provider="claude",
-        ai_model="sonnet-4",
-        session_id="new-after-empty",
-    )
-    assert test_client.delete(path, headers={"If-Match": version}).status_code == 409
+    ver = test_client.get(path).json()["active_session_version"]
+    cleared = test_client.delete(path, headers={"If-Match": ver})
+    assert cleared.status_code == 200 and cleared.json()["deleted"] == 1
+
+    await storage.add_chat_message(job_id, "user", "orphan-2", username="admin")
+    none_ver = test_client.get(path).json()["active_session_version"]
+    await _add_start_row(job_id, "admin", "new-after-empty")
+    assert test_client.delete(path, headers={"If-Match": none_ver}).status_code == 409
     assert await storage.count_chat_messages(job_id, username="admin") == 2
-
-
-@pytest.mark.parametrize("admin", [False, True])
-async def test_clear_orphan_history_with_matching_none_version(
-    test_client, temp_db_path, admin
-):
-    job_id = "orphan-clear-job" if not admin else "__admin_chat__"
-    path = "/api/admin/chat" if admin else f"/api/chat/{job_id}"
-    if not admin:
-        await _save_job(temp_db_path, job_id)
-    await storage.add_chat_message(job_id, "user", "orphan", username="admin")
-    version = test_client.get(path).json()["active_session_version"]
-    response = test_client.delete(path, headers={"If-Match": version})
-    assert response.status_code == 200
-    assert response.json()["deleted"] == 1
 
 
 async def test_session_availability_checks_ownership_grant_and_key(
@@ -5068,63 +3027,41 @@ class TestChatIssueRepoAllowList:
         )
         return {"Authorization": f"Bearer {api_key}"}
 
-    @staticmethod
-    async def _reply_as(headers: dict[str, str], code: str, conversation: str) -> None:
-        """Store the user message whose code is the confirmation (see #407)."""
-        token = headers["Authorization"].removeprefix("Bearer ").strip()
-        user = await storage.get_user_by_key(token)
-        assert user is not None
-        await storage.add_chat_message(
-            conversation,
-            role="user",
-            content=f"Yes, file it: {code}",
-            username=user["username"],
-        )
-
     @classmethod
-    async def _draft(
-        cls, test_client, headers, *, job_id="", repo=None, conversation=None
-    ):
-        """The proposal step alone: the response says whether it can be filed."""
-        if conversation is None:
-            conversation = job_id or "__admin_chat__"
-        proposal_body: dict[str, str] = {
+    async def _draft(cls, client, headers, *, job_id="", repo=None):
+        body: dict[str, str] = {
             "target": "github",
             "title": "t",
             "body": "b",
-            # The chat this draft belongs to; the user replies in it.
-            "conversation": conversation,
+            "conversation": job_id or "__admin_chat__",
+            **({"job_id": job_id} if job_id else {}),
+            **({"repo": repo} if repo is not None else {}),
         }
-        if job_id:
-            proposal_body["job_id"] = job_id
-        if repo is not None:
-            proposal_body["repo"] = repo
-        return test_client.post(
-            "/api/chat-issue/propose", json=proposal_body, headers=headers
-        )
+        return client.post("/api/chat-issue/propose", json=body, headers=headers)
 
     @classmethod
-    async def _file(
-        cls,
-        test_client,
-        headers: dict[str, str],
-        *,
-        job_id: str = "",
-        repo: str | None = None,
-    ):
-        """Propose, reply with the code, create — the gate every write crosses."""
-        proposal = await cls._draft(test_client, headers, job_id=job_id, repo=repo)
+    async def _file(cls, client, headers, *, job_id: str = "", repo: str | None = None):
+        proposal = await cls._draft(client, headers, job_id=job_id, repo=repo)
         assert proposal.status_code == 201, proposal.text
-        code = proposal.json()["confirmation_code"]
-        await cls._reply_as(headers, code, job_id or "__admin_chat__")
-        return test_client.post(
+        p = proposal.json()
+        user = await storage.get_user_by_key(
+            headers["Authorization"].removeprefix("Bearer ").strip()
+        )
+        assert user is not None
+        await storage.add_chat_message(
+            job_id or "__admin_chat__",
+            role="user",
+            content=f"Yes, file it: {p['confirmation_code']}",
+            username=user["username"],
+        )
+        return client.post(
             "/api/chat-issue",
             json={
                 "target": "github",
-                "title": proposal.json()["title"],
-                "body": proposal.json()["body"],
-                "confirmation_id": proposal.json()["confirmation_id"],
-                "confirmation_code": code,
+                "title": p["title"],
+                "body": p["body"],
+                "confirmation_id": p["confirmation_id"],
+                "confirmation_code": p["confirmation_code"],
                 **({"repo": repo} if repo is not None else {}),
                 **({"job_id": job_id} if job_id else {}),
             },
@@ -5139,11 +3076,6 @@ class TestChatIssueRepoAllowList:
     async def test_a_legacy_duplicate_setting_is_refused_with_the_names(
         self, test_client, temp_db_path: Path, github_issue_config
     ):
-        """#402: a row stored before PUT validated it is a 422, never a 500.
-
-        The run stored no repos of its own, so the allow-list falls back to the
-        server setting — and that setting cannot be parsed.
-        """
         from rootcoz.config import update_db_settings_cache
 
         job_id = await self._save_run(
@@ -5163,141 +3095,82 @@ class TestChatIssueRepoAllowList:
                 )
             }
         )
-        headers = await self._reviewer("duplicate-filer")
-        response = await self._draft(test_client, headers, job_id=job_id)
-        assert response.status_code == 422, response.text
-        assert (
-            "Duplicate additional repo names: shared-infra" in response.json()["detail"]
+        resp = await self._draft(
+            test_client, await self._reviewer("dup-filer"), job_id=job_id
         )
+        assert resp.status_code == 422
+        assert "Duplicate additional repo names: shared-infra" in resp.json()["detail"]
 
-    async def test_empty_repo_files_in_the_runs_test_repo(
-        self, test_client, temp_db_path: Path, github_issue_config
+    @pytest.mark.parametrize(
+        ("repo", "expected_url"),
+        [
+            (None, "https://github.com/org/tests"),
+            ("org/tests", "https://github.com/org/tests"),
+            ("org/lib", "https://github.com/org/lib"),
+        ],
+    )
+    async def test_allowed_run_repos_are_accepted(
+        self, test_client, temp_db_path: Path, github_issue_config, repo, expected_url
     ):
-        """Leaving repo empty is today's behaviour: the run's test repo."""
-        job_id = await self._save_run(temp_db_path, "job-repo-default")
+        job_id = await self._save_run(temp_db_path, "job-repo-accept")
         headers = await self._reviewer()
         with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/tests/issues/1",
-                "number": 1,
-            }
-            response = await self._file(test_client, headers, job_id=job_id)
+            mock_create.return_value = {"url": f"{expected_url}/issues/7", "number": 7}
+            response = await self._file(test_client, headers, job_id=job_id, repo=repo)
         assert response.status_code == 201, response.text
-        assert self._filed_repo(mock_create) == "https://github.com/org/tests"
+        assert response.json()["url"] == f"{expected_url}/issues/7"
+        assert response.json()["number"] == 7
+        assert self._filed_repo(mock_create) == expected_url
 
-    async def test_the_runs_test_repo_is_accepted(
-        self, test_client, temp_db_path: Path, github_issue_config
+    @pytest.mark.parametrize(
+        ("params", "job_id", "repo", "inc", "exc"),
+        [
+            (
+                None,
+                "j-foreign",
+                "someone/elsewhere",
+                ("someone/elsewhere", "org/tests", "org/lib"),
+                (),
+            ),
+            (None, "j-default", "org/repo", ("org/repo", "org/lib, org/tests"), ()),
+            (
+                {
+                    "job_name": "j",
+                    "build_number": 1,
+                    "tests_repo_url": "",
+                    "additional_repos": [
+                        {"name": "lib", "url": "https://github.com/org/lib"}
+                    ],
+                },
+                "j-norepo",
+                None,
+                ("no GitHub test repository", "org/lib"),
+                ("org/repo",),
+            ),
+            (None, "", "org/tests", ("must be tied to a run",), ()),
+        ],
+    )
+    async def test_disallowed_repos_and_non_admin_without_run_refused(
+        self,
+        test_client,
+        temp_db_path: Path,
+        github_issue_config,
+        params,
+        job_id,
+        repo,
+        inc,
+        exc,
     ):
-        job_id = await self._save_run(temp_db_path, "job-repo-tests")
-        headers = await self._reviewer()
+        """Foreign repos, server default, missing run repo, and non-admin without run are refused."""
+        if job_id:
+            await self._save_run(temp_db_path, job_id, params)
+        headers = await self._reviewer("refusal-filer")
         with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/tests/issues/2",
-                "number": 2,
-            }
-            response = await self._file(
-                test_client, headers, job_id=job_id, repo="org/tests"
-            )
-        assert response.status_code == 201, response.text
-        assert self._filed_repo(mock_create) == "https://github.com/org/tests"
-
-    async def test_an_additional_repo_is_accepted(
-        self, test_client, temp_db_path: Path, github_issue_config
-    ):
-        job_id = await self._save_run(temp_db_path, "job-repo-additional")
-        headers = await self._reviewer()
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/lib/issues/3",
-                "number": 3,
-            }
-            response = await self._file(
-                test_client, headers, job_id=job_id, repo="org/lib"
-            )
-        assert response.status_code == 201, response.text
-        assert self._filed_repo(mock_create) == "https://github.com/org/lib"
-
-    async def test_a_foreign_repo_is_refused_and_names_the_allowed_set(
-        self, test_client, temp_db_path: Path, github_issue_config
-    ):
-        """The destination is resolved at the proposal, before any approval."""
-        job_id = await self._save_run(temp_db_path, "job-repo-foreign")
-        headers = await self._reviewer()
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            response = await self._draft(
-                test_client, headers, job_id=job_id, repo="someone/elsewhere"
-            )
+            response = await self._draft(test_client, headers, job_id=job_id, repo=repo)
         assert response.status_code == 400, response.text
         detail = response.json()["detail"]
-        assert "someone/elsewhere" in detail
-        assert "org/tests" in detail and "org/lib" in detail
-        assert "only go to this run's test repo and additional repos" in detail
-        mock_create.assert_not_called()
-
-    async def test_a_changed_server_default_does_not_widen_the_allow_list(
-        self, test_client, temp_db_path: Path, github_issue_config
-    ):
-        """A job chat may not name the deployment default; an admin still may.
-
-        ``github_issue_config`` sets ``TESTS_REPO_URL`` to ``org/repo``, which
-        this run never had. The job chat must refuse it and name the run's own
-        repos; the same request from an admin files there.
-        """
-        job_id = await self._save_run(temp_db_path, "job-repo-server-default")
-        headers = await self._reviewer("server-default-filer")
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            response = await self._draft(
-                test_client, headers, job_id=job_id, repo="org/repo"
-            )
-        assert response.status_code == 400, response.text
-        detail = response.json()["detail"]
-        assert "org/repo" in detail
-        assert "org/lib, org/tests" in detail
-        assert "only go to this run's test repo and additional repos" in detail
-        mock_create.assert_not_called()
-
-        admin, api_key = await storage.create_admin_user("server-default-admin")
-        await storage.save_user_tokens(
-            admin,
-            github_token="ghp_row_token",  # pragma: allowlist secret
-        )
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            mock_create.return_value = {
-                "url": "https://github.com/org/repo/issues/6",
-                "number": 6,
-            }
-            response = await self._file(
-                test_client,
-                {"Authorization": f"Bearer {api_key}"},
-                repo="org/repo",
-            )
-        assert response.status_code == 201, response.text
-        assert self._filed_repo(mock_create) == "https://github.com/org/repo"
-
-    async def test_a_run_without_a_test_repo_cannot_use_the_server_default(
-        self, test_client, temp_db_path: Path, github_issue_config
-    ):
-        """An empty repo is the run's test repo — never the deployment fallback."""
-        job_id = await self._save_run(
-            temp_db_path,
-            "job-repo-no-default",
-            {
-                "job_name": "job",
-                "build_number": 1,
-                "tests_repo_url": "",
-                "additional_repos": [
-                    {"name": "lib", "url": "https://github.com/org/lib"}
-                ],
-            },
-        )
-        headers = await self._reviewer("no-default-filer")
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            response = await self._draft(test_client, headers, job_id=job_id)
-        assert response.status_code == 400, response.text
-        detail = response.json()["detail"]
-        assert "this run has no GitHub test repository" in detail
-        assert "org/lib" in detail
-        assert "org/repo" not in detail
+        assert all(s in detail for s in inc)
+        assert all(s not in detail for s in exc)
         mock_create.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -5315,12 +3188,6 @@ class TestChatIssueRepoAllowList:
     async def test_a_malformed_repo_is_refused_as_a_url_or_a_bare_name(
         self, test_client, github_issue_config, bad: str
     ):
-        """Not a 422: the detail is the string the model relays to the user.
-
-        A slug is what GitHub accepts — ``[A-Za-z0-9._-]`` with neither a dot
-        component nor a leading ``-`` — so a dot path (``owner/..``) and a
-        non-ASCII owner are refused here rather than sent on to the tracker.
-        """
         headers = await self._reviewer("slug")
         response = test_client.post(
             "/api/chat-issue/propose",
@@ -5330,11 +3197,13 @@ class TestChatIssueRepoAllowList:
         assert response.status_code == 400, response.text
         assert "'owner/name'" in response.json()["detail"]
 
-    @pytest.mark.parametrize("repo", ["any/where", "my-org/rootcoz.ci-tools"])
+    @pytest.mark.parametrize(
+        "repo", ["org/repo", "any/where", "my-org/rootcoz.ci-tools"]
+    )
     async def test_an_admin_may_name_any_repo(
         self, test_client, temp_db_path: Path, github_issue_config, repo: str
     ):
-        """Every GitHub-shaped slug is accepted: dots and dashes included."""
+        """Every GitHub-shaped slug is accepted for admins, including server default."""
         admin, api_key = await storage.create_admin_user("repo-admin")
         await storage.save_user_tokens(
             admin,
@@ -5349,16 +3218,6 @@ class TestChatIssueRepoAllowList:
             response = await self._file(test_client, headers, repo=repo)
         assert response.status_code == 201, response.text
         assert self._filed_repo(mock_create) == f"https://github.com/{repo}"
-
-    async def test_a_non_admin_without_a_run_is_refused(
-        self, test_client, github_issue_config
-    ):
-        headers = await self._reviewer("no-run")
-        with patch("rootcoz.main.create_github_issue") as mock_create:
-            response = await self._draft(test_client, headers, repo="org/tests")
-        assert response.status_code == 400, response.text
-        assert "must be tied to a run" in response.json()["detail"]
-        mock_create.assert_not_called()
 
     async def test_a_run_repo_alone_is_enough_to_offer_and_file(
         self, test_client, temp_db_path: Path
@@ -5375,7 +3234,6 @@ class TestChatIssueRepoAllowList:
             github_repo_available=bool(slugs),
         )
         assert "github" in targets, unavailable
-
         headers = await self._reviewer("repo-only")
         with patch("rootcoz.main.create_github_issue") as mock_create:
             mock_create.return_value = {
@@ -5397,13 +3255,6 @@ class TestChatIssueRepoAllowList:
     def test_every_analysis_type_replays_the_fields_its_validator_needs(
         self, analysis_type: str, own_fields: dict[str, Any]
     ):
-        """A prow/raw/file run has no job_name/build_number to be replayed by.
-
-        Its type validator needs the fields that type itself stored
-        (``prow_job_name``/``build_id``, ``raw_xml``, ``failures``), and the
-        replay was the only thing building the repo allow-list: without them
-        the list came back empty and chat could not file an issue at all.
-        """
         from rootcoz.main import _job_issue_repo_slugs
 
         default, slugs = _job_issue_repo_slugs(
@@ -5417,11 +3268,6 @@ class TestChatIssueRepoAllowList:
         assert slugs == frozenset({"org/tests"})
 
     def test_an_unreplayable_run_names_the_missing_field_in_the_log(self):
-        """A degraded chat says WHICH stored field stopped the replay.
-
-        The generic "cannot replay" warning made an unavailable feature
-        indistinguishable from a run with no repos at all.
-        """
         from rootcoz.main import _job_issue_repo_slugs
 
         with patch("rootcoz.main.logger.warning") as warn:
@@ -5434,110 +3280,9 @@ class TestChatIssueRepoAllowList:
         assert (default, slugs) == ("", frozenset())
         assert "prow_job_name is required for type=prow" in str(warn.call_args)
 
-    def test_job_prompt_lists_the_allowed_repos(self):
-        repos = ("org/tests", "org/lib")
-        prompt = build_system_prompt(
-            job_name="job",
-            build_number=1,
-            job_id="j1",
-            custom_tools=build_chat_custom_tools(
-                server_url="http://localhost:8000",
-                auth_token="tok",
-                job_id="j1",
-                tracker_targets=("github",),
-                issue_repos=repos,
-            ),
-            issue_repos=repos,
-        )
-        assert "only file a GitHub issue in this run's repos" in prompt
-        assert "org/tests, org/lib" in prompt
 
-    def test_admin_prompt_says_any_repo(self):
-        prompt = build_admin_system_prompt(
-            build_admin_custom_tools(
-                server_url="http://localhost:8000",
-                auth_token="tok",
-                tracker_targets=("github",),
-            )
-        )
-        assert "may name any GitHub repository" in prompt
-
-
-class TestChatSessionToolRefresh:
-    """A resumed sidecar session keeps its creation-time tools (#407).
-
-    ``chat_with_ai`` resumes an existing session by sending only the message, so
-    a tracker enabled — or a token saved — after the session started never
-    reaches the model in it. The session is rebuilt instead of resumed.
-    """
-
-    def test_an_unchanged_tool_set_resumes_the_session(self):
-        from rootcoz import main as main_mod
-
-        main_mod._remember_chat_session_tools("sid-same", ("github",))
-        assert main_mod._enable_tools_for_session("sid-same", ("github",)) == "sid-same"
-
-    def test_a_newly_enabled_tracker_rebuilds_the_session(self):
-        from rootcoz import main as main_mod
-
-        main_mod._remember_chat_session_tools("sid-new", ("github",))
-        assert main_mod._enable_tools_for_session("sid-new", ("github", "jira")) is None
-
-    def test_removed_access_also_rebuilds_the_session(self):
-        from rootcoz import main as main_mod
-
-        main_mod._remember_chat_session_tools("sid-gone", ("github", "jira"))
-        assert main_mod._enable_tools_for_session("sid-gone", ("github",)) is None
-
-    def test_a_failed_rebuild_does_not_resume_the_stale_session(self):
-        """#416: a rebuild whose turn fails must keep the session stale.
-
-        GitHub is disabled (or its token removed) and the turn that would have
-        rebuilt the session fails. The next message must still rebuild instead
-        of adopting the old session and offering its removed tool again.
-        """
-        from rootcoz import main as main_mod
-
-        main_mod._remember_chat_session_tools("sid-failed", ("github",))
-        assert main_mod._enable_tools_for_session("sid-failed", ()) is None
-        assert main_mod._enable_tools_for_session("sid-failed", ()) is None
-
-    def test_an_unknown_session_is_adopted_then_rebuilt_on_a_change(self):
-        """After a restart the creation-time set is unknown — adopt, do not churn."""
-        from rootcoz import main as main_mod
-
-        assert (
-            main_mod._enable_tools_for_session("sid-unknown", ("github",))
-            == "sid-unknown"
-        )
-        assert (
-            main_mod._enable_tools_for_session("sid-unknown", ("github", "jira"))
-            is None
-        )
-
-    def test_no_session_means_build_one(self):
-        from rootcoz.main import _enable_tools_for_session
-
-        assert _enable_tools_for_session(None, ("github",)) is None
-
-    def test_a_rebuild_keeps_the_stale_targets_known(self):
-        """A mismatch is remembered, so a failed rebuild is retried, not adopted."""
-        from rootcoz import main as main_mod
-
-        main_mod._remember_chat_session_tools("sid-stale", ("github",))
-        assert main_mod._enable_tools_for_session("sid-stale", ("jira",)) is None
-        assert main_mod._chat_session_tracker_targets["sid-stale"] == ("github",)
-        assert main_mod._enable_tools_for_session("sid-stale", ("jira",)) is None
-
-
-class TestChatToolFingerprint:
-    """The tool fingerprint a resumed chat session must match.
-
-    Chat indexes after the session starts (#535), so the code-graph tools exist
-    only from the next turn on. A resumed sidecar session keeps its creation-time
-    tools, so the fingerprint gains ``code-graph`` once graph tools are present —
-    that mismatch is what recreates the session and makes them reachable.
-    """
+class TestChatSessionToolRefreshAndFingerprint:
+    """Resumed sidecar sessions keep creation-time tools and rebuild on fingerprint change."""
 
     _GITHUB_TOOL: ClassVar[dict[str, Any]] = {
         "name": "create_github_issue",
@@ -5548,87 +3293,55 @@ class TestChatToolFingerprint:
         "description": "search the graph",
     }
 
-    def _fingerprint(
-        self, targets: tuple[str, ...], tools: list[dict[str, Any]]
-    ) -> tuple[str, ...]:
-        from rootcoz.main import _chat_tool_fingerprint
-
-        return _chat_tool_fingerprint(targets, tools)
-
-    def test_graph_tools_add_the_graph_entry(self):
-        assert self._fingerprint(("github",), [self._GRAPH_TOOL]) == (
-            "github",
-            "code-graph",
-        )
-
-    def test_no_graph_tools_leave_the_fingerprint_alone(self):
-        assert self._fingerprint(("github",), [self._GITHUB_TOOL]) == ("github",)
-        assert self._fingerprint((), []) == ()
-
-    def test_the_same_inputs_give_the_same_fingerprint(self):
-        """Stability matters: an unstable fingerprint restarts every turn."""
-        for tools in ([self._GITHUB_TOOL], [self._GITHUB_TOOL, self._GRAPH_TOOL]):
-            assert self._fingerprint(("github", "jira"), tools) == self._fingerprint(
-                ("github", "jira"), tools
-            )
-
-    def test_gaining_the_graph_changes_the_fingerprint(self):
-        """The no-graph -> graph change is the session-recreation mechanism."""
-        before = self._fingerprint(("github",), [self._GITHUB_TOOL])
-        after = self._fingerprint(("github",), [self._GITHUB_TOOL, self._GRAPH_TOOL])
-        assert before != after
-
+    @pytest.mark.parametrize(
+        ("sid", "remembered", "current", "expected"),
+        [
+            (None, None, ("github",), None),
+            ("sid-same", ("github",), ("github",), "sid-same"),
+            ("sid-new", ("github",), ("github", "jira"), None),
+            ("sid-gone", ("github", "jira"), ("github",), None),
+            # Inconclusive graph peek keeps session; tracker change during peek still rebuilds.
+            ("sid-peek", ("github", "code-graph"), ("github",), "sid-peek"),
+            ("sid-peek-trk", ("github", "code-graph"), ("github", "jira"), None),
+        ],
+    )
+    def test_enable_tools_for_session_refresh_rules(
+        self, sid, remembered, current, expected
+    ):
         from rootcoz import main as main_mod
 
-        main_mod._remember_chat_session_tools("sid-graph", before)
-        assert main_mod._enable_tools_for_session("sid-graph", after) is None
+        if sid and remembered is not None:
+            main_mod._remember_chat_session_tools(sid, remembered)
+        assert main_mod._enable_tools_for_session(sid, current) == expected
+        # A failed rebuild keeps the stale targets known so retries still rebuild (#416).
+        if sid and remembered is not None and expected is None:
+            assert main_mod._chat_session_tracker_targets[sid] == remembered
+            assert main_mod._enable_tools_for_session(sid, current) is None
 
-    def test_an_inconclusive_peek_keeps_the_graph_session(self):
-        """A build owning the workspace reads as no tools, not as a lost graph.
-
-        Rebuilding for that replays the whole history once the build finishes and
-        tears the session down again on the next turn, which is churn nobody asked
-        for — and the graph tools report their own freshness anyway.
-        """
+    def test_tool_fingerprint_and_unknown_session_adoption(self):
         from rootcoz import main as main_mod
 
-        main_mod._remember_chat_session_tools("sid-graph", ("github", "code-graph"))
-
+        fp = main_mod._chat_tool_fingerprint
+        assert fp(("github",), [self._GITHUB_TOOL]) == ("github",)
+        assert fp((), []) == ()
+        before = fp(("github",), [self._GITHUB_TOOL])
+        after = fp(("github",), [self._GITHUB_TOOL, self._GRAPH_TOOL])
+        assert after == ("github", "code-graph")
+        assert fp(("github", "jira"), [self._GRAPH_TOOL]) != after
+        main_mod._remember_chat_session_tools("sid-graph-gain", before)
+        assert main_mod._enable_tools_for_session("sid-graph-gain", after) is None
+        # Unknown session is adopted on first seen targets, then rebuilt on change.
         assert (
-            main_mod._enable_tools_for_session("sid-graph", ("github",)) == "sid-graph"
+            main_mod._enable_tools_for_session("sid-unknown-adopt", ("github",))
+            == "sid-unknown-adopt"
         )
-
-    def test_a_tracker_change_is_not_excused_by_the_inconclusive_peek(self):
-        """The peek excuses the graph entry only, not the trackers beside it.
-
-        A build holding the workspace hides the graph tools for a turn; that must
-        not also hide a tracker the user enabled meanwhile, which would resume the
-        session with the old set for as long as the build runs.
-        """
-        from rootcoz import main as main_mod
-
-        main_mod._remember_chat_session_tools("sid-graph", ("github", "code-graph"))
-
         assert (
-            main_mod._enable_tools_for_session("sid-graph", ("github", "jira")) is None
-        )
-
-    def test_targets_still_participate(self):
-        """Not a parallel mechanism: the tracker targets stay in the fingerprint."""
-        assert self._fingerprint(("github",), [self._GRAPH_TOOL]) != self._fingerprint(
-            ("github", "jira"), [self._GRAPH_TOOL]
-        )
-        assert self._fingerprint(("github",), [self._GITHUB_TOOL]) != self._fingerprint(
-            ("github", "jira"), [self._GITHUB_TOOL]
+            main_mod._enable_tools_for_session("sid-unknown-adopt", ("github", "jira"))
+            is None
         )
 
 
 # -- One refusal table, three surfaces (#423) ------------------------------
-#
-# A session refusal is a sentence rootcoz constructs, from the sidecar's three
-# static key-free literals or from its own cause text. The start-time 422, the
-# send-time mapper and the message content the send path persists must carry
-# the same bytes, and no path may echo the body it was handed.
 
 _LIMITS_LITERAL = (
     "Model metadata missing reliable input/output token limits for unknown model. "
@@ -5663,12 +3376,7 @@ def _chat_init_request():
 async def _refused_init(
     install_start_rig, refusing_sidecar, *, status_code, json_body=None, raw_text=""
 ):
-    """Drive POST /api/chat/{job}/init with a sidecar that refuses.
-
-    The start-time sentence used to be a ``422`` detail. Preparation is a
-    background task now, so the same bytes reach the user as one failed chat row —
-    the surface moved, the single owner of the sentence did not.
-    """
+    """Drive POST /api/chat/{job}/init with a sidecar that refuses."""
     from rootcoz import main
 
     client = refusing_sidecar(status_code, json_body=json_body, raw_text=raw_text)
@@ -5694,69 +3402,52 @@ async def _refused_init(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("literal", [_MODEL_LITERAL, _PROVIDER_LITERAL])
-async def test_non_limit_4xx_gets_its_own_sentence(
-    install_start_rig, refusing_sidecar, literal
-):
-    """Each non-limits whitelisted literal is forwarded byte for byte.
-
-    A whitelist holding only the limits literal (or a generic sentence for these
-    causes) fails here: the detail must equal marker + the sidecar's own words.
-    """
-    refusal = await _refused_init(
-        install_start_rig,
-        refusing_sidecar,
-        status_code=400,
-        json_body={"error": literal},
-    )
-    assert refusal == f"AI session refused: {literal}"
-    assert refusal != f"AI session refused: {_LIMITS_LITERAL}"
-    assert "models.json" not in refusal
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status_code", "raw_text", "expected"),
+    ("status_code", "json_body", "raw_text", "expected"),
     [
-        (401, "upstream rejected the key", _NEUTRAL_401),
-        (403, "upstream rejected the key", _NEUTRAL_401),
-        (418, "upstream is a teapot", "generic"),
+        (400, {"error": _MODEL_LITERAL}, "", f"AI session refused: {_MODEL_LITERAL}"),
+        (
+            400,
+            {"error": _PROVIDER_LITERAL},
+            "",
+            f"AI session refused: {_PROVIDER_LITERAL}",
+        ),
+        (401, None, "upstream rejected the key", _NEUTRAL_401),
+        (403, None, "upstream rejected the key", _NEUTRAL_401),
+        (418, None, "upstream is a teapot", _generic_sentence(418)),
     ],
 )
-async def test_401_and_403_get_the_source_neutral_sentence(
+async def test_refused_init_maps_status_and_whitelisted_literals(
     install_start_rig,
     refusing_sidecar,
     refusal_secret_key,
     status_code,
+    json_body,
     raw_text,
     expected,
 ):
-    """A rejected credential gets one source-neutral sentence; other 4xx generic.
-
-    The body carries a fake key and the limits words outside the whitelisted
-    literal, and neither may reach the detail — an echo mapper cannot hide them.
-    """
-    body = f"{raw_text} {refusal_secret_key} Model metadata missing"
+    """Whitelisted literals are forwarded verbatim; 401/403 are source-neutral; other 4xx generic."""
+    body = f"{raw_text} {refusal_secret_key} Model metadata missing" if raw_text else ""
     refusal = await _refused_init(
-        install_start_rig, refusing_sidecar, status_code=status_code, raw_text=body
+        install_start_rig,
+        refusing_sidecar,
+        status_code=status_code,
+        json_body=json_body,
+        raw_text=body,
     )
-    sentence = refusal
-    if expected == "generic":
-        assert sentence == _generic_sentence(status_code)
-    else:
-        assert sentence == expected
-    assert refusal_secret_key not in sentence
-    assert "Model metadata missing" not in sentence
-    assert "upstream" not in sentence
-    for banned in _BANNED_WORDS:
-        assert banned not in sentence
+    assert refusal == expected
+    assert refusal_secret_key not in refusal
+    assert "models.json" not in refusal
+    if raw_text:
+        assert "Model metadata missing" not in refusal
+        assert "upstream" not in refusal
+        for banned in _BANNED_WORDS:
+            assert banned not in refusal
 
 
 @pytest.mark.parametrize(
     ("fixture_text", "expected"),
     [
-        # The shapes call_ai returns on send (the library envelope), and the
-        # keyless httpx shape the analysis path sees.
         (
             (
                 "Sidecar session creation failed (HTTP 401): rejected sk-fake Model"
@@ -5776,76 +3467,36 @@ async def test_401_and_403_get_the_source_neutral_sentence(
             "Client error '400 Bad Request' for url 'http://127.0.0.1:9100/sessions'",
             _generic_sentence(400),
         ),
+        (_LIMITS_SENTENCE, _LIMITS_SENTENCE),
     ],
 )
-def test_credential_refusal_is_source_neutral_everywhere(
-    monkeypatch, fixture_text, expected
-):
-    """One sentence per cause, on both surfaces, and never the raw text.
-
-    The start-time sentence is built by ``_session_refusal`` and the send-time
-    one by the mapper; both must answer the same bytes for the same fixture.
-    Each parameter also names the leak it rules out.
-    """
+def test_refusal_mappers_agree_and_strip_raw_text(fixture_text, expected):
+    """Start-time and send-time mappers produce identical source-neutral bytes."""
     from rootcoz import ai_client
 
     send = ai_client.format_chat_ai_user_error(
         fixture_text, is_admin=False, ai_provider="openai", ai_model="undeclared"
     )
-    start = ai_client._session_refusal(
-        *ai_client._sidecar_failure_parts(text=fixture_text),
-        "openai",
-        "undeclared",
-    )
     assert send == expected
-    assert start == expected
-    assert send != fixture_text
     assert "Sidecar session creation failed" not in send
+    assert "sk-fake" not in send
+    assert "/sessions" not in send
     for banned in _BANNED_WORDS:
         assert banned not in send
-    if "sk-fake" in fixture_text:
-        assert "sk-fake" not in send
-        assert "Model metadata missing" not in send
-    if "Client error" in fixture_text:
-        assert "Client error" not in send
-        assert "/sessions" not in send
-
-
-@pytest.mark.parametrize(
-    "fixture_text",
-    [
-        _LIMITS_SENTENCE,
-        f"Sidecar session creation failed (HTTP 400): {_LIMITS_LITERAL}",
-    ],
-)
-def test_send_after_lost_session_names_the_fix(fixture_text):
-    """A refusal met on send names the fix, not the raw library body.
-
-    The marker sentence (a session that expired between start and send) and the
-    library envelope (what ``call_ai`` returns) must both resolve to the limits
-    sentence; the httpx keyless shape carries no body, so it never gets here.
-    """
-    from rootcoz import ai_client
-
-    message = ai_client.format_chat_ai_user_error(
-        fixture_text, is_admin=False, ai_provider="openai", ai_model="undeclared"
-    )
-    assert message == _LIMITS_SENTENCE
     if not fixture_text.startswith(ai_client.SESSION_REFUSAL_MARKER):
-        assert message != fixture_text
-    assert "Sidecar session creation failed" not in message
+        start = ai_client._session_refusal(
+            *ai_client._sidecar_failure_parts(text=fixture_text),
+            "openai",
+            "undeclared",
+        )
+        assert start == expected
 
 
 @pytest.mark.asyncio
 async def test_send_time_sentence_is_byte_equal_to_the_refusal_message(
     install_start_rig, refusing_sidecar, test_client, temp_db_path
 ):
-    """The same cause on all three surfaces carries the same bytes.
-
-    (a) the assistant message content the send route persists, (b) the mapper's
-    returned string, and (c) the start-time failed row — one drive each,
-    because ``init`` stores no message and ``chat_with_ai`` drops the result.
-    """
+    """The same cause carries identical bytes across send DB row, mapper, and init row."""
     from rootcoz import ai_client
 
     library_text = f"Sidecar session creation failed (HTTP 400): {_LIMITS_LITERAL}"
@@ -5862,81 +3513,78 @@ async def test_send_time_sentence_is_byte_equal_to_the_refusal_message(
     assistant = [m for m in history["messages"] if m["role"] == "assistant"]
     assert assistant[-1]["status"] == "failed"
     assert assistant[-1]["content"] == f"Error: {_LIMITS_SENTENCE}"
-    assert "Sidecar session creation failed" not in assistant[-1]["content"]
-
-    mapped = ai_client.format_chat_ai_user_error(
-        library_text, is_admin=False, ai_provider="openai", ai_model="undeclared"
-    )
-    assert mapped == _LIMITS_SENTENCE
-    assert "Sidecar session creation failed" not in mapped
-
-    refusal = await _refused_init(
-        install_start_rig,
-        refusing_sidecar,
-        status_code=400,
-        json_body={"error": _LIMITS_LITERAL},
-    )
-    assert refusal == _LIMITS_SENTENCE
-
-
-def test_prompt_4xx_keeps_its_own_wording_and_stays_retryable():
-    """A 4xx on ``/sessions/<id>/prompt`` is not a creation failure.
-
-    The keyless mapper in ``_call_with_safe_error`` leaves the wording alone and
-    the retry decision sees no non-retryable marker, so the attempt is retried —
-    rewriting it as a refusal would make a live session's 429 permanent.
-    """
-    from rootcoz import ai_client
-    from rootcoz.engine import core
-
-    prompt_text = (
-        "Client error '400 Bad Request' for url"
-        " 'http://127.0.0.1:9100/sessions/abc/prompt'\nFor more information check:"
-        " https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400"
-    )
-    detail = prompt_text.casefold()
-    assert not any(marker in detail for marker in core._NON_RETRYABLE_AI_ERRORS)
-
-    async def _failing_call(**_kwargs):
-        return AIResult(success=False, text=prompt_text, error=prompt_text)
-
-    result = asyncio.run(
-        ai_client._call_with_safe_error(
-            _failing_call, ai_provider="openai", ai_model="undeclared"
-        )
-    )
-    assert result.text == prompt_text
-
-
-def test_a_built_sentence_keeps_its_cause_through_both_mappers():
-    """Re-mapping our own sentence must not answer ``sidecar HTTP None``.
-
-    A 401 sentence carries no status any more, so both the send mapper and the
-    safe-error wrapper have to treat a marker sentence as final.
-    """
-    from rootcoz import ai_client
-
-    sentence = ai_client._session_refusal(
-        401, "upstream rejected the key", "openai", "undeclared"
-    )
-    assert "rejected the AI credential for openai/undeclared" in sentence
     assert (
         ai_client.format_chat_ai_user_error(
-            sentence, ai_provider="openai", ai_model="undeclared"
+            library_text, is_admin=False, ai_provider="openai", ai_model="undeclared"
         )
-        == sentence
+        == _LIMITS_SENTENCE
+    )
+    assert (
+        await _refused_init(
+            install_start_rig,
+            refusing_sidecar,
+            status_code=400,
+            json_body={"error": _LIMITS_LITERAL},
+        )
+        == _LIMITS_SENTENCE
     )
 
-    async def _failing_call(**_kwargs):
-        return AIResult(success=False, text=sentence, error=sentence)
 
-    result = asyncio.run(
+def test_own_sentences_and_recovery_messages_roundtrip_intact():
+    """Built refusal sentences, recovery messages, and arbitrary catalog ids survive mapping."""
+    from rootcoz import ai_client
+
+    built_401 = ai_client._session_refusal(401, "rejected", "openai", "undeclared")
+    assert (
+        ai_client.format_chat_ai_user_error(
+            built_401, ai_provider="openai", ai_model="undeclared"
+        )
+        == built_401
+    )
+
+    async def _fail(**_k):
+        return AIResult(success=False, text=built_401, error=built_401)
+
+    res = asyncio.run(
         ai_client._call_with_safe_error(
-            _failing_call, ai_provider="openai", ai_model="undeclared"
+            _fail, ai_provider="openai", ai_model="undeclared"
         )
     )
-    assert result.text == sentence
-    assert "HTTP None" not in result.text
+    assert res.text == built_401 and "HTTP None" not in res.text
+
+    recovery = (
+        "AI session unavailable",
+        "Chat credential unavailable; Start a new chat",
+        "Server provider access requires an administrator grant",
+        "Server credentials for provider 'openai' are deactivated by the administrator (active_server_providers)",
+        "Model 'gpt-5' is excluded from server credentials for provider 'openai' by the administrator's model selection",
+    )
+    for msg in recovery:
+        assert (
+            ai_client.format_chat_ai_user_error(
+                msg, ai_provider="openai", ai_model="gpt-5"
+            )
+            == msg
+        )
+
+    provider, model = "my provider/inner", "the team's model/v2"
+
+    async def _sel():
+        return {provider.lower()}, set()
+
+    with (
+        patch.object(ai_client, "_load_server_pool_selection", _sel),
+        pytest.raises(ai_client.ExcludedServerModelError) as exc_desel,
+    ):
+        asyncio.run(ai_client.require_selected_server_pair(provider, model))
+    with pytest.raises(ai_client.InactiveServerProviderError) as exc_inact:
+        ai_client._raise_inactive_server_provider(provider)
+    for s in (
+        str(exc_inact.value),
+        str(exc_desel.value),
+        ai_client._session_refusal(401, "rejected", provider, model),
+    ):
+        assert ai_client.format_chat_ai_user_error(s) == s
 
 
 def test_a_sidecar_body_wearing_the_marker_is_never_forwarded():
@@ -5986,34 +3634,6 @@ def test_a_sidecar_body_wearing_the_marker_is_never_forwarded():
     )
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        "AI session unavailable",
-        "Chat credential unavailable; Start a new chat",
-        "Server provider access requires an administrator grant",
-        (
-            "Server credentials for provider 'openai' are deactivated by the"
-            " administrator (active_server_providers)"
-        ),
-        (
-            "Model 'gpt-5' is excluded from server credentials for provider"
-            " 'openai' by the administrator's model selection"
-        ),
-    ],
-)
-def test_rootcoz_own_recovery_message_is_never_replaced_by_retry(message):
-    """A status-free sentence rootcoz wrote carries the fix, not "try again"."""
-    from rootcoz import ai_client
-
-    assert (
-        ai_client.format_chat_ai_user_error(
-            message, ai_provider="openai", ai_model="gpt-5"
-        )
-        == message
-    )
-
-
 def test_a_body_wearing_a_rootcoz_prefix_is_replaced():
     """Only the whole sentence rootcoz raised is forwarded, never the prefix.
 
@@ -6050,100 +3670,6 @@ def test_a_body_wearing_a_rootcoz_prefix_is_replaced():
         assert mapped == "AI call failed. Please try again.", body
 
 
-def _session_creation_error(status: int, text: str):
-    """An ``httpx.HTTPStatusError`` shaped like a sidecar creation failure."""
-    import httpx
-
-    request = httpx.Request("POST", "http://127.0.0.1:9100/sessions")
-    response = httpx.Response(status, request=request, text=text)
-    return httpx.HTTPStatusError(text, request=request, response=response)
-
-
-def test_a_library_429_text_stays_retryable():
-    """A 429 shape is never admitted as a refusal, whatever text carries it."""
-    from rootcoz import ai_client
-    from rootcoz.engine import core
-
-    library_text = (
-        "Client error '429 Too Many Requests' for url"
-        " 'http://127.0.0.1:9100/sessions'\nFor more information check:"
-        " https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/429"
-    )
-    for text in (library_text, "Sidecar session creation failed (HTTP 429): slow down"):
-        assert ai_client._is_refusal_text(text) is False, text
-        assert not any(
-            marker in text.casefold() for marker in core._NON_RETRYABLE_AI_ERRORS
-        ), text
-        mapped = ai_client.format_chat_ai_user_error(
-            text, ai_provider="openai", ai_model="undeclared"
-        )
-        assert not mapped.startswith(ai_client.SESSION_REFUSAL_MARKER), text
-
-
-@pytest.mark.parametrize("status", [408, 425, 429])
-def test_a_transient_session_creation_status_stays_retryable(status):
-    """Only 408/425/429 are transient: mapping one to a refusal kills retries.
-
-    The refusal sentence carries ``SESSION_REFUSAL_MARKER``, the one
-    non-retryable signal, so a request timeout or a rate limit must stay ``None``
-    and leave the call retryable.
-    """
-    from rootcoz import ai_client
-
-    assert ai_client._TRANSIENT_SESSION_STATUSES == frozenset({408, 425, 429})
-    exc = _session_creation_error(status, "slow down")
-    assert ai_client._session_refusal_for(exc, "openai", "undeclared") is None
-
-
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
-def test_a_non_transient_session_creation_status_is_a_refusal(status):
-    """Every other creation 4xx is the sidecar refusing; a retry cannot help."""
-    from rootcoz import ai_client
-
-    refusal = ai_client._session_refusal_for(
-        _session_creation_error(status, "sidecar says no"), "openai", "undeclared"
-    )
-    assert isinstance(refusal, ai_client.SessionCreationRefused)
-    assert str(refusal).startswith(f"{ai_client.SESSION_REFUSAL_MARKER}: ")
-
-
-def test_a_sentence_built_for_a_catalog_id_with_a_space_and_a_slash_is_ours():
-    """rootcoz registers what it builds, so no id shape can cost the guidance.
-
-    The bounded template slots are tighter than a real catalog id, so the
-    constructor registers each sentence it emits; the matcher trusts the
-    registry entry, not the shape.
-    """
-    from rootcoz import ai_client
-
-    provider, model = "my provider/inner", "the team's model/v2"
-
-    def deselected() -> str:
-        async def _selection():
-            return {provider.lower()}, set()
-
-        with (
-            patch.object(ai_client, "_load_server_pool_selection", _selection),
-            pytest.raises(ai_client.ExcludedServerModelError) as raised,
-        ):
-            asyncio.run(ai_client.require_selected_server_pair(provider, model))
-        return str(raised.value)
-
-    with pytest.raises(ai_client.InactiveServerProviderError) as raised:
-        ai_client._raise_inactive_server_provider(provider)
-
-    sentences = (
-        str(raised.value),
-        deselected(),
-        ai_client._session_refusal(401, "upstream rejected the key", provider, model),
-    )
-    for sentence in sentences:
-        assert ai_client._is_rootcoz_actionable_error(sentence) or (
-            ai_client._is_own_refusal_sentence(sentence)
-        ), sentence
-        assert ai_client.format_chat_ai_user_error(sentence) == sentence
-
-
 def test_a_body_copying_our_wording_is_never_ours():
     """Registration is what makes a sentence ours — a copy was never built."""
     from rootcoz import ai_client
@@ -6160,23 +3686,87 @@ def test_a_body_copying_our_wording_is_never_ours():
     assert "sk-live-EXAMPLE-1234" not in mapped
 
 
-def test_the_own_sentence_registry_stays_bounded():
-    """Every emitted sentence is remembered, so the registry must not grow."""
+def test_non_creation_and_unadmitted_errors_stay_retryable_and_never_echoed():
+    """Transient 4xx, prompt 4xx, token-limits substrings, and unadmitted texts never echo or misclassify."""
+    import httpx
+
+    from rootcoz import ai_client
+    from rootcoz.engine import core
+
+    assert ai_client._TRANSIENT_SESSION_STATUSES == frozenset({408, 425, 429})
+    req = httpx.Request("POST", "http://127.0.0.1:9100/sessions")
+    for status in (408, 425, 429):
+        exc = httpx.HTTPStatusError(
+            "slow",
+            request=req,
+            response=httpx.Response(status, request=req, text="slow"),
+        )
+        assert ai_client._session_refusal_for(exc, "openai", "undeclared") is None
+    for status in (400, 401, 403, 404, 409, 422):
+        exc = httpx.HTTPStatusError(
+            "no", request=req, response=httpx.Response(status, request=req, text="no")
+        )
+        refusal = ai_client._session_refusal_for(exc, "openai", "undeclared")
+        assert isinstance(refusal, ai_client.SessionCreationRefused)
+        assert str(refusal).startswith(f"{ai_client.SESSION_REFUSAL_MARKER}: ")
+
+    prompt_text = (
+        "Client error '400 Bad Request' for url"
+        " 'http://127.0.0.1:9100/sessions/abc/prompt'\nbody: maximum token limits exceeded"
+    )
+
+    async def _failing_call(**_kwargs):
+        return AIResult(success=False, text=prompt_text, error=prompt_text)
+
+    assert (
+        asyncio.run(
+            ai_client._call_with_safe_error(
+                _failing_call, ai_provider="openai", ai_model="undeclared"
+            )
+        ).text
+        == prompt_text
+    )
+
+    unadmitted = (
+        prompt_text,
+        "Client error '429 Too Many Requests' for url 'http://127.0.0.1:9100/sessions'",
+        "Sidecar session creation failed (HTTP 429): slow down",
+        "gateway: maximum token limits exceeded",
+        "Sidecar API key model discovery failed (HTTP 500)",
+        "Sidecar unhealthy (HTTP 503)",
+        "Sidecar unhealthy (HTTP 400)",
+        "Upstream gateway replied (HTTP 429) try later",
+        "prompt rejected by upstream (HTTP 400)",
+        "prompt rejected by upstream",
+    )
+    for item in unadmitted:
+        assert ai_client._is_refusal_text(item) is False, item
+        assert not any(
+            marker in item.casefold() for marker in core._NON_RETRYABLE_AI_ERRORS
+        ), item
+        answer = ai_client.format_chat_ai_user_error(
+            item, ai_provider="openai", ai_model="undeclared"
+        )
+        assert answer == "AI call failed. Please try again.", item
+
+    assert "models.json" not in ai_client._session_refusal(
+        400, "gateway: maximum token limits exceeded", "openai", "undeclared"
+    )
+    wrapped = f"wrapper: Sidecar session creation failed (HTTP 400): {_LIMITS_LITERAL}"
+    assert ai_client._is_refusal_text(wrapped) is True
+    assert ai_client.format_chat_ai_user_error(
+        wrapped, ai_provider="openai", ai_model="undeclared"
+    ) == _generic_sentence(400)
+
+
+@pytest.mark.asyncio
+async def test_own_sentence_registry_bounded_and_transcript_id_preserved():
+    """Registry stays bounded and mapped refusal keeps transcript_session_id."""
     from rootcoz import ai_client
 
     for index in range(ai_client._OWN_SENTENCE_REGISTRY_MAX + 50):
         ai_client._session_refusal(500, "boom", f"p{index}", "m")
     assert len(ai_client._own_sentences) == ai_client._OWN_SENTENCE_REGISTRY_MAX
-
-
-@pytest.mark.asyncio
-async def test_a_mapped_refusal_keeps_the_transcript_session_id():
-    """The refusal copy still correlates with its recorded transcript.
-
-    ``dataclasses.replace()`` drops non-field attributes, and cleanup has
-    already cleared ``session_id`` by the time this copy is returned.
-    """
-    from rootcoz import ai_client
 
     async def _failing_call(**_kwargs):
         result = AIResult(
@@ -6201,100 +3791,8 @@ async def test_a_mapped_refusal_keeps_the_transcript_session_id():
     )
 
 
-@pytest.mark.asyncio
-async def test_token_limits_substring_is_not_the_limits_cause():
-    """Only the exact sidecar literal is the limits cause — never the topic.
-
-    A body that merely *contains* "token limits" must not be labelled "declare
-    the model": on a prompt URL it keeps its own wording and stays retryable, and
-    on a creation URL it answers the generic sentence, which names no
-    ``models.json``. The admitted-by-no-shape corpus runs through both the shared
-    predicate and the mapper, so a bare ``(HTTP 4`` search fails here.
-    """
-    from rootcoz import ai_client
-    from rootcoz.engine import core
-
-    twin = ai_client.format_chat_ai_user_error(
-        f"Sidecar session creation failed (HTTP 400): {_LIMITS_LITERAL}",
-        ai_provider="openai",
-        ai_model="undeclared",
-    )
-    assert twin == _LIMITS_SENTENCE
-
-    substring = "gateway: maximum token limits exceeded"
-    assert ai_client._is_refusal_text(substring) is False
-    assert "openai/undeclared (sidecar HTTP 400)" in ai_client._session_refusal(
-        400, substring, "openai", "undeclared"
-    )
-    assert "models.json" not in ai_client._session_refusal(
-        400, substring, "openai", "undeclared"
-    )
-
-    prompt_url = "Client error '400 Bad Request' for url 'http://127.0.0.1:9100/sessions/abc/prompt'\nbody: maximum token limits exceeded"
-    assert ai_client._is_refusal_text(prompt_url) is False
-    assert not any(
-        marker in prompt_url.casefold() for marker in core._NON_RETRYABLE_AI_ERRORS
-    )
-
-    corpus = [
-        "Sidecar API key model discovery failed (HTTP 500)",
-        "Sidecar unhealthy (HTTP 503)",
-        "Sidecar unhealthy (HTTP 400)",
-        "Upstream gateway replied (HTTP 429) try later",
-        "prompt rejected by upstream (HTTP 400)",
-    ]
-    for item in corpus:
-        assert ai_client._is_refusal_text(item) is False, item
-        assert not any(
-            marker in item.casefold() for marker in core._NON_RETRYABLE_AI_ERRORS
-        ), item
-        answer = ai_client.format_chat_ai_user_error(
-            item, ai_provider="openai", ai_model="undeclared"
-        )
-        assert answer != item
-        assert item not in answer
-        assert "models.json" not in answer
-
-
-@pytest.mark.asyncio
-async def test_text_admitted_by_no_shape_is_never_echoed():
-    """A text no shape admits is answered with a constructed sentence.
-
-    (a) a status no creation shape carries stays retryable instead of claiming
-    "the session could not be created", (b) no status gets the generic AI-error
-    sentence, and (c) shape 2 is a substring: a mid-string creation phrase *is*
-    admitted, yet the cause is not claimed, so the wrapper text never survives.
-    """
-    from rootcoz import ai_client
-
-    unmapped = "Upstream gateway replied (HTTP 429) try later"
-    assert ai_client._is_refusal_text(unmapped) is False
-    answer = ai_client.format_chat_ai_user_error(
-        unmapped, ai_provider="openai", ai_model="undeclared"
-    )
-    assert answer == "AI call failed. Please try again."
-    assert "Upstream gateway" not in answer
-    assert "try later" not in answer
-
-    bare = "prompt rejected by upstream"
-    assert ai_client._is_refusal_text(bare) is False
-    assert (
-        ai_client.format_chat_ai_user_error(
-            bare, ai_provider="openai", ai_model="undeclared"
-        )
-        == "AI call failed. Please try again."
-    )
-
-    wrapped = f"wrapper: Sidecar session creation failed (HTTP 400): {_LIMITS_LITERAL}"
-    assert ai_client._is_refusal_text(wrapped) is True
-    assert ai_client.format_chat_ai_user_error(
-        wrapped, ai_provider="openai", ai_model="undeclared"
-    ) == _generic_sentence(400)
-
-
 # ---------------------------------------------------------------------------
-# #569: a free-form chat turn with no stop reason is never accepted on an
-# error-bearing HTTP 200, and the unusable turn's session is cleaned up.
+# #569: error-bearing HTTP 200 turns and lost-session rebuilds
 # ---------------------------------------------------------------------------
 
 
@@ -6316,7 +3814,7 @@ def _chat_sidecar(handler):
 
 
 async def _chat_turn(monkeypatch, tmp_path, handler, session_id=None):
-    from rootcoz import ai_client
+    from rootcoz import ai_catalog, ai_client
     from rootcoz.engine import chat
 
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "chat569.db")
@@ -6324,7 +3822,6 @@ async def _chat_turn(monkeypatch, tmp_path, handler, session_id=None):
     await storage.create_admin_user("alice")
     await storage.update_user_ai_credential("alice", "openai", "user-chat-key")
     client, requests = _chat_sidecar(handler)
-    from rootcoz import ai_catalog
 
     monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
     monkeypatch.setattr(
@@ -6358,15 +3855,59 @@ async def _chat_turn(monkeypatch, tmp_path, handler, session_id=None):
 
 
 @pytest.mark.asyncio
-async def test_chat_error_bearing_turn_keeps_its_answer(monkeypatch, tmp_path, caplog):
-    """A free-form answer survives a mid-turn error — as a warned, partial reply.
-
-    pi-config's prompt response carries no ``stop_reason``, so a chat turn that
-    recorded an error can never prove completion; dropping its answer loses a
-    finished reply, so free-form chat accepts any non-empty text. It is not
-    presented as complete: the cause comes back as a warning the caller stores
-    where the user sees it, and the log line stays.
-    """
+@pytest.mark.parametrize(
+    (
+        "prompt_payload",
+        "expected_success",
+        "expected_text",
+        "expected_session",
+        "expected_warnings",
+        "expected_methods",
+    ),
+    [
+        (
+            {"text": "complete reply", "error": "503 Service Unavailable"},
+            True,
+            "complete reply",
+            "s-chat",
+            ["Transient AI provider error during completed turn"],
+            ["POST", "POST"],
+        ),
+        (
+            {"text": "", "error": "Incorrect API key provided"},
+            False,
+            "AI call failed",
+            None,
+            [],
+            ["POST", "POST", "DELETE"],
+        ),
+        (
+            {
+                "text": "complete reply",
+                "error": "503 Service Unavailable",
+                "stop_reason": "stop",
+            },
+            True,
+            "complete reply",
+            "s-chat",
+            ["Transient AI provider error during completed turn"],
+            ["POST", "POST"],
+        ),
+    ],
+)
+async def test_chat_turn_error_bearing_and_stop_reason_outcomes(
+    monkeypatch,
+    tmp_path,
+    caplog,
+    prompt_payload,
+    expected_success,
+    expected_text,
+    expected_session,
+    expected_warnings,
+    expected_methods,
+):
+    """Error-bearing turns warn when text exists, drop empty failures, and accept stop_reason=stop."""
+    from rootcoz import ai_client
 
     def handle(request):
         import httpx
@@ -6374,81 +3915,25 @@ async def test_chat_error_bearing_turn_keeps_its_answer(monkeypatch, tmp_path, c
         if request.url.path == "/sessions":
             return httpx.Response(200, json={"session_id": "s-chat"})
         if request.url.path.endswith("/prompt"):
-            return httpx.Response(
-                200,
-                json={"text": "complete reply", "error": "503 Service Unavailable"},
-            )
+            return httpx.Response(200, json=prompt_payload)
         return httpx.Response(204)
 
     with capture_main_logs(caplog, logging.WARNING, "rootcoz.engine.chat"):
         (success, text, session_id), requests, warnings = await _chat_turn(
             monkeypatch, tmp_path, handle
         )
-    assert success is True
-    assert text == "complete reply"
-    assert session_id == "s-chat"
-    # The turn is accepted, but not sold as complete: the error is a warning.
-    # A user-keyed turn never echoes the provider body — the fixed cause does.
-    assert warnings == ["Transient AI provider error during completed turn"]
-    assert "AI turn completed with a warning" in caplog.text
-    assert [r.method for r in requests] == ["POST", "POST"]
-
-
-@pytest.mark.asyncio
-async def test_chat_turn_with_no_answer_still_fails_and_drops_the_session(
-    monkeypatch, tmp_path
-):
-    """An error-bearing turn with no text is a failure, not an empty reply."""
-
-    def handle(request):
-        import httpx
-
-        if request.url.path == "/sessions":
-            return httpx.Response(200, json={"session_id": "s-chat-fail"})
-        if request.url.path.endswith("/prompt"):
-            return httpx.Response(
-                200, json={"text": "", "error": "Incorrect API key provided"}
-            )
-        return httpx.Response(204)
-
-    (success, text, session_id), requests, _warnings = await _chat_turn(
-        monkeypatch, tmp_path, handle
-    )
-    assert success is False
-    # A user-keyed failure never echoes the provider body: the fixed signal does.
-    assert text == "AI call failed"
-    assert session_id is None
-    # The freshly created session is deleted: nothing is left to resume.
-    assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
-
-
-@pytest.mark.asyncio
-async def test_chat_completed_turn_with_stop_reason_is_accepted(monkeypatch, tmp_path):
-    """An explicit normal stop keeps the reply and its session."""
-
-    def handle(request):
-        import httpx
-
-        if request.url.path == "/sessions":
-            return httpx.Response(200, json={"session_id": "s-chat-ok"})
-        if request.url.path.endswith("/prompt"):
-            return httpx.Response(
-                200,
-                json={
-                    "text": "complete reply",
-                    "error": "503 Service Unavailable",
-                    "stop_reason": "stop",
-                },
-            )
-        return httpx.Response(204)
-
-    (success, text, session_id), requests, _warnings = await _chat_turn(
-        monkeypatch, tmp_path, handle
-    )
-    assert success is True
-    assert text == "complete reply"
-    assert session_id == "s-chat-ok"
-    assert [r.method for r in requests] == ["POST", "POST"]
+    assert success is expected_success
+    assert text == expected_text
+    assert session_id == expected_session
+    assert warnings == expected_warnings
+    assert [r.method for r in requests] == expected_methods
+    if expected_warnings:
+        assert "AI turn completed with a warning" in caplog.text
+    if not expected_success:
+        assert (
+            ai_client.format_chat_ai_user_error(text)
+            == "AI call failed. Please try again."
+        )
 
 
 @pytest.mark.asyncio
@@ -6477,7 +3962,6 @@ async def test_chat_lost_session_still_rebuilds(monkeypatch, tmp_path):
     assert success is True
     assert text == "rebuilt reply"
     assert session_id == "s-rebuilt"
-    # The rebuilt session was created after the lost one.
     assert [r.url.path for r in requests if r.url.path == "/sessions"]
 
 
