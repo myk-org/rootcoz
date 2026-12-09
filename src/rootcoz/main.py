@@ -23894,11 +23894,13 @@ async def test_integration_connection(
 @app.get("/api/admin/greenwave/policies", operation_id="getGreenwavePolicies")
 async def get_greenwave_policies(
     request: Request,
-    query: str = Query(
-        default="",
+    query: str | None = Query(
+        default=None,
+        max_length=256,
         description=(
             "Optional case-insensitive substring filter across policy id, "
-            "decision_context, product_versions, and test_case_name."
+            "decision_context, product_versions, and test_case_name. "
+            "Defaults to GREENWAVE_PRODUCT when omitted."
         ),
     ),
     policy_url: str | None = Query(

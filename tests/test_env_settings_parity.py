@@ -2106,6 +2106,7 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "greenwave_basic_password",
         "greenwave_sso_audience",
         "greenwave_policy_url",
+        "greenwave_product",
         "greenwave_subject_type",
         "greenwave_tag_pattern",
         "greenwave_default_subject_identifier",
@@ -2257,6 +2258,7 @@ _GREENWAVE_ALWAYS_VISIBLE = {
     "greenwave_auth_mode",
     "greenwave_url",
     "greenwave_policy_url",
+    "greenwave_product",
     "greenwave_subject_type",
     "greenwave_tag_pattern",
     "greenwave_default_subject_identifier",
@@ -2272,7 +2274,7 @@ _GREENWAVE_ALWAYS_VISIBLE = {
 
 
 def test_settings_categories_match_the_agreed_tabs():
-    """Every one of the 164 settings sits in its agreed tab (#585, #622)."""
+    """Every one of the 165 settings sits in its agreed tab (#585, #622)."""
     actual = {
         cat: set(fields)
         for cat, fields in settings_registry.SETTINGS_CATEGORIES.items()
@@ -2290,7 +2292,7 @@ def test_settings_categories_match_the_agreed_tabs():
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
     assert set(placed) == set(Settings.model_fields)
-    assert len(placed) == 164
+    assert len(placed) == 165
 
 
 def test_graft_build_settings_are_server_only_repos_settings(client, monkeypatch):
@@ -2387,10 +2389,10 @@ def test_greenwave_visible_when_shape():
         if spec.section == "greenwave"
     }
     assert greenwave_fields - _GREENWAVE_ALWAYS_VISIBLE == set(_GREENWAVE_VISIBLE_WHEN)
-    # 13 mode-gated rows + 12 always-visible ones, and the CA bundle is one of
+    # 13 mode-gated rows + 13 always-visible ones, and the CA bundle is one of
     # the latter (Qodo #46).
     assert len(_GREENWAVE_VISIBLE_WHEN) == 13
-    assert len(_GREENWAVE_ALWAYS_VISIBLE) == 12
+    assert len(_GREENWAVE_ALWAYS_VISIBLE) == 13
     assert "greenwave_ca_bundle" not in settings_registry.SETTING_VISIBLE_WHEN
     # The shared rows never hide: no visible_when to render (or to lose).
     assert not _GREENWAVE_ALWAYS_VISIBLE & set(settings_registry.SETTING_VISIBLE_WHEN)
@@ -2406,7 +2408,7 @@ def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
     """
     expected_sections = [
         ("datadog", "Datadog", 10),
-        ("greenwave", "Greenwave", 25),
+        ("greenwave", "Greenwave", 26),
         ("reportportal", "Report Portal", 9),
     ]
     category_order = list(settings_registry.CATEGORY_ORDER)
@@ -2422,7 +2424,7 @@ def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
         for spec in settings_registry.SETTINGS_SPECS
         if spec.category == "Results exporters"
     ]
-    assert len(exporter_specs) == 44
+    assert len(exporter_specs) == 45
     # Declaration order is render order: alphabetical by section label.
     ordered: list[tuple[str, str]] = []
     for spec in exporter_specs:
@@ -2553,6 +2555,12 @@ def test_setting_choices_and_greenwave_policy_url_setting(client):
     assert entry["sensitive"] is False
     assert entry["restart_required"] is False
     assert entry.get("visible_when") is None
+
+    product_entry = by_key["greenwave_product"]
+    assert product_entry["section"] == "greenwave"
+    assert product_entry["sensitive"] is False
+    assert product_entry["restart_required"] is False
+    assert product_entry.get("visible_when") is None
 
 
 def test_switching_jira_auth_mode_keeps_the_other_modes_secret(client):

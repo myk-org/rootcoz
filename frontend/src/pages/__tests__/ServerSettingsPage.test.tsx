@@ -1265,12 +1265,23 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
     },
   }
 
-  async function openGreenwaveSection(policyUrl = 'https://greenwave.example.com/api/v1.0/policies') {
-    const settings = [
-      ...baseSettings().map((s) => {
-        if (s.key === 'greenwave_policy_url') return { ...s, value: policyUrl }
-        if (s.key === 'greenwave_subject_type') return { ...s, label: 'Subject type' }
-        return s
+  function makeGreenwaveSettings(
+    policyUrl = 'https://greenwave.example.com/api/v1.0/policies',
+    product = '',
+  ) {
+    return [
+      ...baseSettings().flatMap((s) => {
+        if (s.key === 'greenwave_policy_url') {
+          return [
+            { ...s, value: policyUrl },
+            mk('greenwave_product', EXPORTERS_CATEGORY, product, {
+              label: 'Greenwave product',
+              ...GREENWAVE_SECTION,
+            }),
+          ]
+        }
+        if (s.key === 'greenwave_subject_type') return [{ ...s, label: 'Subject type' }]
+        return [s]
       }),
       mk('greenwave_default_subject_identifier', EXPORTERS_CATEGORY, '', {
         label: 'Default subject identifier',
@@ -1285,9 +1296,17 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
         ...GREENWAVE_SECTION,
       }),
     ]
+  }
+
+  async function openGreenwaveSection(
+    policyUrl = 'https://greenwave.example.com/api/v1.0/policies',
+    product = '',
+    policyResponse: unknown = SAMPLE_POLICY_RESPONSE,
+  ) {
+    const settings = makeGreenwaveSettings(policyUrl, product)
     get.mockImplementation(async (url: string) => {
       if (url === '/api/admin/settings') return settings
-      return SAMPLE_POLICY_RESPONSE
+      return policyResponse
     })
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'Results exporters' }))
@@ -1295,18 +1314,24 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
     await waitForRow('greenwave_policy_url')
   }
 
-  it('fetches policies with project filter, previews matched counts and defaults, and applies them via PUT', async () => {
-    await openGreenwaveSection()
+  it('uses persisted greenwave_product, removes the redundant filter input, previews defaults, and applies them via PUT', async () => {
+    await openGreenwaveSection('https://greenwave.example.com/api/v1.0/policies', 'cnv')
 
-    expect(screen.getByText('Import defaults from Greenwave')).toBeInTheDocument()
-    const filterInput = screen.getByLabelText('Project or policy filter')
-    expect(filterInput).toHaveAttribute(
-      'placeholder',
-      'Project or policy filter (e.g. my-product, release)',
+    const importHeading = screen.getByText('Import defaults from Greenwave')
+    expect(importHeading).toBeInTheDocument()
+    const productRow = row('greenwave_product')!
+    const subjectTypeRow = row('greenwave_subject_type')!
+    expect(
+      productRow.compareDocumentPosition(importHeading) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(
+      importHeading.compareDocumentPosition(subjectTypeRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(screen.queryByLabelText('Project or policy filter')).toBeNull()
+    expect(screen.getByText(/Filtering policies by Greenwave product:/)).toHaveTextContent(
+      'Filtering policies by Greenwave product: cnv',
     )
-    fireEvent.change(filterInput, {
-      target: { value: 'cnv' },
-    })
+
     fireEvent.click(screen.getByRole('button', { name: 'Fetch defaults' }))
 
     await waitFor(() =>
@@ -1326,11 +1351,17 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
       ['greenwave_default_product_version', 'Default product version', 'cnv-{release}'],
     ] as const) {
       const term = screen.getByTitle(key)
+      const def = screen.getByTitle(value)
       expect(term.tagName).toBe('DT')
-      expect(term).toHaveTextContent(label)
+      expect(term.textContent).toBe(`${label}:`)
       expect(term).not.toHaveTextContent(key)
       expect(term).not.toHaveClass('font-mono')
-      expect(screen.getByTitle(value)).toHaveTextContent(value)
+      expect(def.tagName).toBe('DD')
+      expect(def).toHaveTextContent(value)
+      expect(term.parentElement).toBe(def.parentElement)
+      expect(term.parentElement?.className).toContain('flex')
+      expect(term.parentElement?.parentElement?.tagName).toBe('DL')
+      expect(term.parentElement?.parentElement?.className).toContain('space-y-1')
     }
 
     fireEvent.click(screen.getByRole('button', { name: 'Apply suggested defaults' }))
@@ -1346,13 +1377,50 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
     expect(await screen.findByText('Applied 3 suggested defaults.')).toBeInTheDocument()
   })
 
-  it('uses an unsaved draft greenwave_policy_url when fetching defaults', async () => {
-    await openGreenwaveSection('')
+  it('uses an unsaved draft edit in greenwave_product (including clearing it) when fetching defaults', async () => {
+    await openGreenwaveSection('https://greenwave.example.com/api/v1.0/policies', 'rhel')
+
+    // Edit greenwave_product without saving it yet
+    fireEvent.click(
+      within(row('greenwave_product')!).getByRole('button', { name: 'Edit GREENWAVE_PRODUCT' }),
+    )
+    const productInput = screen.getByLabelText('Edit GREENWAVE_PRODUCT')
+    fireEvent.change(productInput, { target: { value: 'cnv' } })
+
+    expect(screen.getByText(/Filtering policies by Greenwave product:/)).toHaveTextContent(
+      'Filtering policies by Greenwave product: cnv',
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch defaults' }))
+
+    await waitFor(() =>
+      expect(get).toHaveBeenCalledWith(
+        '/api/admin/greenwave/policies?query=cnv&policy_url=https%3A%2F%2Fgreenwave.example.com%2Fapi%2Fv1.0%2Fpolicies',
+      ),
+    )
+
+    // Clearing the draft passes an explicit empty query= so the backend does not fall back to persisted value
+    fireEvent.change(productInput, { target: { value: '' } })
+    expect(
+      screen.getByText(
+        'Tip: set Greenwave product above to scope defaults to a single product on multi-product Greenwave servers.',
+      ),
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch defaults' }))
+
+    await waitFor(() =>
+      expect(get).toHaveBeenCalledWith(
+        '/api/admin/greenwave/policies?query=&policy_url=https%3A%2F%2Fgreenwave.example.com%2Fapi%2Fv1.0%2Fpolicies',
+      ),
+    )
+  })
+
+  it('uses an unsaved draft greenwave_policy_url with persisted greenwave_product when fetching defaults', async () => {
+    await openGreenwaveSection('', 'cnv')
 
     const fetchButton = screen.getByRole('button', { name: 'Fetch defaults' })
     expect(fetchButton).toBeDisabled()
     expect(
-      screen.getByText('Set a Greenwave policy URL below to fetch suggested defaults.'),
+      screen.getByText('Set Greenwave policy URL above to fetch suggested defaults.'),
     ).toBeInTheDocument()
 
     // Start editing greenwave_policy_url without saving it yet
@@ -1364,9 +1432,9 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
     })
 
     expect(fetchButton).toBeEnabled()
-    fireEvent.change(screen.getByLabelText('Project or policy filter'), {
-      target: { value: 'cnv' },
-    })
+    expect(screen.getByText(/Filtering policies by Greenwave product:/)).toHaveTextContent(
+      'Filtering policies by Greenwave product: cnv',
+    )
     fireEvent.click(fetchButton)
 
     await waitFor(() =>
@@ -1377,16 +1445,118 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
     expect(await screen.findByText('Matched 2 policies · 3 testcases')).toBeInTheDocument()
   })
 
+  it('renders the multi-product tip when greenwave_product is empty and multiple policies yield only one default', async () => {
+    await openGreenwaveSection('https://greenwave.example.com/api/v1.0/policies', '', {
+      policy_url: 'https://greenwave.example.com/api/v1.0/policies',
+      query: '',
+      matched_policies: 15,
+      total_policies: 15,
+      subject_types: ['brew-build'],
+      product_version_patterns: ['cnv-*', 'rhel-*'],
+      testcases: ['cnv-qe.product-build.tier-2.storage', 'rhel-qe.tier-1.smoke'],
+      suggested_defaults: {
+        greenwave_subject_type: 'brew-build',
+        greenwave_default_subject_identifier: '',
+        greenwave_default_product_version: '',
+        greenwave_default_testcase: '',
+      },
+    })
+
+    expect(
+      screen.getByText(
+        'Tip: set Greenwave product above to scope defaults to a single product on multi-product Greenwave servers.',
+      ),
+    ).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch defaults' }))
+
+    await waitFor(() =>
+      expect(get).toHaveBeenCalledWith(
+        '/api/admin/greenwave/policies?query=&policy_url=https%3A%2F%2Fgreenwave.example.com%2Fapi%2Fv1.0%2Fpolicies',
+      ),
+    )
+    expect(await screen.findByText('Matched 15 policies · 2 testcases')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Multiple policies matched with no common prefix — set Greenwave product above to derive subject identifier and product version templates.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('shows a muted message when zero policies match and keeps the card visible when searching greenwave_product', async () => {
+    const settings = makeGreenwaveSettings(
+      'https://greenwave.example.com/api/v1.0/policies',
+      'nonexistent',
+    )
+    get.mockImplementation(async (url: string) => {
+      if (url === '/api/admin/settings') return settings
+      return {
+        policy_url: 'https://greenwave.example.com/api/v1.0/policies',
+        query: 'nonexistent',
+        matched_policies: 0,
+        total_policies: 15,
+        subject_types: [],
+        product_version_patterns: [],
+        testcases: [],
+        suggested_defaults: {
+          greenwave_subject_type: '',
+          greenwave_default_subject_identifier: '',
+          greenwave_default_product_version: '',
+          greenwave_default_testcase: '',
+        },
+      }
+    })
+    renderPage()
+    await waitForRow('public_base_url')
+    fireEvent.change(screen.getByLabelText('Search settings'), {
+      target: { value: 'greenwave_product' },
+    })
+    await waitForRow('greenwave_product')
+
+    expect(screen.getByText('Import defaults from Greenwave')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch defaults' }))
+
+    expect(await screen.findByText('Matched 0 policies · 0 testcases')).toBeInTheDocument()
+    expect(screen.getByText(/No Greenwave policies matched/)).toHaveTextContent(
+      'Check Greenwave product or policy URL above.',
+    )
+    expect(screen.queryByRole('button', { name: 'Apply suggested defaults' })).toBeNull()
+  })
+
+  it('anchors the import card after greenwave_policy_url when search hides greenwave_product, and hides it when neither matches', async () => {
+    const settings = makeGreenwaveSettings(
+      'https://greenwave.example.com/api/v1.0/policies',
+      'cnv',
+    )
+    get.mockImplementation(async (url: string) => {
+      if (url === '/api/admin/settings') return settings
+      return SAMPLE_POLICY_RESPONSE
+    })
+    renderPage()
+    await waitForRow('public_base_url')
+
+    const search = screen.getByLabelText('Search settings')
+    fireEvent.change(search, { target: { value: 'greenwave_policy_url' } })
+    await waitForRow('greenwave_policy_url')
+
+    expect(row('greenwave_product')).toBeNull()
+    const importHeading = screen.getByText('Import defaults from Greenwave')
+    expect(
+      row('greenwave_policy_url')!.compareDocumentPosition(importHeading) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+
+    fireEvent.change(search, { target: { value: 'greenwave_verify_ssl' } })
+    await waitForRow('greenwave_verify_ssl')
+    expect(screen.queryByText('Import defaults from Greenwave')).toBeNull()
+  })
+
   it('displays an error cleanly when fetching Greenwave policies fails', async () => {
-    await openGreenwaveSection()
+    await openGreenwaveSection('https://greenwave.example.com/api/v1.0/policies', 'cnv')
 
     get.mockImplementation(async (url: string) => {
       if (url === '/api/admin/settings') {
-        return baseSettings().map((s) =>
-          s.key === 'greenwave_policy_url'
-            ? { ...s, value: 'https://greenwave.example.com/api/v1.0/policies' }
-            : s,
-        )
+        return makeGreenwaveSettings('https://greenwave.example.com/api/v1.0/policies', 'cnv')
       }
       const err = new ApiError(502, 'Bad Gateway', null)
       err.status = 502
@@ -1394,9 +1564,6 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
       throw err
     })
 
-    fireEvent.change(screen.getByLabelText('Project or policy filter'), {
-      target: { value: 'cnv' },
-    })
     fireEvent.click(screen.getByRole('button', { name: 'Fetch defaults' }))
 
     const alert = await screen.findByRole('alert')

@@ -4911,13 +4911,19 @@ class TestRootCozClientGreenwavePolicies:
 
         client = _make_client(handler)
         default_data = client.get_greenwave_policies()
+        explicit_none_data = client.get_greenwave_policies(query=None)
+        empty_query_data = client.get_greenwave_policies(query="")
         filtered_data = client.get_greenwave_policies(
             query="hco-bundle", policy_url="https://gw.example.com"
         )
         assert default_data["matched_policies"] == 2
+        assert explicit_none_data["matched_policies"] == 2
+        assert empty_query_data["matched_policies"] == 2
         assert filtered_data["matched_policies"] == 2
         assert requests == [
             ("GET", "/api/admin/greenwave/policies", {}),
+            ("GET", "/api/admin/greenwave/policies", {}),
+            ("GET", "/api/admin/greenwave/policies", {"query": ""}),
             (
                 "GET",
                 "/api/admin/greenwave/policies",

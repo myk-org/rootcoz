@@ -992,6 +992,7 @@ class TestGreenwaveAuthMode:
         assert not hasattr(defaults, "greenwave_waivable_set")
         assert defaults.greenwave_subject_type == "product-build"
         assert defaults.greenwave_policy_url is None
+        assert defaults.greenwave_product == ""
 
     def test_greenwave_policy_url_validation(self) -> None:
         """GREENWAVE_POLICY_URL strips whitespace, accepts http(s), rejects unsafe URLs."""
@@ -1020,6 +1021,32 @@ class TestGreenwaveAuthMode:
         ):
             with pytest.raises(ValueError, match="GREENWAVE_POLICY_URL"):
                 Settings(_env_file=None, greenwave_policy_url=bad)
+
+    def test_greenwave_product_validation(self) -> None:
+        """GREENWAVE_PRODUCT strips whitespace, enforces <=256 chars, rejects controls."""
+        assert (
+            Settings(
+                _env_file=None, greenwave_product="  my-product  "
+            ).greenwave_product
+            == "my-product"
+        )
+        assert Settings(_env_file=None, greenwave_product="   ").greenwave_product == ""
+        assert (
+            Settings(
+                _env_file=None, greenwave_product="  " + "a" * 256 + "  "
+            ).greenwave_product
+            == "a" * 256
+        )
+        for bad in (
+            "my-product\n",
+            "my\rproduct",
+            "my\x00product",
+            "my\tproduct",
+            "my\u200bproduct",
+            "a" * 257,
+        ):
+            with pytest.raises(ValueError, match="GREENWAVE_PRODUCT"):
+                Settings(_env_file=None, greenwave_product=bad)
 
     @pytest.mark.parametrize("blank", ["", "   ", "\u200b", " \u200b\t "])
     def test_blank_subject_type_db_override_restores_default(

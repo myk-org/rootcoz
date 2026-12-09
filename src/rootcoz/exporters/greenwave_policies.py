@@ -27,6 +27,7 @@ from rootcoz import get_child_logger
 from rootcoz.config import (
     Settings,
     normalize_greenwave_subject_type,
+    validate_greenwave_product,
     validate_greenwave_url,
 )
 from rootcoz.exporters.base import ExporterPrerequisiteError
@@ -199,6 +200,14 @@ def _validate_policy_url(raw_url: str | None) -> str:
     return normalize_greenwave_policy_api_base(cleaned)
 
 
+def _normalize_product_filter(raw: str | None) -> str:
+    """Validate a Greenwave product filter or raise a prerequisite error."""
+    try:
+        return validate_greenwave_product(raw)
+    except ValueError as exc:
+        raise ExporterPrerequisiteError(str(exc)) from exc
+
+
 async def _fetch_policies(settings: Settings, api_base: str) -> list[dict[str, Any]]:
     """Fetch ``GET <api_base>/policies`` with bounded 10-minute in-memory TTL cache."""
     cache_key: _PolicyCacheKey = (
@@ -316,23 +325,29 @@ def _derive_product_version_prefix(patterns: Sequence[str]) -> str:
 async def inspect_greenwave_policies(
     settings: Settings,
     *,
-    query: str = "",
+    query: str | None = None,
     policy_url: str | None = None,
 ) -> dict[str, Any]:
     """Inspect Greenwave policies and synthesize suggested default templates.
 
+    When *query* is ``None``, defaults to ``settings.greenwave_product``.
+    An explicit string (including ``""``) overrides the configured product filter.
+
     Raises:
         ExporterPrerequisiteError: When *policy_url* (or
-            ``settings.greenwave_policy_url``) is missing or fails validation.
+            ``settings.greenwave_policy_url``) is missing or fails validation,
+            or when *query* (or ``settings.greenwave_product``) fails validation.
         GreenwavePolicyFetchError: When fetching ``GET /policies`` fails.
     """
     raw_url = policy_url if policy_url is not None else settings.greenwave_policy_url
     api_base = _validate_policy_url(raw_url)
+    raw_query = query if query is not None else settings.greenwave_product
+    effective_query = _normalize_product_filter(raw_query)
+
     policies = await _fetch_policies(settings, api_base)
 
-    cleaned_query = strip_gating_text(query or "").strip()
-    if cleaned_query:
-        q_lower = cleaned_query.lower()
+    if effective_query:
+        q_lower = effective_query.lower()
         matched = [p for p in policies if _policy_matches_query(p, q_lower)]
     else:
         matched = list(policies)
@@ -387,7 +402,7 @@ async def inspect_greenwave_policies(
 
     return {
         "policy_url": api_base,
-        "query": cleaned_query,
+        "query": effective_query,
         "matched_policies": len(matched),
         "total_policies": len(policies),
         "subject_types": sorted_subject_types,
@@ -808,6 +823,7 @@ async def suggest_greenwave_testcases(
         }
 
     api_base = _validate_policy_url(settings.greenwave_policy_url)
+    product_filter = _normalize_product_filter(settings.greenwave_product).lower()
     clean_subject_type = normalize_greenwave_subject_type(
         subject_type if subject_type is not None else settings.greenwave_subject_type
     )
@@ -824,6 +840,18 @@ async def suggest_greenwave_testcases(
         if isinstance(raw_st := p.get("subject_type"), str)
         and sanitize_gating_identifier(raw_st) == clean_subject_type
     ]
+    if product_filter:
+        before_count = len(subject_policies)
+        subject_policies = [
+            p for p in subject_policies if _policy_matches_query(p, product_filter)
+        ]
+        if before_count and not subject_policies:
+            logger.warning(
+                "Greenwave product filter %r matched 0 of %d %r policies",
+                product_filter,
+                before_count,
+                clean_subject_type,
+            )
 
     if clean_product_version:
         specific_matches: list[dict[str, Any]] = []

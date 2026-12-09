@@ -28,6 +28,7 @@ from rootcoz.url_utils import (
     has_whitespace_or_control,
     is_safe_navigation_url,
     mask_stored_url,
+    strip_nonprintable,
     validate_http_url,
 )
 from rootcoz.utils import normalize_identifier, strip_gating_text
@@ -193,6 +194,9 @@ def extract_greenwave_krb5_hostname(url: str) -> str:
 
 #: Maximum allowed length for ``GREENWAVE_TAG_PATTERN``.
 GREENWAVE_TAG_PATTERN_MAX_LENGTH = 256
+
+#: Maximum allowed length for ``GREENWAVE_PRODUCT``.
+GREENWAVE_PRODUCT_MAX_LENGTH = 256
 
 #: Cap on multiplicative backtracking paths (branches and bounded variable repeats).
 _GREENWAVE_MAX_CHOICE_BUDGET = 64
@@ -742,6 +746,31 @@ def validate_greenwave_tag_pattern(value: str) -> str:
                 f"greenwave_tag_pattern capture group '{group_name}' must match "
                 "^[a-z][a-z0-9_]*$"
             )
+    return cleaned
+
+
+def validate_greenwave_product(value: str | None) -> str:
+    """Validate and strip optional ``GREENWAVE_PRODUCT`` policy filter.
+
+    Empty or whitespace-only values normalize to ``""`` (unscoped). Rejects
+    non-string inputs, ASCII control / Unicode non-printable or invisible
+    characters (CR, LF, NUL, tabs, bidi/zero-width chars), and stripped values
+    longer than :data:`GREENWAVE_PRODUCT_MAX_LENGTH` characters.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise TypeError("GREENWAVE_PRODUCT must be a string")
+    if strip_nonprintable(value) != value or strip_gating_text(value) != value:
+        raise ValueError(
+            "GREENWAVE_PRODUCT must not contain control or invisible characters"
+        )
+    cleaned = value.strip()
+    if len(cleaned) > GREENWAVE_PRODUCT_MAX_LENGTH:
+        raise ValueError(
+            "GREENWAVE_PRODUCT must be at most "
+            f"{GREENWAVE_PRODUCT_MAX_LENGTH} characters"
+        )
     return cleaned
 
 
@@ -1880,6 +1909,12 @@ class Settings(BaseSettings):
             )
         return mode or None
 
+    @field_validator("greenwave_product")
+    @classmethod
+    def _validate_greenwave_product(cls, value: str) -> str:
+        """Validate optional product/policy filter for Greenwave discovery."""
+        return validate_greenwave_product(value)
+
     @field_validator("greenwave_tag_pattern")
     @classmethod
     def _validate_greenwave_tag_pattern(cls, value: str) -> str:
@@ -2275,6 +2310,13 @@ class Settings(BaseSettings):
             "Optional Greenwave API base URL for read-only policy and gating "
             "decision auto-discovery (e.g. https://greenwave.example.com "
             "or https://greenwave.example.com/api/v1.0)."
+        ),
+    )
+    greenwave_product: str = Field(
+        default="",
+        description=(
+            "Optional product or policy filter (e.g. my-product) used to scope "
+            "Greenwave policy discovery, default import, and per-job suggestions."
         ),
     )
     greenwave_api_token: SecretStr | None = Field(

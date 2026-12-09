@@ -5676,10 +5676,10 @@ def admin_server_providers_remove(
 
 @admin_greenwave_app.command("policies")
 def admin_greenwave_policies(
-    query: str = typer.Option(
-        "",
+    query: str | None = typer.Option(
+        None,
         "--query",
-        help="Case-insensitive substring filter across Greenwave policies.",
+        help='Case-insensitive substring filter across Greenwave policies. Defaults to configured GREENWAVE_PRODUCT when omitted; pass "" for unscoped.',
     ),
     policy_url: str | None = typer.Option(
         None,

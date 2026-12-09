@@ -42,7 +42,6 @@ from rootcoz.auth.sso.oidc import OIDCProvider
 from rootcoz.config import (
     DEFAULT_USER_ROLES,
     GREENWAVE_AUTH_MODES,
-    GREENWAVE_DISCOVERY_HINT,
     JIRA_AUTH_MODES,
     Settings,
     atlassian_cloud_id_error,
@@ -65,6 +64,7 @@ from rootcoz.config import (
     safe_parse_repo_ref,
     update_db_settings_cache,
     validate_greenwave_krb5_component,
+    validate_greenwave_product,
     validate_greenwave_url,
 )
 from rootcoz.encryption import (
@@ -718,14 +718,8 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         pre_validate_model=True,
                     ),
                     SettingSpec("greenwave_url"),
-                    SettingSpec(
-                        "greenwave_policy_url",
-                        hint=(
-                            "Optional Greenwave API base URL for read-only "
-                            "policy and gating decision auto-discovery "
-                            "(e.g. https://greenwave.example.com)."
-                        ),
-                    ),
+                    SettingSpec("greenwave_policy_url"),
+                    SettingSpec("greenwave_product"),
                     SettingSpec(
                         "greenwave_api_token",
                         sensitive=True,
@@ -790,83 +784,12 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     SettingSpec(
                         "greenwave_subject_type",
                         empty_override_forbidden=True,
-                        hint=(
-                            "WaiverDB subject type for the gated artifact. "
-                            f"{GREENWAVE_DISCOVERY_HINT}"
-                        ),
                     ),
-                    SettingSpec(
-                        "greenwave_tag_pattern",
-                        hint=(
-                            "Optional regex matched against job tags (first match wins) "
-                            "to expose {tag} and named capture groups (e.g. (?P<release>...)) "
-                            "to GREENWAVE_DEFAULT_* templates. When unset, a built-in "
-                            "build-tag pattern extracts {tag} and {ver} automatically."
-                        ),
-                    ),
-                    SettingSpec(
-                        "greenwave_default_subject_identifier",
-                        hint=(
-                            "Template for default subject_identifier. "
-                            "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}, {tag}, {ver} (from built-in "
-                            "build-tag extraction when GREENWAVE_TAG_PATTERN "
-                            "is unset, or from a custom GREENWAVE_TAG_PATTERN "
-                            "match), plus named groups from "
-                            "GREENWAVE_TAG_PATTERN. Configured templates fail "
-                            "closed (HTTP 422) on unresolved placeholders; only "
-                            "when unset falls back to matched tag, then "
-                            "<job_name>-<build_number> or <job_name>. "
-                            f"{GREENWAVE_DISCOVERY_HINT}"
-                        ),
-                    ),
-                    SettingSpec(
-                        "greenwave_default_testcase",
-                        hint=(
-                            "Template for default testcase. Placeholders: "
-                            "{job_name}, {build_number}, {team}, {tier}, "
-                            "{version}, {tag}, {ver} (from built-in build-tag "
-                            "extraction when GREENWAVE_TAG_PATTERN is unset, "
-                            "or from a custom GREENWAVE_TAG_PATTERN match), "
-                            "plus named groups from GREENWAVE_TAG_PATTERN. "
-                            "Configured templates fail closed (HTTP 422) on "
-                            "unresolved placeholders; only when unset falls "
-                            "back to scoped job_name. "
-                            f"{GREENWAVE_DISCOVERY_HINT}"
-                        ),
-                    ),
-                    SettingSpec(
-                        "greenwave_default_product_version",
-                        hint=(
-                            "Template for default product_version. "
-                            "Placeholders: {job_name}, {build_number}, {team}, "
-                            "{tier}, {version}, {tag}, {ver} (from built-in "
-                            "build-tag extraction when GREENWAVE_TAG_PATTERN "
-                            "is unset, or from a custom GREENWAVE_TAG_PATTERN "
-                            "match), plus named groups from "
-                            "GREENWAVE_TAG_PATTERN. Configured templates fail "
-                            "closed (HTTP 422) on unresolved placeholders; only "
-                            "when unset falls back to job_metadata.version "
-                            "(HTTP 422 if unavailable). "
-                            f"{GREENWAVE_DISCOVERY_HINT}"
-                        ),
-                    ),
-                    SettingSpec(
-                        "greenwave_default_waiver_comment",
-                        hint=(
-                            "Optional template for extra note appended on a "
-                            "new line below the 3-line base RootCoz WaiverDB "
-                            "comment when waiver_comment is omitted. Supports "
-                            "multi-line text (\\n preserved). Placeholders: "
-                            "{job_name}, {build_number}, {team}, {tier}, "
-                            "{version}, {tag}, {ver} (from built-in build-tag "
-                            "extraction when GREENWAVE_TAG_PATTERN is unset, "
-                            "or from a custom GREENWAVE_TAG_PATTERN match), "
-                            "plus named groups from GREENWAVE_TAG_PATTERN. "
-                            "Leave empty (or pass explicit blank on push) to "
-                            "send only the base comment."
-                        ),
-                    ),
+                    SettingSpec("greenwave_tag_pattern"),
+                    SettingSpec("greenwave_default_subject_identifier"),
+                    SettingSpec("greenwave_default_testcase"),
+                    SettingSpec("greenwave_default_product_version"),
+                    SettingSpec("greenwave_default_waiver_comment"),
                     SettingSpec("greenwave_verify_ssl"),
                     # Trust configuration for every mode, so it sits next to
                     # greenwave_verify_ssl instead of inside the mtls block.
@@ -2247,6 +2170,14 @@ async def validate_settings_updates(
                     "127.0.0.1, 0.0.0.0, or leave it empty"
                 )
             settings_updates[key] = host
+        if key == "greenwave_product":
+            try:
+                cleaned_product = validate_greenwave_product(value)
+            except (TypeError, ValueError) as exc:
+                errors.append(str(exc))
+                continue
+            settings_updates[key] = cleaned_product
+            value = cleaned_product
         if key == "greenwave_subject_type":
             normalized_subject_type = normalize_identifier(str(value)) or ""
             settings_updates[key] = normalized_subject_type

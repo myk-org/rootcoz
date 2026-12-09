@@ -1559,7 +1559,8 @@ class RootCozClient:
 
     def get_greenwave_policies(
         self,
-        query: str = "",
+        *,
+        query: str | None = None,
         policy_url: str | None = None,
     ) -> dict[str, Any]:
         """Inspect Greenwave gating policies and suggested defaults (admin).
@@ -1567,12 +1568,15 @@ class RootCozClient:
         GET /api/admin/greenwave/policies
         """
         params: dict[str, Any] = {}
-        if query:
+        if query is not None:
             params["query"] = query
         if policy_url is not None:
             params["policy_url"] = policy_url
         return self._request(
-            "GET", "/api/admin/greenwave/policies", params=params or None
+            "GET",
+            "/api/admin/greenwave/policies",
+            params=params or None,
+            preserve_empty_params=True,
         )
 
     def get_full_result(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 
 from rootcoz import settings_registry, storage
 from rootcoz.config import (
+    GREENWAVE_PRODUCT_MAX_LENGTH,
     Settings,
     clear_db_settings_cache,
     clear_settings_cache,
@@ -28,7 +30,7 @@ from rootcoz.exporters.greenwave_policies import (
     normalize_greenwave_policy_api_base,
     suggest_greenwave_testcases,
 )
-from tests.conftest import admin_login, make_app_client
+from tests.conftest import admin_login, capture_main_logs, make_app_client
 
 POLICY_BASE = "https://greenwave.example.com"
 POLICY_API = f"{POLICY_BASE}/api/v1.0"
@@ -447,6 +449,83 @@ class TestInspectGreenwavePolicies:
         assert res["total_policies"] == 3
 
     @pytest.mark.asyncio
+    async def test_greenwave_product_default_and_explicit_query_overrides(self):
+        policies = [
+            {
+                "id": "alpha-v1-gating",
+                "decision_context": "alpha_release",
+                "subject_type": "product-build",
+                "product_versions": ["alpha-bundle-v1.0.*"],
+                "rules": [{"test_case_name": "alpha.tier-1.smoke"}],
+            },
+            {
+                "id": "beta-v2-gating",
+                "decision_context": "beta_release",
+                "subject_type": "product-build",
+                "product_versions": ["beta-bundle-v2.0.*"],
+                "rules": [{"test_case_name": "beta.tier-1.smoke"}],
+            },
+        ]
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"policies": policies})
+
+        settings = _make_settings(
+            greenwave_policy_url=POLICY_BASE,
+            greenwave_product="alpha-bundle",
+        )
+        with _mock_async_http(handler):
+            default_res = await inspect_greenwave_policies(settings)
+            unfiltered_res = await inspect_greenwave_policies(settings, query="")
+            override_res = await inspect_greenwave_policies(settings, query="beta")
+
+        assert default_res["query"] == "alpha-bundle"
+        assert default_res["matched_policies"] == 1
+        assert default_res["total_policies"] == 2
+        assert default_res["testcases"] == ["alpha.tier-1.smoke"]
+
+        assert unfiltered_res["query"] == ""
+        assert unfiltered_res["matched_policies"] == 2
+        assert unfiltered_res["total_policies"] == 2
+        assert unfiltered_res["testcases"] == [
+            "alpha.tier-1.smoke",
+            "beta.tier-1.smoke",
+        ]
+
+        assert override_res["query"] == "beta"
+        assert override_res["matched_policies"] == 1
+        assert override_res["total_policies"] == 2
+        assert override_res["testcases"] == ["beta.tier-1.smoke"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_query",
+        [
+            "alpha\x00beta",
+            "alpha\u2028beta",
+            "alpha\nbeta",
+            "a" * (GREENWAVE_PRODUCT_MAX_LENGTH + 1),
+        ],
+    )
+    async def test_invalid_explicit_query_raises_prerequisite_error(
+        self, bad_query: str
+    ):
+        fetch_calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return httpx.Response(200, json={"policies": SAMPLE_POLICIES})
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with (
+            _mock_async_http(handler),
+            pytest.raises(ExporterPrerequisiteError),
+        ):
+            await inspect_greenwave_policies(settings, query=bad_query)
+        assert fetch_calls == 0
+
+    @pytest.mark.asyncio
     async def test_zero_match_query_clears_all_suggested_defaults(self):
         def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"policies": SAMPLE_POLICIES})
@@ -697,6 +776,141 @@ class TestSuggestGreenwaveTestcases:
         assert fallback["candidates"][0]["policy_id"] == "wildcard-pb"
         assert fallback["recommended_testcase"] == ""
         assert fallback["recommendation_reason"] == "ambiguous"
+
+    @pytest.mark.asyncio
+    async def test_greenwave_product_scopes_subject_policies_and_decision_probes(self):
+        policies = [
+            {
+                "id": "alpha-specific",
+                "decision_context": "ctx_alpha_specific",
+                "subject_type": "product-build",
+                "product_versions": ["alpha-bundle-v1.0.*"],
+                "rules": [{"test_case_name": "alpha.tier-1.smoke"}],
+            },
+            {
+                "id": "alpha-wildcard",
+                "decision_context": "ctx_alpha_wildcard",
+                "subject_type": "product-build",
+                "product_versions": ["*"],
+                "rules": [{"test_case_name": "alpha.tier-2.regression"}],
+            },
+            {
+                "id": "beta-specific",
+                "decision_context": "ctx_beta_specific",
+                "subject_type": "product-build",
+                "product_versions": ["beta-bundle-v2.0.*"],
+                "rules": [{"test_case_name": "beta.tier-1.smoke"}],
+            },
+            {
+                "id": "beta-wildcard",
+                "decision_context": "ctx_beta_wildcard",
+                "subject_type": "product-build",
+                "product_versions": ["*"],
+                "rules": [{"test_case_name": "beta.tier-2.regression"}],
+            },
+        ]
+        probed_contexts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            if request.url.path.endswith("/decision"):
+                payload = json.loads(request.content.decode())
+                ctx = payload["decision_context"]
+                probed_contexts.append(ctx)
+                unsatisfied = (
+                    [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "alpha.tier-1.smoke",
+                        }
+                    ]
+                    if ctx == "ctx_alpha_specific"
+                    else []
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "policies_satisfied": not unsatisfied,
+                        "unsatisfied_requirements": unsatisfied,
+                        "satisfied_requirements": [],
+                    },
+                )
+            raise AssertionError(f"Unexpected path: {request.url.path}")
+
+        settings = _make_settings(
+            greenwave_policy_url=POLICY_BASE,
+            greenwave_product="alpha",
+        )
+        with _mock_async_http(handler):
+            # Specific match on alpha-bundle-v1.0.5: only ctx_alpha_specific probed
+            specific = await suggest_greenwave_testcases(
+                settings,
+                job_name="alpha-smoke",
+                subject_type="product-build",
+                product_version="alpha-bundle-v1.0.5",
+                subject_identifier="alpha-bundle-v1.0.5-1",
+            )
+            # Even with beta's product_version, beta policies are excluded before
+            # product_versions matching, so only alpha-wildcard is matched/probed.
+            beta_pv_res = await suggest_greenwave_testcases(
+                settings,
+                job_name="beta-smoke",
+                subject_type="product-build",
+                product_version="beta-bundle-v2.0.1",
+                subject_identifier="beta-bundle-v2.0.1-1",
+            )
+
+        assert probed_contexts == ["ctx_alpha_specific", "ctx_alpha_wildcard"]
+        assert "ctx_beta_specific" not in probed_contexts
+        assert "ctx_beta_wildcard" not in probed_contexts
+        assert [c["testcase"] for c in specific["candidates"]] == ["alpha.tier-1.smoke"]
+        assert [c["testcase"] for c in beta_pv_res["candidates"]] == [
+            "alpha.tier-2.regression"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_greenwave_product_zero_match_emits_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"policies": SAMPLE_POLICIES})
+
+        settings = _make_settings(
+            greenwave_policy_url=POLICY_BASE,
+            greenwave_product="typo-product",
+        )
+        with (
+            capture_main_logs(caplog, logging.WARNING, gw_policies.logger.name),
+            _mock_async_http(handler),
+        ):
+            res = await suggest_greenwave_testcases(
+                settings,
+                job_name="some-job",
+                subject_type="product-build",
+            )
+
+        assert res["candidates"] == []
+        warnings = [
+            rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING
+        ]
+        assert warnings == [
+            "Greenwave product filter 'typo-product' matched 0 of 2 'product-build' policies"
+        ]
+
+        # When no policies existed for the subject_type before filtering, no warning is emitted.
+        caplog.clear()
+        with (
+            capture_main_logs(caplog, logging.WARNING, gw_policies.logger.name),
+            _mock_async_http(handler),
+        ):
+            empty_st = await suggest_greenwave_testcases(
+                settings,
+                job_name="some-job",
+                subject_type="no-such-subject-type",
+            )
+        assert empty_st["candidates"] == []
+        assert not [rec for rec in caplog.records if rec.levelno == logging.WARNING]
 
     @pytest.mark.asyncio
     async def test_parallel_decision_ranking_and_token_tier_tiebreakers(self):
@@ -2380,6 +2594,84 @@ class TestGreenwavePolicyApiEndpoints:
             assert (
                 "/etc/pki/private/nonexistent-ca.pem" not in tls_resp.json()["detail"]
             )
+
+    def test_admin_policies_endpoint_uses_greenwave_product_and_allows_empty_query_override(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "gw_admin_product_filter.db"
+        env = {
+            "GREENWAVE_POLICY_URL": POLICY_BASE,
+            "GREENWAVE_PRODUCT": "hco-bundle",
+        }
+
+        def ok_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"policies": SAMPLE_POLICIES})
+
+        for client in make_app_client(db_path, env):
+            admin_login(client)
+            with _mock_async_http(ok_handler):
+                # Omitting ?query= uses settings.greenwave_product
+                default_resp = client.get("/api/admin/greenwave/policies")
+                # Explicit ?query= (empty) overrides to unfiltered
+                empty_resp = client.get("/api/admin/greenwave/policies?query=")
+                # Explicit ?query=fedora overrides to "fedora"
+                other_resp = client.get(
+                    "/api/admin/greenwave/policies", params={"query": "fedora"}
+                )
+                # Over-length query rejected by FastAPI max_length=256
+                too_long_resp = client.get(
+                    "/api/admin/greenwave/policies", params={"query": "a" * 257}
+                )
+
+            assert default_resp.status_code == 200
+            default_data = default_resp.json()
+            assert default_data["query"] == "hco-bundle"
+            assert default_data["matched_policies"] == 2
+            assert default_data["total_policies"] == 3
+
+            assert empty_resp.status_code == 200
+            empty_data = empty_resp.json()
+            assert empty_data["query"] == ""
+            assert empty_data["matched_policies"] == 3
+            assert empty_data["total_policies"] == 3
+
+            assert other_resp.status_code == 200
+            other_data = other_resp.json()
+            assert other_data["query"] == "fedora"
+            assert other_data["matched_policies"] == 1
+            assert other_data["total_policies"] == 3
+
+            assert too_long_resp.status_code == 422
+
+    @pytest.mark.parametrize(
+        "bad_query",
+        [
+            "alpha\x00beta",
+            "alpha\u2028beta",
+            "alpha\nbeta",
+            "a" * (GREENWAVE_PRODUCT_MAX_LENGTH + 1),
+        ],
+    )
+    def test_admin_policies_endpoint_rejects_invalid_query_with_422(
+        self, tmp_path: Path, bad_query: str
+    ):
+        db_path = tmp_path / "gw_admin_bad_query.db"
+        env = {"GREENWAVE_POLICY_URL": POLICY_BASE}
+        fetch_calls = 0
+
+        def ok_handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return httpx.Response(200, json={"policies": SAMPLE_POLICIES})
+
+        for client in make_app_client(db_path, env):
+            admin_login(client)
+            with _mock_async_http(ok_handler):
+                resp = client.get(
+                    "/api/admin/greenwave/policies", params={"query": bad_query}
+                )
+            assert resp.status_code == 422
+        assert fetch_calls == 0
 
     def test_results_greenwave_suggestions_auth_child_scope_fail_soft_and_ignores_caller_url(
         self, tmp_path: Path

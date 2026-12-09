@@ -132,22 +132,36 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     assert "value_traps" not in by_key["jenkins_timeout"]
 
     assert "greenwave_waivable_classifications" not in by_key
-    assert by_key["greenwave_policy_url"]["section"] == "greenwave"
-    assert by_key["greenwave_policy_url"]["sensitive"] is False
-    assert by_key["greenwave_policy_url"]["restart_required"] is False
-    assert "policy" in by_key["greenwave_policy_url"]["hint"].lower()
+    greenwave_tooltip_only_keys = (
+        "greenwave_policy_url",
+        "greenwave_product",
+        "greenwave_subject_type",
+        "greenwave_tag_pattern",
+        "greenwave_default_subject_identifier",
+        "greenwave_default_testcase",
+        "greenwave_default_product_version",
+        "greenwave_default_waiver_comment",
+    )
+    for key in greenwave_tooltip_only_keys:
+        assert by_key[key]["section"] == "greenwave"
+        assert by_key[key]["sensitive"] is False
+        assert by_key[key]["restart_required"] is False
+        assert by_key[key].get("hint") is None
 
-    assert by_key["greenwave_tag_pattern"]["section"] == "greenwave"
-    assert by_key["greenwave_tag_pattern"]["sensitive"] is False
-    assert by_key["greenwave_tag_pattern"]["restart_required"] is False
-    tag_pattern_hint = by_key["greenwave_tag_pattern"]["hint"]
-    assert "{tag}" in tag_pattern_hint
-    assert "{ver}" in tag_pattern_hint
-    assert "built-in build-tag" in tag_pattern_hint
+    assert "policy" in by_key["greenwave_policy_url"]["description"].lower()
 
-    subject_type_hint = by_key["greenwave_subject_type"]["hint"]
-    assert "/api/v1.0/policies" in subject_type_hint
-    assert "/api/v1.0/permissions" in subject_type_hint
+    product_description = by_key["greenwave_product"]["description"].lower()
+    assert "product" in product_description
+    assert "default import" in product_description
+
+    tag_pattern_description = by_key["greenwave_tag_pattern"]["description"]
+    assert "{tag}" in tag_pattern_description
+    assert "{ver}" in tag_pattern_description
+    assert "built-in build-tag" in tag_pattern_description
+
+    subject_type_description = by_key["greenwave_subject_type"]["description"]
+    assert "/api/v1.0/policies" in subject_type_description
+    assert "/api/v1.0/permissions" in subject_type_description
 
     for key in (
         "greenwave_default_subject_identifier",
@@ -155,10 +169,7 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
         "greenwave_default_product_version",
         "greenwave_default_waiver_comment",
     ):
-        assert by_key[key]["section"] == "greenwave"
-        assert by_key[key]["sensitive"] is False
-        assert by_key[key]["restart_required"] is False
-        hint = by_key[key]["hint"]
+        description = by_key[key]["description"]
         for var in (
             "{job_name}",
             "{build_number}",
@@ -168,17 +179,19 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
             "{tag}",
             "{ver}",
         ):
-            assert var in hint
-        assert "built-in build-tag extraction" in hint
+            assert var in description
+        assert "built-in build-tag extraction" in description
         if key == "greenwave_default_waiver_comment":
-            assert "new line below the 3-line base RootCoz WaiverDB comment" in hint
-            assert "multi-line" in hint
-            assert "\\n preserved" in hint
+            assert (
+                "new line below the 3-line base RootCoz WaiverDB comment" in description
+            )
+            assert "multi-line" in description
+            assert "\\n preserved" in description
         else:
-            assert "fail closed" in hint
-            assert "only when unset" in hint
-            assert "/api/v1.0/policies" in hint
-            assert "/api/v1.0/permissions" in hint
+            assert "fail closed" in description
+            assert "only when unset" in description.lower()
+            assert "/api/v1.0/policies" in description
+            assert "/api/v1.0/permissions" in description
 
 
 # ---------------------------------------------------------------------------
@@ -1000,3 +1013,38 @@ async def test_validate_settings_updates_validates_greenwave_policy_url(
         )
         assert errs
         assert all("GREENWAVE_POLICY_URL" in e for e in errs)
+
+
+@pytest.mark.asyncio
+async def test_validate_settings_updates_validates_greenwave_product(
+    registry_db,
+) -> None:
+    """GREENWAVE_PRODUCT strips whitespace, allows <=256 chars, rejects control/non-str."""
+    hooks, _ = _recording_hooks()
+
+    updates: dict[str, object] = {"greenwave_product": "  my-product  "}
+    assert await settings_registry.validate_settings_updates(updates, hooks=hooks) == []
+    assert updates["greenwave_product"] == "my-product"
+
+    for valid in ("", "   ", "my-product", "product with spaces", "a" * 256):
+        assert (
+            await settings_registry.validate_settings_updates(
+                {"greenwave_product": valid}, hooks=hooks
+            )
+            == []
+        )
+
+    for bad in (
+        "my-product\n",
+        "my\rproduct",
+        "my\x00product",
+        "my\tproduct",
+        "my\u200bproduct",
+        "a" * 257,
+        123,
+    ):
+        errs = await settings_registry.validate_settings_updates(
+            {"greenwave_product": bad}, hooks=hooks
+        )
+        assert len(errs) == 1
+        assert "GREENWAVE_PRODUCT" in errs[0]

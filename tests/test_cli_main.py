@@ -12074,6 +12074,35 @@ class TestGreenwavePolicyCommands:
         assert res_json.exit_code == 0, res_json.output
         assert json.loads(res_json.output) == payload
         mock_client.get_greenwave_policies.assert_called_once_with(
+            query=None, policy_url=None
+        )
+
+    def test_admin_greenwave_policies_query_omitted_vs_explicit_empty(
+        self, mock_client
+    ):
+        mock_client.get_greenwave_policies.return_value = {
+            "policy_url": "https://greenwave.example.com/api/v1.0",
+            "query": "",
+            "matched_policies": 3,
+            "total_policies": 3,
+            "subject_types": [],
+            "product_version_patterns": [],
+            "testcases": [],
+            "suggested_defaults": {},
+        }
+
+        res_omitted = runner.invoke(app, ["admin", "greenwave", "policies"])
+        assert res_omitted.exit_code == 0, res_omitted.output
+        mock_client.get_greenwave_policies.assert_called_once_with(
+            query=None, policy_url=None
+        )
+
+        mock_client.get_greenwave_policies.reset_mock()
+        res_empty = runner.invoke(
+            app, ["admin", "greenwave", "policies", "--query", ""]
+        )
+        assert res_empty.exit_code == 0, res_empty.output
+        mock_client.get_greenwave_policies.assert_called_once_with(
             query="", policy_url=None
         )
 
