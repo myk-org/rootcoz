@@ -4395,9 +4395,24 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(prowToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('prow_url')).toBe(false)
     expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
+
+    // Collapsing Jenkins while a save PUT is still in flight keeps Test connection disabled until save finishes
+    const jenkinsToggle2 = within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })
+    fireEvent.click(jenkinsToggle2)
+    fireEvent.click(within(section('jenkins')!).getByRole('button', { name: 'Edit JENKINS_USER' }))
+    let resolvePut!: () => void
+    put.mockImplementationOnce(() => new Promise<void>((r) => { resolvePut = r }) as never)
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(jenkinsToggle2)
+    expect(jenkinsToggle2).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeDisabled()
+    await act(async () => { resolvePut() })
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled(),
+    )
   })
 
-  it('auto-expands matching collapsible CI Sources sections when searching by section_label, allows collapsing during search without leaking post-search state', async () => {
+  it('auto-expands matching collapsible CI Sources sections when searching by section_label, allows collapsing during search without leaking post-search state, and cancels filtered-out edits on collapse', async () => {
     get.mockResolvedValue([
       mk('wait_for_completion', 'CI Sources', 'true', {
         type: 'boolean',
@@ -4405,6 +4420,13 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
         description: 'Wait until the build finishes.',
         section: 'jenkins',
         section_label: 'Jenkins',
+        section_collapsible: true,
+      }),
+      mk('prow_url', 'CI Sources', 'https://prow.example.com', {
+        label: 'Prow Deck URL',
+        description: 'Deck endpoint.',
+        section: 'prow',
+        section_label: 'Prow',
         section_collapsible: true,
       }),
       mk('gcs_bucket', 'CI Sources', 'test-bucket', {
@@ -4427,22 +4449,32 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(shown('wait_for_completion')).toBe(true)
     expect(shown('gcs_bucket')).toBe(false)
 
-    // Clicking an auto-opened section during search collapses it and must not leave it open after search clears
+    // Clicking an auto-opened section during search collapses it without leaking into post-search state
     const jenkinsSearchToggle = within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })
     expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'true')
     fireEvent.click(jenkinsSearchToggle)
     expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('wait_for_completion')).toBe(false)
 
-    fireEvent.change(search, { target: { value: 'prow' } })
-    await waitFor(() => expect(shown('gcs_bucket')).toBe(true))
-    expect(shown('wait_for_completion')).toBe(false)
-
-    // Clearing search returns Jenkins to its collapsed default (not flipped open by the search-time click)
+    // Clearing search returns Jenkins to its collapsed default (never flipped open by search)
     fireEvent.change(search, { target: { value: '' } })
     await waitForSection('jenkins')
     expect(within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })).toHaveAttribute('aria-expanded', 'false')
     expect(shown('wait_for_completion')).toBe(false)
+
+    // Editing a Prow field, filtering it out via search, and collapsing Prow still cancels it and re-enables Test connection
+    await expandSection('prow', 'Prow')
+    fireEvent.click(within(section('prow')!).getByRole('button', { name: 'Edit PROW_URL' }))
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
+
+    fireEvent.change(search, { target: { value: 'gcs_bucket' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+    expect(shown('gcs_bucket')).toBe(true)
+    expect(shown('prow_url')).toBe(false)
+
+    fireEvent.click(within(section('prow')!).getByRole('button', { name: /^Prow\b/i }))
+    expect(shown('gcs_bucket')).toBe(false)
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
   })
 
   it.each([

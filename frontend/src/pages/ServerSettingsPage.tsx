@@ -2236,8 +2236,8 @@ export function ServerSettingsPage() {
                     aria-expanded={isOpen}
                     className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-surface-hover"
                     onClick={() => {
-                      if (isOpen && editedSetting?.category === category && editedSetting?.section === id) {
-                        dispatch({ type: 'CANCEL_EDIT', keys: rows.map((r) => r.key) })
+                      if (isOpen && !state.saving && editedSetting?.category === category && editedSetting?.section === id) {
+                        dispatch({ type: 'CANCEL_EDIT' })
                       }
                       if (isSearching) {
                         setSearchCollapseState((prev) => {
