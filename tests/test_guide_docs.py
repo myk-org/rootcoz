@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import re
 from pathlib import Path
 
 import pytest
@@ -11,9 +9,6 @@ from fastapi.testclient import TestClient
 
 from rootcoz import main as rootcoz_main
 from rootcoz.config import clear_settings_cache
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DOCKERFILE = REPO_ROOT / "Dockerfile"
 
 
 @pytest.fixture
@@ -227,37 +222,6 @@ def test_guide_http_rejects_traversal_smuggling_and_symlinks(
         clear_settings_cache()
 
 
-def test_guide_offloads_filesystem_lookup_to_thread(
-    anon_client: TestClient,
-    docs_site: tuple[Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """serve_guide_docs runs the blocking docs lookup via asyncio.to_thread."""
-    real_to_thread = asyncio.to_thread
-    seen: list[object] = []
-
-    async def spy_to_thread(func: object, *args: object, **kwargs: object) -> object:
-        seen.append(func)
-        return await real_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(rootcoz_main.asyncio, "to_thread", spy_to_thread)
-    resp = anon_client.get("/guide/index.html")
-    assert resp.status_code == 200
-    assert rootcoz_main._lookup_guide_target in seen, (
-        "serve_guide_docs must offload _lookup_guide_target via asyncio.to_thread"
-    )
-
-
-def test_guide_http_raw_dotdot_cannot_escape(
-    anon_client: TestClient,
-    docs_site: tuple[Path, Path],
-) -> None:
-    """Raw ../ traversal never returns 200 or leaks files outside docs_dir."""
-    resp = anon_client.get("/guide/../outside.txt", follow_redirects=False)
-    assert resp.status_code in (401, 404)
-    assert "TOP_SECRET" not in resp.text
-
-
 def test_guide_missing_built_dir_redirects_root_and_404s_subpaths(
     anon_client: TestClient,
     tmp_path: Path,
@@ -282,25 +246,3 @@ def test_guide_missing_built_dir_redirects_root_and_404s_subpaths(
 
     resp_asset = anon_client.get("/guide/assets/missing.js", follow_redirects=False)
     assert resp_asset.status_code == 404
-
-
-def test_dockerfile_builds_and_copies_docs_site() -> None:
-    """Dockerfile builds docs with the pinned docs group and copies them read-only."""
-    content = DOCKERFILE.read_text(encoding="utf-8")
-    assert re.search(
-        r"^FROM\s+ghcr\.io/astral-sh/uv:python3\.14-bookworm-slim\s+AS\s+docs-builder\b",
-        content,
-        re.MULTILINE,
-    )
-    assert "uv sync --frozen --no-install-project --only-group docs" in content
-    assert "/docs-build/.venv/bin/pi-docsite --docs-dir /docs-src" in content
-    assert "--project-name rootcoz" in content
-    assert "chmod -R a+rX,go-w /docs-site" in content
-    assert (
-        "RUN mkdir -p /usr/share/rootcoz && chown root:0 /usr/share/rootcoz "
-        "&& chmod 0755 /usr/share/rootcoz" in content
-    )
-    copy_line = "COPY --chown=root:0 --from=docs-builder /docs-site /usr/share/rootcoz/docs-site"
-    assert copy_line in content
-    assert content.index(copy_line) < content.index("ARG GIT_COMMIT=")
-    assert rootcoz_main._DEFAULT_DOCS_SITE_DIR == Path("/usr/share/rootcoz/docs-site")

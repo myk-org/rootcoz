@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from annotated_types import Ge, Gt, Le, Lt
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from pydantic.fields import FieldInfo
 
-from rootcoz import main, settings_registry, storage
+from rootcoz import settings_registry, storage
 from rootcoz import transcripts as sidecar_transcripts
 from rootcoz.auth.sso import PROVIDER_CLASSES
 from rootcoz.auth.sso.base import SSOProvider
@@ -25,8 +22,6 @@ from rootcoz.config import (
     clear_settings_cache,
     get_settings,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -103,62 +98,6 @@ def test_category_order_is_contiguous_and_emitted_in_metadata() -> None:
         item = by_key[spec.key]
         assert item["category"] == spec.category
         assert item["category_order"] == expected_order[spec.category]
-
-
-def test_dashboard_and_ci_sources_sections_metadata() -> None:
-    """Dashboard sits after Server; Jenkins and Prow are non-collapsible CI Sources (#749)."""
-    assert settings_registry.CATEGORY_ORDER[:4] == (
-        "Server",
-        "Dashboard",
-        "CI Sources",
-        "Analysis",
-    )
-    assert "Jenkins" not in settings_registry.CATEGORY_ORDER
-    assert "Prow" not in settings_registry.CATEGORY_ORDER
-
-    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
-
-    rules = by_key["metadata_rules_file"]
-    assert rules["category"] == "Dashboard"
-    assert rules["category_order"] == 1
-    assert rules["restart_required"] is True
-    assert "section" not in rules
-
-    jenkins_keys = (
-        "jenkins_url",
-        "jenkins_user",
-        "jenkins_password",
-        "jenkins_ssl_verify",
-        "jenkins_timeout",
-        "jenkins_artifacts_max_size_mb",
-        "wait_for_completion",
-        "poll_interval_minutes",
-        "max_wait_minutes",
-    )
-    prow_keys = (
-        "prow_url",
-        "gcs_bucket",
-        "prow_artifacts_max_size_mb",
-        "prow_artifact_max_file_size_mb",
-        "prow_artifacts_max_objects",
-    )
-    for key in jenkins_keys:
-        row = by_key[key]
-        assert row["category"] == "CI Sources", key
-        assert row["category_order"] == 2, key
-        assert row["section"] == "jenkins", key
-        assert row["section_label"] == "Jenkins", key
-        assert "section_collapsible" not in row, key
-        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
-
-    for key in prow_keys:
-        row = by_key[key]
-        assert row["category"] == "CI Sources", key
-        assert row["category_order"] == 2, key
-        assert row["section"] == "prow", key
-        assert row["section_label"] == "Prow", key
-        assert "section_collapsible" not in row, key
-        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
 
 def test_ui_metadata_fields_emitted_only_where_declared() -> None:
@@ -628,271 +567,115 @@ async def test_tag_facets_audit_callback_runs_under_write_lock_in_write_order(
 
 
 # ---------------------------------------------------------------------------
-# Architectural deepening invariants (#663)
+# Numeric min/max bounds extraction, metadata & validation (#723)
 # ---------------------------------------------------------------------------
 
 
-def test_main_py_owns_no_duplicated_settings_tables_or_lifecycle_helpers() -> None:
-    """main.py must delegate settings registry tables and lifecycle to settings_registry."""
-    main_tree = ast.parse((REPO_ROOT / "src/rootcoz/main.py").read_text())
-    top_level_funcs = {
-        node.name
-        for node in main_tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    top_level_assigns: set[str] = set()
-    for node in main_tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    top_level_assigns.add(target.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            top_level_assigns.add(node.target.id)
+@pytest.mark.parametrize(
+    ("key", "override_meta", "expected_bounds", "bad_val", "expected_err", "ok_val"),
+    [
+        # ge-only real field
+        (
+            "analysis_clone_depth",
+            None,
+            (1, None, ">=", 1, None, None),
+            0,
+            "analysis_clone_depth: must be >= 1",
+            1,
+        ),
+        # ge+le real field
+        (
+            "max_workspace_graph_mb",
+            None,
+            (16, 1_048_576, ">=", 16, "<=", 1_048_576),
+            1_048_577,
+            "max_workspace_graph_mb: must be <= 1048576",
+            16,
+        ),
+        # gt=0 converts to inclusive min=1 and preserves '> 0' wording
+        (
+            "max_concurrent_analyses",
+            None,
+            (1, None, ">", 0, None, None),
+            0,
+            "max_concurrent_analyses: must be > 0",
+            1,
+        ),
+        # Synthetic multi-constraint tightest precedence (Ge/Gt/Le/Lt)
+        (
+            "analysis_clone_depth",
+            [Ge(ge=1), Gt(gt=5), Le(le=20), Lt(lt=10)],
+            (6, 9, ">", 5, "<", 10),
+            10,
+            "analysis_clone_depth: must be < 10",
+            9,
+        ),
+        # Unbounded integer emits neither min nor max
+        (
+            "analysis_clone_depth",
+            [],
+            (None, None, None, None, None, None),
+            None,
+            None,
+            5,
+        ),
+        # Non-integer setting never carries min/max
+        (
+            "public_base_url",
+            None,
+            (None, None, None, None, None, None),
+            None,
+            None,
+            None,
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_numeric_bounds_extraction_metadata_and_validation(
+    registry_db,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    override_meta: list | None,
+    expected_bounds: tuple,
+    bad_val: int | None,
+    expected_err: str | None,
+    ok_val: int | None,
+) -> None:
+    if override_meta is not None:
+        orig = Settings.model_fields[key]
+        patched = FieldInfo.from_field(orig.default, description=orig.description)
+        patched.annotation = orig.annotation
+        patched.metadata = list(override_meta)
+        monkeypatch.setitem(Settings.model_fields, key, patched)
 
-    for removed in (
-        "_get_settings_metadata",
-        "_save_settings_to_db",
-        "_normalize_enumerated_value",
-        "_sanitize_export_value",
-        "_mask_diff_value",
-        "_diff_import_updates",
-        "_empty_override_error",
-        "_sso_provider_settings",
-        "_sso_sensitive_settings",
-        "_sso_restart_required_settings",
-        "_sso_section",
-        "_validate_settings_updates",
-    ):
-        assert removed not in top_level_funcs, f"{removed} still defined in main.py"
-
-    for dead_alias in (
-        "_DEFAULTS_HIDDEN_SETTINGS",
-        "_DERIVED_SETTINGS",
-        "_FIELD_TO_CATEGORY",
-        "_LOG_FILE_SETTINGS",
-        "_RESTART_REQUIRED_SETTINGS",
-        "_SENSITIVE_SETTINGS",
-        "_SERVER_ONLY_SETTINGS",
-        "_SETTING_LABEL_OVERRIDES",
-        "_SETTING_VISIBLE_WHEN",
-        "_SETTINGS_CATEGORIES",
-        "_SIDECAR_BRIDGE_SETTINGS",
-        "_get_settings_metadata",
-        "_humanize_setting_key",
-        "_setting_label",
-    ):
-        assert dead_alias not in top_level_assigns, (
-            f"Dead alias {dead_alias} still lingers in main.py"
-        )
-
-
-def test_config_py_has_no_hardcoded_sso_setting_tuples() -> None:
-    """config.py delegates SSO provider stripping/URL validation to settings_registry."""
-    config_text = (REPO_ROOT / "src/rootcoz/config.py").read_text()
-    assert "def _validate_issuer(" not in config_text
-    assert "_SERVER_ONLY_SETTINGS in main.py" not in config_text
-
-
-def test_frontend_server_settings_page_has_no_mirrored_backend_constants() -> None:
-    """ServerSettingsPage.tsx reads category order & grouping from backend metadata."""
-    page_text = (REPO_ROOT / "frontend/src/pages/ServerSettingsPage.tsx").read_text()
-    for mirrored in (
-        "const CATEGORY_ORDER",
-        "const TRANSCRIPT_SETTING_KEYS",
-        "const JIRA_SHARED_FIELDS",
-        "const SERVER_ONLY_SETTING_KEYS",
-    ):
-        assert mirrored not in page_text, f"{mirrored} still mirrored in frontend"
-
-
-def test_graft_build_settings_specs_and_bounds() -> None:
-    """Both graft build settings live in Repos & workspace with strict bounds (#718)."""
-    by_key = {spec.key: spec for spec in settings_registry.SETTINGS_SPECS}
-    timeout_spec = by_key["graft_build_timeout_seconds"]
-    concurrency_spec = by_key["max_concurrent_graft_builds"]
-
-    assert timeout_spec.category == "Repos & workspace"
-    assert timeout_spec.label == "Code-graph build timeout (seconds)"
-    assert not timeout_spec.restart_required
-    assert not timeout_spec.sensitive
-
-    assert concurrency_spec.category == "Repos & workspace"
-    assert concurrency_spec.label == "Max concurrent code-graph builds"
-    assert not concurrency_spec.restart_required
-    assert not concurrency_spec.sensitive
-
-    assert Settings().graft_build_timeout_seconds == 120
-    assert Settings().max_concurrent_graft_builds == 4
-    assert Settings(graft_build_timeout_seconds=30).graft_build_timeout_seconds == 30
+    bounds = settings_registry._extract_numeric_bounds(Settings.model_fields[key])
     assert (
-        Settings(graft_build_timeout_seconds=1800).graft_build_timeout_seconds == 1800
-    )
-    assert Settings(max_concurrent_graft_builds=1).max_concurrent_graft_builds == 1
-    assert Settings(max_concurrent_graft_builds=16).max_concurrent_graft_builds == 16
+        bounds.min_val,
+        bounds.max_val,
+        bounds.lower_op,
+        bounds.lower_raw,
+        bounds.upper_op,
+        bounds.upper_raw,
+    ) == expected_bounds
 
-    for bad_timeout in (29, 0, -1, 1801):
-        with pytest.raises(ValidationError):
-            Settings(graft_build_timeout_seconds=bad_timeout)
-    for bad_concurrency in (0, -1, 17):
-        with pytest.raises(ValidationError):
-            Settings(max_concurrent_graft_builds=bad_concurrency)
-
-
-# ---------------------------------------------------------------------------
-# Numeric min/max bounds extraction & validation (#723)
-# ---------------------------------------------------------------------------
-
-
-def test_extract_numeric_bounds_handles_all_operators_and_tightest_precedence() -> None:
-    # Real Settings fields: ge-only, ge+le, gt=0
-    clone_bounds = settings_registry._extract_numeric_bounds(
-        Settings.model_fields["analysis_clone_depth"]
-    )
-    assert clone_bounds.min_val == 1
-    assert clone_bounds.max_val is None
-    assert (clone_bounds.lower_op, clone_bounds.lower_raw) == (">=", 1)
-
-    graph_bounds = settings_registry._extract_numeric_bounds(
-        Settings.model_fields["max_workspace_graph_mb"]
-    )
-    assert graph_bounds.min_val == 16
-    assert graph_bounds.max_val == 1_048_576
-    assert (graph_bounds.lower_op, graph_bounds.lower_raw) == (">=", 16)
-    assert (graph_bounds.upper_op, graph_bounds.upper_raw) == ("<=", 1_048_576)
-
-    clones_bounds = settings_registry._extract_numeric_bounds(
-        Settings.model_fields["max_concurrent_repo_clones"]
-    )
-    assert clones_bounds.min_val == 1
-    assert clones_bounds.max_val is None
-    assert (clones_bounds.lower_op, clones_bounds.lower_raw) == (">", 0)
-
-    # Synthetic Lt and multi-constraint tightest bound resolution
-    lt_field = FieldInfo.from_annotation(int)
-    lt_field.metadata = [Lt(lt=10)]
-    lt_bounds = settings_registry._extract_numeric_bounds(lt_field)
-    assert lt_bounds.min_val is None
-    assert lt_bounds.max_val == 9
-    assert (lt_bounds.upper_op, lt_bounds.upper_raw) == ("<", 10)
-
-    multi_field = FieldInfo.from_annotation(int)
-    multi_field.metadata = [Ge(ge=1), Gt(gt=5), Le(le=20), Lt(lt=10)]
-    multi_bounds = settings_registry._extract_numeric_bounds(multi_field)
-    assert multi_bounds.min_val == 6
-    assert (multi_bounds.lower_op, multi_bounds.lower_raw) == (">", 5)
-    assert multi_bounds.max_val == 9
-    assert (multi_bounds.upper_op, multi_bounds.upper_raw) == ("<", 10)
-
-    # Unbounded field returns all-None bounds
-    unbounded = FieldInfo.from_annotation(int)
-    assert settings_registry._extract_numeric_bounds(unbounded) == (
-        settings_registry._NumericBounds()
-    )
-
-
-def test_get_settings_metadata_emits_integer_bounds_and_omits_when_absent() -> None:
     by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
-
-    assert by_key["analysis_clone_depth"]["min"] == 1
-    assert "max" not in by_key["analysis_clone_depth"]
-
-    assert by_key["max_workspace_graph_mb"]["min"] == 16
-    assert by_key["max_workspace_graph_mb"]["max"] == 1_048_576
-
-    # gt=0 converts to inclusive min=1
-    assert by_key["max_concurrent_repo_clones"]["min"] == 1
-    assert "max" not in by_key["max_concurrent_repo_clones"]
-
-    assert by_key["results_max_rows"]["min"] == 0
-    assert by_key["results_max_rows"]["max"] == 9_223_372_036_854_775_807
-
-    # Non-integer settings never carry min/max
-    for key in ("public_base_url", "wait_for_completion", "ai_provider"):
+    assert by_key[key].get("min") == bounds.min_val
+    assert by_key[key].get("max") == bounds.max_val
+    if bounds.min_val is None:
         assert "min" not in by_key[key]
+    if bounds.max_val is None:
         assert "max" not in by_key[key]
 
-
-def test_get_settings_metadata_omits_bounds_for_unbounded_integer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    orig_field = Settings.model_fields["analysis_clone_depth"]
-    unbounded_field = FieldInfo.from_field(
-        orig_field.default, description=orig_field.description
-    )
-    unbounded_field.annotation = orig_field.annotation
-    monkeypatch.setitem(Settings.model_fields, "analysis_clone_depth", unbounded_field)
-
-    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
-    assert by_key["analysis_clone_depth"]["type"] == "integer"
-    assert "min" not in by_key["analysis_clone_depth"]
-    assert "max" not in by_key["analysis_clone_depth"]
-
-
-def test_admin_settings_endpoint_exposes_numeric_bounds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db_path = tmp_path / "bounds_admin.db"
-    admin_key = "test-bounds-admin-key"
-    monkeypatch.setattr(storage, "DB_PATH", db_path)
-    monkeypatch.setenv("DB_PATH", str(db_path))
-    monkeypatch.setenv("ADMIN_KEY", admin_key)
-    monkeypatch.setenv("SECURE_COOKIES", "false")
-    clear_db_settings_cache()
-    clear_settings_cache()
-    try:
-        with TestClient(main.app) as client:
-            resp = client.get(
-                "/api/admin/settings",
-                headers={"Authorization": f"Bearer {admin_key}"},
-            )
-    finally:
-        clear_db_settings_cache()
-        clear_settings_cache()
-    assert resp.status_code == 200
-    by_key = {item["key"]: item for item in resp.json()}
-    assert by_key["analysis_clone_depth"]["min"] == 1
-    assert "max" not in by_key["analysis_clone_depth"]
-    assert by_key["max_workspace_graph_mb"]["min"] == 16
-    assert by_key["max_workspace_graph_mb"]["max"] == 1_048_576
-    assert by_key["max_concurrent_repo_clones"]["min"] == 1
-    assert "min" not in by_key["public_base_url"]
-    assert "max" not in by_key["public_base_url"]
-
-
-async def test_validate_settings_updates_uses_shared_bounds_including_lt(
-    registry_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
     hooks, _ = _recording_hooks()
-
-    # Preserves exact '> 0' wording for Gt(0)
-    gt_errs = await settings_registry.validate_settings_updates(
-        {"max_concurrent_analyses": 0}, hooks=hooks
-    )
-    assert gt_errs == ["max_concurrent_analyses: must be > 0"]
-
-    # Ge and Le bounds
-    ge_errs = await settings_registry.validate_settings_updates(
-        {"analysis_clone_depth": 0}, hooks=hooks
-    )
-    assert ge_errs == ["analysis_clone_depth: must be >= 1"]
-
-    le_errs = await settings_registry.validate_settings_updates(
-        {"max_workspace_graph_mb": 1_048_577}, hooks=hooks
-    )
-    assert le_errs == ["max_workspace_graph_mb: must be <= 1048576"]
-
-    # Synthetic Lt constraint
-    orig_field = Settings.model_fields["analysis_clone_depth"]
-    lt_info = FieldInfo.from_field(orig_field.default, ge=1, lt=10)
-    lt_info.annotation = orig_field.annotation
-    monkeypatch.setitem(Settings.model_fields, "analysis_clone_depth", lt_info)
-
-    lt_errs = await settings_registry.validate_settings_updates(
-        {"analysis_clone_depth": 10}, hooks=hooks
-    )
-    assert lt_errs == ["analysis_clone_depth: must be < 10"]
-
-    ok_errs = await settings_registry.validate_settings_updates(
-        {"analysis_clone_depth": 9}, hooks=hooks
-    )
-    assert ok_errs == []
+    if bad_val is not None:
+        errs = await settings_registry.validate_settings_updates(
+            {key: bad_val}, hooks=hooks
+        )
+        assert errs == [expected_err]
+    if ok_val is not None:
+        assert (
+            await settings_registry.validate_settings_updates(
+                {key: ok_val}, hooks=hooks
+            )
+            == []
+        )

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import datetime
 import http.server
 import json
@@ -19,8 +20,11 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
+from fastapi.testclient import TestClient
 
 import rootcoz.notifications as notifications_mod
+from rootcoz import storage
+from rootcoz.config import clear_settings_cache
 from rootcoz.notifications import send_mention_notifications
 from rootcoz.vapid import _generate_vapid_keys
 
@@ -69,302 +73,142 @@ def _write_self_signed_cert(tmp_path: Path, hostname: str) -> tuple[Path, Path]:
     return cert_path, key_path
 
 
+def _sub(username: str, suffix: str = "1") -> dict[str, str]:
+    return {
+        "username": username,
+        "endpoint": f"https://push.example.com/sub/{username}-{suffix}",
+        "p256dh_key": f"p256dh-{username}",  # pragma: allowlist secret  # gitleaks:allow
+        "auth_key": f"auth-{username}",  # pragma: allowlist secret  # gitleaks:allow
+    }
+
+
+async def _dispatch_mention(
+    mentioned: list[str],
+    *,
+    author: str = "alice",
+    test_name: str = "test_foo",
+    public_base_url: str | None = None,
+) -> None:
+    await send_mention_notifications(
+        mentioned_usernames=mentioned,
+        comment_author=author,
+        job_id="job-1",
+        test_name=test_name,
+        vapid_private_key="fake-key",  # pragma: allowlist secret
+        vapid_claim_email="admin@example.com",
+        public_base_url=public_base_url,
+    )
+
+
 class TestSendMentionNotifications:
     """Tests for send_mention_notifications."""
 
     @pytest.mark.asyncio
-    async def test_self_mention_filtered(self) -> None:
-        """Comment author mentioning themselves should not trigger any push."""
+    @pytest.mark.parametrize("mentioned", [[], ["alice"]])
+    async def test_empty_or_self_only_skips_lookup(self, mentioned: list[str]) -> None:
         with patch(
             "rootcoz.notifications.get_push_subscriptions_for_users",
             new_callable=AsyncMock,
         ) as mock_get:
-            await send_mention_notifications(
-                mentioned_usernames=["alice"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-            )
+            await _dispatch_mention(mentioned)
             mock_get.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_self_filtered_from_mixed_list(self) -> None:
-        """Author is removed from a mixed mentioned list before subscription lookup."""
+    async def test_self_filtered_and_no_subscriptions_skips_webpush(self) -> None:
         with (
             patch(
                 "rootcoz.notifications.get_push_subscriptions_for_users",
                 new_callable=AsyncMock,
                 return_value=[],
             ) as mock_get,
-            patch("rootcoz.notifications.webpush"),
+            patch("rootcoz.notifications.webpush") as mock_webpush,
         ):
-            await send_mention_notifications(
-                mentioned_usernames=["alice", "bob"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-            )
+            await _dispatch_mention(["alice", "bob"])
             mock_get.assert_called_once_with(["bob"])
-
-    @pytest.mark.asyncio
-    async def test_empty_mentioned_list(self) -> None:
-        """Empty mentioned list should return early without fetching subscriptions."""
-        with patch(
-            "rootcoz.notifications.get_push_subscriptions_for_users",
-            new_callable=AsyncMock,
-        ) as mock_get:
-            await send_mention_notifications(
-                mentioned_usernames=[],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-            )
-            mock_get.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_no_subscriptions_found(self) -> None:
-        """When no subscriptions exist for mentioned users, return early."""
-        with (
-            patch(
-                "rootcoz.notifications.get_push_subscriptions_for_users",
-                new_callable=AsyncMock,
-                return_value=[],
-            ),
-            patch(
-                "rootcoz.notifications.webpush",
-            ) as mock_webpush,
-        ):
-            await send_mention_notifications(
-                mentioned_usernames=["bob"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-            )
             mock_webpush.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_sends_push_to_subscribed_users(self) -> None:
-        """Push notifications are sent to subscribed mentioned users."""
-        subscriptions = [
-            {
-                "username": "bob",
-                "endpoint": "https://push.example.com/sub/bob-1",
-                "p256dh_key": "p256dh-bob",  # pragma: allowlist secret  # gitleaks:allow
-                "auth_key": "auth-bob",  # pragma: allowlist secret  # gitleaks:allow
-            },
-        ]
+    @pytest.mark.parametrize(
+        ("base_url", "expected_url"),
+        [
+            (
+                "https://rootcoz.example.com",
+                "https://rootcoz.example.com/results/job-1",
+            ),
+            (None, "/results/job-1"),
+        ],
+    )
+    async def test_sends_push_with_expected_payload_and_url(
+        self, base_url: str | None, expected_url: str
+    ) -> None:
         with (
             patch(
                 "rootcoz.notifications.get_push_subscriptions_for_users",
                 new_callable=AsyncMock,
-                return_value=subscriptions,
+                return_value=[_sub("bob")],
             ),
             patch("rootcoz.notifications.webpush") as mock_webpush,
         ):
-            await send_mention_notifications(
-                mentioned_usernames=["bob"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-                public_base_url="https://rootcoz.example.com",
-            )
+            await _dispatch_mention(["bob"], public_base_url=base_url)
             mock_webpush.assert_called_once()
-            call_args = mock_webpush.call_args
             assert (
-                call_args.kwargs["subscription_info"]["endpoint"]
+                mock_webpush.call_args.kwargs["subscription_info"]["endpoint"]
                 == "https://push.example.com/sub/bob-1"
             )
-            payload = json.loads(call_args.kwargs["data"])
-            assert payload["title"] == "Mentioned by @alice"
-            assert "test_foo" in payload["body"]
-            # The report page is served at /results/:jobId (frontend/src/App.tsx);
-            # /report/:id is not a registered route, so pointing notifications
-            # at it makes every tap land on an unmatched URL.
-            assert payload["url"] == "https://rootcoz.example.com/results/job-1"
-
-    @pytest.mark.asyncio
-    async def test_stale_subscriptions_cleaned_up(self) -> None:
-        """Subscriptions returning 410 Gone are deleted."""
-        from pywebpush import WebPushException
-
-        subscriptions = [
-            {
-                "username": "bob",
-                "endpoint": "https://push.example.com/sub/bob-stale",
-                "p256dh_key": "p256dh-bob",  # pragma: allowlist secret  # gitleaks:allow
-                "auth_key": "auth-bob",  # pragma: allowlist secret  # gitleaks:allow
-            },
-        ]
-        # Create a 410 response mock
-        mock_response = MagicMock()
-        mock_response.status_code = 410
-        exc = WebPushException("Gone")
-        exc.response = mock_response
-
-        with (
-            patch(
-                "rootcoz.notifications.get_push_subscriptions_for_users",
-                new_callable=AsyncMock,
-                return_value=subscriptions,
-            ),
-            patch(
-                "rootcoz.notifications.webpush",
-                side_effect=exc,
-            ),
-            patch(
-                "rootcoz.notifications.delete_stale_push_subscriptions",
-                new_callable=AsyncMock,
-            ) as mock_delete,
-        ):
-            await send_mention_notifications(
-                mentioned_usernames=["bob"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
+            payload = json.loads(mock_webpush.call_args.kwargs["data"])
+            assert (
+                payload["title"] == "Mentioned by @alice"
+                and "test_foo" in payload["body"]
             )
-            mock_delete.assert_called_once_with(
-                ["https://push.example.com/sub/bob-stale"]
-            )
-
-    @pytest.mark.asyncio
-    async def test_errors_do_not_propagate(self) -> None:
-        """Any unexpected error is caught and logged, never raised."""
-        with patch(
-            "rootcoz.notifications.get_push_subscriptions_for_users",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("DB connection failed"),
-        ):
-            # Should not raise
-            await send_mention_notifications(
-                mentioned_usernames=["bob"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-            )
+            assert payload["url"] == expected_url
 
     @pytest.mark.asyncio
     async def test_multiple_recipients_multiple_subscriptions(self) -> None:
-        """Multiple mentioned users with multiple subscriptions each get notified."""
-        subscriptions = [
-            {
-                "username": "bob",
-                "endpoint": "https://push.example.com/sub/bob-1",
-                "p256dh_key": "p256dh-bob1",  # pragma: allowlist secret  # gitleaks:allow
-                "auth_key": "auth-bob1",  # pragma: allowlist secret  # gitleaks:allow
-            },
-            {
-                "username": "carol",
-                "endpoint": "https://push.example.com/sub/carol-1",
-                "p256dh_key": "p256dh-carol1",  # pragma: allowlist secret  # gitleaks:allow
-                "auth_key": "auth-carol1",  # pragma: allowlist secret  # gitleaks:allow
-            },
-        ]
         with (
             patch(
                 "rootcoz.notifications.get_push_subscriptions_for_users",
                 new_callable=AsyncMock,
-                return_value=subscriptions,
+                return_value=[_sub("bob"), _sub("carol")],
             ),
             patch("rootcoz.notifications.webpush") as mock_webpush,
         ):
-            await send_mention_notifications(
-                mentioned_usernames=["bob", "carol"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_bar",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-            )
+            await _dispatch_mention(["bob", "carol"], test_name="test_bar")
             assert mock_webpush.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_webpush_non_410_error_logged_not_raised(self) -> None:
-        """WebPushException with non-410 status is logged but does not raise."""
+    @pytest.mark.parametrize("status_code", [410, 500])
+    async def test_webpush_errors_cleanup_only_410_and_never_propagate(
+        self, status_code: int
+    ) -> None:
         from pywebpush import WebPushException
 
-        subscriptions = [
-            {
-                "username": "bob",
-                "endpoint": "https://push.example.com/sub/bob-err",
-                "p256dh_key": "p256dh-bob",  # pragma: allowlist secret  # gitleaks:allow
-                "auth_key": "auth-bob",  # pragma: allowlist secret  # gitleaks:allow
-            },
-        ]
-        exc = WebPushException("Server error")
-        exc.response = MagicMock()
-        exc.response.status_code = 500
-
+        exc = WebPushException(f"HTTP {status_code}")
+        exc.response = MagicMock(status_code=status_code)
+        sub = _sub("bob", "err")
         with (
             patch(
                 "rootcoz.notifications.get_push_subscriptions_for_users",
                 new_callable=AsyncMock,
-                return_value=subscriptions,
+                return_value=[sub],
             ),
-            patch(
-                "rootcoz.notifications.webpush",
-                side_effect=exc,
-            ),
+            patch("rootcoz.notifications.webpush", side_effect=exc),
             patch(
                 "rootcoz.notifications.delete_stale_push_subscriptions",
                 new_callable=AsyncMock,
             ) as mock_delete,
         ):
-            # Should not raise
-            await send_mention_notifications(
-                mentioned_usernames=["bob"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-            )
-            # Should NOT delete — it wasn't a 410
-            mock_delete.assert_not_called()
+            await _dispatch_mention(["bob"])
+            if status_code == 410:
+                mock_delete.assert_called_once_with([sub["endpoint"]])
+            else:
+                mock_delete.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_url_without_public_base_url(self) -> None:
-        """When public_base_url is None, URL is a relative path."""
-        subscriptions = [
-            {
-                "username": "bob",
-                "endpoint": "https://push.example.com/sub/bob-1",
-                "p256dh_key": "p256dh-bob",  # pragma: allowlist secret  # gitleaks:allow
-                "auth_key": "auth-bob",  # pragma: allowlist secret  # gitleaks:allow
-            },
-        ]
-        with (
-            patch(
-                "rootcoz.notifications.get_push_subscriptions_for_users",
-                new_callable=AsyncMock,
-                return_value=subscriptions,
-            ),
-            patch("rootcoz.notifications.webpush") as mock_webpush,
+        with patch(
+            "rootcoz.notifications.get_push_subscriptions_for_users",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("DB"),
         ):
-            await send_mention_notifications(
-                mentioned_usernames=["bob"],
-                comment_author="alice",
-                job_id="job-1",
-                test_name="test_foo",
-                vapid_private_key="fake-key",  # pragma: allowlist secret
-                vapid_claim_email="admin@example.com",
-                public_base_url=None,
-            )
-            payload = json.loads(mock_webpush.call_args.kwargs["data"])
-            assert payload["url"] == "/results/job-1"
+            await _dispatch_mention(["bob"])
 
 
 class TestWebPushDeliveryHardening:
@@ -1091,3 +935,274 @@ async def test_send_mention_notifications_skips_deleted_and_disabled_users(
         "https://push.example.com/sub/active_user",
         "https://push.example.com/sub/admin",
     }
+
+
+# ---------------------------------------------------------------------------
+# Notification & mention HTTP API endpoints (folded from test_api_notifications.py)
+# ---------------------------------------------------------------------------
+
+_VAPID_KEYS = _generate_vapid_keys()
+_VAPID_ENV = {
+    "VAPID_PUBLIC_KEY": _VAPID_KEYS["public_key"],
+    "VAPID_PRIVATE_KEY": _VAPID_KEYS["private_key"],
+    "VAPID_CLAIM_EMAIL": "admin@example.com",
+}
+_ADMIN_AUTH_HEADERS = {
+    "Authorization": "Bearer test-admin-key-16chars"
+}  # pragma: allowlist secret
+_SUB_PAYLOAD = {
+    "endpoint": "https://push.example.com/sub/test-1",
+    "p256dh_key": "p256dh-test",  # pragma: allowlist secret  # gitleaks:allow
+    "auth_key": "auth-test",  # pragma: allowlist secret  # gitleaks:allow
+}
+
+
+def _make_api_client(
+    temp_db_path: Path,
+    *,
+    vapid_env: dict[str, str] | None = None,
+    disable_vapid_auto: bool = False,
+):
+    env = {
+        "AI_PROVIDER": "claude",
+        "AI_MODEL": "test",
+        "SECURE_COOKIES": "false",
+        "DB_PATH": str(temp_db_path),
+        "ALLOWED_USERS": "",
+        "ADMIN_KEY": "test-admin-key-16chars",  # pragma: allowlist secret
+        "ROOTCOZ_ENCRYPTION_KEY": "test-encryption-key-for-hmac",  # pragma: allowlist secret
+        "REQUIRE_APPROVAL": "false",
+        **(vapid_env or {}),
+    }
+    with patch.dict(os.environ, env, clear=True):
+        clear_settings_cache()
+        with patch.object(storage, "DB_PATH", temp_db_path):
+            asyncio.run(storage.init_db())
+            ctx = (
+                patch("rootcoz.config.get_vapid_config", return_value={})
+                if disable_vapid_auto
+                else contextlib.nullcontext()
+            )
+            with ctx:
+                from rootcoz.main import app
+
+                with TestClient(app) as client:
+                    try:
+                        yield client
+                    finally:
+                        clear_settings_cache()
+
+
+def _login_user(client: TestClient, username: str) -> dict[str, str]:
+    resp = client.post("/api/auth/register", json={"username": username})
+    assert resp.status_code == 200
+    return {"Authorization": f"Bearer {resp.json()['api_key']}"}
+
+
+@pytest.fixture
+def client_with_push(temp_db_path: Path):
+    yield from _make_api_client(temp_db_path, vapid_env=_VAPID_ENV)
+
+
+@pytest.fixture
+def client_no_push(temp_db_path: Path):
+    yield from _make_api_client(temp_db_path, disable_vapid_auto=True)
+
+
+class TestNotificationsApi:
+    def test_vapid_public_key_configured_and_503_when_unavailable(
+        self, client_with_push
+    ) -> None:
+        resp = client_with_push.get(
+            "/api/notifications/vapid-public-key", headers=_ADMIN_AUTH_HEADERS
+        )
+        assert (
+            resp.status_code == 200
+            and resp.json()["vapid_public_key"] == _VAPID_ENV["VAPID_PUBLIC_KEY"]
+        )
+
+        with patch("rootcoz.main.get_vapid_config", return_value={}):
+            unavail = client_with_push.get(
+                "/api/notifications/vapid-public-key", headers=_ADMIN_AUTH_HEADERS
+            )
+            assert (
+                unavail.status_code == 503
+                and "unavailable" in unavail.json()["detail"].lower()
+            )
+
+    @pytest.mark.parametrize(
+        ("method", "path", "payload"),
+        [
+            ("GET", "/api/notifications/vapid-public-key", None),
+            ("POST", "/api/notifications/subscribe", _SUB_PAYLOAD),
+            (
+                "POST",
+                "/api/notifications/unsubscribe",
+                {"endpoint": _SUB_PAYLOAD["endpoint"]},
+            ),
+        ],
+    )
+    def test_push_endpoints_404_when_not_configured(
+        self, client_no_push, method, path, payload
+    ) -> None:
+        headers = (
+            _ADMIN_AUTH_HEADERS
+            if method == "GET"
+            else _login_user(client_no_push, "alice")
+        )
+        assert (
+            client_no_push.request(
+                method, path, json=payload, headers=headers
+            ).status_code
+            == 404
+        )
+
+    @pytest.mark.parametrize(
+        ("method", "path", "payload"),
+        [
+            ("GET", "/api/notifications/vapid-public-key", None),
+            ("POST", "/api/notifications/subscribe", _SUB_PAYLOAD),
+            (
+                "POST",
+                "/api/notifications/unsubscribe",
+                {"endpoint": _SUB_PAYLOAD["endpoint"]},
+            ),
+            ("GET", "/api/users/mentionable", None),
+        ],
+    )
+    def test_notification_endpoints_401_without_auth(
+        self, client_with_push, method, path, payload
+    ) -> None:
+        assert client_with_push.request(method, path, json=payload).status_code == 401
+
+    def test_subscribe_and_unsubscribe_lifecycle(self, client_with_push) -> None:
+        headers = _login_user(client_with_push, "alice")
+        sub = client_with_push.post(
+            "/api/notifications/subscribe", json=_SUB_PAYLOAD, headers=headers
+        )
+        assert sub.status_code == 200 and sub.json()["status"] == "subscribed"
+
+        unsub = client_with_push.post(
+            "/api/notifications/unsubscribe",
+            json={"endpoint": _SUB_PAYLOAD["endpoint"]},
+            headers=headers,
+        )
+        assert unsub.status_code == 200 and unsub.json()["status"] == "unsubscribed"
+
+        missing = client_with_push.post(
+            "/api/notifications/unsubscribe",
+            json={"endpoint": "https://push.example.com/sub/nonexistent"},
+            headers=headers,
+        )
+        assert (
+            missing.status_code == 404
+            and "not found" in missing.json()["detail"].lower()
+        )
+
+    def test_unsubscribe_only_own_subscription(self, client_with_push) -> None:
+        alice_headers = _login_user(client_with_push, "alice")
+        bob_headers = _login_user(client_with_push, "bob2")
+        client_with_push.post(
+            "/api/notifications/subscribe",
+            json={
+                **_SUB_PAYLOAD,
+                "endpoint": "https://push.example.com/sub/alice-only",
+            },
+            headers=alice_headers,
+        )
+        resp = client_with_push.post(
+            "/api/notifications/unsubscribe",
+            json={"endpoint": "https://push.example.com/sub/alice-only"},
+            headers=bob_headers,
+        )
+        assert resp.status_code == 404 and "not found" in resp.json()["detail"].lower()
+
+    def test_unsubscribe_allows_removing_legacy_non_public_subscription(
+        self, client_with_push
+    ) -> None:
+        headers = _login_user(client_with_push, "alice")
+        legacy = "https://127.0.0.1:9443/legacy-sub"
+        asyncio.run(
+            storage.save_push_subscription(
+                username="alice",
+                endpoint=legacy,
+                p256dh_key="p256dh-legacy",  # pragma: allowlist secret  # gitleaks:allow
+                auth_key="auth-legacy",  # pragma: allowlist secret  # gitleaks:allow
+            )
+        )
+        resp = client_with_push.post(
+            "/api/notifications/unsubscribe", json={"endpoint": legacy}, headers=headers
+        )
+        assert resp.status_code == 200 and resp.json()["status"] == "unsubscribed"
+        assert asyncio.run(storage.get_push_subscriptions_for_users(["alice"])) == []
+
+    def test_mentionable_users_returns_list(self, client_with_push) -> None:
+        resp = client_with_push.get(
+            "/api/users/mentionable", headers=_login_user(client_with_push, "alice")
+        )
+        assert resp.status_code == 200 and isinstance(resp.json()["usernames"], list)
+
+    @pytest.mark.parametrize(
+        ("comment_text", "expect_called"),
+        [
+            ("Hey @bob, can you check this?", True),
+            ("Looks good, no issues here.", False),
+        ],
+    )
+    def test_comment_mention_triggers_or_skips_notification(
+        self, client_with_push, comment_text: str, expect_called: bool
+    ) -> None:
+        asyncio.run(
+            storage.save_result(
+                "job-mention",
+                "http://jenkins/1",
+                "completed",
+                {
+                    "status": "completed",
+                    "summary": "1 failure",
+                    "failures": [
+                        {
+                            "test_name": "test_foo",
+                            "error": "AssertionError",
+                            "analysis": {
+                                "classification": "CODE ISSUE",
+                                "details": "test",
+                            },
+                        }
+                    ],
+                },
+            )
+        )
+        with (
+            patch(
+                "rootcoz.main.send_mention_notifications", new_callable=AsyncMock
+            ) as mock_send,
+            patch(
+                "rootcoz.main.get_vapid_config",
+                return_value={
+                    "private_key": "fake-private-key",  # pragma: allowlist secret
+                    "claim_email": "admin@example.com",
+                },
+            ),
+        ):
+            resp = client_with_push.post(
+                "/results/job-mention/comments",
+                json={"test_name": "test_foo", "comment": comment_text},
+                headers=_login_user(client_with_push, "alice"),
+            )
+            assert resp.status_code == 201
+            if expect_called:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and mock_send.call_count == 0:
+                    time.sleep(0.05)
+                mock_send.assert_called_once()
+                kw = mock_send.call_args.kwargs
+                assert (
+                    kw["mentioned_usernames"],
+                    kw["comment_author"],
+                    kw["job_id"],
+                    kw["test_name"],
+                ) == (["bob"], "alice", "job-mention", "test_foo")
+            else:
+                time.sleep(0.3)
+                mock_send.assert_not_called()

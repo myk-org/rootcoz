@@ -354,93 +354,62 @@ def test_every_mutating_route_is_audited_or_explicitly_exempt() -> None:
     )
 
 
-def test_a_refusal_only_helper_does_not_count_as_coverage() -> None:
-    """Catching an HTTPException and auditing it is not the same as auditing."""
-    node = ast.parse(
-        "async def only_refuses(request):\n"
-        "    try:\n"
-        "        await do_the_thing()\n"
-        "    except HTTPException as exc:\n"
-        "        await _record_refused_attempt(exc=exc)\n"
-        "        raise\n"
-    ).body[0]
-
-    assert not _audited(node, {"_record_refused_attempt"})
-
-
-def test_a_success_auditing_helper_still_counts() -> None:
-    node = ast.parse(
-        "async def audited(request):\n    await _enqueue_audited_analysis(run=run)\n"
-    ).body[0]
-
-    assert _audited(node, {"_enqueue_audited_analysis"})
-    assert not _audited(node, REFUSAL_ONLY_HELPERS)
-
-
-def test_one_branch_audit_does_not_count_as_coverage() -> None:
-    """The #566 defect: the success path returned while only the denial audited."""
-    node = ast.parse(
-        "async def handler(request):\n"
-        "    if body.reviewed:\n"
-        "        return {'status': 'ok'}\n"
-        "    else:\n"
-        "        await record_audit(action='review.delete')\n"
-    ).body[0]
-
-    assert _route_outcomes(node) == {False, True}
-    assert not _audited(node, set())
-
-
-def test_try_except_swallowing_without_audit_fails_gate() -> None:
-    """A normal ``return`` inside ``try`` is a return path like any other."""
-    node = ast.parse(
-        "async def handler(request):\n"
-        "    try:\n"
-        "        return await work()\n"
-        "    except ValueError:\n"
-        "        return JSONResponse(status_code=400)\n"
-    ).body[0]
-
-    assert _route_outcomes(node) == {False}
-
-
-def test_loop_only_audit_requires_branch_exemption() -> None:
-    """A ``for`` body may run zero times, so the fall-through is unaudited."""
-    node = ast.parse(
-        "async def handler(request):\n"
-        "    for job in jobs:\n"
-        "        await record_audit(action='user.job_delete')\n"
-        "    return {'ok': True}\n"
-    ).body[0]
-
-    assert _route_outcomes(node) == {False, True}
-
-
-def test_a_short_circuited_audit_call_does_not_count() -> None:
-    node = ast.parse(
-        "async def handler(request):\n"
-        "    return audited() and await record_audit(action='x')\n"
-    ).body[0]
-
-    assert _route_outcomes(node) == {False}
-
-
-def test_a_helper_that_audits_only_one_branch_is_not_coverage() -> None:
-    """Helpers are analysed too: one audited branch inside one is still a gap."""
-    source = (
-        "async def _maybe(action):\n"
-        "    if action:\n"
-        "        await record_audit(action=action)\n"
-        "    return {'ok': True}\n"
-        "\n"
-        "async def handler(request):\n"
-        "    return await _maybe('x')\n"
-    )
-    tree = ast.parse(source)
-    functions = _functions(tree)
-    assert _route_outcomes(functions["_maybe"], functions) == {False, True}
-    assert _route_outcomes(functions["handler"], functions) == {False, True}
-    assert not _audited(functions["handler"], set())
+@pytest.mark.parametrize(
+    ("source", "assume_audit", "expected_outcomes"),
+    [
+        (
+            "async def handler(r):\n try:\n  await work()\n except Exception as e:\n  await _record_refused_attempt(e)\n  raise\n",
+            frozenset({"_record_refused_attempt"}),
+            {False},
+        ),
+        (
+            "async def handler(r):\n await _enqueue_audited_analysis(r)\n",
+            frozenset({"_enqueue_audited_analysis"}),
+            {True},
+        ),
+        (
+            "async def handler(r):\n await _enqueue_audited_analysis(r)\n",
+            REFUSAL_ONLY_HELPERS,
+            {False},
+        ),
+        (
+            "async def handler(r):\n if r.ok:\n  return 1\n else:\n  await record_audit(action='x')\n",
+            _NO_AUDIT,
+            {False, True},
+        ),
+        (
+            "async def handler(r):\n try:\n  return await work()\n except ValueError:\n  return 400\n",
+            _NO_AUDIT,
+            {False},
+        ),
+        (
+            "async def handler(r):\n for j in jobs:\n  await record_audit(action='x')\n return 1\n",
+            _NO_AUDIT,
+            {False, True},
+        ),
+        (
+            "async def handler(r):\n return audited() and await record_audit(action='x')\n",
+            _NO_AUDIT,
+            {False},
+        ),
+        (
+            "async def _maybe(a):\n if a:\n  await record_audit(action=a)\n return 1\n"
+            + "async def handler(r):\n return await _maybe('x')\n",
+            _NO_AUDIT,
+            {False, True},
+        ),
+    ],
+)
+def test_outcomes_control_flow_rules(
+    source: str,
+    assume_audit: frozenset[str],
+    expected_outcomes: set[bool],
+) -> None:
+    """Control-flow analyzer distinguishes full, partial, and absent audit paths."""
+    functions = _functions(ast.parse(source))
+    outcomes = _route_outcomes(functions["handler"], functions, assume_audit)
+    assert outcomes == expected_outcomes
+    assert (outcomes == {True}) is (expected_outcomes == {True})
 
 
 def test_exemptions_are_not_stale() -> None:
