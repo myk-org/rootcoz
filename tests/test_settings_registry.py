@@ -148,7 +148,7 @@ def test_dashboard_and_ci_sources_sections_metadata() -> None:
         assert row["category_order"] == 2, key
         assert row["section"] == "jenkins", key
         assert row["section_label"] == "Jenkins", key
-        assert "section_collapsible" not in row, key
+        assert row["section_collapsible"] is True, key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
     for key in prow_keys:
@@ -157,8 +157,13 @@ def test_dashboard_and_ci_sources_sections_metadata() -> None:
         assert row["category_order"] == 2, key
         assert row["section"] == "prow", key
         assert row["section_label"] == "Prow", key
-        assert "section_collapsible" not in row, key
+        assert row["section_collapsible"] is True, key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    # Non-SSO collapsible sections must never leak into FIELD_TO_SSO_PROVIDER.
+    assert set(settings_registry.FIELD_TO_SSO_PROVIDER) == set(
+        settings_registry.sso_provider_settings()
+    )
 
 
 def test_ui_metadata_fields_emitted_only_where_declared() -> None:
