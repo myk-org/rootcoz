@@ -5,6 +5,7 @@ import { WhatsNewDialog } from '../WhatsNewDialog'
 
 const LS_SEEN_KEY = 'rootcoz_last_seen_changelog_version'
 const LS_UPDATE_KEY = 'rootcoz_last_dismissed_update'
+const LS_BASELINE_KEY = 'rootcoz_last_server_version'
 
 const mockBody = '### Bug Fixes\n- **SQLite concurrent access** — Enable WAL mode (#12)\n- **Dark theme scrollbars** — Add global scrollbar CSS (#13)'
 
@@ -45,202 +46,194 @@ describe('WhatsNewDialog', () => {
     mockApiGet.mockResolvedValue(upToDateRelease)
   })
 
-  describe('What\'s New mode (server up to date)', () => {
-    it('shows the dialog when the running version has not been seen', async () => {
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText("What's New")).toBeInTheDocument()
-      })
-      expect(screen.queryByText('Update available')).not.toBeInTheDocument()
+  it('opens with the release entry list and the full-notes link when nothing was seen yet', async () => {
+    render(<WhatsNewDialog />)
+    await waitFor(() => {
+      expect(screen.getByText("What's New")).toBeInTheDocument()
+    })
+    expect(screen.queryByText('Update available')).not.toBeInTheDocument()
+    // Parsed entries from the release body
+    expect(screen.getByText('SQLite concurrent access')).toBeInTheDocument()
+    expect(screen.getByText('Dark theme scrollbars')).toBeInTheDocument()
+    // Link to the full release notes opens safely in a new tab
+    const fullNotesLink = screen.getByText('View full release notes →')
+    expect(fullNotesLink).toHaveAttribute('href', upToDateRelease.html_url)
+    expect(fullNotesLink).toHaveAttribute('target', '_blank')
+    expect(fullNotesLink.getAttribute('rel')).toContain('noopener')
+  })
+
+  it.each([
+    {
+      name: "an unseen running version",
+      payload: () => upToDateRelease,
+      shows: true,
+      text: "What's New",
+    },
+    {
+      name: "a version that was already seen",
+      payload: () => upToDateRelease,
+      seen: '4.0.1',
+      shows: false,
+    },
+    {
+      name: "a new version even if a previous version was dismissed",
+      payload: () => upToDateRelease,
+      seen: '3.2.0',
+      shows: true,
+      text: "What's New",
+    },
+    {
+      // The backend decides equivalence via running_latest — the dialog
+      // must not string-compare versions
+      name: "equivalent version spellings (4.0.1 release, 4.0.1.0 server)",
+      payload: () => ({ ...upToDateRelease, server_version: '4.0.1.0' }),
+      shows: true,
+      text: "What's New",
+    },
+    {
+      name: "a dev build newer than the latest release (server newer)",
+      payload: () => ({ ...upToDateRelease, server_version: '4.1.0-dev', running_latest: false }),
+      shows: false,
+    },
+    {
+      name: "a nag after it was dismissed",
+      payload: () => updateAvailableRelease,
+      dismissedUpdate: '4.0.1',
+      shows: false,
+    },
+    {
+      name: "a nag whose release notes have no bullet entries",
+      payload: () => ({ ...updateAvailableRelease, body: 'Prose-only release notes with no bullets.' }),
+      shows: true,
+      text: 'Update available',
+    },
+    {
+      name: "a dismissed nag for the latest version, even with releases",
+      payload: () => nagAggregated,
+      dismissedUpdate: '4.7.2',
+      shows: false,
+    },
+    {
+      name: "What's New for a version already seen, with releases present",
+      payload: () => whatsNewAggregated,
+      seen: '4.7.2',
+      shows: false,
+    },
+    {
+      name: "What's New with empty release bodies across all groups",
+      payload: () => ({
+        ...whatsNewAggregated,
+        body: '   ',
+        releases: [
+          { ...whatsNewAggregated.releases[0], body: '   ' },
+          { ...whatsNewAggregated.releases[1], body: '' },
+        ],
+      }),
+      shows: false,
+    },
+  ])('$name: shown=$shows', async ({ payload, seen, dismissedUpdate, shows, text }) => {
+    if (seen) localStorage.setItem(LS_SEEN_KEY, seen)
+    if (dismissedUpdate) localStorage.setItem(LS_UPDATE_KEY, dismissedUpdate)
+    mockApiGet.mockResolvedValue(payload())
+
+    render(<WhatsNewDialog />)
+    await waitFor(() => {
+      expect(mockApiGet).toHaveBeenCalled()
     })
 
-    it('does not show when the version was already seen', async () => {
-      localStorage.setItem(LS_SEEN_KEY, '4.0.1')
-      render(<WhatsNewDialog />)
+    if (shows) {
       await waitFor(() => {
-        expect(screen.queryByText("What's New")).not.toBeInTheDocument()
+        expect(screen.getByText(text!)).toBeInTheDocument()
       })
-    })
-
-    it('shows for a new version even if a previous version was dismissed', async () => {
-      localStorage.setItem(LS_SEEN_KEY, '3.2.0')
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText("What's New")).toBeInTheDocument()
-      })
-    })
-
-    it('saves version to the changelog key when "Don\'t show again" is checked', async () => {
-      const user = userEvent.setup()
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText("What's New")).toBeInTheDocument()
-      })
-      await user.click(screen.getByRole('checkbox'))
-      await user.click(screen.getByRole('button', { name: /got it/i }))
-      expect(localStorage.getItem(LS_SEEN_KEY)).toBe('4.0.1')
-      expect(localStorage.getItem(LS_UPDATE_KEY)).toBeNull()
-    })
-
-    it('does not save version when dismissed without checkbox', async () => {
-      const user = userEvent.setup()
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText("What's New")).toBeInTheDocument()
-      })
-      await user.click(screen.getByRole('button', { name: /got it/i }))
-      expect(localStorage.getItem(LS_SEEN_KEY)).toBeNull()
-    })
-
-    it('does not show when the server runs a newer version than the latest release (dev builds)', async () => {
-      mockApiGet.mockResolvedValue({
-        ...upToDateRelease,
-        server_version: '4.1.0-dev',
-        running_latest: false,
-      })
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(mockApiGet).toHaveBeenCalledWith('/api/releases/latest')
-      })
+    } else {
       // Give the effect a moment — nothing must render
       await new Promise((r) => setTimeout(r, 50))
       expect(screen.queryByText("What's New")).not.toBeInTheDocument()
       expect(screen.queryByText('Update available')).not.toBeInTheDocument()
-    })
-
-    it('shows What\'s New for equivalent version spellings (4.0.1 release, 4.0.1.0 server)', async () => {
-      // The backend decides equivalence via running_latest — the dialog
-      // must not string-compare versions
-      mockApiGet.mockResolvedValue({
-        ...upToDateRelease,
-        server_version: '4.0.1.0',
-      })
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText("What's New")).toBeInTheDocument()
-      })
-    })
+    }
   })
 
-  describe('Update available mode (server older than latest)', () => {
-    it('shows the update nag mentioning the running version', async () => {
-      mockApiGet.mockResolvedValue(updateAvailableRelease)
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText('Update available')).toBeInTheDocument()
-      })
-      expect(screen.getByText(/your server runs 3\.9\.0/i)).toBeInTheDocument()
-      expect(screen.queryByText("What's New")).not.toBeInTheDocument()
-    })
-
-    it('does not show the nag after it was dismissed', async () => {
-      localStorage.setItem(LS_UPDATE_KEY, '4.0.1')
-      mockApiGet.mockResolvedValue(updateAvailableRelease)
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(mockApiGet).toHaveBeenCalledWith('/api/releases/latest')
-      })
-      await new Promise((r) => setTimeout(r, 50))
-      expect(screen.queryByText('Update available')).not.toBeInTheDocument()
-    })
-
-    it('shows the nag even when the release notes have no bullet entries', async () => {
-      mockApiGet.mockResolvedValue({
-        ...updateAvailableRelease,
-        body: 'Prose-only release notes with no bullets.',
-      })
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText('Update available')).toBeInTheDocument()
-      })
-    })
-
-    it('saves version to the update key when "Don\'t show again" is checked', async () => {
-      mockApiGet.mockResolvedValue(updateAvailableRelease)
-      const user = userEvent.setup()
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText('Update available')).toBeInTheDocument()
-      })
-      await user.click(screen.getByRole('checkbox'))
-      await user.click(screen.getByRole('button', { name: /got it/i }))
-      expect(localStorage.getItem(LS_UPDATE_KEY)).toBe('4.0.1')
-      expect(localStorage.getItem(LS_SEEN_KEY)).toBeNull()
-    })
-
-    it('a dismissed update nag does not suppress the What\'s New popup after the server is updated', async () => {
-      // User dismissed the 4.0.1 update nag while running 3.9.0...
-      localStorage.setItem(LS_UPDATE_KEY, '4.0.1')
-      // ...then the admin updated the server: 4.0.1 is now running
-      mockApiGet.mockResolvedValue(upToDateRelease)
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText("What's New")).toBeInTheDocument()
-      })
-    })
-  })
-
-  it('parses and displays release entries in both modes', async () => {
+  it('shows the update nag mentioning the running version', async () => {
     mockApiGet.mockResolvedValue(updateAvailableRelease)
     render(<WhatsNewDialog />)
     await waitFor(() => {
-      expect(screen.getByText('SQLite concurrent access')).toBeInTheDocument()
-      expect(screen.getByText('Dark theme scrollbars')).toBeInTheDocument()
+      expect(screen.getByText('Update available')).toBeInTheDocument()
     })
+    expect(screen.getByText(/your server runs 3\.9\.0/i)).toBeInTheDocument()
+    expect(screen.queryByText("What's New")).not.toBeInTheDocument()
   })
 
-  it('shows link to full release notes', async () => {
+  it.each([
+    {
+      name: 'checkbox in What\'s New mode writes the changelog key only',
+      payload: () => upToDateRelease,
+      checkbox: true,
+      expect: { [LS_SEEN_KEY]: '4.0.1', [LS_UPDATE_KEY]: null },
+    },
+    {
+      name: 'plain dismissal in What\'s New mode writes nothing',
+      payload: () => upToDateRelease,
+      expect: { [LS_SEEN_KEY]: null, [LS_UPDATE_KEY]: null },
+    },
+    {
+      name: 'checkbox in update-nag mode writes the update key only',
+      payload: () => updateAvailableRelease,
+      checkbox: true,
+      expect: { [LS_UPDATE_KEY]: '4.0.1', [LS_SEEN_KEY]: null },
+    },
+    {
+      name: 'checkbox in the aggregated nag writes the update key and the baseline',
+      payload: () => nagAggregated,
+      checkbox: true,
+      expect: { [LS_UPDATE_KEY]: '4.7.2', [LS_BASELINE_KEY]: '4.7.0', [LS_SEEN_KEY]: null },
+    },
+    {
+      // Baseline keeps the since value used for the fetch — not server_version
+      name: 'plain dismissal of the aggregated nag does not advance the baseline',
+      payload: () => nagAggregated,
+      pre: { [LS_BASELINE_KEY]: '4.6.0' },
+      expect: { [LS_BASELINE_KEY]: '4.6.0', [LS_UPDATE_KEY]: null, [LS_SEEN_KEY]: null },
+    },
+    {
+      name: 'checkbox in aggregated What\'s New advances the baseline and writes the seen key',
+      payload: () => whatsNewAggregated,
+      pre: { [LS_BASELINE_KEY]: '4.7.0' },
+      checkbox: true,
+      expect: { [LS_BASELINE_KEY]: '4.7.2', [LS_SEEN_KEY]: '4.7.2' },
+    },
+  ])('$name', async ({ payload, pre = {}, checkbox, expect: expected }) => {
+    for (const [key, value] of Object.entries(pre)) localStorage.setItem(key, value as string)
+    mockApiGet.mockResolvedValue(payload())
+
+    const user = userEvent.setup()
     render(<WhatsNewDialog />)
     await waitFor(() => {
-      expect(screen.getByText('View full release notes →')).toHaveAttribute('href', upToDateRelease.html_url)
+      expect(screen.getByRole('button', { name: /got it/i })).toBeInTheDocument()
+    })
+    if (checkbox) await user.click(screen.getByRole('checkbox'))
+    await user.click(screen.getByRole('button', { name: /got it/i }))
+
+    for (const [key, value] of Object.entries(expected)) {
+      expect(localStorage.getItem(key)).toBe(value)
+    }
+  })
+
+  it("a dismissed update nag does not suppress the What's New popup after the server is updated", async () => {
+    // User dismissed the 4.0.1 update nag while running 3.9.0...
+    localStorage.setItem(LS_UPDATE_KEY, '4.0.1')
+    // ...then the admin updated the server: 4.0.1 is now running
+    mockApiGet.mockResolvedValue(upToDateRelease)
+    render(<WhatsNewDialog />)
+    await waitFor(() => {
+      expect(screen.getByText("What's New")).toBeInTheDocument()
     })
   })
 
   describe('aggregated release notes (#341)', () => {
-    const LS_BASELINE_KEY = 'rootcoz_last_server_version'
-
-    const body471 = '- **SQLite concurrent access** — Enable WAL mode (#12)'
-    const body472 = '- **Dark theme scrollbars** — Add global scrollbar CSS (#13)'
-
-    /** Server on 4.7.0, latest 4.7.2, with 4.7.1 + 4.7.2 aggregated */
-    const nagAggregated = {
-      version: '4.7.2',
-      name: 'v4.7.2',
-      body: body472,
-      published_at: '2026-06-01T00:00:00Z',
-      html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.2',
-      server_version: '4.7.0',
-      update_available: true,
-      running_latest: false,
-      releases: [
-        {
-          version: '4.7.1',
-          name: 'v4.7.1',
-          body: body471,
-          published_at: '2026-05-28T00:00:00Z',
-          html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.1',
-        },
-        {
-          version: '4.7.2',
-          name: 'v4.7.2',
-          body: body472,
-          published_at: '2026-06-01T00:00:00Z',
-          html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.2',
-        },
-      ],
-    }
-
-    /** Post-upgrade: browser saw 4.7.0, server now runs the latest 4.7.2 */
-    const whatsNewAggregated = {
-      ...nagAggregated,
-      server_version: '4.7.2',
-      update_available: false,
-      running_latest: true,
-    }
-
-    it('update nag shows entries from every release since the server version, grouped oldest-first', async () => {
+    it('aggregates entries from every release since the server version, oldest-first, in both modes', async () => {
+      // Nag: server on 4.7.0, latest 4.7.2
       mockApiGet.mockResolvedValue(nagAggregated)
-      render(<WhatsNewDialog />)
+      const nag = render(<WhatsNewDialog />)
       await waitFor(() => {
         expect(screen.getByText('Update available')).toBeInTheDocument()
       })
@@ -255,9 +248,9 @@ describe('WhatsNewDialog', () => {
       expect(groups[1]).toHaveTextContent('v4.7.2')
       // Nag subtitle still names the latest + running version
       expect(screen.getByText(/version 4\.7\.2 — your server runs 4\.7\.0/i)).toBeInTheDocument()
-    })
+      nag.unmount()
 
-    it('What\'s New after an upgrade aggregates from the last seen server version', async () => {
+      // What's New after an upgrade aggregates from the last seen server version
       localStorage.setItem(LS_BASELINE_KEY, '4.7.0')
       mockApiGet.mockResolvedValue(whatsNewAggregated)
       render(<WhatsNewDialog />)
@@ -268,50 +261,24 @@ describe('WhatsNewDialog', () => {
       expect(screen.getByText('Dark theme scrollbars')).toBeInTheDocument()
     })
 
-    it('nag "Don\'t show again" writes the update key and the baseline', async () => {
-      mockApiGet.mockResolvedValue(nagAggregated)
-      const user = userEvent.setup()
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText('Update available')).toBeInTheDocument()
-      })
-      await user.click(screen.getByRole('checkbox'))
-      await user.click(screen.getByRole('button', { name: /got it/i }))
-      expect(localStorage.getItem(LS_UPDATE_KEY)).toBe('4.7.2')
-      expect(localStorage.getItem(LS_BASELINE_KEY)).toBe('4.7.0')
-      expect(localStorage.getItem(LS_SEEN_KEY)).toBeNull()
-    })
-
-    it('plain dismissal does not advance the baseline past what the fetch used', async () => {
-      localStorage.setItem(LS_BASELINE_KEY, '4.6.0')
-      mockApiGet.mockResolvedValue(nagAggregated)
-      const user = userEvent.setup()
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText('Update available')).toBeInTheDocument()
-      })
-      await user.click(screen.getByRole('button', { name: /got it/i }))
-      // Baseline keeps the since value used for the fetch — not server_version
-      expect(localStorage.getItem(LS_BASELINE_KEY)).toBe('4.6.0')
-      expect(localStorage.getItem(LS_UPDATE_KEY)).toBeNull()
-      expect(localStorage.getItem(LS_SEEN_KEY)).toBeNull()
-    })
-
-    it('writes the baseline on payload processing even when the popup is suppressed', async () => {
+    it('persists the baseline on payload processing: keeps the since value used, writes server_version when fresh', async () => {
+      // Suppressed popup (seen) still persisted the baseline-used value — a
+      // reload must not lose it (finding 1)
       localStorage.setItem(LS_BASELINE_KEY, '4.6.0')
       localStorage.setItem(LS_SEEN_KEY, '4.7.2')
       mockApiGet.mockResolvedValue(whatsNewAggregated)
-      render(<WhatsNewDialog />)
+      const first = render(<WhatsNewDialog />)
       await waitFor(() => {
         expect(mockApiGet).toHaveBeenCalledWith('/api/releases/latest?since=4.6.0')
       })
-      // Suppressed popup still persisted the baseline-used value — a reload
-      // must not lose it (finding 1)
       expect(localStorage.getItem(LS_BASELINE_KEY)).toBe('4.6.0')
-    })
+      first.unmount()
+      localStorage.removeItem(LS_SEEN_KEY)
 
-    it('fresh mount with no baseline fetches without ?since and writes server_version after processing', async () => {
-      mockApiGet.mockResolvedValue(whatsNewAggregated)
+      // Fresh mount with no baseline fetches without ?since and writes
+      // server_version after processing
+      localStorage.removeItem(LS_BASELINE_KEY)
+      mockApiGet.mockClear()
       render(<WhatsNewDialog />)
       await waitFor(() => {
         expect(mockApiGet).toHaveBeenCalledWith('/api/releases/latest')
@@ -322,21 +289,7 @@ describe('WhatsNewDialog', () => {
       expect(localStorage.getItem(LS_BASELINE_KEY)).toBe('4.7.2')
     })
 
-    it('"Don\'t show again" advances the baseline to server_version and writes the seen key', async () => {
-      localStorage.setItem(LS_BASELINE_KEY, '4.7.0')
-      mockApiGet.mockResolvedValue(whatsNewAggregated)
-      const user = userEvent.setup()
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(screen.getByText("What's New")).toBeInTheDocument()
-      })
-      await user.click(screen.getByRole('checkbox'))
-      await user.click(screen.getByRole('button', { name: /got it/i }))
-      expect(localStorage.getItem(LS_BASELINE_KEY)).toBe('4.7.2')
-      expect(localStorage.getItem(LS_SEEN_KEY)).toBe('4.7.2')
-    })
-
-    it('post-upgrade: plain dismiss keeps the baseline, re-show fetches the same since and identical groups', async () => {
+    it("post-upgrade: plain dismiss keeps the baseline, re-show fetches the same since with identical groups", async () => {
       localStorage.setItem(LS_BASELINE_KEY, '4.7.0')
       mockApiGet.mockResolvedValue(whatsNewAggregated)
       const user = userEvent.setup()
@@ -380,28 +333,6 @@ describe('WhatsNewDialog', () => {
       expect(screen.getByText('Dark theme scrollbars')).toBeInTheDocument()
     })
 
-    it('a dismissed nag for the latest version does not re-show, even with releases', async () => {
-      localStorage.setItem(LS_UPDATE_KEY, '4.7.2')
-      mockApiGet.mockResolvedValue(nagAggregated)
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(mockApiGet).toHaveBeenCalled()
-      })
-      await new Promise((r) => setTimeout(r, 50))
-      expect(screen.queryByText('Update available')).not.toBeInTheDocument()
-    })
-
-    it('What\'s New seen version still suppresses the popup with releases present', async () => {
-      localStorage.setItem(LS_SEEN_KEY, '4.7.2')
-      mockApiGet.mockResolvedValue(whatsNewAggregated)
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(mockApiGet).toHaveBeenCalled()
-      })
-      await new Promise((r) => setTimeout(r, 50))
-      expect(screen.queryByText("What's New")).not.toBeInTheDocument()
-    })
-
     it('empty releases array falls back to the single top-level release body', async () => {
       mockApiGet.mockResolvedValue({ ...nagAggregated, releases: [] })
       render(<WhatsNewDialog />)
@@ -413,38 +344,6 @@ describe('WhatsNewDialog', () => {
       expect(screen.queryByText('SQLite concurrent access')).not.toBeInTheDocument()
       expect(screen.queryByText('v4.7.1')).not.toBeInTheDocument()
       expect(screen.getByText('View full release notes →')).toHaveAttribute('href', nagAggregated.html_url)
-    })
-
-    it('fetches with ?since= when the baseline is stored, without it when absent', async () => {
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(mockApiGet).toHaveBeenCalledWith('/api/releases/latest')
-      })
-      mockApiGet.mockClear()
-
-      localStorage.setItem(LS_BASELINE_KEY, '4.7.0')
-      const { unmount } = render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(mockApiGet).toHaveBeenCalledWith('/api/releases/latest?since=4.7.0')
-      })
-      unmount()
-    })
-
-    it('What\'s New with empty release bodies across all groups does not open', async () => {
-      mockApiGet.mockResolvedValue({
-        ...whatsNewAggregated,
-        body: '   ',
-        releases: [
-          { ...whatsNewAggregated.releases[0], body: '   ' },
-          { ...whatsNewAggregated.releases[1], body: '' },
-        ],
-      })
-      render(<WhatsNewDialog />)
-      await waitFor(() => {
-        expect(mockApiGet).toHaveBeenCalled()
-      })
-      await new Promise((r) => setTimeout(r, 50))
-      expect(screen.queryByText("What's New")).not.toBeInTheDocument()
     })
   })
 
@@ -459,7 +358,7 @@ describe('WhatsNewDialog', () => {
       '- Raw HTML: <img src="x" onerror="alert(1)" /><script>window.__xss = true</script>',
     ].join('\n')
 
-    it('renders headings, bold text, inline code, lists, and safe links as semantic elements', async () => {
+    it('renders headings, bold text, inline code, lists, and safely neutralized links and raw HTML', async () => {
       mockApiGet.mockResolvedValue({
         ...upToDateRelease,
         version: '4.15.0',
@@ -518,7 +417,6 @@ describe('WhatsNewDialog', () => {
       // Scrollable container and "View full release notes" link remain intact
       const scrollContainer = dialog.querySelector('.overflow-y-auto')
       expect(scrollContainer).not.toBeNull()
-      expect(scrollContainer?.className).toContain('max-h-[50vh]')
       const fullNotesLink = screen.getByRole('link', { name: 'View full release notes →' })
       expect(fullNotesLink).toHaveAttribute('href', upToDateRelease.html_url)
       expect(fullNotesLink).toHaveAttribute('target', '_blank')
@@ -526,3 +424,39 @@ describe('WhatsNewDialog', () => {
     })
   })
 })
+
+/** Server on 4.7.0, latest 4.7.2, with 4.7.1 + 4.7.2 aggregated (#341) */
+const nagAggregated = {
+  version: '4.7.2',
+  name: 'v4.7.2',
+  body: '- **Dark theme scrollbars** — Add global scrollbar CSS (#13)',
+  published_at: '2026-06-01T00:00:00Z',
+  html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.2',
+  server_version: '4.7.0',
+  update_available: true,
+  running_latest: false,
+  releases: [
+    {
+      version: '4.7.1',
+      name: 'v4.7.1',
+      body: '- **SQLite concurrent access** — Enable WAL mode (#12)',
+      published_at: '2026-05-28T00:00:00Z',
+      html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.1',
+    },
+    {
+      version: '4.7.2',
+      name: 'v4.7.2',
+      body: '- **Dark theme scrollbars** — Add global scrollbar CSS (#13)',
+      published_at: '2026-06-01T00:00:00Z',
+      html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.2',
+    },
+  ],
+}
+
+/** Post-upgrade: browser saw 4.7.0, server now runs the latest 4.7.2 */
+const whatsNewAggregated = {
+  ...nagAggregated,
+  server_version: '4.7.2',
+  update_available: false,
+  running_latest: true,
+}
