@@ -428,7 +428,10 @@ def _open_trusted_staging_parent(base_dir: Path, *, euid: int) -> tuple[int, Pat
         _raise_staging_oserror(exc, f"opening backup staging root {base_dir}")
     sub_fd: int | None = None
     try:
-        base_st = os.fstat(base_fd)
+        try:
+            base_st = os.fstat(base_fd)
+        except OSError as exc:
+            _raise_staging_oserror(exc, f"inspecting backup staging root {base_dir}")
         if _is_rename_safe_parent(base_st, euid):
             fd = base_fd
             base_fd = -1
@@ -453,10 +456,15 @@ def _open_trusted_staging_parent(base_dir: Path, *, euid: int) -> tuple[int, Pat
             _raise_staging_oserror(
                 exc, f"opening backup staging container {container_path}"
             )
-        sub_st = os.fstat(sub_fd)
-        if created and stat.S_ISDIR(sub_st.st_mode) and sub_st.st_uid == euid:
-            os.fchmod(sub_fd, 0o700)
+        try:
             sub_st = os.fstat(sub_fd)
+            if created and stat.S_ISDIR(sub_st.st_mode) and sub_st.st_uid == euid:
+                os.fchmod(sub_fd, 0o700)
+                sub_st = os.fstat(sub_fd)
+        except OSError as exc:
+            _raise_staging_oserror(
+                exc, f"securing backup staging container {container_path}"
+            )
         if not (
             _is_private_owned_dir(sub_st, euid) and (sub_st.st_mode & 0o700) == 0o700
         ):
@@ -647,11 +655,13 @@ def _cleanup_opened_staging_dir(
 
     Caller retains ownership of *dir_fd* and *parent_fd*. Releasing the lock
     before unlinking lock marker files avoids NFS ``.nfs*`` silly-rename files
-    that would keep *work_dir* non-empty during ``rmdir``. When *parent_fd* is
-    ``None``, the parent-side entry check and ``rmdir`` are skipped and
-    recorded in ``DeleteResult.failed`` with markers preserved for later
-    reclaim. If any payload entry fails to delete, parent verification fails,
-    or ``rmdir`` fails, the reclaim lock marker is preserved (or restored) so
+    that would keep *work_dir* non-empty during ``rmdir``. Enforces that
+    *parent_fd* is rename-safe before unlinking lock markers or calling
+    ``rmdir``; when *parent_fd* is ``None`` or fails the rename-safe parent
+    check, parent-side deletion is skipped and recorded in
+    ``DeleteResult.failed`` with markers preserved for later reclaim. If any
+    payload entry fails to delete, parent verification fails, or ``rmdir``
+    fails, the reclaim lock marker is preserved (or restored) so
     ``reclaim_abandoned_backups`` can retry cleanup on a later startup.
     """
     try:
@@ -681,6 +691,27 @@ def _cleanup_opened_staging_dir(
     if parent_fd is None:
         logger.warning(
             "Cannot remove staging directory %s without parent fd; "
+            "keeping %s for later reclaim",
+            work_dir,
+            _STAGING_LOCK_FILENAME,
+        )
+        return DeleteResult(nbytes=nbytes, entries=entries, failed=1)
+
+    try:
+        parent_st = os.fstat(parent_fd)
+    except OSError as exc:
+        logger.warning(
+            "Cannot verify parent directory for staging directory %s is "
+            "rename-safe (%s); keeping %s for later reclaim",
+            work_dir,
+            exc,
+            _STAGING_LOCK_FILENAME,
+        )
+        return DeleteResult(nbytes=nbytes, entries=entries, failed=1)
+
+    if not _is_rename_safe_parent(parent_st, os.geteuid()):
+        logger.warning(
+            "Parent directory for staging directory %s is not rename-safe; "
             "keeping %s for later reclaim",
             work_dir,
             _STAGING_LOCK_FILENAME,
@@ -1104,6 +1135,18 @@ def reclaim_abandoned_backups(
     return (reclaimed, seen)
 
 
+def _is_source_db_missing(db_path: Path, *, reraise_io_errors: bool) -> bool:
+    try:
+        db_st = os.stat(db_path)
+    except FileNotFoundError, NotADirectoryError:
+        return True
+    except OSError:
+        if reraise_io_errors:
+            raise
+        return False
+    return not stat.S_ISREG(db_st.st_mode)
+
+
 def create_compressed_db_backup(
     db_path: Path,
     *,
@@ -1122,7 +1165,7 @@ def create_compressed_db_backup(
             raise BackupCancelledError("Database backup cancelled")
 
     _check_cancelled()
-    if not db_path.is_file():
+    if _is_source_db_missing(db_path, reraise_io_errors=True):
         raise BackupSourceMissingError(f"Database file not found: {db_path.name}")
 
     try:
@@ -1296,7 +1339,7 @@ def create_compressed_db_backup(
                             )
                         )
                     except sqlite3.OperationalError as exc:
-                        if not db_path.is_file():
+                        if _is_source_db_missing(db_path, reraise_io_errors=False):
                             raise BackupSourceMissingError(
                                 f"Database file not found: {db_path.name}"
                             ) from exc

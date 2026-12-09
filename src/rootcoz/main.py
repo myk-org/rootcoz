@@ -17867,11 +17867,11 @@ async def download_database_backup(request: Request) -> Response:
         outcome: Literal["success", "failure", "denied"],
         details: dict[str, Any],
     ) -> None:
-        if not db_path.is_file():
-            logger.info("[AUDIT] %s", message, extra={"dedup_exempt": True})
-            return
         with anyio.CancelScope(shield=True):
             try:
+                if not await _start_tracked_backup_thread(db_path.is_file):
+                    logger.info("[AUDIT] %s", message, extra={"dedup_exempt": True})
+                    return
                 await _audit(
                     message=message,
                     outcome=outcome,

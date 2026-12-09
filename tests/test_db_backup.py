@@ -267,6 +267,48 @@ class TestCreateCompressedDbBackup:
         with pytest.raises(db_backup.BackupSourceMissingError):
             db_backup.create_compressed_db_backup(missing, temp_root=tmp_path)
 
+    def test_stat_oserror_propagates_while_missing_or_directory_raises_source_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
+        staging = tmp_path / "staging"
+        real_stat = os.stat
+
+        for injected in (
+            PermissionError(errno.EACCES, "permission denied"),
+            OSError(errno.EIO, "i/o error"),
+        ):
+
+            def _fail_stat(
+                path: Any, *args: Any, _exc: OSError = injected, **kwargs: Any
+            ) -> os.stat_result:
+                if os.fspath(path) == os.fspath(db_path):
+                    raise _exc
+                return real_stat(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "stat", _fail_stat)
+            with pytest.raises(type(injected)) as exc_info:
+                db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+            assert not isinstance(exc_info.value, db_backup.BackupSourceMissingError)
+            assert exc_info.value.errno == injected.errno
+
+        monkeypatch.setattr(os, "stat", real_stat)
+
+        dir_as_db = tmp_path / "source" / "dir.db"
+        dir_as_db.mkdir()
+        with pytest.raises(db_backup.BackupSourceMissingError):
+            db_backup.create_compressed_db_backup(dir_as_db, temp_root=staging)
+
+        missing_db = tmp_path / "source" / "missing.db"
+        with pytest.raises(db_backup.BackupSourceMissingError):
+            db_backup.create_compressed_db_backup(missing_db, temp_root=staging)
+
+        assert _leaked_backup_dirs(staging, db_path.parent) == []
+
     def test_cantopen_on_existing_db_propagates_operational_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -296,6 +338,64 @@ class TestCreateCompressedDbBackup:
 
         assert not isinstance(exc_info.value, db_backup.BackupSourceMissingError)
         assert exc_info.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+        assert _leaked_backup_dirs(staging, db_path.parent) == []
+
+    @pytest.mark.parametrize(
+        "fallback_stat_err",
+        [
+            PermissionError(errno.EACCES, "permission denied"),
+            OSError(errno.EIO, "i/o error"),
+        ],
+        ids=["eacces", "eio"],
+    )
+    def test_cantopen_fallback_stat_io_error_reraises_operational_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fallback_stat_err: OSError,
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        src_uri = f"{db_path.resolve().as_uri()}?mode=rw"
+        real_connect = sqlite3.connect
+        real_stat = os.stat
+        connect_failed = False
+        fallback_stat_calls = 0
+
+        cantopen_err = sqlite3.OperationalError("unable to open database file")
+        cantopen_err.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+
+        def fake_connect(
+            database: str, *args: Any, **kwargs: Any
+        ) -> sqlite3.Connection:
+            nonlocal connect_failed
+            if kwargs.get("uri") and database == src_uri:
+                connect_failed = True
+                raise cantopen_err
+            return real_connect(database, *args, **kwargs)
+
+        def fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            nonlocal fallback_stat_calls
+            if connect_failed and os.fspath(path) == os.fspath(db_path):
+                fallback_stat_calls += 1
+                raise fallback_stat_err
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", fake_connect)
+        monkeypatch.setattr(os, "stat", fake_stat)
+
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+
+        assert exc_info.value is cantopen_err
+        assert not isinstance(exc_info.value, db_backup.BackupSourceMissingError)
+        assert exc_info.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+        assert fallback_stat_calls == 1
         assert _leaked_backup_dirs(staging, db_path.parent) == []
 
     def test_wal_backup_completes_without_livelock_under_concurrent_writes(
@@ -2113,6 +2213,78 @@ class TestCreateCompressedDbBackup:
             assert stat.S_IMODE(container.stat().st_mode) == 0o770
         assert sentinel.read_bytes() == b"untouched"
 
+    @pytest.mark.parametrize("fail_op", ["fchmod", "fstat"])
+    def test_staging_container_fstat_or_fchmod_oserror_falls_back_to_db_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_op: str
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        os.chmod(db_path.parent, 0o700)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (7)")
+            conn.commit()
+
+        temp_root = tmp_path / "group-temp"
+        temp_root.mkdir()
+        os.chmod(temp_root, 0o770)
+        container = temp_root / db_backup._staging_parent_name(os.geteuid())
+
+        real_fstat = os.fstat
+        real_fchmod = os.fchmod
+        real_open_parent = db_backup._open_trusted_staging_parent
+        injected = False
+        primary_errors: list[BaseException] = []
+
+        def _is_primary_container_fd(fd: int) -> bool:
+            if not container.exists():
+                return False
+            st = real_fstat(fd)
+            c_st = os.lstat(container)
+            return (st.st_dev, st.st_ino) == (c_st.st_dev, c_st.st_ino)
+
+        def _fail_fchmod(fd: int, mode: int) -> None:
+            nonlocal injected
+            if not injected and _is_primary_container_fd(fd):
+                injected = True
+                raise OSError(errno.EPERM, "fchmod failed")
+            real_fchmod(fd, mode)
+
+        def _fail_fstat(fd: int) -> os.stat_result:
+            nonlocal injected
+            if not injected and _is_primary_container_fd(fd):
+                injected = True
+                raise OSError(errno.EIO, "fstat failed")
+            return real_fstat(fd)
+
+        def _spy_open_parent(base_dir: Path, *, euid: int) -> tuple[int, Path]:
+            try:
+                return real_open_parent(base_dir, euid=euid)
+            except BaseException as exc:
+                if base_dir == temp_root:
+                    primary_errors.append(exc)
+                raise
+
+        monkeypatch.setattr(db_backup, "_open_trusted_staging_parent", _spy_open_parent)
+        if fail_op == "fchmod":
+            monkeypatch.setattr(os, "fchmod", _fail_fchmod)
+        else:
+            monkeypatch.setattr(os, "fstat", _fail_fstat)
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=temp_root)
+        try:
+            assert injected is True
+            assert len(primary_errors) == 1
+            assert isinstance(primary_errors[0], db_backup.BackupStagingError)
+            assert artifact.work_dir.parent == db_path.parent
+            assert artifact.archive_path.is_file()
+            raw = zstd.decompress(artifact.archive_path.read_bytes())
+            assert len(raw) == artifact.uncompressed_bytes
+        finally:
+            artifact.cleanup()
+
+        assert not artifact.work_dir.exists()
+
     def test_full_temp_root_and_squatted_db_parent_raises_staging_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2383,6 +2555,66 @@ class TestCreateCompressedDbBackup:
         moved_lock = moved / db_backup._STAGING_LOCK_FILENAME
         assert list(moved.iterdir()) == [moved_lock]
         assert stat.S_IMODE(moved_lock.stat().st_mode) == 0o600
+
+    def test_cleanup_opened_staging_dir_refuses_non_rename_safe_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shared_parent = tmp_path / "shared-parent"
+        shared_parent.mkdir()
+        os.chmod(shared_parent, 0o770)
+        assert stat.S_IMODE(shared_parent.stat().st_mode) == 0o770
+
+        work_dir = _make_abandoned_staging_dir(shared_parent, "db-backup-shared")
+        (work_dir / "snapshot.db").write_bytes(b"payload")
+        lock_path = work_dir / db_backup._STAGING_LOCK_FILENAME
+
+        real_unlink = os.unlink
+        real_rmdir = os.rmdir
+        unlinked_names: list[str] = []
+        rmdir_calls: list[str] = []
+
+        def _spy_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+            unlinked_names.append(os.fspath(path))
+            if dir_fd is None:
+                real_unlink(path)
+            else:
+                real_unlink(path, dir_fd=dir_fd)
+
+        def _spy_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
+            rmdir_calls.append(os.fspath(path))
+            if dir_fd is None:
+                real_rmdir(path)
+            else:
+                real_rmdir(path, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "unlink", _spy_unlink)
+        monkeypatch.setattr(os, "rmdir", _spy_rmdir)
+
+        parent_fd = os.open(shared_parent, db_backup.DIR_OPEN_FLAGS)
+        dir_fd: int | None = None
+        try:
+            dir_fd = os.open(work_dir.name, db_backup.DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            work_st = os.fstat(dir_fd)
+            result = db_backup._cleanup_opened_staging_dir(
+                work_dir,
+                None,
+                dir_fd=dir_fd,
+                parent_fd=parent_fd,
+                entry_name=work_dir.name,
+                expected_dir_id=(work_st.st_dev, work_st.st_ino),
+            )
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+            os.close(parent_fd)
+
+        assert result.failed == 1
+        assert db_backup._STAGING_LOCK_FILENAME not in unlinked_names
+        assert rmdir_calls == []
+        assert work_dir.is_dir()
+        assert not (work_dir / "snapshot.db").exists()
+        assert lock_path.is_file()
+        assert list(work_dir.iterdir()) == [lock_path]
 
 
 # ---------------------------------------------------------------------------
@@ -3180,6 +3412,95 @@ class TestAdminDbBackupEndpoint:
         assert events[0]["action"] == "admin.db_backup"
         assert events[0]["outcome"] == "failure"
         assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "client_disconnected"
+
+    def test_pre_stream_abort_audit_checks_db_is_file_off_loop_via_tracked_thread(
+        self,
+        api_client,
+        temp_db_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rootcoz import main as app_main
+
+        worker_entered = threading.Event()
+        abort_started = threading.Event()
+
+        def _waiting_backup(
+            db_path: Path,
+            *,
+            temp_root: Path | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> db_backup.DatabaseBackupArtifact:
+            worker_entered.set()
+            assert cancel_event is not None
+            assert cancel_event.wait(timeout=5.0)
+            raise db_backup.BackupCancelledError("cancelled")
+
+        real_start_tracked = app_main._start_tracked_backup_thread
+        tracked_fns: list[Callable[[], Any]] = []
+
+        def _spy_start_tracked(
+            fn: Callable[[], Any], *, cancel_event: threading.Event | None = None
+        ) -> asyncio.Future[Any]:
+            tracked_fns.append(fn)
+            return real_start_tracked(fn, cancel_event=cancel_event)
+
+        real_is_file = Path.is_file
+        is_file_tids: list[int] = []
+
+        def _spy_is_file(self: Path, *args: Any, **kwargs: Any) -> bool:
+            if abort_started.is_set() and self == temp_db_path:
+                is_file_tids.append(threading.get_ident())
+            return real_is_file(self, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup, "create_compressed_db_backup", _waiting_backup)
+        monkeypatch.setattr(
+            app_main, "_start_tracked_backup_thread", _spy_start_tracked
+        )
+        monkeypatch.setattr(Path, "is_file", _spy_is_file)
+
+        sent_statuses: list[int] = []
+        loop_tid: int | None = None
+
+        async def _drive() -> None:
+            nonlocal loop_tid
+            loop_tid = threading.get_ident()
+            disconnect_event = asyncio.Event()
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ]
+            )
+            receive = _make_asgi_receive(disconnect_event)
+
+            async def send(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.start":
+                    sent_statuses.append(message["status"])
+
+            req_task = asyncio.create_task(app_main.app(scope, receive, send))
+            assert await asyncio.to_thread(worker_entered.wait, 5.0)
+
+            abort_started.set()
+            disconnect_event.set()
+            await req_task
+            await app_main._wait_for_backup_threads()
+
+        asyncio.run(_drive())
+
+        assert sent_statuses == [499]
+        assert loop_tid is not None
+        assert len(is_file_tids) >= 1
+        assert all(tid != loop_tid for tid in is_file_tids)
+        assert any(
+            getattr(fn, "__self__", None) == temp_db_path
+            and getattr(fn, "__func__", None) is _spy_is_file
+            for fn in tracked_fns
+        )
+
+        events = _db_backup_audit_events()
+        assert len(events) == 1
+        assert events[0]["outcome"] == "failure"
         assert events[0]["details"]["reason"] == "client_disconnected"
 
     def test_pre_header_disconnect_watcher_exception_aborts_worker_and_returns_499(

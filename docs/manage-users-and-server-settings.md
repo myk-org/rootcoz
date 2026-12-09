@@ -323,7 +323,7 @@ rootcoz admin db-backup -o backup.db.zst
   sqlite3 "$verify_dir/results.db" "PRAGMA integrity_check;"
   ```
 
-  An intact database prints `ok`. Verification checks the archive in isolation and does not install it: to restore, stop RootCoz first and move the existing database file together with its `-wal` and `-shm` sidecars aside before placing the verified `results.db` into the data directory.
+  An intact database prints `ok`. Verification checks the archive in isolation and does not install it: to restore, stop RootCoz first and move the existing database file together with its `-wal` and `-shm` sidecars aside before placing the verified database at the exact configured `DB_PATH` (default `<data-dir>/results.db`) — install it at that path, not merely next to the old file, so a deployment with a custom database basename never leaves `DB_PATH` empty on restart.
 
 > **Warning:** The encryption secret is never included in the SQLite backup. Preserve and restore the original encryption secret alongside your backup procedure whether it is supplied via `ROOTCOZ_ENCRYPTION_KEY` or the auto-generated key file at `$XDG_DATA_HOME/rootcoz/.encryption_key` (default `~/.local/share/rootcoz/.encryption_key`). `PRAGMA integrity_check` verifies SQLite structure only (not the encryption key): restoring with a missing or mismatched encryption secret breaks decryption of stored tracker tokens, AI credentials, and encrypted server settings, and invalidates existing API keys.
 
