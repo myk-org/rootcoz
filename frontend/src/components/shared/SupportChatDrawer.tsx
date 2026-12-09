@@ -11,12 +11,19 @@ const LS_WIDTH_KEY = 'rootcoz-support-chat-width'
 const DEFAULT_WIDTH = 440
 const MIN_WIDTH = 320
 const KEYBOARD_RESIZE_STEP = 24
-const MOBILE_BREAKPOINT_PX = 768
+// Match Tailwind's `md:` breakpoint (`48rem`) so browser default font-size
+// scaling keeps JS focus trapping aligned with the CSS full-screen sheet.
+const DESKTOP_MEDIA_QUERY = '(min-width: 48rem)'
+const MOBILE_FALLBACK_BREAKPOINT_PX = 768
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 function isMobileViewport(): boolean {
-  return typeof window !== 'undefined' && window.innerWidth < MOBILE_BREAKPOINT_PX
+  if (typeof window === 'undefined') return false
+  if (typeof window.matchMedia === 'function') {
+    return !window.matchMedia(DESKTOP_MEDIA_QUERY).matches
+  }
+  return window.innerWidth < MOBILE_FALLBACK_BREAKPOINT_PX
 }
 
 function getMaxWidth(): number {
@@ -94,7 +101,8 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
     }
   }, [])
 
-  // Re-clamp width whenever the viewport resizes so the drawer never overflows.
+  // Re-clamp width whenever the viewport resizes so the drawer never overflows,
+  // and keep mobile/desktop modal state aligned with the `48rem` media query.
   useEffect(() => {
     const handleResize = () => {
       const nextMax = getMaxWidth()
@@ -107,8 +115,16 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
         return clamped
       })
     }
+    const mediaQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(DESKTOP_MEDIA_QUERY)
+        : null
     window.addEventListener('resize', handleResize)
-    return () => window.removeEventListener('resize', handleResize)
+    mediaQuery?.addEventListener('change', handleResize)
+    return () => {
+      window.removeEventListener('resize', handleResize)
+      mediaQuery?.removeEventListener('change', handleResize)
+    }
   }, [])
 
   const applyWidth = useCallback((nextWidth: number, persist: boolean) => {

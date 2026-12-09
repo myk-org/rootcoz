@@ -990,6 +990,10 @@ def test_format_chat_ai_user_error_generic_auth_non_admin() -> None:
         "Client error '401 Unauthorized' for url 'http://127.0.0.1:9100/sessions/abc/prompt'",
         "HTTP 401: Unauthorized",
         "status_code=401",
+        '{"statusCode":401,"message":"Access denied"}',
+        '{"code":"401","message":"Access denied due to invalid subscription key or wrong API endpoint."}',
+        "403 Your API key was reported as leaked",
+        "HTTP 429 Too Many Requests; 401 Unauthorized",
         "Unauthorized",
         "Error: Unauthorized",
     ],
@@ -1437,6 +1441,10 @@ def _scripted_result(monkeypatch: pytest.MonkeyPatch, result: AIResult) -> None:
         ("401 Unauthorized: sk-user-secret", "authentication required"),
         ("401 status code (no body)", "authentication required"),
         ("HTTP 401: invalid_api_key", "authentication required"),
+        ('{"statusCode":401,"message":"denied"}', "authentication required"),
+        ('{"code":"401","message":"bad subscription"}', "authentication required"),
+        ("403 Your API key was reported as leaked", "authentication required"),
+        ("HTTP 429 Too Many Requests; 401 Unauthorized", "authentication required"),
         ("HTTP 429 Too Many Requests: Limit 1000, Requested 401.", "AI call failed"),
         ("upstream said no", "AI call failed"),
     ],
@@ -1468,6 +1476,23 @@ async def test_user_credential_failure_tokens_survive_partial_narration(
     result = await real_call_ai_once("prompt", ai_provider="openai", ai_model="model")
     assert result.text == expected
     assert result.error == expected
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_on_rotation_preserves_401_auth_signal() -> None:
+    """Mid-turn server key rotation uses the shared auth matcher (not legacy 3 phrases)."""
+    client = AsyncMock()
+    client.delete_session = AsyncMock()
+    failed = ai_client.AIResult(
+        success=False,
+        text="401 invalid API key",
+        error="401 invalid API key",
+        session_id="sid-rot-1",
+    )
+    collapsed = await ai_client._fail_closed_on_rotation(failed, client)
+    assert collapsed.text == "authentication required"
+    assert collapsed.error == "authentication required"
+    assert collapsed.session_id is None
 
 
 @pytest.mark.asyncio
@@ -1844,20 +1869,31 @@ async def test_tracked_server_session_after_rotation_is_unavailable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_template", "expected_signal"),
+    [
+        ("Incorrect API key provided: {key}", "authentication required"),
+        ("Upstream gateway error echoing {key}", "AI call failed"),
+    ],
+)
 async def test_server_key_rotated_mid_turn_fails_closed(
-    initialized_db, monkeypatch: pytest.MonkeyPatch
+    initialized_db,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_template: str,
+    expected_signal: str,
 ) -> None:
     """A mid-turn rotation keeps no old-keyed cause, session or text."""
     old_key = "server-key-" + "o" * 20  # pragma: allowlist secret
     await storage.set_server_ai_credential("openai", old_key, "admin")
     delete = AsyncMock()
+    raw_error = raw_template.format(key=old_key)
 
     async def rotate_then_fail(*_args: Any, **_kwargs: Any) -> AIResult:
         await storage.set_server_ai_credential("openai", "rotated-" + "n" * 20, "admin")
         return AIResult(
             success=False,
-            text=f"Incorrect API key provided: {old_key}",
-            error=f"Incorrect API key provided: {old_key}",
+            text=raw_error,
+            error=raw_error,
             session_id="s-rot",
         )
 
@@ -1874,7 +1910,8 @@ async def test_server_key_rotated_mid_turn_fails_closed(
     monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: sidecar)
     result = await real_call_ai_once("prompt", ai_provider="openai", ai_model="model")
     assert result.success is False
-    assert result.text == "AI call failed"
+    assert result.text == expected_signal
+    assert result.error == expected_signal
     assert old_key not in result.text
     assert old_key not in (result.error or "")
     delete.assert_awaited_once_with("s-rot")

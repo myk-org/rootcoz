@@ -439,38 +439,69 @@ describe('SupportChatDrawer', () => {
       expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
     })
 
-    it('moves focus into the drawer on open and traps Tab focus inside the full-screen mobile overlay', () => {
+    it('moves focus into the drawer on open and wraps Tab/Shift+Tab inside the full-screen mobile overlay (including matchMedia 48rem)', () => {
       setupIdleMocks()
-      setViewportWidth(390) // mobile (< 768px)
-      render(
-        <MemoryRouter>
-          <button type="button" data-testid="background-control">
-            Behind Panel
-          </button>
-          <SupportChatDrawer config={BASE_CONFIG} onClose={vi.fn()} />
-        </MemoryRouter>,
-      )
+      // Simulate large root font size (e.g. 20px => 48rem = 960px) on an 800px viewport:
+      // innerWidth > 768, yet matchMedia('(min-width: 48rem)').matches is false.
+      setViewportWidth(800)
+      const originalMatchMedia = window.matchMedia
+      Object.defineProperty(window, 'matchMedia', {
+        writable: true,
+        configurable: true,
+        value: vi.fn().mockImplementation((query: string) => ({
+          matches: query !== '(min-width: 48rem)',
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      })
 
-      const drawer = screen.getByTestId('support-chat-drawer')
-      const closeBtn = screen.getByRole('button', { name: 'Close Support Chat' })
-      const bgBtn = screen.getByTestId('background-control')
+      try {
+        render(
+          <MemoryRouter>
+            <button type="button" data-testid="background-control">
+              Behind Panel
+            </button>
+            <SupportChatDrawer config={BASE_CONFIG} onClose={vi.fn()} />
+          </MemoryRouter>,
+        )
 
-      expect(drawer).toHaveAttribute('role', 'dialog')
-      expect(drawer).toHaveAttribute('aria-modal', 'true')
-      expect(closeBtn).toHaveFocus()
+        const drawer = screen.getByTestId('support-chat-drawer')
+        const closeBtn = screen.getByRole('button', { name: 'Close Support Chat' })
+        const bgBtn = screen.getByTestId('background-control')
 
-      // Shift+Tab from first focusable element wraps inside the panel (never reaches bgBtn)
-      fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
-      expect(drawer.contains(document.activeElement)).toBe(true)
-      expect(bgBtn).not.toHaveFocus()
+        expect(drawer).toHaveAttribute('role', 'dialog')
+        expect(drawer).toHaveAttribute('aria-modal', 'true')
+        expect(closeBtn).toHaveFocus()
 
-      // Tab from last focusable element wraps back to first focusable element inside the panel
-      fireEvent.keyDown(window, { key: 'Tab' })
-      expect(closeBtn).toHaveFocus()
-      expect(bgBtn).not.toHaveFocus()
+        const focusables = Array.from(
+          drawer.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter(el => !el.classList.contains('hidden'))
+        expect(focusables.length).toBeGreaterThan(1)
+        const lastFocusable = focusables[focusables.length - 1]
+        expect(lastFocusable).not.toBe(closeBtn)
 
-      // Restore desktop viewport for subsequent tests
-      setViewportWidth(1280)
+        // Shift+Tab from first focusable wraps specifically to the LAST focusable control inside the panel
+        fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+        expect(lastFocusable).toHaveFocus()
+        expect(closeBtn).not.toHaveFocus()
+        expect(bgBtn).not.toHaveFocus()
+
+        // Tab from last focusable wraps specifically back to the FIRST focusable control (closeBtn)
+        fireEvent.keyDown(window, { key: 'Tab' })
+        expect(closeBtn).toHaveFocus()
+        expect(lastFocusable).not.toHaveFocus()
+        expect(bgBtn).not.toHaveFocus()
+      } finally {
+        Object.defineProperty(window, 'matchMedia', {
+          writable: true,
+          configurable: true,
+          value: originalMatchMedia,
+        })
+        setViewportWidth(1280)
+      }
     })
   })
 })

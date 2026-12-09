@@ -95,7 +95,12 @@ export function BulkUpdateBar() {
   // Viewers may read the report but every edit endpoint rejects them.
   const isViewer = role === 'viewer'
   const barRef = useRef<HTMLDivElement | null>(null)
+  const standaloneErrorRef = useRef<HTMLDivElement | null>(null)
   useRegisterBottomBar(barRef, !isViewer && groups.length > 0)
+  useRegisterBottomBar(
+    standaloneErrorRef,
+    !isViewer && groups.length === 0 && Boolean(standaloneError),
+  )
   // Latest selection, so a run only clears the scopes it covered — anything the
   // user picked while the requests were in flight survives.
   const selectionRef = useRef(selection)
@@ -117,7 +122,7 @@ export function BulkUpdateBar() {
   if (isViewer) return null
   if (groups.length === 0) {
     return standaloneError ? (
-      <div className="pointer-events-none fixed bottom-0 left-0 right-0 z-50 flex justify-center px-6 py-3">
+      <div ref={standaloneErrorRef} className="pointer-events-none fixed bottom-0 left-0 right-0 z-50 flex justify-center px-6 py-3">
         <span role="alert" className="rounded-md bg-surface-card px-3 py-1.5 text-xs text-signal-red shadow">
           {standaloneError}
         </span>

@@ -1819,17 +1819,25 @@ _PROVIDER_AUTH_ERROR_MARKERS: tuple[str, ...] = (
     "incorrect api key",
     "api key rejected",
     "api key not valid",
+    "api key was reported as leaked",
+    "api key has expired",
+    "api key expired",
+    "api key revoked",
+    "api key disabled",
+    "api key is disabled",
+    "invalid subscription key",
     "invalid x-api-key",
     "api_key_invalid",
     "authentication_error",
 )
 # Explicit HTTP 401 status shapes only — avoids matching incidental numbers like
 # context-overflow token counts ("Requested 401.", "401 tokens"), latencies
-# ("401 ms"), URL path segments ("/sessions/401/prompt"), or IDs ("req-401").
+# ("401 ms"), URL path segments ("/sessions/401/prompt"), or IDs ("req-401"),
+# while accepting structured JSON fields like {"statusCode":401} and {"code":"401"}.
 _HTTP_401_RE = re.compile(
     r"(?:"
     r"^(?:(?:[a-z]+\s+)?error\s*:\s*)?401(?=$|[\s:,{(])(?!\s*(?:ms|s|sec|seconds?|tokens?|bytes?|chars?|lines?|items?)\b)"
-    r"|(?:http(?:/\d(?:\.\d)?)?\s+|status(?:[\s_]?code)?\s*[:= ]+|error[\s_]?code\s*[:= ]+|client error\s+'|[\"']?code[\"']?\s*[:=]\s*)401\b"
+    r"|(?:http(?:/\d(?:\.\d)?)?\s+|[\"']?(?:status(?:[\s_]?code)?|error[\s_]?code|code)[\"']?\s*[:=]\s*[\"']?|(?:status(?:[\s_]?code)?|error[\s_]?code)\s+|client error\s+')401(?:\b|[\"'])"
     r"|\b401\s+(?:unauthorized|authentication|invalid|incorrect|forbidden|access denied)\b"
     r")"
 )
@@ -1840,23 +1848,31 @@ _UNAUTHORIZED_ERROR_RE = re.compile(
     r"|\bunauthorized\s+(?:access|request|client|key|token|credentials?)\b"
     r")"
 )
-# An explicit non-401 HTTP status (e.g. "HTTP 429" or "Client error '400 ...'")
-# means incidental "401" / "unauthorized" words in the diagnostic body are not an
-# HTTP 401 auth failure (explicit key-rejection markers above still win, e.g.
-# Gemini's "400 INVALID_ARGUMENT: API_KEY_INVALID").
+# An explicit non-401 HTTP status in the same diagnostic clause (e.g. "HTTP 429"
+# or "Client error '400 ...'") means incidental "401" / "unauthorized" words in
+# that clause are not an HTTP 401 auth failure. Separate diagnostics joined by
+# `;` or `\n` are evaluated independently so one error never hides another.
 _OTHER_HTTP_STATUS_RE = re.compile(
     r"(?:http(?:/\d(?:\.\d)?)?\s+|client error\s+')(?!401\b)[1-5]\d{2}\b"
 )
 
 
+def _is_provider_auth_clause(clause: str) -> bool:
+    """Evaluate a single diagnostic clause for provider auth failure."""
+    cleaned = clause.strip()
+    if not cleaned:
+        return False
+    if any(marker in cleaned for marker in _PROVIDER_AUTH_ERROR_MARKERS):
+        return True
+    if _OTHER_HTTP_STATUS_RE.search(cleaned):
+        return False
+    return bool(_HTTP_401_RE.search(cleaned) or _UNAUTHORIZED_ERROR_RE.search(cleaned))
+
+
 def _is_provider_auth_error(lower_detail: str) -> bool:
     """Match upstream provider 401 / invalid API key authentication failures."""
-    if any(marker in lower_detail for marker in _PROVIDER_AUTH_ERROR_MARKERS):
-        return True
-    if _OTHER_HTTP_STATUS_RE.search(lower_detail):
-        return False
-    return bool(
-        _HTTP_401_RE.search(lower_detail) or _UNAUTHORIZED_ERROR_RE.search(lower_detail)
+    return any(
+        _is_provider_auth_clause(clause) for clause in re.split(r"[;\n]+", lower_detail)
     )
 
 
@@ -1916,6 +1932,24 @@ def format_chat_ai_user_error(
             "Server Settings → Analysis."
         )
     return "AI call failed. Please try again."
+
+
+def _collapse_failed_turn_signal(result: AIResult) -> AIResult:
+    """Collapse a failed turn to fixed retry/auth signals without echoing raw text."""
+    detail = f"{result.text or ''} {result.error or ''}".lower()
+    is_auth_failure = any(
+        _is_provider_auth_error(part.strip().lower())
+        for part in (result.error, result.text)
+        if part
+    )
+    text = (
+        "session not found"
+        if _is_lost_session_error(detail)
+        else "authentication required"
+        if is_auth_failure
+        else "AI call failed"
+    )
+    return replace_ai_result(result, text=text, error=text if result.error else None)
 
 
 def _is_lost_session_error(lower_detail: str) -> bool:
@@ -2132,22 +2166,7 @@ async def _call_with_safe_error(
                 return result
             # Encoded keys (URL, JSON, base64) and rotated keys cannot be safely
             # removed by literal replacement. Keep only fixed retry/auth signals.
-            detail = f"{result.text} {result.error or ''}".lower()
-            is_auth_failure = any(
-                _is_provider_auth_error(part.strip().lower())
-                for part in (result.error, result.text)
-                if part
-            )
-            text = (
-                "session not found"
-                if _is_lost_session_error(detail)
-                else "authentication required"
-                if is_auth_failure
-                else "AI call failed"
-            )
-            return replace_ai_result(
-                result, text=text, error=text if result.error else None
-            )
+            return _collapse_failed_turn_signal(result)
         # Server: keep the cause, bounded, redacted and printable.
         text = _sanitize_diagnostic(result.text, all_keys) or "AI call failed"
         error = _sanitize_diagnostic(result.error, all_keys) if result.error else None
@@ -2916,24 +2935,7 @@ async def _fail_closed_on_rotation(
             else None,
         )
     else:
-        detail = f"{result.text or ''} {result.error or ''}".lower()
-        text = (
-            "session not found"
-            if _is_lost_session_error(detail)
-            else "authentication required"
-            if any(
-                marker in detail
-                for marker in (
-                    "authentication required",
-                    "not authenticated",
-                    "not logged in",
-                )
-            )
-            else "AI call failed"
-        )
-        collapsed = replace_ai_result(
-            result, text=text, error=text if result.error else None
-        )
+        collapsed = _collapse_failed_turn_signal(result)
     session_id = getattr(result, "session_id", None)
     if session_id:
         try:
