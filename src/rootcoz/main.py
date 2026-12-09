@@ -4356,7 +4356,11 @@ def _mask_pydantic_error(error: dict[str, Any]) -> dict[str, Any]:
     result = dict(error)
     loc = error.get("loc") or ()
     field = loc[-1] if loc else ""
-    if isinstance(field, str) and is_sensitive_key(field) and "input" in result:
+    if (
+        isinstance(field, str)
+        and (is_sensitive_key(field) or field == "build_url")
+        and "input" in result
+    ):
         result["input"] = "***"
     elif "input" in result:
         result["input"] = mask_sensitive_fields(result["input"])

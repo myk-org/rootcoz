@@ -31,6 +31,7 @@ from rootcoz.cli.config import (
 )
 from rootcoz.cli.output import print_output
 from rootcoz.config import (
+    MAX_SAFE_BUILD_NUMBER,
     RESULTS_RETENTION_DAYS_MAX,
     SQLITE_INT_MAX,
     parse_additional_repos,
@@ -2146,9 +2147,12 @@ def analyze(
                 err=True,
             )
             raise typer.Exit(1) from None
-        if file_or_raw_build_number <= 0 or file_or_raw_build_number > SQLITE_INT_MAX:
+        if (
+            file_or_raw_build_number <= 0
+            or file_or_raw_build_number > MAX_SAFE_BUILD_NUMBER
+        ):
             typer.echo(
-                f"Error: --build-number must be between 1 and {SQLITE_INT_MAX}.",
+                f"Error: --build-number must be between 1 and {MAX_SAFE_BUILD_NUMBER}.",
                 err=True,
             )
             raise typer.Exit(1)

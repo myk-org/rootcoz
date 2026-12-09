@@ -62,6 +62,11 @@ DEFAULT_USER_ROLES = ("viewer", "reviewer", "operator")
 # ``LIMIT ?``, so every pass would fail for ever on a value that looked legal.
 SQLITE_INT_MAX = 2**63 - 1
 
+# Largest build_number that survives JSON -> JavaScript Number parsing without
+# rounding (Number.MAX_SAFE_INTEGER = 2**53 - 1) and also fits SQLITE_INT_MAX,
+# so SQLite history, the browser UI, and Datadog always show the exact same ID.
+MAX_SAFE_BUILD_NUMBER = 2**53 - 1
+
 # Ceiling for the results-retention age limit (100 years), the same order of
 # magnitude the audit settings accept.
 RESULTS_RETENTION_DAYS_MAX = 36500

@@ -4829,4 +4829,4 @@ class TestRootCozClientTagFacets:
                 failures=[{"test_name": "t1", "error_message": "boom"}],
             )
         with pytest.raises(ValueError, match="build_number must be at most"):
-            client.analyze_file("<testsuite/>", build_number=2**63)
+            client.analyze_file("<testsuite/>", build_number=2**53)

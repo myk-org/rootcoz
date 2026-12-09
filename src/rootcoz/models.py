@@ -26,7 +26,7 @@ from pydantic_core.core_schema import SerializerFunctionWrapHandler
 from rootcoz import get_child_logger
 from rootcoz.config import (
     JENKINS_ARTIFACTS_MAX_SIZE_MB_MAX,
-    SQLITE_INT_MAX,
+    MAX_SAFE_BUILD_NUMBER,
     atlassian_cloud_id_error,
     jira_site_url_error,
     validate_tests_repo_url,
@@ -1239,6 +1239,8 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
     @field_validator("build_url", mode="before")
     @classmethod
     def _validate_build_url(cls, v: object, info: ValidationInfo) -> object:
+        # Never echo raw input in errors; /analyze, /submit, and
+        # _mask_pydantic_error also redact rejected build_url values.
         if v is None:
             return None
         if _is_stored_replay(info):
@@ -1284,13 +1286,13 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
             if self.job_name is not None and not stored_replay:
                 self.job_name = validate_file_job_name(self.job_name)
             if self.build_number is not None and (
-                self.build_number <= 0 or self.build_number > SQLITE_INT_MAX
+                self.build_number <= 0 or self.build_number > MAX_SAFE_BUILD_NUMBER
             ):
                 if stored_replay:
                     self.build_number = None
                 else:
                     raise ValueError(
-                        f"build_number must be between 1 and {SQLITE_INT_MAX}"
+                        f"build_number must be between 1 and {MAX_SAFE_BUILD_NUMBER}"
                     )
             if self.failures is not None:
                 raise ValueError(
@@ -1305,13 +1307,13 @@ class UnifiedAnalyzeRequest(_JenkinsParamsMixin, _NameTagsMixin, BaseAnalysisReq
             if self.job_name is not None and not stored_replay:
                 self.job_name = validate_file_job_name(self.job_name)
             if self.build_number is not None and (
-                self.build_number <= 0 or self.build_number > SQLITE_INT_MAX
+                self.build_number <= 0 or self.build_number > MAX_SAFE_BUILD_NUMBER
             ):
                 if stored_replay:
                     self.build_number = None
                 else:
                     raise ValueError(
-                        f"build_number must be between 1 and {SQLITE_INT_MAX}"
+                        f"build_number must be between 1 and {MAX_SAFE_BUILD_NUMBER}"
                     )
             has_failures = bool(self.failures)
             has_passed = bool(self.passed_tests)

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rootcoz import get_child_logger
-from rootcoz.config import SQLITE_INT_MAX
+from rootcoz.config import MAX_SAFE_BUILD_NUMBER
 from rootcoz.engine.core import get_failure_signature, get_legacy_signature
 from rootcoz.models import (
     AdditionalRepo,
@@ -318,22 +318,22 @@ class CISource(ABC):
 
     @staticmethod
     def _normalize_build_number(value: Any) -> int | None:
-        """Return a positive SQLite-safe integer build number, or ``None``."""
+        """Return a positive JS/SQLite-safe integer build number, or ``None``."""
         if isinstance(value, bool) or value is None:
             return None
         if isinstance(value, int):
-            return value if 0 < value <= SQLITE_INT_MAX else None
+            return value if 0 < value <= MAX_SAFE_BUILD_NUMBER else None
         if isinstance(value, str):
             stripped = value.strip()
-            # SQLITE_INT_MAX is 19 digits; ASCII check rejects Unicode digits
-            # that pass str.isdigit() but fail int(), and length cap avoids
-            # Python's int-conversion DoS limit on malformed stored strings.
-            if stripped.isascii() and stripped.isdigit() and len(stripped) <= 20:
+            # MAX_SAFE_BUILD_NUMBER is 16 digits (2**53 - 1); ASCII check rejects
+            # Unicode digits that pass str.isdigit() but fail int(), and length
+            # cap avoids Python's int-conversion DoS limit on malformed strings.
+            if stripped.isascii() and stripped.isdigit() and len(stripped) <= 16:
                 try:
                     parsed = int(stripped)
                 except ValueError:
                     return None
-                return parsed if 0 < parsed <= SQLITE_INT_MAX else None
+                return parsed if 0 < parsed <= MAX_SAFE_BUILD_NUMBER else None
         return None
 
     @staticmethod

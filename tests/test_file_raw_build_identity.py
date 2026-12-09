@@ -97,7 +97,7 @@ class TestFileRawBuildIdentityValidation:
             UnifiedAnalyzeRequest(**base, build_url=oversized)
 
     @pytest.mark.parametrize("source_type", ["file", "raw"])
-    @pytest.mark.parametrize("bad_build", [0, -1, -99, True, False, 2**63, 2**64])
+    @pytest.mark.parametrize("bad_build", [0, -1, -99, True, False, 2**53, 2**63])
     def test_rejects_non_positive_or_bool_build_number(
         self, source_type: str, bad_build: object
     ) -> None:
@@ -171,7 +171,7 @@ class TestFileRawBuildIdentityValidation:
             {
                 "type": "file",
                 "raw_xml": SAMPLE_XML,
-                "build_number": 2**63,
+                "build_number": 2**53,
                 "build_url": ["not", "a", "string"],
             },
             context={"stored_replay": True},
@@ -182,7 +182,8 @@ class TestFileRawBuildIdentityValidation:
         # Unicode superscript digits or huge stored digit strings degrade cleanly in CISource.
         assert FileSource._normalize_build_number("²") is None
         assert FileSource._normalize_build_number("9" * 5000) is None
-        assert FileSource._normalize_build_number(str(2**63)) is None
+        assert FileSource._normalize_build_number(str(2**53)) is None
+        assert FileSource._normalize_build_number(str(2**53 - 1)) == 2**53 - 1
         assert FileSource._normalize_build_number("310") == 310
 
         jenkins_replay = UnifiedAnalyzeRequest.model_validate(
@@ -490,6 +491,8 @@ class TestFileRawEndToEndIdentityAndExport:
     def test_submit_422_redacts_rejected_schemeless_build_url(
         self, test_client
     ) -> None:
+        from rootcoz.main import _mask_pydantic_error
+
         resp = test_client.post(
             "/submit",
             json={
@@ -500,6 +503,16 @@ class TestFileRawEndToEndIdentityAndExport:
         )
         assert resp.status_code == 422
         assert "super_secret_tok_999" not in resp.text
+
+        # Even outside _BODY_LOGGING_SKIP_PATHS, _mask_pydantic_error redacts build_url.
+        masked = _mask_pydantic_error(
+            {
+                "loc": ("body", "build_url"),
+                "msg": "invalid",
+                "input": "ci.example.com/job/a/1?token=super_secret_tok_999",  # pragma: allowlist secret
+            }
+        )
+        assert masked["input"] == "***"
 
     def test_child_export_context_does_not_inherit_parent_build_url(self) -> None:
         result_data = {

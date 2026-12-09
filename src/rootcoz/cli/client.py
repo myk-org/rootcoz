@@ -1172,8 +1172,8 @@ class RootCozClient:
     def _validate_positive_build_number(
         build_number: int | None, *, required_for: str = ""
     ) -> int | None:
-        """Validate a positive SQLite-safe build number."""
-        from rootcoz.config import SQLITE_INT_MAX
+        """Validate a positive JS/SQLite-safe build number."""
+        from rootcoz.config import MAX_SAFE_BUILD_NUMBER
 
         if build_number is None:
             if required_for:
@@ -1182,8 +1182,8 @@ class RootCozClient:
         if isinstance(build_number, bool) or build_number <= 0:
             suffix = f" for {required_for}" if required_for else ""
             raise ValueError(f"build_number must be positive{suffix}")
-        if build_number > SQLITE_INT_MAX:
-            raise ValueError(f"build_number must be at most {SQLITE_INT_MAX}")
+        if build_number > MAX_SAFE_BUILD_NUMBER:
+            raise ValueError(f"build_number must be at most {MAX_SAFE_BUILD_NUMBER}")
         return build_number
 
     def analyze(

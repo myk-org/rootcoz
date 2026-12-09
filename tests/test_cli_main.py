@@ -11872,7 +11872,7 @@ class TestTagFacetsCLI:
         xml_file = tmp_path / "junit.xml"
         xml_file.write_text("<testsuite/>", encoding="utf-8")
 
-        for bad_num in ("0", "-3", "abc", str(2**63)):
+        for bad_num in ("0", "-3", "abc", str(2**53)):
             res = runner.invoke(
                 app,
                 [
