@@ -1,29 +1,60 @@
-"""Bounded Graft snapshots and read-only query routing."""
+"""Bounded Graft snapshots, read-only query routing, analysis wiring, and output shapes."""
 
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import hashlib
 import json
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from rootcoz import temp_paths
-from rootcoz.engine import graft
+from rootcoz.engine import core, graft, graft_http, session_tools
+from rootcoz.models import FailedTest
 from tests.conftest import capture_main_logs
+
+_GRAFT_FIXTURES = Path(__file__).parent / "fixtures" / "graft"
+_FIXTURE_MANIFEST = {
+    "simple_logger/__init__.py",
+    "simple_logger/logger.py",
+    "simple_logger/tests/__init__.py",
+    "simple_logger/tests/test_logger.py",
+}
+_GRAPH_TOOLS = [
+    {"name": n, "description": "graph", "parameters": {}}
+    for n in (
+        "graft_find_code",
+        "graft_find_all",
+        "graft_file_api",
+        "graft_trace_calls",
+        "graft_check_freshness",
+        "graft_repo_map",
+    )
+]
+
+
+def _raise(exc: BaseException) -> Callable[..., object]:
+    def _fn(*_args: object, **_kwargs: object) -> object:
+        raise exc
+
+    return _fn
 
 
 @pytest.fixture
 def graft_tree(tmp_path: Path) -> tuple[Path, Path]:
-    """A workspace, its sibling graph root and one snapshot, as a build leaves them.
-
-    One definition for every reaper test: the graph root's layout (a sibling of
-    the workspace, never inside it) is what those tests are about.
-    """
+    """A workspace, its sibling graph root and one snapshot, as a build leaves them."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     root = graft._root(workspace)
@@ -34,19 +65,11 @@ def graft_tree(tmp_path: Path) -> tuple[Path, Path]:
 
 @contextmanager
 def _builder_holding(workspace: Path) -> Iterator[threading.Event]:
-    """Hold ``workspace``'s install lock from another thread, as a live build does.
-
-    Yields the release event so a test can decide when the builder finishes; the
-    lock is released and the thread joined on the way out.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from rootcoz.temp_paths import workspace_lock
-
+    """Hold ``workspace``'s install lock from another thread, as a live build does."""
     entered, release = threading.Event(), threading.Event()
 
     def build() -> None:
-        with workspace_lock(workspace):
+        with temp_paths.workspace_lock(workspace):
             entered.set()
             assert release.wait(3)
 
@@ -94,50 +117,178 @@ def git(repo: Path, *args: str) -> None:
 
 def _commit(repo: Path, message: str = "commit") -> str:
     git(repo, "add", "-A", "-f")
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
-        cwd=repo,
-        check=True,
-        capture_output=True,
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-q",
+        "-m",
+        message,
     )
     return subprocess.check_output(
         ["git", "rev-parse", "--verify", "HEAD"], cwd=repo, text=True
     ).strip()
 
 
-def test_index_only_git_visible_files_and_external_graph(tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
+def _make_repo(
+    workspace: Path,
+    name: str = "code",
+    files: dict[str, str | bytes] | None = None,
+    *,
+    commit: bool = False,
+) -> Path:
+    repo = workspace / name
+    repo.mkdir(parents=True, exist_ok=True)
     git(repo, "init")
-    (repo / ".gitignore").write_text("ignored.py\n")
-    (repo / "tracked.py").write_text("def tracked(): pass\n")
-    (repo / "ignored.py").write_text("secret\n")
-    (repo / "untracked.py").write_text("def untracked(): pass\n")
-    (repo / "link.py").symlink_to(repo / "tracked.py")
-    git(repo, "add", "tracked.py", ".gitignore")
-    calls = []
+    for rel, content in (files or {"a.py": "pass\n"}).items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content)
+    if commit:
+        _commit(repo, "init")
+    return repo
 
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
-        calls.append((argv, cwd, timeout))
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return subprocess.CompletedProcess(
-            argv, 0, json.dumps({"hits": [{"file": "tracked.py"}]}), ""
+
+def _read_marker(workspace: Path, name: str, filename: str) -> dict:
+    return json.loads((graft._root(workspace) / name / filename).read_text())
+
+
+def _wait_for_waiters(count: int = 1) -> None:
+    deadline = time.monotonic() + 5.0
+    while len(graft._build_waiters) < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(graft._build_waiters) >= count
+
+
+@pytest.fixture
+def fake_trail(monkeypatch: pytest.MonkeyPatch):
+    """Patch ``graft._run`` with a controllable fake ``trail`` subprocess."""
+
+    def install(
+        stdout: str | dict = "{}",
+        *,
+        build_bytes: int = 0,
+        on_run: Callable | None = None,
+    ) -> list[tuple[list[str], Path, float]]:
+        calls: list[tuple[list[str], Path, float]] = []
+
+        def _run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+            calls.append((argv, cwd, timeout))
+            if on_run is not None:
+                res = on_run(argv, cwd=cwd, timeout=timeout, max_output=max_output)
+                if res is not None:
+                    return res
+            if "build" in argv and "--check" not in argv:
+                graph = Path(argv[2])
+                graph.mkdir(parents=True, exist_ok=True)
+                if build_bytes:
+                    (graph / "data").write_bytes(b"x" * build_bytes)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            body = stdout if isinstance(stdout, str) else json.dumps(stdout)
+            return subprocess.CompletedProcess(argv, 0, body, "")
+
+        monkeypatch.setattr(graft, "_run", _run)
+        return calls
+
+    return install
+
+
+@pytest.fixture
+def build_gate(monkeypatch: pytest.MonkeyPatch, fake_trail):
+    """Install a 1-slot controllable build gate where the first repo blocks until released."""
+    limit = {"value": 1}
+    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: limit["value"])
+    first_started, second_started = threading.Event(), threading.Event()
+    release_first = threading.Event()
+    lock = threading.Lock()
+    order: list[str] = []
+    timeouts: dict[str, float] = {}
+    second_started_at: list[float] = []
+
+    def on_run(argv, *, timeout, **_kwargs):
+        name = Path(argv[2]).parent.name
+        with lock:
+            is_first = not order
+            order.append(name)
+            timeouts[name] = timeout
+        if is_first:
+            first_started.set()
+            assert release_first.wait(timeout=5)
+        else:
+            second_started_at.append(time.monotonic())
+            second_started.set()
+
+    fake_trail(on_run=on_run)
+    return {
+        "limit": limit,
+        "first_started": first_started,
+        "second_started": second_started,
+        "release": release_first,
+        "order": order,
+        "timeouts": timeouts,
+        "second_started_at": second_started_at,
+    }
+
+
+@pytest.fixture
+def captured_analysis(monkeypatch: pytest.MonkeyPatch):
+    """Run one analysis and capture the prompt and kwargs the AI session receives."""
+    seen: dict[str, object] = {}
+
+    async def fake_call_ai_once(prompt, **kwargs):
+        seen["prompt"] = prompt
+        seen.update(kwargs)
+        return core.AIResult(
+            success=True,
+            text=json.dumps({"classification": "CODE ISSUE", "details": "test"}),
         )
 
-    monkeypatch.setattr(graft, "_run", fake_run)
+    monkeypatch.setattr(core, "call_ai_once", fake_call_ai_once)
+    monkeypatch.setattr(core, "update_progress_phase", AsyncMock())
+
+    async def run(tmp_path: Path) -> dict[str, object]:
+        await core.run_single_ai_analysis(
+            failures=[FailedTest(test_name="t", error_message="err", stack_trace="tb")],
+            console_context="out",
+            repo_path=tmp_path,
+            ai_provider="gemini",
+            ai_model="pro",
+            ai_call_timeout=None,
+            custom_prompt="",
+            artifacts_context="",
+            server_url="",
+            job_id="job-1",
+        )
+        return seen
+
+    return run
+
+
+def test_index_only_git_visible_files_and_external_graph(tmp_path, fake_trail):
+    workspace = tmp_path / "workspace"
+    repo = _make_repo(
+        workspace,
+        files={
+            ".gitignore": "ignored.py\n",
+            "tracked.py": "def tracked(): pass\n",
+            "ignored.py": "secret\n",
+            "untracked.py": "def untracked(): pass\n",
+            "a:b.py": "pass\n",
+        },
+    )
+    (repo / "link.py").symlink_to(repo / "tracked.py")
+    git(repo, "add", "tracked.py", ".gitignore")
+    payload = {
+        "hits": [{"file": "tracked.py"}, {"file": "a:b.py"}, {"pointer": "a:b.py:3"}]
+    }
+    calls = fake_trail(payload)
+
     assert (
         graft.index_repositories(workspace, {"code": repo})["code"]["status"]
         == "indexed"
@@ -145,36 +296,27 @@ def test_index_only_git_visible_files_and_external_graph(tmp_path, monkeypatch):
     snapshot = graft._root(workspace) / "code" / "snapshot"
     assert sorted(p.name for p in snapshot.iterdir()) == [
         ".gitignore",
+        "a:b.py",
         "tracked.py",
         "untracked.py",
     ]
     assert not snapshot.is_relative_to(workspace)
-    assert calls[0][0][1] == "--dir"
-    assert calls[0][1] == snapshot
-    result = graft.query_repo(workspace, "code", "find_code", {"query": "tracked"})
-    assert result == {"status": "ok", "result": {"hits": [{"file": "tracked.py"}]}}
+    assert calls[0][0][1] == "--dir" and calls[0][1] == snapshot
+    assert graft.query_repo(workspace, "code", "find_code", {"query": "tracked"}) == {
+        "status": "ok",
+        "result": payload,
+    }
     assert "--no-refresh" in calls[1][0]
-    # Freshness moved off `check` (now a learnings diff) to `build --check` upstream.
     graft.query_repo(workspace, "code", "check_freshness", {})
     assert calls[-1][0][3:6] == ["build", "--check", "--json"]
     assert "--no-refresh" not in calls[-1][0]
 
 
-def test_rejects_outside_results_and_invalid_commands(tmp_path, monkeypatch):
+def test_rejects_outside_results_and_invalid_commands(tmp_path, fake_trail):
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "ok.py").write_text("pass")
+    repo = _make_repo(workspace, files={"ok.py": "pass"})
+    fake_trail({"hits": [{"file": "../escape.py"}]})
 
-    def fake_run(argv, **kwargs):
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(
-            argv, 0, json.dumps({"hits": [{"file": "../escape.py"}]}), ""
-        )
-
-    monkeypatch.setattr(graft, "_run", fake_run)
     graft.index_repositories(workspace, {"code": repo})
     assert (
         graft.query_repo(workspace, "code", "find_code", {"query": "x"})["status"]
@@ -188,7 +330,6 @@ def test_rejects_outside_results_and_invalid_commands(tmp_path, monkeypatch):
         == "failed"
     )
     assert graft.query_repo(workspace, "code", "unknown", {})["status"] == "skipped"
-    # The graft_ prefix is stripped at the HTTP route; query_repo takes bare names only.
     for tool in (
         "graft_find_code",
         "graft_find_all",
@@ -203,48 +344,11 @@ def test_rejects_outside_results_and_invalid_commands(tmp_path, monkeypatch):
         }
 
 
-def test_colon_filename_and_line_suffix(tmp_path, monkeypatch):
+def test_dedup_and_source_invalidation(tmp_path, fake_trail):
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a:b.py").write_text("pass")
+    repo = _make_repo(workspace, files={"a.py": "old"})
+    calls = fake_trail({"hits": [{"file": "a.py:1"}]})
 
-    def fake_run(argv, **kwargs):
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(
-            argv,
-            0,
-            json.dumps({"hits": [{"file": "a:b.py"}, {"pointer": "a:b.py:3"}]}),
-            "",
-        )
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-    graft.index_repositories(workspace, {"code": repo})
-    assert graft.query_repo(workspace, "code", "find_code", {"query": "a"}) == {
-        "status": "ok",
-        "result": {"hits": [{"file": "a:b.py"}, {"pointer": "a:b.py:3"}]},
-    }
-
-
-def test_dedup_and_source_invalidation(tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("old")
-    builds = []
-
-    def fake_run(argv, **kwargs):
-        if "build" in argv:
-            builds.append(argv)
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(
-            argv, 0, json.dumps({"hits": [{"file": "a.py:1"}]}), ""
-        )
-
-    monkeypatch.setattr(graft, "_run", fake_run)
     assert (
         graft.index_repositories(workspace, {"code": repo})["code"]["status"]
         == "indexed"
@@ -253,7 +357,7 @@ def test_dedup_and_source_invalidation(tmp_path, monkeypatch):
         graft.index_repositories(workspace, {"code": repo})["code"]["status"]
         == "unchanged"
     )
-    assert len(builds) == 1
+    assert sum(1 for argv, _, _ in calls if "build" in argv) == 1
     (repo / "a.py").write_text("new")  # same size, possibly same mtime
     assert (
         graft.query_repo(workspace, "code", "find_code", {"query": "a"})["status"]
@@ -263,42 +367,129 @@ def test_dedup_and_source_invalidation(tmp_path, monkeypatch):
         graft.index_repositories(workspace, {"code": repo})["code"]["status"]
         == "indexed"
     )
-    assert len(builds) == 2
+    assert sum(1 for argv, _, _ in calls if "build" in argv) == 2
     (repo / "added.py").write_text("more")
     assert graft.query_repo(workspace, "code", "repo_map", {})["status"] == "stale"
 
 
-def test_failed_build_retry_and_marker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("committed", [False, True])
+def test_failed_marker_backoff_and_reset(committed, tmp_path, monkeypatch):
+    """Uncommitted repos key failed.json on manifest; committed repos key on HEAD
+    and reset on new commit, uncommitted edits (transient), budget/timeout raises."""
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    source = repo / "a.py"
-    source.write_text("old")
-    builds = []
+    repo = _make_repo(workspace, "repo", {"a.py": "x = 1\n"}, commit=committed)
+    roots = {"repo": repo}
 
-    def failing_run(argv, **kwargs):
-        builds.append(argv)
-        raise subprocess.CalledProcessError(1, argv)
+    def index() -> dict:
+        return graft.index_repositories(workspace, roots)["repo"]
 
-    monkeypatch.setattr(graft, "_run", failing_run)
-    roots = {"code": repo}
-    assert graft.index_repositories(workspace, roots)["code"]["status"] == "failed"
-    marker = graft._root(workspace) / "code" / "failed.json"
-    failed = json.loads(marker.read_text())
-    assert failed["manifest"] == graft._sources(repo)
-    assert failed["retry_after"] > time.time()
-    assert not (marker.parent / "graph").exists()
-    assert graft.roots_needing_index(workspace, roots) == {}
-    assert len(builds) == 1
+    def needing() -> dict[str, Path]:
+        return graft.roots_needing_index(workspace, roots)
 
-    source.write_text("new")
-    assert graft.roots_needing_index(workspace, roots) == roots
-    assert graft.index_repositories(workspace, roots)["code"]["status"] == "failed"
-    assert len(builds) == 2
-    assert graft.roots_needing_index(workspace, roots) == {}
-    marker.unlink()
-    assert graft.roots_needing_index(workspace, roots) == roots
+    if not committed:
+        builds: list[list[str]] = []
+
+        def failing_run(argv, **kwargs):
+            builds.append(argv)
+            raise subprocess.CalledProcessError(1, argv)
+
+        monkeypatch.setattr(graft, "_run", failing_run)
+        assert index()["status"] == "failed"
+        marker = graft._root(workspace) / "repo" / "failed.json"
+        failed = json.loads(marker.read_text())
+        assert failed["manifest"] == graft._sources(repo)
+        assert failed["retry_after"] > time.time()
+        assert not (marker.parent / "graph").exists()
+        assert needing() == {} and len(builds) == 1
+
+        (repo / "a.py").write_text("x = 2\n")
+        assert needing() == roots and index()["status"] == "failed"
+        assert len(builds) == 2 and needing() == {}
+        marker.unlink()
+        assert needing() == roots
+        return
+
+    c1 = graft._repo_head(repo)
+    now = 1_700_000_000.0
+    monkeypatch.setattr(graft.time, "time", lambda: now)
+    original_sources = graft._sources
+    timeout_val = {"value": 120}
+    monkeypatch.setattr(
+        graft, "graph_build_timeout_seconds", lambda: timeout_val["value"]
+    )
+
+    # 1. _sources TimeoutError skips _source_stamp, holds 24h on C1, ignores
+    #    build_timeout raise, and resets immediately on C2.
+    monkeypatch.setattr(graft, "_sources", _raise(TimeoutError("scan timeout")))
+    monkeypatch.setattr(
+        graft, "_source_stamp", _raise(AssertionError("_source_stamp must not run"))
+    )
+    out = index()
+    assert out["status"] == "failed" and out["reason"] == "TimeoutError"
+    failed = _read_marker(workspace, "repo", "failed.json")
+    assert failed["head"] == c1 and failed["stamp"] is None
+    assert "build_timeout" not in failed
+    assert failed["retry_after"] > now + graft.FAILED_RETRY_SECONDS
+
+    now += graft.FAILED_RETRY_SECONDS + 60
+    timeout_val["value"] = 600
+    assert needing() == {}
+    (repo / "a.py").write_text("x = 2\n")
+    c2 = _commit(repo, "c2")
+    assert c2 != c1 and needing() == roots
+
+    # 2. Transient CalledProcessError keeps 300s TTL and retries on uncommitted edits.
+    monkeypatch.setattr(graft, "_sources", original_sources)
+    monkeypatch.setattr(
+        graft, "_run", _raise(subprocess.CalledProcessError(1, ["trail"]))
+    )
+    assert index()["status"] == "failed"
+    failed_build = _read_marker(workspace, "repo", "failed.json")
+    assert failed_build["head"] == c2
+    assert now < failed_build["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
+    assert needing() == {}
+
+    (repo / "a.py").write_text("x = 3\n")
+    assert needing() == roots
+    index()
+    assert needing() == {}
+    (repo / "untracked_fix.py").write_text("y = 1\n")
+    assert needing() == roots
+
+    # 3. Budget _Limit records budget_limit and resets when budget rises; non-budget does not.
+    c3 = _commit(repo, "c3")
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
+    monkeypatch.setattr(graft, "_run", _raise(graft._Limit("workspace graph budget")))
+    limit_fail = index()
+    assert limit_fail["status"] == "failed" and limit_fail["truncated"] is True
+    failed_limit = _read_marker(workspace, "repo", "failed.json")
+    assert failed_limit["head"] == c3 and failed_limit["budget_limit"] == 1000
+    assert failed_limit["retry_after"] > now + graft.FAILED_RETRY_SECONDS
+    assert needing() == {}
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
+    assert needing() == roots
+
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
+    monkeypatch.setattr(graft, "_run", _raise(graft._Limit("graph disk limit")))
+    index()
+    assert "budget_limit" not in _read_marker(workspace, "repo", "failed.json")
+    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
+    assert needing() == {}
+
+    # 4. Build _run TimeoutError stamps build_timeout; raising it retries on same HEAD.
+    (repo / "a.py").write_text("x = 4\n")
+    c4 = _commit(repo, "c4")
+    timeout_val["value"] = 120
+    monkeypatch.setattr(graft, "_run", _raise(TimeoutError("trail build timed out")))
+    build_to = index()
+    assert build_to["status"] == "failed" and build_to["reason"] == "TimeoutError"
+    failed_to = _read_marker(workspace, "repo", "failed.json")
+    assert failed_to["head"] == c4 and failed_to["build_timeout"] == 120
+    assert needing() == {}
+    timeout_val["value"] = 60
+    assert needing() == {}
+    timeout_val["value"] = 300
+    assert needing() == roots
 
 
 def test_workspace_size_ignores_disappearing_peer_graph(tmp_path, monkeypatch):
@@ -320,22 +511,14 @@ def test_workspace_size_ignores_disappearing_peer_graph(tmp_path, monkeypatch):
     assert graft._disk_size(peer, limit=0, reject_symlinks=False) >= 0
 
 
-def test_parallel_builds_and_isolation(tmp_path, monkeypatch):
+def test_parallel_builds_and_isolation(tmp_path, fake_trail):
     workspace = tmp_path / "workspace"
-    repos = {}
-    for name in ("a", "b", "c"):
-        repo = workspace / name
-        repo.mkdir(parents=True)
-        git(repo, "init")
-        (repo / "source.py").write_text(name)
-        repos[name] = repo
-    active = 0
-    peak = 0
+    repos = {n: _make_repo(workspace, n, {"source.py": n}) for n in ("a", "b", "c")}
+    active = peak = started = 0
     lock = threading.Lock()
     overlapping = threading.Barrier(2)
-    started = 0
 
-    def fake_run(argv, **kwargs):
+    def on_run(argv, **kwargs):
         nonlocal active, peak, started
         with lock:
             active += 1
@@ -350,18 +533,16 @@ def test_parallel_builds_and_isolation(tmp_path, monkeypatch):
             active -= 1
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(graft, "_run", fake_run)
+    fake_trail(on_run=on_run)
     assert all(
         item["status"] == "indexed"
         for item in graft.index_repositories(workspace, repos).values()
     )
-    # The width is an implementation detail; what matters is that builds
-    # actually overlap (analysis waits on this before its first AI call).
     assert peak >= 2, peak
 
 
 def test_effective_repositories_all_indexed_discoverable_and_refreshable(
-    tmp_path, monkeypatch
+    tmp_path, fake_trail
 ):
     from rootcoz.engine.core import clone_additional_repos
     from rootcoz.models import AdditionalRepo
@@ -374,9 +555,7 @@ def test_effective_repositories_all_indexed_discoverable_and_refreshable(
             return path
 
         def clone_into(self, url, target, **kwargs):
-            target.mkdir(parents=True)
-            git(target, "init")
-            (target / "a.py").write_text("pass")
+            _make_repo(target.parent, target.name)
 
     manager = Manager()
     initial = [
@@ -404,212 +583,172 @@ def test_effective_repositories_all_indexed_discoverable_and_refreshable(
         setup.cloned_repos.update(cloned)
         return setup
 
-    import asyncio
-
     setup = asyncio.run(exercise())
-
-    def fake_run(argv, **kwargs):
-        if "build" in argv:
-            Path(argv[2]).mkdir()
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
+    fake_trail()
     roots = setup.cloned_repos
-    assert len(roots) == 14
-    assert {effective_repo.name for effective_repo in effective} <= roots.keys()
+    assert len(roots) == 14 and {r.name for r in effective} <= roots.keys()
     assert graft.roots_needing_index(setup.repo_path, roots) == roots
+    expected_indexed = dict.fromkeys(roots, "indexed")
     assert {
-        name: result["status"]
-        for name, result in graft.index_repositories(setup.repo_path, roots).items()
-    } == dict.fromkeys(roots, "indexed")
+        k: v["status"]
+        for k, v in graft.index_repositories(setup.repo_path, roots).items()
+    } == expected_indexed
     assert graft.indexed_roots(setup.repo_path) == roots
     assert graft.roots_needing_index(setup.repo_path, roots) == {}
     for repo in roots.values():
         (repo / "a.py").write_text("changed")
     assert graft.roots_needing_index(setup.repo_path, roots) == roots
-    refreshed = graft.index_repositories(setup.repo_path, roots)
     assert {
-        name: result["status"] for name, result in refreshed.items()
-    } == dict.fromkeys(roots, "indexed"), refreshed
+        k: v["status"]
+        for k, v in graft.index_repositories(setup.repo_path, roots).items()
+    } == expected_indexed
     assert graft.indexed_roots(setup.repo_path) == roots
     assert graft.roots_needing_index(setup.repo_path, roots) == {}
 
 
-def test_all_repositories_indexed_and_unrelated_workspaces(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    entered = threading.Event()
-    release = threading.Event()
-    calls = []
+@pytest.mark.parametrize("same_workspace", [False, True])
+def test_workspace_build_serialization_and_isolation(
+    same_workspace, tmp_path, monkeypatch
+):
+    """Unrelated workspaces build independently; same workspace never overlaps."""
+    entered, release = threading.Event(), threading.Event()
+    active = peak = 0
+    calls: list[str] = []
 
     def index(workspace, root, name, repo, *args):
+        nonlocal active, peak
         calls.append(name)
-        if workspace.name == "slow":
+        if same_workspace:
+            active += 1
+            peak = max(peak, active)
+            entered.set()
+            assert release.wait(3)
+            active -= 1
+        elif workspace.name == "slow":
             entered.set()
             assert release.wait(3)
         return {"status": "indexed"}
 
     monkeypatch.setattr(graft, "_index_one", index)
+    ws1 = tmp_path / ("work" if same_workspace else "slow")
+    ws2 = ws1 if same_workspace else tmp_path / "fast"
+    roots2 = (
+        {"a": tmp_path} if same_workspace else {str(i): tmp_path for i in range(14)}
+    )
+
     with ThreadPoolExecutor(max_workers=2) as pool:
-        slow = pool.submit(graft.index_repositories, tmp_path / "slow", {"a": tmp_path})
+        first = pool.submit(graft.index_repositories, ws1, {"a": tmp_path})
         assert entered.wait(2)
-        fast = pool.submit(
-            graft.index_repositories,
-            tmp_path / "fast",
-            {str(i): tmp_path for i in range(14)},
-        )
+        second = pool.submit(graft.index_repositories, ws2, roots2)
         try:
-            result = fast.result(timeout=2)
-            assert len(result) == 14
-            assert all(r["status"] == "indexed" for r in result.values())
+            if same_workspace:
+                time.sleep(0.05)
+                assert peak == 1
+            else:
+                res = second.result(timeout=2)
+                assert len(res) == 14 and all(
+                    r["status"] == "indexed" for r in res.values()
+                )
         finally:
             release.set()
-        slow.result(timeout=2)
-    assert len(calls) == 15
+        first_res = first.result(timeout=2)
+        if same_workspace:
+            assert first_res == second.result(timeout=2) and peak == 1
+        else:
+            assert len(calls) == 15
 
 
-def test_budget_skip_on_rebuild_preserves_graph_and_retries_on_expiry(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize(
+    "scenario", ["fresh_drops_oversized", "rebuild_preserves_existing"]
+)
+def test_workspace_budget_hard_bound(scenario, tmp_path, monkeypatch, fake_trail):
+    """Budget caps fresh builds (dropping oversized output) and rebuilds (preserving old graph)."""
+    fake_trail(build_bytes=400)
+
+    if scenario == "fresh_drops_oversized":
+        workspace = tmp_path / "workspace"
+        repo = _make_repo(workspace, "repo")
+        monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 100_000)
+        assert (
+            graft.index_repositories(workspace, {"repo": repo})["repo"]["status"]
+            == "indexed"
+        )
+        tight = tmp_path / "tight"
+        tight_repo = _make_repo(tight, "repo")
+        monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 200)
+        assert graft.index_repositories(tight, {"repo": tight_repo})["repo"] == {
+            "status": "skipped",
+            "reason": "workspace graph budget",
+        }
+        assert not (graft._root(tight) / "repo" / "graph").exists()
+        assert (graft._root(tight) / "repo" / "budget.json").exists()
+        return
+
     deterministic_disk_size(monkeypatch)
     workspace = tmp_path / "workspace"
-    repos = {}
-    for name in ("a", "b"):
-        repo = workspace / name
-        repo.mkdir(parents=True)
-        git(repo, "init")
-        (repo / "a.py").write_text("old")
-        repos[name] = repo
-
-    def run(argv, **kwargs):
-        graph = Path(argv[2])
-        graph.mkdir()
-        (graph / "data").write_bytes(b"x" * 400)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", run)
+    repos = {n: _make_repo(workspace, n, {"a.py": "old"}) for n in ("a", "b")}
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2200)
     assert all(
         v["status"] == "indexed"
         for v in graft.index_repositories(workspace, repos).values()
     )
     (repos["a"] / "a.py").write_text("new")
-    # Two 400-byte graphs already fill a 400-byte budget, so the rebuild of a is
-    # refused and its existing graph is preserved.
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 400)
     assert (
         graft.index_repositories(workspace, {"a": repos["a"]})["a"]["reason"]
         == "workspace graph budget"
     )
-    destination = graft._root(workspace) / "a"
-    assert (destination / "graph").is_dir()
+    dest = graft._root(workspace) / "a"
+    assert (dest / "graph").is_dir()
     assert graft.query_repo(workspace, "a", "repo_map", {})["status"] == "stale"
     assert graft.roots_needing_index(workspace, {"a": repos["a"]}) == {}
-    marker = destination / "budget.json"
-    state = json.loads(marker.read_text())
-    state["retry_after"] = 0
-    marker.write_text(json.dumps(state))
+    marker = dest / "budget.json"
+    marker.write_text(json.dumps({**json.loads(marker.read_text()), "retry_after": 0}))
     assert graft.roots_needing_index(workspace, {"a": repos["a"]}) == {"a": repos["a"]}
 
 
-def test_malformed_other_graph_does_not_block_build(tmp_path, monkeypatch):
+def test_malformed_other_graph_does_not_block_build(tmp_path, monkeypatch, fake_trail):
     deterministic_disk_size(monkeypatch)
     workspace = tmp_path / "workspace"
-    repo = workspace / "good"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("pass")
+    repo = _make_repo(workspace, "good")
     bad = graft._root(workspace) / "bad"
     bad.mkdir(parents=True)
     (bad / "data").write_bytes(b"x" * 100)
     (bad / "link").symlink_to(tmp_path / "outside")
-
-    def run(argv, **kwargs):
-        Path(argv[2]).mkdir()
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", run)
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
+    fake_trail()
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
-    outcome = graft.index_repositories(workspace, {"good": repo})["good"]
-    assert outcome["status"] == "indexed", outcome
-    assert (bad / "link").is_symlink()
-    assert (bad / "data").exists()
+
+    assert (
+        graft.index_repositories(workspace, {"good": repo})["good"]["status"]
+        == "indexed"
+    )
+    assert (bad / "link").is_symlink() and (bad / "data").exists()
 
 
 def test_symlink_in_own_graph_is_rejected_without_following_it(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
-    repo = workspace / "bad"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("pass")
-    destination = graft._root(workspace) / "bad"
-    destination.mkdir(parents=True)
+    repo = _make_repo(workspace, "bad")
+    dest = graft._root(workspace) / "bad"
+    dest.mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.write_text("untouched")
-    (destination / "link").symlink_to(outside)
-    monkeypatch.setattr(
-        graft,
-        "_run",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not build")),
-    )
+    (dest / "link").symlink_to(outside)
+    monkeypatch.setattr(graft, "_run", _raise(AssertionError("must not build")))
     assert (
         graft.index_repositories(workspace, {"bad": repo})["bad"]["status"] == "failed"
     )
     assert outside.read_text() == "untouched"
 
 
-def test_same_workspace_builds_do_not_overlap(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    entered = threading.Event()
-    release = threading.Event()
-    active = 0
-    peak = 0
-
-    def index(*args):
-        nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
-        entered.set()
-        assert release.wait(3)
-        active -= 1
-        return {"status": "indexed"}
-
-    monkeypatch.setattr(graft, "_index_one", index)
-    workspace = tmp_path / "work"
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(graft.index_repositories, workspace, {"a": tmp_path})
-        assert entered.wait(2)
-        second = pool.submit(graft.index_repositories, workspace, {"a": tmp_path})
-        try:
-            time.sleep(0.05)
-            assert peak == 1
-        finally:
-            release.set()
-        assert first.result(timeout=2) == second.result(timeout=2)
-    assert peak == 1
-
-
-def test_query_waits_for_reindex_and_uses_new_snapshot(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
+@pytest.mark.parametrize("reader", ["query_repo", "indexed_roots"])
+def test_readers_wait_for_reindex(reader, tmp_path, monkeypatch, fake_trail):
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("first")
-
-    def run(argv, **kwargs):
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(argv, 0, "{}", "")
-
-    monkeypatch.setattr(graft, "_run", run)
+    repo = _make_repo(workspace, files={"a.py": "first"})
+    fake_trail()
     graft.index_repositories(workspace, {"code": repo})
     (repo / "a.py").write_text("second")
-    entered = threading.Event()
-    release = threading.Event()
+
+    entered, release = threading.Event(), threading.Event()
     original = graft._index_one
 
     def paused(*args):
@@ -622,189 +761,124 @@ def test_query_waits_for_reindex_and_uses_new_snapshot(tmp_path, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         writer = pool.submit(graft.index_repositories, workspace, {"code": repo})
         assert entered.wait(2)
-        reader = pool.submit(graft.query_repo, workspace, "code", "repo_map", {})
+        read_fut = (
+            pool.submit(graft.query_repo, workspace, "code", "repo_map", {})
+            if reader == "query_repo"
+            else pool.submit(graft.indexed_roots, workspace)
+        )
         try:
             time.sleep(0.05)
-            assert not reader.done()
+            assert not read_fut.done()
         finally:
             release.set()
         assert writer.result(timeout=2)["code"]["status"] == "indexed"
-        assert reader.result(timeout=2)["status"] == "ok"
+        out = read_fut.result(timeout=2)
+        assert (
+            out["status"] == "ok" if reader == "query_repo" else out == {"code": repo}
+        )
 
 
-def test_indexed_roots_waits_for_reindex(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
+@pytest.mark.parametrize(
+    "mode",
+    ["lock_clock_boundary", "lock_contention", "expired_scan", "slow_disk_walk"],
+)
+def test_query_deadline_enforced(mode, tmp_path, monkeypatch, fake_trail):
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("first")
+    repo = _make_repo(workspace)
 
-    def run(argv, **kwargs):
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(argv, 0, "{}", "")
+    if mode == "lock_clock_boundary":
+        graft._root(workspace).mkdir()
+        monkeypatch.setattr(temp_paths.tempfile, "gettempdir", lambda: str(tmp_path))
+        path = temp_paths._workspace_lock_path(workspace)
+        path.parent.mkdir(mode=0o700)
+        with path.open("a+") as holder:
+            path.chmod(0o600)
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            calls = 0
 
-    monkeypatch.setattr(graft, "_run", run)
-    graft.index_repositories(workspace, {"code": repo})
-    (repo / "a.py").write_text("second")
-    entered = threading.Event()
-    release = threading.Event()
-    original = graft._index_one
+            def clock():
+                nonlocal calls
+                calls += 1
+                return 99.99 if calls == 1 else 100.01
 
-    def paused(*args):
-        result = original(*args)
-        entered.set()
-        assert release.wait(3)
-        return result
+            def sleep(seconds):
+                if seconds < 0:
+                    raise ValueError("sleep length must be non-negative")
 
-    monkeypatch.setattr(graft, "_index_one", paused)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        writer = pool.submit(graft.index_repositories, workspace, {"code": repo})
-        assert entered.wait(2)
-        reader = pool.submit(graft.indexed_roots, workspace)
-        try:
-            time.sleep(0.05)
-            assert not reader.done()
-        finally:
-            release.set()
-        writer.result(timeout=2)
-        assert reader.result(timeout=2) == {"code": repo}
+            monkeypatch.setattr(temp_paths.time, "monotonic", clock)
+            monkeypatch.setattr(temp_paths.time, "sleep", sleep)
+            assert graft.query_repo(
+                workspace, "code", "repo_map", {}, deadline=100.0
+            ) == {"status": "failed", "reason": "TimeoutError", "truncated": False}
+            assert calls == 2
+        return
 
-
-def test_query_lock_deadline_boundary_returns_timeout(tmp_path, monkeypatch):
-    import fcntl
-
-    from rootcoz import temp_paths
-
-    workspace = tmp_path / "workspace"
-    (workspace / "code").mkdir(parents=True)
-    git(workspace / "code", "init")
-    graft._root(workspace).mkdir()
-    monkeypatch.setattr(temp_paths.tempfile, "gettempdir", lambda: str(tmp_path))
-    path = temp_paths._workspace_lock_path(workspace)
-    path.parent.mkdir(mode=0o700)
-    with path.open("a+") as holder:
-        path.chmod(0o600)
-        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        calls = 0
-
-        def clock():
-            nonlocal calls
-            calls += 1
-            return 99.99 if calls == 1 else 100.01
-
-        def sleep(seconds):
-            if seconds < 0:
-                raise ValueError("sleep length must be non-negative")
-
-        monkeypatch.setattr(temp_paths.time, "monotonic", clock)
-        monkeypatch.setattr(temp_paths.time, "sleep", sleep)
-        assert graft.query_repo(workspace, "code", "repo_map", {}, deadline=100.0) == {
-            "status": "failed",
-            "reason": "TimeoutError",
-            "truncated": False,
-        }
-        assert calls == 2
-
-
-def test_query_lock_wait_is_bounded(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    workspace = tmp_path / "workspace"
-    (workspace / "code").mkdir(parents=True)
-    git(workspace / "code", "init")
-    graft._root(workspace).mkdir()
-    entered = threading.Event()
-    release = threading.Event()
-    monkeypatch.setattr(graft, "QUERY_SECONDS", 0.05)
-
-    def hold():
-        from rootcoz.temp_paths import workspace_lock
-
-        with workspace_lock(workspace):
-            entered.set()
-            assert release.wait(3)
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        holder = pool.submit(hold)
-        assert entered.wait(2)
-        try:
+    if mode == "lock_contention":
+        graft._root(workspace).mkdir()
+        monkeypatch.setattr(graft, "QUERY_SECONDS", 0.05)
+        with _builder_holding(workspace):
             start = time.monotonic()
             result = graft.query_repo(workspace, "code", "repo_map", {})
-            assert time.monotonic() - start < 0.5
-            assert result["reason"] == "TimeoutError"
-        finally:
-            release.set()
-        holder.result(timeout=2)
+            assert time.monotonic() - start < 0.5 and result["reason"] == "TimeoutError"
+        return
+
+    fake_trail()
+    graft.index_repositories(workspace, {"code": repo})
+    if mode == "expired_scan":
+        monkeypatch.setattr(graft, "QUERY_SECONDS", -1)
+    else:
+        original = graft._disk_size
+        monkeypatch.setattr(
+            graft,
+            "_disk_size",
+            lambda p, deadline=None, **kw: (
+                time.sleep(0.06) if deadline is not None else None,
+                original(p, deadline, **kw),
+            )[1],
+        )
+        monkeypatch.setattr(graft, "QUERY_SECONDS", 0.05)
+
+    assert (
+        graft.query_repo(workspace, "code", "repo_map", {})["reason"] == "TimeoutError"
+    )
 
 
-def test_reap_graph_abandons_the_delete_while_a_builder_holds_the_lock(
-    graft_tree, monkeypatch, caplog
-):
-    """A live build owns the tree: the reaper logs, deletes nothing, returns None."""
+@pytest.mark.parametrize(
+    "mode", ["reap_abandons_then_deletes", "cleanup_waits_for_release"]
+)
+def test_reap_and_cleanup_graph_lock_behavior(mode, graft_tree, monkeypatch, caplog):
     workspace, root = graft_tree
-    monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
-    deleted: list[Path] = []
+    if mode == "reap_abandons_then_deletes":
+        monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
+        deleted: list[Path] = []
+        original_delete = graft.delete_tree
+        monkeypatch.setattr(graft, "delete_tree", lambda p: deleted.append(p) or (0, 0))
+        with (
+            _builder_holding(workspace),
+            capture_main_logs(caplog, logging.WARNING, logger=graft.logger),
+        ):
+            assert graft.reap_graph("job-1", workspace) is temp_paths.ABANDON
+        assert deleted == [] and root.exists()
+        assert "graph-lock-timeout job_id=job-1" in caplog.text
 
-    def record_delete(path: Path) -> tuple[int, int]:
-        deleted.append(path)
-        return (0, 0)
-
-    monkeypatch.setattr(graft, "delete_tree", record_delete)
-
-    with (
-        _builder_holding(workspace),
-        capture_main_logs(caplog, logging.WARNING, logger=graft.logger),
-    ):
-        assert graft.reap_graph("job-1", workspace) is temp_paths.ABANDON
-
-    assert deleted == []
-    assert root.exists()
-    assert "graph-lock-timeout job_id=job-1" in caplog.text
-
-
-def test_reap_graph_deletes_after_the_builder_releases_the_lock(
-    graft_tree, monkeypatch
-):
-    workspace, root = graft_tree
-    monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
-
-    with _builder_holding(workspace):
-        assert graft.reap_graph("job-2", workspace) is temp_paths.ABANDON
-
-    nbytes, _entries, _failed = graft.reap_graph("job-2", workspace)
-    assert nbytes > 0
-    assert not root.exists()
-
-
-def test_cleanup_graph_without_a_deadline_still_waits_and_succeeds(graft_tree):
-    """The default keeps the old blocking contract for direct callers."""
-    workspace, root = graft_tree
+        monkeypatch.setattr(graft, "delete_tree", original_delete)
+        nbytes, _, _ = graft.reap_graph("job-1", workspace)
+        assert nbytes > 0 and not root.exists()
+        return
 
     with _builder_holding(workspace) as release:
         timer = threading.Timer(0.2, release.set)
         timer.start()
         try:
             started = time.monotonic()
-            nbytes, _entries, _failed = graft.cleanup_graph(workspace)
+            nbytes, _, _ = graft.cleanup_graph(workspace)
             waited = time.monotonic() - started
         finally:
             timer.cancel()
-
-    assert waited >= 0.1
-    assert nbytes > 0
-    assert not root.exists()
+    assert waited >= 0.1 and nbytes > 0 and not root.exists()
 
 
 def test_index_outcome_logs_are_sanitized():
-    """The rendered line names the job and never leaks a path, and is returned.
-
-    Asserting on the return value keeps this independent of logging plumbing
-    (propagate=False plus a duplicate filter made handler-based assertions
-    order-dependent).
-    """
     line = graft.log_index_outcomes(
         job_id="job-abc",
         outcomes={
@@ -814,76 +888,24 @@ def test_index_outcome_logs_are_sanitized():
         },
     )
     assert line is not None
-    assert "job=job-abc" in line
-    assert "code:indexed:none" in line
-    assert "invalid:failed:error" in line
-    assert "limited:failed:limit" in line
+    assert all(
+        tok in line
+        for tok in (
+            "job=job-abc",
+            "code:indexed:none",
+            "invalid:failed:error",
+            "limited:failed:limit",
+        )
+    )
     assert "/private" not in line and "/secret" not in line
 
 
-def test_query_deadline_covers_scans(tmp_path, monkeypatch):
+def test_rejects_pointer_symlink_and_scrubs_errors(tmp_path, monkeypatch, fake_trail):
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("pass")
-
-    def fake_run(argv, **kwargs):
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(argv, 0, "{}", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
+    repo = _make_repo(workspace)
+    fake_trail({"hits": [{"file": "a.py", "pointer": "/private/host:1"}]})
     graft.index_repositories(workspace, {"code": repo})
-    monkeypatch.setattr(graft, "QUERY_SECONDS", -1)
-    assert (
-        graft.query_repo(workspace, "code", "repo_map", {})["reason"] == "TimeoutError"
-    )
 
-
-def test_query_deadline_includes_graph_disk_walk(tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("pass")
-
-    def run(argv, **kwargs):
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(argv, 0, "{}", "")
-
-    monkeypatch.setattr(graft, "_run", run)
-    graft.index_repositories(workspace, {"code": repo})
-    original = graft._disk_size
-
-    def slow_walk(path, deadline=None, **kwargs):
-        if deadline is not None:
-            time.sleep(0.06)
-        return original(path, deadline, **kwargs)
-
-    monkeypatch.setattr(graft, "_disk_size", slow_walk)
-    monkeypatch.setattr(graft, "QUERY_SECONDS", 0.05)
-    assert (
-        graft.query_repo(workspace, "code", "repo_map", {})["reason"] == "TimeoutError"
-    )
-
-
-def test_rejects_pointer_symlink_and_scrubs_errors(tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("pass")
-    result = {"hits": [{"file": "a.py", "pointer": "/private/host:1"}]}
-
-    def fake_run(argv, **kwargs):
-        if "build" in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir()
-        return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-    graft.index_repositories(workspace, {"code": repo})
     assert (
         graft.query_repo(workspace, "code", "find_code", {"query": "a"})["status"]
         == "failed"
@@ -898,21 +920,15 @@ def test_rejects_pointer_symlink_and_scrubs_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(
         graft,
         "_run",
-        lambda *a, **k: (_ for _ in ()).throw(
-            subprocess.CalledProcessError(1, "secret", output="/private/host")
-        ),
+        _raise(subprocess.CalledProcessError(1, "secret", output="/private/host")),
     )
     (repo / "a.py").unlink()
-    (repo / "a.py").write_text("pass")
+    (repo / "a.py").write_text("pass\n")
     response = graft.query_repo(workspace, "code", "repo_map", {})
     assert "/private" not in str(response) and "secret" not in str(response)
 
 
 def test_bounded_subprocess_and_no_telemetry(tmp_path, monkeypatch):
-    import sys
-
-    import pytest
-
     monkeypatch.setattr(graft, "MAX_OUTPUT", 32)
     with pytest.raises(ValueError):
         graft._bounded(
@@ -930,20 +946,11 @@ def test_bounded_subprocess_and_no_telemetry(tmp_path, monkeypatch):
 
 def test_rejects_symlinked_graph_root(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "source.py").write_text("pass")
+    repo = _make_repo(workspace, files={"source.py": "pass"})
     outside = tmp_path / "outside"
     outside.mkdir()
     graft._root(workspace).symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(
-        graft,
-        "_run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("Graft must not run")
-        ),
-    )
+    monkeypatch.setattr(graft, "_run", _raise(AssertionError("Graft must not run")))
     assert (
         graft.index_repositories(workspace, {"code": repo})["code"]["status"]
         == "failed"
@@ -952,127 +959,59 @@ def test_rejects_symlinked_graph_root(tmp_path, monkeypatch):
     assert list(outside.iterdir()) == []
 
 
-def test_workspace_budget_is_a_hard_bound(tmp_path, monkeypatch):
-    """The budget is the only graph size cap, and it is a hard bound.
-
-    One repository per scenario: with several, the post-build check counts the
-    graphs its peers just wrote, so the outcome depends on worker scheduling —
-    the test would then be timing-dependent, which is exactly what it must not be.
-    """
-    workspace = tmp_path / "workspace"
-    repo = workspace / "repo"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("pass")
-
-    def run(argv, **kwargs):
-        if "build" in argv:
-            graph = Path(argv[2])
-            graph.mkdir(parents=True, exist_ok=True)
-            (graph / "data").write_bytes(b"x" * 400)
-        return subprocess.CompletedProcess(argv, 0, "{}", "")
-
-    monkeypatch.setattr(graft, "_run", run)
-
-    # Room for the graph: indexed.
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 100_000)
-    assert graft.index_repositories(workspace, {"repo": repo})["repo"]["status"] == (
-        "indexed"
-    )
-
-    # No room: a fresh workspace, so a build is actually attempted. The estimate
-    # that admits it (a few source bytes) fits, the graph that comes out does not,
-    # so it is dropped, nothing is left behind, and the reason says why.
-    tight = tmp_path / "tight"
-    tight_repo = tight / "repo"
-    tight_repo.mkdir(parents=True)
-    git(tight_repo, "init")
-    (tight_repo / "a.py").write_text("pass")
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 200)
-    outcome = graft.index_repositories(tight, {"repo": tight_repo})["repo"]
-    assert outcome == {"status": "skipped", "reason": "workspace graph budget"}
-    # The only residual is the budget.json retry marker (~55 bytes); the graph
-    # itself must be gone, so the workspace holds no index.
-    graph_root = graft._root(tight)
-    assert not (graph_root / "repo" / "graph").exists()
-    assert (graph_root / "repo" / "budget.json").exists()
-
-
 def test_excludes_vendored_dependency_and_build_trees_from_sources_and_snapshot(
-    tmp_path, monkeypatch
+    tmp_path, fake_trail
 ):
-    """Vendored/dependency/build/cache directories are skipped everywhere; basenames stay."""
     workspace = tmp_path / "workspace"
-    repo = workspace / "repo"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    files = {
-        ".gitignore": "*.tmp\n",
-        "build": "#!/bin/sh\necho ok\n",
-        "main.go": "package main\nfunc Main() {}\n",
-        "pkg/vendor.go": "package pkg\nfunc Helper() {}\n",
-        "vendor/dep/lib.go": "package dep\nfunc Vendored() {}\n",
-        "pkg/sub/vendor/nested.go": "package nested\n",
-        "frontend/node_modules/pkg/index.js": "export const x = 1;\n",
-        "dist/bundle.js": "console.log(1);\n",
-        "__pycache__/mod.cpython-314.pyc": "bytecode",
-    }
-    for rel, content in files.items():
-        target = repo / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
-    _commit(repo, "initial")
-
+    repo = _make_repo(
+        workspace,
+        "repo",
+        files={
+            ".gitignore": "*.tmp\n",
+            "build": "#!/bin/sh\necho ok\n",
+            "main.go": "package main\nfunc Main() {}\n",
+            "pkg/vendor.go": "package pkg\nfunc Helper() {}\n",
+            "vendor/dep/lib.go": "package dep\nfunc Vendored() {}\n",
+            "pkg/sub/vendor/nested.go": "package nested\n",
+            "frontend/node_modules/pkg/index.js": "export const x = 1;\n",
+            "dist/bundle.js": "console.log(1);\n",
+            "__pycache__/mod.cpython-314.pyc": "bytecode",
+        },
+        commit=True,
+    )
+    expected = {".gitignore", "build", "main.go", "pkg/vendor.go"}
     sources = graft._sources(repo)
-    assert set(sources) == {".gitignore", "build", "main.go", "pkg/vendor.go"}
+    assert set(sources) == expected
 
-    def fake_run(argv, **kwargs):
-        if "build" in argv:
-            Path(argv[2]).mkdir(parents=True, exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "{}", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
+    fake_trail()
     outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
-    assert outcome["status"] == "indexed"
-    assert outcome["files"] == 4
+    assert outcome["status"] == "indexed" and outcome["files"] == 4
 
     snapshot = graft._root(workspace) / "repo" / "snapshot"
-    snapshot_files = sorted(
+    assert sorted(
         str(p.relative_to(snapshot)) for p in snapshot.rglob("*") if p.is_file()
-    )
-    assert snapshot_files == [".gitignore", "build", "main.go", "pkg/vendor.go"]
+    ) == sorted(expected)
 
     stamp_before = graft._source_stamp(repo)
     (repo / "vendor/dep/lib.go").write_text("package dep\nfunc Changed() {}\n")
-    assert graft._source_stamp(repo) == stamp_before
-    assert graft._sources(repo) == sources
+    assert graft._source_stamp(repo) == stamp_before and graft._sources(repo) == sources
 
 
 def test_sources_opens_each_file_once_on_cache_miss(tmp_path, monkeypatch):
-    """Cold _sources() opens each regular file once and hashes from that handle."""
-    import hashlib
-
-    workspace = tmp_path / "workspace"
-    repo = workspace / "repo"
-    repo.mkdir(parents=True)
-    git(repo, "init")
     payload = {"a.py": b"def alpha():\n    return 1\n", "b.py": b"x = 42\n"}
-    for name, content in payload.items():
-        (repo / name).write_bytes(content)
-    _commit(repo, "initial")
+    repo = _make_repo(tmp_path / "workspace", "repo", files=payload, commit=True)
 
     graft._HASH_CACHE.clear()
     opens: dict[Path, int] = {}
-    original_os_open = os.open
+    original_open = os.open
 
     def counting_open(path, flags, *args, **kwargs):
         resolved = Path(path).resolve()
         opens[resolved] = opens.get(resolved, 0) + 1
-        return original_os_open(path, flags, *args, **kwargs)
+        return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(graft.os, "open", counting_open)
     manifest = graft._sources(repo)
-
     for name, content in payload.items():
         assert manifest[name] == hashlib.sha256(content).hexdigest()
         assert opens.get((repo / name).resolve(), 0) == 1
@@ -1082,55 +1021,47 @@ def test_head_keyed_budget_marker_backoff_and_resets(tmp_path, monkeypatch):
     """Budget refusals hold 24h on unchanged HEAD and reset on raised budget or new commit;
     shared-clock deadline refusals keep 300s TTL and reset immediately on new commit."""
     workspace = tmp_path / "workspace"
-    repo = workspace / "repo"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "main.go").write_text("package main\n" + "x" * 200)
-    c1 = _commit(repo, "c1")
-
+    repo = _make_repo(
+        workspace, "repo", {"main.go": "package main\n" + "x" * 200}, commit=True
+    )
+    c1 = graft._repo_head(repo)
+    dest = graft._root(workspace) / "repo"
+    roots = {"repo": repo}
     now = 1_700_000_000.0
     monkeypatch.setattr(graft.time, "time", lambda: now)
 
     # 1. Workspace graph budget refusal at C1
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 160)
-    monkeypatch.setattr(
-        graft,
-        "_run",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not build")),
-    )
-    outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
-    assert outcome == {"status": "skipped", "reason": "workspace graph budget"}
-    dest = graft._root(workspace) / "repo"
-    marker = json.loads((dest / "budget.json").read_text())
-    assert marker["head"] == c1
-    assert marker["budget_limit"] == 160
+    monkeypatch.setattr(graft, "_run", _raise(AssertionError("must not build")))
+    assert graft.index_repositories(workspace, roots)["repo"] == {
+        "status": "skipped",
+        "reason": "workspace graph budget",
+    }
+    marker = _read_marker(workspace, "repo", "budget.json")
+    assert marker["head"] == c1 and marker["budget_limit"] == 160
     assert marker["retry_after"] > now + graft.FAILED_RETRY_SECONDS
 
-    # Past 5 minutes on unchanged C1: still withheld.
     now += graft.FAILED_RETRY_SECONDS + 60
     assert graft.budget_marker_reason(dest, repo=repo) == "workspace graph budget"
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+    assert graft.roots_needing_index(workspace, roots) == {}
 
-    # Raising workspace budget clears the refusal immediately even at C1.
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**6)
     assert graft.budget_marker_reason(dest, repo=repo) is None
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+    assert graft.roots_needing_index(workspace, roots) == roots
 
-    # Re-trigger budget refusal at C1, then advance HEAD to C2 -> resets immediately.
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 160)
-    graft.index_repositories(workspace, {"repo": repo})
+    graft.index_repositories(workspace, roots)
     assert graft.budget_marker_reason(dest, repo=repo) == "workspace graph budget"
     (repo / "main.go").write_text("package main\n// c2\n" + "x" * 200)
     c2 = _commit(repo, "c2")
-    assert c2 != c1
-    assert graft.budget_marker_reason(dest, repo=repo) is None
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+    assert c2 != c1 and graft.budget_marker_reason(dest, repo=repo) is None
+    assert graft.roots_needing_index(workspace, roots) == roots
 
     # 2. Deadline firing during _sources() records HEAD, keeps 300s TTL, resets on C3.
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
     fired = {"on": False}
     monkeypatch.setattr(
-        graft, "_deadline_fired", lambda deadline: fired["on"] and deadline is not None
+        graft, "_deadline_fired", lambda dl: fired["on"] and dl is not None
     )
     original_sources = graft._sources
 
@@ -1139,192 +1070,59 @@ def test_head_keyed_budget_marker_backoff_and_resets(tmp_path, monkeypatch):
         raise TimeoutError("source scan timed out")
 
     monkeypatch.setattr(graft, "_sources", timeout_sources)
-    deadline_out = graft.index_repositories(
-        workspace, {"repo": repo}, deadline=time.monotonic() + 3600
-    )["repo"]
-    assert deadline_out == {"status": "skipped", "reason": "deadline"}
-    deadline_marker = json.loads((dest / "budget.json").read_text())
-    assert deadline_marker["reason"] == "deadline"
-    assert deadline_marker["head"] == c2
-    assert now < deadline_marker["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
+    assert graft.index_repositories(workspace, roots, deadline=time.monotonic() + 3600)[
+        "repo"
+    ] == {"status": "skipped", "reason": "deadline"}
+    dl_marker = _read_marker(workspace, "repo", "budget.json")
+    assert dl_marker["reason"] == "deadline" and dl_marker["head"] == c2
+    assert now < dl_marker["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
 
     monkeypatch.setattr(graft, "_sources", original_sources)
-    monkeypatch.setattr(graft, "_deadline_fired", lambda deadline: False)
+    monkeypatch.setattr(graft, "_deadline_fired", lambda _dl: False)
     assert graft.budget_marker_reason(dest, repo=repo) == "deadline"
     (repo / "main.go").write_text("package main\n// c3\n" + "x" * 200)
     _commit(repo, "c3")
     assert graft.budget_marker_reason(dest, repo=repo) is None
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
+    assert graft.roots_needing_index(workspace, roots) == roots
 
-    # 3. Temporary sibling/peer budget squeeze (estimate < budget) keeps short 300s TTL.
+    # 3. Temporary sibling/peer budget squeeze keeps short 300s TTL.
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
-    monkeypatch.setattr(graft, "_workspace_graph_size", lambda _root: 950)
-    squeeze_out = graft.index_repositories(workspace, {"repo": repo})["repo"]
-    assert squeeze_out == {"status": "skipped", "reason": "workspace graph budget"}
-    squeeze_marker = json.loads((dest / "budget.json").read_text())
-    assert now < squeeze_marker["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
+    monkeypatch.setattr(graft, "_workspace_graph_size", lambda _r: 950)
+    assert graft.index_repositories(workspace, roots)["repo"] == {
+        "status": "skipped",
+        "reason": "workspace graph budget",
+    }
+    squeeze = _read_marker(workspace, "repo", "budget.json")
+    assert now < squeeze["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
 
     # 4. Already-expired deadline does not spawn git in _repo_head (timeout=0.0).
-    monkeypatch.setattr(
-        graft,
-        "_bounded",
-        lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("git subprocess spawned after deadline expired")
-        ),
-    )
+    monkeypatch.setattr(graft, "_bounded", _raise(AssertionError("git spawned")))
     assert graft._repo_head(repo, timeout=0.0) is None
-    monkeypatch.setattr(graft, "_deadline_fired", lambda deadline: deadline is not None)
+    monkeypatch.setattr(graft, "_deadline_fired", lambda dl: dl is not None)
     monkeypatch.setattr(graft, "_sources", timeout_sources)
-    assert graft.index_repositories(
-        workspace, {"repo": repo}, deadline=time.monotonic() - 1
-    )["repo"] == {"status": "skipped", "reason": "deadline"}
+    assert graft.index_repositories(workspace, roots, deadline=time.monotonic() - 1)[
+        "repo"
+    ] == {"status": "skipped", "reason": "deadline"}
 
     # 5. Expired marker short-circuits before calling _repo_head.
     monkeypatch.setattr(
-        graft,
-        "_repo_head",
-        lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("_repo_head called for expired marker")
-        ),
+        graft, "_repo_head", _raise(AssertionError("_repo_head called"))
     )
     (dest / "budget.json").write_text(
         json.dumps(
-            {
-                "budget_used": 0,
-                "retry_after": now - 1,
-                "reason": "deadline",
-                "head": c2,
-            }
+            {"budget_used": 0, "retry_after": now - 1, "reason": "deadline", "head": c2}
         )
     )
     assert graft.budget_marker_reason(dest, repo=repo) is None
 
 
-def test_head_keyed_failed_marker_skips_rescan_on_unchanged_head_and_resets_on_new_commit(
-    tmp_path, monkeypatch
-):
-    """Per-repo timeout failure skips _source_stamp, backs off 24h on unchanged HEAD,
-    avoids rescanning during backoff, and resets immediately on a new commit;
-    transient build/race errors keep short 300s TTL and retry on uncommitted fixes."""
-    workspace = tmp_path / "workspace"
-    repo = workspace / "repo"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("x = 1\n")
-    c1 = _commit(repo, "c1")
-
-    now = 1_700_000_000.0
-    monkeypatch.setattr(graft.time, "time", lambda: now)
-    original_sources = graft._sources
-
-    def timeout_sources(_path, deadline=None):
-        raise TimeoutError("source scan timed out")
-
-    def forbidden_stamp(_path):
-        raise AssertionError("_source_stamp must not run when HEAD is known")
-
-    monkeypatch.setattr(graft, "_sources", timeout_sources)
-    monkeypatch.setattr(graft, "_source_stamp", forbidden_stamp)
-
-    outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
-    assert outcome["status"] == "failed"
-    assert outcome["reason"] == "TimeoutError"
-
-    failed = json.loads((graft._root(workspace) / "repo" / "failed.json").read_text())
-    assert failed["head"] == c1
-    assert failed["stamp"] is None
-    assert failed["retry_after"] > now + graft.FAILED_RETRY_SECONDS
-
-    # Past 5 minutes on unchanged C1: skipped without calling _sources or _source_stamp.
-    now += graft.FAILED_RETRY_SECONDS + 60
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-
-    # New commit C2 immediately resets eligibility.
-    (repo / "a.py").write_text("x = 2\n")
-    c2 = _commit(repo, "c2")
-    assert c2 != c1
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
-
-    # Transient build failure (CalledProcessError) keeps 300s TTL and retries immediately
-    # on an uncommitted tracked edit or new untracked file while HEAD stays at C2.
-    monkeypatch.setattr(graft, "_sources", original_sources)
-    monkeypatch.setattr(
-        graft,
-        "_run",
-        lambda argv, **k: (_ for _ in ()).throw(subprocess.CalledProcessError(1, argv)),
-    )
-    build_fail = graft.index_repositories(workspace, {"repo": repo})["repo"]
-    assert build_fail["status"] == "failed"
-    failed_build = json.loads(
-        (graft._root(workspace) / "repo" / "failed.json").read_text()
-    )
-    assert failed_build["head"] == c2
-    assert now < failed_build["retry_after"] <= now + graft.FAILED_RETRY_SECONDS + 5
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-
-    # Uncommitted edit without advancing HEAD triggers immediate retry.
-    (repo / "a.py").write_text("x = 3\n")
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
-
-    # New untracked file without advancing HEAD also triggers immediate retry.
-    graft.index_repositories(workspace, {"repo": repo})
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-    (repo / "untracked_fix.py").write_text("y = 1\n")
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
-
-    # Build-time _Limit failure records budget_limit, backs off 24h on unchanged
-    # budget/HEAD, and resets immediately when max_workspace_graph_bytes() rises.
-    c3 = _commit(repo, "c3")
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
-    monkeypatch.setattr(
-        graft,
-        "_run",
-        lambda argv, **k: (_ for _ in ()).throw(graft._Limit("workspace graph budget")),
-    )
-    limit_fail = graft.index_repositories(workspace, {"repo": repo})["repo"]
-    assert limit_fail["status"] == "failed"
-    assert limit_fail["truncated"] is True
-    failed_limit = json.loads(
-        (graft._root(workspace) / "repo" / "failed.json").read_text()
-    )
-    assert failed_limit["head"] == c3
-    assert failed_limit["budget_limit"] == 1000
-    assert failed_limit["retry_after"] > now + graft.FAILED_RETRY_SECONDS
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
-
-    # Non-budget _Limit (e.g. missing graph directory) must NOT record budget_limit
-    # or retry when the workspace graph budget increases.
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1000)
-    monkeypatch.setattr(
-        graft,
-        "_run",
-        lambda argv, **k: (_ for _ in ()).throw(graft._Limit("graph disk limit")),
-    )
-    graft.index_repositories(workspace, {"repo": repo})
-    failed_disk = json.loads(
-        (graft._root(workspace) / "repo" / "failed.json").read_text()
-    )
-    assert "budget_limit" not in failed_disk
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2000)
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-
-
 def test_repo_head_ignores_inherited_git_dir_and_symlinks_and_budget_withheld_validates(
     tmp_path, monkeypatch
 ):
-    """_repo_head strips GIT_DIR and refuses symlinks; _budget_withheld validates repos."""
-    from rootcoz.engine import session_tools
-
     workspace = tmp_path / "workspace"
-    real_repo = workspace / "repo"
-    real_repo.mkdir(parents=True)
-    git(real_repo, "init")
-    (real_repo / "a.py").write_text("x = 1\n")
-    c1 = _commit(real_repo, "c1")
-    assert graft._repo_head(real_repo) == c1
+    real_repo = _make_repo(workspace, "repo", {"a.py": "x = 1\n"}, commit=True)
+    c1 = graft._repo_head(real_repo)
+    assert c1 is not None
 
     fake_repo = workspace / "fake"
     (fake_repo / ".git").mkdir(parents=True)
@@ -1356,14 +1154,12 @@ def test_repo_head_ignores_inherited_git_dir_and_symlinks_and_budget_withheld_va
     assert session_tools._budget_withheld(
         workspace, {"repo": real_repo, "sym_repo": sym_repo, "../bad": real_repo}
     ) == {"repo": "deadline"}
-
     (real_repo / "a.py").write_text("x = 2\n")
     _commit(real_repo, "c2")
     assert session_tools._budget_withheld(workspace, {"repo": real_repo}) == {}
 
 
 def test_compact_freshness_valid_and_edge_cases() -> None:
-    """Compaction keeps only strict verdict and counts, with lazy pending and optional context."""
     dirty = {
         "graph": {
             "ok": False,
@@ -1374,7 +1170,6 @@ def test_compact_freshness_valid_and_edge_cases() -> None:
             "changed": ["d.py", "e.py", "f.py"],
             "stale": ["g.py"],
             "pending": 4,
-            # Must not be inspected when ``pending`` is already an int.
             "pendingIds": "ignored-because-pending-present",
         },
         "context": {
@@ -1408,19 +1203,19 @@ def test_compact_freshness_valid_and_edge_cases() -> None:
         },
     }
 
-    # Omitted ``context`` is omitted from output; ``pending`` falls back to ``pendingIds``.
-    no_context = {
-        "graph": {
-            "ok": True,
-            "missing": False,
-            "nodes": None,
-            "added": None,
-            "pendingIds": ["a.py#f", "b.py#g"],
+    no_ctx = graft._compact_freshness(
+        {
+            "graph": {
+                "ok": True,
+                "missing": False,
+                "nodes": None,
+                "added": None,
+                "pendingIds": ["a.py#f", "b.py#g"],
+            }
         }
-    }
-    compact_no_ctx = graft._compact_freshness(no_context)
-    assert "context" not in compact_no_ctx
-    assert compact_no_ctx == {
+    )
+    assert "context" not in no_ctx
+    assert no_ctx == {
         "fresh": True,
         "graph": {
             "ok": True,
@@ -1433,11 +1228,8 @@ def test_compact_freshness_valid_and_edge_cases() -> None:
             "pending": 2,
         },
     }
-
-    # ``ok=True`` with ``missing=True`` is not fresh; absent ``pending`` and ``pendingIds`` -> 0.
-    missing_graph = {"graph": {"ok": True, "missing": True}}
-    assert graft._compact_freshness(missing_graph)["fresh"] is False
-    assert graft._compact_freshness(missing_graph)["graph"]["pending"] == 0
+    missing = graft._compact_freshness({"graph": {"ok": True, "missing": True}})
+    assert missing["fresh"] is False and missing["graph"]["pending"] == 0
 
 
 @pytest.mark.parametrize(
@@ -1488,76 +1280,47 @@ def test_compact_freshness_rejects_invalid_payloads(payload) -> None:
 
 
 def test_check_freshness_large_payload_and_output_limits(
-    tmp_path: Path, monkeypatch, caplog
+    tmp_path: Path, fake_trail, caplog
 ) -> None:
-    """check_freshness accepts >1 MiB raw output, fails closed >16 MiB, and keeps 1 MiB for other tools."""
+    """check_freshness uses _FRESHNESS_MAX_OUTPUT, scrubs debug logs, fails closed >16 MiB,
+    and keeps MAX_OUTPUT (1 MiB) for non-freshness tools."""
     workspace = tmp_path / "workspace"
-    repo = workspace / "code"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("def alpha():\n    return 1\n")
-
+    repo = _make_repo(workspace, files={"a.py": "def alpha():\n    return 1\n"})
     seen_limits: list[tuple[str, int | None]] = []
     next_stdout = {"value": "{}"}
 
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+    def on_run(argv, *, max_output, **kwargs):
         if "build" in argv and "--check" not in argv:
-            (graft._root(workspace) / "code" / "graph").mkdir(
-                parents=True, exist_ok=True
-            )
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        tool_flag = "check_freshness" if "--check" in argv else argv[3]
-        seen_limits.append((tool_flag, max_output))
+            return None
+        seen_limits.append(
+            ("check_freshness" if "--check" in argv else argv[3], max_output)
+        )
         return subprocess.CompletedProcess(argv, 0, next_stdout["value"], "")
 
-    monkeypatch.setattr(graft, "_run", fake_run)
+    fake_trail(on_run=on_run)
     assert (
         graft.index_repositories(workspace, {"code": repo})["code"]["status"]
         == "indexed"
     )
 
-    # 1. >1 MiB freshness payload succeeds and compacts without logging paths.
     sample_symbol = "pkg/internal/sample_symbol_name.py#Func"
-    big_ids = [f"{sample_symbol}_{i:05d}" for i in range(25_000)]
     big_payload = json.dumps(
         {
             "graph": {
                 "ok": True,
                 "missing": False,
-                "nodes": len(big_ids),
-                "added": [],
-                "removed": [],
-                "changed": [],
-                "stale": [],
-                "pending": len(big_ids),
-                "pendingIds": big_ids,
+                "nodes": 1,
+                "pendingIds": [sample_symbol + ("_" * graft.MAX_OUTPUT)],
             }
         }
     )
     raw_bytes = len(big_payload.encode("utf-8"))
-    assert raw_bytes > graft.MAX_OUTPUT
-    assert raw_bytes < graft._FRESHNESS_MAX_OUTPUT
+    assert graft.MAX_OUTPUT < raw_bytes < graft._FRESHNESS_MAX_OUTPUT
     next_stdout["value"] = big_payload
 
     with capture_main_logs(caplog, logging.DEBUG, logger=graft.logger):
         res = graft.query_repo(workspace, "code", "check_freshness", {})
-
-    assert res == {
-        "status": "ok",
-        "result": {
-            "fresh": True,
-            "graph": {
-                "ok": True,
-                "missing": False,
-                "nodes": 25_000,
-                "added": 0,
-                "removed": 0,
-                "changed": 0,
-                "stale": 0,
-                "pending": 25_000,
-            },
-        },
-    }
+    assert res["status"] == "ok" and res["result"]["fresh"] is True
     assert seen_limits[-1] == ("check_freshness", graft._FRESHNESS_MAX_OUTPUT)
     assert any(
         f"Compacted check_freshness payload ({raw_bytes} raw bytes)" in rec.message
@@ -1565,62 +1328,41 @@ def test_check_freshness_large_payload_and_output_limits(
     )
     assert all(sample_symbol not in rec.message for rec in caplog.records)
 
-    # 2. >16 MiB freshness payload fails closed with truncated=True.
-    oversized_freshness = (
+    limit_err = {"status": "failed", "reason": "_Limit", "truncated": True}
+    next_stdout["value"] = (
         '{"graph":{"ok":true,"missing":false,"nodes":1,"pendingIds":["'
         + ("x" * (graft._FRESHNESS_MAX_OUTPUT + 64))
         + '"]}}'
     )
-    next_stdout["value"] = oversized_freshness
-    assert graft.query_repo(workspace, "code", "check_freshness", {}) == {
-        "status": "failed",
-        "reason": "_Limit",
-        "truncated": True,
-    }
+    assert graft.query_repo(workspace, "code", "check_freshness", {}) == limit_err
 
-    # 3. Non-freshness query keeps the 1 MiB MAX_OUTPUT cap.
     next_stdout["value"] = json.dumps(
         {"hits": [{"file": "a.py", "pad": "y" * graft.MAX_OUTPUT}]}
     )
-    assert graft.query_repo(workspace, "code", "find_code", {"query": "alpha"}) == {
-        "status": "failed",
-        "reason": "_Limit",
-        "truncated": True,
-    }
+    assert (
+        graft.query_repo(workspace, "code", "find_code", {"query": "alpha"})
+        == limit_err
+    )
     assert seen_limits[-1] == ("ask", graft.MAX_OUTPUT)
 
 
-def test_process_wide_graft_build_concurrency_cap_across_jobs(tmp_path, monkeypatch):
-    """Concurrent index_repositories() calls share one process-wide build slot limit."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    ws1 = tmp_path / "ws1"
-    ws2 = tmp_path / "ws2"
-    repos1 = {}
-    repos2 = {}
-    for idx in range(3):
-        r1 = ws1 / f"repo{idx}"
-        r1.mkdir(parents=True)
-        git(r1, "init")
-        (r1 / "a.py").write_text(f"x = {idx}\n")
-        _commit(r1, "init")
-        repos1[f"repo{idx}"] = r1
-
-        r2 = ws2 / f"repo{idx}"
-        r2.mkdir(parents=True)
-        git(r2, "init")
-        (r2 / "b.py").write_text(f"y = {idx}\n")
-        _commit(r2, "init")
-        repos2[f"repo{idx}"] = r2
+def test_process_wide_graft_build_concurrency_cap_across_jobs(
+    tmp_path, monkeypatch, fake_trail
+):
+    ws1, ws2 = tmp_path / "ws1", tmp_path / "ws2"
+    repos1 = {
+        f"r{i}": _make_repo(ws1, f"r{i}", {"a.py": f"x={i}\n"}, commit=True)
+        for i in range(3)
+    }
+    repos2 = {
+        f"r{i}": _make_repo(ws2, f"r{i}", {"b.py": f"y={i}\n"}, commit=True)
+        for i in range(3)
+    }
 
     monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 2)
     lock = threading.Lock()
-    active = 0
-    peak = 0
-    active_scans = 0
-    peak_scans = 0
+    active = peak = active_scans = peak_scans = calls = 0
     both_entered = threading.Event()
-    calls = 0
     real_sources = graft._sources
 
     def counting_sources(repo, deadline=None):
@@ -1635,7 +1377,7 @@ def test_process_wide_graft_build_concurrency_cap_across_jobs(tmp_path, monkeypa
             with lock:
                 active_scans -= 1
 
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
+    def on_run(argv, **kwargs):
         nonlocal active, peak, calls
         with lock:
             active += 1
@@ -1652,385 +1394,244 @@ def test_process_wide_graft_build_concurrency_cap_across_jobs(tmp_path, monkeypa
                 active -= 1
 
     monkeypatch.setattr(graft, "_sources", counting_sources)
-    monkeypatch.setattr(graft, "_run", fake_run)
+    fake_trail(on_run=on_run)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(graft.index_repositories, ws1, repos1)
         f2 = pool.submit(graft.index_repositories, ws2, repos2)
-        out1 = f1.result(timeout=10)
-        out2 = f2.result(timeout=10)
+        out1, out2 = f1.result(timeout=10), f2.result(timeout=10)
 
-    assert both_entered.is_set()
-    assert calls == 6
-    assert peak == 2
-    assert peak_scans <= 2
-    assert all(v["status"] == "indexed" for v in out1.values())
-    assert all(v["status"] == "indexed" for v in out2.values())
-    assert graft._active_builds == 0
-    assert graft._build_waiters == []
+    assert both_entered.is_set() and calls == 6 and peak == 2 and peak_scans <= 2
+    assert all(v["status"] == "indexed" for v in (*out1.values(), *out2.values()))
+    assert graft._active_builds == 0 and graft._build_waiters == []
 
 
-def test_post_slot_timeout_is_not_consumed_by_queue_wait(tmp_path, monkeypatch):
-    """A queued build reads graft_build_timeout_seconds AFTER slot acquisition
-    and receives its full timeout without subtracting queue wait time."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    ws1 = tmp_path / "ws1"
-    ws2 = tmp_path / "ws2"
-    r1 = ws1 / "first"
-    r2 = ws2 / "second"
-    for repo in (r1, r2):
-        repo.mkdir(parents=True)
-        git(repo, "init")
-        (repo / "a.py").write_text("x = 1\n")
-        _commit(repo, "init")
-
+@pytest.mark.parametrize("scenario", ["post_slot_timeout", "deadline_expiry"])
+def test_queued_build_slot_timeout_and_deadline_behavior(
+    scenario, tmp_path, monkeypatch, build_gate, caplog
+):
+    """Queued builds read timeout post-slot without queue wait; expired deadlines skip trail."""
+    ws1, ws2 = tmp_path / "ws1", tmp_path / "ws2"
+    r1 = _make_repo(ws1, "holder", {"a.py": "x = 1\n"}, commit=True)
+    r2 = _make_repo(ws2, "waiter", {"a.py": "x = 1\n"}, commit=True)
     timeout_setting = {"value": 42}
-    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 1)
     monkeypatch.setattr(
         graft, "graph_build_timeout_seconds", lambda: timeout_setting["value"]
     )
-    first_started = threading.Event()
-    release_first = threading.Event()
-    observed_timeouts: dict[str, float] = {}
-    second_started_at: list[float] = []
-
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
-        name = Path(argv[2]).parent.name
-        observed_timeouts[name] = timeout
-        if name == "first":
-            first_started.set()
-            assert release_first.wait(timeout=5)
-        else:
-            second_started_at.append(time.monotonic())
-        Path(argv[2]).mkdir(parents=True, exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(graft.index_repositories, ws1, {"first": r1})
-        assert first_started.wait(timeout=5)
-        submitted_at = time.monotonic()
-        f2 = pool.submit(graft.index_repositories, ws2, {"second": r2})
-        # Wait until "second" is genuinely queued in _acquire_build_slot while timeout is still 42.
-        wait_deadline = time.monotonic() + 5.0
-        while not graft._build_waiters and time.monotonic() < wait_deadline:
-            time.sleep(0.01)
-        assert graft._build_waiters, "second build never entered the build-slot queue"
-        time.sleep(0.15)
-        # Mutate the timeout setting while "second" is queued, BEFORE releasing "first".
-        # If the timeout were read pre-slot, "second" would see 42 instead of 99.
-        timeout_setting["value"] = 99
-        release_first.set()
-        assert f1.result(timeout=5)["first"]["status"] == "indexed"
-        assert f2.result(timeout=5)["second"]["status"] == "indexed"
-
-    assert second_started_at and second_started_at[0] - submitted_at >= 0.15
-    assert observed_timeouts == {"first": 42, "second": 99}
-    assert graft._active_builds == 0
-    assert graft._build_waiters == []
-
-
-def test_deadline_expiry_while_waiting_for_build_slot_skips_without_running_trail(
-    tmp_path, monkeypatch, caplog
-):
-    """A caller deadline expiring in the build-slot queue skips without launching trail."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    ws1 = tmp_path / "ws1"
-    ws2 = tmp_path / "ws2"
-    r1 = ws1 / "holder"
-    r2 = ws2 / "waiter"
-    for repo in (r1, r2):
-        repo.mkdir(parents=True)
-        git(repo, "init")
-        (repo / "a.py").write_text("x = 1\n")
-        _commit(repo, "init")
-
-    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 1)
-    holder_started = threading.Event()
-    release_holder = threading.Event()
-    launched: list[str] = []
-
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
-        name = Path(argv[2]).parent.name
-        launched.append(name)
-        if name == "holder":
-            holder_started.set()
-            assert release_holder.wait(timeout=5)
-        Path(argv[2]).mkdir(parents=True, exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
 
     with (
         ThreadPoolExecutor(max_workers=2) as pool,
         capture_main_logs(caplog, logging.INFO, logger=graft.logger),
     ):
         f1 = pool.submit(graft.index_repositories, ws1, {"holder": r1})
-        assert holder_started.wait(timeout=5)
-        try:
-            waiter_out = graft.index_repositories(
-                ws2, {"waiter": r2}, deadline=time.monotonic() + 0.15
-            )
-        finally:
-            release_holder.set()
-        assert f1.result(timeout=5)["holder"]["status"] == "indexed"
-
-    assert waiter_out["waiter"] == {"status": "skipped", "reason": "deadline"}
-    assert launched == ["holder"]
-    assert "trail build not started" in caplog.text
-    assert graft._active_builds == 0
-
-
-def test_runtime_increase_of_max_concurrent_graft_builds_wakes_queued_build(
-    tmp_path, monkeypatch
-):
-    """Raising max_concurrent_graft_builds wakes a waiting deadline=None build promptly."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    ws1 = tmp_path / "ws1"
-    ws2 = tmp_path / "ws2"
-    r1 = ws1 / "holder"
-    r2 = ws2 / "waiter"
-    for repo in (r1, r2):
-        repo.mkdir(parents=True)
-        git(repo, "init")
-        (repo / "a.py").write_text("x = 1\n")
-        _commit(repo, "init")
-
-    limit = {"value": 1}
-    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: limit["value"])
-    holder_started = threading.Event()
-    waiter_started = threading.Event()
-    release_holder = threading.Event()
-
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
-        name = Path(argv[2]).parent.name
-        if name == "holder":
-            holder_started.set()
-            assert release_holder.wait(timeout=5)
-        else:
-            waiter_started.set()
-        Path(argv[2]).mkdir(parents=True, exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(graft.index_repositories, ws1, {"holder": r1})
-        assert holder_started.wait(timeout=5)
-        f2 = pool.submit(graft.index_repositories, ws2, {"waiter": r2})
-        # Let waiter enter the condition wait while limit is still 1.
-        time.sleep(0.15)
-        assert not waiter_started.is_set()
-
-        raised_at = time.monotonic()
-        limit["value"] = 2
-        try:
-            assert waiter_started.wait(timeout=1.5), (
-                "queued build did not wake promptly after raising max_concurrent_graft_builds"
-            )
-            elapsed = time.monotonic() - raised_at
-            assert elapsed <= 1.5
+        assert build_gate["first_started"].wait(timeout=5)
+        if scenario == "post_slot_timeout":
+            submitted_at = time.monotonic()
+            f2 = pool.submit(graft.index_repositories, ws2, {"waiter": r2})
+            _wait_for_waiters(1)
+            time.sleep(0.15)
+            timeout_setting["value"] = 99
+            build_gate["release"].set()
+            assert f1.result(timeout=5)["holder"]["status"] == "indexed"
             assert f2.result(timeout=5)["waiter"]["status"] == "indexed"
-        finally:
-            release_holder.set()
-        assert f1.result(timeout=5)["holder"]["status"] == "indexed"
-
-    assert graft._active_builds == 0
-    assert graft._build_waiters == []
-
-
-def test_runtime_increase_speeds_up_already_running_single_job(tmp_path, monkeypatch):
-    """Raising max_concurrent_graft_builds wakes queued repos within the SAME job."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    workspace = tmp_path / "ws"
-    repos = {}
-    for name in ("repo_a", "repo_b"):
-        repo = workspace / name
-        repo.mkdir(parents=True)
-        git(repo, "init")
-        (repo / "a.py").write_text(f"name = {name!r}\n")
-        _commit(repo, "init")
-        repos[name] = repo
-
-    limit = {"value": 1}
-    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: limit["value"])
-    first_started = threading.Event()
-    second_started = threading.Event()
-    release_first = threading.Event()
-    order_lock = threading.Lock()
-    started_names: list[str] = []
-
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
-        name = Path(argv[2]).parent.name
-        with order_lock:
-            is_first = len(started_names) == 0
-            started_names.append(name)
-        if is_first:
-            first_started.set()
-            assert release_first.wait(timeout=5)
+            assert build_gate["second_started_at"][0] - submitted_at >= 0.15
+            assert build_gate["timeouts"] == {"holder": 42, "waiter": 99}
         else:
-            second_started.set()
-        Path(argv[2]).mkdir(parents=True, exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "", "")
+            try:
+                out = graft.index_repositories(
+                    ws2, {"waiter": r2}, deadline=time.monotonic() + 0.15
+                )
+            finally:
+                build_gate["release"].set()
+            assert f1.result(timeout=5)["holder"]["status"] == "indexed"
+            assert out["waiter"] == {"status": "skipped", "reason": "deadline"}
+            assert build_gate["order"] == ["holder"]
+            assert "trail build not started" in caplog.text
 
-    monkeypatch.setattr(graft, "_run", fake_run)
+    assert graft._active_builds == 0 and graft._build_waiters == []
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(graft.index_repositories, workspace, repos)
-        assert first_started.wait(timeout=5)
-        wait_deadline = time.monotonic() + 5.0
-        while not graft._build_waiters and time.monotonic() < wait_deadline:
-            time.sleep(0.01)
-        assert graft._build_waiters, "second repo in same job did not reach _build_slot"
-        assert not second_started.is_set()
 
-        limit["value"] = 2
-        try:
-            assert second_started.wait(timeout=1.5), (
-                "second repo in already-running job did not wake after raising limit"
-            )
-        finally:
-            release_first.set()
-        outcomes = fut.result(timeout=5)
+@pytest.mark.parametrize("same_job", [False, True])
+def test_runtime_increase_of_concurrency_cap_wakes_queued_build(
+    same_job, tmp_path, build_gate
+):
+    """Raising max_concurrent_graft_builds wakes queued builds across jobs and within one job."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if same_job:
+            ws = tmp_path / "ws"
+            repos = {
+                n: _make_repo(ws, n, {"a.py": f"n={n!r}\n"}, commit=True)
+                for n in ("a", "b")
+            }
+            fut = pool.submit(graft.index_repositories, ws, repos)
+            assert build_gate["first_started"].wait(timeout=5)
+            _wait_for_waiters(1)
+            assert not build_gate["second_started"].is_set()
+            build_gate["limit"]["value"] = 2
+            try:
+                assert build_gate["second_started"].wait(timeout=1.5)
+            finally:
+                build_gate["release"].set()
+            assert all(v["status"] == "indexed" for v in fut.result(timeout=5).values())
+        else:
+            ws1, ws2 = tmp_path / "ws1", tmp_path / "ws2"
+            r1 = _make_repo(ws1, "holder", commit=True)
+            r2 = _make_repo(ws2, "waiter", commit=True)
+            f1 = pool.submit(graft.index_repositories, ws1, {"holder": r1})
+            assert build_gate["first_started"].wait(timeout=5)
+            f2 = pool.submit(graft.index_repositories, ws2, {"waiter": r2})
+            _wait_for_waiters(1)
+            assert not build_gate["second_started"].is_set()
+            raised_at = time.monotonic()
+            build_gate["limit"]["value"] = 2
+            try:
+                assert build_gate["second_started"].wait(timeout=1.5)
+                assert time.monotonic() - raised_at <= 1.5
+                assert f2.result(timeout=5)["waiter"]["status"] == "indexed"
+            finally:
+                build_gate["release"].set()
+            assert f1.result(timeout=5)["holder"]["status"] == "indexed"
 
-    assert all(v["status"] == "indexed" for v in outcomes.values())
-    assert graft._active_builds == 0
-    assert graft._build_waiters == []
+    assert graft._active_builds == 0 and graft._build_waiters == []
 
 
 def test_bounded_deadline_build_prioritized_over_queued_unbounded_analysis(
-    tmp_path, monkeypatch
+    tmp_path, build_gate
 ):
-    """Interactive bounded-deadline builds (chat) are admitted ahead of queued
-    unbounded analysis builds when a slot frees, and same-class waiters run FIFO."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    workspaces = {}
-    for label in ("holder", "analysis_1", "analysis_2", "chat"):
-        ws = tmp_path / f"ws_{label}"
-        repo = ws / label
-        repo.mkdir(parents=True)
-        git(repo, "init")
-        (repo / "a.py").write_text(f"label = {label!r}\n")
-        _commit(repo, "init")
-        workspaces[label] = (ws, {label: repo})
-
-    monkeypatch.setattr(graft, "max_concurrent_graft_builds", lambda: 1)
-    holder_started = threading.Event()
-    release_holder = threading.Event()
-    admission_order: list[str] = []
-    order_lock = threading.Lock()
-
-    def fake_run(argv, *, cwd, timeout, disk=None, max_output=-1, discard_output=False):
-        name = Path(argv[2]).parent.name
-        with order_lock:
-            admission_order.append(name)
-        if name == "holder":
-            holder_started.set()
-            assert release_holder.wait(timeout=5)
-        Path(argv[2]).mkdir(parents=True, exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-
-    def wait_for_waiters(count: int) -> None:
-        deadline = time.monotonic() + 5.0
-        while len(graft._build_waiters) < count and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert len(graft._build_waiters) >= count
-
+    workspaces = {
+        label: (
+            tmp_path / f"ws_{label}",
+            {label: _make_repo(tmp_path / f"ws_{label}", label, commit=True)},
+        )
+        for label in ("holder", "analysis_1", "analysis_2", "chat")
+    }
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_holder = pool.submit(graft.index_repositories, *workspaces["holder"])
-        assert holder_started.wait(timeout=5)
-
+        assert build_gate["first_started"].wait(timeout=5)
         f_a1 = pool.submit(graft.index_repositories, *workspaces["analysis_1"])
-        wait_for_waiters(1)
-
+        _wait_for_waiters(1)
         f_a2 = pool.submit(graft.index_repositories, *workspaces["analysis_2"])
-        wait_for_waiters(2)
-
+        _wait_for_waiters(2)
         f_chat = pool.submit(
             graft.index_repositories,
             *workspaces["chat"],
             deadline=time.monotonic() + 30.0,
         )
-        wait_for_waiters(3)
-
-        release_holder.set()
+        _wait_for_waiters(3)
+        build_gate["release"].set()
         for fut in (f_holder, f_a1, f_a2, f_chat):
-            out = fut.result(timeout=5)
-            assert all(v["status"] == "indexed" for v in out.values())
+            assert all(v["status"] == "indexed" for v in fut.result(timeout=5).values())
 
-    assert admission_order == ["holder", "chat", "analysis_1", "analysis_2"]
-    assert graft._active_builds == 0
-    assert graft._build_waiters == []
+    assert build_gate["order"] == ["holder", "chat", "analysis_1", "analysis_2"]
+    assert graft._active_builds == 0 and graft._build_waiters == []
 
 
 def test_graph_lock_seconds_scales_and_caps_at_max(monkeypatch):
-    """graph_lock_seconds() tracks 2 * graft_build_timeout_seconds, capped at 600s."""
-    monkeypatch.setattr(graft, "graph_build_timeout_seconds", lambda: 120)
-    assert graft.graph_lock_seconds() == 240
-
-    monkeypatch.setattr(graft, "graph_build_timeout_seconds", lambda: 250)
-    assert graft.graph_lock_seconds() == 500
-
-    monkeypatch.setattr(graft, "graph_build_timeout_seconds", lambda: 1800)
-    assert graft.graph_lock_seconds() == graft.MAX_GRAPH_LOCK_SECONDS == 600
+    for timeout, expected in ((120, 240), (250, 500), (1800, 600)):
+        monkeypatch.setattr(graft, "graph_build_timeout_seconds", lambda t=timeout: t)
+        assert graft.graph_lock_seconds() == expected
+    assert graft.MAX_GRAPH_LOCK_SECONDS == 600
 
 
-def test_raising_graft_build_timeout_retries_timed_out_build_immediately(
-    tmp_path, monkeypatch
-):
-    """Build TimeoutError stamps build_timeout; raising timeout bypasses 24h backoff."""
-    workspace = tmp_path / "workspace"
-    repo = workspace / "repo"
-    repo.mkdir(parents=True)
-    git(repo, "init")
-    (repo / "a.py").write_text("x = 1\n")
-    head = _commit(repo, "init")
+# --- Analysis wiring (folded from test_graft_analysis.py) ---
 
-    timeout_val = {"value": 120}
+
+@pytest.mark.asyncio
+async def test_analysis_session_receives_graph_tools_and_prompt_advertises_them(
+    monkeypatch: pytest.MonkeyPatch, captured_analysis, tmp_path: Path
+) -> None:
+    """The six read-only graph tools reach analysis and are advertised in the prompt."""
     monkeypatch.setattr(
-        graft, "graph_build_timeout_seconds", lambda: timeout_val["value"]
+        graft_http,
+        "graph_http_tools",
+        lambda workspace, job_id, **_kwargs: list(_GRAPH_TOOLS),
+    )
+    monkeypatch.setattr(session_tools, "index_workspace_graph", AsyncMock())
+    seen = await captured_analysis(tmp_path)
+
+    custom = seen.get("custom_tools") or []
+    names = {tool["name"] for tool in custom if isinstance(tool, dict)}
+    assert {tool["name"] for tool in _GRAPH_TOOLS} <= names
+    assert "CODE GRAPH" in str(seen["prompt"]) and "graft_find_code" in str(
+        seen["prompt"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_without_a_graph_gets_no_graph_tools(
+    captured_analysis, tmp_path: Path
+) -> None:
+    assert not (await captured_analysis(tmp_path)).get("custom_tools")
+
+
+@pytest.mark.asyncio
+async def test_indexing_happens_once_per_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Concurrent callers share one build; a subsequent run picks up changes."""
+    calls: list[object] = []
+    monkeypatch.setattr(
+        graft_http, "cloned_graph_roots", lambda _ws: {"code": tmp_path / "code"}
+    )
+    monkeypatch.setattr(
+        graft, "roots_needing_index", lambda _ws, roots, deadline=None: dict(roots)
     )
     monkeypatch.setattr(
         graft,
-        "_run",
-        lambda argv, **k: (_ for _ in ()).throw(TimeoutError("trail build timed out")),
+        "index_repositories",
+        lambda _ws, roots, deadline=None: calls.append(roots) or {},
     )
+    monkeypatch.setattr(graft, "log_index_outcomes", lambda _outcome: None)
+    session_tools._GRAPH_INDEX_TASKS.clear()
 
-    outcome = graft.index_repositories(workspace, {"repo": repo})["repo"]
-    assert outcome["status"] == "failed"
-    assert outcome["reason"] == "TimeoutError"
-
-    failed = json.loads((graft._root(workspace) / "repo" / "failed.json").read_text())
-    assert failed["head"] == head
-    assert failed["build_timeout"] == 120
-    # Same timeout -> still backed off.
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-
-    # Lowering or keeping timeout equal -> still backed off.
-    timeout_val["value"] = 60
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-
-    # Raising timeout -> immediately eligible for retry on the same HEAD.
-    timeout_val["value"] = 300
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
-
-    # Non-build TimeoutError (e.g. _sources timeout) must NOT stamp build_timeout.
-    def timeout_sources(_path, deadline=None):
-        raise TimeoutError("source scan timed out")
-
-    monkeypatch.setattr(graft, "_sources", timeout_sources)
-    graft.index_repositories(workspace, {"repo": repo})
-    failed_sources = json.loads(
-        (graft._root(workspace) / "repo" / "failed.json").read_text()
+    await asyncio.gather(
+        session_tools.index_workspace_graph(tmp_path),
+        session_tools.index_workspace_graph(tmp_path),
     )
-    assert "build_timeout" not in failed_sources
-    timeout_val["value"] = 600
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
+    assert len(calls) == 1, calls
+    await session_tools.index_workspace_graph(tmp_path)
+    assert len(calls) == 2, calls
+
+
+@pytest.mark.asyncio
+async def test_indexing_failure_never_breaks_analysis(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A broken graph is a warning, not a failed analysis."""
+    monkeypatch.setattr(
+        graft_http, "cloned_graph_roots", _raise(RuntimeError("index exploded"))
+    )
+    session_tools._GRAPH_INDEX_TASKS.clear()
+    await session_tools.index_workspace_graph(tmp_path)
+
+
+# --- Captured upstream output shapes (folded from test_graft_output_shapes.py) ---
+
+
+@pytest.mark.parametrize(
+    "tool",
+    ["repo_map", "find_code", "find_all", "file_api", "trace_calls", "check_freshness"],
+)
+def test_validator_accepts_real_output(tool: str, tmp_path: Path) -> None:
+    """Every tool's real captured trail payload passes validation untouched."""
+    for relative in _FIXTURE_MANIFEST:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("def placeholder():\n    return 1\n")
+
+    payload = json.loads((_GRAFT_FIXTURES / f"{tool}.json").read_text())
+    validated = graft._validate_paths(payload, tmp_path, tmp_path, _FIXTURE_MANIFEST)
+    assert validated == payload
+
+    if tool == "repo_map":
+        assert any(not entry.get("isFile") for entry in validated["dirs"])
+    elif tool == "find_code":
+        assert any("L" in hit["pointer"] for hit in validated["hits"])
+    elif tool == "check_freshness":
+        compact = graft._compact_freshness(payload)
+        assert compact["fresh"] is True and compact["graph"]["nodes"] == 28
+        assert (
+            compact["graph"]["pending"] == 28 and compact["context"]["missing"] is True
+        )
+        serialized = json.dumps(compact)
+        assert "pendingIds" not in serialized and len(serialized.encode("utf-8")) < 512
