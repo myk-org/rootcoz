@@ -20114,8 +20114,12 @@ class TestIntegrationConnectionEndpoints:
         data = response.json()
         assert data["ok"] is True
         assert "waiverdb.example.com" in data["message"]
+        assert (
+            "(subject_type not set — configure GREENWAVE_SUBJECT_TYPE or use "
+            "Import defaults from Greenwave before pushing waivers)" in data["message"]
+        )
         assert data["details"]["auth_mode"] == "bearer"
-        assert data["details"]["subject_type"] == "product-build"
+        assert data["details"]["subject_type"] == ""
         assert seen == [
             (
                 "https://waiverdb.example.com/api/v1.0/waivers/?limit=1",
@@ -20123,6 +20127,31 @@ class TestIntegrationConnectionEndpoints:
             ),
         ]
         assert "not-a-real-token" not in json.dumps(data)
+
+    def test_greenwave_success_includes_configured_subject_type(
+        self, test_client
+    ) -> None:
+        """When greenwave_subject_type is configured, test_greenwave_connection reports it."""
+        settings = Settings(
+            greenwave_url="https://waiverdb.example.com",
+            greenwave_api_token=SecretStr("not-a-real-token"),
+            greenwave_auth_mode="bearer",
+            greenwave_subject_type="koji_build",
+        )
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"data": []})
+
+        with (
+            patch("rootcoz.main.get_settings", return_value=settings),
+            self._greenwave_transport_client(handler),
+        ):
+            response = test_client.post("/api/admin/settings/test/greenwave")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is True
+        assert "(subject_type: koji_build)" in data["message"]
+        assert data["details"]["subject_type"] == "koji_build"
 
     def test_greenwave_basic_mode_authenticated_request(self, test_client) -> None:
         """A non-bearer mode: the basic strategy authenticates the probe."""
@@ -25872,6 +25901,7 @@ _SSO_GREENWAVE_ENV = {
     "SSO_REDHAT_CLIENT_ID": "redhat-client",
     "SSO_REDHAT_CLIENT_SECRET": "redhat-secret",  # pragma: allowlist secret
     "GREENWAVE_URL": "https://waiverdb.example.com",
+    "GREENWAVE_SUBJECT_TYPE": "product-build",
 }
 
 
@@ -26241,6 +26271,43 @@ class TestGreenwaveSsoModePush:
             assert response.status_code == 422, response.text
             assert missing_field in response.json()["detail"]
             mock_resolve.assert_not_awaited()
+
+    def test_empty_subject_type_returns_422_before_resolving_sso(
+        self, temp_db_path: Path
+    ) -> None:
+        """Empty greenwave_subject_type returns HTTP 422 before SSO token exchange."""
+        env = {**_SSO_GREENWAVE_ENV, "GREENWAVE_SUBJECT_TYPE": ""}
+
+        for client in make_app_client(temp_db_path, env):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch(
+                    "rootcoz.main._build_export_context",
+                    new_callable=AsyncMock,
+                    return_value=self._export_context(),
+                ),
+                patch(
+                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
+                    new_callable=AsyncMock,
+                ) as mock_resolve,
+                patch("rootcoz.main._create_exporter") as mock_create,
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post("/results/job-1/push/greenwave")
+
+            assert response.status_code == 422, response.text
+            assert "GREENWAVE_SUBJECT_TYPE" in response.json()["detail"]
+            mock_resolve.assert_not_awaited()
+            mock_create.assert_not_called()
 
     def test_an_expired_unrefreshable_session_is_refused_with_401(
         self, temp_db_path: Path

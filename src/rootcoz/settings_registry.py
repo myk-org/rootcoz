@@ -65,6 +65,7 @@ from rootcoz.config import (
     update_db_settings_cache,
     validate_greenwave_krb5_component,
     validate_greenwave_product,
+    validate_greenwave_subject_type,
     validate_greenwave_url,
 )
 from rootcoz.encryption import (
@@ -95,7 +96,6 @@ from rootcoz.url_utils import (
     strip_url_credentials as _strip_url_credentials,
 )
 from rootcoz.utils import (
-    normalize_identifier,
     sanitize_gating_free_text,
     sanitize_gating_identifier,
 )
@@ -781,10 +781,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         "greenwave_sso_audience",
                         visible_when=_mode_visible("greenwave_auth_mode", ["sso"]),
                     ),
-                    SettingSpec(
-                        "greenwave_subject_type",
-                        empty_override_forbidden=True,
-                    ),
+                    SettingSpec("greenwave_subject_type"),
                     SettingSpec("greenwave_tag_pattern"),
                     SettingSpec("greenwave_default_subject_identifier"),
                     SettingSpec("greenwave_default_testcase"),
@@ -2023,6 +2020,13 @@ _GREENWAVE_KRB5_COMPONENT_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_GREENWAVE_TEXT_VALIDATORS: Mapping[str, Callable[[Any], str]] = MappingProxyType(
+    {
+        "greenwave_product": validate_greenwave_product,
+        "greenwave_subject_type": validate_greenwave_subject_type,
+    }
+)
+
 
 def _effective_proposed_settings(
     settings_updates: dict[str, Any],
@@ -2170,20 +2174,14 @@ async def validate_settings_updates(
                     "127.0.0.1, 0.0.0.0, or leave it empty"
                 )
             settings_updates[key] = host
-        if key == "greenwave_product":
+        if validator := _GREENWAVE_TEXT_VALIDATORS.get(key):
             try:
-                cleaned_product = validate_greenwave_product(value)
+                cleaned_text = validator(value)
             except (TypeError, ValueError) as exc:
                 errors.append(str(exc))
                 continue
-            settings_updates[key] = cleaned_product
-            value = cleaned_product
-        if key == "greenwave_subject_type":
-            normalized_subject_type = normalize_identifier(str(value)) or ""
-            settings_updates[key] = normalized_subject_type
-            if not normalized_subject_type:
-                continue
-            value = normalized_subject_type
+            settings_updates[key] = cleaned_text
+            value = cleaned_text
         is_int = setting_is_int(key)
         int_error = False
         if is_int:

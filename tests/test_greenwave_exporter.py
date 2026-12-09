@@ -59,6 +59,7 @@ def _greenwave_env(**overrides: str) -> dict[str, str]:
     env = _build_env(
         GREENWAVE_URL=WAIVERDB_URL,
         GREENWAVE_API_TOKEN="wdb-token",  # pragma: allowlist secret
+        GREENWAVE_SUBJECT_TYPE="product-build",
     )
     env.update(overrides)
     return env
@@ -403,10 +404,16 @@ class TestGreenwaveSettings:
         assert settings.auto_push_exporters == "greenwave"
 
     def test_defaults_are_waiverdb_ready(self):
-        settings = _make_settings()
+        with patch.dict(os.environ, {}, clear=True):
+            bare_defaults = Settings(_env_file=None)
+        assert bare_defaults.greenwave_subject_type == ""
+        assert bare_defaults.greenwave_krb5_service == "HTTP"
+        assert bare_defaults.greenwave_verify_ssl is True
+
+        settings = _make_settings(GREENWAVE_SUBJECT_TYPE="")
         assert settings.greenwave_url == WAIVERDB_URL
         assert settings.greenwave_policy_url is None
-        assert settings.greenwave_subject_type == "product-build"
+        assert settings.greenwave_subject_type == ""
         assert "greenwave_waivable_classifications" not in Settings.model_fields
         assert not hasattr(settings, "greenwave_waivable_set")
         assert settings.greenwave_tag_pattern == ""
@@ -1556,24 +1563,40 @@ class TestGreenwaveExporterPush:
         assert calls[0][1]["subject_type"] == "koji_build"
 
     @pytest.mark.parametrize("blank", ["", "   ", "\u200b", " \u200b\t "])
-    def test_push_blank_subject_type_override_sends_the_default(self, blank: str):
-        """Blank/whitespace/invisible subject_type reaches WaiverDB as the default."""
-        settings = _make_settings(GREENWAVE_SUBJECT_TYPE=blank)
-        assert settings.greenwave_subject_type == "product-build"
-        # Also verify GreenwaveExporter.__init__ defends against unvalidated
-        # Settings copies carrying blank/invisible values.
-        raw_settings = settings.model_copy(update={"greenwave_subject_type": blank})
+    def test_push_blank_subject_type_fails_closed_with_prerequisite_error(
+        self, blank: str
+    ):
+        """Blank/whitespace/invisible subject_type fails closed before touching WaiverDB."""
+        base_settings = _make_settings(
+            GREENWAVE_SUBJECT_TYPE=blank if blank in ("", "   ") else ""
+        )
+        assert base_settings.greenwave_subject_type == ""
+        # Also verify require_subject_type and validate_push_fields fail closed,
+        # while GreenwaveExporter normalizes blank values to "" at construction
+        # and push() fails closed on unvalidated Settings copies carrying
+        # blank/invisible values.
+        raw_settings = base_settings.model_copy(
+            update={"greenwave_subject_type": blank}
+        )
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+        )
+        with pytest.raises(ExporterPrerequisiteError, match="GREENWAVE_SUBJECT_TYPE"):
+            GreenwaveExporter.require_subject_type(blank)
+        with pytest.raises(ExporterPrerequisiteError, match="GREENWAVE_SUBJECT_TYPE"):
+            GreenwaveExporter.validate_push_fields(ctx, settings=raw_settings)
+
         exporter = GreenwaveExporter(raw_settings)
-        with _mock_waiver_http() as calls:
-            result = _run_push(
-                exporter,
-                _make_context(
-                    [_failure("test_a", "INFRASTRUCTURE")],
-                    reviewed_by={"test_a": "alice"},
-                ),
-            )
-        assert result.success is True
-        assert calls[0][1]["subject_type"] == "product-build"
+        with (
+            _mock_waiver_http() as calls,
+            pytest.raises(
+                ExporterPrerequisiteError,
+                match="GREENWAVE_SUBJECT_TYPE",
+            ),
+        ):
+            _run_push(exporter, ctx)
+        assert calls == []
 
     @pytest.mark.parametrize(
         "classification",
@@ -2483,6 +2506,33 @@ class TestGreenwaveExporterEndpoints:
                 response = client.post("/results/job-1/push/greenwave")
             assert response.status_code == 422
             assert "GREENWAVE_URL" in response.json()["detail"]
+
+    def test_push_endpoint_empty_subject_type_returns_422_without_waiverdb_call(
+        self, _init_db, temp_db_path
+    ):
+        """POST /push/greenwave fails closed (422) with zero HTTP calls when subject_type is unset."""
+        from tests.conftest import admin_login, make_app_client
+
+        settings = _make_settings(GREENWAVE_SUBJECT_TYPE="")
+        for client in make_app_client(temp_db_path):
+            admin_login(client)
+            with self._patch_live_greenwave_endpoint(
+                settings,
+                job_name="cnv-net-gating",
+                build_number="146",
+                job_metadata={"version": "4.23.0"},
+            ) as env:
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params={
+                        "subject_identifier": DEFAULT_SUBJECT,
+                        "product_version": DEFAULT_PRODUCT_VERSION,
+                        "testcase": DEFAULT_TESTCASE,
+                    },
+                )
+            assert response.status_code == 422
+            assert "GREENWAVE_SUBJECT_TYPE" in response.json()["detail"]
+            assert env.recorded_calls == []
 
     def test_push_greenwave_plumbs_and_normalizes_query_params(
         self, _init_db, temp_db_path

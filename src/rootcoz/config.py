@@ -111,9 +111,6 @@ DEFAULT_GREENWAVE_TAG_PATTERN = (
     r"^(?P<ver>v?\d+\.\d+\.\d+)(?:\.[A-Za-z0-9]+)?-\d+(?:\.[A-Za-z0-9_]+)?$"
 )
 
-#: Default WaiverDB subject type when ``GREENWAVE_SUBJECT_TYPE`` is unset/blank.
-DEFAULT_GREENWAVE_SUBJECT_TYPE = "product-build"
-
 #: Shared discovery hint for Greenwave/WaiverDB policy and permission endpoints.
 GREENWAVE_DISCOVERY_HINT = (
     "Discover your deployment's exact subject_type, product_versions "
@@ -124,8 +121,8 @@ GREENWAVE_DISCOVERY_HINT = (
 
 
 def normalize_greenwave_subject_type(value: str | None) -> str:
-    """Normalize ``greenwave_subject_type``; blank/invisible values restore the default."""
-    return normalize_identifier(value) or DEFAULT_GREENWAVE_SUBJECT_TYPE
+    """Normalize ``greenwave_subject_type``; blank/invisible values become ``""``."""
+    return normalize_identifier(value) or ""
 
 
 _GREENWAVE_KRB5_FORBIDDEN_CHARS = frozenset({"@", "/", "\\"})
@@ -197,6 +194,9 @@ GREENWAVE_TAG_PATTERN_MAX_LENGTH = 256
 
 #: Maximum allowed length for ``GREENWAVE_PRODUCT``.
 GREENWAVE_PRODUCT_MAX_LENGTH = 256
+
+#: Maximum allowed length for ``GREENWAVE_SUBJECT_TYPE``.
+GREENWAVE_SUBJECT_TYPE_MAX_LENGTH = 256
 
 #: Cap on multiplicative backtracking paths (branches and bounded variable repeats).
 _GREENWAVE_MAX_CHOICE_BUDGET = 64
@@ -749,29 +749,60 @@ def validate_greenwave_tag_pattern(value: str) -> str:
     return cleaned
 
 
+def _validate_greenwave_text(
+    value: str | None, *, field_name: str, max_length: int
+) -> str:
+    """Validate and strip an optional single-line Greenwave text setting.
+
+    Empty or whitespace-only values normalize to ``""``. Rejects non-string
+    inputs (other than ``None``), control / non-printable / invisible /
+    Unicode line-separator (U+2028, U+2029) characters, and stripped values
+    longer than *max_length* characters.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string")
+    if strip_nonprintable(value) != value or strip_gating_text(value) != value:
+        raise ValueError(
+            f"{field_name} must not contain control or invisible characters"
+        )
+    cleaned = value.strip()
+    if len(cleaned) > max_length:
+        raise ValueError(f"{field_name} must be at most {max_length} characters")
+    return cleaned
+
+
 def validate_greenwave_product(value: str | None) -> str:
     """Validate and strip optional ``GREENWAVE_PRODUCT`` policy filter.
 
     Empty or whitespace-only values normalize to ``""`` (unscoped). Rejects
     non-string inputs, ASCII control / Unicode non-printable or invisible
-    characters (CR, LF, NUL, tabs, bidi/zero-width chars), and stripped values
-    longer than :data:`GREENWAVE_PRODUCT_MAX_LENGTH` characters.
+    characters (CR, LF, NUL, tabs, bidi/zero-width chars, U+2028/U+2029),
+    and stripped values longer than :data:`GREENWAVE_PRODUCT_MAX_LENGTH`
+    characters.
     """
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise TypeError("GREENWAVE_PRODUCT must be a string")
-    if strip_nonprintable(value) != value or strip_gating_text(value) != value:
-        raise ValueError(
-            "GREENWAVE_PRODUCT must not contain control or invisible characters"
-        )
-    cleaned = value.strip()
-    if len(cleaned) > GREENWAVE_PRODUCT_MAX_LENGTH:
-        raise ValueError(
-            "GREENWAVE_PRODUCT must be at most "
-            f"{GREENWAVE_PRODUCT_MAX_LENGTH} characters"
-        )
-    return cleaned
+    return _validate_greenwave_text(
+        value,
+        field_name="GREENWAVE_PRODUCT",
+        max_length=GREENWAVE_PRODUCT_MAX_LENGTH,
+    )
+
+
+def validate_greenwave_subject_type(value: str | None) -> str:
+    """Validate and strip optional ``GREENWAVE_SUBJECT_TYPE`` setting.
+
+    Empty or whitespace-only values normalize to ``""`` (unset). Rejects
+    non-string inputs, ASCII control / Unicode non-printable or invisible
+    characters (CR, LF, NUL, tabs, bidi/zero-width chars, U+2028/U+2029),
+    and stripped values longer than :data:`GREENWAVE_SUBJECT_TYPE_MAX_LENGTH`
+    characters.
+    """
+    return _validate_greenwave_text(
+        value,
+        field_name="GREENWAVE_SUBJECT_TYPE",
+        max_length=GREENWAVE_SUBJECT_TYPE_MAX_LENGTH,
+    )
 
 
 def validate_greenwave_url_structure(
@@ -1915,6 +1946,12 @@ class Settings(BaseSettings):
         """Validate optional product/policy filter for Greenwave discovery."""
         return validate_greenwave_product(value)
 
+    @field_validator("greenwave_subject_type")
+    @classmethod
+    def _validate_greenwave_subject_type(cls, value: str) -> str:
+        """Validate optional WaiverDB subject_type for Greenwave gating."""
+        return validate_greenwave_subject_type(value)
+
     @field_validator("greenwave_tag_pattern")
     @classmethod
     def _validate_greenwave_tag_pattern(cls, value: str) -> str:
@@ -2408,7 +2445,7 @@ class Settings(BaseSettings):
         ),
     )
     greenwave_subject_type: str = Field(
-        default=DEFAULT_GREENWAVE_SUBJECT_TYPE,
+        default="",
         description=(
             f"WaiverDB subject type for the gated artifact. {GREENWAVE_DISCOVERY_HINT}"
         ),
@@ -3006,9 +3043,8 @@ class Settings(BaseSettings):
 
         A ``str | None`` field becomes ``None`` and an empty-default ``str``
         field becomes ``""`` — the shape each field already uses for "not
-        configured". Non-empty-default ``str`` fields
-        (``greenwave_subject_type``, ``feedback_repo_url``) restore their
-        default rather than becoming ``""``.
+        configured". Non-empty-default ``str`` fields (``feedback_repo_url``)
+        restore their default rather than becoming ``""``.
         """
         for field_name in (
             "tests_repo_url",
@@ -3081,11 +3117,6 @@ class Settings(BaseSettings):
             value = getattr(self, field_name)
             if isinstance(value, str):
                 object.__setattr__(self, field_name, value.strip())
-        object.__setattr__(
-            self,
-            "greenwave_subject_type",
-            normalize_greenwave_subject_type(self.greenwave_subject_type),
-        )
         object.__setattr__(
             self,
             "feedback_repo_url",

@@ -212,12 +212,9 @@ def test_empty_sidecar_host_rejected(client, bridge):
     assert "cannot be empty" in response.json()["detail"]
 
 
-@pytest.mark.parametrize("blank", ["", "   ", "\u200b"])
-def test_empty_greenwave_subject_type_rejected_preserves_env(
-    client, monkeypatch, blank: str
-):
-    """PUT and import reject blank/whitespace/invisible greenwave_subject_type,
-    preserving a non-default GREENWAVE_SUBJECT_TYPE env var."""
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_empty_greenwave_subject_type_clears_setting(client, monkeypatch, blank: str):
+    """PUT and import accept clearing greenwave_subject_type to empty string."""
     monkeypatch.setenv("GREENWAVE_SUBJECT_TYPE", "koji_build")
     clear_settings_cache()
     assert get_settings().greenwave_subject_type == "koji_build"
@@ -227,9 +224,14 @@ def test_empty_greenwave_subject_type_rejected_preserves_env(
         headers=_admin_headers(),
         json={"settings": {"greenwave_subject_type": blank}},
     )
-    assert put_resp.status_code == 400
-    assert "cannot be empty" in put_resp.json()["detail"]
-    assert "Reset" in put_resp.json()["detail"]
+    assert put_resp.status_code == 200
+    assert get_settings().greenwave_subject_type == ""
+
+    reset_resp = client.delete(
+        "/api/admin/settings/greenwave_subject_type",
+        headers=_admin_headers(),
+    )
+    assert reset_resp.status_code == 200
     assert get_settings().greenwave_subject_type == "koji_build"
 
     import_resp = client.post(
@@ -237,10 +239,8 @@ def test_empty_greenwave_subject_type_rejected_preserves_env(
         headers=_admin_headers(),
         json={"version": 1, "settings": {"greenwave_subject_type": blank}},
     )
-    assert import_resp.status_code == 422
-    assert "cannot be empty" in import_resp.json()["detail"]
-    assert "Reset" in import_resp.json()["detail"]
-    assert get_settings().greenwave_subject_type == "koji_build"
+    assert import_resp.status_code == 200
+    assert get_settings().greenwave_subject_type == ""
 
 
 def test_reset_sidecar_setting_clears_bridge_assignment(client, bridge):

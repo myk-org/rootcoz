@@ -834,12 +834,15 @@ async def suggest_greenwave_testcases(
     normalized_tier = _normalize_tier_value(tier)
 
     policies = await _fetch_policies(settings, api_base)
-    subject_policies = [
-        p
-        for p in policies
-        if isinstance(raw_st := p.get("subject_type"), str)
-        and sanitize_gating_identifier(raw_st) == clean_subject_type
-    ]
+    if clean_subject_type:
+        subject_policies = [
+            p
+            for p in policies
+            if isinstance(raw_st := p.get("subject_type"), str)
+            and sanitize_gating_identifier(raw_st) == clean_subject_type
+        ]
+    else:
+        subject_policies = list(policies)
     if product_filter:
         before_count = len(subject_policies)
         subject_policies = [
@@ -850,7 +853,7 @@ async def suggest_greenwave_testcases(
                 "Greenwave product filter %r matched 0 of %d %r policies",
                 product_filter,
                 before_count,
-                clean_subject_type,
+                clean_subject_type or "all",
             )
 
     if clean_product_version:
@@ -912,9 +915,25 @@ async def suggest_greenwave_testcases(
                     if tc not in candidate_map:
                         candidate_map[tc] = ("policy", ctx, policy_id, True)
 
+    decision_subject_type = clean_subject_type
+    if not decision_subject_type and matched_policies:
+        matched_subject_types = [
+            sanitize_gating_identifier(raw_st) or ""
+            if isinstance(raw_st := policy.get("subject_type"), str)
+            else ""
+            for policy in matched_policies
+        ]
+        if all(matched_subject_types) and len(set(matched_subject_types)) == 1:
+            decision_subject_type = matched_subject_types[0]
+
     decision_checked = False
     job_result_matches: dict[str, str] = {}
-    if clean_subject_identifier and clean_product_version and decision_contexts_set:
+    if (
+        decision_subject_type
+        and clean_subject_identifier
+        and clean_product_version
+        and decision_contexts_set
+    ):
         ordered_contexts = sorted(decision_contexts_set)[:_MAX_DECISION_CONTEXTS]
         (
             decision_checked,
@@ -924,7 +943,7 @@ async def suggest_greenwave_testcases(
             settings,
             api_base=api_base,
             decision_contexts=ordered_contexts,
-            subject_type=clean_subject_type,
+            subject_type=decision_subject_type,
             product_version=clean_product_version,
             subject_identifier=clean_subject_identifier,
             job_name=clean_job_name,
@@ -1018,7 +1037,7 @@ async def suggest_greenwave_testcases(
 
     return {
         "configured": True,
-        "subject_type": clean_subject_type,
+        "subject_type": decision_subject_type,
         "product_version": clean_product_version,
         "subject_identifier": clean_subject_identifier,
         "recommended_testcase": recommended_testcase,

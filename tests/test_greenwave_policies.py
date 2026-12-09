@@ -913,6 +913,182 @@ class TestSuggestGreenwaveTestcases:
         assert not [rec for rec in caplog.records if rec.levelno == logging.WARNING]
 
     @pytest.mark.asyncio
+    async def test_empty_subject_type_derives_unique_or_skips_decision_probe(self):
+        """Empty subject_type keeps policies and only probes /decision when matched policies agree on one."""
+        import json
+
+        # 1. All matched policies agree on one unique non-empty subject_type -> probes /decision
+        agreed_policies = [
+            {
+                "id": "p-koji-1",
+                "decision_context": "bodhi_update_push_testing",
+                "subject_type": "koji_build",
+                "product_versions": ["fedora-42"],
+                "rules": [{"test_case_name": "fedora-ci.koji-build.tier0"}],
+            },
+            {
+                "id": "p-koji-2",
+                "decision_context": "bodhi_update_push_stable",
+                "subject_type": "koji_build",
+                "product_versions": ["fedora-42"],
+                "rules": [{"test_case_name": "fedora-ci.koji-build.installability"}],
+            },
+        ]
+        decision_payloads: list[dict[str, object]] = []
+
+        def agreed_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": agreed_policies})
+            payload = json.loads(request.content.decode())
+            decision_payloads.append(payload)
+            return httpx.Response(
+                200,
+                json={
+                    "policies_satisfied": False,
+                    "unsatisfied_requirements": [
+                        {
+                            "type": "test-result-failed",
+                            "testcase": "fedora-ci.koji-build.tier0",
+                        }
+                    ],
+                },
+            )
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        assert settings.greenwave_subject_type == ""
+        with _mock_async_http(agreed_handler):
+            res_agreed = await suggest_greenwave_testcases(
+                settings,
+                job_name="koji-tier0",
+                product_version="fedora-42",
+                subject_identifier="foo-1.0-1.fc42",
+            )
+        assert res_agreed["configured"] is True
+        assert res_agreed["subject_type"] == "koji_build"
+        assert res_agreed["decision_checked"] is True
+        assert {p["decision_context"] for p in decision_payloads} == {
+            "bodhi_update_push_testing",
+            "bodhi_update_push_stable",
+        }
+        assert all(p["subject_type"] == "koji_build" for p in decision_payloads)
+        assert {c["testcase"] for c in res_agreed["candidates"]} == {
+            "fedora-ci.koji-build.tier0",
+            "fedora-ci.koji-build.installability",
+        }
+
+        # 2. Matched policies disagree on subject_type -> returns static candidates, skips /decision
+        clear_policy_cache()
+        mixed_policies = [
+            {
+                "id": "p-koji",
+                "decision_context": "ctx_koji",
+                "subject_type": "koji_build",
+                "product_versions": ["release-1.0"],
+                "rules": [{"test_case_name": "gate.koji.check"}],
+            },
+            {
+                "id": "p-compose",
+                "decision_context": "ctx_compose",
+                "subject_type": "compose",
+                "product_versions": ["release-1.0"],
+                "rules": [{"test_case_name": "gate.compose.check"}],
+            },
+        ]
+        mixed_decision_calls: list[str] = []
+
+        def mixed_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": mixed_policies})
+            mixed_decision_calls.append(str(request.url))
+            return httpx.Response(200, json={"policies_satisfied": True})
+
+        with _mock_async_http(mixed_handler):
+            res_mixed = await suggest_greenwave_testcases(
+                settings,
+                job_name="release-gate",
+                product_version="release-1.0",
+                subject_identifier="artifact-1.0",
+            )
+        assert res_mixed["configured"] is True
+        assert res_mixed["subject_type"] == ""
+        assert res_mixed["decision_checked"] is False
+        assert mixed_decision_calls == []
+        assert {c["testcase"] for c in res_mixed["candidates"]} == {
+            "gate.koji.check",
+            "gate.compose.check",
+        }
+
+        # 3. With greenwave_product scoping mixed policies down to one subject_type -> probes /decision
+        clear_policy_cache()
+        scoped_settings = _make_settings(
+            greenwave_policy_url=POLICY_BASE,
+            greenwave_product="compose",
+        )
+        scoped_decision_payloads: list[dict[str, object]] = []
+
+        def scoped_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": mixed_policies})
+            scoped_decision_payloads.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"policies_satisfied": True})
+
+        with _mock_async_http(scoped_handler):
+            res_scoped = await suggest_greenwave_testcases(
+                scoped_settings,
+                job_name="release-gate",
+                product_version="release-1.0",
+                subject_identifier="artifact-1.0",
+            )
+        assert res_scoped["subject_type"] == "compose"
+        assert res_scoped["decision_checked"] is True
+        assert len(scoped_decision_payloads) == 1
+        assert scoped_decision_payloads[0]["subject_type"] == "compose"
+        assert [c["testcase"] for c in res_scoped["candidates"]] == [
+            "gate.compose.check"
+        ]
+
+        # 4. Matched policies where one lacks subject_type -> skips /decision
+        clear_policy_cache()
+        partial_policies = [
+            {
+                "id": "p-koji",
+                "decision_context": "ctx_koji",
+                "subject_type": "koji_build",
+                "product_versions": ["release-1.0"],
+                "rules": [{"test_case_name": "gate.koji.check"}],
+            },
+            {
+                "id": "p-missing-st",
+                "decision_context": "ctx_other",
+                "subject_type": "",
+                "product_versions": ["release-1.0"],
+                "rules": [{"test_case_name": "gate.other.check"}],
+            },
+        ]
+        partial_decision_calls: list[str] = []
+
+        def partial_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": partial_policies})
+            partial_decision_calls.append(str(request.url))
+            return httpx.Response(200, json={"policies_satisfied": True})
+
+        with _mock_async_http(partial_handler):
+            res_partial = await suggest_greenwave_testcases(
+                settings,
+                job_name="release-gate",
+                product_version="release-1.0",
+                subject_identifier="artifact-1.0",
+            )
+        assert res_partial["subject_type"] == ""
+        assert res_partial["decision_checked"] is False
+        assert partial_decision_calls == []
+        assert {c["testcase"] for c in res_partial["candidates"]} == {
+            "gate.koji.check",
+            "gate.other.check",
+        }
+
+    @pytest.mark.asyncio
     async def test_parallel_decision_ranking_and_token_tier_tiebreakers(self):
         policies = [
             {

@@ -23748,7 +23748,13 @@ async def _test_greenwave_connection(
         message = (
             f"WaiverDB at {redacted_url} is reachable and authenticated via {mode}"
         )
-    message += f" (subject_type: {settings.greenwave_subject_type})"
+    if settings.greenwave_subject_type:
+        message += f" (subject_type: {settings.greenwave_subject_type})"
+    else:
+        message += (
+            " (subject_type not set — configure GREENWAVE_SUBJECT_TYPE or use "
+            "Import defaults from Greenwave before pushing waivers)"
+        )
     return _test_result(
         True,
         message,

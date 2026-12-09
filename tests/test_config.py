@@ -990,7 +990,7 @@ class TestGreenwaveAuthMode:
             assert removed not in Settings.model_fields
         defaults = Settings(_env_file=None)
         assert not hasattr(defaults, "greenwave_waivable_set")
-        assert defaults.greenwave_subject_type == "product-build"
+        assert defaults.greenwave_subject_type == ""
         assert defaults.greenwave_policy_url is None
         assert defaults.greenwave_product == ""
 
@@ -1048,39 +1048,85 @@ class TestGreenwaveAuthMode:
             with pytest.raises(ValueError, match="GREENWAVE_PRODUCT"):
                 Settings(_env_file=None, greenwave_product=bad)
 
-    @pytest.mark.parametrize("blank", ["", "   ", "\u200b", " \u200b\t "])
-    def test_blank_subject_type_db_override_restores_default(
-        self, mock_env_vars: dict[str, str], monkeypatch: pytest.MonkeyPatch, blank: str
-    ) -> None:
-        """Blank/whitespace/invisible env or legacy DB override restores the default."""
+    def test_greenwave_subject_type_validation(self) -> None:
+        """GREENWAVE_SUBJECT_TYPE strips whitespace, enforces <=256 chars, rejects controls/non-str."""
+        from pydantic import ValidationError
+
         from rootcoz import config
 
+        assert config.validate_greenwave_subject_type(None) == ""
+        assert config.validate_greenwave_subject_type("") == ""
+        assert config.validate_greenwave_subject_type("   ") == ""
         assert (
-            config.normalize_greenwave_subject_type(blank)
-            == config.DEFAULT_GREENWAVE_SUBJECT_TYPE
+            Settings(
+                _env_file=None, greenwave_subject_type="  koji_build  "
+            ).greenwave_subject_type
+            == "koji_build"
         )
+        assert (
+            Settings(_env_file=None, greenwave_subject_type="").greenwave_subject_type
+            == ""
+        )
+        assert (
+            Settings(
+                _env_file=None, greenwave_subject_type="   "
+            ).greenwave_subject_type
+            == ""
+        )
+        assert (
+            Settings(
+                _env_file=None, greenwave_subject_type="  " + "a" * 256 + "  "
+            ).greenwave_subject_type
+            == "a" * 256
+        )
+        for bad in (
+            "koji\x00build",
+            "koji\r\nbuild",
+            "koji\u200bbuild",
+            "\u200b",
+            "koji\u2028build",
+            "koji\u2029build",
+            "koji\tbuild",
+            "a" * 257,
+        ):
+            with pytest.raises(ValueError, match="GREENWAVE_SUBJECT_TYPE"):
+                config.validate_greenwave_subject_type(bad)
+            with pytest.raises(ValueError, match="GREENWAVE_SUBJECT_TYPE"):
+                Settings(_env_file=None, greenwave_subject_type=bad)
+
+        for non_str in (123, True, ["koji_build"]):
+            with pytest.raises(TypeError, match="GREENWAVE_SUBJECT_TYPE"):
+                config.validate_greenwave_subject_type(non_str)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None, greenwave_subject_type=non_str)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_blank_subject_type_normalizes_to_empty(
+        self, mock_env_vars: dict[str, str], monkeypatch: pytest.MonkeyPatch, blank: str
+    ) -> None:
+        """Empty/whitespace env or DB overrides normalize to empty string; policy normalizer stays tolerant."""
+        from rootcoz import config
+
+        assert not hasattr(config, "DEFAULT_GREENWAVE_SUBJECT_TYPE")
+        for untrusted_blank in ("", "   ", "\u200b", " \u200b\t "):
+            assert config.normalize_greenwave_subject_type(untrusted_blank) == ""
         assert (
             config.normalize_greenwave_subject_type("  koji_build\u200b ")
             == "koji_build"
         )
 
-        # Env var with blank/invisible value
+        # Env var with blank value
         monkeypatch.setenv("GREENWAVE_SUBJECT_TYPE", blank)
         clear_settings_cache()
-        assert (
-            get_settings().greenwave_subject_type
-            == config.DEFAULT_GREENWAVE_SUBJECT_TYPE
-        )
+        assert get_settings().greenwave_subject_type == ""
 
-        # Legacy DB override with blank/invisible value
+        # DB override with blank value clears an env value to empty
+        monkeypatch.setenv("GREENWAVE_SUBJECT_TYPE", "koji_build")
         monkeypatch.setattr(
             config, "_db_settings_cache", {"greenwave_subject_type": blank}
         )
         clear_settings_cache()
-        assert (
-            get_settings().greenwave_subject_type
-            == config.DEFAULT_GREENWAVE_SUBJECT_TYPE
-        )
+        assert get_settings().greenwave_subject_type == ""
 
     def test_greenwave_template_descriptions_document_ver_and_builtin_tag_extraction(
         self,

@@ -487,11 +487,29 @@ class GreenwaveExporter(Exporter):
     # -- Push ------------------------------------------------------------------
 
     @staticmethod
+    def require_subject_type(subject_type: str | None) -> str:
+        """Return a normalized non-empty ``subject_type`` or raise HTTP 422."""
+        normalized = normalize_greenwave_subject_type(subject_type)
+        if not normalized:
+            raise ExporterPrerequisiteError(
+                "Greenwave subject_type is not configured. Set "
+                "GREENWAVE_SUBJECT_TYPE in Server Settings (or use Import "
+                "defaults from Greenwave)."
+            )
+        return normalized
+
+    @classmethod
     def validate_push_fields(
+        cls,
         context: ExportContext,
         settings: Settings | None = None,
     ) -> tuple[str, str, str, str]:
         """Validate and resolve per-push WaiverDB fields.
+
+        When *settings* is provided, also validates that
+        ``settings.greenwave_subject_type`` is configured via
+        :meth:`require_subject_type` so callers fail fast (HTTP 422) before
+        exchanging SSO tokens or constructing the exporter.
 
         Omitted (``None``) fields resolve via :func:`resolve_greenwave_defaults`.
         Explicitly supplied gating-identity fields (``subject_identifier``,
@@ -503,6 +521,8 @@ class GreenwaveExporter(Exporter):
         ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` (or ``""``); an explicit blank or
         whitespace value normalizes to ``""`` and never raises HTTP 422.
         """
+        if settings is not None:
+            cls.require_subject_type(settings.greenwave_subject_type)
         defaults = (
             resolve_greenwave_defaults(context, settings=settings)
             if any(
@@ -556,6 +576,8 @@ class GreenwaveExporter(Exporter):
 
     async def push(self, context: ExportContext) -> ExporterResult:
         """Validate scope eligibility and submit one WaiverDB waiver."""
+        subject_type = self.require_subject_type(self._subject_type)
+
         # 1. Validate required gating-identity fields and resolve optional
         # waiver_comment before any HTTP call.
         (
@@ -652,7 +674,7 @@ class GreenwaveExporter(Exporter):
         # 6. Submit 1 POST <waiver_api_base>/waivers/ request.
         waiver_url = f"{self._waiver_api_base}/waivers/"
         waiver_payload: dict[str, Any] = {
-            "subject_type": self._subject_type,
+            "subject_type": subject_type,
             "subject_identifier": subject_identifier,
             "testcase": testcase,
             "waived": True,
