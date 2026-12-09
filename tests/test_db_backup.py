@@ -834,7 +834,9 @@ class TestCreateCompressedDbBackup:
                 os.close(dir_fd)
 
         assert result.failed == 1
-        assert list(work_dir.iterdir()) == []
+        assert not (work_dir / "backup.db.zst").exists()
+        assert list(work_dir.iterdir()) == [lock_file]
+        assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
         assert any(
             record.levelno == logging.WARNING
             and str(symlink_parent) in record.getMessage()
@@ -878,8 +880,9 @@ class TestCreateCompressedDbBackup:
         assert (target / "victim.txt").read_bytes() == b"do-not-delete"
         assert moved.is_dir()
         assert not (moved / "snapshot.db").exists()
-        assert not (moved / db_backup._STAGING_LOCK_FILENAME).exists()
-        assert list(moved.iterdir()) == []
+        moved_lock = moved / db_backup._STAGING_LOCK_FILENAME
+        assert list(moved.iterdir()) == [moved_lock]
+        assert stat.S_IMODE(moved_lock.stat().st_mode) == 0o600
 
     def test_reclaim_abandoned_backups_removes_nested_dirs_without_following_symlinks(
         self, tmp_path: Path
@@ -1101,7 +1104,11 @@ class TestCreateCompressedDbBackup:
             db_path, temp_root=shared_parent
         )
         try:
-            assert artifact.work_dir.parent == shared_parent
+            staging_container = shared_parent / db_backup._staging_parent_name(
+                os.geteuid()
+            )
+            assert artifact.work_dir.parent == staging_container
+            assert stat.S_IMODE(staging_container.stat().st_mode) == 0o700
             assert stat.S_IMODE(artifact.work_dir.stat().st_mode) == 0o700
             lock_path = artifact.work_dir / db_backup._STAGING_LOCK_FILENAME
             assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
@@ -1339,19 +1346,22 @@ class TestCreateCompressedDbBackup:
                 rows = conn.execute("SELECT id, label FROM items").fetchall()
             assert rows == [(1, "pinned-row")]
 
-            # Cleanup must delete archive + lock marker via pinned work_dir_fd
-            # without touching the attacker replacement directory.
+            # Cleanup must clear payloads via pinned work_dir_fd while keeping
+            # the reclaim lock marker (since rmdir cannot safely run on the
+            # swapped entry) and without touching the attacker directory.
             (attacker_dir / "keep.txt").write_bytes(b"untouched")
+            moved_lock = moved_dir / db_backup._STAGING_LOCK_FILENAME
             artifact.cleanup()
             assert moved_dir.is_dir()
-            assert list(moved_dir.iterdir()) == []
+            assert list(moved_dir.iterdir()) == [moved_lock]
+            assert stat.S_IMODE(moved_lock.stat().st_mode) == 0o600
             assert attacker_dir.is_dir()
             assert (attacker_dir / "keep.txt").read_bytes() == b"untouched"
 
             # Second cleanup is idempotent and leaves attacker_dir untouched.
             artifact.cleanup()
             assert moved_dir.is_dir()
-            assert list(moved_dir.iterdir()) == []
+            assert list(moved_dir.iterdir()) == [moved_lock]
             assert attacker_dir.is_dir()
             assert (attacker_dir / "keep.txt").read_bytes() == b"untouched"
         finally:
@@ -1409,7 +1419,9 @@ class TestCreateCompressedDbBackup:
 
             assert attacker_dir is not None
             assert moved_dir.is_dir()
-            assert list(moved_dir.iterdir()) == []
+            moved_lock = moved_dir / db_backup._STAGING_LOCK_FILENAME
+            assert list(moved_dir.iterdir()) == [moved_lock]
+            assert stat.S_IMODE(moved_lock.stat().st_mode) == 0o600
             assert attacker_dir.is_dir()
             assert (attacker_dir / "keep.txt").read_bytes() == b"untouched"
         finally:
@@ -1895,6 +1907,337 @@ class TestCreateCompressedDbBackup:
             with contextlib.suppress(sqlite3.Error):
                 blocker.execute("ROLLBACK")
             blocker.close()
+
+    def test_group_writable_root_stages_and_reclaims_inside_private_container(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (1)")
+            conn.commit()
+
+        root = tmp_path / "group-root"
+        root.mkdir()
+        os.chmod(root, 0o770)
+        assert stat.S_IMODE(root.stat().st_mode) == 0o770
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=root)
+        try:
+            container = root / db_backup._staging_parent_name(os.geteuid())
+            assert container.is_dir()
+            assert stat.S_IMODE(container.stat().st_mode) == 0o700
+            assert artifact.work_dir.parent == container
+            assert artifact.work_dir.name.startswith("db-backup-")
+            assert stat.S_IMODE(artifact.work_dir.stat().st_mode) == 0o700
+            assert list(root.glob("db-backup-*")) == []
+
+            abandoned = _make_abandoned_staging_dir(container, "db-backup-stale")
+            (abandoned / "snapshot.db").write_bytes(b"stale")
+            assert db_backup.reclaim_abandoned_backups(
+                [root], older_than=time.time() + 3600
+            ) == (1, 1)
+            assert not abandoned.exists()
+            assert artifact.work_dir.is_dir()
+            assert container.is_dir()
+            assert stat.S_IMODE(container.stat().st_mode) == 0o700
+        finally:
+            artifact.cleanup()
+        assert not artifact.work_dir.exists()
+
+    @pytest.mark.parametrize(
+        "reason", ["group_writable", "wrong_owner", "symlink", "regular_file"]
+    )
+    def test_unsafe_preexisting_staging_container_raises_without_deleting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
+
+        root = tmp_path / "group-root"
+        root.mkdir()
+        os.chmod(root, 0o770)
+
+        container = root / db_backup._staging_parent_name(os.geteuid())
+        symlink_target: Path | None = None
+        sentinel: Path | None = None
+        expected_mode: int | None = None
+
+        if reason == "symlink":
+            symlink_target = tmp_path / "symlink-target"
+            symlink_target.mkdir()
+            os.chmod(symlink_target, 0o700)
+            sentinel = symlink_target / "keep.txt"
+            sentinel.write_bytes(b"untouched")
+            container.symlink_to(symlink_target)
+        elif reason == "regular_file":
+            container.write_bytes(b"untouched-file")
+            os.chmod(container, 0o600)
+        else:
+            container.mkdir()
+            expected_mode = 0o770 if reason == "group_writable" else 0o700
+            os.chmod(container, expected_mode)
+            sentinel = container / "keep.txt"
+            sentinel.write_bytes(b"untouched")
+
+            if reason == "wrong_owner":
+                container_st = os.lstat(container)
+                real_fstat = os.fstat
+
+                def _spoof_owner_fstat(fd: int) -> Any:
+                    st = real_fstat(fd)
+                    if (st.st_dev, st.st_ino) == (
+                        container_st.st_dev,
+                        container_st.st_ino,
+                    ):
+                        return SimpleNamespace(
+                            st_mode=st.st_mode,
+                            st_uid=os.geteuid() + 1,
+                            st_dev=st.st_dev,
+                            st_ino=st.st_ino,
+                            st_nlink=st.st_nlink,
+                        )
+                    return st
+
+                monkeypatch.setattr(os, "fstat", _spoof_owner_fstat)
+
+        with pytest.raises(db_backup.BackupStagingError):
+            db_backup.create_compressed_db_backup(db_path, temp_root=root)
+
+        if reason == "symlink":
+            assert container.is_symlink()
+            assert os.readlink(container) == str(symlink_target)
+            assert sentinel is not None and sentinel.read_bytes() == b"untouched"
+        elif reason == "regular_file":
+            assert container.is_file() and not container.is_symlink()
+            assert container.read_bytes() == b"untouched-file"
+        else:
+            assert container.is_dir()
+            assert stat.S_IMODE(container.stat().st_mode) == expected_mode
+            assert sentinel is not None and sentinel.read_bytes() == b"untouched"
+
+    @pytest.mark.parametrize("st_nlink", [1, 0, 3])
+    def test_create_backup_staging_dir_st_nlink_validation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, st_nlink: int
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (1)")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        os.chmod(staging, 0o700)
+        staging_st = os.lstat(staging)
+        staging_id = (staging_st.st_dev, staging_st.st_ino)
+
+        real_fstat = os.fstat
+        spoofed = False
+
+        def _spoof_nlink_fstat(fd: int) -> Any:
+            nonlocal spoofed
+            st = real_fstat(fd)
+            if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) != staging_id:
+                spoofed = True
+                return SimpleNamespace(
+                    st_mode=st.st_mode,
+                    st_uid=st.st_uid,
+                    st_dev=st.st_dev,
+                    st_ino=st.st_ino,
+                    st_nlink=st_nlink,
+                )
+            return st
+
+        monkeypatch.setattr(os, "fstat", _spoof_nlink_fstat)
+
+        if st_nlink == 1:
+            artifact = db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+            try:
+                assert spoofed is True
+                assert artifact.archive_path.is_file()
+            finally:
+                artifact.cleanup()
+        else:
+            with pytest.raises(
+                db_backup.BackupStagingError, match=r"privacy/owner/link check"
+            ):
+                db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+            assert spoofed is True
+
+    def test_restore_staging_lock_marker_uses_o_excl_on_existing_file(
+        self, tmp_path: Path
+    ) -> None:
+        work_dir = tmp_path / "db-backup-existing-lock"
+        work_dir.mkdir(mode=0o700)
+        lock_path = work_dir / db_backup._STAGING_LOCK_FILENAME
+        lock_path.write_bytes(b"existing-marker")
+        os.chmod(lock_path, 0o644)
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o644
+
+        dir_fd = os.open(work_dir, db_backup.DIR_OPEN_FLAGS)
+        try:
+            db_backup._restore_staging_lock_marker(dir_fd, work_dir)
+        finally:
+            os.close(dir_fd)
+
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o644
+        assert lock_path.read_bytes() == b"existing-marker"
+
+    def test_substituted_nonempty_service_dir_raises_and_leaves_contents_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        os.chmod(staging, 0o700)
+
+        victim_dir = tmp_path / "service-owned-nonempty"
+        victim_dir.mkdir()
+        os.chmod(victim_dir, 0o700)
+        sentinel = victim_dir / "sentinel.dat"
+        sentinel.write_bytes(b"precious-data")
+        os.chmod(sentinel, 0o640)
+
+        real_open = os.open
+        substituted = False
+
+        def _open_victim_on_work_dir(
+            path: Any, flags: int, *args: Any, **kwargs: Any
+        ) -> int:
+            nonlocal substituted
+            if (
+                not substituted
+                and isinstance(path, str)
+                and path.startswith("db-backup-")
+                and kwargs.get("dir_fd") is not None
+            ):
+                substituted = True
+                return real_open(victim_dir, flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _open_victim_on_work_dir)
+
+        with pytest.raises(db_backup.BackupStagingError, match=r"not empty"):
+            db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+
+        assert substituted is True
+        assert victim_dir.is_dir()
+        assert stat.S_IMODE(victim_dir.stat().st_mode) == 0o700
+        assert list(victim_dir.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"precious-data"
+        assert stat.S_IMODE(sentinel.stat().st_mode) == 0o640
+
+    def test_cleanup_transient_rmdir_ebusy_restores_lock_and_allows_reclaim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "staging"
+        root.mkdir()
+        os.chmod(root, 0o700)
+        work_dir = _make_abandoned_staging_dir(root, "db-backup-ebusy")
+        (work_dir / "backup.db.zst").write_bytes(b"payload")
+
+        real_rmdir = os.rmdir
+        failed_once = False
+
+        def _ebusy_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
+            nonlocal failed_once
+            if not failed_once and os.fspath(path) == work_dir.name:
+                failed_once = True
+                raise OSError(errno.EBUSY, "busy")
+            if dir_fd is None:
+                real_rmdir(path)
+            else:
+                real_rmdir(path, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "rmdir", _ebusy_rmdir)
+        result = db_backup._cleanup_staging_dir(work_dir, None)
+
+        assert failed_once is True
+        assert result.failed > 0
+        assert work_dir.is_dir()
+        assert not (work_dir / "backup.db.zst").exists()
+        lock_path = work_dir / db_backup._STAGING_LOCK_FILENAME
+        assert list(work_dir.iterdir()) == [lock_path]
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+        # Restored lock marker must be unlocked so later reclaim can acquire it.
+        lock_fd = os.open(lock_path, db_backup._LOCK_OPEN_FLAGS)
+        try:
+            db_backup._flock_ex_nb(lock_fd)
+        finally:
+            os.close(lock_fd)
+
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        assert db_backup.reclaim_abandoned_backups(
+            [root], older_than=time.time() + 60
+        ) == (1, 1)
+        assert not work_dir.exists()
+
+    @pytest.mark.parametrize("race_point", ["lstat", "rmdir"])
+    def test_cleanup_moved_dir_enoent_while_linked_preserves_lock_and_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race_point: str
+    ) -> None:
+        root = tmp_path / "staging"
+        root.mkdir()
+        os.chmod(root, 0o700)
+        target = _make_abandoned_staging_dir(root, f"db-backup-moved-{race_point}")
+        (target / "snapshot.db").write_bytes(b"stale-payload")
+        moved = tmp_path / f"moved-elsewhere-{race_point}"
+
+        results: list[db_backup.DeleteResult] = []
+        real_cleanup = db_backup._cleanup_opened_staging_dir
+        real_rmdir = os.rmdir
+        moved_once = False
+
+        def _capture_cleanup(*args: Any, **kwargs: Any) -> db_backup.DeleteResult:
+            nonlocal moved_once
+            if race_point == "lstat" and not moved_once:
+                moved_once = True
+                target.rename(moved)
+            res = real_cleanup(*args, **kwargs)
+            results.append(res)
+            return res
+
+        def _move_before_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
+            nonlocal moved_once
+            if not moved_once and os.fspath(path) == target.name:
+                moved_once = True
+                target.rename(moved)
+            if dir_fd is None:
+                real_rmdir(path)
+            else:
+                real_rmdir(path, dir_fd=dir_fd)
+
+        monkeypatch.setattr(db_backup, "_cleanup_opened_staging_dir", _capture_cleanup)
+        if race_point == "rmdir":
+            monkeypatch.setattr(os, "rmdir", _move_before_rmdir)
+
+        reclaimed, seen = db_backup.reclaim_abandoned_backups(
+            [root], older_than=time.time() + 60
+        )
+
+        assert moved_once is True
+        assert (reclaimed, seen) == (0, 1)
+        assert len(results) == 1
+        assert results[0].failed > 0
+        assert not target.exists()
+        assert moved.is_dir()
+        assert os.stat(moved).st_nlink > 0
+        assert not (moved / "snapshot.db").exists()
+        moved_lock = moved / db_backup._STAGING_LOCK_FILENAME
+        assert list(moved.iterdir()) == [moved_lock]
+        assert stat.S_IMODE(moved_lock.stat().st_mode) == 0o600
 
 
 # ---------------------------------------------------------------------------

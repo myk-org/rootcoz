@@ -315,14 +315,15 @@ rootcoz admin db-backup -o backup.db.zst
 ```
 
 - **Single-flight protection and audit trail.** Only one backup runs at a time; a concurrent request fails with `409 Conflict` so overlapping snapshots cannot exhaust I/O or temporary disk space. Authenticated attempts are recorded in the audit log as `admin.db_backup` (`success` once the full archive streams to EOF, `denied` on `403`/`409`, `failure` on `507`/`500`, pre-stream client cancellations/disconnects, or interrupted streams); missing-database `404` responses log server-side without inserting an audit row, and unauthenticated rejections do not write an `admin.db_backup` row. See [API Endpoint Reference](api-reference.html#database-backup) and [CLI Command Reference](cli-reference.html) for response headers, same-origin requirements, and options.
-- **Verify and decompress a backup.** Decompress the archive and run SQLite's integrity check against the restored file before relying on it:
+- **Verify and decompress a backup.** Extract and check the archive in a fresh private temporary directory, separate from the live data directory, so the extracted database can never pair with leftover `-wal`/`-shm` sidecars from the running server:
 
   ```bash
-  zstd -d backup.db.zst -o results.db
-  sqlite3 results.db "PRAGMA integrity_check;"
+  verify_dir=$(mktemp -d)
+  zstd -d backup.db.zst -o "$verify_dir/results.db"
+  sqlite3 "$verify_dir/results.db" "PRAGMA integrity_check;"
   ```
 
-  An intact database prints `ok`.
+  An intact database prints `ok`. Verification checks the archive in isolation and does not install it: to restore, stop RootCoz first and move the existing database file together with its `-wal` and `-shm` sidecars aside before placing the verified `results.db` into the data directory.
 
 > **Warning:** The encryption secret is never included in the SQLite backup. Preserve and restore the original encryption secret alongside your backup procedure whether it is supplied via `ROOTCOZ_ENCRYPTION_KEY` or the auto-generated key file at `$XDG_DATA_HOME/rootcoz/.encryption_key` (default `~/.local/share/rootcoz/.encryption_key`). `PRAGMA integrity_check` verifies SQLite structure only (not the encryption key): restoring with a missing or mismatched encryption secret breaks decryption of stored tracker tokens, AI credentials, and encrypted server settings, and invalidates existing API keys.
 

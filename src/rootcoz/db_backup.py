@@ -9,14 +9,13 @@ import os
 import secrets
 import sqlite3
 import stat
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable
 from compression import zstd
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NoReturn
 
 from rootcoz import get_child_logger
 from rootcoz.temp_paths import (
@@ -39,6 +38,7 @@ _QUICK_CHECK_PROGRESS_STEPS = 10_000
 _SQLITE_CONNECT_TIMEOUT_SECONDS = 60.0
 _SQLITE_SETUP_BUSY_TIMEOUT_SECONDS = 0.25
 _SQLITE_SETUP_RETRY_SLEEP_SECONDS = 0.05
+_STAGING_PARENT_PREFIX = ".db-backup-staging"
 _STAGING_LOCK_FILENAME = ".rootcoz-db-backup-staging.lock"
 _STAGING_LOCK_INIT_FILENAME = ".rootcoz-db-backup-staging.lock.init"
 _STAGING_CLEANUP_MAX_FD_DEPTH = 128
@@ -377,6 +377,87 @@ def _is_private_owned_dir(st_info: os.stat_result, euid: int) -> bool:
     )
 
 
+def _is_rename_safe_parent(st_info: os.stat_result, euid: int) -> bool:
+    """Return True if *st_info* prevents other non-root users from renaming our entries."""
+    if not stat.S_ISDIR(st_info.st_mode):
+        return False
+    return (st_info.st_uid == euid and (st_info.st_mode & 0o022) == 0) or (
+        bool(st_info.st_mode & stat.S_ISVTX) and st_info.st_uid in (0, euid)
+    )
+
+
+def _staging_parent_name(euid: int) -> str:
+    """Return the per-UID private staging container directory name."""
+    return f"{_STAGING_PARENT_PREFIX}-{euid}"
+
+
+def _raise_staging_oserror(exc: OSError, action: str) -> NoReturn:
+    """Re-raise a staging OSError as BackupStorageError (disk full) or BackupStagingError."""
+    if _is_disk_full_error(exc):
+        raise BackupStorageError(f"Disk space exhausted {action}: {exc}") from exc
+    raise BackupStagingError(f"Failed {action}: {exc}") from exc
+
+
+def _open_trusted_staging_parent(base_dir: Path, *, euid: int) -> tuple[int, Path]:
+    """Open a rename-safe staging parent directory FD under *base_dir*.
+
+    Uses *base_dir* directly when it is already owner-only writable or a
+    root/service-owned sticky directory; otherwise creates and verifies a
+    private ``0o700`` per-UID container subdirectory inside *base_dir*.
+    """
+    try:
+        base_fd = os.open(base_dir, DIR_OPEN_FLAGS)
+    except OSError as exc:
+        _raise_staging_oserror(exc, f"opening backup staging root {base_dir}")
+    sub_fd: int | None = None
+    try:
+        base_st = os.fstat(base_fd)
+        if _is_rename_safe_parent(base_st, euid):
+            fd = base_fd
+            base_fd = -1
+            return (fd, base_dir)
+
+        subdir_name = _staging_parent_name(euid)
+        container_path = base_dir / subdir_name
+        created = False
+        try:
+            os.mkdir(subdir_name, 0o700, dir_fd=base_fd)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            _raise_staging_oserror(
+                exc, f"creating backup staging container {container_path}"
+            )
+
+        try:
+            sub_fd = os.open(subdir_name, DIR_OPEN_FLAGS, dir_fd=base_fd)
+        except OSError as exc:
+            _raise_staging_oserror(
+                exc, f"opening backup staging container {container_path}"
+            )
+        sub_st = os.fstat(sub_fd)
+        if created and stat.S_ISDIR(sub_st.st_mode) and sub_st.st_uid == euid:
+            os.fchmod(sub_fd, 0o700)
+            sub_st = os.fstat(sub_fd)
+        if not (
+            _is_private_owned_dir(sub_st, euid) and (sub_st.st_mode & 0o700) == 0o700
+        ):
+            raise BackupStagingError(
+                f"Staging container {container_path} failed privacy/owner check"
+            )
+        fd = sub_fd
+        sub_fd = None
+        return (fd, container_path)
+    finally:
+        if sub_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(sub_fd)
+        if base_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(base_fd)
+
+
 def _is_private_owned_lock_file(st_info: os.stat_result, euid: int) -> bool:
     """Return True if *st_info* is a private single-link regular file owned by *euid*."""
     return (
@@ -486,6 +567,40 @@ def _verify_open_snapshot_inode(
     raise BackupStagingError("Backup snapshot verification failed inode check")
 
 
+def _restore_staging_lock_marker(dir_fd: int, work_dir: Path) -> None:
+    """Best-effort recreate the unlocked reclaim lock marker inside *dir_fd*."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    marker_fd: int | None = None
+    try:
+        marker_fd = os.open(_STAGING_LOCK_FILENAME, flags, 0o600, dir_fd=dir_fd)
+        os.fchmod(marker_fd, 0o600)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.EEXIST):
+            logger.warning(
+                "Failed to restore staging lock marker in %s: %s",
+                work_dir,
+                exc,
+            )
+    finally:
+        if marker_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(marker_fd)
+
+
+def _dir_fd_is_unlinked(dir_fd: int) -> bool:
+    """Return True if *dir_fd* has already been unlinked (``st_nlink == 0``)."""
+    try:
+        return os.fstat(dir_fd).st_nlink == 0
+    except OSError:
+        return False
+
+
 def _cleanup_opened_staging_dir(
     work_dir: Path,
     release_lock: Callable[[], None] | None,
@@ -499,11 +614,12 @@ def _cleanup_opened_staging_dir(
 
     Caller retains ownership of *dir_fd* and *parent_fd*. Releasing the lock
     before unlinking lock marker files avoids NFS ``.nfs*`` silly-rename files
-    that would keep *work_dir* non-empty during ``rmdir``. If any payload entry
-    fails to delete, lock marker(s) remain intact so ``reclaim_abandoned_backups``
-    can retry cleanup on a later startup. When *parent_fd* is ``None``, the
-    parent-side entry check and ``rmdir`` are skipped and the skipped ``rmdir``
-    is recorded in ``DeleteResult.failed``.
+    that would keep *work_dir* non-empty during ``rmdir``. When *parent_fd* is
+    ``None``, the parent-side entry check and ``rmdir`` are skipped and
+    recorded in ``DeleteResult.failed`` with markers preserved for later
+    reclaim. If any payload entry fails to delete, parent verification fails,
+    or ``rmdir`` fails, the reclaim lock marker is preserved (or restored) so
+    ``reclaim_abandoned_backups`` can retry cleanup on a later startup.
     """
     try:
         payload = clear_dir_fd(
@@ -528,8 +644,49 @@ def _cleanup_opened_staging_dir(
 
     nbytes = payload.nbytes
     entries = payload.entries
-    failed = 0
 
+    if parent_fd is None:
+        logger.warning(
+            "Cannot remove staging directory %s without parent fd; "
+            "keeping %s for later reclaim",
+            work_dir,
+            _STAGING_LOCK_FILENAME,
+        )
+        return DeleteResult(nbytes=nbytes, entries=entries, failed=1)
+
+    try:
+        cur_st = os.lstat(entry_name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if _dir_fd_is_unlinked(dir_fd):
+            return DeleteResult(nbytes=nbytes, entries=entries, failed=0)
+        logger.warning(
+            "Staging directory %s disappeared from parent but is still linked; "
+            "keeping %s for later reclaim",
+            work_dir,
+            _STAGING_LOCK_FILENAME,
+        )
+        return DeleteResult(nbytes=nbytes, entries=entries, failed=1)
+    except OSError as exc:
+        logger.warning(
+            "Failed to verify staging directory %s before rmdir: %s; "
+            "keeping %s for later reclaim",
+            work_dir,
+            exc,
+            _STAGING_LOCK_FILENAME,
+        )
+        return DeleteResult(nbytes=nbytes, entries=entries, failed=1)
+
+    if not _matches_dir_identity(cur_st, expected_dir_id):
+        logger.warning(
+            "Staging directory %s identity changed before rmdir; "
+            "refusing to remove swapped entry and keeping %s for later reclaim",
+            work_dir,
+            _STAGING_LOCK_FILENAME,
+        )
+        return DeleteResult(nbytes=nbytes, entries=entries, failed=1)
+
+    failed = 0
+    unlinked_lock = False
     for marker_name in (_STAGING_LOCK_FILENAME, _STAGING_LOCK_INIT_FILENAME):
         try:
             marker_st = os.lstat(marker_name, dir_fd=dir_fd)
@@ -559,46 +716,35 @@ def _cleanup_opened_staging_dir(
         else:
             entries += 1
             nbytes += marker_st.st_size
+            if marker_name == _STAGING_LOCK_FILENAME:
+                unlinked_lock = True
 
-    if failed == 0:
-        if parent_fd is None:
-            failed += 1
-        else:
-            try:
-                cur_st = os.lstat(entry_name, dir_fd=parent_fd)
-            except FileNotFoundError:
-                cur_st = None
-            except OSError as exc:
+    if failed > 0:
+        if unlinked_lock:
+            _restore_staging_lock_marker(dir_fd, work_dir)
+    else:
+        try:
+            os.rmdir(entry_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not _dir_fd_is_unlinked(dir_fd):
                 failed += 1
-                cur_st = None
                 logger.warning(
-                    "Failed to verify staging directory %s before rmdir: %s",
+                    "Staging directory %s moved concurrently before rmdir; "
+                    "restoring %s for later reclaim",
                     work_dir,
-                    exc,
+                    _STAGING_LOCK_FILENAME,
                 )
-
-            if failed == 0 and cur_st is not None:
-                if not _matches_dir_identity(cur_st, expected_dir_id):
-                    failed += 1
-                    logger.warning(
-                        "Staging directory %s identity changed before rmdir; "
-                        "refusing to remove swapped entry",
-                        work_dir,
-                    )
-                else:
-                    try:
-                        os.rmdir(entry_name, dir_fd=parent_fd)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        failed += 1
-                        logger.warning(
-                            "Failed to remove staging directory %s: %s",
-                            work_dir,
-                            exc,
-                        )
-                    else:
-                        entries += 1
+                _restore_staging_lock_marker(dir_fd, work_dir)
+        except OSError as exc:
+            failed += 1
+            logger.warning(
+                "Failed to remove staging directory %s: %s",
+                work_dir,
+                exc,
+            )
+            _restore_staging_lock_marker(dir_fd, work_dir)
+        else:
+            entries += 1
 
     return DeleteResult(nbytes=nbytes, entries=entries, failed=failed)
 
@@ -780,6 +926,47 @@ def _reclaim_staging_entry(
             os.close(entry_fd)
 
 
+def _reclaim_root_fd(
+    dir_fd: int,
+    dir_path: Path,
+    *,
+    older_than: float | None,
+) -> tuple[int, int, list[str]]:
+    """Sweep ``db-backup-*`` staging entries directly inside *dir_fd*.
+
+    Returns ``(reclaimed, seen, container_names)`` where *container_names*
+    lists matching ``.db-backup-staging`` / ``.db-backup-staging-*`` entries.
+    """
+    try:
+        all_names = sorted(os.listdir(dir_fd))
+    except FileNotFoundError:
+        return (0, 0, [])
+    except OSError:
+        logger.warning(
+            "Startup reclaim: cannot list %s for abandoned database backups",
+            dir_path,
+            exc_info=True,
+        )
+        return (0, 0, [])
+
+    reclaimed = 0
+    seen = 0
+    container_names: list[str] = []
+    container_prefix = f"{_STAGING_PARENT_PREFIX}-"
+    for name in all_names:
+        if name == _STAGING_PARENT_PREFIX or name.startswith(container_prefix):
+            container_names.append(name)
+        elif name.startswith("db-backup-"):
+            entry_reclaimed, entry_seen = _reclaim_staging_entry(
+                dir_fd, dir_path, name, older_than=older_than
+            )
+            if entry_seen:
+                seen += 1
+            if entry_reclaimed:
+                reclaimed += 1
+    return (reclaimed, seen, container_names)
+
+
 def reclaim_abandoned_backups(
     roots: Iterable[Path],
     *,
@@ -787,17 +974,20 @@ def reclaim_abandoned_backups(
 ) -> tuple[int, int]:
     """Sweep leftover ``db-backup-*`` staging directories left by crashed processes.
 
-    Only service-owned, private (no group/other permissions) non-symlink
-    directories whose name starts with ``db-backup-`` under non-symlink root
-    directories, containing an unlocked service-owned private single-link
-    regular staging lock marker file, are removed. Directories missing the
-    marker (e.g. operator-created folders) or currently locked by an active
-    worker are skipped without counting toward *seen*. When *older_than* is
-    given, directories modified at or after that epoch timestamp are skipped.
-    Returns ``(reclaimed, seen)``: the number of directories fully removed and
-    the number of eligible directories attempted.
+    Each root is swept directly and, when present and service-owned, its
+    private ``.db-backup-staging`` / ``.db-backup-staging-<uid>`` container
+    subdirectories as well. Only service-owned, private (no group/other
+    permissions) non-symlink directories whose name starts with ``db-backup-``
+    under non-symlink root directories, containing an unlocked service-owned
+    private single-link regular staging lock marker file, are removed.
+    Directories missing the marker (e.g. operator-created folders) or currently
+    locked by an active worker are skipped without counting toward *seen*. When
+    *older_than* is given, directories modified at or after that epoch
+    timestamp are skipped. Returns ``(reclaimed, seen)``: the number of
+    directories fully removed and the number of eligible directories attempted.
     """
     seen_root_ids: set[tuple[int, int]] = set()
+    euid = os.geteuid()
     reclaimed = 0
     seen = 0
     for root in roots:
@@ -820,29 +1010,50 @@ def reclaim_abandoned_backups(
             if root_id in seen_root_ids:
                 continue
             seen_root_ids.add(root_id)
-            try:
-                entry_names = sorted(
-                    name
-                    for name in os.listdir(root_fd)
-                    if name.startswith("db-backup-")
-                )
-            except FileNotFoundError:
-                continue
-            except OSError:
-                logger.warning(
-                    "Startup reclaim: cannot list %s for abandoned database backups",
-                    root,
-                    exc_info=True,
-                )
-                continue
-            for entry_name in entry_names:
-                entry_reclaimed, entry_seen = _reclaim_staging_entry(
-                    root_fd, root, entry_name, older_than=older_than
-                )
-                if entry_seen:
-                    seen += 1
-                if entry_reclaimed:
-                    reclaimed += 1
+
+            dir_reclaimed, dir_seen, container_names = _reclaim_root_fd(
+                root_fd, root, older_than=older_than
+            )
+            reclaimed += dir_reclaimed
+            seen += dir_seen
+
+            for sub_name in container_names:
+                sub_path = root / sub_name
+                try:
+                    sub_fd = os.open(sub_name, DIR_OPEN_FLAGS, dir_fd=root_fd)
+                except OSError as exc:
+                    if exc.errno == errno.EACCES:
+                        logger.debug(
+                            "Startup reclaim: skipping inaccessible staging container %s: %s",
+                            sub_path,
+                            exc,
+                        )
+                    elif exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        logger.warning(
+                            "Startup reclaim: cannot open staging container %s: %s",
+                            sub_path,
+                            exc,
+                        )
+                    continue
+                try:
+                    try:
+                        sub_st = os.fstat(sub_fd)
+                    except OSError:
+                        continue
+                    if _is_private_owned_dir(sub_st, euid):
+                        sub_id = (sub_st.st_dev, sub_st.st_ino)
+                        if sub_id not in seen_root_ids:
+                            seen_root_ids.add(sub_id)
+                            sub_reclaimed, sub_seen, _ = _reclaim_root_fd(
+                                sub_fd,
+                                sub_path,
+                                older_than=older_than,
+                            )
+                            reclaimed += sub_reclaimed
+                            seen += sub_seen
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(sub_fd)
         finally:
             with contextlib.suppress(OSError):
                 os.close(root_fd)
@@ -887,24 +1098,57 @@ def create_compressed_db_backup(
         db_path, temp_root=temp_root, required_bytes=required_bytes
     )
 
-    try:
-        work_dir = Path(tempfile.mkdtemp(prefix="db-backup-", dir=str(base_dir)))
-    except OSError as exc:
-        if _is_disk_full_error(exc):
-            raise BackupStorageError(
-                f"Disk space exhausted creating backup staging directory: {exc}"
-            ) from exc
-        raise
-
+    euid = os.geteuid()
     release_lock: Callable[[], None] | None = None
+    work_dir: Path | None = None
     work_dir_id: tuple[int, int] | None = None
     work_dir_fd: int | None = None
     archive_read_fd: int | None = None
+    parent_fd, staging_parent = _open_trusted_staging_parent(base_dir, euid=euid)
     try:
-        work_dir_fd = os.open(work_dir, DIR_OPEN_FLAGS)
+        try:
+            entry_name: str | None = None
+            for _ in range(32):
+                candidate_name = f"db-backup-{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(candidate_name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    _raise_staging_oserror(
+                        exc,
+                        f"creating backup staging directory {staging_parent / candidate_name}",
+                    )
+                entry_name = candidate_name
+                break
+            if entry_name is None:
+                raise BackupStagingError(
+                    "Failed to allocate unique backup staging directory"
+                )
+            work_dir = staging_parent / entry_name
+            try:
+                work_dir_fd = os.open(entry_name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            except OSError as exc:
+                _raise_staging_oserror(
+                    exc, f"opening backup staging directory {work_dir}"
+                )
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
+
         work_dir_st = os.fstat(work_dir_fd)
-        if work_dir_st.st_uid != os.geteuid():
-            raise BackupStagingError("Backup staging directory owner mismatch")
+        if not _is_private_owned_dir(work_dir_st, euid) or work_dir_st.st_nlink not in (
+            1,
+            2,
+        ):
+            raise BackupStagingError(
+                f"Backup staging directory {work_dir} failed privacy/owner/link check"
+            )
+        with os.scandir(work_dir_fd) as it:
+            if any(True for _ in it):
+                raise BackupStagingError(
+                    f"Backup staging directory {work_dir} is not empty after creation"
+                )
         work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
         os.fchmod(work_dir_fd, 0o700)
         # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
@@ -1270,7 +1514,7 @@ def create_compressed_db_backup(
             archive_read_fd = None
         cleanup_dir_fd = work_dir_fd
         work_dir_fd = None
-        if work_dir_id is not None:
+        if work_dir_id is not None and work_dir is not None:
             _cleanup_staging_dir(
                 work_dir,
                 release_lock,
