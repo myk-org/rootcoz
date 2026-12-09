@@ -21,7 +21,11 @@ function isSupportChatConfig(value: unknown): value is SupportChatConfig {
 
 export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportChatDrawerProps) {
   const [liveConfig, setLiveConfig] = useState<SupportChatConfig>(config)
-  const [activeSessionThinking, setActiveSessionThinking] = useState<string | null>(null)
+  const [activeSession, setActiveSession] = useState<{
+    ai_provider: string
+    ai_model: string
+    thinking_level?: string
+  } | null>(null)
   const [proposals, setProposals] = useState<SupportChatProposal[]>([])
   const [renderedMessageIds, setRenderedMessageIds] = useState<Set<number>>(() => new Set())
 
@@ -60,10 +64,22 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
         onConfigUpdated?.(payload.config)
       }
       if (payload.active_session && typeof payload.active_session === 'object') {
-        const sessionObj = payload.active_session as { thinking_level?: string }
-        setActiveSessionThinking(sessionObj.thinking_level || 'off')
+        const sessionObj = payload.active_session as {
+          ai_provider?: string
+          ai_model?: string
+          thinking_level?: string
+        }
+        if (sessionObj.ai_provider && sessionObj.ai_model) {
+          setActiveSession({
+            ai_provider: sessionObj.ai_provider,
+            ai_model: sessionObj.ai_model,
+            thinking_level: sessionObj.thinking_level || 'off',
+          })
+        } else {
+          setActiveSession(null)
+        }
       } else {
-        setActiveSessionThinking(null)
+        setActiveSession(null)
       }
     },
     [onConfigUpdated],
@@ -104,7 +120,14 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   )
 
   const isConfigured = Boolean(liveConfig.configured && liveConfig.provider && liveConfig.model)
-  const effectiveThinking = activeSessionThinking ?? liveConfig.thinking_level ?? 'off'
+  const sessionMatchesLiveConfig = Boolean(
+    activeSession &&
+      activeSession.ai_provider === liveConfig.provider &&
+      activeSession.ai_model === liveConfig.model,
+  )
+  const effectiveThinking = sessionMatchesLiveConfig
+    ? (activeSession?.thinking_level || 'off')
+    : (liveConfig.thinking_level || 'off')
   const thinkingSuffix =
     effectiveThinking && effectiveThinking !== 'off'
       ? ` · Thinking: ${effectiveThinking}`

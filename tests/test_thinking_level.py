@@ -847,6 +847,7 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
     assert sent_body["backup_models"] == []
 
     # 3. Retrying unchanged requested level when sidecar clamped xhigh->high does not 409
+    #    (persisted in chat_messages.requested_thinking_level so restarts & busy servers keep it)
     db_path = tmp_path / "round2.db"
     monkeypatch.setattr(storage, "DB_PATH", db_path)
     monkeypatch.setenv("DB_PATH", str(db_path))
@@ -864,9 +865,9 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
         session_id="sess-clamped",
         status="completed",
         thinking_level="high",
+        requested_thinking_level="xhigh",
     )
     runtime = main._chat_runtime
-    runtime.chat_session_requested_thinking["sess-clamped"] = "xhigh"
     await runtime._check_chat_thinking_level(
         "job-r2", "alice", "openai", "o3", "user", "xhigh"
     )
@@ -888,13 +889,13 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
     )
     assert resolved == "high"
 
-    # 5. Backup failover to a non-reasoning model reports "off" instead of cached "high"
+    # 5. Backup failover: non-reasoning backup -> "off", reasoning backup -> "" (unknown, never primary's level)
     monkeypatch.setattr(
         ai_client,
         "_catalog_model_reasoning",
         lambda p, m: m != "gpt-4o",
     )
-    backup_res = ai_client.AIResult(
+    backup_non_reasoning = ai_client.AIResult(
         success=True,
         text="ok",
         session_id="sess-clamped",
@@ -902,7 +903,7 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
     )
     assert (
         await ai_client._resolve_result_thinking_level(
-            backup_res,
+            backup_non_reasoning,
             provider="openai",
             model="o3",
             fallback_thinking="high",
@@ -910,4 +911,41 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
         )
         == "off"
     )
+    backup_reasoning = ai_client.AIResult(
+        success=True,
+        text="ok",
+        session_id="sess-clamped",
+        usage=pi_sidecar_client.AITokenUsage(provider="openai", model="o4-mini"),
+    )
+    assert (
+        await ai_client._resolve_result_thinking_level(
+            backup_reasoning,
+            provider="openai",
+            model="gpt-4o",
+            fallback_thinking="off",
+            session_id="sess-clamped",
+        )
+        == ""
+    )
+    # 6. _prompt_safely preserves top-level switched provider/model into usage
+    prompt_resp = MagicMock()
+    prompt_resp.status_code = 200
+    prompt_resp.json = MagicMock(
+        return_value={
+            "text": "answer",
+            "provider": "openai",
+            "model": "o4-mini",
+            "usage": {"input_tokens": 5, "output_tokens": 3},
+        }
+    )
+    prompt_client = MagicMock()
+    prompt_client._client = MagicMock()
+    prompt_client._client.timeout = 30.0
+    prompt_client._client.post = AsyncMock(return_value=prompt_resp)
+    prompt_res = await ai_client._prompt_safely(
+        prompt_client, "sess-clamped", "hello", 30.0
+    )
+    assert prompt_res.usage is not None
+    assert prompt_res.usage.provider == "openai"
+    assert prompt_res.usage.model == "o4-mini"
     clear_settings_cache()

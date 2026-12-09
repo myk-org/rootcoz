@@ -92,18 +92,25 @@ _selected_key_generation: ContextVar[tuple[str, str, str, int] | None] = Context
 DEFAULT_THINKING_LEVEL: str = "off"
 _MAX_SESSION_THINKING_ENTRIES = 1024
 _session_thinking_levels: OrderedDict[str, str] = OrderedDict()
+_session_backup_locked: OrderedDict[str, bool] = OrderedDict()
 _session_thinking_lock = threading.Lock()
 
 
-def _remember_session_thinking_level(session_id: str, level: str) -> None:
-    """Record the effective thinking level applied by pi-sidecar for *session_id*."""
+def _remember_session_thinking_level(
+    session_id: str, level: str, *, backup_locked: bool = False
+) -> None:
+    """Record the effective thinking level (and backup-lock flag) for *session_id*."""
     if not session_id:
         return
     with _session_thinking_lock:
         _session_thinking_levels[session_id] = level
         _session_thinking_levels.move_to_end(session_id)
+        _session_backup_locked[session_id] = backup_locked
+        _session_backup_locked.move_to_end(session_id)
         while len(_session_thinking_levels) > _MAX_SESSION_THINKING_ENTRIES:
             _session_thinking_levels.popitem(last=False)
+        while len(_session_backup_locked) > _MAX_SESSION_THINKING_ENTRIES:
+            _session_backup_locked.popitem(last=False)
 
 
 def get_session_thinking_level(session_id: str | None) -> str | None:
@@ -112,6 +119,14 @@ def get_session_thinking_level(session_id: str | None) -> str | None:
         return None
     with _session_thinking_lock:
         return _session_thinking_levels.get(session_id)
+
+
+def _is_session_backup_locked(session_id: str | None) -> bool:
+    """Return True only when *session_id* was created with backup_models disabled."""
+    if not session_id:
+        return False
+    with _session_thinking_lock:
+        return bool(_session_backup_locked.get(session_id, False))
 
 
 def _catalog_model_reasoning(provider: str, model: str) -> bool | None:
@@ -2287,6 +2302,7 @@ async def _create_sidecar_session_raw(
     extra_allowed_dirs: Sequence[Path] | None = None,
     thinking_level: str | None = None,
     max_thinking_level: str | None = None,
+    disable_backup_models: bool = False,
 ) -> str:
     """Create one sidecar session; a keyed one never goes through the library.
 
@@ -2312,6 +2328,9 @@ async def _create_sidecar_session_raw(
             Path(cwd), extra_allowed_dirs=extra_allowed_dirs or ()
         )
     effective_thinking_level = normalize_thinking_level(thinking_level)
+    backup_locked = bool(
+        disable_backup_models or max_thinking_level is not None or api_key is None
+    )
     session_body: dict[str, Any] = {
         "provider": provider,
         "model": model,
@@ -2319,10 +2338,10 @@ async def _create_sidecar_session_raw(
         "cwd": cwd or tempfile.gettempdir(),
         "thinking_level": effective_thinking_level,
     }
-    if max_thinking_level is not None:
-        # Disable sidecar backup-model failover on free-capped sessions so a
-        # failed primary turn cannot switch to a backup whose minimum thinking
-        # level exceeds free_models_max_thinking_level.
+    if disable_backup_models or max_thinking_level is not None:
+        # Disable sidecar backup-model failover on server/free-capped sessions so
+        # a failed primary turn cannot switch to an unchecked backup model whose
+        # minimum thinking level exceeds free_models_max_thinking_level.
         session_body["backup_models"] = []
     for field, value in (
         ("agent_dir", agent_dir),
@@ -2351,7 +2370,7 @@ async def _create_sidecar_session_raw(
                     f"minimum thinking_level '{applied}', which exceeds "
                     f"free_models_max_thinking_level '{cap}'"
                 )
-        _remember_session_thinking_level(sid, applied)
+        _remember_session_thinking_level(sid, applied, backup_locked=backup_locked)
         return sid
 
     if api_key is None:
@@ -2440,7 +2459,10 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
             )
         return await create_ai_session_with_source(
             lambda: _create_sidecar_session_raw(
-                client, api_key=server_key, **create_kwargs
+                client,
+                api_key=server_key,
+                disable_backup_models=True,
+                **create_kwargs,
             ),
             ai_username.get(),
             create_kwargs["provider"],
@@ -2453,7 +2475,9 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
             create_kwargs["provider"]
         )
         return await create_ai_session_with_source(
-            lambda: _create_sidecar_session_raw(client, **create_kwargs),
+            lambda: _create_sidecar_session_raw(
+                client, disable_backup_models=True, **create_kwargs
+            ),
             ai_username.get(),
             create_kwargs["provider"],
             "server",
@@ -2589,6 +2613,8 @@ async def _prompt_safely(
         return AIResult(success=False, text=error, error=error, status_code=status_code)
     data = response.json()
     usage_data = data.get("usage", {})
+    turn_provider = data.get("provider")
+    turn_model = data.get("model")
     usage = AITokenUsage(
         input_tokens=usage_data.get("input_tokens", 0),
         output_tokens=usage_data.get("output_tokens", 0),
@@ -2599,6 +2625,8 @@ async def _prompt_safely(
         # flag here would store a lower bound as a complete cost.
         cost_partial=bool(usage_data.get("cost_partial", False)),
         duration_ms=usage_data.get("duration_ms"),
+        provider=str(turn_provider or usage_data.get("provider") or ""),
+        model=str(turn_model or usage_data.get("model") or ""),
     )
     raw_text = data.get("text")
     text = raw_text if isinstance(raw_text, str) else ""
@@ -2635,6 +2663,9 @@ async def _prompt_safely(
         )
     if stop_reason is not None:
         result.stop_reason = stop_reason
+    raw_turn_thinking = data.get("thinking_level")
+    if isinstance(raw_turn_thinking, str) and raw_turn_thinking in THINKING_LEVELS:
+        result.thinking_level = raw_turn_thinking
     return result
 
 
@@ -3040,6 +3071,7 @@ async def _call_ai(
             extra_allowed_dirs=kwargs.get("extra_allowed_dirs"),
             thinking_level=normalize_thinking_level(kwargs.get("thinking_level")),
             max_thinking_level=kwargs.get("max_thinking_level"),
+            disable_backup_models=True,
         )
 
     return await _run_session_prompt(
@@ -3143,6 +3175,10 @@ async def _resolve_result_thinking_level(
     Shared by ``call_ai`` and ``call_ai_once`` so backup failover, resumed
     sessions (even after restart), and non-reasoning models stay consistent.
     """
+    turn_thinking = getattr(result, "thinking_level", None)
+    if isinstance(turn_thinking, str) and turn_thinking in THINKING_LEVELS:
+        return turn_thinking
+
     usage = getattr(result, "usage", None)
     usage_provider = getattr(usage, "provider", "") if usage is not None else ""
     usage_model = getattr(usage, "model", "") if usage is not None else ""
@@ -3154,11 +3190,12 @@ async def _resolve_result_thinking_level(
             or usage_model != model
         )
     )
-    if (
-        switched_backup
-        and _catalog_model_reasoning(usage_provider, usage_model) is False
-    ):
-        return DEFAULT_THINKING_LEVEL
+    if switched_backup:
+        if _catalog_model_reasoning(usage_provider, usage_model) is False:
+            return DEFAULT_THINKING_LEVEL
+        # A reasoning-capable backup ran without reporting its per-turn effort:
+        # leave unknown ("") rather than misattributing the primary's cached level.
+        return ""
 
     applied_sid = (
         getattr(result, "transcript_session_id", None)
@@ -3325,16 +3362,22 @@ async def call_ai(
         kwargs["should_abort"] = should_abort
     ceiling = await free_model_thinking_ceiling(username, source)
     if session_id and ceiling is not None:
-        active_session_thinking = (
-            await _resolve_persisted_session_thinking(session_id) or requested_thinking
-        )
-        if THINKING_LEVELS.index(active_session_thinking) > THINKING_LEVELS.index(
-            ceiling
+        # Fail closed when a resumed session under a free-model cap cannot be
+        # verified both within the cap AND created with backup failover disabled
+        # (e.g. evicted peer cache, post-restart legacy session, or prior grant).
+        active_session_thinking = await _resolve_persisted_session_thinking(session_id)
+        if (
+            active_session_thinking is None
+            or not _is_session_backup_locked(session_id)
+            or THINKING_LEVELS.index(active_session_thinking)
+            > THINKING_LEVELS.index(ceiling)
         ):
             logger.info(
-                "AI session refused: session thinking_level=%s exceeds lowered cap=%s",
-                active_session_thinking,
+                "AI session refused under free cap=%s: session=%s level=%s backup_locked=%s",
                 ceiling,
+                session_id,
+                active_session_thinking,
+                _is_session_backup_locked(session_id),
             )
             return AIResult(
                 success=False,

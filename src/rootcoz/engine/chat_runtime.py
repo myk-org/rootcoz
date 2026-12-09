@@ -1246,7 +1246,6 @@ class ChatRuntime:
         self.chat_abort_signals: dict[str, asyncio.Event] = {}
         # Tracker/tool fingerprint a chat session was created with, keyed by session_id.
         self.chat_session_tracker_targets: dict[str, tuple[str, ...]] = {}
-        self.chat_session_requested_thinking: dict[str, str] = {}
 
     # -- Dynamic dispatch helpers (for host / monkeypatch compatibility) --
 
@@ -1889,10 +1888,10 @@ class ChatRuntime:
         if raw_thinking_level is None:
             return
         active_row = await storage.get_latest_chat_session(conversation_id, username)
-        active_sid = (active_row or {}).get("session_id") or ""
         active_thinking = ai_client.normalize_thinking_level(
             (active_row or {}).get("thinking_level")
         )
+        stored_requested = (active_row or {}).get("requested_thinking_level") or ""
         requested_thinking = await ai_client.effective_thinking_level_for_call(
             username,
             ai_provider,
@@ -1902,11 +1901,7 @@ class ChatRuntime:
         )
         if requested_thinking == active_thinking:
             return
-        if (
-            active_sid
-            and self.chat_session_requested_thinking.get(active_sid)
-            == requested_thinking
-        ):
+        if stored_requested and requested_thinking == stored_requested:
             return
         if (
             active_thinking == ai_client.DEFAULT_THINKING_LEVEL
@@ -2245,10 +2240,6 @@ class ChatRuntime:
         if not session_id:
             return session_id
         self.remember_chat_session_tools(session_id, tool_fingerprint)
-        if requested_thinking_level is not None:
-            if len(self.chat_session_requested_thinking) > 512:
-                self.chat_session_requested_thinking.clear()
-            self.chat_session_requested_thinking[session_id] = requested_thinking_level
         saved = await storage.add_chat_message(
             job_id=conversation_id,
             role="assistant",
@@ -2260,9 +2251,9 @@ class ChatRuntime:
             status="completed",
             credential_generation=credential_generation,
             thinking_level=thinking_level,
+            requested_thinking_level=requested_thinking_level or "",
         )
         if not saved:
-            self.chat_session_requested_thinking.pop(session_id, None)
             await self._call_discard_unsaved_ai_session(
                 session_id, username, ai_provider
             )
@@ -2874,7 +2865,6 @@ class ChatRuntime:
         if not old_session_id:
             return
         self.chat_session_tracker_targets.pop(old_session_id, None)
-        self.chat_session_requested_thinking.pop(old_session_id, None)
         await storage.revoke_ai_session_source(old_session_id)
         await self._call_revoke_ai_sessions([old_session_id])
 
@@ -3424,6 +3414,15 @@ class ChatRuntime:
 
                                 if prepared.override_session_id is not None:
                                     last_session_id = prepared.override_session_id
+                                    session_thinking_level = (
+                                        ai_client.get_session_thinking_level(
+                                            last_session_id
+                                        )
+                                        or _thinking_level_from_fingerprint(
+                                            prepared.tool_fingerprint,
+                                            session_thinking_level,
+                                        )
+                                    )
 
                                 # A resumed session keeps its creation-time tools, so
                                 # rebuild when the tool/graph fingerprint changed.
@@ -3586,6 +3585,13 @@ class ChatRuntime:
                             self.remember_chat_session_tools(
                                 new_session_id, prepared.tool_fingerprint
                             )
+                            persisted_thinking_level = (
+                                ai_client.get_session_thinking_level(new_session_id)
+                                or _thinking_level_from_fingerprint(
+                                    prepared.tool_fingerprint,
+                                    session_thinking_level,
+                                )
+                            )
                             saved = await storage.complete_chat_message_if_generation(
                                 assistant_msg_id,
                                 content=response_text,
@@ -3594,7 +3600,7 @@ class ChatRuntime:
                                 session_id=new_session_id or "",
                                 credential_generation=credential_generation,
                                 server_source=credential_source == "server",
-                                thinking_level=session_thinking_level,
+                                thinking_level=persisted_thinking_level,
                             )
                             if not saved:
                                 await self.discard_unsaved_chat_response(

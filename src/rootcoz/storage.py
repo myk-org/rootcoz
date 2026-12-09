@@ -3220,6 +3220,12 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "chat_messages", "thinking_level", "TEXT NOT NULL DEFAULT 'off'"
         )
+        await _migrate_add_column(
+            db,
+            "chat_messages",
+            "requested_thinking_level",
+            "TEXT NOT NULL DEFAULT ''",
+        )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_chat_messages_job_user_status "
             "ON chat_messages (job_id, username, status)"
@@ -14470,14 +14476,15 @@ async def add_chat_message(
     status: str = "completed",
     credential_generation: int | None = None,
     thinking_level: str = "off",
+    requested_thinking_level: str = "",
 ) -> int:
     """Add a chat message and return its id, or zero if credentials rotated."""
 
     async def _insert() -> int:
         async with _connect_db() as db:
             cursor = await db.execute(
-                "INSERT INTO chat_messages (job_id, role, content, username, ai_provider, ai_model, session_id, status, thinking_level) "
-                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS "
+                "INSERT INTO chat_messages (job_id, role, content, username, ai_provider, ai_model, session_id, status, thinking_level, requested_thinking_level) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS "
                 "(SELECT 1 FROM users WHERE username = ? "
                 "AND COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) = ?)",
                 (
@@ -14490,6 +14497,7 @@ async def add_chat_message(
                     session_id,
                     status,
                     thinking_level or "off",
+                    requested_thinking_level or "",
                     credential_generation,
                     username,
                     ai_provider,
@@ -14627,7 +14635,8 @@ async def _latest_chat_session_on(
     """Latest Start row on an open connection, or None when none is usable."""
     row = await (
         await db.execute(
-            "SELECT ai_provider, ai_model, session_id, thinking_level FROM chat_messages "
+            "SELECT ai_provider, ai_model, session_id, thinking_level, "
+            "requested_thinking_level FROM chat_messages "
             "WHERE job_id = ? AND username = ? AND role = 'assistant' "
             "AND (session_id != '' OR session_revoked = 1) "
             "ORDER BY id DESC LIMIT 1",
