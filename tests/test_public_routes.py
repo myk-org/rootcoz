@@ -81,8 +81,16 @@ def test_the_sso_surfaces_stay_public() -> None:
 
 
 @pytest.fixture
-def _public_client(temp_db_path: Path):
-    yield from make_app_client(temp_db_path)
+def _public_client(temp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    yield from make_app_client(
+        temp_db_path,
+        env_overrides={
+            "PUBLIC_BASE_URL": "",
+            "SSO_GOOGLE_CLIENT_ID": "",
+            "SSO_GOOGLE_CLIENT_SECRET": "",
+        },
+    )
 
 
 @pytest.mark.parametrize(
