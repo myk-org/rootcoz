@@ -1843,6 +1843,13 @@ async def test_settings_registry_validates_thinking_level_settings(
     assert (
         await settings_registry.validate_settings_updates(updates) == []
     ) is expect_valid
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+    for key in (
+        "ai_thinking_level",
+        "free_models_max_thinking_level",
+        "support_chat_thinking_level",
+    ):
+        assert by_key[key]["options"] == list(ai_client.THINKING_LEVELS)
 
 
 def test_cli_thinking_level_config_client_and_invalid_flag() -> None:

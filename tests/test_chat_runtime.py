@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
-from rootcoz import ai_client, storage
+from rootcoz import ai_client, main, storage
 from rootcoz.config import Settings
 from rootcoz.engine import chat as chat_engine
 from rootcoz.engine import chat_runtime, graft_http, session_tools
@@ -36,6 +36,7 @@ from rootcoz.engine.chat_runtime import (
     JobChatAdapter,
 )
 from rootcoz.models import ChatInitRequest
+from tests.conftest import principal_state
 
 # ---------------------------------------------------------------------------
 # Architecture & dependency-direction invariants
@@ -451,19 +452,45 @@ async def test_read_chat_history_does_not_block_on_active_chat_lock(
 ) -> None:
     conversation_id = ADMIN_CHAT_JOB_ID if admin else "job-nonblock"
     await _setup_db_and_session(monkeypatch, tmp_path, conversation_id=conversation_id)
-    runtime = ChatRuntime()
+    if not admin:
+        await storage.save_result(
+            conversation_id, "", "completed", {"status": "completed", "result": {}}
+        )
     monkeypatch.setattr(
         ai_client, "provider_accepts_user_keys", AsyncMock(return_value=True)
     )
+    snapshot_calls = 0
+    original_snapshot = storage.get_chat_history_snapshot
 
-    async with runtime.hold_chat_lock(f"{conversation_id}:alice"):
-        payload = await asyncio.wait_for(
-            runtime.read_chat_history_payload(
-                conversation_id, "alice", limit=50, offset=0
-            ),
-            timeout=2.0,
+    async def counted_snapshot(*args, **kwargs):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return await original_snapshot(*args, **kwargs)
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError(
+            "chat history must read one snapshot, not separate queries"
         )
 
+    monkeypatch.setattr(storage, "get_chat_history_snapshot", counted_snapshot)
+    monkeypatch.setattr(storage, "get_chat_messages", forbidden)
+    monkeypatch.setattr(storage, "count_chat_messages", forbidden)
+    monkeypatch.setattr(storage, "get_latest_chat_session", forbidden)
+
+    req = SimpleNamespace(
+        state=principal_state(
+            username="alice", is_admin=admin, role="admin" if admin else "reviewer"
+        )
+    )
+    async with main._chat_runtime.hold_chat_lock(f"{conversation_id}:alice"):
+        coro = (
+            main.get_admin_chat_history(req, limit=50, offset=0)
+            if admin
+            else main.get_chat_history(conversation_id, req, limit=50, offset=0)
+        )
+        payload = await asyncio.wait_for(coro, timeout=2.0)
+
+    assert snapshot_calls == 1
     assert len(payload["messages"]) == 2
     assert [m["status"] for m in payload["messages"]] == ["completed", "pending"]
     assert payload["active_session"] == {

@@ -903,19 +903,49 @@ async def test_chat_preparation_warning_masks_the_clone_url(
 
 @pytest.mark.asyncio
 async def test_clone_reports_the_width_before_cloning(monkeypatch, tmp_path):
+    """Multi-repo chat cloning runs concurrently and reports batch width before cloning."""
+    import threading
+
     from rootcoz.engine.chat import clone_chat_repos
     from rootcoz.repository import RepositoryManager
 
-    monkeypatch.setattr(RepositoryManager, "clone_into", lambda *a, **k: None)
+    lock = threading.Lock()
+    in_flight = 0
+    max_concurrent = 0
+    two_active = threading.Event()
+
+    def overlapping_clone(_self, _url, target_dir, **_kwargs):
+        nonlocal in_flight, max_concurrent
+        with lock:
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            if in_flight >= 2:
+                two_active.set()
+        try:
+            two_active.wait(timeout=2)
+        finally:
+            with lock:
+                in_flight -= 1
+        target_dir.mkdir(parents=True, exist_ok=True)
+        return target_dir
+
+    monkeypatch.setattr(RepositoryManager, "clone_into", overlapping_clone)
     reported: list[str] = []
     await clone_chat_repos(
         tmp_path,
-        {"tests_repo_url": "https://github.com/acme/tests-repo.git"},
+        {
+            "tests_repo_url": "https://github.com/acme/tests-repo.git",
+            "additional_repos": [
+                {"name": "app-repo", "url": "https://github.com/acme/app-repo.git"},
+                {"name": "lib-repo", "url": "https://github.com/acme/lib-repo.git"},
+            ],
+        },
         on_repo=reported.append,
     )
-    # The width is published before the clone starts (#547), cleared when the
-    # batch ends (nothing left running).
-    assert reported == ["cloning 1 of 1", ""]
+    assert max_concurrent >= 2
+    assert reported[0] == "cloning 1 of 3"
+    assert reported[-1] == ""
+    assert any("of 3" in r for r in reported[:-1])
 
 
 @pytest.mark.asyncio

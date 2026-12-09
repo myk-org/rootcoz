@@ -34,11 +34,17 @@ def frame(event: dict[str, Any]) -> str:
     return f"data: {json.dumps(event)}\n\n"
 
 
-def ev(kind: str, *, turn_id: str | None = "t1", **fields: Any) -> str:
-    """Compact SSE event frame builder (defaults to turnId='t1')."""
+def ev(kind: str, *, turn_id: int | None = 1, **fields: Any) -> str:
+    """Compact SSE event frame builder matching Pi sidecar's event schema."""
     payload: dict[str, Any] = {"type": kind, **fields}
-    if turn_id is not None:
-        payload["turnId"] = turn_id
+    if kind == "session":
+        payload.setdefault("sessionId", "s1")
+    else:
+        if turn_id is not None:
+            payload["turnId"] = turn_id
+        if kind == "turn_end":
+            payload.setdefault("text", "")
+            payload.setdefault("aborted", False)
     return frame(payload)
 
 
@@ -472,9 +478,9 @@ async def test_stale_previous_turn_terminal_frame_is_ignored(
 ) -> None:
     """Stale terminal frames from a previous turn never leak into our turn's result."""
     stale = (
-        ev("turn_end", turn_id="prev", aborted=True)
+        ev("turn_end", turn_id=0, aborted=True)
         if stale_aborted
-        else ev("turn_end", turn_id="prev", text="previous answer")
+        else ev("turn_end", turn_id=0, text="previous answer")
     )
     if scenario == "our_turn_wins":
         client = FakeSidecar(

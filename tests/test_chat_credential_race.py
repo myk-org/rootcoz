@@ -575,7 +575,7 @@ async def test_rotated_latest_start_blocks_older_server_but_not_other_chats(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("admin", [False, True])
-@pytest.mark.parametrize("change", ["revoke", "other", "same", "absent"])
+@pytest.mark.parametrize("change", ["revoke", "replace", "other", "same", "absent"])
 async def test_mid_flight_user_key_change_isolation(
     tmp_path, monkeypatch, admin, change
 ):
@@ -586,17 +586,19 @@ async def test_mid_flight_user_key_change_isolation(
     await storage.update_user_ai_credential("alice", "p", "old-key")
     job_id = main.ADMIN_CHAT_JOB_ID if admin else "job"
     await _setup_chat_workspace(monkeypatch, tmp_path, job_id=None if admin else job_id)
+    invalidates = change in {"revoke", "replace"}
 
     async def change_during_call(**kwargs):
         mutations = {
             "revoke": ("p", None),
+            "replace": ("p", "rotated-key"),
             "other": ("other", "other-key"),
             "same": ("p", "old-key"),
             "absent": ("other", None),
         }
         provider, key = mutations[change]
         await storage.update_user_ai_credential("alice", provider, key)
-        return True, "reply", "stale-session" if change == "revoke" else "new-session"
+        return True, "reply", "stale-session" if invalidates else "new-session"
 
     monkeypatch.setattr(
         chat, "admin_chat_with_ai" if admin else "chat_with_ai", change_during_call
@@ -619,9 +621,10 @@ async def test_mid_flight_user_key_change_isolation(
         username="alice",
     )
     message = (await storage.get_chat_messages(job_id, username="alice"))[-1]
-    if change == "revoke":
+    if invalidates:
         assert message["status"] == "failed" and message["content"] != "reply"
         assert message["session_id"] == ""
+        assert await storage.get_latest_chat_session(job_id, "alice") is None
         discarded.assert_awaited_once_with("stale-session", "alice", "p")
     else:
         assert (message["status"], message["content"], message["session_id"]) == (

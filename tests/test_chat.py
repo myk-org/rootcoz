@@ -623,6 +623,7 @@ class TestBuildAdminCustomTools:
         save = next(t for t in _admin_tools() if t["name"] == "save_report")
         assert save["http"]["method"] == "POST"
         assert save["http"]["url"].endswith("/api/admin-chat/artifacts")
+        assert set(save["parameters"]["properties"]) >= {"html_content", "filename"}
         assert save["parameters"]["required"] == ["html_content", "filename"]
         assert save["http"]["body_template"] == {
             "html_content": "{html_content}",
@@ -703,7 +704,10 @@ class TestChatTrackerTargets:
         targets, unavailable = _chat_tracker_state(
             self._settings(**ov), tok, github_repo_available=repo_ok
         )
-        assert targets == want and all(unavailable[k] == v for k, v in unavail.items())
+        assert targets == want
+        assert set(targets).isdisjoint(unavailable)
+        assert set(targets) | set(unavailable) == {"github", "jira"}
+        assert all(unavailable[k] == v for k, v in unavail.items())
         if want == ("jira",):
             names = [t["name"] for t in _chat_tools(tracker_targets=targets)]
             assert "create_jira_issue" in names and "create_github_issue" not in names
@@ -808,7 +812,21 @@ class TestChatIssueTools:
             assert (tmpl.get("job_id") == "j1") is in_job
             for target in ("github", "jira"):
                 tool = by[f"create_{target}_issue"]
+                assert tool["http"]["method"] == "POST"
+                assert tool["http"]["headers"]["Authorization"] == "Bearer tok"
                 assert tool["http"]["url"].endswith("/api/chat-issue")
+                assert set(tool["parameters"]["required"]) >= {
+                    "title",
+                    "body",
+                    "confirmation_id",
+                    "confirmation_code",
+                }
+                assert set(tool["parameters"]["properties"]) >= {
+                    "title",
+                    "body",
+                    "confirmation_id",
+                    "confirmation_code",
+                }
                 body = {
                     "target": target,
                     "title": "{title}",
@@ -3963,6 +3981,65 @@ async def test_chat_lost_session_still_rebuilds(monkeypatch, tmp_path):
     assert text == "rebuilt reply"
     assert session_id == "s-rebuilt"
     assert [r.url.path for r in requests if r.url.path == "/sessions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ok_flag", "resp_text", "resp_err", "level", "expected_log"),
+    [
+        pytest.param(
+            True,
+            "Done.",
+            None,
+            logging.INFO,
+            "AI turn completed (provider=enmaas, model=m-chat, elapsed=",
+            id="success",
+        ),
+        pytest.param(
+            False,
+            "504 Gateway Time-out",
+            "504 Gateway Time-out",
+            logging.ERROR,
+            "AI call failed (provider=enmaas, model=m-chat, elapsed=",
+            id="failure",
+        ),
+    ],
+)
+async def test_chat_turn_logs_provider_model_and_elapsed(
+    monkeypatch, caplog, ok_flag, resp_text, resp_err, level, expected_log
+):
+    """Engine logs carry provider, model, and elapsed time on both success and failure."""
+    from rootcoz.engine import chat
+
+    async def fake_call_ai(_prompt, **_kwargs):
+        return SimpleNamespace(
+            success=ok_flag,
+            text=resp_text,
+            error=resp_err,
+            session_id="s-ok" if ok_flag else None,
+            status_code=200 if ok_flag else 504,
+            credential_source="server",
+            record_usage=AsyncMock(return_value=None),
+        )
+
+    monkeypatch.setattr(chat, "call_ai", fake_call_ai)
+    with capture_main_logs(caplog, level, "rootcoz.engine.chat"):
+        ok, text, sid = await chat.chat_with_ai(
+            job_id="job-log",
+            job_name="suite",
+            build_number="1",
+            message="hi",
+            history=[],
+            ai_provider="enmaas",
+            ai_model="m-chat",
+            session_id="s-ok",
+        )
+    assert ok is ok_flag
+    assert text == resp_text
+    assert sid == ("s-ok" if ok_flag else None)
+    assert expected_log in caplog.text
+    if not ok_flag:
+        assert "504 Gateway Time-out" in caplog.text
 
 
 class TestUserDirectoryIsolationIssue607:

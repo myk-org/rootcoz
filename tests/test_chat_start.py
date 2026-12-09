@@ -47,10 +47,15 @@ def _start_request(admin: bool):
     )
 
 
-async def _init_db(monkeypatch, tmp_path: Path, name: str = "chat.db") -> None:
+async def _init_db(
+    monkeypatch, tmp_path: Path, name: str = "chat.db", *, admin: bool = True
+) -> None:
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / name)
     await storage.init_db()
-    await storage.create_admin_user("alice")
+    if admin:
+        await storage.create_admin_user("alice")
+    else:
+        await storage.create_user("alice", role="reviewer")
 
 
 @pytest.mark.asyncio
@@ -58,7 +63,7 @@ async def _init_db(monkeypatch, tmp_path: Path, name: str = "chat.db") -> None:
 async def test_start_requires_pair_and_send_requires_start(
     admin, monkeypatch, tmp_path
 ):
-    await _init_db(monkeypatch, tmp_path)
+    await _init_db(monkeypatch, tmp_path, admin=admin)
     if not admin:
         await storage.save_result(
             "job",
@@ -70,7 +75,7 @@ async def test_start_requires_pair_and_send_requires_start(
                 "request_params": {"ai_provider": "openai", "ai_model": "old"},
             },
         )
-    request = _start_request(admin=True)
+    request = _start_request(admin=admin)
     with pytest.raises(ValidationError):
         ChatInitRequest.model_validate({})
     with pytest.raises(HTTPException) as exc:
@@ -99,7 +104,7 @@ async def test_start_and_send_use_selected_source_not_job_or_settings(
     from rootcoz.engine import chat
     from rootcoz.sources import chat_workspace
 
-    await _init_db(monkeypatch, tmp_path)
+    await _init_db(monkeypatch, tmp_path, admin=admin)
     await storage.update_user_ai_credential("alice", "openai", "user-key")
     job_id = main.ADMIN_CHAT_JOB_ID if admin else "job"
     if not admin:
@@ -145,7 +150,7 @@ async def test_start_and_send_use_selected_source_not_job_or_settings(
     monkeypatch.setattr(
         chat, "init_admin_chat_session" if admin else "init_chat_session", create
     )
-    request = _start_request(admin=True)
+    request = _start_request(admin=admin)
     body = ChatInitRequest(ai_provider="openai", ai_model="chosen")
     result = await (
         main.init_admin_chat(request, body)
@@ -188,7 +193,10 @@ async def test_send_after_user_key_removed_requires_new_start(
 ):
     from rootcoz.storage import _connect_db, encrypt_value
 
-    await _init_db(monkeypatch, tmp_path, "send-switch.db")
+    await _init_db(monkeypatch, tmp_path, "send-switch.db", admin=admin)
+    if not admin:
+        # Grant server access so the fallback path would be permitted if pinning failed.
+        await storage.set_user_can_use_server_providers("alice", True)
     await storage.update_user_ai_credential("alice", "openai", "old-key")
     job_id = main.ADMIN_CHAT_JOB_ID if admin else "job"
     if not admin:
@@ -220,7 +228,7 @@ async def test_send_after_user_key_removed_requires_new_start(
             (encrypt_value("{}"), "alice"),
         )
         await db.commit()
-    request = _start_request(admin=True)
+    request = _start_request(admin=admin)
     with pytest.raises(HTTPException) as exc:
         if admin:
             await main.send_admin_chat_message(
