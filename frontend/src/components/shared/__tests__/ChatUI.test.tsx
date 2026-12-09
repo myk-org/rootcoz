@@ -5,6 +5,7 @@ import { ChatUI } from '@/components/shared/ChatUI'
 import { ApiError } from '@/lib/api'
 import { INVALID_DATE_FALLBACK } from '@/lib/utils'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { useSSE } from '@/lib/useSSE'
 import { MockEventSource } from '@/test/MockEventSource'
 
@@ -139,7 +140,7 @@ it('offers server models only with the grant, and pins the reported source in me
 
 it('opens on the remembered pair and offers no server-default reset', async () => {
   setup()
-  localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'claude', model: 'sonnet' }))
+  writeLastAiPair('alice', { provider: 'claude', model: 'sonnet' })
   const user = userEvent.setup()
   // The job analysed with openai/gpt; the user last chose claude/sonnet.
   render(page('openai', 'gpt'))
@@ -157,11 +158,29 @@ it('opens on the remembered pair and offers no server-default reset', async () =
 
 it('ignores a cleared remembered pair so chat starts on the analysed pair', async () => {
   setup()
-  // "Server default" picked in the issue or feedback dialog cannot start a chat.
-  localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: '', model: '' }))
+  writeLastAiPair('alice', { provider: '', model: '' })
   render(page('openai', 'gpt'))
   await waitFor(() => expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt'))
   expect(await screen.findByRole('button', { name: 'Start Chat' })).toBeEnabled()
+})
+
+it('persists an explicit chat pick to localStorage so chat remembers its last pair', async () => {
+  setup()
+  const user = userEvent.setup()
+  render(page('openai', 'gpt'))
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt'))
+
+  await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
+  await user.click(await screen.findByRole('option', { name: /claude.*Server/i }))
+  await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
+  await user.click(await screen.findByRole('option', { name: /sonnet/i }))
+
+  await waitFor(() =>
+    expect(readLastAiPair('alice')?.pair).toEqual({
+      provider: 'claude',
+      model: 'sonnet',
+    }),
+  )
 })
 
 it('does not POST init after a history load failure', async () => {

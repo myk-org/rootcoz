@@ -5324,6 +5324,78 @@ class TestPreviewJiraBug:
         assert "description" in match
 
     @pytest.mark.asyncio
+    async def test_preview_default_ai_uses_server_settings_for_draft_and_filter(
+        self, test_client, monkeypatch
+    ):
+        """Empty AI override uses server settings for both draft and duplicate filter, not analysis request_params."""
+        result_data = {
+            "status": "completed",
+            "summary": "",
+            "request_params": {
+                "ai_provider": "openai",
+                "ai_model": "gpt-override",
+            },
+            "failures": [
+                {
+                    "test_name": "test_network",
+                    "error": "ConnectionError",
+                    "analysis": {
+                        "classification": "PRODUCT BUG",
+                        "details": "Connection refused",
+                    },
+                }
+            ],
+        }
+        await storage.save_result(
+            "job-ai-default-match", "http://jenkins", "completed", result_data
+        )
+
+        candidates = [
+            {
+                "key": "TEST-100",
+                "title": "Connection refused in prod",
+                "summary": "Connection refused in prod",
+                "url": "https://jira.example.com/browse/TEST-100",
+                "status": "Open",
+            },
+        ]
+
+        headers = await _tracker_user(
+            "ai-default-match-jira", jira_token="user_jira_token"
+        )
+        monkeypatch.setenv("AI_PROVIDER", "claude")
+        monkeypatch.setenv("AI_MODEL", "sonnet-default")
+        with (
+            _enable_feature("jira_enabled"),
+            patch(
+                "rootcoz.main.generate_jira_bug_content",
+                new_callable=AsyncMock,
+                return_value={"title": "Connection refused", "body": "Details"},
+            ) as mock_gen,
+            patch(
+                "rootcoz.main.search_jira_duplicates",
+                new_callable=AsyncMock,
+                return_value=candidates,
+            ),
+            patch(
+                "rootcoz.main.filter_matches_with_ai",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_filter,
+        ):
+            response = test_client.post(
+                "/results/job-ai-default-match/preview-jira-bug",
+                json={"test_name": "test_network", "ai_provider": "", "ai_model": ""},
+                headers=headers,
+            )
+
+        assert response.status_code == 200
+        assert mock_gen.await_args.kwargs["ai_provider"] == "claude"
+        assert mock_gen.await_args.kwargs["ai_model"] == "sonnet-default"
+        assert mock_filter.await_args.kwargs["ai_provider"] == "claude"
+        assert mock_filter.await_args.kwargs["ai_model"] == "sonnet-default"
+
+    @pytest.mark.asyncio
     async def test_preview_unjudged_ai_filter_falls_back_to_candidates(
         self, test_client, caplog
     ):

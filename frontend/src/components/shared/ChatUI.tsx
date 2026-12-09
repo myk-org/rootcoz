@@ -252,10 +252,13 @@ export function ChatUI({
   const [historyFailed, setHistoryFailed] = useState(false)
   const [historyRetry, setHistoryRetry] = useState(0)
 
-  // Remembered pair; the props only seed the very first use. Chat has no
-  // "Server default" entry: an empty pair cannot start a session, so a cleared
-  // entry elsewhere in the app falls back to the analysed pair instead.
-  const { aiProvider, aiModel, setAiPair } = useAiSelection(defaultProvider, defaultModel, { respectCleared: false })
+  // Remembered chat pair; the props only seed the very first use (or when no
+  // chat selection is remembered/available). Chat picks stay scoped to chat and
+  // Support Chat (serverManagedModel) never reads or writes remembered pairs.
+  const { aiProvider, aiModel, setAiPair } = useAiSelection(defaultProvider, defaultModel, {
+    remember: !serverManagedModel,
+    respectCleared: false,
+  })
   const { username: authUsername, canUseServerProviders, canUseFreeProviders, role } = useAuth()
   const { providers, providerStatus, originalIds, providerLabels } = useCatalogProviderLabels([
     sessionChoice?.provider,

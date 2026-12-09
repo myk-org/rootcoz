@@ -47,8 +47,8 @@ interface FeedbackDialogProps {
 
 export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDialogProps) {
   const [description, setDescription] = useState('')
-  // Empty = server default (resolved server-side). Shared with the other AI surfaces.
-  const { aiProvider, aiModel, setAiPair } = useAiSelection()
+  // Empty = server default (resolved server-side). Scoped to this dialog instance only.
+  const { aiProvider, aiModel, setAiPair, resetAiPair } = useAiSelection()
   const [phase, setPhase] = useState<Phase>('form')
   const [issueUrl, setIssueUrl] = useState('')
   const [attachments, setAttachments] = useState<File[]>([])
@@ -99,11 +99,12 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
       return () => {
         setAttachments((prev) => (prev.length > 0 ? [] : prev))
         setAttachmentSummary(null)
+        resetAiPair()
       }
     } else {
       generationRef.current += 1
     }
-  }, [open])
+  }, [open, resetAiPair])
 
   // Cleanup timer on unmount
   useEffect(() => {

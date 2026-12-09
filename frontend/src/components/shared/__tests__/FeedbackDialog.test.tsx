@@ -3,6 +3,7 @@ import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { FeedbackDialog } from '../FeedbackDialog'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import type { Capabilities, IssueAttachmentSummary } from '@/types'
 
 // The account row is the dialog's only credential source.
@@ -623,7 +624,7 @@ describe('FeedbackDialog', () => {
     expect('ai_model' in payload).toBe(false)
   })
 
-  it('remembers the pair after close and reopen', async () => {
+  it('resets the AI override back to server default after close and reopen and never writes lastAiPair', async () => {
     mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
     mockGetFailedCalls.mockReturnValue([])
     const user = userEvent.setup()
@@ -631,39 +632,40 @@ describe('FeedbackDialog', () => {
 
     await user.click(screen.getByLabelText('pick-provider'))
     await user.click(screen.getByLabelText('pick-model'))
+    expect(readLastAiPair('alice')).toBeNull()
     await user.type(screen.getByLabelText('Description'), 'first session')
     await user.click(screen.getByRole('button', { name: /cancel/i }))
 
-    // handleClose resets on a 200ms delay (close animation); reopening cancels that timer.
     await act(async () => { await new Promise((r) => setTimeout(r, 300)) })
     fireEvent.click(screen.getByTestId('reopen'))
 
-    // The description is per dialog session and still resets; only the pair is remembered.
+    expect(screen.getByTestId('provider-value')).toHaveTextContent('')
+    expect(screen.getByTestId('model-value')).toHaveTextContent('')
     expect(screen.getByLabelText('Description')).toHaveValue('')
     await user.type(screen.getByLabelText('Description'), 'second session')
     await user.click(screen.getByRole('button', { name: /preview/i }))
     await waitFor(() => expect(mockPost).toHaveBeenCalled())
     const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
-    expect(payload.ai_provider).toBe('claude')
-    expect(payload.ai_model).toBe('sonnet')
+    expect('ai_provider' in payload).toBe(false)
+    expect('ai_model' in payload).toBe(false)
   })
 
-  it('preselects the pair remembered for this user and sends it', async () => {
-    localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'claude', model: 'sonnet' }))
+  it('ignores any pair remembered in localStorage and starts on server default', async () => {
+    writeLastAiPair('alice', { provider: 'claude', model: 'sonnet' })
     mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
     mockGetFailedCalls.mockReturnValue([])
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
 
-    expect(screen.getByTestId('provider-value')).toHaveTextContent('claude')
-    expect(screen.getByTestId('model-value')).toHaveTextContent('sonnet')
+    expect(screen.getByTestId('provider-value')).toHaveTextContent('')
+    expect(screen.getByTestId('model-value')).toHaveTextContent('')
 
     await user.type(screen.getByLabelText('Description'), 'x')
     await user.click(screen.getByRole('button', { name: /preview/i }))
     await waitFor(() => expect(mockPost).toHaveBeenCalled())
     const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
-    expect(payload.ai_provider).toBe('claude')
-    expect(payload.ai_model).toBe('sonnet')
+    expect('ai_provider' in payload).toBe(false)
+    expect('ai_model' in payload).toBe(false)
   })
 })
 

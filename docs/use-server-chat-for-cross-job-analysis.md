@@ -39,7 +39,7 @@ This confirms the CLI is using an admin identity, then asks a server-wide questi
 
 2. Choose how RootCoz should pick the model.
 
-   The header preselects the provider and model you last used on this account, so leaving it alone repeats your previous choice rather than the server default. To use a different pair, pick it — both a provider and a model are always required, because chat cannot start on an empty pair. A model the sidecar cannot open a session with is marked `NO SESSION` in the list and cannot be picked; the reason says to declare it in the provider's `models.json`. A session that is already running keeps the pair it was started with, so its reply is always attributed to what it actually used.
+   The header preselects the provider and model you last used in chat on this account (falling back to the server default if none is remembered or available), so leaving it alone repeats your previous chat choice rather than the server default. Chat picks stay scoped to chat and never carry over to new analyses, feedback, or issue creation. To use a different pair, pick it — both a provider and a model are always required, because chat cannot start on an empty pair. A model the sidecar cannot open a session with is marked `NO SESSION` in the list and cannot be picked; the reason says to declare it in the provider's `models.json`. A session that is already running keeps the pair it was started with, so its reply is always attributed to what it actually used.
 
    | If you want | Web UI | CLI |
    | --- | --- | --- |

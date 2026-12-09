@@ -11001,18 +11001,7 @@ async def preview_jira_bug(
                 title=content["title"],
                 settings=effective_jira_settings,
             )
-            # AI relevance filtering — only if AI is configured and candidates exist
-            request_params = result_data.get("request_params") or {}
-            ai_provider = (
-                body.ai_provider
-                or request_params.get("ai_provider", "")
-                or get_settings().ai_provider
-            )
-            ai_model = (
-                body.ai_model
-                or request_params.get("ai_model", "")
-                or get_settings().ai_model
-            )
+            # AI relevance filtering — reuse the exact AI pair resolved for the draft above
             if candidates and ai_provider and ai_model:
                 try:
                     token = ai_username.set(
