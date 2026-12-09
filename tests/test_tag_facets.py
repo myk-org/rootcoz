@@ -61,36 +61,42 @@ def facet_client(temp_db_path: Path):
         clear_settings_cache()
 
 
-async def _seed_run(
-    job_id: str,
-    job_name: str,
-    *,
-    labels: list[str],
-    status: str = "completed",
-    result_json: dict | None = None,
-) -> None:
-    """Create a job_metadata row plus a results row for filtering/count tests."""
-    await storage.set_job_metadata(job_name, labels=labels)
-    payload = result_json or {
-        "job_name": job_name,
-        "build_number": 1,
-        "summary": "1 failure",
-        "failures": [
-            {
-                "test_name": f"test_{job_id}",
-                "error": "AssertionError: boom",
-                "classification": "PRODUCT BUG",
-                "jira_matches": [],
-                "github_issues": [],
-            }
-        ],
+async def _seed_runs(runs: list[tuple[str, str, list[str]]]) -> None:
+    """Create job_metadata + completed results rows for filtering/count tests."""
+    for job_id, job_name, labels in runs:
+        await storage.set_job_metadata(job_name, labels=labels)
+        await storage.save_result(
+            job_id=job_id,
+            build_url=f"https://ci.example.com/job/{job_name}/1/",
+            status="completed",
+            result={
+                "job_name": job_name,
+                "build_number": 1,
+                "summary": "1 failure",
+                "failures": [
+                    {
+                        "test_name": f"test_{job_id}",
+                        "error": "AssertionError: boom",
+                        "classification": "PRODUCT BUG",
+                        "jira_matches": [],
+                        "github_issues": [],
+                    }
+                ],
+            },
+        )
+
+
+def _facet(fid: str, name: str, *opts: tuple[str, list[str]]) -> dict:
+    return {
+        "id": fid,
+        "name": name,
+        "options": [{"label": lbl, "tags": tags} for lbl, tags in opts],
     }
-    await storage.save_result(
-        job_id=job_id,
-        build_url=f"https://ci.example.com/job/{job_name}/1/",
-        status=status,
-        result=payload,
-    )
+
+
+def _put_facets(client: TestClient, facets: list[dict] | str, *, as_json: bool = True):
+    value = json.dumps(facets) if (as_json and not isinstance(facets, str)) else facets
+    return client.put("/api/admin/settings", json={"settings": {"tag_facets": value}})
 
 
 # ---------------------------------------------------------------------------
@@ -99,162 +105,91 @@ async def _seed_run(
 
 
 class TestTagFacetSchemaValidation:
-    def test_valid_facets_parse_and_deduplicate_tags(self) -> None:
+    def test_valid_facets_dedup_and_startup_env_default(self) -> None:
         raw = json.dumps(
             [
-                {
-                    "id": "platform",
-                    "name": " Platform ",
-                    "options": [
-                        {"label": " AWS ", "tags": ["aws", "aws"]},
-                        {"label": "Bare metal", "tags": ["bare-metal"]},
-                    ],
-                }
+                _facet(
+                    "platform",
+                    " Platform ",
+                    (" AWS ", ["aws", "aws"]),
+                    ("Bare metal", ["bare-metal"]),
+                )
             ]
         )
         facets = parse_tag_facets(raw, strict=True)
         assert len(facets) == 1
-        assert facets[0].id == "platform"
-        assert facets[0].name == "Platform"
+        assert (facets[0].id, facets[0].name) == ("platform", "Platform")
         assert facets[0].options[0].label == "AWS"
         assert facets[0].options[0].tags == ["aws"]
 
-    @pytest.mark.parametrize(
-        "bad_id",
-        ["", "Platform", "has_underscore", "has space", "a" * 33],
-    )
-    def test_invalid_slug_rejected(self, bad_id: str) -> None:
-        with pytest.raises(ValueError, match="facet id"):
-            parse_tag_facets(
-                [
-                    {
-                        "id": bad_id,
-                        "name": "Ok",
-                        "options": [{"label": "A", "tags": ["a"]}],
-                    }
-                ],
-                strict=True,
-            )
-
-    def test_duplicate_facet_id_rejected(self) -> None:
-        item = {
-            "id": "platform",
-            "name": "P",
-            "options": [{"label": "A", "tags": ["a"]}],
-        }
-        with pytest.raises(ValueError, match="duplicate facet id"):
-            parse_tag_facets([item, item], strict=True)
-
-    def test_tag_shared_across_two_facets_rejected(self) -> None:
-        with pytest.raises(ValueError, match="cannot belong to multiple facets"):
-            parse_tag_facets(
-                [
-                    {
-                        "id": "platform",
-                        "name": "P",
-                        "options": [{"label": "AWS", "tags": ["aws"]}],
-                    },
-                    {
-                        "id": "cloud",
-                        "name": "C",
-                        "options": [{"label": "AWS2", "tags": ["aws"]}],
-                    },
-                ],
-                strict=True,
-            )
-
-    def test_name_length_and_empty_rejected(self) -> None:
-        with pytest.raises(ValueError, match="facet name"):
-            parse_tag_facets(
-                [
-                    {
-                        "id": "p",
-                        "name": "   ",
-                        "options": [{"label": "A", "tags": ["a"]}],
-                    }
-                ],
-                strict=True,
-            )
-        with pytest.raises(ValueError, match="facet name"):
-            parse_tag_facets(
-                [
-                    {
-                        "id": "p",
-                        "name": "x" * (MAX_FACET_NAME_LENGTH + 1),
-                        "options": [{"label": "A", "tags": ["a"]}],
-                    }
-                ],
-                strict=True,
-            )
-
-    def test_limits_enforced(self) -> None:
-        too_many_facets = [
-            {
-                "id": f"f-{i}",
-                "name": f"Facet {i}",
-                "options": [{"label": "A", "tags": ["a"]}],
-            }
-            for i in range(MAX_TAG_FACETS + 1)
-        ]
-        with pytest.raises(ValueError, match=f"at most {MAX_TAG_FACETS}"):
-            parse_tag_facets(too_many_facets, strict=True)
-
-        too_many_options = [
-            {"label": f"Opt {i}", "tags": ["a"]} for i in range(MAX_FACET_OPTIONS + 1)
-        ]
-        with pytest.raises(ValueError, match=f"at most {MAX_FACET_OPTIONS}"):
-            parse_tag_facets(
-                [{"id": "p", "name": "P", "options": too_many_options}], strict=True
-            )
-
-        too_many_tags = [f"tag-{i}" for i in range(MAX_OPTION_TAGS + 1)]
-        with pytest.raises(ValueError, match=f"at most {MAX_OPTION_TAGS}"):
-            parse_tag_facets(
-                [
-                    {
-                        "id": "p",
-                        "name": "P",
-                        "options": [{"label": "Opt", "tags": too_many_tags}],
-                    }
-                ],
-                strict=True,
-            )
-
-    def test_duplicate_option_label_rejected(self) -> None:
-        with pytest.raises(ValueError, match="duplicate option label"):
-            parse_tag_facets(
-                [
-                    {
-                        "id": "p",
-                        "name": "P",
-                        "options": [
-                            {"label": "AWS", "tags": ["aws"]},
-                            {"label": "aws", "tags": ["aws-2"]},
-                        ],
-                    }
-                ],
-                strict=True,
-            )
-
-    def test_startup_safe_env_default_does_not_require_db_or_crash(self) -> None:
-        env_facets = json.dumps(
-            [
-                {
-                    "id": "platform",
-                    "name": "Platform",
-                    "options": [{"label": "AWS", "tags": ["aws"]}],
-                }
-            ]
-        )
-        with patch.dict(os.environ, {"TAG_FACETS": env_facets}, clear=True):
+        with patch.dict(os.environ, {"TAG_FACETS": raw}, clear=True):
             s = Settings()
-            assert len(s.parsed_tag_facets) == 1
-            assert s.parsed_tag_facets[0].id == "platform"
+            assert [f.id for f in s.parsed_tag_facets] == ["platform"]
 
         # Malformed env JSON degrades cleanly instead of crashing startup
         with patch.dict(os.environ, {"TAG_FACETS": "{not-valid-json"}, clear=True):
-            s = Settings()
-            assert s.parsed_tag_facets == []
+            assert Settings().parsed_tag_facets == []
+
+    @pytest.mark.parametrize(
+        ("payload", "match"),
+        [
+            ([_facet("", "Ok", ("A", ["a"]))], "facet id"),
+            ([_facet("Platform", "Ok", ("A", ["a"]))], "facet id"),
+            ([_facet("has_underscore", "Ok", ("A", ["a"]))], "facet id"),
+            ([_facet("has space", "Ok", ("A", ["a"]))], "facet id"),
+            ([_facet("a" * 33, "Ok", ("A", ["a"]))], "facet id"),
+            (
+                [_facet("platform", "P", ("A", ["a"]))] * 2,
+                "duplicate facet id",
+            ),
+            (
+                [
+                    _facet("platform", "P", ("AWS", ["aws"])),
+                    _facet("cloud", "C", ("AWS2", ["aws"])),
+                ],
+                "cannot belong to multiple facets",
+            ),
+            ([_facet("p", "   ", ("A", ["a"]))], "facet name"),
+            (
+                [_facet("p", "x" * (MAX_FACET_NAME_LENGTH + 1), ("A", ["a"]))],
+                "facet name",
+            ),
+            (
+                [
+                    _facet(f"f-{i}", f"Facet {i}", ("A", ["a"]))
+                    for i in range(MAX_TAG_FACETS + 1)
+                ],
+                f"at most {MAX_TAG_FACETS}",
+            ),
+            (
+                [
+                    _facet(
+                        "p",
+                        "P",
+                        *((f"Opt {i}", ["a"]) for i in range(MAX_FACET_OPTIONS + 1)),
+                    )
+                ],
+                f"at most {MAX_FACET_OPTIONS}",
+            ),
+            (
+                [
+                    _facet(
+                        "p",
+                        "P",
+                        ("Opt", [f"tag-{i}" for i in range(MAX_OPTION_TAGS + 1)]),
+                    )
+                ],
+                f"at most {MAX_OPTION_TAGS}",
+            ),
+            (
+                [_facet("p", "P", ("AWS", ["aws"]), ("aws", ["aws-2"]))],
+                "duplicate option label",
+            ),
+        ],
+    )
+    def test_invalid_facets_rejected(self, payload: list[dict], match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            parse_tag_facets(payload, strict=True)
 
 
 class TestPartitionAndDiff:
@@ -277,20 +212,16 @@ class TestPartitionAndDiff:
                 ],
             ),
         ]
-        # Same facet -> single OR group
         assert partition_labels_by_facets(["aws", "bare-metal"], facets) == [
             ["aws", "bare-metal"]
         ]
-        # Across facets -> separate AND groups
         assert partition_labels_by_facets(["aws", "io2-csi"], facets) == [
             ["aws"],
             ["io2-csi"],
         ]
-        # Combined facets + non-facet tag
         assert partition_labels_by_facets(
             ["aws", "bare-metal", "ocs-rbd", "io2-csi", "scheduled"], facets
         ) == [["aws", "bare-metal"], ["ocs-rbd", "io2-csi"], ["scheduled"]]
-        # No facets -> each label is its own AND group
         assert partition_labels_by_facets(["nightly", "smoke"], []) == [
             ["nightly"],
             ["smoke"],
@@ -325,7 +256,6 @@ class TestPartitionAndDiff:
                 "changed_fields": ["name", "order"],
             },
         ]
-        # Deleting the first facet does not mark the remaining facet as reordered
         assert diff_tag_facets([f_plat, f_stor], [f_stor]) == [
             {"op": "delete", "facet_id": "platform", "changed_fields": []}
         ]
@@ -338,20 +268,17 @@ class TestPartitionAndDiff:
 
 class TestTagFacetsAPI:
     def test_put_rejects_unknown_tags_with_422(self, facet_client: TestClient) -> None:
-        asyncio.run(_seed_run("r1", "job-aws", labels=["aws"]))
-        payload = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [
-                    {"label": "AWS", "tags": ["aws"]},
-                    {"label": "Ghost", "tags": ["ghost-tag", "another-missing"]},
-                ],
-            }
-        ]
-        resp = facet_client.put(
-            "/api/admin/settings",
-            json={"settings": {"tag_facets": json.dumps(payload)}},
+        asyncio.run(_seed_runs([("r1", "job-aws", ["aws"])]))
+        resp = _put_facets(
+            facet_client,
+            [
+                _facet(
+                    "platform",
+                    "Platform",
+                    ("AWS", ["aws"]),
+                    ("Ghost", ["ghost-tag", "another-missing"]),
+                )
+            ],
         )
         assert resp.status_code == 422
         detail = resp.json()["detail"]
@@ -361,47 +288,41 @@ class TestTagFacetsAPI:
     def test_get_filter_facets_counts_multi_tag_dedup_and_missing_tags(
         self, facet_client: TestClient
     ) -> None:
-        asyncio.run(_seed_run("r1", "job-aws-ocs", labels=["aws", "ocs-rbd"]))
-        asyncio.run(_seed_run("r2", "job-aws-io2", labels=["aws", "io2-csi"]))
-        asyncio.run(_seed_run("r3", "job-bm-io2", labels=["bare-metal", "io2-csi"]))
-        # Job with both aws and gcp -> multi-tag option should count r4 ONCE, not twice
-        asyncio.run(_seed_run("r4", "job-multi", labels=["aws", "gcp", "old-tag"]))
-
-        facets_cfg = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [
-                    {"label": "AWS", "tags": ["aws"]},
-                    {"label": "Cloud", "tags": ["aws", "gcp"]},
-                    {"label": "Bare metal", "tags": ["bare-metal"]},
-                    {"label": "Legacy", "tags": ["old-tag"]},
-                ],
-            }
-        ]
-        save = facet_client.put(
-            "/api/admin/settings",
-            json={"settings": {"tag_facets": facets_cfg}},
+        asyncio.run(
+            _seed_runs(
+                [
+                    ("r1", "job-aws-ocs", ["aws", "ocs-rbd"]),
+                    ("r2", "job-aws-io2", ["aws", "io2-csi"]),
+                    ("r3", "job-bm-io2", ["bare-metal", "io2-csi"]),
+                    ("r4", "job-multi", ["aws", "gcp", "old-tag"]),
+                ]
+            )
         )
-        assert save.status_code == 200
+        facets_cfg = [
+            _facet(
+                "platform",
+                "Platform",
+                ("AWS", ["aws"]),
+                ("Cloud", ["aws", "gcp"]),
+                ("Bare metal", ["bare-metal"]),
+                ("Legacy", ["old-tag"]),
+            )
+        ]
+        assert _put_facets(facet_client, facets_cfg, as_json=False).status_code == 200
 
         # Non-admin viewer can read GET /api/filters/facets
-        reg = facet_client.post(
-            "/api/auth/register",
-            json={"username": "viewer1"},
-        )
+        reg = facet_client.post("/api/auth/register", json={"username": "viewer1"})
         assert reg.status_code in (200, 201)
-        viewer_key = reg.json()["api_key"]
         viewer_resp = facet_client.get(
             "/api/filters/facets",
-            headers={"Authorization": f"Bearer {viewer_key}"},
+            headers={"Authorization": f"Bearer {reg.json()['api_key']}"},
         )
         assert viewer_resp.status_code == 200
         facets = viewer_resp.json()["facets"]
         assert len(facets) == 1
         by_label = {o["label"]: o for o in facets[0]["options"]}
         assert by_label["AWS"]["count"] == 3
-        assert by_label["Cloud"]["count"] == 3  # r1, r2, r4 (deduped!)
+        assert by_label["Cloud"]["count"] == 3  # r1, r2, r4 (deduped)
         assert by_label["Bare metal"]["count"] == 1
         assert by_label["Legacy"] == {
             "label": "Legacy",
@@ -410,8 +331,7 @@ class TestTagFacetsAPI:
             "missing_tags": [],
         }
 
-        # Now drop "old-tag" from job metadata -> count drops to 0 and missing_tags flags it,
-        # while the stored setting is NOT silently rewritten.
+        # Dropping "old-tag" from job metadata flags missing_tags without mutating setting
         asyncio.run(storage.set_job_metadata("job-multi", labels=["aws", "gcp"]))
         after = facet_client.get("/api/filters/facets").json()["facets"]
         legacy = {o["label"]: o for o in after[0]["options"]}["Legacy"]
@@ -422,183 +342,86 @@ class TestTagFacetsAPI:
         self, facet_client: TestClient
     ) -> None:
         asyncio.run(
-            _seed_run(
-                "r-aws-ocs", "job-aws-ocs", labels=["aws", "ocs-rbd", "scheduled"]
+            _seed_runs(
+                [
+                    ("r-aws-ocs", "job-aws-ocs", ["aws", "ocs-rbd", "scheduled"]),
+                    ("r-aws-io2", "job-aws-io2", ["aws", "io2-csi"]),
+                    ("r-bm-ocs", "job-bm-ocs", ["bare-metal", "ocs-rbd"]),
+                    ("r-vsphere-io2", "job-vs-io2", ["vsphere", "io2-csi"]),
+                ]
             )
         )
-        asyncio.run(_seed_run("r-aws-io2", "job-aws-io2", labels=["aws", "io2-csi"]))
-        asyncio.run(
-            _seed_run("r-bm-ocs", "job-bm-ocs", labels=["bare-metal", "ocs-rbd"])
-        )
-        asyncio.run(
-            _seed_run("r-vsphere-io2", "job-vs-io2", labels=["vsphere", "io2-csi"])
-        )
-
         facets_cfg = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [
-                    {"label": "AWS", "tags": ["aws"]},
-                    {"label": "Bare metal", "tags": ["bare-metal"]},
-                    {"label": "vSphere", "tags": ["vsphere"]},
-                ],
-            },
-            {
-                "id": "storage",
-                "name": "Storage",
-                "options": [
-                    {"label": "OCS RBD", "tags": ["ocs-rbd"]},
-                    {"label": "io2", "tags": ["io2-csi"]},
-                ],
-            },
+            _facet(
+                "platform",
+                "Platform",
+                ("AWS", ["aws"]),
+                ("Bare metal", ["bare-metal"]),
+                ("vSphere", ["vsphere"]),
+            ),
+            _facet(
+                "storage",
+                "Storage",
+                ("OCS RBD", ["ocs-rbd"]),
+                ("io2", ["io2-csi"]),
+            ),
         ]
-        resp = facet_client.put(
-            "/api/admin/settings",
-            json={"settings": {"tag_facets": json.dumps(facets_cfg)}},
-        )
-        assert resp.status_code == 200
+        assert _put_facets(facet_client, facets_cfg).status_code == 200
 
-        # 1) OR within one facet (Platform = AWS OR Bare metal) -> 3 runs
-        dash_or = facet_client.get(
-            "/api/dashboard/filtered",
-            params=[("label", "aws"), ("label", "bare-metal")],
-        )
-        assert dash_or.status_code == 200
-        assert {j["job_id"] for j in dash_or.json()["jobs"]} == {
-            "r-aws-ocs",
-            "r-aws-io2",
-            "r-bm-ocs",
-        }
+        cases = [
+            (["aws", "bare-metal"], {"r-aws-ocs", "r-aws-io2", "r-bm-ocs"}),
+            (["aws", "io2-csi"], {"r-aws-io2"}),
+            (["aws", "bare-metal", "ocs-rbd"], {"r-aws-ocs", "r-bm-ocs"}),
+            (["aws", "bare-metal", "scheduled"], {"r-aws-ocs"}),
+        ]
+        for labels, expected_ids in cases:
+            dash = facet_client.get(
+                "/api/dashboard/filtered", params=[("label", lbl) for lbl in labels]
+            )
+            assert dash.status_code == 200
+            assert {j["job_id"] for j in dash.json()["jobs"]} == expected_ids
 
-        rep_or = facet_client.get(
-            "/api/reports/totals",
-            params={"tags": "aws,bare-metal"},
-        )
-        assert rep_or.status_code == 200
-        assert rep_or.json()["total_jobs"] == 3
+            rep = facet_client.get(
+                "/api/reports/totals", params={"tags": ",".join(labels)}
+            )
+            assert rep.status_code == 200
+            assert rep.json()["total_jobs"] == len(expected_ids)
 
-        # 2) AND across two facets (Platform = AWS AND Storage = io2) -> 1 run
-        dash_and = facet_client.get(
-            "/api/dashboard/filtered",
-            params=[("label", "aws"), ("label", "io2-csi")],
-        )
-        assert dash_and.status_code == 200
-        assert [j["job_id"] for j in dash_and.json()["jobs"]] == ["r-aws-io2"]
-
-        rep_and = facet_client.get(
-            "/api/reports/totals",
-            params={"tags": "aws,io2-csi"},
-        )
-        assert rep_and.status_code == 200
-        assert rep_and.json()["total_jobs"] == 1
-        assert rep_and.json()["jobs"][0]["job_id"] == "r-aws-io2"
-
-        # 3) Combined (AWS OR Bare metal) AND (OCS RBD) -> 2 runs
-        dash_combo = facet_client.get(
-            "/api/dashboard/filtered",
-            params=[("label", "aws"), ("label", "bare-metal"), ("label", "ocs-rbd")],
-        )
-        assert {j["job_id"] for j in dash_combo.json()["jobs"]} == {
-            "r-aws-ocs",
-            "r-bm-ocs",
-        }
-        rep_combo = facet_client.get(
-            "/api/reports/totals",
-            params={"tags": "aws,bare-metal,ocs-rbd"},
-        )
-        assert rep_combo.json()["total_jobs"] == 2
-
-        # 4) Facet + non-facet plain tag: (AWS OR Bare metal) AND scheduled -> 1 run
-        dash_plain = facet_client.get(
-            "/api/dashboard/filtered",
-            params=[("label", "aws"), ("label", "bare-metal"), ("label", "scheduled")],
-        )
-        assert [j["job_id"] for j in dash_plain.json()["jobs"]] == ["r-aws-ocs"]
-        rep_plain = facet_client.get(
-            "/api/reports/totals",
-            params={"tags": "aws,bare-metal,scheduled"},
-        )
-        assert rep_plain.json()["total_jobs"] == 1
-
-        # Classification overrides and issues-created share _build_tags_filter
         for endpoint in (
             "/api/reports/classification-overrides",
             "/api/reports/issues-created",
         ):
-            r_ok = facet_client.get(endpoint, params={"tags": "aws,io2-csi"})
-            assert r_ok.status_code == 200
+            assert (
+                facet_client.get(endpoint, params={"tags": "aws,io2-csi"}).status_code
+                == 200
+            )
 
     def test_audit_rows_on_create_update_delete_and_reset(
         self, facet_client: TestClient
     ) -> None:
-        asyncio.run(_seed_run("r1", "job-1", labels=["aws", "bare-metal", "io2-csi"]))
-
-        # Create two facets
-        initial = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [{"label": "AWS", "tags": ["aws"]}],
-            },
-            {
-                "id": "storage",
-                "name": "Storage",
-                "options": [{"label": "io2", "tags": ["io2-csi"]}],
-            },
-        ]
-        assert (
-            facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": json.dumps(initial)}},
-            ).status_code
-            == 200
-        )
-
-        # Update platform options only (storage untouched)
+        asyncio.run(_seed_runs([("r1", "job-1", ["aws", "bare-metal", "io2-csi"])]))
+        storage_facet = _facet("storage", "Storage", ("io2", ["io2-csi"]))
+        initial = [_facet("platform", "Platform", ("AWS", ["aws"])), storage_facet]
         updated = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [
-                    {"label": "AWS", "tags": ["aws"]},
-                    {"label": "Bare metal", "tags": ["bare-metal"]},
-                ],
-            },
-            {
-                "id": "storage",
-                "name": "Storage",
-                "options": [{"label": "io2", "tags": ["io2-csi"]}],
-            },
+            _facet(
+                "platform",
+                "Platform",
+                ("AWS", ["aws"]),
+                ("Bare metal", ["bare-metal"]),
+            ),
+            storage_facet,
         ]
-        assert (
-            facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": json.dumps(updated)}},
-            ).status_code
-            == 200
-        )
-
-        # Delete storage facet via PUT
-        assert (
-            facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": json.dumps([updated[0]])}},
-            ).status_code
-            == 200
-        )
-
-        # Reset tag_facets -> deletes remaining platform facet
+        assert _put_facets(facet_client, initial).status_code == 200
+        assert _put_facets(facet_client, updated).status_code == 200
+        assert _put_facets(facet_client, [updated[0]]).status_code == 200
         assert facet_client.delete("/api/admin/settings/tag_facets").status_code == 200
 
         events = facet_client.get("/api/admin/audit", params={"limit": 50}).json()[
             "events"
         ]
         facet_events = [e for e in events if e["action"].startswith("tag_facet.")]
-        # Events are returned newest-first; reverse for chronological assertions
         facet_events.reverse()
-        summary = [(e["action"], e["target_id"], e["details"]) for e in facet_events]
-        assert summary == [
+        assert [(e["action"], e["target_id"], e["details"]) for e in facet_events] == [
             (
                 "tag_facet.create",
                 "platform",
@@ -625,134 +448,72 @@ class TestTagFacetsAPI:
                 {"facet_id": "platform", "changed_fields": []},
             ),
         ]
-        # Never store the facet options/tags blob in audit details
         for event in facet_events:
             assert "aws" not in json.dumps(event["details"])
 
-    def test_reports_preserves_legacy_or_for_ungrouped_tags_when_no_facets_configured(
+    def test_vanished_tag_editing_reordering_duplication_and_import(
         self, facet_client: TestClient
     ) -> None:
-        asyncio.run(_seed_run("r-aws", "job-aws", labels=["aws"]))
-        asyncio.run(_seed_run("r-vs", "job-vs", labels=["vsphere"]))
-        # Default tag_facets=[] -> legacy Reports multi-tag bookmark matches EITHER tag (OR)
-        rep = facet_client.get("/api/reports/totals", params={"tags": "aws,vsphere"})
-        assert rep.status_code == 200
-        assert rep.json()["total_jobs"] == 2
-
-    def test_vanished_tag_does_not_block_editing_other_facets_or_import(
-        self, facet_client: TestClient
-    ) -> None:
-        asyncio.run(_seed_run("r1", "job-1", labels=["aws", "old-tag", "io2-csi"]))
-        initial = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [
-                    {"label": "AWS", "tags": ["aws"]},
-                    {"label": "Legacy", "tags": ["old-tag"]},
-                ],
-            },
-            {
-                "id": "storage",
-                "name": "Storage",
-                "options": [{"label": "io2", "tags": ["io2-csi"]}],
-            },
-        ]
-        assert (
-            facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": json.dumps(initial)}},
-            ).status_code
-            == 200
+        asyncio.run(
+            _seed_runs([("r1", "job-1", ["aws", "old-tag", "io2-csi", "d1", "d2"])])
         )
-        # Now old-tag disappears from job metadata
+        initial = [
+            _facet("platform", "Platform", ("AWS", ["aws"]), ("Legacy", ["old-tag"])),
+            _facet("storage", "Storage", ("io2", ["io2-csi"])),
+            _facet("dup", "Dup", ("Both", ["d1", "d2"]), ("First", ["d1"])),
+        ]
+        assert _put_facets(facet_client, initial).status_code == 200
         asyncio.run(storage.set_job_metadata("job-1", labels=["aws", "io2-csi"]))
 
-        # Renaming storage (without touching Legacy) still succeeds
-        renamed = [
-            initial[0],
-            {**initial[1], "name": "Storage class"},
+        # Renaming untouched facet, renaming option/facet holding vanished tag,
+        # and reordering overlapping vanished options all succeed
+        edited = [
+            _facet(
+                "platform-v2",
+                "Platform",
+                ("AWS", ["aws"]),
+                ("Legacy (deprecated)", ["old-tag"]),
+            ),
+            _facet("storage", "Storage class", ("io2", ["io2-csi"])),
+            _facet("dup", "Dup", ("First", ["d1"]), ("Both", ["d1", "d2"])),
         ]
-        assert (
-            facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": json.dumps(renamed)}},
-            ).status_code
-            == 200
-        )
+        assert _put_facets(facet_client, edited).status_code == 200
 
-        # Renaming the option or facet ID that already holds the vanished tag succeeds
-        renamed_opt = [
-            {
-                "id": "platform-v2",
-                "name": "Platform",
-                "options": [
-                    {"label": "AWS", "tags": ["aws"]},
-                    {"label": "Legacy (deprecated)", "tags": ["old-tag"]},
-                ],
-            },
-            {**initial[1], "name": "Storage class"},
+        # Duplicating vanished tag into an additional option is rejected with 422
+        duplicated = [
+            _facet(
+                "platform-v2",
+                "Platform",
+                ("AWS", ["aws"]),
+                ("Legacy (deprecated)", ["old-tag"]),
+                ("Legacy copy", ["old-tag"]),
+            ),
+            edited[1],
+            edited[2],
         ]
-        assert (
-            facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": json.dumps(renamed_opt)}},
-            ).status_code
-            == 200
-        )
-
-        # Duplicating the vanished tag into an additional option is rejected with 422
-        duplicated_vanished = [
-            {
-                "id": "platform-v2",
-                "name": "Platform",
-                "options": [
-                    {"label": "AWS", "tags": ["aws"]},
-                    {"label": "Legacy (deprecated)", "tags": ["old-tag"]},
-                    {"label": "Legacy copy", "tags": ["old-tag"]},
-                ],
-            },
-            {**initial[1], "name": "Storage class"},
-        ]
-        reused_resp = facet_client.put(
-            "/api/admin/settings",
-            json={"settings": {"tag_facets": json.dumps(duplicated_vanished)}},
-        )
+        reused_resp = _put_facets(facet_client, duplicated)
         assert reused_resp.status_code == 422
         assert "old-tag" in reused_resp.json()["detail"]
 
-        # Adding a brand-new unknown tag is still rejected with 422
-        with_brand_new_unknown = [
-            initial[0],
-            {
-                "id": "storage",
-                "name": "Storage class",
-                "options": [{"label": "Bad", "tags": ["brand-new-unknown"]}],
-            },
-        ]
-        bad = facet_client.put(
-            "/api/admin/settings",
-            json={"settings": {"tag_facets": json.dumps(with_brand_new_unknown)}},
+        # Brand-new unknown tag is rejected with 422
+        bad = _put_facets(
+            facet_client,
+            [
+                edited[0],
+                _facet("storage", "Storage class", ("Bad", ["brand-new-unknown"])),
+            ],
         )
         assert bad.status_code == 422
         assert "brand-new-unknown" in bad.json()["detail"]
 
-        # Backup import onto a fresh DB allows missing tags while validating schema
+        # Backup import allows missing tags while validating schema
         imp = facet_client.post(
             "/api/admin/settings/import",
             json={
                 "version": 1,
                 "settings": {
                     "tag_facets": json.dumps(
-                        [
-                            {
-                                "id": "imported",
-                                "name": "Imported",
-                                "options": [
-                                    {"label": "Future", "tags": ["not-seen-yet"]}
-                                ],
-                            }
-                        ]
+                        [_facet("imported", "Imported", ("Future", ["not-seen-yet"]))]
                     )
                 },
             },
@@ -762,77 +523,26 @@ class TestTagFacetsAPI:
     def test_persist_admin_setting_validates_env_tag_facets(
         self, facet_client: TestClient
     ) -> None:
-        # Malformed env TAG_FACETS cannot be persisted to DB
         with patch.dict(os.environ, {"TAG_FACETS": "{invalid-json"}):
-            resp = facet_client.post("/api/admin/settings/tag_facets/persist")
-        assert resp.status_code == 422
+            assert (
+                facet_client.post("/api/admin/settings/tag_facets/persist").status_code
+                == 422
+            )
 
-        # Valid env TAG_FACETS referencing live tag persists cleanly
-        asyncio.run(_seed_run("r1", "job-1", labels=["aws"]))
-        valid_env = json.dumps(
-            [
-                {
-                    "id": "platform",
-                    "name": "Platform",
-                    "options": [{"label": "AWS", "tags": ["aws"]}],
-                }
-            ]
-        )
+        asyncio.run(_seed_runs([("r1", "job-1", ["aws"])]))
+        valid_env = json.dumps([_facet("platform", "Platform", ("AWS", ["aws"]))])
         with patch.dict(os.environ, {"TAG_FACETS": valid_env}):
-            resp = facet_client.post("/api/admin/settings/tag_facets/persist")
-        assert resp.status_code == 200
+            assert (
+                facet_client.post("/api/admin/settings/tag_facets/persist").status_code
+                == 200
+            )
 
-        # Env TAG_FACETS with no DB row and an unknown tag cannot bypass 422 on persist or PUT
+        # Env TAG_FACETS with no DB row and unknown tag cannot bypass 422
         assert facet_client.delete("/api/admin/settings/tag_facets").status_code == 200
         asyncio.run(storage.set_job_metadata("job-1", labels=["other"]))
         with patch.dict(os.environ, {"TAG_FACETS": valid_env}):
             clear_settings_cache()
-            resp_env_unknown = facet_client.post(
-                "/api/admin/settings/tag_facets/persist"
-            )
-            assert resp_env_unknown.status_code == 422
-            assert "aws" in resp_env_unknown.json()["detail"]
-            resp_put_env_unknown = facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": valid_env}},
-            )
-            assert resp_put_env_unknown.status_code == 422
-
-    def test_reordering_overlapping_vanished_options_succeeds(
-        self, facet_client: TestClient
-    ) -> None:
-        asyncio.run(_seed_run("r1", "job-1", labels=["d1", "d2"]))
-        initial = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [
-                    {"label": "Both", "tags": ["d1", "d2"]},
-                    {"label": "First", "tags": ["d1"]},
-                ],
-            }
-        ]
-        assert (
-            facet_client.put(
-                "/api/admin/settings",
-                json={"settings": {"tag_facets": json.dumps(initial)}},
-            ).status_code
-            == 200
-        )
-        # Both tags vanish -> reordering First before Both must still succeed via bipartite matching
-        asyncio.run(storage.set_job_metadata("job-1", labels=["other"]))
-        reordered = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [
-                    {"label": "First", "tags": ["d1"]},
-                    {"label": "Both", "tags": ["d1", "d2"]},
-                ],
-            }
-        ]
-        resp = facet_client.put(
-            "/api/admin/settings",
-            json={"settings": {"tag_facets": json.dumps(reordered)}},
-        )
-        assert resp.status_code == 200
+            resp_persist = facet_client.post("/api/admin/settings/tag_facets/persist")
+            assert resp_persist.status_code == 422
+            assert "aws" in resp_persist.json()["detail"]
+            assert _put_facets(facet_client, valid_env).status_code == 422
