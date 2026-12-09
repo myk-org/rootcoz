@@ -12,7 +12,7 @@ import { Section } from '@/components/shared/Section'
 import { Toggle } from '@/components/shared/Toggle'
 import { FieldLabel } from '@/components/shared/FieldLabel'
 import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
-import { isAnalysisFormAiUnavailable, normalizeProvider, useAiSelection, useProviderCatalog } from '@/lib/providerCatalog'
+import { isAnalysisFormAiUnavailable, isModelReasoningSupported, normalizeProvider, useAiSelection, useProviderCatalog } from '@/lib/providerCatalog'
 import { CredentialAccessNotice } from '@/components/shared/CredentialAccessNotice'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
@@ -367,12 +367,16 @@ export function NewAnalysisPage() {
     setSubmitting(true)
     setError('')
     try {
+      const effectiveThinkingLevel =
+        isModelReasoningSupported(providers, aiProvider, aiModel) === false
+          ? (aiThinkingLevel ? 'off' : '')
+          : aiThinkingLevel
       const commonFields: Record<string, unknown> = {
         // Always include user-entered fields. With no selection both keys are omitted on
         // purpose: the server then resolves its own stored default (`_resolve_ai_config_allow_defer`).
         ...(aiProvider && { ai_provider: aiProvider }),
         ...(aiModel && { ai_model: aiModel }),
-        ...(aiThinkingLevel && { ai_thinking_level: aiThinkingLevel }),
+        ...(effectiveThinkingLevel && { ai_thinking_level: effectiveThinkingLevel }),
         ...(aiCallTimeout !== undefined && { ai_call_timeout: aiCallTimeout }),
         ...(rawPrompt && { raw_prompt: rawPrompt }),
         ...(jiraUserToggled && { enable_jira: enableJira }),

@@ -106,6 +106,7 @@ def test_support_chat_settings_defaults_hidden_and_normalized(
         "enable_support_chat",
         "support_chat_provider",
         "support_chat_model",
+        "support_chat_thinking_level",
         "support_chat_allow_writes",
     ):
         assert key not in body
@@ -132,6 +133,7 @@ def test_support_chat_blocked_settings_completeness() -> None:
         "support_chat_allow_writes",
         "support_chat_provider",
         "support_chat_model",
+        "support_chat_thinking_level",
         "additional_repos",
     } <= blocked
     for key in (
@@ -185,6 +187,7 @@ def test_disabled_and_unconfigured_support_chat_refusals(
         "configured": False,
         "provider": "",
         "model": "",
+        "thinking_level": "off",
         "allow_writes": False,
     }
 

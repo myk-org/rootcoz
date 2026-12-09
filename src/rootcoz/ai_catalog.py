@@ -179,31 +179,42 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
     except sqlite3.Error, OSError:
         ai_client.logger.warning("Unable to load key-scoped server provider models")
 
+    friendly_catalog = ai_client.build_friendly_catalog(catalog)
+    live_reasoning: dict[tuple[str, str], bool] = {
+        (prov.lower(), entry["id"]): entry["reasoning"]
+        for prov, entries in friendly_catalog.items()
+        for entry in entries
+        if isinstance(entry.get("reasoning"), bool)
+    }
+
     def _key_scoped_entries(
         provider: str, scoped_rows: dict[str, dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        entries = [
-            {
-                "id": model,
-                "name": row.get("name") or model,
-                "provider": provider,
-                "source": "api",
-                "capabilities": row.get("capabilities") or {},
-                **(
-                    {"reasoning": row["reasoning"]}
-                    if isinstance(row.get("reasoning"), bool)
-                    else {}
-                ),
-            }
-            for model, row in sorted(scoped_rows.items())
-            if model and ai_client._listing_entry_usable(row)
-        ]
+        entries = []
+        for model, row in sorted(scoped_rows.items()):
+            if not (model and ai_client._listing_entry_usable(row)):
+                continue
+            reasoning = (
+                row["reasoning"]
+                if isinstance(row.get("reasoning"), bool)
+                else live_reasoning.get((provider.lower(), model))
+            )
+            entries.append(
+                {
+                    "id": model,
+                    "name": row.get("name") or model,
+                    "provider": provider,
+                    "source": "api",
+                    "capabilities": row.get("capabilities") or {},
+                    **({"reasoning": reasoning} if isinstance(reasoning, bool) else {}),
+                }
+            )
         for entry in entries:
             ai_client._mark_session_support(provider, entry, declared_session_models)
         return entries
 
     seen_catalog_providers: set[str] = set()
-    for provider, entries in ai_client.build_friendly_catalog(catalog).items():
+    for provider, entries in friendly_catalog.items():
         seen_catalog_providers.add(provider.lower())
         if active is not None and not ai_client.is_server_provider_active(provider):
             continue

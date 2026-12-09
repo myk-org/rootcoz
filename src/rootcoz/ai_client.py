@@ -30,6 +30,7 @@ from pi_sidecar_client import (
     AITokenUsage,
     SidecarClient,
     _iter_sse_events,
+    _map_provider_model,
     _redact_api_key,
     _validate_api_key,
     get_sidecar_client,
@@ -89,14 +90,55 @@ _selected_key_generation: ContextVar[tuple[str, str, str, int] | None] = Context
 
 
 DEFAULT_THINKING_LEVEL: str = "off"
+_MAX_SESSION_THINKING_ENTRIES = 1024
+_session_thinking_levels: OrderedDict[str, str] = OrderedDict()
+_session_thinking_lock = threading.Lock()
+
+
+def _remember_session_thinking_level(session_id: str, level: str) -> None:
+    """Record the effective thinking level applied by pi-sidecar for *session_id*."""
+    if not session_id:
+        return
+    with _session_thinking_lock:
+        _session_thinking_levels[session_id] = level
+        _session_thinking_levels.move_to_end(session_id)
+        while len(_session_thinking_levels) > _MAX_SESSION_THINKING_ENTRIES:
+            _session_thinking_levels.popitem(last=False)
+
+
+def get_session_thinking_level(session_id: str | None) -> str | None:
+    """Return the effective thinking level reported by pi-sidecar for *session_id*."""
+    if not session_id:
+        return None
+    with _session_thinking_lock:
+        return _session_thinking_levels.get(session_id)
+
+
+def _catalog_model_reasoning(provider: str, model: str) -> bool | None:
+    """Return the cached sidecar catalog's ``reasoning`` flag for *(provider, model)*."""
+    if not _model_catalog_cache or not provider or not model:
+        return None
+    norm_provider = normalize_provider(provider)
+    for entry in _model_catalog_cache:
+        entry_provider = entry.get("provider")
+        if (
+            isinstance(entry_provider, str)
+            and normalize_provider(entry_provider) == norm_provider
+            and entry.get("id") == model
+            and isinstance(entry.get("reasoning"), bool)
+        ):
+            return entry["reasoning"]
+    return None
 
 
 def validate_optional_thinking_level(value: object) -> str | None:
-    """Validate an optional thinking level (None/blank -> None, invalid -> TypeError/ValueError)."""
+    """Validate an optional thinking level (None/blank -> None, invalid -> ValueError)."""
     if value is None:
         return None
     if not isinstance(value, str):
-        raise TypeError(
+        # Pydantic v2 only turns ValueError (never TypeError) in BeforeValidator
+        # into ValidationError / HTTP 422.
+        raise ValueError(  # noqa: TRY004
             f"Invalid thinking_level: must be one of {', '.join(THINKING_LEVELS)}"
         )
     cleaned = value.strip().lower()
@@ -123,6 +165,39 @@ def clamp_thinking_level(requested: str, ceiling: str) -> str:
     return req
 
 
+async def free_model_thinking_ceiling(
+    username: str,
+    credential_source: str,
+) -> str | None:
+    """Return ``free_models_max_thinking_level`` when the caller lacks a full server grant.
+
+    Returns ``None`` for user-keyed calls and for callers holding full
+    ``can_use_server_providers`` (including bootstrap/role admins). Fails closed
+    when *username* is empty or the grant lookup fails so server-key calls can
+    never silently bypass the free-model ceiling.
+    """
+    if credential_source != "server":
+        return None
+    from rootcoz.config import get_settings
+    from rootcoz.storage import can_user_use_server_providers
+
+    has_full_server_grant = False
+    if username:
+        try:
+            has_full_server_grant = await can_user_use_server_providers(username)
+        except sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError:
+            has_full_server_grant = False
+    if has_full_server_grant:
+        return None
+    return normalize_thinking_level(
+        getattr(
+            get_settings(),
+            "free_models_max_thinking_level",
+            DEFAULT_THINKING_LEVEL,
+        )
+    )
+
+
 async def effective_thinking_level_for_call(
     username: str,
     provider: str,
@@ -138,22 +213,11 @@ async def effective_thinking_level_for_call(
     cannot burn unbounded server reasoning tokens.
     """
     requested = normalize_thinking_level(requested_level)
-    if (
-        credential_source != "server"
-        or not username
-        or requested == DEFAULT_THINKING_LEVEL
-    ):
+    if requested == DEFAULT_THINKING_LEVEL:
         return requested
-    from rootcoz.config import get_settings
-    from rootcoz.storage import can_user_use_server_providers
-
-    try:
-        has_full_server_grant = await can_user_use_server_providers(username)
-    except sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError:
-        has_full_server_grant = False
-    if has_full_server_grant:
+    ceiling = await free_model_thinking_ceiling(username, credential_source)
+    if ceiling is None:
         return requested
-    ceiling = normalize_thinking_level(get_settings().free_models_max_thinking_level)
     clamped = clamp_thinking_level(requested, ceiling)
     if clamped != requested:
         logger.info(
@@ -2217,12 +2281,17 @@ async def _create_sidecar_session_raw(
     tools: Any = None,
     extra_allowed_dirs: Sequence[Path] | None = None,
     thinking_level: str | None = None,
+    max_thinking_level: str | None = None,
 ) -> str:
     """Create one sidecar session; a keyed one never goes through the library.
 
     ``pi_sidecar_client.SidecarClient.create_session`` logs raw (and base64-keyed)
     error bodies on an HTTP failure, so every keyed session — user or server —
     POSTs ``/sessions`` itself and maps refusals in ``_create_with_refusal_mapping``.
+    Real ``SidecarClient`` instances also POST ``/sessions`` directly for unkeyed
+    sessions so the sidecar's effective clamped ``thinking_level`` is captured
+    and checked against ``max_thinking_level`` (preventing always-on reasoning
+    models from exceeding ``free_models_max_thinking_level``).
     """
     from rootcoz.engine.workspace_guard import (
         install_workspace_path_guard,
@@ -2252,20 +2321,68 @@ async def _create_sidecar_session_raw(
     ):
         if value is not None:
             session_body[field] = value
+
+    async def _finalize_created(sid: str, reported_level: object) -> str:
+        if isinstance(reported_level, str) and reported_level in THINKING_LEVELS:
+            applied = reported_level
+        elif _catalog_model_reasoning(provider, model) is False:
+            applied = DEFAULT_THINKING_LEVEL
+        else:
+            applied = effective_thinking_level
+        if max_thinking_level is not None:
+            cap = normalize_thinking_level(max_thinking_level)
+            if THINKING_LEVELS.index(applied) > THINKING_LEVELS.index(cap):
+                try:
+                    await delete_ai_session(client, sid)
+                except httpx.HTTPError, OSError, RuntimeError, ValueError:
+                    logger.warning("Unable to clean up over-cap AI session %s", sid)
+                raise SessionCreationRefused(
+                    f"{SESSION_REFUSAL_MARKER} model {provider}/{model} requires "
+                    f"minimum thinking_level '{applied}', which exceeds "
+                    f"free_models_max_thinking_level '{cap}'"
+                )
+        _remember_session_thinking_level(sid, applied)
+        return sid
+
     if api_key is None:
-        return await _create_with_refusal_mapping(
+        if type(client) is SidecarClient:
+            sidecar_provider, sidecar_model = _map_provider_model(provider, model, None)
+            http_body = {
+                **session_body,
+                "provider": sidecar_provider,
+                "model": sidecar_model,
+            }
+            reported_unkeyed: list[object] = []
+
+            async def create_unkeyed() -> str:
+                response = await client._client.post("/sessions", json=http_body)
+                response.raise_for_status()
+                payload = response.json()
+                reported_unkeyed.append(payload.get("thinking_level"))
+                return str(payload["session_id"])
+
+            sid = await _create_with_refusal_mapping(create_unkeyed, provider, model)
+            return await _finalize_created(
+                sid, reported_unkeyed[0] if reported_unkeyed else None
+            )
+        sid = await _create_with_refusal_mapping(
             lambda: client.create_session(**session_body), provider, model
         )
+        return await _finalize_created(sid, None)
     if error := _validate_api_key(api_key):
         raise ValueError(error)
     session_body["api_key"] = api_key
+    reported_keyed: list[object] = []
 
     async def create() -> str:
         response = await client._client.post("/sessions", json=session_body)
         response.raise_for_status()
-        return response.json()["session_id"]
+        payload = response.json()
+        reported_keyed.append(payload.get("thinking_level"))
+        return str(payload["session_id"])
 
-    return await _create_with_refusal_mapping(create, provider, model)
+    sid = await _create_with_refusal_mapping(create, provider, model)
+    return await _finalize_created(sid, reported_keyed[0] if reported_keyed else None)
 
 
 async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
@@ -2295,6 +2412,7 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
         "tools": kwargs.get("tools"),
         "extra_allowed_dirs": kwargs.get("extra_allowed_dirs"),
         "thinking_level": normalize_thinking_level(kwargs.get("thinking_level")),
+        "max_thinking_level": kwargs.get("max_thinking_level"),
     }
     from rootcoz.storage import (
         create_ai_session_with_source,
@@ -2862,6 +2980,7 @@ async def _call_user_session(
             extra_allowed_dirs=kwargs.get("extra_allowed_dirs"),
             api_key=api_key,
             thinking_level=normalize_thinking_level(kwargs.get("thinking_level")),
+            max_thinking_level=kwargs.get("max_thinking_level"),
         )
 
     return await _run_session_prompt(
@@ -2910,6 +3029,7 @@ async def _call_ai(
             tools=kwargs.get("tools"),
             extra_allowed_dirs=kwargs.get("extra_allowed_dirs"),
             thinking_level=normalize_thinking_level(kwargs.get("thinking_level")),
+            max_thinking_level=kwargs.get("max_thinking_level"),
         )
 
     return await _run_session_prompt(
@@ -3126,11 +3246,29 @@ async def call_ai(
                 success=False, text="Aborted by user.", error="Aborted by user."
             )
         kwargs["should_abort"] = should_abort
+    ceiling = await free_model_thinking_ceiling(username, source)
+    if (
+        session_id
+        and ceiling is not None
+        and THINKING_LEVELS.index(requested_thinking) > THINKING_LEVELS.index(ceiling)
+    ):
+        logger.info(
+            "Chat session refused: session thinking_level=%s exceeds lowered cap=%s",
+            requested_thinking,
+            ceiling,
+        )
+        return AIResult(
+            success=False,
+            text="Chat session thinking level exceeds current limit; start a new chat",
+            error="Chat session thinking level exceeds current limit; start a new chat",
+        )
     effective_thinking = await effective_thinking_level_for_call(
         username, provider, model, source, requested_thinking
     )
     if not session_id:
         kwargs["thinking_level"] = effective_thinking
+        if ceiling is not None:
+            kwargs["max_thinking_level"] = ceiling
     result = await _call_with_safe_error(
         sidecar_call,
         *args,
@@ -3175,7 +3313,16 @@ async def call_ai(
                 error="Server provider access requires an administrator grant",
             )
     result.credential_source = source
-    result.thinking_level = effective_thinking
+    applied_sid = getattr(result, "transcript_session_id", None) or getattr(
+        result, "session_id", None
+    )
+    reported_thinking = get_session_thinking_level(applied_sid)
+    if reported_thinking is not None:
+        result.thinking_level = reported_thinking
+    elif _catalog_model_reasoning(provider, model) is False:
+        result.thinking_level = DEFAULT_THINKING_LEVEL
+    else:
+        result.thinking_level = requested_thinking if session_id else effective_thinking
     if not session_id and result.session_id and user_key is None:
         await _remember_session_source(
             result.session_id, provider, account_id, pre_server_gen
@@ -3224,10 +3371,13 @@ async def call_ai_once(
     source_label: Literal["user", "server"] = (
         "user" if user_key is not None else "server"
     )
+    ceiling = await free_model_thinking_ceiling(ai_username.get(), source_label)
     effective_thinking = await effective_thinking_level_for_call(
         ai_username.get(), provider, model, source_label, requested_thinking
     )
     kwargs["thinking_level"] = effective_thinking
+    if ceiling is not None:
+        kwargs["max_thinking_level"] = ceiling
     result = await _call_with_safe_error(
         sidecar_call,
         *args,
@@ -3252,7 +3402,16 @@ async def call_ai_once(
         if await get_server_credential_generation(provider) != pre_server_gen:
             return await _fail_closed_on_rotation(result, get_sidecar_client())
     result.credential_source = source_label
-    result.thinking_level = effective_thinking
+    applied_sid = getattr(result, "transcript_session_id", None) or getattr(
+        result, "session_id", None
+    )
+    reported_thinking = get_session_thinking_level(applied_sid)
+    if reported_thinking is not None:
+        result.thinking_level = reported_thinking
+    elif _catalog_model_reasoning(provider, model) is False:
+        result.thinking_level = DEFAULT_THINKING_LEVEL
+    else:
+        result.thinking_level = effective_thinking
     return result
 
 
@@ -3301,6 +3460,8 @@ __all__ = [
     "clamp_thinking_level",
     "effective_thinking_level_for_call",
     "format_chat_ai_user_error",
+    "free_model_thinking_ceiling",
+    "get_session_thinking_level",
     "list_models",
     "normalize_provider",
     "normalize_thinking_level",

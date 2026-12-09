@@ -5,7 +5,7 @@ import { useLatestRef } from '@/lib/useLatestRef'
 import { Button } from '@/components/ui/button'
 import { AnalysisModelNotice, AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
 import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
-import { formatProviderModelLabel, isAnalysisAiAvailable, useAiSelection, useCatalogProviderLabels } from '@/lib/providerCatalog'
+import { formatProviderModelLabel, isAnalysisAiAvailable, isModelReasoningSupported, useAiSelection, useCatalogProviderLabels } from '@/lib/providerCatalog'
 import { CredentialAccessNotice } from '@/components/shared/CredentialAccessNotice'
 import { useAuth } from '@/lib/auth'
 import { formatDuration, formatTimestamp, parseApiTimestamp, INVALID_DATE_FALLBACK } from '@/lib/utils'
@@ -778,6 +778,10 @@ export function ChatUI({
     const startGeneration = historyGenerationRef.current
     const startSettleMarker = settleMarkerRef.current
     try {
+      const effectiveThinkingLevel =
+        isModelReasoningSupported(providers, aiProvider, aiModel) === false
+          ? 'off'
+          : thinkingLevel
       const result = await api.post<{
         ready: boolean
         session_id?: string
@@ -785,7 +789,9 @@ export function ChatUI({
       }>(`${apiBasePath}/init`, {
         ai_provider: aiProvider,
         ai_model: aiModel,
-        ...(thinkingLevel && thinkingLevel !== 'off' ? { thinking_level: thinkingLevel } : {}),
+        ...(effectiveThinkingLevel && effectiveThinkingLevel !== 'off'
+          ? { thinking_level: effectiveThinkingLevel }
+          : {}),
       })
       if (!mountedRef.current) return
       if (!result.ready || !result.session_id) {
@@ -822,11 +828,12 @@ export function ChatUI({
         onHistoryLoadedRef.current?.(history as unknown as Record<string, unknown>)
         if (history.active_session) {
           sessionVersionRef.current = history.active_session_version
-          // The server decides which source it used; pin the reported one.
+          // The server decides both source and effective (clamped) thinking level;
+          // active_session omits thinking_level when effective level is 'off'.
           setSessionChoice((choice) => choice && {
             ...choice,
             credentialSource: history.active_session!.credential_source,
-            thinkingLevel: history.active_session!.thinking_level || choice.thinkingLevel || 'off',
+            thinkingLevel: history.active_session!.thinking_level || 'off',
           })
         }
         setPrepPhase(history.preparing ?? null)

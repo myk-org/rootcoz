@@ -1612,6 +1612,7 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "enable_support_chat",
         "support_chat_provider",
         "support_chat_model",
+        "support_chat_thinking_level",
         "support_chat_allow_writes",
     },
     "Dashboard": {"metadata_rules_file"},
@@ -1810,7 +1811,7 @@ _JIRA_ALWAYS_VISIBLE = {
 
 
 def test_settings_categories_match_the_agreed_tabs():
-    """Every one of the 145 settings sits in its agreed tab (#585, #622, #749, #752, #757)."""
+    """Every one of the 146 settings sits in its agreed tab (#585, #622, #749, #752, #757)."""
     actual = {
         cat: set(fields)
         for cat, fields in settings_registry.SETTINGS_CATEGORIES.items()
@@ -1828,6 +1829,7 @@ def test_settings_categories_match_the_agreed_tabs():
         "enable_support_chat",
         "support_chat_provider",
         "support_chat_model",
+        "support_chat_thinking_level",
         "support_chat_allow_writes",
     }
     assert settings_registry.SETTINGS_CATEGORIES["Dashboard"] == ["metadata_rules_file"]
@@ -1835,7 +1837,7 @@ def test_settings_categories_match_the_agreed_tabs():
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
     assert set(placed) == set(Settings.model_fields)
-    assert len(placed) == 145
+    assert len(placed) == 146
 
 
 def test_graft_build_settings_are_server_only_repos_settings(client, monkeypatch):
@@ -1926,6 +1928,7 @@ def test_jira_visible_when_is_emitted_only_where_declared(client):
     support_chat_conditional = {
         "support_chat_provider",
         "support_chat_model",
+        "support_chat_thinking_level",
         "support_chat_allow_writes",
     }
     for key, modes in _JIRA_VISIBLE_WHEN.items():

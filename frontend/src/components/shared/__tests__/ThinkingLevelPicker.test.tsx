@@ -131,6 +131,8 @@ describe('ThinkingLevelPicker', () => {
     expect(trigger).toHaveAttribute('aria-disabled', 'true')
     expect(trigger).toHaveTextContent('off')
     expect(screen.getByTestId('non-reasoning-hint')).toHaveTextContent(NON_REASONING_HINT)
+    // Parent form state is also reset to 'off' so non-reasoning models never send 'high'
+    expect(onChange).toHaveBeenCalledWith('off')
   })
 
   it('supports allowInherit option returning empty string when selected', () => {

@@ -889,6 +889,7 @@ export interface SupportChatConfig {
   allow_writes: boolean
   provider: string
   model: string
+  thinking_level?: string
   configured: boolean
 }
 
@@ -917,7 +918,7 @@ export interface SupportChatHistoryPayload {
   total?: number
   proposals: SupportChatProposal[]
   active_session_version: string
-  active_session?: { ai_provider: string; ai_model: string; credential_source: string } | null
+  active_session?: { ai_provider: string; ai_model: string; credential_source: string; thinking_level?: string } | null
   processing: boolean
   config: SupportChatConfig
 }

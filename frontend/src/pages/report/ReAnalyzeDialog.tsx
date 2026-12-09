@@ -18,7 +18,7 @@ import { Toggle } from '@/components/shared/Toggle'
 import { FieldLabel } from '@/components/shared/FieldLabel'
 import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
 import { CredentialAccessNotice } from '@/components/shared/CredentialAccessNotice'
-import { completeAiPairOverride, isAnalysisFormAiUnavailable, normalizeProvider, useProviderCatalog } from '@/lib/providerCatalog'
+import { completeAiPairOverride, isAnalysisFormAiUnavailable, isModelReasoningSupported, normalizeProvider, useProviderCatalog } from '@/lib/providerCatalog'
 import { resolvedPeerConfigs } from '@/lib/peerDebate'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
@@ -82,6 +82,7 @@ function initFormState(p: AnalysisResult['request_params'], result: AnalysisResu
     // it in the form must send an explicit empty pair so the stored one is
     // overridden instead of silently retained.
     hadStoredAiPair: !!(p?.ai_provider || result.ai_provider) && !!(p?.ai_model || result.ai_model),
+    hadStoredThinkingLevel: Boolean((p?.ai_thinking_level as string | undefined) || result.ai_thinking_level),
   }
 }
 
@@ -113,6 +114,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
   const [getArtifacts, setGetArtifacts] = useState<boolean | undefined>(init.getArtifacts)
   const [maxArtifactsSize, setMaxArtifactsSize] = useState<number | undefined>(init.maxArtifactsSize)
   const [hadStoredAiPair, setHadStoredAiPair] = useState(init.hadStoredAiPair)
+  const [hadStoredThinkingLevel, setHadStoredThinkingLevel] = useState(init.hadStoredThinkingLevel)
 
   const { providers, providerStatus } = useProviderCatalog()
 
@@ -140,6 +142,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     setGetArtifacts(s.getArtifacts)
     setMaxArtifactsSize(s.maxArtifactsSize)
     setHadStoredAiPair(s.hadStoredAiPair)
+    setHadStoredThinkingLevel(s.hadStoredThinkingLevel)
     setSubmitting(false)
     setError('')
   }, [open, result.request_params, inPlaceAnalyze])
@@ -163,6 +166,10 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     setSubmitting(true)
     setError('')
     try {
+      const effectiveThinkingLevel =
+        isModelReasoningSupported(providers, aiProvider, aiModel) === false
+          ? 'off'
+          : aiThinkingLevel
       const body: Record<string, unknown> = {
         // A filled pair is sent as an override; a pair the user CLEARED from a
         // job that had one is sent as explicit empty strings so the backend
@@ -174,7 +181,11 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
           : hadStoredAiPair
             ? { ai_provider: '', ai_model: '' }
             : {}),
-        ...(aiThinkingLevel && { ai_thinking_level: aiThinkingLevel }),
+        ...(effectiveThinkingLevel
+          ? { ai_thinking_level: effectiveThinkingLevel }
+          : hadStoredThinkingLevel
+            ? { ai_thinking_level: '' }
+            : {}),
         ...(aiCallTimeout !== undefined && { ai_call_timeout: aiCallTimeout }),
         ...(enableJira !== undefined && { enable_jira: enableJira }),
         ...(jiraUrl && { jira_url: jiraUrl }),
@@ -215,6 +226,8 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     aiModel,
     aiThinkingLevel,
     hadStoredAiPair,
+    hadStoredThinkingLevel,
+    providers,
     aiUnavailable,
     aiCallTimeout,
     rawPrompt,

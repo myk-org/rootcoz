@@ -97,7 +97,13 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   )
 
   const isConfigured = Boolean(liveConfig.configured && liveConfig.provider && liveConfig.model)
-  const modelLabel = isConfigured ? `${liveConfig.provider} / ${liveConfig.model}` : 'Not configured'
+  const thinkingSuffix =
+    liveConfig.thinking_level && liveConfig.thinking_level !== 'off'
+      ? ` · Thinking: ${liveConfig.thinking_level}`
+      : ''
+  const modelLabel = isConfigured
+    ? `${liveConfig.provider} / ${liveConfig.model}${thinkingSuffix}`
+    : 'Not configured'
 
   return (
     <aside

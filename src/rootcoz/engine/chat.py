@@ -1940,8 +1940,15 @@ async def _create_chat_session(
         ai_catalog.validate_pinned_source(
             selection, pinned_source=pinned_credential_source
         )
-        from rootcoz.ai_client import ai_username, session_key
+        from rootcoz.ai_client import (
+            ai_username,
+            free_model_thinking_ceiling,
+            session_key,
+        )
 
+        ceiling = await free_model_thinking_ceiling(
+            ai_username.get(), selection.credential_source
+        )
         effective_thinking = await effective_thinking_level_for_call(
             ai_username.get(),
             sidecar_provider,
@@ -1956,6 +1963,8 @@ async def _create_chat_session(
             "cwd": str(repo_path) if repo_path else None,
             "thinking_level": effective_thinking,
         }
+        if ceiling is not None:
+            create_kwargs["max_thinking_level"] = ceiling
         if custom_tools:
             create_kwargs["custom_tools"] = custom_tools
         if builtin_tools is not None:

@@ -506,6 +506,7 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `ENABLE_SUPPORT_CHAT` | `enable_support_chat` | Server | runtime |
 | `SUPPORT_CHAT_PROVIDER` | `support_chat_provider` | Server | runtime |
 | `SUPPORT_CHAT_MODEL` | `support_chat_model` | Server | runtime |
+| `SUPPORT_CHAT_THINKING_LEVEL` | `support_chat_thinking_level` | Server | runtime |
 | `SUPPORT_CHAT_ALLOW_WRITES` | `support_chat_allow_writes` | Server | runtime |
 | `VAPID_PUBLIC_KEY` | `vapid_public_key` | Web Push | restart |
 | `VAPID_PRIVATE_KEY` | `vapid_private_key` | Web Push | restart (sensitive) |

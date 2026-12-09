@@ -1996,25 +1996,31 @@ export function ServerSettingsPage() {
 
       // ---- Enumerated settings: a picker, not a free-text box (#379) ----
       if (setting.options?.length || setting.options_source) {
-        const primaryNonReasoning =
-          setting.key === 'ai_thinking_level' &&
-          isModelReasoningSupported(
-            aiProviders,
-            settingValue('ai_provider'),
-            settingValue('ai_model'),
-          ) === false
+        const nonReasoningThinking =
+          (setting.key === 'ai_thinking_level' &&
+            isModelReasoningSupported(
+              aiProviders,
+              settingValue('ai_provider'),
+              settingValue('ai_model'),
+            ) === false) ||
+          (setting.key === 'support_chat_thinking_level' &&
+            isModelReasoningSupported(
+              aiProviders,
+              settingValue('support_chat_provider'),
+              settingValue('support_chat_model'),
+            ) === false)
         return (
           <EnumSettingRow
             key={setting.key}
-            setting={primaryNonReasoning ? { ...setting, value: 'off' } : setting}
+            setting={nonReasoningThinking ? { ...setting, value: 'off' } : setting}
             saveToDbNode={saveToDbNode(setting)}
             dynamic={
               setting.options_source
                 ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
                 : undefined
             }
-            disabled={primaryNonReasoning}
-            hint={primaryNonReasoning ? NON_REASONING_HINT : undefined}
+            disabled={nonReasoningThinking}
+            hint={nonReasoningThinking ? NON_REASONING_HINT : undefined}
             saving={state.saving}
             resetting={state.resettingKey === setting.key}
             historyKey={state.historyKey}

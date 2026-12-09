@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from rootcoz import (
+    ai_catalog,
     ai_client,
     bug_creation,
     feedback,
@@ -76,8 +77,17 @@ def test_normalize_and_validate_thinking_level() -> None:
 
     with pytest.raises(ValueError, match="Invalid thinking_level"):
         ai_client.normalize_thinking_level("turbo")
-    with pytest.raises(TypeError, match="Invalid thinking_level"):
+    with pytest.raises(ValueError, match="Invalid thinking_level"):
         ai_client.validate_optional_thinking_level(42)
+    # Non-string values convert to Pydantic ValidationError (HTTP 422), never 500
+    with pytest.raises(ValidationError):
+        BaseAnalysisRequest.model_validate({"ai_thinking_level": 123})
+    with pytest.raises(ValidationError):
+        ChatInitRequest.model_validate(
+            {"ai_provider": "openai", "ai_model": "gpt-5", "thinking_level": True}
+        )
+    with pytest.raises(ValidationError):
+        RootcozRepoSettings.model_validate({"ai_thinking_level": ["high"]})
 
 
 def test_clamp_thinking_level() -> None:
@@ -653,3 +663,149 @@ def test_cli_config_client_and_flags_for_thinking_level() -> None:
     )
     assert res.exit_code == 1
     assert "Invalid thinking_level" in res.output
+
+
+# ---------------------------------------------------------------------------
+# 7. Qodo round-1 regression guards & support_chat_thinking_level
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_upward_sidecar_clamp_exceeding_free_cap_is_refused_and_deleted() -> None:
+    """An always-on reasoning model clamping off->low must not bypass free cap."""
+    resp = MagicMock()
+    resp.raise_for_status = MagicMock()
+    resp.json = MagicMock(
+        return_value={"session_id": "sess-overcap", "thinking_level": "low"}
+    )
+    client = MagicMock()
+    client._client = MagicMock()
+    client._client.post = AsyncMock(return_value=resp)
+    client.delete_session = AsyncMock()
+
+    with pytest.raises(
+        ai_client.SessionCreationRefused, match="exceeds free_models_max_thinking_level"
+    ):
+        await ai_client._create_sidecar_session_raw(
+            client,
+            provider="openai",
+            model="o3",
+            system_prompt="hi",
+            tools=[],
+            api_key="dummy-credential-value",  # pragma: allowlist secret
+            thinking_level="off",
+            max_thinking_level="off",
+        )
+    client.delete_session.assert_awaited_once_with("sess-overcap")
+
+
+@pytest.mark.asyncio
+async def test_free_model_cap_fails_closed_without_username(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "anon_cap.db"
+    monkeypatch.setattr(storage, "DB_PATH", db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    clear_settings_cache()
+    clear_db_settings_cache()
+    await storage.init_db()
+    assert (
+        await ai_client.effective_thinking_level_for_call(
+            "", "openai", "o3", "server", "high"
+        )
+        == "off"
+    )
+    clear_settings_cache()
+
+
+@pytest.mark.asyncio
+async def test_key_scoped_catalog_falls_back_to_live_reasoning_when_stored_null(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "upgrade_reasoning.db"
+    monkeypatch.setattr(storage, "DB_PATH", db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    clear_settings_cache()
+    await storage.init_db()
+    # Simulate pre-upgrade row with reasoning=NULL
+    await storage.set_server_provider_key_models(
+        "openai", [{"id": "gpt-4o", "name": "GPT-4o"}]
+    )
+    live = [
+        {"provider": "openai", "id": "gpt-4o", "name": "GPT-4o", "reasoning": False}
+    ]
+    with patch.object(
+        ai_client, "_get_model_catalog", new=AsyncMock(return_value=live)
+    ):
+        scoped = await ai_catalog.load_scoped_catalog("")
+    assert scoped.providers["openai"][0]["reasoning"] is False
+
+
+@pytest.mark.asyncio
+async def test_lowered_free_cap_retires_open_chat_session_and_reinit_without_flag_reuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "chat_cap.db"
+    monkeypatch.setattr(storage, "DB_PATH", db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_FREE_MODELS", "true")
+    monkeypatch.setenv("FREE_MODELS_MAX_THINKING_LEVEL", "high")
+    clear_settings_cache()
+    clear_db_settings_cache()
+    await storage.init_db()
+    await storage.create_user("freeuser", role="reviewer")
+    await storage.set_free_ai_models([("openai", "o3")], "admin")
+    await storage.add_chat_message(
+        job_id="job-cap",
+        role="assistant",
+        content="",
+        username="freeuser",
+        ai_provider="openai",
+        ai_model="o3",
+        session_id="sess-high",
+        status="completed",
+        thinking_level="high",
+    )
+    await storage.save_ai_session_source("sess-high", "freeuser", "openai", "server")
+
+    runtime = main._chat_runtime
+    # Re-init omitting thinking_level (None) reuses existing high session (no 409)
+    await runtime._check_chat_thinking_level(
+        "job-cap", "freeuser", "openai", "o3", "server", None
+    )
+    # Explicit mismatching thinking_level raises 409
+    with pytest.raises(main.HTTPException) as exc_info:
+        await runtime._check_chat_thinking_level(
+            "job-cap", "freeuser", "openai", "o3", "server", "low"
+        )
+    assert exc_info.value.status_code == 409
+
+    # Session is available while cap == high
+    active = await runtime.available_chat_session("job-cap", "freeuser")
+    assert active is not None
+    assert active["thinking_level"] == "high"
+
+    # Admin lowers cap to "off" -> open high session is retired
+    monkeypatch.setenv("FREE_MODELS_MAX_THINKING_LEVEL", "off")
+    clear_settings_cache()
+    assert await runtime.available_chat_session("job-cap", "freeuser") is None
+    clear_settings_cache()
+
+
+def test_support_chat_thinking_level_setting_and_config_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meta = {m["key"]: m for m in settings_registry.get_settings_metadata()}
+    spec = meta["support_chat_thinking_level"]
+    assert spec["category"] == "Server"
+    assert spec["options"] == list(ai_client.THINKING_LEVELS)
+    assert spec["visible_when"] == {"key": "enable_support_chat", "in": ["true"]}
+    assert settings_registry.is_support_chat_setting_blocked(
+        "support_chat_thinking_level"
+    )
+
+    monkeypatch.setenv("SUPPORT_CHAT_THINKING_LEVEL", "medium")
+    clear_settings_cache()
+    payload = main._chat_runtime.support_chat_config_payload()
+    assert payload["thinking_level"] == "medium"
+    clear_settings_cache()

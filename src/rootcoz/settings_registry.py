@@ -505,6 +505,17 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 visible_when={"key": "enable_support_chat", "in": ["true"]},
             ),
             SettingSpec(
+                "support_chat_thinking_level",
+                label_override="Support chat thinking level",
+                defaults_hidden=True,
+                options=THINKING_LEVELS,
+                pre_validate_model=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
                 "support_chat_allow_writes",
                 defaults_hidden=True,
                 section="support_chat",
@@ -1105,6 +1116,7 @@ SUPPORT_CHAT_GOVERNANCE_SETTINGS: frozenset[str] = frozenset(
         "support_chat_allow_writes",
         "support_chat_provider",
         "support_chat_model",
+        "support_chat_thinking_level",
     }
 )
 SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
@@ -1944,7 +1956,12 @@ def normalize_setting_override(key: str, value: str) -> str:
     if key == "feedback_repo_url":
         return normalize_feedback_repo_url(value)
     if (
-        key in ("ai_thinking_level", "free_models_max_thinking_level")
+        key
+        in (
+            "ai_thinking_level",
+            "free_models_max_thinking_level",
+            "support_chat_thinking_level",
+        )
         and not value.strip()
     ):
         return DEFAULT_THINKING_LEVEL

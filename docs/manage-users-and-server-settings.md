@@ -119,7 +119,7 @@ That creates an active operator who can submit analyses, and one server setting 
 
    | Tab | Settings it holds |
    | --- | --- |
-   | `Server` | `public_base_url`, `auto_push_exporters`, plus the Support Chat section: `enable_support_chat`, `support_chat_provider`, `support_chat_model`, `support_chat_allow_writes` |
+   | `Server` | `public_base_url`, `auto_push_exporters`, plus the Support Chat section: `enable_support_chat`, `support_chat_provider`, `support_chat_model`, `support_chat_thinking_level`, `support_chat_allow_writes` |
    | `Dashboard` | `metadata_rules_file` |
    | `CI Sources` | Jenkins section: `jenkins_url`, `jenkins_user`, `jenkins_password`, `jenkins_ssl_verify`, `jenkins_timeout`, `jenkins_artifacts_max_size_mb`, `wait_for_completion`, `poll_interval_minutes`, `max_wait_minutes`; Prow section: `prow_url`, `gcs_bucket`, `prow_artifacts_max_size_mb`, `prow_artifact_max_file_size_mb`, `prow_artifacts_max_objects` |
    | `Analysis` | `ai_provider`, `ai_model`, `ai_thinking_level`, `ai_call_timeout`, `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`, `enable_free_models`, `free_models_max_thinking_level`, `ambient_auth_providers`, `active_server_providers`, `record_transcripts`, `enable_auto_review`, `max_concurrent_analyses`, `tag_facets`, `get_job_artifacts` |
@@ -294,7 +294,7 @@ That creates an active operator who can submit analyses, and one server setting 
 
 15. **Support Chat (admin-only).**
 
-    The Support Chat is an assistant for operating this server. It is opt-in and off by default: enable it with `enable_support_chat` (Server Settings → Server → Support Chat), then pick `support_chat_provider` and `support_chat_model` yourself. There is no fallback to the analysis AI settings, so leaving the provider or model empty is refused with a `400` naming Server Settings → Server → Support Chat rather than quietly reusing `ai_provider` / `ai_model`. The chat runs on the server's credentials for the provider you picked, never on a personal API key. The three dependent rows appear only while `enable_support_chat` is on, and hiding them never clears a stored value.
+    The Support Chat is an assistant for operating this server. It is opt-in and off by default: enable it with `enable_support_chat` (Server Settings → Server → Support Chat), then pick `support_chat_provider` and `support_chat_model` yourself (and optionally `support_chat_thinking_level`, default `off`). There is no fallback to the analysis AI settings, so leaving the provider or model empty is refused with a `400` naming Server Settings → Server → Support Chat rather than quietly reusing `ai_provider` / `ai_model`. The chat runs on the server's credentials for the provider you picked, never on a personal API key. The dependent rows appear only while `enable_support_chat` is on, and hiding them never clears a stored value.
 
     Open it with the Support icon in the top bar, next to Guide and Feedback; the icon shows only for admins while the chat is enabled. It opens a right-hand drawer that is closed by default and closes with `Escape`. The drawer survives page navigation, and each admin's history and context are their own and persist across sessions.
 

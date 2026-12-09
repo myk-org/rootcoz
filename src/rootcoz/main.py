@@ -84,6 +84,7 @@ from rootcoz.ai_client import (
     DEFAULT_THINKING_LEVEL,
     SESSION_REFUSAL_MARKER,
     RejectedUserKeyError,
+    _catalog_model_reasoning,
     _setup_usage_recorder,
     ai_user_id,
     ai_username,
@@ -7600,6 +7601,20 @@ async def _process_ci_source_analysis(
 
         # Attach token usage summary before persisting
         await _attach_token_usage(job_id, result_data)
+        # Reconcile reported ai_thinking_level with what pi-sidecar actually applied
+        # (e.g. non-reasoning models clamped to "off" or free-model caps).
+        recorded_primary_thinking = next(
+            (
+                call.get("thinking_level")
+                for call in (result_data.get("token_usage") or {}).get("calls", [])
+                if call.get("call_type") == "primary" and call.get("thinking_level")
+            ),
+            "",
+        )
+        if recorded_primary_thinking:
+            result_data["ai_thinking_level"] = recorded_primary_thinking
+        elif _catalog_model_reasoning(ai_provider, ai_model) is False:
+            result_data["ai_thinking_level"] = DEFAULT_THINKING_LEVEL
 
         # Populate failure history and auto-review BEFORE marking completed
         await safe_update_progress(job_id, "saving")
@@ -9045,11 +9060,14 @@ async def _reanalyze_failure_background(
             shim_data, context={"stored_replay": True}
         )
         try:
+            # Never pass the parent job_id (a single-failure rerun must not mutate
+            # the parent job's stored request_params) and pass a fresh copy of
+            # Settings (overlay mutates its input in place).
             effective = await resolve_repo_analysis_settings(
-                job_id,
+                None,
                 tests_cloned_path,
                 shim,
-                get_settings(),
+                get_settings().model_copy(),
                 ai_provider=ai_provider,
                 ai_model=ai_model,
                 ai_thinking_level=ai_thinking_level,
@@ -9437,7 +9455,7 @@ async def re_analyze_failure(
             ai_provider = overrides.ai_provider
         if overrides.ai_model is not None:
             ai_model = overrides.ai_model
-        if overrides.ai_thinking_level is not None:
+        if "ai_thinking_level" in overrides.model_fields_set:
             ai_thinking_level = overrides.ai_thinking_level
 
         ai_call_timeout = decrypted_params.get("ai_call_timeout")

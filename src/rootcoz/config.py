@@ -995,7 +995,10 @@ class Settings(BaseSettings):
         return mode or None
 
     @field_validator(
-        "ai_thinking_level", "free_models_max_thinking_level", mode="before"
+        "ai_thinking_level",
+        "free_models_max_thinking_level",
+        "support_chat_thinking_level",
+        mode="before",
     )
     @classmethod
     def _validate_thinking_level_setting(cls, v: object) -> str:
@@ -1098,6 +1101,14 @@ class Settings(BaseSettings):
         description=(
             "AI model used by Support Chat (paired with SUPPORT_CHAT_PROVIDER; "
             "never falls back to AI_MODEL)."
+        ),
+    )
+    support_chat_thinking_level: str = Field(
+        default=DEFAULT_THINKING_LEVEL,
+        description=(
+            "Thinking effort for Support Chat reasoning models "
+            "(off, minimal, low, medium, high, xhigh, max). Non-reasoning "
+            "models clamp safely to off."
         ),
     )
     support_chat_allow_writes: bool = Field(
