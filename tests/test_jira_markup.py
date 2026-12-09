@@ -806,6 +806,14 @@ class TestInlinesAndSecurity:
         ipv6_wiki = text_to_jira_wiki(ipv6_md)
         assert ipv6_wiki == "[host|https://[::1]/d?f%5B0%5D=a%7Cb]"
 
+    def test_escaped_opening_bracket_is_not_a_wiki_link(self) -> None:
+        md = r"\[label|https://example.com]"
+        assert text_to_jira_wiki(md) == md
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        nodes = _adf_text_nodes(adf)
+        assert nodes == [{"type": "text", "text": md}]
+
     def test_unsafe_links_degrade_to_plain_text(self) -> None:
         for md in (
             "[click](javascript:alert(1))",
@@ -888,6 +896,8 @@ class TestAdversarialPerformance:
             "**a " * 5000,
             "[a" * 5000,
             "[a](http://x" * 2000,
+            r"\[" * 5000,
+            r"\\[" * 5000,
             "> " * 100 + "deep",
             "\n".join(f"{'  ' * i}- item" for i in range(1000)),
         ],
@@ -895,11 +905,13 @@ class TestAdversarialPerformance:
     def test_adversarial_inputs_complete_quickly_without_recursion_error(
         self, payload: str
     ) -> None:
-        t0 = time.monotonic()
+        t0 = time.process_time()
         wiki = text_to_jira_wiki(payload)
         adf = text_to_adf(payload)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.5, f"Too slow ({elapsed:.3f}s) for adversarial payload"
+        elapsed = time.process_time() - t0
+        assert elapsed < 0.5, (
+            f"Too slow ({elapsed:.3f}s CPU time) for adversarial payload"
+        )
         assert isinstance(wiki, str)
         _assert_valid_adf(adf)
 
@@ -915,11 +927,13 @@ class TestAdversarialPerformance:
     )
     def test_adversarial_table_rows_stay_linear(self, row: str) -> None:
         md = f"| Col1 | Col2 |\n| --- | --- |\n{row}"
-        t0 = time.monotonic()
+        t0 = time.process_time()
         wiki = text_to_jira_wiki(md)
         adf = text_to_adf(md)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.5, f"Too slow ({elapsed:.3f}s) for adversarial table row"
+        elapsed = time.process_time() - t0
+        assert elapsed < 0.5, (
+            f"Too slow ({elapsed:.3f}s CPU time) for adversarial table row"
+        )
         assert isinstance(wiki, str)
         _assert_valid_adf(adf)
         assert adf["content"][0]["type"] == "table"

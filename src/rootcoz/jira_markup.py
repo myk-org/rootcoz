@@ -165,7 +165,8 @@ _INLINE_RE = re.compile(
     # Markdown link [text](url) with balanced single-level parens in URL
     r"|\[(?P<md_text>[^\[\]\n]++)\]\([ \t]*+(?P<md_url>(?:[^()\s]++|\([^()\s]*+\))++)[ \t]*+\)"
     # Jira wiki link [text|url] (allows escaped delimiters in label & IPv6 brackets in URL)
-    r"|\[(?P<wiki_text>(?:\\[\[\]|{}]|[^\[\]|\n])++)\|(?P<wiki_url>(?:\[[0-9a-fA-F:.%]++\]|[^\[\]\n])++)\]"
+    # (?<!\\) prevents re-entering wiki_text at escaped \[ tokens already consumed by the body
+    r"|(?<!\\)\[(?P<wiki_text>(?:\\[\[\]|{}]|[^\[\]|\n])++)\|(?P<wiki_url>(?:\[[0-9a-fA-F:.%]++\]|[^\[\]\n])++)\]"
     # Jira wiki bare HTTP(S) URL link [http(s)://...]
     r"|\[(?P<bare_url>https?://(?:\[[0-9a-fA-F:.%]++\]|[^\[\]\n])++)\]"
     # Markdown bold **...**
