@@ -180,24 +180,6 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
         ai_client.logger.warning("Unable to load key-scoped server provider models")
 
     friendly_catalog = ai_client.build_friendly_catalog(catalog)
-    # Pi resolves any model already in its runtime catalog before checking
-    # key-scoped listing limits. Match runtime IDs by exact provider spelling
-    # only so a differently cased sibling can never satisfy another provider's
-    # session-support check.
-    runtime_ids_by_provider: dict[str, set[str]] = {
-        prov: {entry["id"] for entry in entries if entry.get("id")}
-        for prov, entries in friendly_catalog.items()
-    }
-
-    def _declared_for_provider(provider: str) -> dict[str, set[str]]:
-        allowed = declared_session_models.get(provider.lower())
-        if allowed is None:
-            return declared_session_models
-        exact_ids = runtime_ids_by_provider.get(provider)
-        if not exact_ids:
-            return declared_session_models
-        return {provider.lower(): allowed | exact_ids}
-
     live_reasoning: dict[tuple[str, str], bool] = {
         (prov.lower(), entry["id"]): entry["reasoning"]
         for prov, entries in friendly_catalog.items()
@@ -227,9 +209,8 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                     **({"reasoning": reasoning} if isinstance(reasoning, bool) else {}),
                 }
             )
-        declared_for_prov = _declared_for_provider(provider)
         for entry in entries:
-            ai_client._mark_session_support(provider, entry, declared_for_prov)
+            ai_client._mark_session_support(provider, entry, declared_session_models)
         return entries
 
     seen_catalog_providers: set[str] = set()
@@ -319,9 +300,6 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
             if not listing:
                 pairs.setdefault((provider, ""), {})  # Preserve manual-only provider.
             usable: set[tuple[str, str]] = set()
-            declared_for_prov = (
-                _declared_for_provider(provider) if listing else declared_session_models
-            )
             for entry in entries:
                 pair = (provider, entry["id"])
                 unusable = not ai_client._listing_entry_usable(entry)
@@ -353,7 +331,7 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                     ai_client._mark_session_support(
                         provider,
                         entry,
-                        declared_for_prov,
+                        declared_session_models,
                         mark_on=target,
                     )
                 usable.add(pair)
