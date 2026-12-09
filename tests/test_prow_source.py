@@ -665,84 +665,91 @@ class TestGcsHttpHelpers:
                 assert await fn(client, "http://example.com/file") == expected
 
     @pytest.mark.parametrize(
-        ("as_bytes", "response", "max_size", "expected_size"),
+        ("as_bytes", "chunks", "content_length", "max_size", "expected_size"),
         [
             pytest.param(
                 False,
-                httpx.Response(
-                    200,
-                    text="x",
-                    headers={"content-length": str(_MAX_SIZE_FINISHED + 1)},
-                ),
+                [b"x"],
+                str(_MAX_SIZE_FINISHED + 1),
                 _MAX_SIZE_FINISHED,
                 _MAX_SIZE_FINISHED + 1,
                 id="finished_content_length",
             ),
             pytest.param(
                 False,
-                httpx.Response(
-                    200,
-                    text="x",
-                    headers={"content-length": str(_MAX_SIZE_BUILD_LOG + 1)},
-                ),
+                [b"x"],
+                str(_MAX_SIZE_BUILD_LOG + 1),
                 _MAX_SIZE_BUILD_LOG,
                 _MAX_SIZE_BUILD_LOG + 1,
                 id="build_log_content_length",
             ),
             pytest.param(
                 False,
-                httpx.Response(
-                    200,
-                    text="x",
-                    headers={"content-length": str(_MAX_SIZE_JUNIT_XML + 1)},
-                ),
+                [b"x"],
+                str(_MAX_SIZE_JUNIT_XML + 1),
                 _MAX_SIZE_JUNIT_XML,
                 _MAX_SIZE_JUNIT_XML + 1,
                 id="junit_content_length",
             ),
             pytest.param(
-                False,
-                httpx.Response(200, text="x" * (_MAX_SIZE_FINISHED + 100)),
-                _MAX_SIZE_FINISHED,
-                _MAX_SIZE_FINISHED + 100,
-                id="oversized_body",
-            ),
-            pytest.param(
-                False,
-                httpx.Response(200, text="x" * 201),
-                200,
-                201,
-                id="streaming_without_content_length_boundary",
-            ),
-            pytest.param(
                 True,
-                httpx.Response(
-                    200, content=b"x", headers={"content-length": "999999999"}
-                ),
+                [b"x"],
+                "999999999",
                 100,
                 999_999_999,
                 id="bytes_content_length",
             ),
             pytest.param(
                 False,
-                httpx.Response(200, text="x" * 200),
+                [b"x" * 100, b"x" * 101],
+                None,
+                200,
+                201,
+                id="streaming_text_without_content_length",
+            ),
+            pytest.param(
+                True,
+                [b"x" * 100, b"x" * 101],
+                None,
+                200,
+                201,
+                id="streaming_bytes_without_content_length",
+            ),
+            pytest.param(
+                False,
+                [b"x" * 100, b"x" * 100],
+                None,
                 200,
                 None,
-                id="exact_limit_accepted",
+                id="streaming_exact_limit_accepted",
             ),
         ],
     )
     async def test_fetch_gcs_oversize_aborts(
         self,
         as_bytes: bool,
-        response: httpx.Response,
+        chunks: list[bytes],
+        content_length: str | None,
         max_size: int,
         expected_size: int | None,
     ) -> None:
+        class _ChunkStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for part in chunks:
+                    yield part
+
+        headers = (
+            {"content-length": content_length} if content_length is not None else {}
+        )
+        response = httpx.Response(200, headers=headers, stream=_ChunkStream())
+        if content_length is None:
+            assert "content-length" not in response.headers
+
         fn = _fetch_gcs_bytes if as_bytes else _fetch_gcs_text
         transport = httpx.MockTransport(lambda req: response)
         async with httpx.AsyncClient(transport=transport) as client:
             if expected_size is None:
+                expected: bytes | str = b"x" * max_size if as_bytes else "x" * max_size
                 assert (
                     await fn(
                         client,
@@ -750,7 +757,7 @@ class TestGcsHttpHelpers:
                         label="test",
                         max_size=max_size,
                     )
-                    == "x" * max_size
+                    == expected
                 )
             else:
                 with pytest.raises(GCSOversizeError) as exc_info:
