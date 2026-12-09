@@ -400,6 +400,44 @@ describe('providerCatalog unified module', () => {
     })
   })
 
+  describe('free vs paid model grant boundaries', () => {
+    const models: Record<string, AiModel[]> = {
+      enmaas: [
+        { id: 'free-model', name: 'Free', provider: 'enmaas', credential_sources: ['server'], verified: true, free: true },
+        { id: 'paid-model', name: 'Paid', provider: 'enmaas', credential_sources: ['server'], verified: true },
+      ],
+    }
+
+    it.each([
+      {
+        name: 'free-only access: the free server model stays usable and the paid one is visible but locked',
+        canUseServer: false, canUseFree: true,
+        usable: ['free-model'], locked: ['paid-model'],
+      },
+      {
+        name: 'full server access: every server model usable, nothing locked',
+        canUseServer: true, canUseFree: false,
+        usable: ['free-model', 'paid-model'], locked: [],
+      },
+      {
+        name: 'no grant at all: both server models locked',
+        canUseServer: false, canUseFree: false,
+        usable: [], locked: ['free-model', 'paid-model'],
+      },
+    ])('$name', ({ canUseServer, canUseFree, usable, locked }) => {
+      const visible = visibleModels(models, 'enmaas', false, {}, canUseServer, canUseFree)
+      // Lock state: visibleModels marks exactly the unavailable ones serverLocked.
+      expect(visible.filter((m) => m.serverLocked).map((m) => m.id)).toEqual(locked)
+      expect(visible.filter((m) => !m.serverLocked).map((m) => m.id)).toEqual(usable)
+      for (const id of usable) {
+        expect(isAnalysisAiAvailable(models, {}, 'enmaas', id, false, canUseServer, canUseFree)).toBe(true)
+      }
+      for (const id of locked) {
+        expect(isAnalysisAiAvailable(models, {}, 'enmaas', id, false, canUseServer, canUseFree)).toBe(false)
+      }
+    })
+  })
+
   describe('useProviderCatalog cache isolation & reset notification', () => {
     it('isolates cached catalogs per auth cacheKey and wakes mounted consumers on reset', async () => {
       let calls = 0
@@ -436,6 +474,39 @@ describe('providerCatalog unified module', () => {
       })
       await waitFor(() => expect(result.current.providerKeys).toEqual(['prov3']))
       expect(getMock).toHaveBeenCalledTimes(3)
+    })
+
+    it('reports an empty catalog as loaded, a failed fetch as not loaded, and reuses the warm cache until reset', async () => {
+      // An answer with no providers is an answer; a failed request says nothing.
+      getMock.mockImplementation(async () => ({ providers: {}, provider_status: {} }))
+      const empty = renderHook(() => useProviderCatalog())
+      await waitFor(() => expect(empty.result.current.settled).toBe(true))
+      expect(empty.result.current.loaded).toBe(true)
+      expect(empty.result.current.providerKeys).toEqual([])
+      empty.unmount()
+
+      act(() => resetProviderCatalogCache())
+      getMock.mockRejectedValue(new Error('503 Service Unavailable'))
+      const failed = renderHook(() => useProviderCatalog())
+      await waitFor(() => expect(failed.result.current.settled).toBe(true))
+      expect(failed.result.current.loaded).toBe(false)
+      expect(failed.result.current.providerKeys).toEqual([])
+      failed.unmount()
+
+      // A successful catalog is cached: a later mount reads it without refetching.
+      act(() => resetProviderCatalogCache())
+      getMock.mockReset()
+      getMock.mockResolvedValue({ providers: { openai: [{ id: 'gpt-5', name: 'GPT-5' }] } })
+      const mounted = renderHook(() => useProviderCatalog())
+      await waitFor(() => expect(mounted.result.current.providerKeys).toEqual(['openai']))
+      expect(getMock).toHaveBeenCalledTimes(1)
+      const later = renderHook(() => useProviderCatalog())
+      expect(later.result.current.providerKeys).toEqual(['openai'])
+      expect(getMock).toHaveBeenCalledTimes(1)
+
+      // resetProviderCatalogCache wakes the mounted consumer with a refetch.
+      act(() => resetProviderCatalogCache())
+      await waitFor(() => expect(getMock).toHaveBeenCalledTimes(2))
     })
   })
 })

@@ -3,9 +3,10 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { NewAnalysisPage } from '@/pages/NewAnalysisPage'
+import { AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
 import { ReAnalyzeDialog } from '@/pages/report/ReAnalyzeDialog'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
-import { readLastAiPair } from '@/lib/lastAiPair'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import type { AnalysisResult, AiModelsResponse } from '@/types'
 
 const get = vi.fn()
@@ -130,6 +131,18 @@ describe('analysis credential-scoped pickers', () => {
     await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
     await user.click(screen.getByRole('option', { name: 'Mistral · User' }))
     expect(screen.getByRole('combobox', { name: 'AI Model' })).not.toHaveAttribute('readonly')
+  })
+
+  it('does not present unverified IDs as available even if a listing-capable provider includes them', async () => {
+    setup()
+    catalog.providers.openai.push({ id: 'not-confirmed', name: 'Not confirmed', provider: 'openai', credential_sources: ['user'], verified: false })
+    const user = userEvent.setup()
+    const result = { request_params: { ai_provider: 'openai', ai_model: 'not-confirmed', peer_ai_configs: [] } } as unknown as AnalysisResult
+    render(<MemoryRouter><ReAnalyzeDialog open onOpenChange={() => {}} result={result} jobId="job" /></MemoryRouter>)
+    expect(await screen.findByRole('button', { name: 'Re-Analyze' })).toBeDisabled()
+    await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
+    expect(screen.queryByRole('option', { name: /not-confirmed/i })).not.toBeInTheDocument()
+    catalog.providers.openai.pop()
   })
 
   it('keeps stored unavailable choices visible but unselectable and submits the chosen pair on reanalysis', async () => {
@@ -291,6 +304,29 @@ describe('analysis credential-scoped pickers', () => {
     expect(post).not.toHaveBeenCalled()
   })
 
+  it('uses own-key choices for a saved server job after access is revoked', async () => {
+    // The prior test's teardown refetch caches its claude-only catalog; reset so this
+    // mount really asks for the setup() catalog (same workaround the stored-default
+    // describe documents).
+    act(() => resetProviderCatalogCache())
+    setup()
+    grant = false
+    const user = userEvent.setup()
+    const result = { request_params: { ai_provider: 'gemini', ai_model: 'shared', peer_ai_configs: [{ ai_provider: 'openai', ai_model: 'gpt' }] } } as unknown as AnalysisResult
+    render(<MemoryRouter><ReAnalyzeDialog open onOpenChange={() => {}} result={result} jobId="job" /></MemoryRouter>)
+    const submit = await screen.findByRole('button', { name: 'Re-Analyze' })
+    await waitFor(() => expect(submit).toBeEnabled())
+    expect(screen.queryByRole('switch', { name: 'Use server credentials' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
+    expect(screen.getByRole('option', { name: /user-extra.*User/i })).not.toHaveAttribute('aria-disabled', 'true')
+    await user.click(screen.getByRole('option', { name: /user-extra.*User/i }))
+    await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
+    expect(screen.getByRole('option', { name: /Claude · Server$/ })).toHaveAttribute('data-disabled')
+    await user.keyboard('{Escape}')
+    expect(submit).toBeEnabled()
+    expect(screen.getByRole('combobox', { name: 'Peer 1 provider', hidden: true })).toBeInTheDocument()
+  })
+
   it('submits with repository AI settings deferred when both primary fields are empty', async () => {
     get.mockImplementation(async (path: string) => path.startsWith('/api/ai-models') ? { providers: {} } : { ...defaults, ai_provider: '', ai_model: '', tests_repo_url: 'https://github.com/org/tests' })
     post.mockResolvedValue({ job_id: 'next' })
@@ -308,6 +344,28 @@ describe('analysis credential-scoped pickers', () => {
     expect(screen.getByRole('button', { name: 'Submit Analysis' })).toBeDisabled()
   })
 
+  it('refuses an unsessionable model at the model-select entry point', async () => {
+    // Sibling of the reset above: the predecessor's teardown caches an empty catalog.
+    act(() => resetProviderCatalogCache())
+    const sessionCatalog: AiModelsResponse = {
+      providers: {
+        enmaas: [
+          { id: 'glm', name: 'GLM 5.3', provider: 'enmaas', credential_sources: ['server'], session_supported: true },
+          { id: 'gemini-preview', name: 'Gemini 3.1 Pro', provider: 'enmaas', credential_sources: ['server'], session_supported: false },
+        ],
+      },
+      provider_status: {},
+    }
+    get.mockImplementation(async (path: string) => (path.startsWith('/api/ai-models') ? sessionCatalog : defaults))
+    const user = userEvent.setup()
+    render(<AnalysisModelSelect provider="enmaas" value="" onChange={() => {}} forceServer={false} />)
+    const input = await screen.findByRole('combobox', { name: 'AI Model' })
+    await user.click(input)
+    // The selectable neighbour proves the list is not merely broken.
+    const allowed = await screen.findByRole('option', { name: /GLM 5\.3/ })
+    expect(allowed).not.toHaveAttribute('aria-disabled')
+    expect(screen.getByRole('option', { name: /Gemini 3\.1 Pro/ })).toHaveAttribute('aria-disabled', 'true')
+  })
 })
 
 describe('new analysis stored default (#591)', () => {
@@ -344,6 +402,54 @@ describe('new analysis stored default (#591)', () => {
     expect(await screen.findByRole('option', { name: 'Claude · Server' })).toBeInTheDocument()
   })
 
+  it('applies and submits a stored default the catalog serves, unchanged', async () => {
+    setup()
+    const user = userEvent.setup()
+    render(<MemoryRouter><NewAnalysisPage /></MemoryRouter>)
+    await user.click(await screen.findByRole('button', { name: 'AI Configuration' }))
+    expect(await screen.findByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt')
+    expect(screen.getByRole('combobox', { name: 'AI Provider' })).not.toHaveTextContent(/unavailable/i)
+    await user.click(screen.getByRole('button', { name: 'Paste XML' }))
+    await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+    await user.click(screen.getByRole('button', { name: 'Submit Analysis' }))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/analyze', expect.objectContaining({ ai_provider: 'openai', ai_model: 'gpt' })))
+  })
+
+  it('submits the server default when the remembered pair is the empty one', async () => {
+    setup()
+    // "Server default" picked on another surface is remembered as an empty pair: no
+    // override, not "no selection" — the form runs the server default with no tests repo.
+    writeLastAiPair('alice', { provider: '', model: '' })
+    const user = userEvent.setup()
+    render(<MemoryRouter><NewAnalysisPage /></MemoryRouter>)
+    await user.click(await screen.findByRole('button', { name: 'AI Configuration' }))
+    // What will run is what the picker shows: the pair the server default resolves to.
+    expect(await screen.findByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt')
+    await user.click(screen.getByRole('button', { name: 'Paste XML' }))
+    await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+    const submit = screen.getByRole('button', { name: 'Submit Analysis' })
+    expect(submit).toBeEnabled()
+    await user.click(submit)
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/analyze', expect.objectContaining({ ai_provider: 'openai', ai_model: 'gpt' })))
+  })
+
+  it('lets a pick from the catalog replace an unserved stored default', async () => {
+    get.mockImplementation(async (path: string) => path.startsWith('/api/ai-models') ? catalog : { ...defaults, ...unserved })
+    post.mockResolvedValue({ job_id: 'next' })
+    const user = userEvent.setup()
+    render(<MemoryRouter><NewAnalysisPage /></MemoryRouter>)
+    await user.click(await screen.findByRole('button', { name: 'AI Configuration' }))
+    await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
+    await user.click(await screen.findByRole('option', { name: 'Claude · Server' }))
+    await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
+    await user.click(await screen.findByRole('option', { name: /sonnet.*Server/i }))
+    await user.click(screen.getByRole('button', { name: 'Paste XML' }))
+    await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+    await user.click(screen.getByRole('button', { name: 'Submit Analysis' }))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/analyze', expect.objectContaining({ ai_provider: 'claude', ai_model: 'sonnet' })))
+    // Nothing is written back: the stored default stays the admin's to change.
+    expect(post.mock.calls.map(([path]) => path)).toEqual(['/analyze'])
+  })
 })
 
 describe('commit signal', () => {

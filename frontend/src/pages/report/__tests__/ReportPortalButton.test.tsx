@@ -154,6 +154,34 @@ describe('ReportPortalButton', () => {
     )
   })
 
+  it('counts defaulted TO INVESTIGATE items as pushed, with only unmatched items as skipped', async () => {
+    mockPost.mockResolvedValue(
+      makePushBody({
+        pushed: 3,
+        defaulted: ['test-a (classification: none)'],
+        unmatched: ['test-b (classification: UNKNOWN)'],
+      }),
+    )
+
+    renderButton({ reviews: allReviewed(), allowUnreviewedPush: false })
+    await confirmPush()
+
+    const reason = await screen.findByTestId('reportportal-push-unmatched')
+    expect(reason.textContent).toContain('Pushed 3 · skipped 1')
+    expect(reason.textContent).toContain(
+      '1 test(s) have no classification to map to a Report Portal defect type',
+    )
+    expect(screen.getByText('Some classifications could not be pushed.')).toBeDefined()
+    // The defaulted entry counts as PUSHED: its own informational notice, not a skip.
+    const defaulted = screen.getByTestId('reportportal-push-defaulted')
+    expect(defaulted.textContent).toContain(
+      '1 test(s) were pushed as TO INVESTIGATE because they have no mappable classification',
+    )
+    expect(screen.getByTestId('reportportal-push-defaulted-items').textContent).toContain(
+      'test-a (classification: none)',
+    )
+  })
+
   // Unreviewed gate: hatch gating up front, then 409/non-gate rejection wording.
   it.each([
     {

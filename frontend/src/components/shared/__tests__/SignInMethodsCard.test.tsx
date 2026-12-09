@@ -101,7 +101,9 @@ it('gates the connect button on the server browser-login flag', async () => {
 
   expect(await screen.findByText(/browser sign-in is turned off/i)).toBeTruthy()
   expect(screen.getByText('rootcoz auth sso')).toBeTruthy()
+  // CLI-only providers render neither a Connect button nor any connect link.
   expect(screen.queryByRole('button', { name: /connect/i })).toBeNull()
+  expect(screen.queryByRole('link', { name: /connect/i })).not.toBeInTheDocument()
   noBrowser.unmount()
 
   mockState([], true, true)

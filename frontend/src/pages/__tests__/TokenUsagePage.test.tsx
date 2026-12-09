@@ -266,6 +266,28 @@ describe('TokenUsagePage (admin mode)', () => {
     await waitFor(() => expect(screen.getByText('Usage by User')).toBeDefined())
   })
 
+  it('omits credential_source from every panel request once the scope is switched to Combined', async () => {
+    // Start from the filtered Server scope, then flip to Combined: refs to the
+    // filtered state must not leak into any panel's query afterwards.
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
+    mockApiGet.mockClear()
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Combined' }))
+
+    await waitFor(() => {
+      const urls = mockApiGet.mock.calls.map(([u]) => String(u))
+      expect(urls.length).toBeGreaterThan(0)
+      expect(urls.every((u) => !u.includes('credential_source='))).toBe(true)
+    })
+  })
+
   it('expands job row with scoped params, colSpan=9 loading, and 9 sub-row cells', async () => {
     render(
       <MemoryRouter>

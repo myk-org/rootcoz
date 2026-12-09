@@ -55,7 +55,7 @@ function SseRefresh({ label = 'Simulate background refresh', failures }: { label
   return <button onClick={() => dispatch({ type: 'SET_RESULT', payload: resultPayload(failures) })}>{label}</button>
 }
 
-function Harness({ removedFailures, refreshedFailures }: { removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] }) {
+function Harness({ seedGroupId, removedFailures, refreshedFailures }: { seedGroupId?: string; removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] }) {
   const groups = groupFailures(FAILURES)
   return (
     <MemoryRouter>
@@ -73,6 +73,7 @@ function Harness({ removedFailures, refreshedFailures }: { removedFailures?: Fai
           {groups.map((g, i) => (
             <FailureCard key={g.id} group={g} jobId="job-1" index={i} />
           ))}
+          {seedGroupId && <SeedSelection groupId={seedGroupId} groups={groups} />}
           <BulkUpdateBar />
         </ReportProvider>
       </TooltipProvider>
@@ -80,7 +81,17 @@ function Harness({ removedFailures, refreshedFailures }: { removedFailures?: Fai
   )
 }
 
-function renderHarness(props: { removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] } = {}) {
+/** Pre-select a group without clicking — used to prove the bulk bar hides from viewers. */
+function SeedSelection({ groupId, groups }: { groupId: string; groups: ReturnType<typeof groupFailures> }) {
+  const dispatch = useReportDispatch()
+  useEffect(() => {
+    const g = groups.find((x) => x.id === groupId)
+    if (g) dispatch({ type: 'TOGGLE_GROUP_SELECTION', payload: { id: g.id, testNames: g.tests.map((t) => t.test_name), childJobName: '', childBuildNumber: 0 } })
+  }, [dispatch, groupId, groups])
+  return null
+}
+
+function renderHarness(props: { seedGroupId?: string; removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] } = {}) {
   render(<Harness {...props} />)
   return userEvent.setup()
 }
@@ -485,6 +496,45 @@ describe('bulk failure selection', () => {
     expect(screen.getByText(/1 test selected in 1 failure/)).toBeInTheDocument()
   })
 
+  it('prunes a removed failure from the selection on a background refresh', async () => {
+    // The refreshed report dropped test-b entirely and split the sig-c group.
+    const user = renderHarness({ removedFailures: [FAILURES[0], FAILURES[3]] })
+    await user.click(screen.getByRole('checkbox', { name: 'Select all failures in Failures' }))
+    expect(screen.getByText(/4 tests selected in 3 failures/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Simulate refresh without removed failures' }))
+    expect(screen.getByText(/2 tests selected in 2 failures/)).toBeInTheDocument()
+
+    // The retained names are the live ones — a mutation must not send a dead name.
+    await confirmBulkAction(user, 'Mark reviewed')
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+    for (const name of ['test-a', 'test-c2']) {
+      expect(put).toHaveBeenCalledWith('/results/job-1/reviewed', {
+        test_name: name, reviewed: true, child_job_name: '', child_build_number: 0,
+      })
+    }
+    expect(put).not.toHaveBeenCalledWith('/results/job-1/reviewed', expect.objectContaining({ test_name: 'test-b' }))
+  })
+
+  it('picks up a test that joined the selected group on a background refresh', async () => {
+    // The refreshed report has a new test-c3 failing with the sig-c signature the
+    // selection already covers. The group id is unchanged — only membership grew.
+    const user = renderHarness({ refreshedFailures: [...FAILURES, failure('test-c3', 'sig-c')] })
+    await user.click(screen.getByRole('checkbox', { name: 'Select all failures in Failures' }))
+    expect(screen.getByText(/4 tests selected in 3 failures/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Simulate refresh with changed failures' }))
+    // The entry was not narrowed by a retry, so it re-widens to the live members.
+    expect(screen.getByText(/5 tests selected in 3 failures/)).toBeInTheDocument()
+
+    await confirmBulkAction(user, 'Mark reviewed')
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(5))
+    // The new test is in the next request, not just in the count.
+    expect(put).toHaveBeenCalledWith('/results/job-1/reviewed', {
+      test_name: 'test-c3', reviewed: true, child_job_name: '', child_build_number: 0,
+    })
+  })
+
   it('keeps both cards ticked when two scopes hold a group with the same id', async () => {
     // A legacy failure (no id) makes `groupFailures` fall back to the signature,
     // and `scopedGroups` gives EVERY scope the same `group-` prefix — so the
@@ -582,6 +632,43 @@ describe('bulk failure selection', () => {
 
     // Membership source and the `narrowed` flag, which keepSelectionAfterRun reads.
     expect(groups.map((g) => ({ tests: g.testNames, narrowed: !!g.narrowed }))).toEqual(expected)
+  })
+
+  it('folds converging entries across a parent/child id collision into one entry per scope', () => {
+    // Legacy rows (no UUID) give the top level and the child job the SAME
+    // group id for the same signature: `group-sig-1` at both levels. Both top
+    // groups are selected plus the child one, then a refresh merges the two
+    // top-level groups — two of the three entries converge on ONE live group.
+    // The scope-qualified bucket key folds them together while keeping the
+    // child entry apart, and the emitted keys stay unique and scope-qualified.
+    const legacy = (n: string, sig: string) => ({ ...failure(n, sig), id: '' })
+    const childScope = [{
+      id: 'child-1', job_name: 'child', build_number: 7, jenkins_url: null, summary: null,
+      note: null, failed_children: [], failures: [legacy('test-c', 'sig-1')],
+    }]
+    const after: AnalysisResult = {
+      ...report(legacy('test-a', 'sig-1'), legacy('test-b', 'sig-1')),
+      child_job_analyses: childScope,
+    }
+    const state = reconcileSelection(after, toRecord([
+      { id: 'group-sig-1', testNames: ['test-a'] },
+      { id: 'group-sig-2', testNames: ['test-b'] },
+      { id: 'group-sig-1', testNames: ['test-c'], childJobName: 'child', childBuildNumber: 7 },
+    ]))
+
+    // One entry per scope, both keys the scope-qualified keys the cards read.
+    expect(Object.keys(state).sort()).toEqual(['#0:group-sig-1', 'child#7:group-sig-1'])
+
+    // The converging top-level entries fold into ONE entry in their own scope;
+    // the colliding child id never drags the child tests into it, so every
+    // surviving failure stays selected in the scope it lives in.
+    expect(state['#0:group-sig-1']!.testNames).toEqual(['test-a', 'test-b'])
+    expect(state['child#7:group-sig-1']!.testNames).toEqual(['test-c'])
+    expect(selectedScopes(Object.values(state))).toEqual([
+      { testName: 'test-a', childJobName: undefined, childBuildNumber: undefined },
+      { testName: 'test-b', childJobName: undefined, childBuildNumber: undefined },
+      { testName: 'test-c', childJobName: 'child', childBuildNumber: 7 },
+    ])
   })
 
   it('sends one override request per group when a refresh splits the selected signature', async () => {
@@ -784,6 +871,30 @@ describe('bulk failure selection', () => {
 
     await user.click(screen.getByRole('checkbox', { name: 'Select test-a' }))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('hides selection checkboxes and the bulk bar from viewers', async () => {
+    role.current = 'viewer'
+    const groups = groupFailures(FAILURES)
+    renderHarness({ seedGroupId: groups[0].id })
+
+    expect(screen.queryByRole('checkbox', { name: 'Select all failures in Failures' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'Select test-a' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/selected in/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Mark reviewed' })).not.toBeInTheDocument()
+  })
+
+  it('hides every review control from viewers', async () => {
+    role.current = 'viewer'
+    const user = renderHarness()
+
+    // Same read-only rule as the selection checkbox and the bulk bar above: no
+    // control is rendered at all, so nothing can start the 403-guarded review edit.
+    await user.click(screen.getByRole('button', { name: /test-c1/ }))
+    for (const name of ['Review', 'Review 0/2', 'Review All (0/2)']) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    }
+    expect(put).not.toHaveBeenCalled()
   })
 
   it('keeps the existing signature-scoped "Review all" behaviour', async () => {

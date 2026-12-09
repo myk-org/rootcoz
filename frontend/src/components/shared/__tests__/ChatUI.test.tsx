@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
@@ -506,6 +506,22 @@ it('blocks rapid Enter and Send while POST is in flight and until a reply arrive
   expect(composer).toBeEnabled()
 })
 
+it('does not queue a second POST on a double click', async () => {
+  setup({ messages: [], total: 0, active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' } })
+  let finishPost!: (value: unknown) => void
+  post.mockImplementation((path: string) => path === '/api/chat/job' ? new Promise(resolve => { finishPost = resolve }) : Promise.resolve({}))
+  render(page())
+  const composer = await screen.findByPlaceholderText(/Ask a question/)
+  await waitFor(() => expect(composer).toBeEnabled())
+  await userEvent.setup().type(composer, 'hello')
+  const send = screen.getByRole('button', { name: 'Send message' })
+  fireEvent.click(send)
+  fireEvent.click(send)
+  expect(post.mock.calls.filter(([path]) => path === '/api/chat/job')).toHaveLength(1)
+  expect(send).toBeDisabled()
+  await act(async () => { finishPost({ user_message: { id: 2, username: 'alice' }, assistant_message_id: 3 }) })
+})
+
 it('restores the composer when send POST fails', async () => {
   setup({ messages: [], total: 0, active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' } })
   post.mockRejectedValueOnce(new Error('Send failed'))
@@ -530,6 +546,28 @@ it('accepts manual model IDs only when a user key cannot list models', async () 
   expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled()
   await user.click(screen.getByRole('button', { name: 'Start Chat' }))
   expect(post).toHaveBeenCalledWith('/api/chat/job/init', { ai_provider: 'openrouter', ai_model: 'manual-id', thinking_level: 'off' })
+})
+
+it('disables a session-refused model in the job chat model picker', async () => {
+  // ChatUI renders AnalysisModelSelect with `disableUnsessionable` on, so a
+  // catalog row the sidecar would refuse for chat is offered but not pickable.
+  const sessionCatalog = { providers: {
+    enmaas: [
+      { id: 'glm-5.3', name: 'GLM 5.3', provider: 'enmaas', credential_sources: ['user'], session_supported: true },
+      { id: 'no-session-model', name: 'No Session Model', provider: 'enmaas', credential_sources: ['user'], session_supported: false, session_unsupported_reason: 'not declared in models.json' },
+    ],
+  }, provider_status: {} }
+  setup()
+  get.mockImplementation(async (path: string) => path.startsWith('/api/ai-models') ? sessionCatalog : { messages: [], total: 0, active_session_version: 'no-session-version' })
+  const user = userEvent.setup()
+  render(page('enmaas', 'glm-5.3'))
+  await user.click(await screen.findByRole('combobox', { name: 'AI Model' }))
+  const blocked = await screen.findByRole('option', { name: /no session model/i })
+  // The sessionable neighbour stays selectable, so "no session" is readable as
+  // a per-model refusal, not a broken list.
+  expect(screen.getByRole('option', { name: /glm-5\.3/i })).not.toHaveAttribute('aria-disabled')
+  expect(blocked).toHaveAttribute('aria-disabled', 'true')
+  expect(within(blocked).getByText('NO SESSION')).toBeInTheDocument()
 })
 
 it('does not delete a same-metadata replacement started in another tab before preflight', async () => {
@@ -978,6 +1016,60 @@ it('does not clear while the initial Start request is in flight', async () => {
   await user.click(screen.getByRole('button', { name: 'New Session' }))
   expect(remove).not.toHaveBeenCalled()
   await act(async () => { finishInit({ ready: false, preparing: { phase: 'preparing', detail: '' } }) })
+})
+
+it('keeps Start disabled when a sync lands while the init request is in flight', async () => {
+  setup()
+  let finishInit: (v: unknown) => void = () => {}
+  post.mockImplementation((path: string) => path.endsWith('/init')
+    ? new Promise(resolve => { finishInit = resolve })
+    : Promise.resolve({}))
+  const user = userEvent.setup()
+  render(page())
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
+  // A sync now reports the clone the server is already running — the state the
+  // browser sees while the POST it just sent has not been answered yet.
+  get.mockImplementation((path: string) => Promise.resolve(path.startsWith('/api/ai-models')
+    ? catalog
+    : { messages: [], total: 0, active_session_version: 'no-session-version', preparing: { phase: 'cloning', detail: 'tests-repo' } }))
+  await user.click(screen.getByRole('button', { name: 'Start Chat' }))
+  act(() => {
+    const handlers = (useSSE as unknown as { mock: { calls: Array<[string, Record<string, () => void>]> } }).mock.calls
+    handlers[handlers.length - 1][1]['chat-changed']()
+  })
+  expect(await screen.findByText(/Cloning repositories: tests-repo/)).toBeInTheDocument()
+  // The 202 answers for a preparation that sync could not have seen: it owns
+  // Start for the rest of the preparation, whatever the history decided.
+  await act(async () => { finishInit({ ready: false, preparing: { phase: 'preparing', detail: '' } }) })
+  expect(screen.getByRole('button', { name: 'Start Chat' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Start Chat' }))
+  expect(post.mock.calls.filter(([path]) => String(path).endsWith('/init'))).toHaveLength(1)
+})
+
+it('re-enables Start when the preparation ended with no row at all', async () => {
+  // #534's docs sentence promises this: if the server cannot record its failure
+  // message either, no new message appears and Start is still ready to retry.
+  setup({ total: 0, messages: [] })
+  let finishInit: (v: unknown) => void = () => {}
+  post.mockImplementation((path: string) => path.endsWith('/init')
+    ? new Promise(resolve => { finishInit = resolve })
+    : Promise.resolve({}))
+  const user = userEvent.setup()
+  render(page())
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
+  await user.click(screen.getByRole('button', { name: 'Start Chat' }))
+  await act(async () => { finishInit({ ready: false, preparing: { phase: 'starting_session', detail: '' } }) })
+  expect(screen.getByRole('button', { name: 'Start Chat' })).toBeDisabled()
+  // The end of the preparation, with no row and no session: only `preparing: null`
+  // distinguishes it, and it must hand Start back.
+  get.mockImplementation((path: string) => Promise.resolve(path.startsWith('/api/ai-models')
+    ? catalog
+    : { messages: [], total: 0, active_session_version: 'no-session-version', preparing: null }))
+  act(() => {
+    const handlers = (useSSE as unknown as { mock: { calls: Array<[string, Record<string, () => void>]> } }).mock.calls
+    handlers[handlers.length - 1][1]['chat-changed']()
+  })
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
 })
 
 // --- Gateway 5xx / 504 recovery (#640) --------------------------------------
@@ -1582,6 +1674,66 @@ it('auto-scrolls back to the bottom when the user explicitly submits a new messa
   expect(screen.getByText('Sending...')).toBeInTheDocument()
   await waitFor(() => expect(scroller.scrollTop).toBe(1650))
   expect(composer).toBeDisabled()
+})
+
+it('unpins immediately on upward wheel before a scroll event fires so rapid deltas cannot pull back down', async () => {
+  MockEventSource.reset()
+  setup({ messages: [makeMessage(1, 'user', 'question'), pendingRow('2026-01-01T00:00:00Z')], total: 2, active_session: ACTIVE_SESSION })
+  render(page())
+  const source = await openDeltaStream()
+  const scroller = screen.getByText('question').closest('.overflow-y-auto') as HTMLElement
+  stubScrollMetrics(scroller, { scrollHeight: 2000, clientHeight: 500, scrollTop: 1500 })
+  fireEvent.scroll(scroller)
+
+  // Upward wheel before the browser dispatches its scroll event.
+  fireEvent.wheel(scroller, { deltaY: -80 })
+  stubScrollMetrics(scroller, { scrollHeight: 2300, clientHeight: 500 })
+  act(() => source.emit('chat-delta', JSON.stringify({ id: 3, delta: 'Streaming token' })))
+  expect(await screen.findByText('Streaming token')).toBeInTheDocument()
+  expect(scroller.scrollTop).toBe(1500)
+})
+
+it('resets the scroll pin and scrolls to bottom when another tab replaces the active session', async () => {
+  setup()
+  let sessionVersion = 'session-v1'
+  let currentMessages = [
+    makeMessage(1, 'user', 'first session question'),
+    makeMessage(2, 'assistant', 'first session answer'),
+  ]
+  get.mockImplementation(async (path: string) => path.startsWith('/api/ai-models')
+    ? catalog
+    : {
+      messages: currentMessages,
+      total: currentMessages.length,
+      active_session: ACTIVE_SESSION,
+      active_session_version: sessionVersion,
+    })
+
+  render(page())
+  expect(await screen.findByText('first session answer')).toBeInTheDocument()
+  const scroller = screen.getByText('first session answer').closest('.overflow-y-auto') as HTMLElement
+  stubScrollMetrics(scroller, { scrollHeight: 2000, clientHeight: 500, scrollTop: 1500 })
+  fireEvent.scroll(scroller)
+
+  // Scroll up in session-v1; ordinary refresh in the same session stays put.
+  scroller.scrollTop = 300
+  fireEvent.scroll(scroller)
+  const sseCall = vi.mocked(useSSE).mock.lastCall!
+  await act(async () => { sseCall[1]['chat-changed']('') })
+  await waitFor(() => expect(get.mock.calls.filter(([p]) => p === '/api/chat/job')).toHaveLength(2))
+  expect(scroller.scrollTop).toBe(300)
+
+  // Another tab replaces the session (new active_session_version): scroll pin
+  // resets so the replacement conversation lands at the bottom.
+  sessionVersion = 'session-v2'
+  currentMessages = [
+    makeMessage(10, 'user', 'replacement session question'),
+    makeMessage(11, 'assistant', 'replacement session answer'),
+  ]
+  stubScrollMetrics(scroller, { scrollHeight: 2200, clientHeight: 500 })
+  await act(async () => { sseCall[1]['chat-changed']('') })
+  expect(await screen.findByText('replacement session answer')).toBeInTheDocument()
+  expect(scroller.scrollTop).toBe(1700)
 })
 
 // ---------------------------------------------------------------------------

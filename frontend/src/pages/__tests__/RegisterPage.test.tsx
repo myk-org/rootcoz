@@ -601,12 +601,23 @@ describe('RegisterPage SSO first-login choice', () => {
     expect(apiMock.api.post).toHaveBeenCalledWith('/api/auth/sso/ticket', { ticket: 'tkt-2' })
   })
 
-  it('strips ?sso_error once read, and shows the notice once', async () => {
-    renderLoginAtUrl('/login?sso_error=denied')
+  it.each([
+    // The one code a mapped sentence exists for.
+    ['denied', "That account can't sign in with this provider."],
+    // An unmapped code and an inherited prototype key share the fallback: `Object.hasOwn`
+    // decides, so a query value can never reach the page as an object or raw text.
+    ['totally_unknown_code', 'Sign-in with the provider did not finish. Please try again.'],
+    ['__proto__', 'Sign-in with the provider did not finish. Please try again.'],
+  ])(
+    'maps sso_error=%s to a notice — never the raw code — and strips it once read',
+    async (code, notice) => {
+      renderLoginAtUrl(`/login?sso_error=${code}`)
 
-    expect(await screen.findAllByText("That account can't sign in with this provider.")).toHaveLength(1)
-    await waitFor(() => expect(window.location.search).toBe(''))
-  })
+      expect(await screen.findAllByText(notice)).toHaveLength(1)
+      expect(screen.queryByText(code)).toBeNull()
+      await waitFor(() => expect(window.location.search).toBe(''))
+    },
+  )
 
   it('strips /admin/logs #filter= fragments from SSO ?next= links while preserving report/audit anchors', async () => {
     const { unmount } = renderLogin({

@@ -9,6 +9,7 @@ import { render, screen, waitFor, within, fireEvent, act } from '@testing-librar
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { ReportPage } from '@/pages/ReportPage'
 import { api } from '@/lib/api'
+import { PROVIDER_FAILURE_DETAILS } from '@/lib/failureKeys'
 import type { JobMetadata, ResultResponse, TokenUsageSummary } from '@/types'
 
 Element.prototype.scrollIntoView = vi.fn()
@@ -284,6 +285,64 @@ describe('ReportPage', () => {
       const banner = await screen.findByTestId('incomplete-analysis-banner')
       expect(banner).toHaveTextContent('1 failure(s) have no usable analysis')
       expect(within(banner).queryByRole('button', { name: /Re-Analyze/ })).not.toBeInTheDocument()
+    })
+
+    /** Incomplete rows with per-row provider-failure bookkeeping. */
+    const providerFailures = (details: string[], analysisError: string, incompleteCount: number) =>
+      makeResultResponse({
+        result: {
+          analysis_state: 'analyzed',
+          request_params: { ai_provider: '', ai_model: '' },
+          incomplete_count: incompleteCount,
+          failures: details.map((d, i) => ({
+            id: `id-${i}`, test_name: `test-${i}`, error: 'boom',
+            analysis: { classification: '', pattern: '', affected_tests: [], details: d, artifacts_evidence: '' },
+            analysis_error: analysisError,
+            error_signature: `sig-${i}`,
+          })),
+        },
+      })
+
+    it.each([
+      // A provider failure stores the placeholder with no reason on the row.
+      {
+        name: 'blames the provider for a real provider failure',
+        details: [PROVIDER_FAILURE_DETAILS, PROVIDER_FAILURE_DETAILS],
+        analysis_error: '',
+        blame: 'the AI provider call failed',
+        overrides: [],
+      },
+      // Same placeholder, but the row carries the reason the analysis is missing:
+      // the answer arrived and carried no classification (#397).
+      {
+        name: 'does not blame the provider when the model returned nothing classifiable',
+        details: [PROVIDER_FAILURE_DETAILS, PROVIDER_FAILURE_DETAILS],
+        analysis_error: 'AI analysis incomplete: response has no usable classification',
+        blame: 'the model returned nothing that could be classified',
+        overrides: [],
+      },
+      // A classified provider placeholder is no longer incomplete, so it must
+      // not count towards the outage cause either.
+      {
+        name: 'does not blame the provider once a reviewer classified the failure',
+        details: [PROVIDER_FAILURE_DETAILS, ''],
+        analysis_error: '',
+        blame: 'the model returned nothing that could be classified',
+        overrides: [{ test_name: 'test-0', classification: 'INFRASTRUCTURE' }],
+      },
+    ])('$name', async ({ details, analysis_error: analysisError, blame, overrides }) => {
+      renderReportPage({
+        getResponse: () => providerFailures(details, analysisError, details.length - (overrides?.length ?? 0)),
+        classifications: (overrides ?? []).map((o) => classify(o.test_name, o.classification, '2026-01-01T00:00:00Z')),
+      })
+      const banner = await screen.findByTestId('incomplete-analysis-banner')
+      expect(banner).toHaveTextContent(blame)
+      if (blame.includes('provider call failed')) {
+        expect(banner).not.toHaveTextContent('the model returned nothing')
+      } else {
+        expect(banner).not.toHaveTextContent('the AI provider call failed')
+        expect(banner).not.toHaveTextContent('had a failed AI provider call')
+      }
     })
   })
 
@@ -563,6 +622,12 @@ describe('ReportPage', () => {
       })
       await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
       expect(screen.getByText('Analysis succeeded')).toBeInTheDocument()
+    })
+
+    it('does not invent a clone warning without a failed final state', async () => {
+      renderReportPage({ getResponse: () => cloneResponse(undefined) })
+      await screen.findByText('Analysis succeeded')
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     })
   })
 })

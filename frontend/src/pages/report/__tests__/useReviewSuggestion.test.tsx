@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { useEffect } from 'react'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
+import { useAiSelection } from '@/lib/providerCatalog'
 import { useReviewSuggestion } from '../useReviewSuggestion'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
@@ -356,5 +357,53 @@ describe('useReviewSuggestion – out-of-order intent responses', () => {
     })
     expect(screen.getByTestId('error').textContent).toBe('')
     expect(screen.getByTestId('show').textContent).toBe('false')
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/*  AI pair selection (remembered per user, shared by every surface)   */
+/* ------------------------------------------------------------------ */
+
+function AiHarness() {
+  const { aiProvider, aiModel, setAiPair } = useAiSelection('openai', 'gpt-4o')
+  const { maybeSuggest } = useReviewSuggestion({ jobId: 'job-1', testName: 'test-a' })
+  return (
+    <>
+      <span>{aiProvider}/{aiModel}</span>
+      <button data-testid="pick" onClick={() => setAiPair('claude', 'sonnet')}>pick</button>
+      <button data-testid="pick-provider-only" onClick={() => setAiPair('claude', '')}>pick provider only</button>
+      <button data-testid="suggest" onClick={() => void maybeSuggest('fixed in PR #1')}>suggest</button>
+    </>
+  )
+}
+
+describe('remembered AI selection', () => {
+  beforeEach(() => {
+    mockPost.mockResolvedValue({ suggests_reviewed: false, reason: '' })
+    localStorage.clear()
+  })
+
+  it.each([
+    // A complete remembered pair rides along; a provider without a model is an
+    // unfinished selection, so no override rides along at all.
+    ['complete pair', 'pick', { ai_provider: 'claude', ai_model: 'sonnet' }],
+    ['provider-only incomplete selection', 'pick-provider-only', {}],
+  ])('sends no AI pair unless the remembered %s is complete', async (_label, button, pair) => {
+    render(
+      <ReportProvider>
+        <AiHarness />
+      </ReportProvider>,
+    )
+    fireEvent.click(screen.getByTestId(button))
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('suggest'))
+    })
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith('/api/analyze-comment-intent', {
+        comment: 'fixed in PR #1',
+        job_id: 'job-1',
+        ...pair,
+      })
+    })
   })
 })

@@ -155,13 +155,16 @@ describe('DatadogButton', () => {
     })
   })
 
-  // Push outcomes: one dialog per server response shape.
+  // Push outcomes: one dialog per server response shape. Each row asserts not
+  // only the headline but also the event errors, skipped counts, and rejected-key
+  // / abort explanation details rendered in the dialog.
   it.each([
     {
       name: 'shows a success result dialog with the pushed count',
       body: () => makeResultBody(),
       expectText: 'Pushed 2 events to Datadog.',
       absentText: 'Some events could not be pushed.',
+      details: [],
     },
     {
       name: 'shows a partial-failure result dialog with errors and skipped counts',
@@ -174,6 +177,7 @@ describe('DatadogButton', () => {
       }),
       expectText: 'Some events could not be pushed.',
       absentText: 'Pushed 0 events to Datadog.',
+      details: ['event 1 failed', '1 event skipped'],
     },
     {
       name: 'says the metric scoreboard failed, not the events, for a metrics-only failure',
@@ -189,6 +193,7 @@ describe('DatadogButton', () => {
       }),
       expectText: 'Events pushed, but the metric scoreboard failed.',
       absentText: 'Some events could not be pushed.',
+      details: ['Failed to push 5 Datadog metric series (403 Forbidden)'],
     },
     {
       name: 'shows a failure dialog with the abort message when success=false and nothing was pushed',
@@ -202,8 +207,9 @@ describe('DatadogButton', () => {
       }),
       expectText: 'Failed to push events to Datadog.',
       absentText: 'Pushed 0 events to Datadog.',
+      details: ['Datadog API key rejected'],
     },
-  ])('$name', async ({ body, expectText, absentText }) => {
+  ])('$name', async ({ body, expectText, absentText, details }) => {
     mockPost.mockResolvedValue(body())
     renderButton({ reviews: allReviewed() })
     await confirmPush()
@@ -212,6 +218,9 @@ describe('DatadogButton', () => {
       expect(screen.getByText(expectText)).toBeDefined()
     })
     expect(screen.queryByText(absentText)).toBeNull()
+    for (const detail of details) {
+      expect(screen.getByText(detail)).toBeDefined()
+    }
   })
 
   it('still reports the events as the failure when an event push actually failed', async () => {

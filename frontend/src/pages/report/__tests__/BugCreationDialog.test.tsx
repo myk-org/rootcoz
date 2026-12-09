@@ -749,6 +749,44 @@ describe('BugCreationDialog issue attachments', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
+  it('revalidates selected files against capability limits tightened after the selection', async () => {
+    const user = userEvent.setup()
+    const readSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+    const { rerender } = await openPreviewWithCapabilities(user, 'github', makeAttachmentCapabilities({
+      max_files: 2, max_file_bytes: 10, max_total_bytes: 15,
+    }))
+
+    // A file valid under the limits that were live when it was picked.
+    fireEvent.change(screen.getByLabelText('Issue attachments'), {
+      target: { files: [new File(['0123456789'], 'ten.log')] },
+    })
+    expect(screen.getByText('ten.log')).toBeInTheDocument()
+
+    // The server tightens the per-file limit before the submit.
+    rerender(
+      <MemoryRouter>
+        <ReportProvider>
+          <BugCreationDialog
+            open
+            onOpenChange={() => {}}
+            jobId="job-1"
+            testName="test-a"
+            target="github"
+            capabilities={makeAttachmentCapabilities({ max_files: 2, max_file_bytes: 8, max_total_bytes: 15 })}
+          />
+        </ReportProvider>
+      </MemoryRouter>,
+    )
+    readSpy.mockClear()
+    await user.click(screen.getByRole('button', { name: /create github issue/i }))
+
+    // Submit revalidates against the CURRENT limits: the error is surfaced and
+    // the now-oversized file is neither read nor posted.
+    expect(await screen.findByRole('alert')).toHaveTextContent('ten.log (10 bytes) exceeds the 8 bytes per-file limit.')
+    expect(readSpy).not.toHaveBeenCalled()
+    expect(post.mock.calls.filter(([path]) => path === createPathFor('github'))).toHaveLength(0)
+  })
+
   it('surfaces FileReader failure without POST or uncertain warning and retains files for retry', async () => {
     const user = userEvent.setup()
     post.mockImplementation(async (path: string) => {

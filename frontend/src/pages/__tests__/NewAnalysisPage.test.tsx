@@ -926,6 +926,32 @@ describe('NewAnalysisPage grant refresh races', () => {
     await waitFor(() => expect(submit()).toBeDisabled())
     expect(reanalyze()).toBeDisabled()
   })
+  it('updates mounted re-analysis primary and peer eligibility on visibility grant changes', async () => {
+    setupGrantApi()
+    granted = true
+    const result = {
+      request_params: { ai_provider: 'claude', ai_model: 'sonnet', peer_ai_configs: [{ ai_provider: 'claude', ai_model: 'sonnet' }] },
+    } as unknown as AnalysisResult
+    render(
+      <AuthProvider>
+        <MemoryRouter>
+          <ReAnalyzeDialog open onOpenChange={() => {}} result={result} jobId="job" />
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Re-Analyze' })).toBeEnabled())
+    granted = false
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Re-Analyze' })).toBeDisabled())
+    await userEvent.setup().click(screen.getByRole('combobox', { name: 'Peer 1 model' }))
+    expect(screen.getByRole('option', { name: /sonnet.*Server/i })).toHaveAttribute('aria-disabled', 'true')
+    granted = true
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Re-Analyze' })).toBeEnabled())
+    expect(post).not.toHaveBeenCalled()
+  })
 })
 
 // ---------------------------------------------------------------------------

@@ -418,6 +418,49 @@ describe('FeedbackDialog', () => {
     await waitFor(() => expect(screen.getByText(/GitHub token is required/)).toBeInTheDocument())
     expect(screen.getByText(/You can update your tokens/)).toBeInTheDocument()
   })
+
+  it('preselects the pair remembered for this user and sends it', async () => {
+    localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'claude', model: 'sonnet' }))
+    mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
+    mockGetFailedCalls.mockReturnValue([])
+    const user = userEvent.setup()
+    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
+
+    expect(screen.getByTestId('provider-value')).toHaveTextContent('claude')
+    expect(screen.getByTestId('model-value')).toHaveTextContent('sonnet')
+
+    await user.type(screen.getByLabelText('Description'), 'x')
+    await user.click(screen.getByRole('button', { name: /preview/i }))
+    await waitFor(() => expect(mockPost).toHaveBeenCalled())
+    const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.ai_provider).toBe('claude')
+    expect(payload.ai_model).toBe('sonnet')
+  })
+
+  it('remembers the chosen pair after close and reopen', async () => {
+    mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
+    mockGetFailedCalls.mockReturnValue([])
+    const user = userEvent.setup()
+    render(<ReopenableFeedbackDialog />)
+
+    await user.click(screen.getByLabelText('pick-provider'))
+    await user.click(screen.getByLabelText('pick-model'))
+    await user.type(screen.getByLabelText('Description'), 'first session')
+    await user.click(screen.getByRole('button', { name: /cancel/i }))
+
+    // handleClose resets on a 200ms delay (close animation); reopening cancels that timer.
+    await act(async () => { await new Promise((r) => setTimeout(r, 300)) })
+    fireEvent.click(screen.getByTestId('reopen'))
+
+    // The description is per dialog session and still resets; only the pair is remembered.
+    expect(screen.getByLabelText('Description')).toHaveValue('')
+    await user.type(screen.getByLabelText('Description'), 'second session')
+    await user.click(screen.getByRole('button', { name: /preview/i }))
+    await waitFor(() => expect(mockPost).toHaveBeenCalled())
+    const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.ai_provider).toBe('claude')
+    expect(payload.ai_model).toBe('sonnet')
+  })
 })
 
 function makeFeedbackCapabilities(
@@ -646,6 +689,40 @@ describe('FeedbackDialog issue attachments', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /create issue/i })).toBeEnabled()
+  })
+
+  it('revalidates selected files against capability limits tightened after the selection', async () => {
+    const user = userEvent.setup()
+    const readSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+    mockPost.mockResolvedValue({ title: 'Preview T', body: 'Preview B', labels: ['bug'] })
+
+    const { rerender } = render(
+      <FeedbackDialog open={true} onOpenChange={onOpenChange} capabilities={makeFeedbackCapabilities(undefined, {
+        max_files: 2, max_file_bytes: 10, max_total_bytes: 15,
+      })} />,
+    )
+    await user.type(screen.getByLabelText('Description'), 'Oversized feedback selection')
+    await user.click(screen.getByRole('button', { name: /preview/i }))
+    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+
+    // A file valid under the limits that were live when it was picked.
+    fireEvent.change(screen.getByLabelText('Issue attachments'), {
+      target: { files: [new File(['0123456789'], 'ten.log')] },
+    })
+    expect(screen.getByText('ten.log')).toBeInTheDocument()
+
+    // The server tightens the per-file limit before the submit: the encoder
+    // revalidates against the CURRENT limits, so the file is neither read nor posted.
+    rerender(
+      <FeedbackDialog open={true} onOpenChange={onOpenChange} capabilities={makeFeedbackCapabilities(undefined, {
+        max_files: 2, max_file_bytes: 8, max_total_bytes: 15,
+      })} />,
+    )
+    readSpy.mockClear()
+    await user.click(screen.getByRole('button', { name: /create issue/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('ten.log (10 bytes) exceeds the 8 bytes per-file limit.')
+    expect(readSpy).not.toHaveBeenCalled()
+    expect(mockPost.mock.calls.filter(([p]) => p === '/api/feedback/create')).toHaveLength(0)
   })
 
   it('clears selected files on close and reopen', async () => {

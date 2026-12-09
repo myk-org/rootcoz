@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -215,6 +215,44 @@ describe('DashboardPage submitter filter', () => {
     await waitFor(() => expect(requests.at(-1)?.getAll('submitted_by')).toEqual(['Yuval']))
     expect(screen.queryByText('job-1')).not.toBeInTheDocument()
     expect(await screen.findByText('2 analysis runs')).toBeInTheDocument()
+  })
+
+  it.each([
+    // One URL value is one SQL filter even when the name carries a comma:
+    // splitting on it would send `Doe` and ` Jane` and mix their jobs in.
+    ['Doe, Jane', ['Doe, Jane', 'alice'], ['Doe, Jane']],
+    // Matching is case-insensitive server-side, so ALICE and alice are one pick.
+    ['ALICE', ['alice', 'yuval'], ['alice']],
+    // Code points, not UTF-16 units: the server counts characters, so an emoji
+    // name must not be dropped for a length the endpoint would have accepted.
+    ['\u{1F600}'.repeat(33), ['\u{1F600}'.repeat(33), 'alice'], ['\u{1F600}'.repeat(33)]],
+  ])(
+    'folds a shared ?submitted_by= link onto the name the server knows (%s)',
+    async (link, options, sent) => {
+      mockApi(5, options)
+      renderPage(`/?submitted_by=${encodeURIComponent(link)}`)
+
+      await waitFor(() => expect(requests.at(-1)?.getAll('submitted_by')).toEqual(sent))
+      await rows()
+    },
+  )
+
+  it('drops shared-link submitters the server rejects instead of failing the whole load', async () => {
+    // 50 values is the server's cap and 64 chars its per-value limit; sending
+    // them as-is would 400 the dashboard with a load error.
+    const long = 'x'.repeat(65)
+    const many = Array.from({ length: 51 }, (_, i) => `user-${i}`)
+    const query = [...many, long]
+      .map((value) => `submitted_by=${encodeURIComponent(value)}`)
+      .join('&')
+    mockApi(5)
+    renderPage(`/?${query}`)
+
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+    const sent = requests.at(-1)?.getAll('submitted_by') ?? []
+    expect(sent).toHaveLength(50)
+    expect(sent).not.toContain(long)
+    await rows()
   })
 
   it('sends a typed partial that no option offers', async () => {
@@ -613,6 +651,55 @@ describe('DashboardPage clear filters and inline clear (#652)', () => {
     })
     // Global Clear filters remains visible because team=storage is still active
     expect(screen.getByRole('button', { name: 'Clear filters' })).toBeInTheDocument()
+  })
+
+  it('Clear filters cancels a pending draft search, and an ordinary debounce commits exactly once', async () => {
+    // Fake timers: the whole debounce window runs on the clock, no real 300ms sleep.
+    vi.useFakeTimers()
+    // RTL's async utilities hang under vi fake timers without this shim (ChatUI.test.tsx #3).
+    ;(globalThis as unknown as { jest?: unknown }).jest = {
+      advanceTimersByTime: vi.advanceTimersByTime,
+    }
+    try {
+      mockApi(5)
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+      renderPage('/?search=kubevirt')
+      await waitFor(() => expect(requests[0]?.get('search')).toBe('kubevirt'))
+
+      const input = screen.getByPlaceholderText('Filter jobs...')
+      requests.length = 0
+      // Uncommitted draft typing: schedules the one debounce timer to be cancelled.
+      await user.type(input, '-draft')
+
+      await user.click(screen.getByRole('button', { name: 'Clear filters' }))
+
+      expect(input).toHaveValue('')
+      expect(screen.getByTestId('location-probe').textContent).toBe('/')
+      await waitFor(() => expect(requests.at(-1)?.get('search')).toBeNull())
+
+      // The full debounce window passes; the cancelled draft never commits stale
+      // text to the URL and never fires an extra fetch.
+      const afterClear = requests.length
+      await act(async () => {
+        vi.advanceTimersByTime(300)
+      })
+      expect(screen.getByTestId('location-probe').textContent).toBe('/')
+      expect(input).toHaveValue('')
+      expect(requests).toHaveLength(afterClear)
+      expect(requests.every((r) => r.get('search') === null)).toBe(true)
+
+      // The debounce path alone: finished typing commits once, with one fetch.
+      await user.type(input, 'kube')
+      await act(async () => {
+        vi.advanceTimersByTime(300)
+      })
+      expect(screen.getByTestId('location-probe').textContent).toBe('/?search=kube')
+      expect(requests.slice(afterClear)).toHaveLength(1)
+      expect(requests.at(-1)?.get('search')).toBe('kube')
+    } finally {
+      vi.useRealTimers()
+      delete (globalThis as unknown as { jest?: unknown }).jest
+    }
   })
 })
 

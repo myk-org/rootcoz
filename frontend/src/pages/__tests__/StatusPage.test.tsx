@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { StatusPage } from '../StatusPage'
-import type { ResultResponse } from '@/types'
+import type { ResultResponse, TokenUsageSummary } from '@/types'
 
 Element.prototype.scrollIntoView = vi.fn()
 
@@ -33,12 +33,12 @@ vi.mock('@/lib/providerCatalog', async (importOriginal) => {
   }
 })
 
-const result = (status: ResultResponse['status']): ResultResponse => ({
+const result = (status: ResultResponse['status'], token_usage?: TokenUsageSummary): ResultResponse => ({
   job_id: 'job-1', jenkins_url: null, status, created_at: '2026-01-01T00:00:00Z',
   base_url: null, result_url: null, result: {
     job_id: 'job-1', job_name: 'example', build_number: 1, jenkins_url: null,
     status, summary: '', ai_provider: 'gemini', ai_model: 'test', failures: [],
-    child_job_analyses: [],
+    child_job_analyses: [], token_usage,
   },
 })
 const get = vi.mocked(api.get)
@@ -50,6 +50,51 @@ function progressResult(log: unknown[], extra: Record<string, unknown> = {}) {
 function renderPage(url = '/status/job-1') {
   render(<MemoryRouter initialEntries={[url]}><Routes><Route path="/status/:jobId" element={<StatusPage />} /></Routes></MemoryRouter>)
 }
+
+describe('StatusPage usage', () => {
+  beforeEach(() => { vi.clearAllMocks(); onStatusChanged.current = undefined })
+
+  const usage: TokenUsageSummary = {
+    total_input_tokens: 100, total_output_tokens: 20, total_cache_read_tokens: 0,
+    total_cache_write_tokens: 0, total_tokens: 120, total_cost_usd: 0.25,
+    total_duration_ms: 100, total_calls: 1, calls: [],
+  }
+
+  it('shows live tokens and cost, refreshing them on status SSE events', async () => {
+    const call = (source: 'user' | 'server', input: number, cost: number) => ({
+      ...result('running', {
+        ...usage, total_input_tokens: input, total_cost_usd: cost,
+        calls: [{ provider: 'gemini', model: 'test', call_type: 'analysis', credential_source: source, input_tokens: input, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: input + 20, cost_usd: cost, duration_ms: 100 }],
+      }),
+      graft_estimated_tokens_saved: 1234,
+    })
+    get.mockResolvedValueOnce(call('user', 100, 0.25)).mockResolvedValueOnce(call('server', 200, 0.5))
+    renderPage()
+    await screen.findAllByText(/100 in \/ 20 out · \$0\.25/)
+    await act(async () => { onStatusChanged.current?.() })
+    await waitFor(() => expect(screen.getByText(/200 in \/ 20 out · \$0\.50/)).toBeInTheDocument())
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows the aggregate credential source when no detailed calls are present', async () => {
+    get.mockResolvedValue(result('running', { ...usage, credential_source: 'user', calls: [] }))
+    renderPage()
+    fireEvent.focus(await screen.findByText(/100 in \/ 20 out/))
+    expect(screen.getAllByText('Credential source: User')[0]).toBeInTheDocument()
+  })
+
+  it('shows the graft savings badge alone when there is no AI usage', async () => {
+    get.mockResolvedValue({ ...result('running'), graft_estimated_tokens_saved: 1234 })
+    renderPage()
+    const badge = await screen.findByText(/Graft saved ~1,234 tokens/)
+    expect(badge.closest('div')?.parentElement).toHaveTextContent('GRAFT SAVINGS')
+    expect(screen.queryByText('USAGE / COST')).not.toBeInTheDocument()
+    fireEvent.focus(badge)
+    expect(screen.getAllByText(/Estimated Graft tokens saved: 1,234, estimate versus reading whole referenced files/)[0]).toBeInTheDocument()
+    // No usage row means no source to disclose either.
+    expect(screen.queryByText(/Credential source:/)).not.toBeInTheDocument()
+  })
+})
 
 describe('StatusPage progress', () => {
   beforeEach(() => { vi.clearAllMocks(); onStatusChanged.current = undefined })
