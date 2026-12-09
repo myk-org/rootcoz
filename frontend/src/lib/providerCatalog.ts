@@ -699,6 +699,12 @@ export async function refreshAdminProviderCatalog(): Promise<void> {
       await Promise.all(pending)
     } catch (err) {
       if (catalogGeneration === expectedGeneration) throw err
+      continue
+    }
+    // Wake subscribers so any hook that settled to an empty catalog on an
+    // earlier failed attempt immediately reads the freshly cached catalog.
+    for (const notify of [...catalogSubscribers.keys()]) {
+      notify()
     }
   }
 }

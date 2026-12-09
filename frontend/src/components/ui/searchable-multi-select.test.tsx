@@ -330,4 +330,30 @@ describe('SearchableMultiSelect disabled', () => {
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(onSave).not.toHaveBeenCalled()
   })
+
+  it('does not jump past a disabled exact match onto a prefix match on Enter', () => {
+    const onChange = vi.fn()
+    render(
+      <SearchableMultiSelect
+        label="PROVIDER"
+        multiple={false}
+        values={[]}
+        options={[
+          { value: 'foo-proxy', label: 'Foo Proxy' },
+          { value: 'foo', label: 'foo', disabled: true, hint: 'unavailable' },
+        ]}
+        onChange={onChange}
+      />,
+    )
+    fireEvent.click(screen.getByRole('combobox', { name: 'Select PROVIDER' }))
+    const input = screen.getByRole('combobox', { name: 'Search PROVIDER' })
+    fireEvent.change(input, { target: { value: 'foo' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).not.toHaveBeenCalled()
+
+    // Explicitly navigating down selects the enabled prefix match
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledWith(['foo-proxy'])
+  })
 })

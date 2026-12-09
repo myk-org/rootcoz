@@ -148,8 +148,16 @@ export function SearchableMultiSelect({
 
   // The highlight is a plain index into the current rows; a shorter list (the
   // admin kept typing) clamps it instead of pointing at nothing, and a disabled
-  // row is skipped so Enter can never land on one.
-  const active = restingIndex(rows, highlight)
+  // row is skipped so Enter can never land on one. If the top row is a disabled
+  // exact match for the typed query and the user hasn't arrowed past it, keep
+  // active = -1 so Enter never jumps to a different prefix-matching option.
+  const disabledExactMatchAtTop =
+    Boolean(trimmed) &&
+    highlight === 0 &&
+    Boolean(rows[0]?.disabled) &&
+    (rows[0].value.toLowerCase() === trimmed.toLowerCase() ||
+      rows[0].label?.toLowerCase() === trimmed.toLowerCase())
+  const active = disabledExactMatchAtTop ? -1 : restingIndex(rows, highlight)
 
   const setOpenState = (next: boolean) => {
     // Disabled means the value is still being saved: the menu must not open.

@@ -4557,11 +4557,21 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
           session_supported: true,
         },
       ]
+      const extraCatalogKeys =
+        catalogKey === 'amazon-bedrock'
+          ? ['amazon-bedrock-proxy', storedProvider]
+          : [storedProvider]
       catalog = {
-        providers: { [storedProvider]: providerModels },
+        providers: {
+          ...(catalogKey === 'amazon-bedrock' ? { 'amazon-bedrock-proxy': providerModels } : {}),
+          [storedProvider]: providerModels,
+        },
         providerStatus: {},
-        providerKeys: [storedProvider],
-        originalIds: { [storedProvider]: catalogKey },
+        providerKeys: extraCatalogKeys,
+        originalIds: {
+          ...(catalogKey === 'amazon-bedrock' ? { 'amazon-bedrock-proxy': 'amazon-bedrock-proxy' } : {}),
+          [storedProvider]: catalogKey,
+        },
         loaded: true,
       }
 
@@ -4633,7 +4643,7 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     },
   )
 
-  it('keeps case-distinct providers distinguishable and survives prototype-key providers before catalog load (#771)', async () => {
+  it('survives prototype-key providers before catalog load and keeps Save locked if a concurrent model refresh fails (#771)', async () => {
     const user = userEvent.setup()
     // Empty plain-object catalog + prototype-key provider ("constructor") must not crash
     catalog = { providers: {}, providerStatus: {}, providerKeys: [], loaded: false }
@@ -4661,24 +4671,32 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
         visible_when: { key: 'enable_support_chat', in: ['true'] },
       }),
     ]
+    let resolveSave!: () => void
+    put.mockImplementationOnce(() => new Promise<void>((r) => { resolveSave = r }) as never)
+    post.mockRejectedValueOnce(new Error('sidecar down'))
     get.mockImplementation(async (path: string) => {
       if (path === '/api/admin/settings') return settings as never
-      if (path === '/api/ai-models') return { providers: { Foo: [], foo: [] } } as never
+      if (path === '/api/ai-models') return { providers: {} } as never
       return [] as never
     })
 
     renderRouted('/admin/settings?tab=Server')
     await waitForRow('support_chat_provider')
+    expect(screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })).toHaveTextContent('constructor')
 
-    const providerTrigger = screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })
-    await user.click(providerTrigger)
-    const fooUpper = screen.getByRole('option', { name: /^Foo/ })
-    const fooLower = screen.getByRole('option', { name: /^foo/ })
-    expect(fooUpper).toHaveAttribute('aria-disabled', 'true')
-    expect(fooLower).toHaveAttribute('aria-disabled', 'true')
-    // Clicking a disabled colliding provider must not submit a save
-    fireEvent.click(fooUpper)
-    expect(put).not.toHaveBeenCalled()
-    expect(screen.getByRole('option', { name: 'constructor' })).not.toHaveAttribute('aria-disabled', 'true')
+    // Start saving support_chat_model while triggering a failing refresh -> Save must stay disabled!
+    const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+    await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
+    const saveBtn = within(modelRow).getByRole('button', { name: 'Save' })
+    await user.click(saveBtn)
+    expect(saveBtn).toBeDisabled()
+
+    await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
+    await waitFor(() => expect(screen.getByText('Failed to refresh AI models')).toBeInTheDocument())
+    expect(saveBtn).toBeDisabled()
+
+    await act(async () => {
+      resolveSave()
+    })
   })
 })

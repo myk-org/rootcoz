@@ -487,12 +487,15 @@ describe('providerCatalog unified module', () => {
       expect(getMock).toHaveBeenCalledTimes(2)
       await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m1', 'm2']))
 
-      // A mid-flight reset (e.g. key-scoped refresh) forces refreshAdminProviderCatalog to
-      // wait for the replacement reload too; a failed final reload rejects instead of swallowing.
+      // A mid-flight reset whose first replacement fails (leaving the hook on
+      // SETTLED_EMPTY_CATALOG) followed by a successful retry must wake mounted
+      // hooks with the retried models; an active-generation failure still rejects.
       let resolveSuperseded!: (v: AiModelsResponse) => void
-      let rejectReplacement!: (e: Error) => void
+      let rejectMidFlight!: (e: Error) => void
+      let resolveRetry!: (v: AiModelsResponse) => void
       getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((r) => { resolveSuperseded = r }))
-      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((_r, rej) => { rejectReplacement = rej }))
+      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((_r, rej) => { rejectMidFlight = rej }))
+      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((r) => { resolveRetry = r }))
 
       let secondOutcome: 'pending' | 'resolved' | 'rejected' = 'pending'
       const secondRefresh = refreshAdminProviderCatalog()
@@ -504,18 +507,36 @@ describe('providerCatalog unified module', () => {
         resetProviderCatalogCache()
       })
       await waitFor(() => expect(getMock).toHaveBeenCalledTimes(4))
-      // Settling the superseded GET must NOT complete the refresh while the replacement GET is pending
+      // Mid-flight replacement fails -> hook settles to empty catalog
+      await act(async () => {
+        rejectMidFlight(new Error('transient error'))
+        await Promise.resolve()
+      })
+      await waitFor(() => expect(result.current.providerKeys).toEqual([]))
+      // Superseded request now settles -> refreshAdminProviderCatalog starts retry (call 5)
       await act(async () => {
         resolveSuperseded({ providers: {}, provider_status: {} })
         await Promise.resolve()
       })
+      await waitFor(() => expect(getMock).toHaveBeenCalledTimes(5))
       expect(secondOutcome).toBe('pending')
 
+      // Retry succeeds -> refreshAdminProviderCatalog wakes hooks so models return
       await act(async () => {
-        rejectReplacement(new Error('sidecar unavailable'))
+        resolveRetry({
+          providers: {
+            openai: [{ id: 'm3', name: 'M3', provider: 'openai', credential_sources: ['server'] }],
+          },
+          provider_status: {},
+        })
         await secondRefresh
       })
-      expect(secondOutcome).toBe('rejected')
+      expect(secondOutcome).toBe('resolved')
+      await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m3']))
+
+      // Active-generation reload failure rejects so callers can surface the error
+      getMock.mockRejectedValueOnce(new Error('sidecar unavailable'))
+      await expect(refreshAdminProviderCatalog()).rejects.toThrow('sidecar unavailable')
     })
   })
 })

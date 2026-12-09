@@ -279,6 +279,7 @@ type PageAction =
   | { type: 'SAVE_START' }
   | { type: 'SAVE_SUCCESS'; keepEditor?: boolean }
   | { type: 'SAVE_ERROR'; error: string }
+  | { type: 'REFRESH_ERROR'; error: string }
   | { type: 'RESET_START'; key: string }
   | { type: 'RESET_DONE' }
   | { type: 'REVEAL_VALUE'; key: string; value: string; generation: number }
@@ -323,6 +324,8 @@ function reducer(state: PageState, action: PageAction): PageState {
       return { ...state, saving: false, editingKey: null, editValue: '' }
     case 'SAVE_ERROR':
       return { ...state, saving: false, saveError: action.error }
+    case 'REFRESH_ERROR':
+      return { ...state, saveError: action.error }
     case 'RESET_START':
       return { ...state, resettingKey: action.key }
     case 'RESET_DONE':
@@ -750,6 +753,7 @@ export function ServerSettingsPage() {
   const {
     providers: aiProviders,
     providerStatus: aiProviderStatus,
+    providerKeys: aiProviderKeys,
     originalIds: aiOriginalIds,
     loaded: aiCatalogLoaded,
   } = useProviderCatalog()
@@ -785,7 +789,7 @@ export function ServerSettingsPage() {
         const msg = err instanceof ApiError
           ? extractApiDetail(err) ?? `Model refresh failed (${err.status})`
           : 'Failed to refresh AI models'
-        dispatch({ type: 'SAVE_ERROR', error: msg })
+        dispatch({ type: 'REFRESH_ERROR', error: msg })
       }
     } finally {
       if (mountedRef.current && catalogRefreshSeqRef.current === seq) {
@@ -1970,41 +1974,25 @@ export function ServerSettingsPage() {
           ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
           : undefined
         const isSupportChatProvider = setting.key === 'support_chat_provider'
-        const catalogProviderOptions = isSupportChatProvider ? (dynamic?.options ?? []) : []
-        const caseCollidingProviders = new Set<string>()
-        const collidingDisabledOptions: Record<string, string> = Object.create(null) as Record<string, string>
-        if (isSupportChatProvider) {
-          // Detect case collisions ONLY among live catalog options (never comparing
-          // against setting.value, which the backend stores lowercased).
-          const spellingsByFold = new Map<string, Set<string>>()
-          for (const rawId of catalogProviderOptions) {
-            const fold = rawId.toLowerCase()
-            let bucket = spellingsByFold.get(fold)
-            if (!bucket) {
-              bucket = new Set<string>()
-              spellingsByFold.set(fold, bucket)
-            }
-            bucket.add(rawId)
-          }
-          for (const [fold, spellings] of spellingsByFold) {
-            if (spellings.size > 1) {
-              caseCollidingProviders.add(fold)
-              for (const rawId of spellings) {
-                collidingDisabledOptions[rawId] = 'Ambiguous case-distinct provider ID'
-              }
-            }
-          }
-        }
+        // When the shared catalog has loaded, derive Support Chat's provider
+        // options directly from it so refreshes stay live and ambiguous
+        // case-distinct pairs (dropped by foldCatalogKeys) cannot be mis-saved.
+        const liveSupportProviderOptions =
+          isSupportChatProvider && aiCatalogLoaded
+            ? aiProviderKeys.map((key) =>
+                aiOriginalIds && Object.hasOwn(aiOriginalIds, key) ? aiOriginalIds[key] : key,
+              )
+            : null
+        const effectiveDynamic =
+          liveSupportProviderOptions !== null
+            ? { status: 'ready' as const, options: liveSupportProviderOptions, disabled: {} }
+            : dynamic
         const supportProviderLabels = isSupportChatProvider
           ? disambiguateProviderLabels(
-              [...catalogProviderOptions, ...(setting.value ? [setting.value] : [])],
+              [...(effectiveDynamic?.options ?? []), ...(setting.value ? [setting.value] : [])],
               aiOriginalIds,
             )
           : undefined
-        const effectiveDynamic =
-          isSupportChatProvider && dynamic && Object.keys(collidingDisabledOptions).length > 0
-            ? { ...dynamic, disabled: { ...dynamic.disabled, ...collidingDisabledOptions } }
-            : dynamic
         return (
           <EnumSettingRow
             key={setting.key}
@@ -2013,13 +2001,7 @@ export function ServerSettingsPage() {
             dynamic={effectiveDynamic}
             formatOptionLabel={
               isSupportChatProvider
-                ? (value) =>
-                    // Keep exact spelling ONLY for disabled case-colliding catalog
-                    // entries (e.g. both "Foo" and "foo"); all non-colliding
-                    // providers resolve through the shared canonical formatter.
-                    caseCollidingProviders.has(value.toLowerCase())
-                      ? value
-                      : formatProviderLabel(value, aiOriginalIds, supportProviderLabels)
+                ? (value) => formatProviderLabel(value, aiOriginalIds, supportProviderLabels)
                 : undefined
             }
             caseInsensitiveValueMatch={isSupportChatProvider}
