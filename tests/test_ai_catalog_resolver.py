@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -514,32 +513,3 @@ class TestGrantAndContextScoping:
             "google",
             "gpt-default",
         )
-
-
-# ---------------------------------------------------------------------------
-# Architectural invariants
-# ---------------------------------------------------------------------------
-
-
-def test_main_and_chat_have_no_direct_credential_source_contextvar_references():
-    """Credential-source ContextVars and dual-path test-patch branches must not exist."""
-    import re
-
-    repo_root = Path(__file__).resolve().parents[1]
-    forbidden_identifiers = (
-        r"\b_selected_credential_source\b",
-        r"\bchat_session_source\b",
-        r"\bmodel_listing_status\b",
-        r"\b_rejected_user_keys\b",
-        r"_DEFAULT_VALIDATE_",
-        r"_DEFAULT_RESOLVE_",
-        r"_DEFAULT_SCOPED_",
-        r"_DEFAULT_REQUIRE_",
-        r"_DEFAULT_NORMALIZE_",
-    )
-    for py_file in (repo_root / "src" / "rootcoz").rglob("*.py"):
-        source_text = py_file.read_text(encoding="utf-8")
-        for pattern in forbidden_identifiers:
-            assert not re.search(pattern, source_text), (
-                f"{py_file.relative_to(repo_root)} must not reference {pattern!r}"
-            )

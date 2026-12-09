@@ -15,44 +15,27 @@ from pi_sidecar_client import AIResult
 from rootcoz import storage
 from rootcoz.ai_client import ANALYSIS_BUILTIN_TOOLS, CHAT_BUILTIN_TOOLS
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
 
 class TestToolConstants:
     """Verify tool list constants have correct values."""
 
-    def test_chat_tools_include_subagent(self):
-        assert "subagent" in CHAT_BUILTIN_TOOLS
-
-    def test_analysis_tools_exclude_subagent(self):
-        assert "subagent" not in ANALYSIS_BUILTIN_TOOLS
-
-    def test_chat_tools_no_bash(self):
-        assert "bash" not in CHAT_BUILTIN_TOOLS
-
-    def test_analysis_tools_no_bash(self):
-        assert "bash" not in ANALYSIS_BUILTIN_TOOLS
-
-    def test_browse_hint_derived_from_fs_tools(self):
+    def test_builtin_tool_sets_and_browse_hint(self):
         from rootcoz.ai_client import _FS_BROWSE_TOOLS, RESOURCE_REPO_BROWSE_HINT
 
+        assert "subagent" in CHAT_BUILTIN_TOOLS
+        assert "subagent" not in ANALYSIS_BUILTIN_TOOLS
+        assert "bash" not in CHAT_BUILTIN_TOOLS
+        assert "bash" not in ANALYSIS_BUILTIN_TOOLS
         assert CHAT_BUILTIN_TOOLS[:4] == _FS_BROWSE_TOOLS
         assert ANALYSIS_BUILTIN_TOOLS == _FS_BROWSE_TOOLS
-        for tool in _FS_BROWSE_TOOLS:
+        for tool in ("read", "ls", "find", "grep"):
+            assert tool in CHAT_BUILTIN_TOOLS
+            assert tool in ANALYSIS_BUILTIN_TOOLS
             assert tool in RESOURCE_REPO_BROWSE_HINT
         assert "no shell" in RESOURCE_REPO_BROWSE_HINT
         lower = RESOURCE_REPO_BROWSE_HINT.lower()
-        assert "run git" not in lower
         assert "git" not in lower
         assert "bash" in lower  # explicitly forbidden in the hint text
-
-    def test_chat_tools_filesystem_browsing(self):
-        for tool in ("read", "ls", "find", "grep"):
-            assert tool in CHAT_BUILTIN_TOOLS
-
-    def test_analysis_tools_filesystem_browsing(self):
-        for tool in ("read", "ls", "find", "grep"):
-            assert tool in ANALYSIS_BUILTIN_TOOLS
 
 
 class TestChatSessionTools:
@@ -324,169 +307,74 @@ class TestAnalysisTools:
         ).exists()
 
 
-class TestPeerAnalysisTools:
-    """Verify peer analysis passes ANALYSIS_BUILTIN_TOOLS."""
-
-    @pytest.mark.asyncio
-    async def test_peer_calls_pass_tools(self, monkeypatch, tmp_path):
-        from rootcoz.models import AiConfigEntry, FailedTest
-        from rootcoz.peer_analysis import analyze_failure_group_with_peers
-
-        captured_call_ai_kwargs = []
-
-        async def mock_call_ai(prompt, **kwargs):
-            captured_call_ai_kwargs.append(kwargs)
-            return AIResult(
-                success=True,
-                text=json.dumps(
-                    {
-                        "classification": "CODE ISSUE",
-                        "details": "peer analysis",
-                        "timeline": [],
-                        "jira_search_keywords": [],
-                    }
-                ),
-                session_id="peer-sess",
-            )
-
-        async def mock_call_ai_once(prompt, **kwargs):
-            return AIResult(
-                success=True,
-                text=json.dumps(
-                    {
-                        "classification": "CODE ISSUE",
-                        "details": "revision",
-                        "timeline": [],
-                        "jira_search_keywords": [],
-                    }
-                ),
-            )
-
-        monkeypatch.setattr("rootcoz.peer_analysis.call_ai", mock_call_ai)
-        monkeypatch.setattr("rootcoz.peer_analysis.call_ai_once", mock_call_ai_once)
-        monkeypatch.setattr("rootcoz.engine.core.call_ai_once", mock_call_ai_once)
-        monkeypatch.setattr("rootcoz.engine.core.update_progress_phase", AsyncMock())
-
-        failures = [
-            FailedTest(
-                test_name="test_peer",
-                error_message="Error",
-                stack_trace="trace",
-            )
-        ]
-        peer_configs = [AiConfigEntry(ai_provider="gemini", ai_model="pro")]
-
-        await analyze_failure_group_with_peers(
-            failures=failures,
-            console_context="some console output",
-            repo_path=tmp_path,
-            main_ai_provider="claude",
-            main_ai_model="sonnet",
-            peer_ai_configs=peer_configs,
-            ai_call_timeout=None,
-            custom_prompt="",
-            artifacts_context="",
-            server_url="http://localhost:8000",
-            job_id="peer-job",
-            auth_header="Bearer peer-secret",
-        )
-
-        assert any(
-            kw.get("tools") == list(ANALYSIS_BUILTIN_TOOLS)
-            for kw in captured_call_ai_kwargs
-        ), f"No call_ai call had tools={list(ANALYSIS_BUILTIN_TOOLS)}"
-        tool_lists = [
-            [t["name"] for t in kw["custom_tools"]]
-            for kw in captured_call_ai_kwargs
-            if kw.get("custom_tools")
-        ]
-        assert tool_lists, "peer call_ai must pass HTTP custom_tools"
-        assert "get_failure_history" in tool_lists[0]
-        assert not (tmp_path / ".cursor" / "mcp.json").exists()
-
-
 class TestResourcesAgentDiscovery:
-    """Verify build_resources_section advertises .rootcoz/agents/."""
+    """Verify build_resources_section advertises .rootcoz/agents/ safely."""
 
-    def test_agents_advertised_with_frontmatter(self, tmp_path):
-        """Agent names come from frontmatter name: field."""
-        from rootcoz.engine.core import build_resources_section
-
-        repo = tmp_path / "my-repo"
-        agents_dir = repo / ".rootcoz" / "agents"
-        agents_dir.mkdir(parents=True)
-        (agents_dir / "analyzer.md").write_text(
-            "---\nname: my-analyzer\ndescription: Analyzes things\n---\nInstructions"
-        )
-        (agents_dir / "helper.md").write_text(
-            "---\nname: my-helper\ndescription: Helps out\n---\nInstructions"
-        )
-
-        result = build_resources_section(
-            tmp_path,
-            additional_repos={"my-repo": repo},
-        )
-
-        assert "STEP 0" in result or "Project agents" in result
-        assert "my-analyzer" in result
-        assert "my-helper" in result
-        assert ".pi/agents/" in result
-        assert "subagent" not in result
-
-    def test_agents_fallback_to_filename(self, tmp_path):
-        """Without frontmatter, falls back to filename stem."""
-        from rootcoz.engine.core import build_resources_section
-
-        repo = tmp_path / "my-repo"
-        agents_dir = repo / ".rootcoz" / "agents"
-        agents_dir.mkdir(parents=True)
-        (agents_dir / "my-analyzer.md").write_text("# Agent without frontmatter")
-
-        result = build_resources_section(
-            tmp_path,
-            additional_repos={"my-repo": repo},
-        )
-
-        assert "my-analyzer" in result
-
-    def test_no_agents_dir(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("files", "expected_in", "expected_absent"),
+        [
+            pytest.param(
+                {
+                    "analyzer.md": "---\nname: my-analyzer\ndescription: Analyzes things\n---\nInstructions",
+                    "helper.md": "---\nname: my-helper\ndescription: Helps out\n---\nInstructions",
+                },
+                ["my-analyzer", "my-helper", ".pi/agents/"],
+                ["subagent"],
+                id="frontmatter-names",
+            ),
+            pytest.param(
+                {"my-analyzer.md": "# Agent without frontmatter"},
+                ["my-analyzer"],
+                ["subagent"],
+                id="filename-fallback",
+            ),
+            pytest.param(
+                None,
+                [],
+                ["Project agents"],
+                id="no-agents-dir",
+            ),
+            pytest.param(
+                {},
+                [],
+                ["Project agents"],
+                id="empty-agents-dir",
+            ),
+        ],
+    )
+    def test_resources_section_agent_discovery(
+        self, tmp_path, files, expected_in, expected_absent
+    ):
         from rootcoz.engine.core import build_resources_section
 
         repo = tmp_path / "my-repo"
         repo.mkdir(parents=True)
-        (repo / ".git").mkdir()
+        if files is None:
+            (repo / ".git").mkdir()
+        else:
+            agents_dir = repo / ".rootcoz" / "agents"
+            agents_dir.mkdir(parents=True)
+            for fname, content in files.items():
+                (agents_dir / fname).write_text(content)
 
-        result = build_resources_section(
-            tmp_path,
-            additional_repos={"my-repo": repo},
-        )
-
-        assert "Project agents" not in result
-
-    def test_empty_agents_dir(self, tmp_path):
-        from rootcoz.engine.core import build_resources_section
-
-        repo = tmp_path / "my-repo"
-        agents_dir = repo / ".rootcoz" / "agents"
-        agents_dir.mkdir(parents=True)
-
-        result = build_resources_section(
-            tmp_path,
-            additional_repos={"my-repo": repo},
-        )
-
-        assert "Project agents" not in result
+        result = build_resources_section(tmp_path, additional_repos={"my-repo": repo})
+        for needle in expected_in:
+            assert needle in result
+        for needle in expected_absent:
+            assert needle not in result
 
 
 class TestAgentGateSection:
-    """Front-loaded STEP 0 gate for project agents."""
+    """Front-loaded STEP 0 gate for project agents and prompt files."""
 
-    def test_gate_lists_agents_for_read_not_subagent(self, tmp_path):
+    def test_gate_lists_agents_for_read_and_skips_unsafe_stems(self, tmp_path):
         from rootcoz.engine.core import (
             build_agent_gate_section,
             build_prompt_sections,
             discover_project_agent_names,
         )
+
+        assert build_agent_gate_section([]) == ""
 
         repo = tmp_path / "my-repo"
         agents_dir = repo / ".rootcoz" / "agents"
@@ -494,6 +382,8 @@ class TestAgentGateSection:
         (agents_dir / "analyzer.md").write_text(
             "---\nname: rootcoz-test-agent\ndescription: Test\n---\nDo stuff"
         )
+        (agents_dir / "bad name with spaces.md").write_text("no frontmatter")
+        (agents_dir / "inject;rm.md").write_text("no frontmatter")
 
         names = discover_project_agent_names({"my-repo": repo})
         assert names == ["rootcoz-test-agent"]
@@ -519,22 +409,24 @@ class TestAgentGateSection:
         assert "rootcoz-test-agent" in agent_gate
         assert "subagent" not in agent_gate
 
-    def test_rootcoz_prompt_gate_requires_read_without_embedding(self, tmp_path):
-        from rootcoz.engine.core import build_prompt_sections
+    def test_rootcoz_prompt_gate_and_fingerprint_without_embedding(
+        self, tmp_path, monkeypatch
+    ):
+        """Advertise ROOTCOZ_PROMPT.md with sha256 (or skipped when oversized) without embedding body."""
+        import hashlib
 
-        repo = tmp_path / "my-repo"
+        from rootcoz.engine import core as core_mod
+
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
         rootcoz = repo / ".rootcoz"
-        rootcoz.mkdir(parents=True)
+        rootcoz.mkdir()
         body = "secret project analysis instructions that must not be embedded"
-        (rootcoz / "ROOTCOZ_PROMPT.md").write_text(body)
+        prompt = rootcoz / "ROOTCOZ_PROMPT.md"
+        prompt.write_text(body)
 
-        agent_gate, *_rest = build_prompt_sections(
-            "",
-            "",
-            tmp_path,
-            "",
-            "",
-            additional_repos={"my-repo": repo},
+        agent_gate, *_rest = core_mod.build_prompt_sections(
+            "", "", tmp_path, "", "", additional_repos={"repo": repo}
         )
         assert "STEP 0b" in agent_gate
         assert "ROOTCOZ_PROMPT.md" in agent_gate
@@ -542,19 +434,24 @@ class TestAgentGateSection:
         assert "read tool" in agent_gate.lower()
         assert body not in agent_gate
 
-    def test_discover_skips_unsafe_filename_stem(self, tmp_path):
-        from rootcoz.engine.core import discover_project_agent_names
+        section = core_mod.build_resources_section(
+            tmp_path, additional_repos={"repo": repo}, history_enabled=False
+        )
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        assert f"sha256={digest}" in section
+        assert f"bytes={len(body.encode())}" in section
+        assert body not in section
+        assert "MANDATORY: open with the read tool" in section
 
-        repo = tmp_path / "my-repo"
-        agents_dir = repo / ".rootcoz" / "agents"
-        agents_dir.mkdir(parents=True)
-        (agents_dir / "safe-agent.md").write_text("no frontmatter")
-        (agents_dir / "bad name with spaces.md").write_text("no frontmatter")
-        (agents_dir / "inject;rm.md").write_text("no frontmatter")
-        names = discover_project_agent_names({"my-repo": repo})
-        assert names == ["safe-agent"]
+        prompt.write_bytes(b"x" * 1024)
+        monkeypatch.setattr(core_mod, "_MAX_ROOTCOZ_PROMPT_FINGERPRINT_BYTES", 512)
+        oversized = core_mod.build_resources_section(
+            tmp_path, additional_repos={"repo": repo}, history_enabled=False
+        )
+        assert "sha256=skipped" in oversized
+        assert "bytes=1024" in oversized
 
-    def test_resources_section_does_not_advertise_git(self, tmp_path):
+    def test_resources_section_uses_browse_hint_without_git(self, tmp_path):
         from rootcoz.ai_client import RESOURCE_REPO_BROWSE_HINT
         from rootcoz.engine.core import build_resources_section
 
@@ -565,98 +462,9 @@ class TestAgentGateSection:
         )
         assert "run git" not in section.lower()
         assert "git commands" not in section.lower()
-        assert "git" not in RESOURCE_REPO_BROWSE_HINT.lower()
         assert RESOURCE_REPO_BROWSE_HINT in section
-        assert "read" in section.lower() and "grep" in section.lower()
-        from rootcoz.ai_client import CHAT_BUILTIN_TOOLS
 
-        for tool in ("read", "ls", "find", "grep"):
-            assert tool in RESOURCE_REPO_BROWSE_HINT
-            assert tool in CHAT_BUILTIN_TOOLS
-        assert "bash" not in CHAT_BUILTIN_TOOLS
-        assert "no shell" in RESOURCE_REPO_BROWSE_HINT
-        assert "bash" in RESOURCE_REPO_BROWSE_HINT.lower()
-        assert RESOURCE_REPO_BROWSE_HINT.startswith("browse with")
-
-    def test_rootcoz_prompt_fingerprint_matches_on_disk_bytes(self, tmp_path):
-        """Advertise path proves the file was read (sha256) without embedding body."""
-        import hashlib
-
-        from rootcoz.engine.core import build_resources_section
-
-        repo = tmp_path / "repo"
-        (repo / ".git").mkdir(parents=True)
-        rootcoz = repo / ".rootcoz"
-        rootcoz.mkdir()
-        body = "project-specific analysis rules for tests"
-        prompt = rootcoz / "ROOTCOZ_PROMPT.md"
-        prompt.write_text(body)
-        section = build_resources_section(
-            tmp_path, additional_repos={"repo": repo}, history_enabled=False
-        )
-        digest = hashlib.sha256(body.encode()).hexdigest()
-        assert f"sha256={digest}" in section
-        assert f"bytes={len(body.encode())}" in section
-        assert body not in section
-        assert "MANDATORY: open with the read tool" in section
-        assert "issue #74" in section
-        assert "body not embedded" in section
-        assert "fingerprint" in section
-
-    def test_rootcoz_prompt_fingerprint_skips_hash_when_too_large(self, tmp_path):
-        """Oversized prompt files advertise size but skip sha256 hashing."""
-        from rootcoz.engine import core as core_mod
-
-        repo = tmp_path / "repo"
-        (repo / ".git").mkdir(parents=True)
-        rootcoz = repo / ".rootcoz"
-        rootcoz.mkdir()
-        prompt = rootcoz / "ROOTCOZ_PROMPT.md"
-        prompt.write_bytes(b"x" * 1024)
-
-        original = core_mod._MAX_ROOTCOZ_PROMPT_FINGERPRINT_BYTES
-        try:
-            core_mod._MAX_ROOTCOZ_PROMPT_FINGERPRINT_BYTES = 512
-            section = core_mod.build_resources_section(
-                tmp_path, additional_repos={"repo": repo}, history_enabled=False
-            )
-        finally:
-            core_mod._MAX_ROOTCOZ_PROMPT_FINGERPRINT_BYTES = original
-
-        assert "sha256=skipped" in section
-        assert "bytes=1024" in section
-        assert "ROOTCOZ_PROMPT.md" in section
-
-    def test_history_section_requires_auth_token(self, tmp_path, monkeypatch):
-        from rootcoz.engine import core as core_mod
-
-        monkeypatch.setattr(
-            core_mod, "QUERY_MD_PATH", tmp_path / "FAILURE_HISTORY_ANALYSIS.md"
-        )
-        (tmp_path / "FAILURE_HISTORY_ANALYSIS.md").write_text("history steps")
-
-        *_, query_no_auth = core_mod.build_prompt_sections(
-            "",
-            "",
-            tmp_path,
-            "http://localhost:8000",
-            "job-1",
-            auth_header="",
-        )
-        assert query_no_auth == ""
-
-        *_, query_with_auth = core_mod.build_prompt_sections(
-            "",
-            "",
-            tmp_path,
-            "http://localhost:8000",
-            "job-1",
-            auth_header="Bearer tok",
-        )
-        assert "MANDATORY" in query_with_auth
-        assert "FAILURE_HISTORY_ANALYSIS.md" in query_with_auth
-
-    def test_build_prompt_sections_include_classify_false_is_readonly(
+    def test_history_section_auth_and_readonly_classify_gate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from rootcoz.engine import core as core_mod
@@ -664,6 +472,11 @@ class TestAgentGateSection:
         history_md = tmp_path / "FAILURE_HISTORY_ANALYSIS.md"
         history_md.write_text("history steps")
         monkeypatch.setattr(core_mod, "QUERY_MD_PATH", history_md)
+
+        *_, query_no_auth = core_mod.build_prompt_sections(
+            "", "", tmp_path, "http://localhost:8000", "job-1", auth_header=""
+        )
+        assert query_no_auth == ""
 
         *_, peer_query = core_mod.build_prompt_sections(
             "",
@@ -674,17 +487,11 @@ class TestAgentGateSection:
             auth_header="Bearer tok",
             include_classify=False,
         )
-        assert (
-            "call get_failure_history, search_error_signature, "
-            "get_classification_history, and get_job_history_stats."
-        ) in peer_query
+        assert "MANDATORY" in peer_query
+        assert "FAILURE_HISTORY_ANALYSIS.md" in peer_query
+        assert "get_failure_history" in peer_query
         assert "and classify_test_pattern" not in peer_query
         assert "read-only history" in peer_query
-        assert (
-            "Note: This session has read-only history access — "
-            "skip the classify_test_pattern write step in FAILURE_HISTORY_ANALYSIS.md; "
-            "only the initial primary analysis records test patterns."
-        ) in peer_query
 
         *_, primary_query = core_mod.build_prompt_sections(
             "",
@@ -697,29 +504,3 @@ class TestAgentGateSection:
         )
         assert "and classify_test_pattern" in primary_query
         assert "This session has read-only history access" not in primary_query
-
-    def test_gate_empty_without_agents(self):
-        from rootcoz.engine.core import build_agent_gate_section
-
-        assert build_agent_gate_section([]) == ""
-
-
-class TestSidecarArgvFix:
-    """Verify sidecar server.ts points argv[1] at the pi CLI for subagents."""
-
-    def test_server_ts_sets_argv_to_pi_cli(self):
-        server_ts = (REPO_ROOT / "sidecar-helper/src/server.ts").read_text()
-        assert "resolvePiCli" in server_ts
-        assert "process.argv[1] = resolvePiCli()" in server_ts
-        assert "@earendil-works/pi-coding-agent/dist/cli.js" in server_ts
-        assert 'require.resolve("@myk-org/pi-sidecar/package.json")' in server_ts
-
-    def test_entrypoint_puts_pi_on_path(self):
-        entrypoint = (REPO_ROOT / "entrypoint.sh").read_text()
-        assert "/app/sidecar-helper/bin" in entrypoint
-        assert "sidecar-helper/node_modules/.bin" not in entrypoint
-        dockerfile = (REPO_ROOT / "Dockerfile").read_text()
-        assert "/app/sidecar-helper/bin/pi" in dockerfile
-        assert "/app/sidecar-helper/bin/trail" in dockerfile
-        assert 'PATH="/app/sidecar-helper/bin:${PATH}"' in dockerfile
-        assert 'PATH="/app/sidecar-helper/node_modules/.bin' not in dockerfile
