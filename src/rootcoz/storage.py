@@ -14682,6 +14682,21 @@ async def get_latest_chat_session(job_id: str, username: str) -> dict[str, Any] 
         return await _latest_chat_session_on(db, job_id, username)
 
 
+async def get_chat_session_thinking_level(session_id: str) -> str | None:
+    """Return the persisted thinking_level for a chat session_id, if known."""
+    if not session_id:
+        return None
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT thinking_level FROM chat_messages "
+            "WHERE session_id = ? AND thinking_level != '' "
+            "ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        )
+        row = await cursor.fetchone()
+        return str(row["thinking_level"]) if row and row["thinking_level"] else None
+
+
 async def count_chat_messages(job_id: str, username: str = "") -> int:
     """Count total chat messages for a job."""
     async with _connect_db() as db:

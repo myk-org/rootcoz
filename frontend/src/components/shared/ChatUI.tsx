@@ -781,7 +781,7 @@ export function ChatUI({
       const effectiveThinkingLevel =
         isModelReasoningSupported(providers, aiProvider, aiModel) === false
           ? 'off'
-          : thinkingLevel
+          : thinkingLevel || 'off'
       const result = await api.post<{
         ready: boolean
         session_id?: string
@@ -789,9 +789,7 @@ export function ChatUI({
       }>(`${apiBasePath}/init`, {
         ai_provider: aiProvider,
         ai_model: aiModel,
-        ...(effectiveThinkingLevel && effectiveThinkingLevel !== 'off'
-          ? { thinking_level: effectiveThinkingLevel }
-          : {}),
+        thinking_level: effectiveThinkingLevel,
       })
       if (!mountedRef.current) return
       if (!result.ready || !result.session_id) {

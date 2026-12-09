@@ -21,6 +21,7 @@ function isSupportChatConfig(value: unknown): value is SupportChatConfig {
 
 export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportChatDrawerProps) {
   const [liveConfig, setLiveConfig] = useState<SupportChatConfig>(config)
+  const [activeSessionThinking, setActiveSessionThinking] = useState<string | null>(null)
   const [proposals, setProposals] = useState<SupportChatProposal[]>([])
   const [renderedMessageIds, setRenderedMessageIds] = useState<Set<number>>(() => new Set())
 
@@ -57,6 +58,12 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
       if (isSupportChatConfig(payload.config)) {
         setLiveConfig(payload.config)
         onConfigUpdated?.(payload.config)
+      }
+      if (payload.active_session && typeof payload.active_session === 'object') {
+        const sessionObj = payload.active_session as { thinking_level?: string }
+        setActiveSessionThinking(sessionObj.thinking_level || 'off')
+      } else {
+        setActiveSessionThinking(null)
       }
     },
     [onConfigUpdated],
@@ -97,9 +104,10 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   )
 
   const isConfigured = Boolean(liveConfig.configured && liveConfig.provider && liveConfig.model)
+  const effectiveThinking = activeSessionThinking ?? liveConfig.thinking_level ?? 'off'
   const thinkingSuffix =
-    liveConfig.thinking_level && liveConfig.thinking_level !== 'off'
-      ? ` · Thinking: ${liveConfig.thinking_level}`
+    effectiveThinking && effectiveThinking !== 'off'
+      ? ` · Thinking: ${effectiveThinking}`
       : ''
   const modelLabel = isConfigured
     ? `${liveConfig.provider} / ${liveConfig.model}${thinkingSuffix}`

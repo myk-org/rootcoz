@@ -1914,12 +1914,17 @@ async def _create_with_refusal_mapping(
     raise refusal
 
 
+_CHAT_THINKING_CAP_EXCEEDED_ERROR = (
+    "Chat session thinking level exceeds current limit; Start a new chat"
+)
+
 # Status-free failures rootcoz writes itself. Each sentence *is* the recovery
 # step, so the chat mapper forwards it verbatim; anything else without a status
 # is a provider/library text and is replaced instead of echoed.
 _ROOTCOZ_ACTIONABLE_ERRORS = (
     "AI session unavailable",
     "Chat credential unavailable; Start a new chat",
+    _CHAT_THINKING_CAP_EXCEEDED_ERROR,
     "Server provider access requires an administrator grant",
 )
 # The two variable sentences, matched whole with every slot bounded: a sidecar
@@ -2314,6 +2319,11 @@ async def _create_sidecar_session_raw(
         "cwd": cwd or tempfile.gettempdir(),
         "thinking_level": effective_thinking_level,
     }
+    if max_thinking_level is not None:
+        # Disable sidecar backup-model failover on free-capped sessions so a
+        # failed primary turn cannot switch to a backup whose minimum thinking
+        # level exceeds free_models_max_thinking_level.
+        session_body["backup_models"] = []
     for field, value in (
         ("agent_dir", agent_dir),
         ("custom_tools", custom_tools),
@@ -3096,6 +3106,73 @@ async def _fail_closed_on_rotation(
     return collapsed
 
 
+async def _resolve_persisted_session_thinking(session_id: str | None) -> str | None:
+    """Resolve a session's applied thinking level from memory or DB."""
+    if not session_id:
+        return None
+    cached = get_session_thinking_level(session_id)
+    if cached is not None:
+        return cached
+    try:
+        from rootcoz.storage import get_chat_session_thinking_level
+
+        persisted = await get_chat_session_thinking_level(session_id)
+    except Exception:
+        logger.debug(
+            "Unable to read persisted thinking_level for session %s",
+            session_id,
+            exc_info=True,
+        )
+        return None
+    if persisted and persisted in THINKING_LEVELS:
+        _remember_session_thinking_level(session_id, persisted)
+        return persisted
+    return None
+
+
+async def _resolve_result_thinking_level(
+    result: AIResult,
+    *,
+    provider: str,
+    model: str,
+    fallback_thinking: str,
+    session_id: str | None = None,
+) -> str:
+    """Derive the effective thinking_level to attach to an AIResult.
+
+    Shared by ``call_ai`` and ``call_ai_once`` so backup failover, resumed
+    sessions (even after restart), and non-reasoning models stay consistent.
+    """
+    usage = getattr(result, "usage", None)
+    usage_provider = getattr(usage, "provider", "") if usage is not None else ""
+    usage_model = getattr(usage, "model", "") if usage is not None else ""
+    switched_backup = bool(
+        usage_provider
+        and usage_model
+        and (
+            normalize_provider(usage_provider) != normalize_provider(provider)
+            or usage_model != model
+        )
+    )
+    if (
+        switched_backup
+        and _catalog_model_reasoning(usage_provider, usage_model) is False
+    ):
+        return DEFAULT_THINKING_LEVEL
+
+    applied_sid = (
+        getattr(result, "transcript_session_id", None)
+        or getattr(result, "session_id", None)
+        or session_id
+    )
+    reported = await _resolve_persisted_session_thinking(applied_sid)
+    if reported is not None:
+        return reported
+    if _catalog_model_reasoning(provider, model) is False:
+        return DEFAULT_THINKING_LEVEL
+    return fallback_thinking
+
+
 async def call_ai(
     *args: Any,
     ai_provider: str = "",
@@ -3247,21 +3324,23 @@ async def call_ai(
             )
         kwargs["should_abort"] = should_abort
     ceiling = await free_model_thinking_ceiling(username, source)
-    if (
-        session_id
-        and ceiling is not None
-        and THINKING_LEVELS.index(requested_thinking) > THINKING_LEVELS.index(ceiling)
-    ):
-        logger.info(
-            "Chat session refused: session thinking_level=%s exceeds lowered cap=%s",
-            requested_thinking,
-            ceiling,
+    if session_id and ceiling is not None:
+        active_session_thinking = (
+            await _resolve_persisted_session_thinking(session_id) or requested_thinking
         )
-        return AIResult(
-            success=False,
-            text="Chat session thinking level exceeds current limit; start a new chat",
-            error="Chat session thinking level exceeds current limit; start a new chat",
-        )
+        if THINKING_LEVELS.index(active_session_thinking) > THINKING_LEVELS.index(
+            ceiling
+        ):
+            logger.info(
+                "AI session refused: session thinking_level=%s exceeds lowered cap=%s",
+                active_session_thinking,
+                ceiling,
+            )
+            return AIResult(
+                success=False,
+                text=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
+                error=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
+            )
     effective_thinking = await effective_thinking_level_for_call(
         username, provider, model, source, requested_thinking
     )
@@ -3313,16 +3392,13 @@ async def call_ai(
                 error="Server provider access requires an administrator grant",
             )
     result.credential_source = source
-    applied_sid = getattr(result, "transcript_session_id", None) or getattr(
-        result, "session_id", None
+    result.thinking_level = await _resolve_result_thinking_level(
+        result,
+        provider=provider,
+        model=model,
+        fallback_thinking=requested_thinking if session_id else effective_thinking,
+        session_id=session_id,
     )
-    reported_thinking = get_session_thinking_level(applied_sid)
-    if reported_thinking is not None:
-        result.thinking_level = reported_thinking
-    elif _catalog_model_reasoning(provider, model) is False:
-        result.thinking_level = DEFAULT_THINKING_LEVEL
-    else:
-        result.thinking_level = requested_thinking if session_id else effective_thinking
     if not session_id and result.session_id and user_key is None:
         await _remember_session_source(
             result.session_id, provider, account_id, pre_server_gen
@@ -3402,16 +3478,12 @@ async def call_ai_once(
         if await get_server_credential_generation(provider) != pre_server_gen:
             return await _fail_closed_on_rotation(result, get_sidecar_client())
     result.credential_source = source_label
-    applied_sid = getattr(result, "transcript_session_id", None) or getattr(
-        result, "session_id", None
+    result.thinking_level = await _resolve_result_thinking_level(
+        result,
+        provider=provider,
+        model=model,
+        fallback_thinking=effective_thinking,
     )
-    reported_thinking = get_session_thinking_level(applied_sid)
-    if reported_thinking is not None:
-        result.thinking_level = reported_thinking
-    elif _catalog_model_reasoning(provider, model) is False:
-        result.thinking_level = DEFAULT_THINKING_LEVEL
-    else:
-        result.thinking_level = effective_thinking
     return result
 
 

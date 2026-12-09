@@ -131,7 +131,31 @@ describe('ThinkingLevelPicker', () => {
     expect(trigger).toHaveAttribute('aria-disabled', 'true')
     expect(trigger).toHaveTextContent('off')
     expect(screen.getByTestId('non-reasoning-hint')).toHaveTextContent(NON_REASONING_HINT)
-    // Parent form state is also reset to 'off' so non-reasoning models never send 'high'
+    // Never dirties parent form state on initial mount or Cancel restore
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('resets parent state to off when switching from a reasoning model to a non-reasoning model', () => {
+    const onChange = vi.fn()
+    const { rerender } = render(
+      <ThinkingLevelPicker
+        value="high"
+        onChange={onChange}
+        provider="openai"
+        model="o3"
+        label="AI thinking level"
+      />,
+    )
+    expect(onChange).not.toHaveBeenCalled()
+    rerender(
+      <ThinkingLevelPicker
+        value="high"
+        onChange={onChange}
+        provider="openai"
+        model="gpt-4o"
+        label="AI thinking level"
+      />,
+    )
     expect(onChange).toHaveBeenCalledWith('off')
   })
 

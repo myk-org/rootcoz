@@ -809,3 +809,105 @@ def test_support_chat_thinking_level_setting_and_config_payload(
     payload = main._chat_runtime.support_chat_config_payload()
     assert payload["thinking_level"] == "medium"
     clear_settings_cache()
+
+
+@pytest.mark.asyncio
+async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover Qodo round-2 fixes: actionable cap error, backup_models=[], clamped retry,
+    switched non-reasoning backup attribution, and post-restart DB session level."""
+    # 1. Actionable cap error survives format_chat_ai_user_error verbatim
+    assert (
+        ai_client.format_chat_ai_user_error(ai_client._CHAT_THINKING_CAP_EXCEEDED_ERROR)
+        == ai_client._CHAT_THINKING_CAP_EXCEEDED_ERROR
+    )
+
+    # 2. Free-capped session creation sends backup_models=[] to block unchecked failover
+    resp = MagicMock()
+    resp.raise_for_status = MagicMock()
+    resp.json = MagicMock(
+        return_value={"session_id": "sess-free-nobackup", "thinking_level": "low"}
+    )
+    client = MagicMock()
+    client._client = MagicMock()
+    client._client.post = AsyncMock(return_value=resp)
+    sid = await ai_client._create_sidecar_session_raw(
+        client,
+        provider="openai",
+        model="o3",
+        system_prompt="hi",
+        tools=[],
+        api_key="dummy-credential-value",  # pragma: allowlist secret
+        thinking_level="low",
+        max_thinking_level="low",
+    )
+    assert sid == "sess-free-nobackup"
+    sent_body = client._client.post.await_args.kwargs["json"]
+    assert sent_body["backup_models"] == []
+
+    # 3. Retrying unchanged requested level when sidecar clamped xhigh->high does not 409
+    db_path = tmp_path / "round2.db"
+    monkeypatch.setattr(storage, "DB_PATH", db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    clear_settings_cache()
+    clear_db_settings_cache()
+    await storage.init_db()
+    await storage.create_user("alice", role="reviewer")
+    await storage.add_chat_message(
+        job_id="job-r2",
+        role="assistant",
+        content="",
+        username="alice",
+        ai_provider="openai",
+        ai_model="o3",
+        session_id="sess-clamped",
+        status="completed",
+        thinking_level="high",
+    )
+    runtime = main._chat_runtime
+    runtime.chat_session_requested_thinking["sess-clamped"] = "xhigh"
+    await runtime._check_chat_thinking_level(
+        "job-r2", "alice", "openai", "o3", "user", "xhigh"
+    )
+    with pytest.raises(main.HTTPException) as exc_info:
+        await runtime._check_chat_thinking_level(
+            "job-r2", "alice", "openai", "o3", "user", "low"
+        )
+    assert exc_info.value.status_code == 409
+
+    # 4. Post-restart resumed session reads persisted DB thinking_level (not fallback "off")
+    ai_client._session_thinking_levels.pop("sess-clamped", None)
+    resumed_res = ai_client.AIResult(success=True, text="ok", session_id="sess-clamped")
+    resolved = await ai_client._resolve_result_thinking_level(
+        resumed_res,
+        provider="openai",
+        model="o3",
+        fallback_thinking="off",
+        session_id="sess-clamped",
+    )
+    assert resolved == "high"
+
+    # 5. Backup failover to a non-reasoning model reports "off" instead of cached "high"
+    monkeypatch.setattr(
+        ai_client,
+        "_catalog_model_reasoning",
+        lambda p, m: m != "gpt-4o",
+    )
+    backup_res = ai_client.AIResult(
+        success=True,
+        text="ok",
+        session_id="sess-clamped",
+        usage=pi_sidecar_client.AITokenUsage(provider="openai", model="gpt-4o"),
+    )
+    assert (
+        await ai_client._resolve_result_thinking_level(
+            backup_res,
+            provider="openai",
+            model="o3",
+            fallback_thinking="high",
+            session_id="sess-clamped",
+        )
+        == "off"
+    )
+    clear_settings_cache()

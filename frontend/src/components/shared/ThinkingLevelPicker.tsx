@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { SearchableMultiSelect, type SearchableMultiSelectOption } from '@/components/ui/searchable-multi-select'
 import { isModelReasoningSupported, useProviderCatalog } from '@/lib/providerCatalog'
 import { THINKING_LEVELS } from '@/lib/peerConfigs'
@@ -44,14 +44,18 @@ export function ThinkingLevelPicker({
   const nonReasoning = reasoningSupported === false
   const effectiveDisabled = disabled || nonReasoning
 
-  // When switching from a reasoning model to a non-reasoning model, reset any
-  // non-off value in parent form state so the submitted payload matches the
-  // displayed effective "off" level.
+  // Only reset parent form state when the user switches the selected
+  // provider/model to a non-reasoning model — never on initial mount or when
+  // Cancel restores a saved config, so read-only/unmodified forms stay clean.
+  const pairKey = `${provider ?? ''}\0${model ?? ''}`
+  const prevPairRef = useRef(pairKey)
   useEffect(() => {
+    if (prevPairRef.current === pairKey) return
+    prevPairRef.current = pairKey
     if (nonReasoning && value !== '' && value !== 'off') {
       onChange('off')
     }
-  }, [nonReasoning, value, onChange])
+  }, [pairKey, nonReasoning, value, onChange])
 
   const options: SearchableMultiSelectOption[] = [
     ...(allowInherit ? [{ value: INHERIT_SENTINEL, label: inheritLabel }] : []),

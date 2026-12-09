@@ -18,7 +18,7 @@ import { Toggle } from '@/components/shared/Toggle'
 import { FieldLabel } from '@/components/shared/FieldLabel'
 import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
 import { CredentialAccessNotice } from '@/components/shared/CredentialAccessNotice'
-import { completeAiPairOverride, isAnalysisFormAiUnavailable, isModelReasoningSupported, normalizeProvider, useProviderCatalog } from '@/lib/providerCatalog'
+import { completeAiPairOverride, isAnalysisFormAiUnavailable, normalizeProvider, useProviderCatalog } from '@/lib/providerCatalog'
 import { resolvedPeerConfigs } from '@/lib/peerDebate'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
@@ -166,10 +166,6 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     setSubmitting(true)
     setError('')
     try {
-      const effectiveThinkingLevel =
-        isModelReasoningSupported(providers, aiProvider, aiModel) === false
-          ? 'off'
-          : aiThinkingLevel
       const body: Record<string, unknown> = {
         // A filled pair is sent as an override; a pair the user CLEARED from a
         // job that had one is sent as explicit empty strings so the backend
@@ -181,8 +177,8 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
           : hadStoredAiPair
             ? { ai_provider: '', ai_model: '' }
             : {}),
-        ...(effectiveThinkingLevel
-          ? { ai_thinking_level: effectiveThinkingLevel }
+        ...(aiThinkingLevel
+          ? { ai_thinking_level: aiThinkingLevel }
           : hadStoredThinkingLevel
             ? { ai_thinking_level: '' }
             : {}),
@@ -227,7 +223,6 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     aiThinkingLevel,
     hadStoredAiPair,
     hadStoredThinkingLevel,
-    providers,
     aiUnavailable,
     aiCallTimeout,
     rawPrompt,
