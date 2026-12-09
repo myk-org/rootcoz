@@ -123,14 +123,36 @@ def test_a_public_sso_route_answers_without_a_session(path: str) -> None:
 
 
 def test_the_guide_docs_routes_stay_public_and_documented() -> None:
-    """Versioned static docs under /guide stay public and named in api-reference.md."""
+    """Versioned static docs under /guide stay public and named in the docs."""
     for path in (
         "/guide",
         "/guide/",
         "/guide/quickstart.html",
         "/guide/assets/style.css",
+        "/guide/assets/search.js",
+        "/guide/search-index.json",
+        "/guide/llms.txt",
+        "/guide/llms-full.txt",
     ):
         assert _public(path), f"{path} must stay public — static product docs"
-    assert not _public("/guide-private"), "prefix lookalikes must stay authenticated"
+    for path in (
+        "/guide-private",
+        "/guide/admin",
+        "/guide/api/secret",
+        "/guide/nested/page.html",
+        "/guide/assets/nested/style.css",
+        "/guide/assets/evil.txt",
+        "/guide/.hidden",
+    ):
+        assert not _public(path), f"{path} must stay authenticated — not a doc shape"
     assert "`/guide`" in API_REFERENCE
     assert "`/guide/{path}`" in API_REFERENCE
+    for doc in (
+        "/guide",
+        "/guide/<page>.html",
+        "/guide/assets/<asset>",
+        "/guide/search-index.json",
+        "/guide/llms.txt",
+        "/guide/llms-full.txt",
+    ):
+        assert doc in AGENTS, f"{doc} must be named in AGENTS.md"

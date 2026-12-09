@@ -3714,9 +3714,20 @@ if _FRONTEND_DIR.is_dir():
     )
     logger.info("Static assets directory mounted at /assets/")
 
-# Versioned static documentation site (built into /app/docs-site by Dockerfile)
+# Versioned static documentation site (built into /usr/share/rootcoz/docs-site by Dockerfile)
 PUBLIC_DOCS_FALLBACK_URL = "https://myk-org.github.io/rootcoz/"
-_DEFAULT_DOCS_SITE_DIR = Path("/app/docs-site")
+_DEFAULT_DOCS_SITE_DIR = Path("/usr/share/rootcoz/docs-site")
+_GUIDE_DOCS_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' https://api.github.com; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'self'"
+)
 
 
 def _get_docs_site_dir() -> Path | None:
@@ -3771,6 +3782,14 @@ def _resolve_guide_file(docs_dir: Path, doc_path: str) -> Path | None:
         return None
 
     return resolved
+
+
+def _lookup_guide_target(doc_path: str) -> tuple[bool, Path | None]:
+    """Locate the docs root and resolve *doc_path* synchronously (for thread offload)."""
+    docs_dir = _get_docs_site_dir()
+    if docs_dir is None:
+        return (False, None)
+    return (True, _resolve_guide_file(docs_dir, doc_path))
 
 
 if (_initial_docs_dir := _get_docs_site_dir()) is not None:
@@ -25496,8 +25515,8 @@ async def redirect_guide_root() -> RedirectResponse:
 @app.get("/guide/{doc_path:path}", include_in_schema=False)
 async def serve_guide_docs(doc_path: str = "") -> Response:
     """Serve versioned static documentation built into the image."""
-    docs_dir = _get_docs_site_dir()
-    if docs_dir is None:
+    has_site, resolved = await asyncio.to_thread(_lookup_guide_target, doc_path)
+    if not has_site:
         if doc_path in ("", "index.html"):
             logger.info(
                 "Built docs site not present; redirecting /guide/%s to %s",
@@ -25507,13 +25526,16 @@ async def serve_guide_docs(doc_path: str = "") -> Response:
             return RedirectResponse(url=PUBLIC_DOCS_FALLBACK_URL, status_code=302)
         raise HTTPException(status_code=404, detail="Documentation not found")
 
-    resolved = _resolve_guide_file(docs_dir, doc_path)
     if resolved is None:
         raise HTTPException(status_code=404, detail="Documentation page not found")
 
     return FileResponse(
         resolved,
-        headers={"X-Content-Type-Options": "nosniff"},
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": _GUIDE_DOCS_CSP,
+            "Cache-Control": "no-cache",
+        },
     )
 
 

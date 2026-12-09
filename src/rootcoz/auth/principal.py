@@ -101,16 +101,22 @@ PUBLIC_EXACT_PATHS: frozenset[str] = frozenset(
         "/redoc",
         # Versioned static product documentation served from the image (#753).
         "/guide",
+        "/guide/search-index.json",
+        "/guide/llms.txt",
+        "/guide/llms-full.txt",
     }
 )
 
 #: Compiled route-shape patterns for parameterised anonymous routes.
 #: Exactly ``/api/auth/sso/{provider}/login`` and ``/api/auth/sso/{provider}/callback``:
 #: matching the exact shape keeps any future authenticated route under
-#: ``/api/auth/sso/`` private. ``/guide/...`` serves static product docs only.
+#: ``/api/auth/sso/`` private. For ``/guide/``, only top-level static ``*.html``
+#: pages and ``/guide/assets/*`` static assets are matched so any future non-doc
+#: route under ``/guide/`` remains private.
 PUBLIC_ROUTE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/api/auth/sso/[^/]+/(login|callback)$"),
-    re.compile(r"^/guide/.*$"),
+    re.compile(r"^/guide/[^/]+\.html$"),
+    re.compile(r"^/guide/assets/[^/]+\.(?:css|js|svg|png|jpg|jpeg|webp|ico|woff2?)$"),
 )
 
 

@@ -72,12 +72,17 @@ RUN set -e \
     && find /sidecar/dist /sidecar/node_modules /sidecar/package.json -not -type l -exec chmod g+w {} +
 
 # Documentation build stage — renders docs/*.md + docs/nav.json into a static site
-# and stages only the generated web outputs with read-only permissions (a+rX,go-w).
+# using the uv.lock-pinned pi-docsite dependency group and stages only the generated
+# web outputs with read-only permissions (a+rX,go-w).
 FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim AS docs-builder
+
+WORKDIR /docs-build
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project --only-group docs
 
 WORKDIR /docs-src
 COPY docs/*.md docs/nav.json ./
-RUN uvx pi-docsite --docs-dir /docs-src \
+RUN /docs-build/.venv/bin/pi-docsite --docs-dir /docs-src \
         --project-name rootcoz \
         --repo-url https://github.com/myk-org/rootcoz \
         --tagline "AI-powered CI failure analysis for Jenkins, Prow, and JUnit XML" \
@@ -158,8 +163,10 @@ COPY --chown=appuser:0 --from=builder /app/src /app/src
 # Copy built frontend assets from frontend builder (already g+w)
 COPY --chown=appuser:0 --from=frontend-builder /frontend/dist /app/frontend/dist
 
-# Copy built versioned documentation site (read-only root:0, a+rX,go-w)
-COPY --chown=root:0 --from=docs-builder /docs-site /app/docs-site
+# Copy built versioned documentation site under a root-owned, non-writable parent
+# (/usr/share/rootcoz is 0755 root:0, preventing appuser/GID-0 from renaming or replacing it)
+RUN mkdir -p /usr/share/rootcoz && chown root:0 /usr/share/rootcoz && chmod 0755 /usr/share/rootcoz
+COPY --chown=root:0 --from=docs-builder /docs-site /usr/share/rootcoz/docs-site
 
 # Copy sidecar (already pruned and g+w)
 COPY --chown=appuser:0 --from=sidecar-builder /sidecar/dist /app/sidecar-helper/dist
