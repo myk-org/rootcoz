@@ -2649,7 +2649,7 @@ class TestLifecycleAndResiduals:
                 async with main._hold_attachment_scope_locks(f"owner:{uid_slow}"):
                     await issue_attachments.write_owner_delete_marker(uid_slow)
                     assert await storage.delete_user("slow-tracker-user")
-                    await main._cleanup_deleted_owner_attachments(uid_slow)
+                    assert await main._cleanup_deleted_owner_attachments(uid_slow)
 
             await asyncio.wait_for(delete_user_now(), timeout=10.0)
             assert not await storage.user_id_exists(uid_slow)
