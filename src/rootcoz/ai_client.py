@@ -2834,12 +2834,22 @@ async def call_ai(
     ai_provider: str = "",
     ai_model: str = "",
     pinned_credential_source: str | None = None,
+    force_credential_source: bool = False,
     **kwargs: Any,
 ) -> AIResult:
     """Call Pi-sidecar with a validated, unchanged catalog pair."""
     on_delta: Callable[[str], None] | None = kwargs.pop("on_delta", None)
     accept_turn: Callable[[str], bool] | None = kwargs.pop("accept_turn", None)
-    selection = await ai_catalog.resolve_ai_selection(ai_provider, ai_model)
+    preferred_source: ai_catalog.CredentialSource | None = (
+        pinned_credential_source  # type: ignore[assignment]
+        if force_credential_source and pinned_credential_source in ("user", "server")
+        else None
+    )
+    selection = await ai_catalog.resolve_ai_selection(
+        ai_provider,
+        ai_model,
+        preferred_source=preferred_source,
+    )
     provider, model = selection.as_pair()
     # user key drives the credential source; a server key (#347) only
     # replaces the deployment's env/ambient credentials inside the session.

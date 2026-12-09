@@ -29,6 +29,10 @@ from fastapi import HTTPException
 from rootcoz import storage
 
 
+def _noop_revoke_support_tool_tokens(username: str) -> None:
+    return None
+
+
 @dataclass(frozen=True)
 class UserDeleteHooks:
     """Injected filesystem/runtime callbacks so ``auth`` never imports ``main``."""
@@ -40,6 +44,7 @@ class UserDeleteHooks:
     cleanup_admin_artifacts: Callable[[str, int], Awaitable[Any]]
     notify_pending_count_changed: Callable[[], Any]
     cleanup_revoked_ai_sessions: Callable[[], Awaitable[Any]]
+    revoke_support_tool_tokens: Callable[[str], Any] = _noop_revoke_support_tool_tokens
 
 
 @dataclass(frozen=True)
@@ -90,12 +95,16 @@ async def delete_user_atomic(
             if not await storage.user_id_exists(owner_id):
                 await hooks.cleanup_owner_attachments(owner_id)
                 await hooks.cleanup_admin_artifacts(stored_username, owner_id)
+                await storage.delete_support_chat_proposals_for_user(stored_username)
+                hooks.revoke_support_tool_tokens(stored_username)
             elif marker_written:
                 await hooks.remove_owner_delete_marker(owner_id)
             raise HTTPException(status_code=404, detail=f"User '{username}' not found")
 
         await hooks.cleanup_owner_attachments(owner_id)
         await hooks.cleanup_admin_artifacts(stored_username, owner_id)
+        await storage.delete_support_chat_proposals_for_user(stored_username)
+        hooks.revoke_support_tool_tokens(stored_username)
 
     hooks.notify_pending_count_changed()
     await hooks.cleanup_revoked_ai_sessions()

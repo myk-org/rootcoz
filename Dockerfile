@@ -22,6 +22,12 @@ RUN npm run build \
     && test -f /frontend/dist/favicon.svg && test ! -e /frontend/dist/icons.svg \
     && find /frontend/dist -not -type l -exec chmod g+w {} +
 
+# Stage read-only frontend runtime source for Support Chat (strip tests)
+RUN cp -a /frontend/src /frontend-src \
+    && find /frontend-src -type d -name '__tests__' -prune -exec rm -rf {} + \
+    && find /frontend-src -type f \( -name '*.test.*' -o -name '*.spec.*' \) -exec rm -f {} + \
+    && chmod -R a+rX,go-w /frontend-src
+
 # Sidecar build stage
 FROM registry.access.redhat.com/ubi9/nodejs-22-minimal AS sidecar-builder
 
@@ -156,10 +162,15 @@ RUN test -x /app/sidecar-helper/node_modules/.bin/trail \
     && ln -sf /app/sidecar-helper/node_modules/.bin/pi /app/sidecar-helper/bin/pi \
     && chown -h appuser:0 /app/sidecar-helper/bin/trail /app/sidecar-helper/bin/pi
 
-# Copy entrypoint script and set permissions on the two build-context files only
+# Copy read-only docs and pruned frontend source for Support Chat (root:0, go-w)
+COPY --chown=root:0 --from=frontend-builder /frontend-src /app/frontend/src
+COPY --chown=root:0 docs/*.md docs/nav.json /app/docs/
+
+# Copy entrypoint script and set permissions on the build-context files only
 COPY --chown=appuser:0 entrypoint.sh /app/entrypoint.sh
 RUN chmod g+w /app/third_party/graft-LICENSE \
-    && chmod +x,g+w /app/entrypoint.sh
+    && chmod +x,g+w /app/entrypoint.sh \
+    && find /app/docs -not -type l -exec chmod a+rX,go-w {} +
 
 # Switch back to non-root user for runtime
 USER appuser

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { BookOpen, Menu, MessageSquarePlus, Plus, X } from 'lucide-react'
+import { BookOpen, LifeBuoy, Menu, MessageSquarePlus, Plus, X } from 'lucide-react'
 import { UserBadge } from './UserBadge'
 import { FeedbackDialog } from '@/components/shared/FeedbackDialog'
 import { ThemeToggle } from '@/components/shared/ThemeToggle'
@@ -12,9 +12,18 @@ import { TEXT_BUTTON_CLASS } from '@/lib/controlStyles'
 interface HeaderProps {
   mobileOpen: boolean
   onMobileToggle: () => void
+  showSupportButton?: boolean
+  supportOpen?: boolean
+  onSupportToggle?: () => void
 }
 
-export function Header({ mobileOpen, onMobileToggle }: HeaderProps) {
+export function Header({
+  mobileOpen,
+  onMobileToggle,
+  showSupportButton = false,
+  supportOpen = false,
+  onSupportToggle,
+}: HeaderProps) {
   const location = useLocation()
   const { isOperator } = useAuth()
   const canSubmitAnalysis = isOperator
@@ -84,6 +93,27 @@ export function Header({ mobileOpen, onMobileToggle }: HeaderProps) {
               </TooltipTrigger>
               <TooltipContent>Send feedback</TooltipContent>
             </Tooltip>
+            {showSupportButton && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    data-testid="support-chat-toggle"
+                    onClick={onSupportToggle}
+                    aria-label="Support Chat"
+                    aria-expanded={supportOpen}
+                    className={cn(
+                      TEXT_BUTTON_CLASS,
+                      supportOpen && 'bg-surface-elevated text-text-primary',
+                    )}
+                  >
+                    <LifeBuoy className="h-4 w-4 shrink-0" />
+                    Support
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Support Chat</TooltipContent>
+              </Tooltip>
+            )}
           </TooltipProvider>
           <ThemeToggle />
           <UserBadge />

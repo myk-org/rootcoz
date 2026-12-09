@@ -463,7 +463,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "Server",
         (
-            # Exactly two: where the server is reachable, and where it pushes.
+            # Deployment reachability, auto-push exporters, and admin Support Chat.
             SettingSpec(
                 "public_base_url",
                 defaults_hidden=True,
@@ -474,6 +474,38 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 defaults_hidden=True,
                 options_source="exporters",
                 multiple=True,
+            ),
+            SettingSpec(
+                "enable_support_chat",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+            ),
+            SettingSpec(
+                "support_chat_provider",
+                defaults_hidden=True,
+                options_source="providers",
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
+                "support_chat_model",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
+                "support_chat_allow_writes",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
             ),
         ),
     ),
@@ -1050,6 +1082,29 @@ SERVER_ONLY_SETTINGS: frozenset[str] = _NON_MODEL_SERVER_ONLY_SETTINGS | frozens
 DERIVED_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.derived
 )
+SUPPORT_CHAT_GOVERNANCE_SETTINGS: frozenset[str] = frozenset(
+    {
+        "enable_support_chat",
+        "support_chat_allow_writes",
+        "support_chat_provider",
+        "support_chat_model",
+    }
+)
+SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
+    SENSITIVE_SETTINGS
+    | SERVER_ONLY_SETTINGS
+    | DERIVED_SETTINGS
+    | frozenset(SETTINGS_CATEGORIES.get("Auth & Security", ()))
+    | SUPPORT_CHAT_GOVERNANCE_SETTINGS
+    | frozenset({"additional_repos"})
+)
+
+
+def is_support_chat_setting_blocked(key: str) -> bool:
+    """Return True when Support Chat must never propose or apply changes to *key*."""
+    return key in SUPPORT_CHAT_BLOCKED_SETTINGS
+
+
 DEFAULTS_HIDDEN_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.defaults_hidden
 )
@@ -1782,6 +1837,9 @@ async def normalize_enumerated_value(
     if key == "ambient_auth_providers":
         ids, error = await normalize_ambient_auth_providers(value, hooks=hooks)
         return ", ".join(ids), error
+    if key == "support_chat_provider":
+        stripped = str(value).strip()
+        return (normalize_provider(stripped) if stripped else ""), None
     if key == "datadog_site":
         site = normalize_datadog_site(str(value))
         if not site:

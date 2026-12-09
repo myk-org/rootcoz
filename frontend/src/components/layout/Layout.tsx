@@ -1,21 +1,67 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
+import { SupportChatDrawer } from '@/components/shared/SupportChatDrawer'
+import { api } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
+import { onSettingsChanged } from '@/lib/supportChat'
 import { useJobUrlPaste } from '@/lib/useJobUrlPaste'
 import { useSSE } from '@/lib/useSSE'
+import type { SupportChatConfig } from '@/types'
 import { useHasMoreBelow } from './useHasMoreBelow'
 
 export function Layout() {
   useJobUrlPaste()
-  const { username } = useAuth()
+  const { username, isAdmin } = useAuth()
   const location = useLocation()
   const { ref: mainRef, hasMore } = useHasMoreBelow<HTMLElement>()
   const [unreadCount, setUnreadCount] = useState(0)
   const [activeCount, setActiveCount] = useState(0)
   const [pendingCount, setPendingCount] = useState(0)
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [supportConfig, setSupportConfig] = useState<SupportChatConfig | null>(null)
+  const [supportOpen, setSupportOpen] = useState(false)
+  const [wasAdmin, setWasAdmin] = useState(isAdmin)
+  if (wasAdmin !== isAdmin) {
+    setWasAdmin(isAdmin)
+    if (!isAdmin) {
+      setSupportConfig(null)
+      setSupportOpen(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!isAdmin) return
+    let cancelled = false
+    const loadConfig = () => {
+      api
+        .get<SupportChatConfig>('/api/admin/support-chat/config')
+        .then(cfg => {
+          if (cancelled) return
+          if (cfg && typeof cfg.enabled === 'boolean') {
+            setSupportConfig(cfg)
+            if (!cfg.enabled) setSupportOpen(false)
+          } else {
+            setSupportConfig(null)
+            setSupportOpen(false)
+          }
+        })
+        .catch(() => {
+          if (cancelled) return
+          setSupportConfig(null)
+          setSupportOpen(false)
+        })
+    }
+    loadConfig()
+    const unsubscribe = onSettingsChanged(loadConfig)
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [isAdmin])
+
+  const supportEnabled = isAdmin && Boolean(supportConfig?.enabled)
 
   // Close mobile sidebar on route change. Adjusting state during render (the
   // React-recommended "reset state on prop change" pattern) keeps the close
@@ -55,7 +101,13 @@ export function Layout() {
 
   return (
     <div className="flex h-screen flex-col bg-surface-page">
-      <Header mobileOpen={mobileOpen} onMobileToggle={() => setMobileOpen(prev => !prev)} />
+      <Header
+        mobileOpen={mobileOpen}
+        onMobileToggle={() => setMobileOpen(prev => !prev)}
+        showSupportButton={supportEnabled}
+        supportOpen={supportOpen}
+        onSupportToggle={() => setSupportOpen(prev => !prev)}
+      />
       <div className="flex flex-1 overflow-hidden">
         <Sidebar
           badges={badges}
@@ -75,6 +127,16 @@ export function Layout() {
             />
           )}
         </div>
+        {supportEnabled && supportOpen && supportConfig && (
+          <SupportChatDrawer
+            config={supportConfig}
+            onClose={() => setSupportOpen(false)}
+            onConfigUpdated={(nextCfg) => {
+              setSupportConfig(nextCfg)
+              if (!nextCfg.enabled) setSupportOpen(false)
+            }}
+          />
+        )}
       </div>
     </div>
   )

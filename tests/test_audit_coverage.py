@@ -569,6 +569,16 @@ def test_exemptions_are_not_stale() -> None:
         # A proxy identity the deployment refuses to create an account for is not
         # authenticated at all, so the refusal is the only trace of the attempt.
         "auth.proxy_provision_refused",
+        # Admin-only Support Chat (#752): session lifecycle, proposals, and tool calls.
+        "support_chat.init",
+        "support_chat.message",
+        "support_chat.abort",
+        "support_chat.clear",
+        "support_chat.proposal_create",
+        "support_chat.proposal_apply",
+        "support_chat.proposal_cancel",
+        "support_chat.models_refresh",
+        "support_chat.integration_test",
     ],
 )
 def test_contract_action_is_implemented(action: str) -> None:

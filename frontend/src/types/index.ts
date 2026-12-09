@@ -861,3 +861,56 @@ export interface ServerStatusDisk extends ServerStatusProbeBlock {
   transcripts_oldest_age_seconds?: number | null
   logs_bytes?: number | null
 }
+
+// -- Chat & Support Chat (#752) -----------------------------------
+
+export interface ChatMessage {
+  id: number
+  job_id: string
+  /** `system` rows are written by the server (an issue preview), never by a model. */
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  username: string
+  ai_provider: string
+  ai_model: string
+  status: string
+  created_at: string
+}
+
+export interface SupportChatConfig {
+  enabled: boolean
+  allow_writes: boolean
+  provider: string
+  model: string
+  configured: boolean
+}
+
+export type SupportChatProposalStatus = 'pending' | 'applied' | 'cancelled' | 'expired'
+
+export interface SupportChatProposal {
+  id: string
+  assistant_message_id: number | null
+  setting_key: string
+  setting_label?: string
+  action: 'set' | 'reset'
+  current_value: string | null
+  current_source: string
+  proposed_value: string | null
+  restart_required: boolean
+  value_trap: string
+  reason: string
+  status: SupportChatProposalStatus
+  created_at: string
+  expires_at: string
+  resolved_at: string | null
+}
+
+export interface SupportChatHistoryPayload {
+  messages: ChatMessage[]
+  total?: number
+  proposals: SupportChatProposal[]
+  active_session_version: string
+  active_session?: { ai_provider: string; ai_model: string; credential_source: string } | null
+  processing: boolean
+  config: SupportChatConfig
+}

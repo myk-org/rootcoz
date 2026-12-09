@@ -24,6 +24,7 @@ CLI_EXEMPT: dict[str, str] = {
     "/api/dashboard/stream": "SSE — one-shot CLI uses the GET form",
     "/api/admin/logs/stream": "SSE — one-shot CLI uses the GET form",
     "/api/admin/token-usage/stream": "SSE — one-shot CLI uses the GET form",
+    "/api/admin/support-chat/stream": "SSE — one-shot CLI uses the GET form",
     # Browser-only: the credential is a fragment-delivered, browser-bound ticket.
     "/api/auth/sso/{provider}/login": "browser redirect start; no terminal credential",
     "/api/auth/sso/{provider}/callback": "browser redirect finish; no terminal credential",
@@ -93,3 +94,20 @@ def test_user_token_usage_routes_have_cli_methods() -> None:
     wanted = _client_paths()
     assert "/api/user/token-usage" in wanted
     assert any(c.startswith("/api/user/token-usage/") for c in wanted)
+
+
+def test_support_chat_routes_have_cli_methods() -> None:
+    """Every public Support Chat endpoint (except SSE) must have a CLI method."""
+    wanted = _client_paths()
+    support_paths = {
+        path for path in _api_paths() if path.startswith("/api/admin/support-chat")
+    }
+    for path in sorted(support_paths):
+        if path in CLI_EXEMPT:
+            continue
+        prefix = path.split("{")[0]
+        assert any(c.startswith(prefix) for c in wanted), (
+            f"{path} has no RootCozClient method"
+        )
+    # Parameterized proposal apply/cancel routes
+    assert any(c.startswith("/api/admin/support-chat/proposals/") for c in wanted)

@@ -11800,3 +11800,105 @@ class TestTagFacetsCLI:
         res = runner.invoke(app, ["admin", "tag-facets", "reset"])
         assert res.exit_code == 0, res.output
         mock_client.admin_reset_tag_facets.assert_called_once()
+
+
+class TestAdminSupportChatCLI:
+    def test_support_chat_config_and_init(self, mock_client):
+        mock_client.get_support_chat_config.return_value = {
+            "enabled": True,
+            "configured": True,
+            "provider": "anthropic",
+            "model": "claude-sonnet-4",
+            "allow_writes": False,
+        }
+        res = runner.invoke(app, ["admin", "support-chat", "config"])
+        assert res.exit_code == 0, res.output
+        assert "Read-only" in res.output
+        assert "anthropic" in res.output
+
+        mock_client.init_support_chat.return_value = {
+            "ready": True,
+            "session_id": "s-1",
+            "ai_provider": "anthropic",
+            "ai_model": "claude-sonnet-4",
+            "allow_writes": False,
+        }
+        res_init = runner.invoke(app, ["admin", "support-chat", "init", "--json"])
+        assert res_init.exit_code == 0, res_init.output
+        assert json.loads(res_init.output)["session_id"] == "s-1"
+
+    def test_support_chat_history_abort_clear_and_proposals(self, mock_client):
+        mock_client.get_support_chat_history.return_value = {
+            "messages": [
+                {
+                    "id": 1,
+                    "role": "user",
+                    "content": "How does Prow work?",
+                    "status": "completed",
+                    "created_at": "2026-01-01",
+                }
+            ],
+            "proposals": [],
+        }
+        res = runner.invoke(app, ["admin", "support-chat", "history"])
+        assert res.exit_code == 0, res.output
+        assert "How does Prow work?" in res.output
+
+        mock_client.abort_support_chat.return_value = {"aborted": 1}
+        res_abort = runner.invoke(app, ["admin", "support-chat", "abort"])
+        assert res_abort.exit_code == 0, res_abort.output
+        assert "Aborted 1" in res_abort.output
+
+        mock_client.clear_support_chat.return_value = {"deleted": 2}
+        res_clear = runner.invoke(app, ["admin", "support-chat", "clear"])
+        assert res_clear.exit_code == 0, res_clear.output
+        assert "Cleared 2" in res_clear.output
+
+        mock_client.list_support_chat_proposals.return_value = {
+            "proposals": [
+                {
+                    "id": "p-1",
+                    "status": "pending",
+                    "setting_key": "jenkins_timeout",
+                    "action": "set",
+                    "current_value": "30",
+                    "proposed_value": "60",
+                }
+            ]
+        }
+        res_props = runner.invoke(app, ["admin", "support-chat", "proposals"])
+        assert res_props.exit_code == 0, res_props.output
+        assert "jenkins_timeout" in res_props.output
+
+        mock_client.apply_support_chat_proposal.return_value = {
+            "proposal": {
+                "id": "p-1",
+                "action": "set",
+                "setting_key": "jenkins_timeout",
+                "status": "applied",
+            }
+        }
+        res_apply = runner.invoke(app, ["admin", "support-chat", "apply", "p-1"])
+        assert res_apply.exit_code == 0, res_apply.output
+        assert "Applied proposal p-1" in res_apply.output
+
+        mock_client.cancel_support_chat_proposal.return_value = {
+            "proposal": {
+                "id": "p-1",
+                "action": "set",
+                "setting_key": "jenkins_timeout",
+                "status": "cancelled",
+            }
+        }
+        res_cancel = runner.invoke(app, ["admin", "support-chat", "cancel", "p-1"])
+        assert res_cancel.exit_code == 0, res_cancel.output
+        assert "Cancelled proposal p-1" in res_cancel.output
+
+    def test_support_chat_send_json(self, mock_client):
+        mock_client.send_support_chat_message.return_value = {
+            "user_message": {"id": 10},
+            "assistant_message_id": 11,
+        }
+        res = runner.invoke(app, ["admin", "support-chat", "send", "hello", "--json"])
+        assert res.exit_code == 0, res.output
+        assert json.loads(res.output)["assistant_message_id"] == 11

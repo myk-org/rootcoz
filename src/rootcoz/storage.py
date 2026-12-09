@@ -556,6 +556,7 @@ VALID_CREATED_VIA = ("internal", "admin", "proxy", *SSO_PROVIDERS)
 RESERVED_USERNAME_PREFIX = "rootcoz"
 
 AI_SYSTEM_USERNAME = "rootcoz-ai"
+SUPPORT_CHAT_JOB_ID = "__support__"
 
 
 def validate_api_key(key: str) -> None:
@@ -1890,6 +1891,7 @@ _USERNAME_TABLES = (
     "push_subscriptions",
     "mention_reads",
     "chat_messages",
+    "support_chat_proposals",
 )
 
 # Tables that use a differently-named column for the username.
@@ -3222,6 +3224,32 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_ai_session_sources_user "
             "ON ai_session_sources (username, credential_source, provider, session_id)"
+        )
+
+        # Admin-only Support Chat setting-change proposals (#752)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_chat_proposals (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                session_version TEXT NOT NULL,
+                assistant_message_id INTEGER,
+                setting_key TEXT NOT NULL,
+                action TEXT NOT NULL,
+                current_value TEXT,
+                current_source TEXT NOT NULL,
+                proposed_value TEXT,
+                restart_required INTEGER NOT NULL DEFAULT 0,
+                value_trap TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP NOT NULL,
+                resolved_at TIMESTAMP
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_support_chat_proposals_user_msg_created "
+            "ON support_chat_proposals (username, assistant_message_id, created_at)"
         )
 
         await db.execute("""
@@ -10447,6 +10475,9 @@ async def delete_user(username: str) -> bool:
                 "DELETE FROM chat_messages WHERE username = ?", (username,)
             )
             await db.execute(
+                "DELETE FROM support_chat_proposals WHERE username = ?", (username,)
+            )
+            await db.execute(
                 "DELETE FROM filter_presets WHERE username = ? AND scope = 'user'",
                 (username,),
             )
@@ -14663,6 +14694,226 @@ async def delete_chat_messages(job_id: str, username: str = "") -> int:
                 "DELETE FROM chat_messages WHERE job_id = ?",
                 (job_id,),
             )
+        await db.commit()
+        return cursor.rowcount
+
+
+def _support_proposal_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    """Convert a ``support_chat_proposals`` row to a JSON-ready dict."""
+    data = dict(row)
+    data["restart_required"] = bool(data.get("restart_required", 0))
+    return data
+
+
+async def create_support_chat_proposal(
+    *,
+    username: str,
+    session_version: str,
+    assistant_message_id: int | None,
+    setting_key: str,
+    action: str,
+    current_value: str | None,
+    current_source: str,
+    proposed_value: str | None = None,
+    restart_required: bool = False,
+    value_trap: str = "",
+    reason: str = "",
+    ttl_seconds: int = 1800,
+    proposal_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist a pending Support Chat setting proposal for an admin user."""
+    norm_user = _normalize_username(username)
+    pid = proposal_id or str(uuid.uuid4())
+    expires_at = (datetime.now(UTC) + timedelta(seconds=ttl_seconds)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    async with _connect_db() as db:
+        await db.execute(
+            """
+            INSERT INTO support_chat_proposals (
+                id, username, session_version, assistant_message_id,
+                setting_key, action, current_value, current_source,
+                proposed_value, restart_required, value_trap, reason,
+                status, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (
+                pid,
+                norm_user,
+                session_version,
+                assistant_message_id,
+                setting_key,
+                action,
+                current_value,
+                current_source,
+                proposed_value,
+                1 if restart_required else 0,
+                value_trap,
+                reason,
+                expires_at,
+            ),
+        )
+        await db.commit()
+        cursor = await db.execute(
+            "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+            (pid, norm_user),
+        )
+        row = await cursor.fetchone()
+    assert row is not None
+    logger.info(
+        "Support chat: created proposal id=%s user=%s key=%s action=%s",
+        pid,
+        norm_user,
+        setting_key,
+        action,
+    )
+    return _support_proposal_row_to_dict(row)
+
+
+async def get_support_chat_proposal(
+    proposal_id: str, username: str
+) -> dict[str, Any] | None:
+    """Fetch one Support Chat proposal owned by *username*, auto-expiring if past TTL."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'expired', resolved_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND username = ? AND status = 'pending' "
+            "AND expires_at <= CURRENT_TIMESTAMP",
+            (proposal_id, norm_user),
+        )
+        await db.commit()
+        cursor = await db.execute(
+            "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+            (proposal_id, norm_user),
+        )
+        row = await cursor.fetchone()
+    return _support_proposal_row_to_dict(row) if row is not None else None
+
+
+async def list_support_chat_proposals(
+    username: str, session_version: str | None = None
+) -> list[dict[str, Any]]:
+    """List Support Chat proposals for *username*, marking expired pending rows."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'expired', resolved_at = CURRENT_TIMESTAMP "
+            "WHERE username = ? AND status = 'pending' "
+            "AND expires_at <= CURRENT_TIMESTAMP",
+            (norm_user,),
+        )
+        await db.commit()
+        if session_version is not None:
+            cursor = await db.execute(
+                "SELECT * FROM support_chat_proposals "
+                "WHERE username = ? AND session_version = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (norm_user, session_version),
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT * FROM support_chat_proposals "
+                "WHERE username = ? ORDER BY created_at ASC, id ASC",
+                (norm_user,),
+            )
+        rows = await cursor.fetchall()
+    return [_support_proposal_row_to_dict(r) for r in rows]
+
+
+async def claim_support_chat_proposal_for_apply(
+    proposal_id: str, username: str
+) -> dict[str, Any] | None:
+    """Atomically claim a pending, unexpired proposal for apply ('pending' -> 'applying')."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "UPDATE support_chat_proposals SET status = 'applying' "
+            "WHERE id = ? AND username = ? AND status = 'pending' "
+            "AND expires_at > CURRENT_TIMESTAMP",
+            (proposal_id, norm_user),
+        )
+        if cursor.rowcount != 1:
+            await db.commit()
+            return None
+        row = await (
+            await db.execute(
+                "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+                (proposal_id, norm_user),
+            )
+        ).fetchone()
+        await db.commit()
+    return _support_proposal_row_to_dict(row) if row is not None else None
+
+
+async def finalize_support_chat_proposal(
+    proposal_id: str, username: str, status: str
+) -> bool:
+    """Finalize a claimed Support Chat proposal (or revert to 'pending')."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        if status == "pending":
+            cursor = await db.execute(
+                "UPDATE support_chat_proposals "
+                "SET status = 'pending', resolved_at = NULL "
+                "WHERE id = ? AND username = ? AND status = 'applying'",
+                (proposal_id, norm_user),
+            )
+        else:
+            cursor = await db.execute(
+                "UPDATE support_chat_proposals "
+                "SET status = ?, resolved_at = CURRENT_TIMESTAMP "
+                "WHERE id = ? AND username = ?",
+                (status, proposal_id, norm_user),
+            )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+async def cancel_support_chat_proposal(
+    proposal_id: str, username: str
+) -> dict[str, Any] | None:
+    """Atomically cancel a pending Support Chat proposal owned by *username*."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'expired', resolved_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND username = ? AND status = 'pending' "
+            "AND expires_at <= CURRENT_TIMESTAMP",
+            (proposal_id, norm_user),
+        )
+        cursor = await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'cancelled', resolved_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND username = ? AND status = 'pending'",
+            (proposal_id, norm_user),
+        )
+        if cursor.rowcount != 1:
+            await db.commit()
+            return None
+        row = await (
+            await db.execute(
+                "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+                (proposal_id, norm_user),
+            )
+        ).fetchone()
+        await db.commit()
+    return _support_proposal_row_to_dict(row) if row is not None else None
+
+
+async def delete_support_chat_proposals_for_user(username: str) -> int:
+    """Delete all Support Chat proposals belonging to *username*."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "DELETE FROM support_chat_proposals WHERE username = ?",
+            (norm_user,),
+        )
         await db.commit()
         return cursor.rowcount
 
