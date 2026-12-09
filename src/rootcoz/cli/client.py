@@ -2461,12 +2461,17 @@ class RootCozClient:
         job_id: str,
         ai_provider: str,
         ai_model: str,
+        *,
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Start preparing a chat; the response is a 202 until the session exists."""
+        body: dict[str, Any] = {"ai_provider": ai_provider, "ai_model": ai_model}
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST",
             f"/api/chat/{job_id}/init",
-            json={"ai_provider": ai_provider, "ai_model": ai_model},
+            json=body,
             accept_statuses=(202,),
         )
 
@@ -2485,6 +2490,7 @@ class RootCozClient:
         message: str,
         ai_provider: str = "",
         ai_model: str = "",
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Send a chat message and queue AI processing. POST /api/chat/{job_id}"""
         body: dict[str, Any] = {"message": message}
@@ -2492,6 +2498,8 @@ class RootCozClient:
             body["ai_provider"] = ai_provider
         if ai_model:
             body["ai_model"] = ai_model
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST", f"/api/chat/{job_id}", json=body, accept_statuses=(202,)
         )
@@ -2517,12 +2525,17 @@ class RootCozClient:
         self,
         ai_provider: str,
         ai_model: str,
+        *,
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Start admin chat with an explicit provider/model."""
+        body: dict[str, Any] = {"ai_provider": ai_provider, "ai_model": ai_model}
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST",
             "/api/admin/chat/init",
-            json={"ai_provider": ai_provider, "ai_model": ai_model},
+            json=body,
         )
 
     def get_admin_chat_history(
@@ -2539,6 +2552,7 @@ class RootCozClient:
         message: str,
         ai_provider: str = "",
         ai_model: str = "",
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Send admin chat message. POST /api/admin/chat"""
         body: dict[str, Any] = {"message": message}
@@ -2546,6 +2560,8 @@ class RootCozClient:
             body["ai_provider"] = ai_provider
         if ai_model:
             body["ai_model"] = ai_model
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST", "/api/admin/chat", json=body, accept_statuses=(202,)
         )

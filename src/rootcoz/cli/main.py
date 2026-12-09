@@ -184,6 +184,14 @@ _ProviderOpt = Annotated[
     ),
 ]
 _ModelOpt = Annotated[str, typer.Option("--model", help="AI model to use.")]
+_AiThinkingLevelOpt = Annotated[
+    str,
+    typer.Option(
+        "--ai-thinking-level",
+        envvar="AI_THINKING_LEVEL",
+        help="AI thinking level for reasoning models (off, minimal, low, medium, high, xhigh, max).",
+    ),
+]
 _JiraToggleOpt = Annotated[
     bool | None,
     typer.Option(
@@ -278,8 +286,8 @@ _PeersOpt = Annotated[
     str,
     typer.Option(
         "--peers",
-        help='Peer AI configs as "provider:model,provider:model" '
-        '(e.g. "claude:claude-sonnet-4-6,gemini:gemini-2.5-pro").',
+        help='Peer AI configs as "provider:model[:thinking=level],..." '
+        '(e.g. "claude:claude-sonnet-4-6:thinking=high,gemini:gemini-2.5-pro").',
     ),
 ]
 _PeerMaxRoundsOpt = Annotated[
@@ -1739,6 +1747,7 @@ def _apply_common_config_defaults(
         "github_token": cfg.github_token,
         "ai_provider": cfg.ai_provider,
         "ai_model": cfg.ai_model,
+        "ai_thinking_level": cfg.ai_thinking_level,
     }
     if include_jenkins:
         _cfg_str_fields.update(
@@ -1798,6 +1807,19 @@ def _apply_common_config_defaults(
             extras["jenkins_ssl_verify"] = cfg.jenkins_ssl_verify
         if cfg.wait_for_completion is not None:
             extras["wait_for_completion"] = cfg.wait_for_completion
+
+
+def _parse_cli_thinking_level(raw: str) -> str:
+    """Validate an optional CLI thinking-level flag and exit cleanly on error."""
+    if not raw:
+        return ""
+    from rootcoz.ai_client import validate_optional_thinking_level
+
+    try:
+        return validate_optional_thinking_level(raw) or ""
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from None
 
 
 def _apply_common_cli_overrides(
@@ -1942,6 +1964,7 @@ def analyze(
     name: _NameOpt = "",
     provider: _ProviderOpt = "",
     model: _ModelOpt = "",
+    ai_thinking_level: _AiThinkingLevelOpt = "",
     jira: _JiraToggleOpt = None,
     jenkins_url: str = typer.Option(
         "", "--jenkins-url", envvar="JENKINS_URL", help="Jenkins server URL."
@@ -2139,6 +2162,8 @@ def analyze(
     cfg = _state.get("server_config")
     _apply_common_config_defaults(cfg, extras, include_jenkins=(source == "jenkins"))
 
+    ai_thinking_level = _parse_cli_thinking_level(ai_thinking_level)
+
     # CLI flags override config (highest priority).
     _apply_common_cli_overrides(
         extras,
@@ -2146,6 +2171,7 @@ def analyze(
         model=model,
         jira=jira,
         str_fields={
+            "ai_thinking_level": ai_thinking_level,
             "jenkins_url": jenkins_url,
             "jenkins_user": jenkins_user,
             "jenkins_password": jenkins_password,
@@ -6597,12 +6623,22 @@ def chat_init(
     job_id: str = typer.Argument(help="Job ID to initialize chat for."),
     ai_provider: str = typer.Option(..., "--provider", "-p", help="AI provider."),
     ai_model: str = typer.Option(..., "--model", "-m", help="AI model."),
+    thinking_level: str = typer.Option(
+        "",
+        "--thinking-level",
+        help="Thinking level (off, minimal, low, medium, high, xhigh, max).",
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Start chat with an explicit model, and wait for it to be ready."""
+    thinking_level = _parse_cli_thinking_level(thinking_level)
     _run_client_command(
         json_output,
-        lambda c: c.init_chat(job_id, ai_provider, ai_model),
+        lambda c: (
+            c.init_chat(job_id, ai_provider, ai_model, thinking_level=thinking_level)
+            if thinking_level
+            else c.init_chat(job_id, ai_provider, ai_model)
+        ),
         emit_output=False,
         quiet=True,
     )
@@ -6767,12 +6803,22 @@ app.add_typer(admin_chat_app, name="admin-chat")
 def admin_chat_init(
     ai_provider: str = typer.Option(..., "--provider", "-p"),
     ai_model: str = typer.Option(..., "--model", "-m"),
+    thinking_level: str = typer.Option(
+        "",
+        "--thinking-level",
+        help="Thinking level (off, minimal, low, medium, high, xhigh, max).",
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Start an admin chat explicitly."""
+    thinking_level = _parse_cli_thinking_level(thinking_level)
     data = _run_client_command(
         json_output,
-        lambda c: c.init_admin_chat(ai_provider, ai_model),
+        lambda c: (
+            c.init_admin_chat(ai_provider, ai_model, thinking_level=thinking_level)
+            if thinking_level
+            else c.init_admin_chat(ai_provider, ai_model)
+        ),
         emit_output=False,
     )
     if not _state.get("json", False):

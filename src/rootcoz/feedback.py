@@ -12,6 +12,7 @@ from typing import Any
 
 from rootcoz import get_child_logger
 from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
     call_ai_once,
     format_ai_diagnostic,
     public_provider_name,
@@ -335,6 +336,7 @@ Do NOT include any sensitive data (tokens, passwords, etc.) in the output."""
             ai_model=ai_model,
             ai_call_timeout=ai_call_timeout,
             tools=[],
+            thinking_level=DEFAULT_THINKING_LEVEL,
             accept_turn=lambda text: _parse_json_response(text) is not None,
         )
     except (TimeoutError, OSError, RuntimeError, ValueError, TypeError) as exc:

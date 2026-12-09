@@ -3,6 +3,7 @@ import { api, ApiError, extractApiDetail } from '@/lib/api'
 import { useSSE } from '@/lib/useSSE'
 import { Button } from '@/components/ui/button'
 import { AnalysisModelNotice, AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
+import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
 import { formatProviderModelLabel, isAnalysisAiAvailable, useAiSelection, useCatalogProviderLabels } from '@/lib/providerCatalog'
 import { CredentialAccessNotice } from '@/components/shared/CredentialAccessNotice'
 import { useAuth } from '@/lib/auth'
@@ -118,8 +119,8 @@ export interface ChatMessage {
   created_at: string
 }
 
-type ChatHistory = { messages: ChatMessage[]; total: number; active_session_version: string; active_session?: { ai_provider: string; ai_model: string; credential_source: string } | null; preparing?: { phase: string; detail: string } | null }
-type SessionChoice = { provider: string; model: string; credentialSource: string }
+type ChatHistory = { messages: ChatMessage[]; total: number; active_session_version: string; active_session?: { ai_provider: string; ai_model: string; credential_source: string; thinking_level?: string } | null; preparing?: { phase: string; detail: string } | null }
+type SessionChoice = { provider: string; model: string; credentialSource: string; thinkingLevel?: string }
 
 interface ChatUIProps {
   /** API base path — e.g. '/api/chat/job123' or '/api/admin/chat' */
@@ -222,6 +223,7 @@ export function ChatUI({
   const [recoveringSend, setRecoveringSend] = useState(false)
   const [sessionStarted, setSessionStarted] = useState(false)
   const [sessionChoice, setSessionChoice] = useState<SessionChoice | null>(null)
+  const [thinkingLevel, setThinkingLevel] = useState('off')
   const [starting, setStarting] = useState(false)
   // A 202 means the server prepares the workspace; `starting` then stays true
   // until the server reports a session, a failed row or no preparation at all.
@@ -441,7 +443,12 @@ export function ChatUI({
       setSessionChoice(null)
       setSessionStarted(false)
     } else {
-      setSessionChoice({ provider: active.ai_provider, model: active.ai_model, credentialSource: active.credential_source })
+      setSessionChoice({
+        provider: active.ai_provider,
+        model: active.ai_model,
+        credentialSource: active.credential_source,
+        thinkingLevel: active.thinking_level || 'off',
+      })
       setSessionStarted(true)
     }
   }, [resetScrollPin])
@@ -667,7 +674,9 @@ export function ChatUI({
         session_id?: string
         preparing?: { phase: string; detail: string } | null
       }>(`${apiBasePath}/init`, {
-        ai_provider: aiProvider, ai_model: aiModel,
+        ai_provider: aiProvider,
+        ai_model: aiModel,
+        ...(thinkingLevel && thinkingLevel !== 'off' ? { thinking_level: thinkingLevel } : {}),
       })
       if (!mountedRef.current) return
       if (!result.ready || !result.session_id) {
@@ -693,7 +702,7 @@ export function ChatUI({
         throw new Error('Chat session unavailable. Clear chat and Start a new session.')
       }
       confirmedInitRef.current = true
-      setSessionChoice({ provider: aiProvider, model: aiModel, credentialSource: '' })
+      setSessionChoice({ provider: aiProvider, model: aiModel, credentialSource: '', thinkingLevel })
       setSessionStarted(true)
       setInitStepIndex(1)
       console.info('[ChatUI] Chat session confirmed')
@@ -704,7 +713,11 @@ export function ChatUI({
         if (history.active_session) {
           sessionVersionRef.current = history.active_session_version
           // The server decides which source it used; pin the reported one.
-          setSessionChoice((choice) => choice && { ...choice, credentialSource: history.active_session!.credential_source })
+          setSessionChoice((choice) => choice && {
+            ...choice,
+            credentialSource: history.active_session!.credential_source,
+            thinkingLevel: history.active_session!.thinking_level || choice.thinkingLevel || 'off',
+          })
         }
         setPrepPhase(history.preparing ?? null)
         setInitStepIndex(2)
@@ -1067,12 +1080,22 @@ export function ChatUI({
           <div className="flex items-center gap-3">
             {sessionStarted ? (
               <span className="text-xs text-text-secondary">{sessionChoice
-                ? `${formatProviderModelLabel(sessionChoice.provider, sessionChoice.model, originalIds, ' / ', providerLabels)}${sessionChoice.credentialSource === 'server' ? ' · Server' : ' · User'}`
+                ? `${formatProviderModelLabel(sessionChoice.provider, sessionChoice.model, originalIds, ' / ', providerLabels)}${sessionChoice.credentialSource === 'server' ? ' · Server' : ' · User'}${sessionChoice.thinkingLevel && sessionChoice.thinkingLevel !== 'off' ? ` · Thinking: ${sessionChoice.thinkingLevel}` : ''}`
                 : 'Existing session · selection pinned by server'}</span>
             ) : <div className="flex flex-col items-end gap-1">
-              <div className="flex items-center gap-3">
+              <div className="flex items-start gap-3">
                 <div className="w-[160px]"><AnalysisProviderSelect value={aiProvider} onChange={(v) => setAiPair(v, '')} forceServer={false} /></div>
                 <div className="w-[240px]"><AnalysisModelSelect provider={aiProvider} value={aiModel} onChange={(model) => setAiPair(aiProvider, model, { commit: false })} onCommit={(model) => setAiPair(aiProvider, model)} forceServer={false} hideNotice /></div>
+                <div className="w-[140px]">
+                  <ThinkingLevelPicker
+                    value={thinkingLevel}
+                    onChange={setThinkingLevel}
+                    provider={aiProvider}
+                    model={aiModel}
+                    label="Chat thinking level"
+                    compact
+                  />
+                </div>
                 <Button
                   size="sm"
                   onClick={handleStart}

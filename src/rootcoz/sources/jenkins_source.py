@@ -1297,6 +1297,7 @@ async def _analyze_grouped_failures(
     max_concurrent_ai_calls: int = 3,
     auth_header: str = "",
     system_prompt: str | None = None,
+    ai_thinking_level: str = "off",
 ) -> tuple[list[FailureAnalysis], int, int]:
     """Group failures by signature, fan out analyze_failure_group, flatten + map exceptions.
 
@@ -1345,6 +1346,7 @@ async def _analyze_grouped_failures(
                 auth_header=auth_header,
                 all_groups=failure_groups,
                 system_prompt=system_prompt,
+                ai_thinking_level=ai_thinking_level,
             )
         )
     group_results = await run_parallel_with_limit(
@@ -1603,6 +1605,7 @@ async def _analyze_child_job_inner(
                 max_concurrent_ai_calls=max_concurrent_ai_calls,
                 auth_header=auth_header,
                 system_prompt=system_prompt,
+                ai_thinking_level=settings.ai_thinking_level,
             )
 
         # Propagate all-failed-groups note
@@ -1674,6 +1677,7 @@ async def _analyze_child_job_inner(
             peer_analysis_max_rounds=peer_analysis_max_rounds,
             max_concurrent_ai_calls=max_concurrent_ai_calls,
             system_prompt=system_prompt,
+            ai_thinking_level=settings.ai_thinking_level,
         )
 
     if not success:

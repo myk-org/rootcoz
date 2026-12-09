@@ -243,6 +243,7 @@ export interface AnalysisResult {
   summary: string
   ai_provider: string
   ai_model: string
+  ai_thinking_level?: string
   failures: FailureAnalysis[]
   child_job_analyses: ChildJobAnalysis[]
   token_usage?: TokenUsageSummary
@@ -256,6 +257,7 @@ export interface AnalysisResult {
   request_params?: {
     ai_provider: string
     ai_model: string
+    ai_thinking_level?: string
     peer_ai_configs?: AiConfig[]
     peer_analysis_max_rounds?: number
     tests_repo_url?: string
@@ -492,6 +494,7 @@ export interface GroupedFailure {
 export interface AiConfig {
   ai_provider: string
   ai_model: string
+  thinking_level?: string
 }
 
 /** Model entry returned by GET /api/ai-models */
@@ -507,6 +510,8 @@ export interface AiModel {
   /** Admin-declared free pair — usable via server credentials with the
    *  free-providers grant even without the full server grant. */
   free?: boolean
+  /** Whether the model supports configurable thinking/reasoning effort. */
+  reasoning?: boolean
   /** False when the sidecar refuses to open a session for this id (a listed
    *  but undeclared model carries no token limits). Absent for unflagged
    *  providers, where nothing is claimed either way. */
@@ -808,13 +813,15 @@ export interface DefaultServerSettings {
   // AI configuration
   ai_provider: string
   ai_model: string
+  ai_thinking_level?: string
+  free_models_max_thinking_level?: string
   ai_call_timeout: number
   // Source repositories
   tests_repo_url: string
   tests_repo_ref: string
   additional_repos: { name: string; url: string; ref?: string }[]
   // Peer analysis
-  peer_ai_configs: { ai_provider: string; ai_model: string }[]
+  peer_ai_configs: { ai_provider: string; ai_model: string; thinking_level?: string }[]
   peer_analysis_max_rounds: number
   // Jira
   enable_jira: boolean | null

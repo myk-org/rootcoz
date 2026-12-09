@@ -52,7 +52,7 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
    | `Prow URL`, `GCS Bucket` | `Prow Job` | Override the server default for this run only |
    | `GCS Prefix` | `Prow Job` | Leave empty. RootCoz resolves it from `prowjob.json` or the PR directory pointer |
    | `JUnit XML Content` | `Paste XML` | Raw JUnit XML |
-   | `AI Provider`, `AI Model` | always | Must be an available provider on the server, or a key on your own account |
+   | `AI Provider`, `AI Model`, `Thinking Level` | always | Must be an available provider on the server, or a key on your own account. `Thinking Level` controls reasoning effort (`off` through `max`); when the selected model does not support reasoning (`reasoning: false`), the control is disabled at `off` |
    | `Tags` | always | Free-form, added to the job and merged with rule-assigned labels |
    | `Fetch build artifacts` / `Fetch GCS build artifacts` | `Jenkins Job`, `Prow Job` | On by default |
 

@@ -80,7 +80,7 @@ Roles reported by `auth whoami` are `viewer`, `reviewer`, `operator`, and `admin
 | `rootcoz config filter-presets update ID [--name NAME] [--filters FILTERS_JSON]` | Rename a preset and/or replace its filters. Requires a server. |
 | `rootcoz config filter-presets delete ID` | Delete a preset you own (personal) or any server preset (operator+). Requires a server. |
 
-Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries, and a shared `[defaults]` table merged into every server. Per-server keys include `url`, `username`, `api_key`, `no_verify_ssl`, `ai_provider`, `ai_model`, `jenkins_*`, the Jira *destination* keys (`jira_project_key`, `jira_security_level`, `jira_site_url`, `atlassian_oauth_cloud_id`, `jira_max_results`, `enable_jira`), `github_token`, `peers`, `additional_repos`, `labels`, `prow_url`, and `gcs_bucket`. Jira *credentials* are not CLI config keys: `jira_token`, `jira_email` and `jira_sa_token` are the account's saved tokens (`Settings` → `Tracker Tokens`), or Server Settings for the deployment. See [Configuration Reference](configuration-reference.html) for the full list.
+Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries, and a shared `[defaults]` table merged into every server. Per-server keys include `url`, `username`, `api_key`, `no_verify_ssl`, `ai_provider`, `ai_model`, `ai_thinking_level`, `jenkins_*`, the Jira *destination* keys (`jira_project_key`, `jira_security_level`, `jira_site_url`, `atlassian_oauth_cloud_id`, `jira_max_results`, `enable_jira`), `github_token`, `peers`, `additional_repos`, `labels`, `prow_url`, and `gcs_bucket`. Jira *credentials* are not CLI config keys: `jira_token`, `jira_email` and `jira_sa_token` are the account's saved tokens (`Settings` → `Tracker Tokens`), or Server Settings for the deployment. See [Configuration Reference](configuration-reference.html) for the full list.
 
 5. **Submit analyses.**
 
@@ -95,6 +95,7 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--prow-url`, `--gcs-bucket`, `--gcs-prefix` | Prow Deck URL, artifact bucket, and object prefix. `PROW_URL` and `GCS_BUCKET` also come from the environment. |
 | `--name`, `-n` | Display name on the dashboard. |
 | `--provider`, `--model` | Exact provider ID and model to use. |
+| `--ai-thinking-level` | Thinking effort for reasoning models (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Also read from `AI_THINKING_LEVEL` or `ai_thinking_level` in `config.toml`. |
 | `--jira` / `--no-jira` | Enable or disable Jira integration for this run. |
 | `--jenkins-url`, `--jenkins-user`, `--jenkins-password` | Jenkins credentials. `JENKINS_URL`, `JENKINS_USER`, `JENKINS_PASSWORD`. |
 | `--jenkins-ssl-verify` / `--no-jenkins-ssl-verify`, `--jenkins-timeout`, `--jenkins-artifacts-max-size-mb` | Jenkins transport tuning. |
@@ -106,7 +107,7 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--ai-call-timeout` | AI timeout in minutes. |
 | `--raw-prompt` | Extra instructions appended to the AI prompt. |
 | `--issue-prompt` | Custom issue-generation prompt, overriding `.rootcoz/ROOTCOZ_ISSUE_PROMPT.md`. |
-| `--peers` | Peer models as `"provider:model,provider:model"`. |
+| `--peers` | Peer models as `"provider:model[:thinking=level],..."` (e.g. `"claude:claude-sonnet-4-6:thinking=high,gemini:gemini-2.5-pro"`). |
 | `--peer-analysis-max-rounds` | Debate rounds, 1-10. Server default is 3. |
 | `--additional-repos` | Extra context repos as `"name:url,name:url"`. |
 | `--wait` / `--no-wait`, `--poll-interval`, `--max-wait` | Wait for a still-running Jenkins build. |
@@ -232,13 +233,13 @@ Repeatable `--attach PATH` reads regular non-symlink local files up to 3 files, 
 
 | Command | Flags | Purpose |
 | --- | --- | --- |
-| `rootcoz chat init JOB_ID` | `--provider`/`-p`, `--model`/`-m` (both required), `--server-credentials` | Start a job-scoped chat and wait up to ten minutes for its workspace and session to be ready. |
+| `rootcoz chat init JOB_ID` | `--provider`/`-p`, `--model`/`-m` (both required), `--thinking-level`, `--server-credentials` | Start a job-scoped chat and wait up to ten minutes for its workspace and session to be ready. |
 | `rootcoz chat send JOB_ID MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Send a message and wait up to ten minutes for the reply; a message sent while the workspace is being prepared answers `425` naming the phase. A turn the server accepted with a recorded error prints its reply followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, the same notice `rootcoz chat history` shows as a `[SYSTEM]` row. |
 | `rootcoz chat history JOB_ID` | `--limit`/`-l` (200) | Full transcript. |
 | `rootcoz chat abort JOB_ID` | — | Stop the message being processed. |
 | `rootcoz chat clear JOB_ID` | — | Delete job chat history; refused with `425` while the workspace is being prepared. |
 | `rootcoz chat close JOB_ID` | — | Signal you left the chat view. |
-| `rootcoz admin-chat init` | `--provider`/`-p`, `--model`/`-m` (both required), `--server-credentials` | Start a server-wide admin chat. |
+| `rootcoz admin-chat init` | `--provider`/`-p`, `--model`/`-m` (both required), `--thinking-level`, `--server-credentials` | Start a server-wide admin chat. |
 | `rootcoz admin-chat send MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Ask a cross-job question; a warned turn prints the same `Note:` line as `chat send`. |
 | `rootcoz admin-chat history` | `--limit`/`-l` (200) | Admin transcript. |
 | `rootcoz admin-chat clear` | — | Clear admin history and saved artifacts. |

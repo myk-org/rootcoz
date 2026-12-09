@@ -79,7 +79,9 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | --- | --- | --- | --- | --- | --- |
    | `AI_PROVIDER` | empty | string | no | no | yes |
    | `AI_MODEL` | empty | string | no | no | yes |
+   | `AI_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
    | `ENABLE_FREE_MODELS` | `false` | boolean | no | no | **no** |
+   | `FREE_MODELS_MAX_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
    | `AMBIENT_AUTH_PROVIDERS` | `google-vertex-claude` | comma-separated provider IDs | no | no | yes |
    | `AI_CALL_TIMEOUT` | `10` | integer > 0 (minutes) | no | no | yes |
    | `MAX_CONCURRENT_AI_CALLS` | `3` | integer > 0 | no | no | yes |
@@ -87,7 +89,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `PEER_ANALYSIS_MAX_ROUNDS` | `3` | integer 1–10 | no | no | yes |
    | `RECORD_TRANSCRIPTS` | `false` | boolean | no | no | yes |
 
-   `AI_PROVIDER` accepts any exact provider ID that pi-sidecar reports, provided the `provider/model` pair appears in its catalogue. `claude` and `gemini` are convenience aliases that resolve through the mapping described above; they are not the only accepted values. The chart's `ai.provider` accepts the same freedom — any provider ID string, including a custom provider registered through the sidecar agent dir (the chart's install-time credential checks only apply to the two built-in aliases). Values are lowercased on load. To see what your sidecar actually exposes, read the provider list from `GET /api/ai-models`. `PEER_AI_CONFIGS` uses `provider:model,provider:model`; model names may contain commas inside square brackets, for example `openai:gpt-5.4[context=272k,reasoning=medium]`.
+   `AI_PROVIDER` accepts any exact provider ID that pi-sidecar reports, provided the `provider/model` pair appears in its catalogue. `claude` and `gemini` are convenience aliases that resolve through the mapping described above; they are not the only accepted values. The chart's `ai.provider` accepts the same freedom — any provider ID string, including a custom provider registered through the sidecar agent dir (the chart's install-time credential checks only apply to the two built-in aliases). Values are lowercased on load. To see what your sidecar actually exposes, read the provider list from `GET /api/ai-models` (each model also carries `reasoning: true|false`). `AI_THINKING_LEVEL` sets the default reasoning effort (`off` by default; non-reasoning models clamp safely to `off` in the sidecar). `FREE_MODELS_MAX_THINKING_LEVEL` caps the thinking level for users accessing admin-declared free pairs without a full `can_use_server_providers` grant (`off` by default to prevent unbounded server reasoning token spend). `PEER_AI_CONFIGS` uses `provider:model[:thinking=<level>]`, comma-separated; model names may contain colons (for example `openrouter:deepseek/deepseek-r1:free:thinking=high`) and commas inside square brackets (for example `openai:gpt-5.4[context=272k,reasoning=medium]:thinking=medium`). Omit `:thinking=<level>` on a peer to inherit the primary `ai_thinking_level`.
 
    > **Note:** An unsupported `AI_PROVIDER` value fails at submit time, immediately, even when the model is not yet resolved. Blank provider strings mean "not configured" and defer the error to a clearer message later.
 
@@ -390,12 +392,14 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `GET_JOB_ARTIFACTS` | `get_job_artifacts` | Analysis | runtime |
 | `AI_PROVIDER` | `ai_provider` | AI | runtime |
 | `AI_MODEL` | `ai_model` | AI | runtime |
+| `AI_THINKING_LEVEL` | `ai_thinking_level` | AI | runtime |
 | `AI_CALL_TIMEOUT` | `ai_call_timeout` | AI | runtime |
 | `MAX_CONCURRENT_AI_CALLS` | `max_concurrent_ai_calls` | AI | runtime |
 | `PEER_AI_CONFIGS` | `peer_ai_configs` | AI | runtime |
 | `PEER_ANALYSIS_MAX_ROUNDS` | `peer_analysis_max_rounds` | AI | runtime |
 | `RECORD_TRANSCRIPTS` | `record_transcripts` | AI | runtime (sidecar live toggle) |
 | `ENABLE_FREE_MODELS` | `enable_free_models` | AI | runtime |
+| `FREE_MODELS_MAX_THINKING_LEVEL` | `free_models_max_thinking_level` | AI | runtime |
 | `AMBIENT_AUTH_PROVIDERS` | `ambient_auth_providers` | AI | runtime |
 | `ACTIVE_SERVER_PROVIDERS` | `active_server_providers` | AI | runtime |
 | `JIRA_EMAIL` | `jira_email` | Jira | runtime (sensitive) |

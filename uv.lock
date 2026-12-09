@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.14.*"
 
 [[package]]
@@ -545,15 +545,15 @@ wheels = [
 
 [[package]]
 name = "pi-sidecar-client"
-version = "5.1.1"
+version = "7.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "python-simple-logger" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/91/81/2da48e5c8cbf83d8c14b8259eca965edf51bdc97e06053605b86aa51179b/pi_sidecar_client-5.1.1.tar.gz", hash = "sha256:c7b4a8885da88c5c92e3edd2120f56cb94a3847455a8687326272db9b5415073", size = 38605, upload-time = "2026-11-26T15:47:06.73Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c4/f7/d7530dec30e66b73e47ae1dadb97d389ee283f6a66484279598a314ad2d7/pi_sidecar_client-7.2.0.tar.gz", hash = "sha256:ae2cc865c0a49bcda0591a72b5056b1ec598ccbaa00b1417de85f7e10a3db2fa", size = 39928, upload-time = "2026-12-09T11:21:49.783Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/99/bf/e124afeac9f98adcb791a4aa5c2970915c2d80a8522dc4725c4119c489cc/pi_sidecar_client-5.1.1-py3-none-any.whl", hash = "sha256:e86380cffea4826ec3ab828f7bdcbd0cddf44e457b2bf2f89a178aa3d8b9b292", size = 29046, upload-time = "2026-11-26T15:47:05.5Z" },
+    { url = "https://files.pythonhosted.org/packages/77/a8/cbacefff720f0d6e47e700188f8c4ed2c5544ebece3bef516f9f2cd92855/pi_sidecar_client-7.2.0-py3-none-any.whl", hash = "sha256:f45d5ec2b27ff53e944f86093d5937421bdd24da8141230998e6cc02c8c2d09b", size = 29907, upload-time = "2026-12-09T11:21:48.568Z" },
 ]
 
 [[package]]
@@ -914,7 +914,7 @@ requires-dist = [
     { name = "gitpython" },
     { name = "httpx" },
     { name = "joserfc", specifier = ">=1.8" },
-    { name = "pi-sidecar-client", specifier = ">=5.1.1" },
+    { name = "pi-sidecar-client", specifier = ">=7.2.0" },
     { name = "pydantic-settings" },
     { name = "pytest", marker = "extra == 'tests'" },
     { name = "pytest-asyncio", marker = "extra == 'tests'" },

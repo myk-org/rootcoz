@@ -24,6 +24,7 @@ from pydantic import (
 from pydantic_core.core_schema import SerializerFunctionWrapHandler
 
 from rootcoz import get_child_logger
+from rootcoz.ai_client import validate_optional_thinking_level
 from rootcoz.config import (
     JENKINS_ARTIFACTS_MAX_SIZE_MB_MAX,
     atlassian_cloud_id_error,
@@ -165,6 +166,9 @@ def _coerce_ai_provider(v: object) -> object:
 
 
 NormalizedAiProvider = Annotated[str, BeforeValidator(_coerce_ai_provider)]
+NormalizedThinkingLevel = Annotated[
+    str | None, BeforeValidator(validate_optional_thinking_level)
+]
 
 
 class AiConfigEntry(BaseModel):
@@ -172,6 +176,14 @@ class AiConfigEntry(BaseModel):
 
     ai_provider: NormalizedAiProvider = Field(description="AI provider")
     ai_model: str = Field(min_length=1, description="AI model identifier")
+    thinking_level: NormalizedThinkingLevel = Field(
+        default=None,
+        description=(
+            "Optional per-peer thinking level override "
+            "(off, minimal, low, medium, high, xhigh, max). "
+            "Omit to inherit the primary ai_thinking_level."
+        ),
+    )
 
     @field_validator("ai_model")
     @classmethod
@@ -328,6 +340,14 @@ class BaseAnalysisRequest(BaseModel):
     ai_model: str | None = Field(
         default=None,
         description="AI model to use (overrides env var default)",
+    )
+    ai_thinking_level: NormalizedThinkingLevel = Field(
+        default=None,
+        description=(
+            "Thinking effort for reasoning models "
+            "(off, minimal, low, medium, high, xhigh, max). "
+            "Overrides .rootcoz/settings.json and server default."
+        ),
     )
     enable_jira: bool | None = Field(
         default=None,
@@ -1018,6 +1038,7 @@ class TokenUsageEntry(BaseModel):
     success: bool | None = None
     cost_partial: bool = False
     credential_source: str = "unknown"
+    thinking_level: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -1075,6 +1096,9 @@ class AnalysisResult(BaseModel):
     summary: str = Field(description="Summary of the analysis findings")
     ai_provider: str = Field(default="", description="AI provider used for analysis")
     ai_model: str = Field(default="", description="AI model used for analysis")
+    ai_thinking_level: str = Field(
+        default="", description="Effective AI thinking level used for analysis"
+    )
     failures: list[FailureAnalysis] = Field(
         default_factory=list, description="List of analyzed failures"
     )
@@ -1298,6 +1322,9 @@ class FailureAnalysisResult(BaseModel):
     summary: str = Field(description="Summary of the analysis findings")
     ai_provider: str = Field(default="", description="AI provider used")
     ai_model: str = Field(default="", description="AI model used")
+    ai_thinking_level: str = Field(
+        default="", description="Effective AI thinking level used"
+    )
     failures: list[FailureAnalysis] = Field(
         default_factory=list, description="Analyzed failures"
     )
@@ -1734,6 +1761,7 @@ class ReAnalyzeFailureRequest(BaseModel):
 
     ai_provider: str | None = None
     ai_model: str | None = None
+    ai_thinking_level: NormalizedThinkingLevel = None
     ai_call_timeout: int | None = None
     raw_prompt: str | None = None
     peer_ai_configs: list[dict[str, Any]] | None = None
@@ -1998,6 +2026,13 @@ class ChatInitRequest(BaseModel):
 
     ai_provider: str = Field(min_length=1)
     ai_model: str = Field(min_length=1)
+    thinking_level: NormalizedThinkingLevel = Field(
+        default=None,
+        description=(
+            "Thinking effort for this chat session "
+            "(off, minimal, low, medium, high, xhigh, max). Defaults to off."
+        ),
+    )
 
 
 class ChatMessageRequest(BaseModel):
@@ -2023,6 +2058,10 @@ class ChatMessageRequest(BaseModel):
     ai_model: str | None = Field(
         default=None,
         description="Selected chat model (must match the active session)",
+    )
+    thinking_level: NormalizedThinkingLevel = Field(
+        default=None,
+        description="Selected chat thinking level (must match the active session when supplied)",
     )
 
 

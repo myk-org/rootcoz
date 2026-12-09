@@ -68,6 +68,7 @@ class TestRecordAiUsage:
                 success=True,
                 cost_partial=False,
                 session_id="",
+                thinking_level="",
             )
 
     @pytest.mark.asyncio

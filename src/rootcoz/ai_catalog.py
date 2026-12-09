@@ -189,6 +189,11 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                 "provider": provider,
                 "source": "api",
                 "capabilities": row.get("capabilities") or {},
+                **(
+                    {"reasoning": row["reasoning"]}
+                    if isinstance(row.get("reasoning"), bool)
+                    else {}
+                ),
             }
             for model, row in sorted(scoped_rows.items())
             if model and ai_client._listing_entry_usable(row)
@@ -292,6 +297,8 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                 if pair in pairs:
                     pairs[pair]["credential_sources"].insert(0, "user")
                     pairs[pair]["verified"] = True
+                    if isinstance(entry.get("reasoning"), bool):
+                        pairs[pair]["reasoning"] = entry["reasoning"]
                     target = pairs[pair]
                 else:
                     pairs[pair] = {
@@ -302,6 +309,11 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                         "credential_sources": ["user"],
                         "can_use_server_providers": allowed,
                         "verified": listing,
+                        **(
+                            {"reasoning": entry["reasoning"]}
+                            if isinstance(entry.get("reasoning"), bool)
+                            else {}
+                        ),
                     }
                     target = pairs[pair]
                 if listing:

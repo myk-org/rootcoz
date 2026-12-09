@@ -1615,11 +1615,13 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
     "Analysis": {
         "ai_provider",
         "ai_model",
+        "ai_thinking_level",
         "ai_call_timeout",
         "max_concurrent_ai_calls",
         "peer_ai_configs",
         "peer_analysis_max_rounds",
         "enable_free_models",
+        "free_models_max_thinking_level",
         "ambient_auth_providers",
         "active_server_providers",
         "record_transcripts",
@@ -1810,7 +1812,7 @@ def test_settings_categories_match_the_agreed_tabs():
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
     assert set(placed) == set(Settings.model_fields)
-    assert len(placed) == 139
+    assert len(placed) == 141
 
 
 def test_graft_build_settings_are_server_only_repos_settings(client, monkeypatch):

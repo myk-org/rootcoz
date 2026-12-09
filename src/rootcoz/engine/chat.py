@@ -17,11 +17,14 @@ from pi_sidecar_client import get_sidecar_client
 from rootcoz import ai_catalog, get_child_logger
 from rootcoz.ai_client import (
     CHAT_BUILTIN_TOOLS,
+    DEFAULT_THINKING_LEVEL,
     SessionCreationRefused,
     _sanitize_diagnostic,
     call_ai,
     create_session_safely,
+    effective_thinking_level_for_call,
     format_ai_diagnostic,
+    normalize_thinking_level,
 )
 from rootcoz.error_messages import tracker_credential_message, unavailable_sentence
 from rootcoz.jira import (
@@ -1907,13 +1910,16 @@ async def _create_chat_session(
     custom_tools: list[dict[str, Any]] | None = None,
     restrict_tools: bool = True,
     pinned_credential_source: str | None = None,
+    thinking_level: str | None = None,
 ) -> str | None:
     """Create a sidecar session with the given system prompt. Returns session_id or None."""
+    requested_thinking = normalize_thinking_level(thinking_level)
     logger.info(
-        "%s: creating session (provider=%s, model=%s)",
+        "%s: creating session (provider=%s, model=%s, thinking_level=%s)",
         log_prefix,
         ai_provider,
         ai_model,
+        requested_thinking,
     )
     try:
         client = get_sidecar_client()
@@ -1922,17 +1928,26 @@ async def _create_chat_session(
         ai_catalog.validate_pinned_source(
             selection, pinned_source=pinned_credential_source
         )
+        from rootcoz.ai_client import ai_username, session_key
+
+        effective_thinking = await effective_thinking_level_for_call(
+            ai_username.get(),
+            sidecar_provider,
+            sidecar_model,
+            selection.credential_source,
+            requested_thinking,
+        )
         create_kwargs: dict[str, Any] = {
             "provider": sidecar_provider,
             "model": sidecar_model,
             "system_prompt": system_prompt,
             "cwd": str(repo_path) if repo_path else None,
+            "thinking_level": effective_thinking,
         }
         if custom_tools:
             create_kwargs["custom_tools"] = custom_tools
         if restrict_tools:
             create_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
-        from rootcoz.ai_client import session_key
 
         key = (
             await session_key(sidecar_provider)
@@ -1945,7 +1960,6 @@ async def _create_chat_session(
             create_kwargs["api_key"] = key
         else:
             from rootcoz.ai_client import (
-                ai_username,
                 server_provider_key_with_generation,
             )
 
@@ -1995,6 +2009,7 @@ async def init_chat_session(
     issue_repos: tuple[str, ...] = (),
     tracker_unavailable: dict[str, str] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> str | None:
     """Initialize a chat session via the sidecar. Returns session_id or None."""
     system_prompt = build_system_prompt(
@@ -2016,6 +2031,7 @@ async def init_chat_session(
         custom_tools=custom_tools,
         restrict_tools=True,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )
 
 
@@ -2027,6 +2043,7 @@ async def init_admin_chat_session(
     custom_tools: list[dict[str, Any]] | None = None,
     tracker_unavailable: dict[str, str] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> str | None:
     """Initialize an admin chat session via the sidecar. Returns session_id or None."""
     system_prompt = build_admin_system_prompt(
@@ -2042,6 +2059,7 @@ async def init_admin_chat_session(
         custom_tools=custom_tools,
         restrict_tools=True,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )
 
 
@@ -2068,6 +2086,7 @@ async def _chat_with_ai_impl(
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> tuple[bool, str, str | None]:
     """Shared AI chat implementation used by both job and admin chat.
 
@@ -2104,6 +2123,7 @@ async def _chat_with_ai_impl(
         "cwd": str(repo_path) if repo_path else None,
         "ai_call_timeout": ai_call_timeout,
         "session_id": session_id,
+        "thinking_level": normalize_thinking_level(thinking_level),
     }
     if pinned_credential_source is not None:
         call_kwargs["pinned_credential_source"] = pinned_credential_source
@@ -2148,6 +2168,7 @@ async def _chat_with_ai_impl(
             "cwd": str(repo_path) if repo_path else None,
             "ai_call_timeout": ai_call_timeout,
             "session_id": None,
+            "thinking_level": normalize_thinking_level(thinking_level),
             # The rebuilt session is created inside this call, so there is no feed id
             # to subscribe to yet: this retry never streams (`on_delta` is not passed).
         }
@@ -2224,6 +2245,7 @@ async def chat_with_ai(
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> tuple[bool, str, str | None]:
     """Send a chat message and get an AI response via the sidecar."""
 
@@ -2256,6 +2278,7 @@ async def chat_with_ai(
         on_delta=on_delta,
         on_warning=on_warning,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )
 
 
@@ -2273,6 +2296,7 @@ async def admin_chat_with_ai(
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> tuple[bool, str, str | None]:
     """Send an admin chat message and get an AI response."""
 
@@ -2298,4 +2322,5 @@ async def admin_chat_with_ai(
         on_delta=on_delta,
         on_warning=on_warning,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )

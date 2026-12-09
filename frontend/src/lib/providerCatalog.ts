@@ -96,6 +96,24 @@ export function normalizeProvider(provider: string): string {
   return provider.toLowerCase().trim()
 }
 
+/**
+ * Look up a model's `reasoning` capability flag from the folded catalog.
+ * Returns `true`, `false`, or `undefined` when unknown / not in catalog.
+ */
+export function isModelReasoningSupported(
+  providers: Record<string, AiModel[]>,
+  provider: string,
+  model: string,
+): boolean | undefined {
+  const norm = normalizeProvider(provider)
+  const trimmedModel = model.trim()
+  if (!norm || !trimmedModel) return undefined
+  const entries = providers[norm] ?? providers[provider]
+  if (!entries) return undefined
+  const match = entries.find((m) => m.id === trimmedModel)
+  return typeof match?.reasoning === 'boolean' ? match.reasoning : undefined
+}
+
 function titleCaseProvider(value: string): string {
   return value.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
 }

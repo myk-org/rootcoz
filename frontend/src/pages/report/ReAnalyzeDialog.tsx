@@ -22,6 +22,8 @@ import { completeAiPairOverride, isAnalysisFormAiUnavailable, normalizeProvider,
 import { resolvedPeerConfigs } from '@/lib/peerDebate'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
+import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
+import { toPeerApiPayload } from '@/lib/peerConfigs'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { RotateCw } from 'lucide-react'
@@ -47,6 +49,7 @@ function initFormState(p: AnalysisResult['request_params'], result: AnalysisResu
     // to the server-side resolution chain on submit).
     aiProvider: normalizeProvider(p?.ai_provider || result.ai_provider || ''),
     aiModel: p?.ai_model || result.ai_model || '',
+    aiThinkingLevel: (p?.ai_thinking_level as string | undefined) || result.ai_thinking_level || '',
     aiCallTimeout: p?.ai_call_timeout != null ? (p.ai_call_timeout as number) : undefined,
     rawPrompt: (p?.raw_prompt as string) || '',
     enablePeers: !!(p?.peer_ai_configs?.length) || resolvedPeers.length > 0,
@@ -91,6 +94,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
   const init = initFormState(params, result)
   const [aiProvider, setAiProvider] = useState(init.aiProvider)
   const [aiModel, setAiModel] = useState(init.aiModel)
+  const [aiThinkingLevel, setAiThinkingLevel] = useState(init.aiThinkingLevel)
   const [aiCallTimeout, setAiCallTimeout] = useState<number | undefined>(init.aiCallTimeout)
   const [rawPrompt, setRawPrompt] = useState(init.rawPrompt)
 
@@ -121,6 +125,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     const s = initFormState(result.request_params, result)
     setAiProvider(s.aiProvider)
     setAiModel(s.aiModel)
+    setAiThinkingLevel(s.aiThinkingLevel)
     setAiCallTimeout(s.aiCallTimeout)
     setRawPrompt(s.rawPrompt)
     setEnablePeers(s.enablePeers)
@@ -169,6 +174,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
           : hadStoredAiPair
             ? { ai_provider: '', ai_model: '' }
             : {}),
+        ...(aiThinkingLevel && { ai_thinking_level: aiThinkingLevel }),
         ...(aiCallTimeout !== undefined && { ai_call_timeout: aiCallTimeout }),
         ...(enableJira !== undefined && { enable_jira: enableJira }),
         ...(jiraUrl && { jira_url: jiraUrl }),
@@ -177,7 +183,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
         ...(maxArtifactsSize !== undefined && { jenkins_artifacts_max_size_mb: maxArtifactsSize }),
         ...(rawPrompt && { raw_prompt: rawPrompt }),
         ...(testsRepoUrl && { tests_repo_url: testsRepoRef ? `${testsRepoUrl}:${testsRepoRef}` : testsRepoUrl }),
-        peer_ai_configs: enablePeers ? activePeers.map(({ ai_provider, ai_model }) => ({ ai_provider, ai_model })) : [],
+        peer_ai_configs: enablePeers ? toPeerApiPayload(activePeers) : [],
         peer_analysis_max_rounds: maxRounds,
         additional_repos: additionalRepos
           .filter((r) => r.name.trim() && r.url.trim())
@@ -207,6 +213,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
   }, [
     aiProvider,
     aiModel,
+    aiThinkingLevel,
     hadStoredAiPair,
     aiUnavailable,
     aiCallTimeout,
@@ -304,6 +311,18 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
               <FieldLabel>AI Model</FieldLabel>
               <AnalysisModelSelect provider={aiProvider} value={aiModel} onChange={setAiModel} forceServer={false} />
             </div>
+            <div className="space-y-1.5">
+              <FieldLabel>Thinking Level</FieldLabel>
+              <ThinkingLevelPicker
+                value={aiThinkingLevel}
+                onChange={setAiThinkingLevel}
+                provider={aiProvider}
+                model={aiModel}
+                allowInherit
+                inheritLabel="Default (off)"
+                label="AI thinking level"
+              />
+            </div>
             {deferPrimary && (
               <p className="text-[11px] text-text-tertiary">
                 Left empty, the provider and model are resolved by the server from the repository settings or the admin's server settings.
@@ -345,6 +364,7 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
                 maxRounds={maxRounds}
                 setMaxRounds={setMaxRounds}
                 forceServer={false}
+                primaryThinkingLevel={aiThinkingLevel || 'off'}
               />
             )}
           </Section>

@@ -25,6 +25,7 @@ import httpx
 from pi_sidecar_client import (
     _STREAM_TERMINAL_EVENTS,
     MAX_ERROR_DETAIL_LENGTH,
+    THINKING_LEVELS,
     AIResult,
     AITokenUsage,
     SidecarClient,
@@ -85,6 +86,84 @@ ai_user_id: ContextVar[int | None] = ContextVar("ai_user_id", default=None)
 _selected_key_generation: ContextVar[tuple[str, str, str, int] | None] = ContextVar(
     "selected_key_generation", default=None
 )
+
+
+DEFAULT_THINKING_LEVEL: str = "off"
+
+
+def validate_optional_thinking_level(value: object) -> str | None:
+    """Validate an optional thinking level (None/blank -> None, invalid -> TypeError/ValueError)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Invalid thinking_level: must be one of {', '.join(THINKING_LEVELS)}"
+        )
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in THINKING_LEVELS:
+        raise ValueError(
+            f"Invalid thinking_level {value!r}: must be one of {', '.join(THINKING_LEVELS)}"
+        )
+    return cleaned
+
+
+def normalize_thinking_level(value: object) -> str:
+    """Validate and normalize a thinking level; empty/None defaults to ``"off"``."""
+    return validate_optional_thinking_level(value) or DEFAULT_THINKING_LEVEL
+
+
+def clamp_thinking_level(requested: str, ceiling: str) -> str:
+    """Clamp *requested* so it never exceeds *ceiling* in ``THINKING_LEVELS`` order."""
+    req = normalize_thinking_level(requested)
+    cap = normalize_thinking_level(ceiling)
+    if THINKING_LEVELS.index(req) > THINKING_LEVELS.index(cap):
+        return cap
+    return req
+
+
+async def effective_thinking_level_for_call(
+    username: str,
+    provider: str,
+    model: str,
+    credential_source: str,
+    requested_level: str | None,
+) -> str:
+    """Resolve effective thinking level and enforce the free-models cap.
+
+    Users relying on the ``free_ai_models`` grant (server credentials without
+    full ``can_use_server_providers`` access) are capped by the admin-configured
+    ``free_models_max_thinking_level`` setting (default ``"off"``) so free pairs
+    cannot burn unbounded server reasoning tokens.
+    """
+    requested = normalize_thinking_level(requested_level)
+    if (
+        credential_source != "server"
+        or not username
+        or requested == DEFAULT_THINKING_LEVEL
+    ):
+        return requested
+    from rootcoz.config import get_settings
+    from rootcoz.storage import can_user_use_server_providers
+
+    try:
+        has_full_server_grant = await can_user_use_server_providers(username)
+    except sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError:
+        has_full_server_grant = False
+    if has_full_server_grant:
+        return requested
+    ceiling = normalize_thinking_level(get_settings().free_models_max_thinking_level)
+    clamped = clamp_thinking_level(requested, ceiling)
+    if clamped != requested:
+        logger.info(
+            "Clamping thinking_level %s -> %s for free-model access on %s/%s",
+            requested,
+            clamped,
+            provider,
+            model,
+        )
+    return clamped
 
 
 def _provider_registry_entries(payload: object) -> list[Mapping[str, Any]] | None:
@@ -887,14 +966,15 @@ def build_friendly_catalog(
         provider, model = entry.get("provider"), entry.get("id")
         if not isinstance(provider, str) or not isinstance(model, str) or not model:
             continue
-        result.setdefault(provider, []).append(
-            {
-                "id": model,
-                "name": entry.get("name") or model,
-                "provider": provider,
-                "source": "api",
-            }
-        )
+        item: dict[str, Any] = {
+            "id": model,
+            "name": entry.get("name") or model,
+            "provider": provider,
+            "source": "api",
+        }
+        if isinstance(entry.get("reasoning"), bool):
+            item["reasoning"] = entry["reasoning"]
+        result.setdefault(provider, []).append(item)
     return result
 
 
@@ -1119,6 +1199,7 @@ async def verify_ai_key(provider: str, model: str, key: str) -> str:
                 "system_prompt": "Reply briefly.",
                 "cwd": tempfile.gettempdir(),
                 "tools": [],
+                "thinking_level": DEFAULT_THINKING_LEVEL,
             },
             timeout=30,
         )
@@ -1200,6 +1281,11 @@ async def models_for_api_key(provider: str, api_key: str) -> dict[str, Any]:
                     for field in ("inputTokenLimit", "outputTokenLimit")
                     if isinstance(m.get("capabilities"), dict)
                 },
+                **(
+                    {"reasoning": m["reasoning"]}
+                    if isinstance(m.get("reasoning"), bool)
+                    else {}
+                ),
             }
             for m in models
         ],
@@ -2130,6 +2216,7 @@ async def _create_sidecar_session_raw(
     custom_tools: Any = None,
     tools: Any = None,
     extra_allowed_dirs: Sequence[Path] | None = None,
+    thinking_level: str | None = None,
 ) -> str:
     """Create one sidecar session; a keyed one never goes through the library.
 
@@ -2150,11 +2237,13 @@ async def _create_sidecar_session_raw(
         install_workspace_path_guard(
             Path(cwd), extra_allowed_dirs=extra_allowed_dirs or ()
         )
+    effective_thinking_level = normalize_thinking_level(thinking_level)
     session_body: dict[str, Any] = {
         "provider": provider,
         "model": model,
         "system_prompt": system_prompt,
         "cwd": cwd or tempfile.gettempdir(),
+        "thinking_level": effective_thinking_level,
     }
     for field, value in (
         ("agent_dir", agent_dir),
@@ -2205,6 +2294,7 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
         "custom_tools": kwargs.get("custom_tools"),
         "tools": kwargs.get("tools"),
         "extra_allowed_dirs": kwargs.get("extra_allowed_dirs"),
+        "thinking_level": normalize_thinking_level(kwargs.get("thinking_level")),
     }
     from rootcoz.storage import (
         create_ai_session_with_source,
@@ -2719,6 +2809,7 @@ async def _call_user_session(
             tools=kwargs.get("tools"),
             extra_allowed_dirs=kwargs.get("extra_allowed_dirs"),
             api_key=api_key,
+            thinking_level=normalize_thinking_level(kwargs.get("thinking_level")),
         )
 
     return await _run_session_prompt(
@@ -2764,6 +2855,7 @@ async def _call_ai(
             custom_tools=kwargs.get("custom_tools"),
             tools=kwargs.get("tools"),
             extra_allowed_dirs=kwargs.get("extra_allowed_dirs"),
+            thinking_level=normalize_thinking_level(kwargs.get("thinking_level")),
         )
 
     return await _run_session_prompt(
@@ -2834,11 +2926,13 @@ async def call_ai(
     ai_provider: str = "",
     ai_model: str = "",
     pinned_credential_source: str | None = None,
+    thinking_level: str | None = None,
     **kwargs: Any,
 ) -> AIResult:
     """Call Pi-sidecar with a validated, unchanged catalog pair."""
     on_delta: Callable[[str], None] | None = kwargs.pop("on_delta", None)
     accept_turn: Callable[[str], bool] | None = kwargs.pop("accept_turn", None)
+    requested_thinking = normalize_thinking_level(thinking_level)
     selection = await ai_catalog.resolve_ai_selection(ai_provider, ai_model)
     provider, model = selection.as_pair()
     # user key drives the credential source; a server key (#347) only
@@ -2960,6 +3054,11 @@ async def call_ai(
         kwargs["stream_redact_key"] = redact_key if source == "user" else server_key
     if accept_turn is not None:
         kwargs["accept_turn"] = accept_turn
+    effective_thinking = await effective_thinking_level_for_call(
+        username, provider, model, source, requested_thinking
+    )
+    if not session_id:
+        kwargs["thinking_level"] = effective_thinking
     result = await _call_with_safe_error(
         sidecar_call,
         *args,
@@ -3004,6 +3103,7 @@ async def call_ai(
                 error="Server provider access requires an administrator grant",
             )
     result.credential_source = source
+    result.thinking_level = effective_thinking
     if not session_id and result.session_id and user_key is None:
         await _remember_session_source(
             result.session_id, provider, account_id, pre_server_gen
@@ -3012,10 +3112,15 @@ async def call_ai(
 
 
 async def call_ai_once(
-    *args: Any, ai_provider: str = "", ai_model: str = "", **kwargs: Any
+    *args: Any,
+    ai_provider: str = "",
+    ai_model: str = "",
+    thinking_level: str | None = None,
+    **kwargs: Any,
 ) -> AIResult:
     """Call Pi-sidecar once with a validated, unchanged catalog pair."""
     accept_turn: Callable[[str], bool] | None = kwargs.pop("accept_turn", None)
+    requested_thinking = normalize_thinking_level(thinking_level)
     selection = await ai_catalog.resolve_ai_selection(ai_provider, ai_model)
     provider, model = selection.as_pair()
     user_key = None
@@ -3044,12 +3149,19 @@ async def call_ai_once(
         sidecar_call = _call_ai
     if accept_turn is not None:
         kwargs["accept_turn"] = accept_turn
+    source_label: Literal["user", "server"] = (
+        "user" if user_key is not None else "server"
+    )
+    effective_thinking = await effective_thinking_level_for_call(
+        ai_username.get(), provider, model, source_label, requested_thinking
+    )
+    kwargs["thinking_level"] = effective_thinking
     result = await _call_with_safe_error(
         sidecar_call,
         *args,
         redact_key=redact_key,
         redact_keys=server_redact_keys,
-        credential_source="user" if user_key is not None else "server",
+        credential_source=source_label,
         ai_provider=provider,
         ai_model=model,
         **kwargs,
@@ -3067,7 +3179,8 @@ async def call_ai_once(
 
         if await get_server_credential_generation(provider) != pre_server_gen:
             return await _fail_closed_on_rotation(result, get_sidecar_client())
-    result.credential_source = "user" if user_key is not None else "server"
+    result.credential_source = source_label
+    result.thinking_level = effective_thinking
     return result
 
 
@@ -3106,14 +3219,20 @@ def _setup_usage_recorder() -> None:
 __all__ = [
     "ANALYSIS_BUILTIN_TOOLS",
     "CHAT_BUILTIN_TOOLS",
+    "DEFAULT_THINKING_LEVEL",
+    "THINKING_LEVELS",
     "AIResult",
     "_setup_usage_recorder",
     "ambient_api_key_var",
     "call_ai",
     "call_ai_once",
+    "clamp_thinking_level",
+    "effective_thinking_level_for_call",
     "format_chat_ai_user_error",
     "list_models",
     "normalize_provider",
+    "normalize_thinking_level",
     "public_provider_name",
     "resolve_catalog_pair",
+    "validate_optional_thinking_level",
 ]
