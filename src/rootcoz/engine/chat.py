@@ -2139,6 +2139,8 @@ async def _chat_with_ai_impl(
     if on_delta is not None and session_id:
         # Display only: the stored reply is still the whole text this call returns.
         call_kwargs["on_delta"] = on_delta
+    if should_abort is not None:
+        call_kwargs["should_abort"] = should_abort
     if not session_id:
         if builtin_tools is not None:
             call_kwargs["tools"] = list(builtin_tools)
@@ -2202,6 +2204,8 @@ async def _chat_with_ai_impl(
             retry_kwargs["custom_tools"] = custom_tools
         if rebuilt_session_id and on_delta is not None:
             retry_kwargs["on_delta"] = on_delta
+        if should_abort is not None:
+            retry_kwargs["should_abort"] = should_abort
         if not rebuilt_session_id:
             if builtin_tools is not None:
                 retry_kwargs["tools"] = list(builtin_tools)

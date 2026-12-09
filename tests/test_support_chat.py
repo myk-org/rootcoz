@@ -1227,6 +1227,47 @@ async def test_support_chat_replays_history_and_streams_on_rebuilt_session(
     assert sid_ab is None
     assert len(captured) == 1  # retry prompt was NEVER sent after abort
 
+    # 3. Abort arriving during SSE event-stream handshake prevents POST /prompt (#1 r4)
+    post_called = False
+    handshake_aborted = False
+
+    class _FakeStreamResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def __aenter__(self):
+            nonlocal handshake_aborted
+            handshake_aborted = True
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _FakeHttpClient:
+        timeout = 10.0
+
+        def stream(self, *_args, **_kwargs):
+            return _FakeStreamResp()
+
+        async def post(self, *_args, **_kwargs):
+            nonlocal post_called
+            post_called = True
+            raise AssertionError("POST /prompt must never run after Stop")
+
+    fake_sidecar = MagicMock()
+    fake_sidecar._client = _FakeHttpClient()
+    stream_res = await ai_client._prompt_safely(
+        fake_sidecar,
+        "sid-rebuilt-live",
+        "hello",
+        10.0,
+        on_delta=deltas.append,
+        should_abort=lambda: handshake_aborted,
+    )
+    assert stream_res.success is False
+    assert "aborted" in stream_res.text.lower()
+    assert post_called is False
+
 
 def test_docs_site_llms_artifacts_env_resolution_fallback_and_path_jail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
