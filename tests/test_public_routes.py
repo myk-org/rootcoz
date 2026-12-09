@@ -120,3 +120,17 @@ def test_agents_md_lists_every_public_sso_surface() -> None:
 def test_a_public_sso_route_answers_without_a_session(path: str) -> None:
     """The exemption is not theoretical: these are reachable with no credential."""
     assert _public(path)
+
+
+def test_the_guide_docs_routes_stay_public_and_documented() -> None:
+    """Versioned static docs under /guide stay public and named in api-reference.md."""
+    for path in (
+        "/guide",
+        "/guide/",
+        "/guide/quickstart.html",
+        "/guide/assets/style.css",
+    ):
+        assert _public(path), f"{path} must stay public — static product docs"
+    assert not _public("/guide-private"), "prefix lookalikes must stay authenticated"
+    assert "`/guide`" in API_REFERENCE
+    assert "`/guide/{path}`" in API_REFERENCE

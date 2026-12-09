@@ -50,6 +50,7 @@ from fastapi import Path as ApiPath
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
+    FileResponse,
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
@@ -3712,6 +3713,76 @@ if _FRONTEND_DIR.is_dir():
         name="frontend-assets",
     )
     logger.info("Static assets directory mounted at /assets/")
+
+# Versioned static documentation site (built into /app/docs-site by Dockerfile)
+PUBLIC_DOCS_FALLBACK_URL = "https://myk-org.github.io/rootcoz/"
+_DEFAULT_DOCS_SITE_DIR = Path("/app/docs-site")
+
+
+def _get_docs_site_dir() -> Path | None:
+    """Return the built documentation site directory if present on disk."""
+    env_dir = os.environ.get("ROOTCOZ_DOCS_SITE_DIR")
+    if env_dir:
+        candidate = Path(env_dir)
+        if candidate.is_dir():
+            return candidate.resolve()
+        logger.debug(
+            "ROOTCOZ_DOCS_SITE_DIR does not exist or is not a directory: %s",
+            env_dir,
+        )
+    if _DEFAULT_DOCS_SITE_DIR.is_dir():
+        return _DEFAULT_DOCS_SITE_DIR.resolve()
+    return None
+
+
+def _resolve_guide_file(docs_dir: Path, doc_path: str) -> Path | None:
+    """Resolve *doc_path* strictly within *docs_dir*, rejecting traversal and symlinks."""
+    if "\x00" in doc_path or "\\" in doc_path or doc_path.startswith("/"):
+        logger.debug("Rejected malformed guide path: %r", doc_path)
+        return None
+
+    if not doc_path:
+        rel_path = "index.html"
+    elif doc_path.endswith("/"):
+        rel_path = f"{doc_path}index.html"
+    else:
+        rel_path = doc_path
+
+    parts = rel_path.split("/")
+    if any(not part or part.startswith(".") for part in parts):
+        logger.debug("Rejected disallowed guide path segments: %r", doc_path)
+        return None
+
+    root = docs_dir.resolve()
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            logger.debug("Rejected symlink in guide path: %r", doc_path)
+            return None
+
+    try:
+        resolved = current.resolve(strict=True)
+    except OSError:
+        return None
+
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        logger.debug("Rejected non-file or out-of-root guide path: %r", doc_path)
+        return None
+
+    return resolved
+
+
+if (_initial_docs_dir := _get_docs_site_dir()) is not None:
+    logger.info(
+        "Built documentation site available at /guide/ from %s",
+        _initial_docs_dir,
+    )
+else:
+    logger.debug(
+        "Built documentation site not found; /guide/ will redirect to %s",
+        PUBLIC_DOCS_FALLBACK_URL,
+    )
 
 
 class ErrorTrackingMiddleware(BaseHTTPMiddleware):
@@ -25411,6 +25482,38 @@ async def clear_admin_chat_history(request: Request) -> dict[str, Any]:
         _admin_chat_adapter(),
         username=auth_principal.get_principal(request).username,
         if_match=lambda: request.headers.get("if-match", ""),
+    )
+
+
+# Versioned static documentation routes — must be BEFORE the SPA catch-all
+@app.get("/guide", include_in_schema=False)
+async def redirect_guide_root() -> RedirectResponse:
+    """Redirect bare /guide to /guide/ so relative asset URLs resolve cleanly."""
+    return RedirectResponse(url="/guide/", status_code=307)
+
+
+@app.get("/guide/", include_in_schema=False)
+@app.get("/guide/{doc_path:path}", include_in_schema=False)
+async def serve_guide_docs(doc_path: str = "") -> Response:
+    """Serve versioned static documentation built into the image."""
+    docs_dir = _get_docs_site_dir()
+    if docs_dir is None:
+        if doc_path in ("", "index.html"):
+            logger.info(
+                "Built docs site not present; redirecting /guide/%s to %s",
+                doc_path,
+                PUBLIC_DOCS_FALLBACK_URL,
+            )
+            return RedirectResponse(url=PUBLIC_DOCS_FALLBACK_URL, status_code=302)
+        raise HTTPException(status_code=404, detail="Documentation not found")
+
+    resolved = _resolve_guide_file(docs_dir, doc_path)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Documentation page not found")
+
+    return FileResponse(
+        resolved,
+        headers={"X-Content-Type-Options": "nosniff"},
     )
 
 

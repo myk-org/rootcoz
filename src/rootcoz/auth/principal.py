@@ -99,15 +99,18 @@ PUBLIC_EXACT_PATHS: frozenset[str] = frozenset(
         "/openapi.json",
         "/docs",
         "/redoc",
+        # Versioned static product documentation served from the image (#753).
+        "/guide",
     }
 )
 
 #: Compiled route-shape patterns for parameterised anonymous routes.
 #: Exactly ``/api/auth/sso/{provider}/login`` and ``/api/auth/sso/{provider}/callback``:
 #: matching the exact shape keeps any future authenticated route under
-#: ``/api/auth/sso/`` private.
+#: ``/api/auth/sso/`` private. ``/guide/...`` serves static product docs only.
 PUBLIC_ROUTE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/api/auth/sso/[^/]+/(login|callback)$"),
+    re.compile(r"^/guide/.*$"),
 )
 
 
