@@ -55,6 +55,17 @@ uvx --with tox-uv tox -e chart      # Helm chart only
 - Verdicts are `pass` / `fail` / `blocked`; a `blocked` names the exact request or URL that failed.
 - **"Covered by unit tests" is not an acceptable reason** to skip e2e. An undeployed branch is verified by running that branch's own dev server or API from its worktree on a free port — never by restarting the maintainer's container.
 
+### Unit-Test Hygiene (MANDATORY)
+
+Keep the unit-test suite lean, readable, and coupled to behavior rather than implementation trivia. Every new or modified test (Python and frontend) MUST follow these six rules:
+
+1. **Table-driven / parametrized (`@pytest.mark.parametrize`, `it.each`):** One test per invariant. Never copy-paste separate test functions for each input/expected pair, status code, role, or error case — extract shared fixtures/helpers instead of repeating mock/DB seeding.
+2. **No test theater:** Never write tests for test helpers, fixtures, conftest spies, or private test-file utilities, and never duplicate identical assertions across multiple classes or files.
+3. **Extend existing module files — no per-PR micro-files:** Add new tests to the owning module's test file (e.g., `tests/test_ai_client.py`, `tests/test_settings_registry.py`), not standalone `test_issue_NNN.py` or `test_<pr_feature>.py` files. Bump monotonic version-floor checks in place instead of appending one test per PR, and never maintain static mirrors of production registries/constants already enforced dynamically.
+4. **Behavior and state over cosmetic CSS/prose:** Assert user-visible behavior, state transitions, permissions, and HTTP/data contracts — never exact Tailwind utility classes, icon markup, exact error/UI prose, or log-wording trivia.
+5. **No doc or source-text grepping:** Never inspect `inspect.getsource(...)`, `entrypoint.sh.read_text()`, `Dockerfile`, TSX source, or markdown prose to verify runtime behavior. The only allowed exceptions are explicitly mandated architectural contract tests (`test_audit_coverage.py`, `test_public_routes.py`, `test_cli_parity.py`, `test_allow_list_coverage.py`, `test_sso_settings_metadata.py`, `test_sidecar_version_parity.py`, `test_dockerfile.py`).
+6. **Public contracts over private helpers and stdlib tautologies:** Test through public APIs, routes, and custom validators — never test Pydantic default values, `model_dump()` echoes, `Literal`/enum stdlib validation, constant-array echoes, or trivial private helpers.
+
 ## Smart Context Management
 
 - Prefer structured data (test reports, APIs) over raw logs
@@ -86,6 +97,14 @@ uvx --with tox-uv tox -e chart      # Helm chart only
 - **An issue names one environment because that is the reporter's environment — it is evidence of a need, not the specification.** Restate the requirement as the capability behind it, and name the reporter-specific details as incidental. If the two cannot be separated, ask the maintainer instead of guessing.
 - **Name by capability, not by one deployment's backend**: `rootcoz_data_*`, "the data directory" — never `rootcoz_pvc_*` or `/data`, unless it is literally the path.
 - **The worked example, as the failure it was:** #405 asked for "PVC usage". The first implementation shipped `rootcoz_pvc_used_bytes` on a probe that measures whatever filesystem holds the data directory — so Docker-volume, bind-mount and plain-directory deployments were told by the metric name that they were unsupported.
+
+### Provider-Agnostic AI Integrations (MANDATORY)
+
+**AI providers are discovered dynamically from `pi-sidecar`; new code must stay provider-agnostic.**
+
+- **Never write per-provider special cases, hardcoded provider workarounds, or provider-specific fixes.** Dynamic provider IDs, model catalogs, and capabilities (such as reasoning support) come from `pi-sidecar` — never from branching on a specific provider name or vendor quirk.
+- **Preserve RootCoz's existing compatibility layer:** RootCoz owns the public compatibility aliases (`claude`/`gemini` → sidecar provider IDs), ambient credential resolution, and the offline fallback model snapshot (`src/rootcoz/ai_client.py`). When touching those shared paths, keep deployed credential names and public aliases working without adding new provider-specific branches.
+- **Fix the shared provider-agnostic path.** When one provider behaves differently across surfaces (analysis, peer debate, chat, support chat, settings, CLI, or UI pickers), find and fix the shared provider-agnostic code path — and eliminate any duplicated selector, normalization, or catalog logic instead of patching one surface or one provider.
 
 ### Tech Stack
 
