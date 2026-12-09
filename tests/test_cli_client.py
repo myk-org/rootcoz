@@ -1,2416 +1,1882 @@
-"""Tests for the rootcoz CLI client."""
+"""Tests for the rootcoz CLI HTTP client."""
+
+from __future__ import annotations
 
 import json
+import logging
+import os
+from typing import Any
 from unittest.mock import patch
+from urllib.parse import quote
 
 import httpx
 import pytest
 
 from rootcoz.cli.client import RootCozClient, RootCozError
-from tests.conftest import (
-    CLI_TEST_BASE_URL as BASE_URL,
-)
-from tests.conftest import (
-    make_test_client as _make_client,
-)
+from tests.conftest import CLI_TEST_BASE_URL as BASE_URL
+from tests.conftest import make_test_client as _make_client
 
-#: The tracker-credential keys no CLI request body may carry: the server reads
-#: the caller's account token itself.
+#: Tracker-credential keys no CLI request body may carry (server reads account token).
 _CREDENTIAL_KEYS = {"github_token", "jira_token", "jira_email", "jira_sa_token"}
-
-
-class TestRootCozError:
-    def test_error_stores_status_and_detail(self):
-        err = RootCozError(status_code=404, detail="Job not found")
-        assert err.status_code == 404
-        assert err.detail == "Job not found"
-        assert "404" in str(err)
-        assert "Job not found" in str(err)
-
-    def test_error_without_detail(self):
-        err = RootCozError(status_code=500)
-        assert err.status_code == 500
-        assert err.detail == ""
-
-
-class TestRootCozClientHealth:
-    def test_health(self):
-        client = _make_client(
-            lambda request: httpx.Response(200, json={"status": "healthy"})
-        )
-        result = client.health()
-        assert result == {"status": "healthy"}
-
-    def test_health_server_down(self):
-        def raise_connect_error(request):
-            raise httpx.ConnectError("Connection refused")
-
-        client = _make_client(raise_connect_error)
-        with pytest.raises(RootCozError) as exc_info:
-            client.health()
-        assert exc_info.value.status_code == 0
-
-    def test_version(self):
-        client = _make_client(
-            lambda request: httpx.Response(200, json={"version": "4.5.0"})
-        )
-        result = client.version()
-        assert result == {"version": "4.5.0"}
-
-
-class TestRootCozClientResults:
-    def test_list_results(self):
-        sample_results = [
-            {
-                "job_id": "abc-123",
-                "status": "completed",
-                "jenkins_url": "https://jenkins.example.com/job/test/1/",
-            },
-            {
-                "job_id": "def-456",
-                "status": "running",
-                "jenkins_url": "https://jenkins.example.com/job/test/2/",
-            },
-        ]
-        client = _make_client(lambda request: httpx.Response(200, json=sample_results))
-        result = client.list_results(limit=50)
-        assert len(result) == 2
-        assert result[0]["job_id"] == "abc-123"
-
-    def test_list_results_analysis_state(self):
-        def handler(request):
-            assert request.url.params.get("analysis_state") == "submitted"
-            return httpx.Response(200, json=[])
-
-        client = _make_client(handler)
-        result = client.list_results(limit=10, analysis_state="submitted")
-        assert result == []
-
-    def test_get_result(self):
-        sample = {
-            "job_id": "abc-123",
-            "status": "completed",
-            "result": {"summary": "All good"},
-        }
-        client = _make_client(lambda request: httpx.Response(200, json=sample))
-        result = client.get_result("abc-123")
-        assert result["job_id"] == "abc-123"
-
-    def test_get_result_with_fields(self):
-        def handler(request):
-            assert request.url.params.get("fields") == "status,result.summary"
-            return httpx.Response(
-                200, json={"status": "completed", "result": {"summary": "x"}}
-            )
-
-        client = _make_client(handler)
-        result = client.get_result("abc-123", fields="status,result.summary")
-        assert result["status"] == "completed"
-
-    def test_get_result_exposes_reanalysis_forward_link(self):
-        client = _make_client(
-            lambda request: httpx.Response(
-                200,
-                json={
-                    "job_id": "abc-123",
-                    "reanalyzed_to_job_ids": ["new-1", "new-2"],
-                },
-            )
-        )
-        assert client.get_result("abc-123")["reanalyzed_to_job_ids"] == [
-            "new-1",
-            "new-2",
-        ]
-
-    def test_get_result_returns_the_payload_of_an_in_progress_202(self):
-        """GET /results answers 202 with a real body while the job is queued."""
-        sample = {
-            "job_id": "queued-job",
-            "status": "pending",
-            "queue": {
-                "position": 1,
-                "running": 1,
-                "limit": 1,
-                "message": "waiting for a free analysis slot",
-            },
-        }
-        client = _make_client(lambda request: httpx.Response(202, json=sample))
-        assert client.get_result("queued-job") == sample
-
-    def test_get_result_still_raises_on_a_real_error_status(self):
-        client = _make_client(
-            lambda request: httpx.Response(500, json={"detail": "storage exploded"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.get_result("abc-123")
-        assert exc_info.value.status_code == 500
-        assert exc_info.value.detail == "storage exploded"
-
-    def test_list_result_fields(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/results/fields"
-            return httpx.Response(200, json={"fields": ["status", "job_id"]})
-
-        client = _make_client(handler)
-        result = client.list_result_fields()
-        assert "status" in result["fields"]
-
-    def test_list_incomplete_analyses(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/results/incomplete"
-            assert request.url.params["limit"] == "25"
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "job_id": "job-1",
-                        "job_name": "example",
-                        "build_number": 7,
-                        "incomplete_count": 2,
-                        "test_names": ["t1", "t2"],
-                    }
-                ],
-            )
-
-        client = _make_client(handler)
-        result = client.list_incomplete_analyses(limit=25)
-        assert result[0]["job_id"] == "job-1"
-        assert result[0]["test_names"] == ["t1", "t2"]
-
-    def test_list_incomplete_analyses_default_limit_omits_param(self):
-        def handler(request):
-            assert request.url.path == "/api/results/incomplete"
-            assert "limit" not in request.url.params
-            return httpx.Response(200, json=[])
-
-        client = _make_client(handler)
-        assert client.list_incomplete_analyses() == []
-
-    def test_get_result_not_found(self):
-        client = _make_client(
-            lambda request: httpx.Response(404, json={"detail": "Job not found"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.get_result("nonexistent")
-        assert exc_info.value.status_code == 404
-
-    def test_delete_job(self):
-        client = _make_client(
-            lambda request: httpx.Response(
-                200, json={"status": "deleted", "job_id": "abc-123"}
-            )
-        )
-        result = client.delete_job("abc-123")
-        assert result["status"] == "deleted"
-
-    def test_delete_jobs_bulk(self):
-        def handler(request):
-            assert request.method == "DELETE"
-            assert request.url.path == "/api/results/bulk"
-            body = json.loads(request.content)
-            assert body["job_ids"] == ["abc", "def"]
-            return httpx.Response(
-                200, json={"deleted": ["abc", "def"], "failed": [], "total": 2}
-            )
-
-        client = _make_client(handler)
-        result = client.delete_jobs_bulk(["abc", "def"])
-        assert result["deleted"] == ["abc", "def"]
-        assert result["total"] == 2
-
-    def test_get_test_entries(self):
-        sample = {
-            "entries": [
-                {"test_name": "test_a", "duration": 0.1, "status": "passed"},
-                {"test_name": "test_b", "duration": 0.2, "status": "failed"},
-            ],
-            "total": 2,
-            "offset": 0,
-            "limit": 50,
-            "has_more": False,
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/results/abc-123/tests" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_test_entries("abc-123")
-        assert result["total"] == 2
-        assert len(result["entries"]) == 2
-
-    def test_get_test_entries_with_filters(self):
-        def handler(request):
-            params = dict(request.url.params)
-            assert params.get("offset") == "10"
-            assert params.get("limit") == "25"
-            assert ("status", "passed") in request.url.params.multi_items()
-            return httpx.Response(
-                200,
-                json={
-                    "entries": [
-                        {"test_name": "t", "duration": 0.0, "status": "passed"}
-                    ],
-                    "total": 1,
-                    "offset": 10,
-                    "limit": 25,
-                    "has_more": False,
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.get_test_entries(
-            "abc-123", status=["passed"], offset=10, limit=25
-        )
-        assert result["total"] == 1
-
-    def test_get_test_entries_not_found(self):
-        client = _make_client(
-            lambda request: httpx.Response(404, json={"detail": "Job not found"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.get_test_entries("nonexistent")
-        assert exc_info.value.status_code == 404
-
-    def test_get_full_result(self):
-        sample = {
-            "job": {
-                "job_id": "abc-123",
-                "job_name": "pipe",
-                "build_number": 42,
-                "status": "completed",
-                "analysis_state": "analyzed",
-                "created_at": "2026-01-01T00:00:00Z",
-            },
-            "counts": {"passed": 10, "skipped": 1, "failed": 2},
-            "failures": [],
-            "summary": {
-                "total_failures": 0,
-                "reviewed_count": 0,
-                "classifications": {},
-            },
-            "tests": {
-                "entries": [],
-                "total": 13,
-                "offset": 0,
-                "limit": 50,
-                "has_more": False,
-            },
-            "comments": [],
-            "tracked_in": {},
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/results/abc-123/full" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_full_result("abc-123")
-        assert result["job"]["job_id"] == "abc-123"
-        assert result["tests"]["total"] == 13
-
-    def test_get_full_result_with_filters(self):
-        def handler(request):
-            params = dict(request.url.params)
-            assert params.get("offset") == "10"
-            assert params.get("limit") == "25"
-            assert ("status", "failed") in request.url.params.multi_items()
-            assert params.get("child_job_name") == "runner"
-            assert params.get("child_build_number") == "7"
-            return httpx.Response(200, json={"job": {}, "failures": []})
-
-        client = _make_client(handler)
-        result = client.get_full_result(
-            "abc-123",
-            status=["failed"],
-            child_job_name="runner",
-            child_build_number=7,
-            offset=10,
-            limit=25,
-        )
-        assert result == {"job": {}, "failures": []}
-
-    def test_get_full_result_accepts_202_running_job(self):
-        """Running jobs answer 202 — the client must treat it as success."""
-
-        def handler(request):
-            return httpx.Response(
-                202,
-                json={
-                    "job": {"job_id": "abc-123", "status": "running"},
-                    "failures": [],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.get_full_result("abc-123")
-        assert result["job"]["status"] == "running"
-
-    def test_get_full_results(self):
-        """The batch read sends repeated job_ids parameters, never a CSV."""
-        envelope = {
-            "jobs": [{"job": {"job_id": "abc-123"}}],
-            "missing": ["def-456"],
-            "forbidden": [],
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/results/full"
-            assert request.url.params.get_list("job_ids") == ["abc-123", "def-456"]
-            return httpx.Response(200, json=envelope)
-
-        client = _make_client(handler)
-        assert client.get_full_results(["abc-123", "def-456"]) == envelope
-
-    def test_get_full_result_not_found(self):
-        client = _make_client(
-            lambda request: httpx.Response(404, json={"detail": "Job not found"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.get_full_result("nonexistent")
-        assert exc_info.value.status_code == 404
-
-
-class TestRootCozClientDashboard:
-    def test_dashboard(self):
-        """Test dashboard returns all jobs."""
-
-        def dashboard_handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/dashboard"
-            return httpx.Response(
-                200, json=[{"job_id": "test-1", "status": "completed"}]
-            )
-
-        client = _make_client(dashboard_handler)
-        result = client.dashboard()
-        assert len(result) == 1
-        assert result[0]["job_id"] == "test-1"
-
-    def test_dashboard_submitters(self):
-        """Test dashboard submitters unwraps the payload."""
-
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/dashboard/submitters"
-            return httpx.Response(200, json={"submitters": ["Yuli", "myakove"]})
-
-        client = _make_client(handler)
-        assert client.dashboard_submitters() == ["Yuli", "myakove"]
-
-    def test_failed_test_names(self):
-        """GET /api/dashboard/test-names returns the counted rows."""
-
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/dashboard/test-names"
-            assert request.url.params["q"] == "login"
-            assert request.url.params["limit"] == "5"
-            return httpx.Response(
-                200,
-                json={
-                    "test_names": [
-                        {"test_name": "tests.login.test_one", "failure_count": 3}
-                    ]
-                },
-            )
-
-        client = _make_client(handler)
-        rows = client.failed_test_names(q="login", limit=5)
-        assert rows == [{"test_name": "tests.login.test_one", "failure_count": 3}]
-
-    def test_dashboard_filtered_submitted_by_repeatable(self):
-        """Each submitted_by value is sent as its own query param."""
-
-        def handler(request):
-            assert request.url.path == "/api/dashboard/filtered"
-            assert request.url.params.get_list("submitted_by") == ["Yuli", "mya"]
-            return httpx.Response(200, json={"jobs": [], "total": 0})
-
-        client = _make_client(handler)
-        client.dashboard_filtered(submitted_by=["Yuli", "mya"])
-
-    def test_dashboard_filtered_without_submitted_by(self):
-        """No submitted_by values means no param at all."""
-
-        def handler(request):
-            assert "submitted_by" not in request.url.params
-            return httpx.Response(200, json={"jobs": [], "total": 0})
-
-        client = _make_client(handler)
-        client.dashboard_filtered(submitted_by=[])
-
-    def test_dashboard_filtered_test_result_sent_when_active(self):
-        def handler(request):
-            assert request.url.path == "/api/dashboard/filtered"
-            assert request.url.params.get("test_result") == "has_failures"
-            return httpx.Response(200, json={"jobs": [], "total": 0})
-
-        client = _make_client(handler)
-        client.dashboard_filtered(test_result="has_failures")
-
-    def test_dashboard_filtered_test_result_omitted_for_all_or_empty(self):
-        def handler(request):
-            assert "test_result" not in request.url.params
-            return httpx.Response(200, json={"jobs": [], "total": 0})
-
-        client = _make_client(handler)
-        client.dashboard_filtered()
-        client.dashboard_filtered(test_result="all")
-        client.dashboard_filtered(test_result="")
-
+_SAME = object()
+_OK: dict[str, Any] = {"ok": True}
+_TEST_KEY = "not-a-real-key"  # pragma: allowlist secret
+
+
+def _c(
+    method: str,
+    http: str,
+    path: str,
+    args: tuple[Any, ...] = (),
+    kw: dict[str, Any] | None = None,
+    *,
+    q: list[tuple[str, str]] | None = None,
+    body: dict[str, Any] | None = None,
+    status: int = 200,
+    resp: Any = _OK,
+    ret: Any = _SAME,
+) -> tuple[Any, ...]:
+    """Build one row for the parametrized HTTP endpoint contract table."""
+    return (method, args, kw or {}, http, path, q, body, status, resp, ret)
+
+
+def _opt(
+    method: str,
+    path: str,
+    kw: dict[str, Any] | None = None,
+    args: tuple[Any, ...] = (),
+    *,
+    q: list[tuple[str, str]] | None = None,
+    body: dict[str, Any] | None = None,
+) -> tuple[Any, ...]:
+    """Build one row for optional-field omission and repeatable-param contracts."""
+    return (method, args, kw or {}, path, q or [], body)
+
+
+# ---------------------------------------------------------------------------
+# Client configuration, auth headers, transport & error handling
+# ---------------------------------------------------------------------------
+
+
+class TestClientConfigAndTransport:
     @pytest.mark.parametrize(
-        "review_status",
-        ["partially_reviewed", "has_unreviewed", "fully_reviewed"],
+        ("status_code", "detail", "subs"),
+        [
+            (404, "Job not found", ("404", "Job not found")),
+            (500, "", ("500",)),
+            (0, "timed out", ("Connection error", "timed out")),
+        ],
     )
-    def test_dashboard_filtered_review_status_progress_passthrough(
-        self, review_status: str
-    ):
-        def handler(request):
-            assert request.url.path == "/api/dashboard/filtered"
-            assert request.url.params.get("review_status") == review_status
-            return httpx.Response(200, json={"jobs": [], "total": 0})
-
-        client = _make_client(handler)
-        client.dashboard_filtered(review_status=review_status)
-
-
-class TestRootCozClientAnalyze:
-    def test_analyze(self):
-        response_data = {
-            "status": "queued",
-            "job_id": "new-job-1",
-            "message": "Analysis job queued.",
-        }
-
-        def handler(request):
-            body = _parse_analyze_request(request)
-            assert "sync" not in body
-            return httpx.Response(202, json=response_data)
-
-        client = _make_client(handler)
-        result = client.analyze("my-job", 42)
-        assert result["status"] == "queued"
-        assert result["job_id"] == "new-job-1"
-
-    def test_analyze_with_labels(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["labels"] == ["Nightly", "CNV"]
-            return httpx.Response(202, json={"status": "queued", "job_id": "ml-1"})
-
-        client = _make_client(handler)
-        result = client.analyze("my-job", 1, labels=["Nightly", "CNV"])
-        assert result["status"] == "queued"
-
-    def test_analyze_with_metadata_scalars(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["team"] == "storage-platform"
-            assert body["tier"] == "2"
-            assert body["version"] == "5.1"
-            return httpx.Response(202, json={"status": "queued", "job_id": "meta-1"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            "my-job", 1, team="storage-platform", tier="2", version="5.1"
-        )
-        assert result["job_id"] == "meta-1"
-
-    def test_submit_posts_submit_path(self):
-        def handler(request):
-            assert request.url.path == "/submit"
-            return httpx.Response(202, json={"status": "queued", "job_id": "s-1"})
-
-        client = _make_client(handler)
-        result = client.submit("my-job", 42)
-        assert result["job_id"] == "s-1"
-
-    def test_submit_with_metadata_scalars(self):
-        def handler(request):
-            assert request.url.path == "/submit"
-            body = json.loads(request.content)
-            assert body["team"] == "storage-platform"
-            assert body["tier"] == "2"
-            assert body["version"] == "5.1"
-            return httpx.Response(202, json={"status": "queued", "job_id": "s-meta"})
-
-        client = _make_client(handler)
-        result = client.submit(
-            "my-job", 42, team="storage-platform", tier="2", version="5.1"
-        )
-        assert result["job_id"] == "s-meta"
-
-    def test_analyze_submitted(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/results/job-1/analyze"
-            return httpx.Response(202, json={"status": "queued", "job_id": "job-1"})
-
-        client = _make_client(handler)
-        result = client.analyze_submitted("job-1")
-        assert result["job_id"] == "job-1"
-
-
-class TestRootCozClientHistory:
-    def test_get_test_history(self):
-        sample = {"test_name": "tests.TestA.test_one", "failures": 3, "recent_runs": []}
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/history/test/tests.TestA.test_one" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_test_history("tests.TestA.test_one")
-        assert result["test_name"] == "tests.TestA.test_one"
-
-    def test_search_by_signature(self):
-        sample = {"signature": "sig-abc", "total_occurrences": 5, "tests": []}
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "signature=sig-abc" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.search_by_signature("sig-abc")
-        assert result["signature"] == "sig-abc"
-
-    def test_get_job_stats(self):
-        sample = {"job_name": "ocp-e2e", "total_builds_analyzed": 10}
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/history/stats/ocp-e2e" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_job_stats("ocp-e2e")
-        assert result["job_name"] == "ocp-e2e"
-
-    def test_get_all_failures(self):
-        sample = {"failures": [], "total": 0, "limit": 50, "offset": 0}
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/history/failures" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_all_failures()
-        assert "failures" in result
-
-
-class TestRootCozClientClassifications:
-    def test_classify_test(self):
-        response_data = {"id": 1}
-
-        def handler(request):
-            assert request.method == "POST"
-            return httpx.Response(201, json=response_data)
-
-        client = _make_client(handler)
-        result = client.classify_test(
-            test_name="tests.TestA.test_one",
-            classification="FLAKY",
-            reason="intermittent DNS",
-            job_id="job-123",
-        )
-        assert result["id"] == 1
-
-    def test_get_classifications(self):
-        sample = {
-            "classifications": [
-                {
-                    "test_name": "tests.TestA.test_one",
-                    "classification": "PRODUCT BUG",
-                    "error_signature": "sig-v1",
-                    "error_signature_v2": "sig-v2",
-                    "is_carried_forward": False,
-                }
-            ]
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/history/classifications" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_classifications()
-        assert "classifications" in result
-        row = result["classifications"][0]
-        assert row["error_signature"] == "sig-v1"
-        assert row["error_signature_v2"] == "sig-v2"
-        assert row["is_carried_forward"] is False
-
-
-class TestRootCozClientComments:
-    def test_get_comments(self):
-        sample = {"comments": [], "reviews": {}}
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/results/job-1/comments" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_comments("job-1")
-        assert "comments" in result
-
-    def test_add_comment(self):
-        response_data = {"id": 42}
-
-        def handler(request):
-            assert request.method == "POST"
-            return httpx.Response(201, json=response_data)
-
-        client = _make_client(handler)
-        result = client.add_comment(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            comment="Opened JIRA-123",
-        )
-        assert result["id"] == 42
-
-    def test_delete_comment(self):
-        def handler(request):
-            assert request.method == "DELETE"
-            return httpx.Response(200, json={"status": "deleted"})
-
-        client = _make_client(handler)
-        result = client.delete_comment("job-1", 42)
-        assert result["status"] == "deleted"
-
-
-class TestRootCozClientTimeout:
-    def test_timeout_raises_error(self):
-        def raise_timeout(request):
-            raise httpx.ReadTimeout("Read timed out")
-
-        client = _make_client(raise_timeout)
-        with pytest.raises(RootCozError) as exc_info:
-            client.health()
-        assert exc_info.value.status_code == 0
-        assert "timed out" in exc_info.value.detail.lower()
-
-
-class TestRootCozClientUsername:
-    def test_username_sent_as_cookie(self):
-        def check_cookie(request):
-            assert request.headers.get("cookie") is not None
-            assert "rootcoz_username=testuser" in request.headers.get("cookie", "")
-            return httpx.Response(200, json={"status": "deleted", "job_id": "abc"})
-
-        client = _make_client(check_cookie, username="testuser")
-        client.delete_job("abc")
-
-
-class TestMalformedUrl:
-    def test_malformed_url_error(self):
-        """Malformed URLs should raise RootCozError, not raw httpx exception."""
-        client = RootCozClient(server_url="not-a-valid-url")
-        with pytest.raises(RootCozError) as exc_info:
-            client.health()
-        assert exc_info.value.status_code == 0
-
-
-class TestRootCozClientBugCreation:
-    def test_preview_github_issue(self):
-        response_data = {
-            "title": "Fix: login handler",
-            "body": "## Details...",
-            "similar_issues": [],
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/preview-github-issue" in str(request.url)
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.preview_github_issue(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-        )
-        assert result["title"] == "Fix: login handler"
-
-    def test_preview_jira_bug(self):
-        response_data = {
-            "title": "DNS timeout",
-            "body": "h2. Summary...",
-            "similar_issues": [],
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/preview-jira-bug" in str(request.url)
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.preview_jira_bug(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-        )
-        assert result["title"] == "DNS timeout"
-
-    def test_create_github_issue(self):
-        response_data = {
-            "url": "https://github.com/org/repo/issues/99",
-            "key": "",
-            "title": "Bug: login fails",
-            "comment_id": 42,
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/create-github-issue" in str(request.url)
-            return httpx.Response(201, json=response_data)
-
-        client = _make_client(handler)
-        result = client.create_github_issue(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            title="Bug: login fails",
-            body="Details...",
-        )
-        assert result["url"] == "https://github.com/org/repo/issues/99"
-
-    def test_create_jira_bug(self):
-        response_data = {
-            "url": "https://jira.example.com/browse/PROJ-456",
-            "key": "PROJ-456",
-            "title": "DNS timeout",
-            "comment_id": 43,
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/create-jira-bug" in str(request.url)
-            return httpx.Response(201, json=response_data)
-
-        client = _make_client(handler)
-        result = client.create_jira_bug(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            title="DNS timeout",
-            body="Description...",
-        )
-        assert result["key"] == "PROJ-456"
-
-    def test_create_chat_issue(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert str(request.url).endswith("/api/chat-issue")
-            # No credential ever rides in the request body.
-            assert json.loads(request.content) == {
-                "target": "jira",
-                "title": "DNS timeout",
-                "body": "Description...",
-                "confirmation_id": "draft-1",
-                "confirmation_code": "ABC234",
-                "jira_project_key": "PROJ",
-            }
-            return httpx.Response(
-                201,
-                json={
-                    "url": "https://jira.example.com/browse/PROJ-7",
-                    "key": "PROJ-7",
-                    "title": "DNS timeout",
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.create_chat_issue(
-            target="jira",
-            title="DNS timeout",
-            body="Description...",
-            confirmation_id="draft-1",
-            confirmation_code="ABC234",
-            jira_project_key="PROJ",
-        )
-        assert result["key"] == "PROJ-7"
-
-    def test_create_chat_issue_sends_the_github_destination(self):
-        """CLI parity: the repo and run the draft binds must reach the server."""
-
-        def handler(request):
-            assert json.loads(request.content) == {
-                "target": "github",
-                "title": "DNS timeout",
-                "body": "Description...",
-                "confirmation_id": "draft-1",
-                "confirmation_code": "ABC234",
-                "repo": "org/tests",
-                "job_id": "job-1",
-            }
-            return httpx.Response(
-                201, json={"url": "https://github.com/org/tests/1", "number": 1}
-            )
-
-        result = _make_client(handler).create_chat_issue(
-            target="github",
-            title="DNS timeout",
-            body="Description...",
-            confirmation_id="draft-1",
-            confirmation_code="ABC234",
-            repo="org/tests",
-            job_id="job-1",
-        )
-        assert result["number"] == 1
-
-    def test_propose_chat_issue(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert str(request.url).endswith("/api/chat-issue/propose")
-            assert json.loads(request.content) == {
-                "target": "jira",
-                "title": "DNS timeout",
-                "body": "Description...",
-            }
-            return httpx.Response(
-                201,
-                json={
-                    "confirmation_id": "draft-1",
-                    "title": "DNS timeout",
-                    "body": "Description...",
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.propose_chat_issue(
-            target="jira", title="DNS timeout", body="Description..."
-        )
-        assert result["confirmation_id"] == "draft-1"
-
-    def test_propose_chat_issue_sends_the_github_destination(self):
-        """The draft is proposed for the same repo and run the create names."""
-
-        def handler(request):
-            assert json.loads(request.content) == {
-                "target": "github",
-                "title": "DNS timeout",
-                "body": "Description...",
-                "repo": "org/tests",
-                "job_id": "job-1",
-            }
-            return httpx.Response(201, json={"confirmation_id": "draft-1"})
-
-        result = _make_client(handler).propose_chat_issue(
-            target="github",
-            title="DNS timeout",
-            body="Description...",
-            repo="org/tests",
-            job_id="job-1",
-        )
-        assert result["confirmation_id"] == "draft-1"
-
-    def test_override_classification(self):
-        def handler(request):
-            assert request.method == "PUT"
-            assert "/override-classification" in str(request.url)
-            return httpx.Response(
-                200, json={"status": "ok", "classification": "PRODUCT BUG"}
-            )
-
-        client = _make_client(handler)
-        result = client.override_classification(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            classification="PRODUCT BUG",
-        )
-        assert result["classification"] == "PRODUCT BUG"
-
-    def test_override_pattern(self):
-        def handler(request):
-            assert request.method == "PUT"
-            assert "/override-pattern" in str(request.url)
-            return httpx.Response(200, json={"status": "ok", "pattern": "REGRESSION"})
-
-        client = _make_client(handler)
-        result = client.override_pattern(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            pattern="REGRESSION",
-        )
-        assert result["pattern"] == "REGRESSION"
-
-    def test_preview_github_issue_with_child_job(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["child_job_name"] == "child-runner"
-            assert body["child_build_number"] == 5
-            return httpx.Response(
-                200,
-                json={"title": "Fix", "body": "Body", "similar_issues": []},
-            )
-
-        client = _make_client(handler)
-        result = client.preview_github_issue(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            child_job_name="child-runner",
-            child_build_number=5,
-        )
-        assert result["title"] == "Fix"
-
-
-class TestRootCozClientCapabilities:
-    def test_capabilities(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/capabilities"
-            return httpx.Response(
-                200, json={"github_issues_enabled": True, "jira_issues_enabled": False}
-            )
-
-        client = _make_client(handler)
-        result = client.capabilities()
-        assert result["github_issues_enabled"] is True
-        assert result["jira_issues_enabled"] is False
-
-
-class TestRootCozClientMentionableUsers:
-    def test_get_mentionable_users(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/users/mentionable"
-            return httpx.Response(200, json={"usernames": ["alice", "bob", "charlie"]})
-
-        client = _make_client(handler)
-        result = client.get_mentionable_users()
-        assert result["usernames"] == ["alice", "bob", "charlie"]
-
-    def test_get_mentionable_users_empty(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/users/mentionable"
-            return httpx.Response(200, json={"usernames": []})
-
-        client = _make_client(handler)
-        result = client.get_mentionable_users()
-        assert result["usernames"] == []
-
-
-class TestRootCozClientMentions:
-    def test_get_mentions(self):
-        payload = {
-            "mentions": [{"id": 1, "comment": "@alice hi", "username": "bob"}],
-            "total": 1,
-            "unread_count": 1,
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/users/mentions"
-            assert request.url.params["limit"] == "50"
-            return httpx.Response(200, json=payload)
-
-        client = _make_client(handler, username="alice")
-        result = client.get_mentions(limit=50)
-        assert result["total"] == 1
-        assert result["mentions"][0]["comment"] == "@alice hi"
-
-    def test_get_mentions_unread_only(self):
-        def handler(request):
-            assert request.url.params.get("unread_only") == "true"
-            return httpx.Response(
-                200, json={"mentions": [], "total": 0, "unread_count": 0}
-            )
-
-        client = _make_client(handler, username="alice")
-        client.get_mentions(unread_only=True)
-
-    def test_mark_mentions_read(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/users/mentions/read"
-            import json
-
-            body = json.loads(request.content)
-            assert body["comment_ids"] == [10, 20]
-            return httpx.Response(200, json={"ok": True})
-
-        client = _make_client(handler, username="alice")
-        result = client.mark_mentions_read([10, 20])
-        assert result["ok"] is True
-
-    def test_mark_all_mentions_read(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/users/mentions/read-all"
-            return httpx.Response(200, json={"marked_read": 5})
-
-        client = _make_client(handler, username="alice")
-        result = client.mark_all_mentions_read()
-        assert result["marked_read"] == 5
-
-
-class TestRootCozClientPreviewWithAiConfig:
-    def test_preview_github_issue_with_ai_config(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["ai_provider"] == "claude"
-            assert body["ai_model"] == "opus-4"
-            return httpx.Response(
-                200,
-                json={"title": "Fix", "body": "Body", "similar_issues": []},
-            )
-
-        client = _make_client(handler)
-        result = client.preview_github_issue(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            ai_provider="claude",
-            ai_model="opus-4",
-        )
-        assert result["title"] == "Fix"
-
-    def test_preview_jira_bug_with_ai_config(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["ai_provider"] == "gemini"
-            assert body["ai_model"] == "2.5-pro"
-            return httpx.Response(
-                200,
-                json={"title": "Bug", "body": "Desc", "similar_issues": []},
-            )
-
-        client = _make_client(handler)
-        result = client.preview_jira_bug(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            ai_provider="gemini",
-            ai_model="2.5-pro",
-        )
-        assert result["title"] == "Bug"
-
-    def test_preview_github_issue_without_ai_config_omits_fields(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert "ai_provider" not in body
-            assert "ai_model" not in body
-            return httpx.Response(
-                200,
-                json={"title": "Fix", "body": "Body", "similar_issues": []},
-            )
-
-        client = _make_client(handler)
-        client.preview_github_issue(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-        )
-
-
-class TestRootCozClientIssueTokens:
-    """Tracker commands send choices only — never a tracker credential.
-
-    The credential is the caller's account token saved in Profile Settings,
-    which the server reads itself, so no request body can carry one.
-    """
-
-    def test_tracker_bodies_carry_no_credentials(self):
-        bodies: list[dict] = []
-
-        def handler(request):
-            bodies.append(json.loads(request.content))
-            path = str(request.url)
-            if "jira-projects" in path or "jira-security-levels" in path:
-                return httpx.Response(200, json=[])
-            if "create-github-issue" in path:
-                return httpx.Response(
-                    201,
-                    json={
-                        "url": "https://github.com/org/repo/issues/1",
-                        "key": "",
-                        "title": "Bug",
-                        "comment_id": 1,
-                    },
-                )
-            if "create-jira-bug" in path:
-                return httpx.Response(
-                    201,
-                    json={
-                        "url": "https://jira.example.com/browse/PROJ-1",
-                        "key": "PROJ-1",
-                        "title": "Bug",
-                        "comment_id": 1,
-                    },
-                )
-            return httpx.Response(
-                200, json={"title": "Fix", "body": "Body", "similar_issues": []}
-            )
-
-        client = _make_client(handler)
-        client.preview_github_issue(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            github_repo_url="https://github.com/org/repo",
-        )
-        client.create_github_issue(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            title="Bug",
-            body="Details",
-            github_repo_url="https://github.com/org/repo",
-        )
-        client.preview_jira_bug(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            jira_project_key="PROJ",
-            jira_security_level="Restricted",
-        )
-        client.create_jira_bug(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            title="Bug",
-            body="Details",
-            jira_project_key="PROJ",
-            jira_security_level="Restricted",
-        )
-        client.jira_projects(query="PRO")
-        client.jira_security_levels(project_key="PROJ")
-
-        assert len(bodies) == 6
-        for body in bodies:
-            assert not _CREDENTIAL_KEYS & set(body), body
-        # The destination choices are still sent
-        assert bodies[0]["github_repo_url"] == "https://github.com/org/repo"
-        assert bodies[1]["github_repo_url"] == "https://github.com/org/repo"
-        assert bodies[2]["jira_project_key"] == "PROJ"
-        assert bodies[3]["jira_security_level"] == "Restricted"
-        assert bodies[4]["query"] == "PRO"
-        assert bodies[5]["project_key"] == "PROJ"
-
-    def test_get_issue_prompt(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert "/results/job-1/issue-prompt" in str(request.url)
-            return httpx.Response(200, json={"prompt": "Include product version"})
-
-        client = _make_client(handler)
-        result = client.get_issue_prompt(job_id="job-1")
-        assert result["prompt"] == "Include product version"
-
-    def test_preview_github_issue_with_issue_prompt(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["issue_prompt"] == "Include CNV version"
-            return httpx.Response(
-                200, json={"title": "T", "body": "B", "similar_issues": []}
-            )
-
-        client = _make_client(handler)
-        result = client.preview_github_issue(
-            job_id="job-1",
-            test_name="test_one",
-            issue_prompt="Include CNV version",
-        )
-        assert result["title"] == "T"
-
-    def test_preview_jira_bug_with_issue_prompt(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["issue_prompt"] == "Include OCP version"
-            return httpx.Response(
-                200, json={"title": "T", "body": "B", "similar_issues": []}
-            )
-
-        client = _make_client(handler)
-        result = client.preview_jira_bug(
-            job_id="job-1",
-            test_name="test_one",
-            issue_prompt="Include OCP version",
-        )
-        assert result["title"] == "T"
-
-    def test_create_jira_bug_includes_jira_security_level(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/results/job-1/create-jira-bug" in str(request.url)
-            body = json.loads(request.content)
-            assert body["jira_security_level"] == "Restricted"
-            return httpx.Response(
-                201,
-                json={
-                    "url": "https://jira.example.com/browse/PROJ-2",
-                    "key": "PROJ-2",
-                    "title": "Bug",
-                    "comment_id": 1,
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.create_jira_bug(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            title="Bug",
-            body="Details",
-            jira_security_level="Restricted",
-        )
-        assert result["key"] == "PROJ-2"
-
-
-class TestRootCozClientReview:
-    def test_get_review_status(self):
-        sample = {"total_failures": 5, "reviewed_count": 3, "comment_count": 7}
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/results/job-1/review-status" in str(request.url)
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_review_status("job-1")
-        assert result["total_failures"] == 5
-        assert result["reviewed_count"] == 3
-        assert result["comment_count"] == 7
-
-    def test_set_reviewed(self):
-        def handler(request):
-            assert request.method == "PUT"
-            assert "/results/job-1/reviewed" in str(request.url)
-            body = json.loads(request.content)
-            assert body["test_name"] == "tests.TestA.test_one"
-            assert body["reviewed"] is True
-            return httpx.Response(200, json={"status": "ok", "reviewed_by": "alice"})
-
-        client = _make_client(handler, username="alice")
-        result = client.set_reviewed(
-            job_id="job-1", test_name="tests.TestA.test_one", reviewed=True
-        )
-        assert result["status"] == "ok"
-        assert result["reviewed_by"] == "alice"
-
-    def test_set_reviewed_with_child_job(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["test_name"] == "tests.TestA.test_one"
-            assert body["reviewed"] is False
-            assert body["child_job_name"] == "child-runner"
-            assert body["child_build_number"] == 5
-            return httpx.Response(200, json={"status": "ok", "reviewed_by": "bob"})
-
-        client = _make_client(handler)
-        result = client.set_reviewed(
-            job_id="job-1",
-            test_name="tests.TestA.test_one",
-            reviewed=False,
-            child_job_name="child-runner",
-            child_build_number=5,
-        )
-        assert result["status"] == "ok"
-
-    def test_enrich_comments(self):
-        payload = {
-            "enrichments": {"comment-1": [{"kind": "pr", "state": "merged"}]},
-            "failed": False,
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/results/job-1/enrich-comments" in str(request.url)
-            return httpx.Response(200, json=payload)
-
-        client = _make_client(handler)
-        result = client.enrich_comments("job-1")
-        assert result == payload
-
-
-class TestRootCozClientExcludeJobId:
-    def test_get_test_history_with_exclude(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert "exclude_job_id=job-99" in str(request.url)
-            return httpx.Response(
-                200, json={"test_name": "t", "failures": 0, "recent_runs": []}
-            )
-
-        client = _make_client(handler)
-        client.get_test_history("t", exclude_job_id="job-99")
-
-    def test_search_by_signature_with_exclude(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert "exclude_job_id=job-99" in str(request.url)
-            return httpx.Response(
-                200, json={"signature": "s", "total_occurrences": 0, "tests": []}
-            )
-
-        client = _make_client(handler)
-        client.search_by_signature("s", exclude_job_id="job-99")
-
-    def test_get_job_stats_with_exclude(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert "exclude_job_id=job-99" in str(request.url)
-            return httpx.Response(
-                200, json={"job_name": "j", "total_builds_analyzed": 0}
-            )
-
-        client = _make_client(handler)
-        client.get_job_stats("j", exclude_job_id="job-99")
-
-
-class TestRootCozClientClassificationsParentJobName:
-    def test_get_classifications_with_parent_job_name(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert "parent_job_name=parent-job" in str(request.url)
-            return httpx.Response(200, json={"classifications": []})
-
-        client = _make_client(handler)
-        client.get_classifications(parent_job_name="parent-job")
-
-
-class TestRootCozClientVerifySSL:
-    def test_verify_ssl_default_true(self):
-        """Client should verify SSL by default."""
-        with patch("rootcoz.cli.client.httpx.Client") as mock_httpx:
-            RootCozClient(server_url=BASE_URL)
-            _, kwargs = mock_httpx.call_args
-            assert kwargs.get("verify", True) is True
-
-    def test_verify_ssl_false_passes_to_httpx(self):
-        """Client should pass verify=False to httpx when verify_ssl=False."""
-        with patch("rootcoz.cli.client.httpx.Client") as mock_httpx:
-            RootCozClient(server_url=BASE_URL, verify_ssl=False)
-            _, kwargs = mock_httpx.call_args
-            assert kwargs["verify"] is False
-
-    def test_verify_ssl_true_passes_to_httpx(self):
-        """Client should pass verify=True to httpx when verify_ssl=True."""
-        with patch("rootcoz.cli.client.httpx.Client") as mock_httpx:
-            RootCozClient(server_url=BASE_URL, verify_ssl=True)
-            _, kwargs = mock_httpx.call_args
-            assert kwargs.get("verify", True) is True
-
-
-def _parse_analyze_request(request):
-    """Assert method/path and return parsed body for /analyze handlers."""
-    assert request.method == "POST"
-    assert request.url.path == "/analyze"
-    return json.loads(request.content)
-
-
-class TestRootCozClientAnalyzeFile:
-    def test_analyze_file_sends_correct_body(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "file"
-            assert body["raw_xml"] == "<testsuites/>"
-            assert body["ai_provider"] == "claude"
-            return httpx.Response(202, json={"status": "queued", "job_id": "f1"})
-
-        client = _make_client(handler)
-        result = client.analyze_file("<testsuites/>", ai_provider="claude")
-        assert result["status"] == "queued"
-
-    def test_analyze_file_with_name_and_tags(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "file"
-            assert body["name"] == "my-file-analysis"
-            assert body["tags"] == ["regression"]
-            return httpx.Response(202, json={"status": "queued", "job_id": "f2"})
-
-        client = _make_client(handler)
-        result = client.analyze_file(
-            "<testsuites/>", name="my-file-analysis", tags=["regression"]
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_file_with_labels(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "file"
-            assert body["labels"] == ["Nightly", "CNV"]
-            assert "tags" not in body
-            return httpx.Response(202, json={"status": "queued", "job_id": "f-labels"})
-
-        client = _make_client(handler)
-        result = client.analyze_file("<testsuites/>", labels=["Nightly", "CNV"])
-        assert result["status"] == "queued"
-
-    def test_analyze_file_minimal_body(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body == {"type": "file", "raw_xml": "<testsuites/>"}
-            return httpx.Response(202, json={"status": "queued", "job_id": "f3"})
-
-        client = _make_client(handler)
-        client.analyze_file("<testsuites/>")
-
-    def test_analyze_file_with_job_name(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "file"
-            assert body["job_name"] == "my-junit-suite"
-            return httpx.Response(202, json={"status": "queued", "job_id": "f4"})
-
-        client = _make_client(handler)
-        result = client.analyze_file("<testsuites/>", job_name="my-junit-suite")
-        assert result["status"] == "queued"
-
-    def test_submit_file_with_job_name(self):
-        def handler(request):
-            assert request.url.path == "/submit"
-            body = json.loads(request.content)
-            assert body["type"] == "file"
-            assert body["job_name"] == "my-junit-suite"
-            return httpx.Response(202, json={"status": "queued", "job_id": "f5"})
-
-        client = _make_client(handler)
-        result = client.submit_file("<testsuites/>", job_name="my-junit-suite")
-        assert result["status"] == "queued"
-
-    def test_analyze_and_submit_file_with_metadata_scalars(self):
-        seen: list[tuple[str, dict]] = []
-
-        def handler(request):
-            seen.append((request.url.path, json.loads(request.content)))
-            return httpx.Response(202, json={"status": "queued", "job_id": "fm-1"})
-
-        client = _make_client(handler)
-        client.analyze_file(
-            "<testsuites/>", team="storage-platform", tier="2", version="5.1"
-        )
-        client.submit_file(
-            "<testsuites/>", team="storage-platform", tier="2", version="5.1"
-        )
-        assert [p for p, _ in seen] == ["/analyze", "/submit"]
-        for _, body in seen:
-            assert body["team"] == "storage-platform"
-            assert body["tier"] == "2"
-            assert body["version"] == "5.1"
-
-
-class TestRootCozClientAnalyzeRaw:
-    """Tests for RootCozClient.analyze/submit with type='raw' and job_name (#733)."""
-
-    def test_analyze_raw_with_job_name(self):
-        def handler(request):
-            assert request.url.path == "/analyze"
-            body = json.loads(request.content)
-            assert body["type"] == "raw"
-            assert body["job_name"] == "my-raw-job"
-            assert body["failures"] == [{"test_name": "t.Foo", "error_message": "boom"}]
-            return httpx.Response(202, json={"status": "queued", "job_id": "r1"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            job_name="my-raw-job",
-            type="raw",
-            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
-        )
-        assert result["status"] == "queued"
-
-    def test_submit_raw_with_job_name(self):
-        def handler(request):
-            assert request.url.path == "/submit"
-            body = json.loads(request.content)
-            assert body["type"] == "raw"
-            assert body["job_name"] == "my-raw-job"
-            return httpx.Response(202, json={"status": "queued", "job_id": "r2"})
-
-        client = _make_client(handler)
-        result = client.submit(
-            job_name="my-raw-job",
-            type="raw",
-            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_raw_omits_unset_job_name(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "raw"
-            assert "job_name" not in body
-            return httpx.Response(202, json={"status": "queued", "job_id": "r3"})
-
-        client = _make_client(handler)
-        client.analyze(
-            type="raw",
-            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
-        )
-
-    def test_analyze_raw_sends_explicit_empty_job_name(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "raw"
-            assert body["job_name"] == ""
-            return httpx.Response(202, json={"status": "queued", "job_id": "r4"})
-
-        client = _make_client(handler)
-        client.analyze(
-            job_name="",
-            type="raw",
-            failures=[{"test_name": "t.Foo", "error_message": "boom"}],
-        )
-
-
-class TestRootCozClientAnalyzeProw:
-    def test_analyze_prow_sends_correct_body(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "prow"
-            assert body["prow_job_name"] == "periodic-ci-e2e-aws"
-            assert body["build_id"] == "1234567890"
-            assert body["ai_provider"] == "claude"
-            return httpx.Response(202, json={"status": "queued", "job_id": "p1"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            type="prow",
-            prow_job_name="periodic-ci-e2e-aws",
-            build_id="1234567890",
-            ai_provider="claude",
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_prow_with_name_and_tags(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["type"] == "prow"
-            assert body["name"] == "my-prow-analysis"
-            assert body["tags"] == ["nightly"]
-            return httpx.Response(202, json={"status": "queued", "job_id": "p2"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            type="prow",
-            prow_job_name="job",
-            build_id="123",
-            name="my-prow-analysis",
-            tags=["nightly"],
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_prow_with_custom_url_and_bucket(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["prow_url"] == "https://prow.custom.org"
-            assert body["gcs_bucket"] == "custom-bucket"
-            return httpx.Response(202, json={"status": "queued", "job_id": "p3"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            type="prow",
-            prow_job_name="job",
-            build_id="123",
-            prow_url="https://prow.custom.org",
-            gcs_bucket="custom-bucket",
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_prow_minimal_body(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body == {
-                "type": "prow",
-                "prow_job_name": "my-job",
-                "build_id": "42",
-            }
-            return httpx.Response(202, json={"status": "queued", "job_id": "p4"})
-
-        client = _make_client(handler)
-        client.analyze(type="prow", prow_job_name="my-job", build_id="42")
-
-
-class TestRootCozClientAnalyzeAdditionalRepos:
-    def test_analyze_passes_additional_repos(self):
-        """additional_repos is forwarded in the request body."""
-        repos = [{"name": "infra", "url": "https://github.com/org/infra"}]
-
-        def handler(request):
-            body = _parse_analyze_request(request)
-            assert body["additional_repos"] == repos
-            return httpx.Response(202, json={"status": "queued", "job_id": "x"})
-
-        client = _make_client(handler)
-        result = client.analyze("my-job", 1, additional_repos=repos)
-        assert result["status"] == "queued"
-
-
-class TestRootCozClientAnalyzeExtras:
-    def test_analyze_with_ai_provider(self):
-        def handler(request):
-            body = _parse_analyze_request(request)
-            assert body["ai_provider"] == "claude"
-            assert body["ai_model"] == "opus"
-            return httpx.Response(202, json={"status": "queued", "job_id": "x"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            "my-job",
-            1,
-            ai_provider="claude",
-            ai_model="opus",
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_with_all_optional_fields(self):
-        """All optional kwargs should be included in the POST body."""
-        extras = {
-            "jenkins_url": "https://jenkins.local",
-            "jenkins_user": "admin",
-            "jenkins_password": "s3cret",  # pragma: allowlist secret
-            "jenkins_ssl_verify": False,
-            "jenkins_timeout": 60,
-            "jenkins_artifacts_max_size_mb": 50,
-            "get_job_artifacts": True,
-            "tests_repo_url": "https://github.com/org/tests",
-            "jira_url": "https://jira.example.com",
-            "jira_project_key": "PROJ",
-            "jira_ssl_verify": True,
-            "jira_max_results": 25,
-            "github_token": "ghp_abc123",
-            "ai_call_timeout": 10,
-            "enable_jira": True,
-            "raw_prompt": "extra instructions",
-        }
-
-        def handler(request):
-            body = _parse_analyze_request(request)
-            assert body["job_name"] == "my-job"
-            assert body["build_number"] == 1
-            for key, value in extras.items():
-                assert body[key] == value, (
-                    f"Expected {key}={value}, got {body.get(key)}"
-                )
-            return httpx.Response(202, json={"status": "queued", "job_id": "x"})
-
-        client = _make_client(handler)
-        result = client.analyze("my-job", 1, **extras)
-        assert result["status"] == "queued"
-
-    def test_analyze_with_wait_for_completion_fields(self):
-        """Wait-for-completion fields should be included in the POST body."""
-
-        def handler(request):
-            body = _parse_analyze_request(request)
-            assert body["wait_for_completion"] is False
-            assert body["poll_interval_minutes"] == 5
-            assert body["max_wait_minutes"] == 30
-            return httpx.Response(202, json={"status": "queued", "job_id": "x"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            "my-job",
-            1,
-            wait_for_completion=False,
-            poll_interval_minutes=5,
-            max_wait_minutes=30,
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_with_peer_ai_configs(self):
-        """peer_ai_configs kwargs should be included in the POST body."""
-
-        def handler(request):
-            body = _parse_analyze_request(request)
-            assert body["peer_ai_configs"] == [
-                {"ai_provider": "cursor", "ai_model": "gpt-5"},
-                {"ai_provider": "gemini", "ai_model": "2.5-pro"},
-            ]
-            assert body["peer_analysis_max_rounds"] == 5
-            return httpx.Response(202, json={"status": "queued", "job_id": "x"})
-
-        client = _make_client(handler)
-        result = client.analyze(
-            "my-job",
-            1,
-            peer_ai_configs=[
-                {"ai_provider": "cursor", "ai_model": "gpt-5"},
-                {"ai_provider": "gemini", "ai_model": "2.5-pro"},
-            ],
-            peer_analysis_max_rounds=5,
-        )
-        assert result["status"] == "queued"
-
-    def test_analyze_without_extras_sends_minimal_body(self):
-        """Without extras, only job_name and build_number should be in the body."""
-
-        def handler(request):
-            body = _parse_analyze_request(request)
-            assert body == {"type": "jenkins", "job_name": "my-job", "build_number": 1}
-            return httpx.Response(202, json={"status": "queued", "job_id": "x"})
-
-        client = _make_client(handler)
-        result = client.analyze("my-job", 1)
-        assert result["status"] == "queued"
-
-
-class TestRootCozClientValidateToken:
-    def test_validate_github_token(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/validate-token" in str(request.url)
-            body = json.loads(request.content)
-            assert body["token_type"] == "github"
-            assert body["token"] == "ghp_test"
-            return httpx.Response(
-                200,
-                json={
-                    "valid": True,
-                    "username": "testuser",
-                    "message": "Authenticated as testuser",
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.validate_token(token_type="github", token="ghp_test")
-        assert result["valid"] is True
-
-    def test_validate_jira_token_with_email(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/validate-token" in str(request.url)
-            body = json.loads(request.content)
-            assert body["token_type"] == "jira"
-            assert body["token"] == "jira-tok"
-            assert body["email"] == "user@example.com"
-            return httpx.Response(
-                200,
-                json={
-                    "valid": True,
-                    "username": "User",
-                    "message": "Authenticated as User",
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.validate_token(
-            token_type="jira",
-            token="jira-tok",
-            email="user@example.com",
-        )
-        assert result["valid"] is True
-
-    def test_validate_token_without_email_omits_field(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/validate-token" in str(request.url)
-            body = json.loads(request.content)
-            assert "email" not in body
-            assert body["token_type"] == "jira"
-            assert body["token"] == "jira-tok"
-            return httpx.Response(
-                200, json={"valid": True, "username": "u", "message": "ok"}
-            )
-
-        client = _make_client(handler)
-        client.validate_token(token_type="jira", token="jira-tok")
-
-
-class TestRootCozClientJiraProjects:
-    def test_jira_projects(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/jira-projects" in str(request.url)
-            body = json.loads(request.content)
-            assert not _CREDENTIAL_KEYS & set(body)
-            return httpx.Response(200, json=[{"key": "PROJ", "name": "My Project"}])
-
-        client = _make_client(handler)
-        result = client.jira_projects()
-        assert len(result) == 1
-        assert result[0]["key"] == "PROJ"
-
-
-class TestRootCozClientJiraSecurityLevels:
-    def test_jira_security_levels(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/jira-security-levels" in str(request.url)
-            body = json.loads(request.content)
-            assert body["project_key"] == "PROJ"
-            assert not _CREDENTIAL_KEYS & set(body)
-            return httpx.Response(
-                200,
-                json=[{"id": "10", "name": "Internal", "description": "Internal only"}],
-            )
-
-        client = _make_client(handler)
-        result = client.jira_security_levels("PROJ")
-        assert len(result) == 1
-        assert result[0]["name"] == "Internal"
-
-
-class TestRootCozClientReAnalyze:
-    def test_re_analyze(self):
-        response_data = {
-            "status": "queued",
-            "job_id": "new-reanalysis-1",
-            "message": "Re-analysis job queued.",
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/re-analyze/old-job-1" in str(request.url)
-            body = json.loads(request.content)
-            assert body == {}
-            return httpx.Response(202, json=response_data)
-
-        client = _make_client(handler)
-        result = client.re_analyze("old-job-1")
-        assert result["status"] == "queued"
-        assert result["job_id"] == "new-reanalysis-1"
-
-
-class TestRootCozClientFailure:
-    def test_get_failure(self):
-        response_data = {
-            "job_id": "job-1",
-            "failure": {"id": "uuid-1", "test_name": "test_x", "error": "err"},
-            "child_job_name": "",
-            "child_build_number": 0,
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/failures/uuid-1" in str(request.url)
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.get_failure("uuid-1")
-        assert result["job_id"] == "job-1"
-        assert result["failure"]["id"] == "uuid-1"
-
-    def test_re_analyze_failure(self):
-        response_data = {
-            "status": "queued",
-            "job_id": "new-job-1",
-            "message": "Failure re-analysis job queued.",
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/failures/uuid-1/re-analyze" in str(request.url)
-            body = json.loads(request.content)
-            assert body == {}
-            return httpx.Response(202, json=response_data)
-
-        client = _make_client(handler)
-        result = client.re_analyze_failure("uuid-1")
-        assert result["status"] == "queued"
-        assert result["job_id"] == "new-job-1"
-
-
-class TestRootCozClientPushReportPortal:
-    def test_push_reportportal(self):
-        response_data = {
-            "pushed": 3,
-            "unmatched": [],
-            "errors": [],
-            "launch_id": 42,
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/results/job-123/push-reportportal" in str(request.url)
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.push_reportportal("job-123")
-        assert result["pushed"] == 3
-        assert result["launch_id"] == 42
-
-    def test_push_reportportal_child_job(self):
-        response_data = {
-            "pushed": 1,
-            "unmatched": [],
-            "errors": [],
-            "launch_id": 55,
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/results/job-123/push-reportportal" in str(request.url)
-            assert request.url.params.get("child_job_name") == "my-child"
-            assert request.url.params.get("child_build_number") == "42"
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.push_reportportal(
-            "job-123", child_job_name="my-child", child_build_number=42
-        )
-        assert result["pushed"] == 1
-
-    def test_push_reportportal_error(self):
-        def handler(request):
-            return httpx.Response(400, json={"detail": "Report Portal is disabled"})
-
-        client = _make_client(handler)
-        with pytest.raises(RootCozError) as exc_info:
-            client.push_reportportal("job-123")
-        assert exc_info.value.status_code == 400
-
-
-class TestRootCozClientExporters:
-    def test_push_to_exporter(self):
-        response_data = {
-            "pushed": 3,
-            "unmatched": [],
-            "errors": [],
-            "message": "Pushed 3 item(s)",
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/results/job-123/push/reportportal" in str(request.url)
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.push_to_exporter("job-123", "reportportal")
-        assert result["pushed"] == 3
-        assert result["message"] == "Pushed 3 item(s)"
-
-    def test_push_to_exporter_child_job(self):
-        response_data = {"pushed": 1, "errors": []}
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/results/job-123/push/reportportal" in str(request.url)
-            assert request.url.params.get("child_job_name") == "my-child"
-            assert request.url.params.get("child_build_number") == "42"
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.push_to_exporter(
-            "job-123",
-            "reportportal",
-            child_job_name="my-child",
-            child_build_number=42,
-        )
-        assert result["pushed"] == 1
-
-    def test_list_exporters(self):
-        response_data = [
-            {
-                "name": "reportportal",
-                "display_name": "Report Portal",
-                "enabled": True,
-            }
-        ]
-
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/exporters"
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.list_exporters()
-        assert len(result) == 1
-        assert result[0]["name"] == "reportportal"
-        assert result[0]["enabled"] is True
-
-
-class TestRootCozClientRegister:
-    def test_register(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/auth/register"
-            body = json.loads(request.content)
-            assert body["username"] == "testuser"
-            return httpx.Response(
-                200,
-                json={
-                    "username": "testuser",
-                    "api_key": "rootcoz_test123",  # pragma: allowlist secret
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.register(username="testuser")
-        assert result["username"] == "testuser"
-        assert result["api_key"] == "rootcoz_test123"  # pragma: allowlist secret
-
-    def test_register_error(self):
-        client = _make_client(
-            lambda request: httpx.Response(
-                400, json={"detail": "Username 'admin' is reserved"}
-            )
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.register(username="admin")
-        assert exc_info.value.status_code == 400
-
-
-class TestRootCozClientAuth:
-    def test_login(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/auth/login"
-            body = json.loads(request.content)
-            assert body["username"] == "admin"
-            assert body["api_key"] == "test-key"  # pragma: allowlist secret
-            return httpx.Response(
-                200,
-                json={"username": "admin", "role": "admin", "is_admin": True},
-            )
-
-        client = _make_client(handler)
-        result = client.login("admin", "test-key")
-        assert result["username"] == "admin"
-        assert result["is_admin"] is True
-
-    def test_sso_device_start(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/auth/sso/device/start"
-            body = json.loads(request.content)
-            assert body == {"provider": "google", "client_name": "laptop"}
-            return httpx.Response(
-                200,
-                json={
-                    "device_code": "dc",
-                    "user_code": "ABCD-EFGH",
-                    "verification_uri": "https://rootcoz.example/login/device",
-                    "expires_in": 600,
-                    "interval": 5,
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.sso_device_start(provider="google", client_name="laptop")
-        assert result["user_code"] == "ABCD-EFGH"
-
-    def test_sso_device_start_sends_only_what_was_given(self):
-        def handler(request):
-            assert json.loads(request.content) == {}
-            return httpx.Response(200, json={"device_code": "dc", "user_code": "U"})
-
-        client = _make_client(handler)
-        client.sso_device_start()
-
-    def test_sso_device_poll(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/auth/sso/device/poll"
-            assert json.loads(request.content) == {"device_code": "dc"}
-            return httpx.Response(200, json={"status": "approved", "token": "t"})
-
-        client = _make_client(handler)
-        assert client.sso_device_poll("dc")["status"] == "approved"
-
-    def test_sso_device_approve_info(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/auth/sso/device/approve/lookup"
-            assert json.loads(request.content) == {"user_code": "ABCD-EFGH"}
-            return httpx.Response(200, json={"client_name": "laptop"})
-
-        client = _make_client(handler)
-        assert client.sso_device_approve_info("ABCD-EFGH")["client_name"] == "laptop"
-
-    def test_sso_device_approve(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/auth/sso/device/approve"
-            assert json.loads(request.content) == {"user_code": "ABCD-EFGH"}
-            return httpx.Response(200, json={"ok": True, "provider": "google"})
-
-        client = _make_client(handler)
-        assert client.sso_device_approve("ABCD-EFGH")["ok"] is True
-
-    def test_user_identities(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/user/identities"
-            return httpx.Response(200, json={"identities": [], "unlinkable": False})
-
-        client = _make_client(handler)
-        assert client.user_identities()["unlinkable"] is False
-
-    def test_delete_user_identity(self):
-        def handler(request):
-            assert request.method == "DELETE"
-            assert request.url.path == "/api/user/identities/github"
-            return httpx.Response(200, json={"ok": True, "provider": "github"})
-
-        client = _make_client(handler)
-        assert client.delete_user_identity("github")["ok"] is True
-
-    def test_admin_user_identities(self):
-        def handler(request):
-            assert request.url.path == "/api/admin/users/alice/identities"
-            return httpx.Response(200, json={"identities": []})
-
-        client = _make_client(handler)
-        assert client.admin_user_identities("alice") == {"identities": []}
-
-    def test_admin_delete_user_identity(self):
-        def handler(request):
-            assert request.method == "DELETE"
-            assert request.url.path == "/api/admin/users/alice/identities/google"
-            return httpx.Response(200, json={"ok": True})
-
-        client = _make_client(handler)
-        assert client.admin_delete_user_identity("alice", "google")["ok"] is True
+    def test_rootcoz_error_formatting(
+        self, status_code: int, detail: str, subs: tuple[str, ...]
+    ) -> None:
+        err = RootCozError(status_code=status_code, detail=detail)
+        assert (err.status_code, err.detail) == (status_code, detail)
+        for sub in subs:
+            assert sub in str(err)
 
     @pytest.mark.parametrize(
-        "provider,username",
+        ("kwargs", "verify", "timeout"),
+        [
+            ({}, True, 30.0),
+            ({"verify_ssl": False, "timeout": 12.5}, False, 12.5),
+            ({"verify_ssl": True}, True, 30.0),
+        ],
+    )
+    def test_client_init_ssl_timeout_and_base_url(
+        self, kwargs: dict[str, Any], verify: bool, timeout: float
+    ) -> None:
+        with patch("rootcoz.cli.client.httpx.Client") as mock_httpx:
+            client = RootCozClient(server_url=f"{BASE_URL}/", **kwargs)
+            assert client.server_url == BASE_URL
+            _, ck = mock_httpx.call_args
+            assert (ck["base_url"], ck["verify"], ck["timeout"]) == (
+                BASE_URL,
+                verify,
+                timeout,
+            )
+
+    @pytest.mark.parametrize(
+        ("username", "api_key", "auth", "cookie"),
+        [
+            ("", _TEST_KEY, f"Bearer {_TEST_KEY}", None),
+            ("", "", "", None),
+            ("testuser", "", "", "rootcoz_username=testuser"),
+            ("alice", _TEST_KEY, f"Bearer {_TEST_KEY}", "rootcoz_username=alice"),
+        ],
+    )
+    def test_auth_headers_and_username_cookie(
+        self, username: str, api_key: str, auth: str, cookie: str | None
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers.get("authorization", "") == auth
+            got_cookie = request.headers.get("cookie", "")
+            assert (cookie in got_cookie) if cookie else (not got_cookie)
+            return httpx.Response(200, json={"status": "ok"})
+
+        _make_client(handler, username=username, api_key=api_key).auth_me()
+
+    @pytest.mark.parametrize(
+        ("status", "resp_kw", "detail_sub"),
+        [
+            (400, {"json": {"detail": "Bad input"}}, "Bad input"),
+            (401, {"json": {"detail": "Invalid credentials"}}, "Invalid credentials"),
+            (
+                403,
+                {"json": {"detail": "Admin access required"}},
+                "Admin access required",
+            ),
+            (404, {"json": {"detail": "Job not found"}}, "Job not found"),
+            (500, {"json": {"detail": "storage exploded"}}, "storage exploded"),
+            (502, {"json": {"error": "upstream"}}, "upstream"),
+            (503, {"text": "plain gateway error"}, "plain gateway error"),
+        ],
+    )
+    def test_http_error_status_and_detail_extraction(
+        self, status: int, resp_kw: dict[str, Any], detail_sub: str
+    ) -> None:
+        client = _make_client(lambda _: httpx.Response(status, **resp_kw))
+        with pytest.raises(RootCozError) as exc_info:
+            client.get_result("job-1")
+        assert exc_info.value.status_code == status
+        assert detail_sub in exc_info.value.detail
+
+    def test_non_json_200_sanitizes_control_chars_and_bounds_preview(self) -> None:
+        raw = "\x1b" + ("x" * 600) + "\x07"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(lambda _: httpx.Response(200, text=raw)).version()
+        err = exc_info.value
+        assert err.status_code == 200
+        assert "\x1b" not in err.detail and "\x07" not in err.detail
+        assert "... (600 chars total)" in err.detail
+
+    @pytest.mark.parametrize(
+        ("exc_factory", "expected_sub"),
+        [
+            (lambda req: httpx.ConnectError("refused", request=req), "cannot connect"),
+            (lambda req: httpx.ReadTimeout("slow", request=req), "timed out"),
+        ],
+    )
+    def test_transport_errors_wrap_as_rootcoz_error(
+        self, exc_factory: Any, expected_sub: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise exc_factory(request)
+
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).health()
+        assert exc_info.value.status_code == 0
+        assert expected_sub in exc_info.value.detail.lower()
+
+    def test_malformed_url_raises_rootcoz_error(self) -> None:
+        with pytest.raises(RootCozError) as exc_info:
+            RootCozClient(server_url="not-a-valid-url").health()
+        assert exc_info.value.status_code == 0
+
+    @pytest.mark.parametrize(
+        ("api_status", "fallback_body", "expected_paths", "expected_ret"),
+        [
+            (200, None, ["/api/health"], {"status": "healthy"}),
+            (503, None, ["/api/health"], {"status": "unhealthy"}),
+            (
+                404,
+                {"status": "legacy"},
+                ["/api/health", "/health"],
+                {"status": "legacy"},
+            ),
+        ],
+    )
+    def test_health_accepts_200_503_and_falls_back_on_404(
+        self,
+        api_status: int,
+        fallback_body: dict[str, Any] | None,
+        expected_paths: list[str],
+        expected_ret: dict[str, Any],
+    ) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            seen.append(request.url.path)
+            if request.url.path == "/api/health":
+                if api_status == 404:
+                    return httpx.Response(404, json={"detail": "Not Found"})
+                return httpx.Response(api_status, json=expected_ret)
+            return httpx.Response(200, json=fallback_body)
+
+        assert _make_client(handler).health() == expected_ret
+        assert seen == expected_paths
+
+    @pytest.mark.parametrize(
+        ("method", "expected_path"),
+        [
+            ("get_result", "/results/queued-job"),
+            ("get_full_result", "/api/results/queued-job/full"),
+        ],
+    )
+    def test_in_progress_202_accepted_for_results(
+        self, method: str, expected_path: str
+    ) -> None:
+        sample = {"job_id": "queued-job", "status": "running"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.path) == ("GET", expected_path)
+            return httpx.Response(202, json=sample)
+
+        assert getattr(_make_client(handler), method)("queued-job") == sample
+
+
+# ---------------------------------------------------------------------------
+# Parametrized HTTP contract tables (all thin RootCozClient endpoints)
+# ---------------------------------------------------------------------------
+
+_ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
+    # -- Health, version, capabilities, releases, misc --
+    _c("version", "GET", "/api/version", resp={"version": "4.5.0"}),
+    _c("capabilities", "GET", "/api/capabilities"),
+    _c("get_latest_release", "GET", "/api/releases/latest"),
+    _c("get_default_server_settings", "GET", "/api/default-server-settings"),
+    _c("list_exporters", "GET", "/api/exporters", resp=[{"name": "reportportal"}]),
+    _c("get_active_count", "GET", "/api/dashboard/active-count"),
+    _c("get_filter_facets", "GET", "/api/filters/facets"),
+    # -- Auth & SSO --
+    _c("register", "POST", "/api/auth/register", ("u1",), body={"username": "u1"}),
+    _c(
+        "login",
+        "POST",
+        "/api/auth/login",
+        ("admin", _TEST_KEY),
+        body={"username": "admin", "api_key": _TEST_KEY},
+    ),
+    _c("rotate_key", "POST", "/api/auth/rotate-key"),
+    _c("logout", "POST", "/api/auth/logout"),
+    _c("auth_me", "GET", "/api/auth/me"),
+    _c("user_identities", "GET", "/api/user/identities"),
+    _c("delete_user_identity", "DELETE", "/api/user/identities/github", ("github",)),
+    _c("admin_user_identities", "GET", "/api/admin/users/alice/identities", ("alice",)),
+    _c(
+        "admin_delete_user_identity",
+        "DELETE",
+        "/api/admin/users/alice/identities/google",
+        ("alice", "google"),
+    ),
+    _c("sso_providers", "GET", "/api/auth/sso/providers"),
+    _c("sso_device_start", "POST", "/api/auth/sso/device/start", body={}),
+    _c(
+        "sso_device_start",
+        "POST",
+        "/api/auth/sso/device/start",
+        kw={"provider": "google", "client_name": "laptop"},
+        body={"provider": "google", "client_name": "laptop"},
+    ),
+    _c(
+        "sso_device_poll",
+        "POST",
+        "/api/auth/sso/device/poll",
+        ("dc",),
+        body={"device_code": "dc"},
+    ),
+    _c(
+        "sso_device_approve_info",
+        "POST",
+        "/api/auth/sso/device/approve/lookup",
+        ("ABCD-EFGH",),
+        body={"user_code": "ABCD-EFGH"},
+    ),
+    _c(
+        "sso_device_approve",
+        "POST",
+        "/api/auth/sso/device/approve",
+        ("ABCD-EFGH",),
+        body={"user_code": "ABCD-EFGH"},
+    ),
+    # -- AI credentials & models --
+    _c("list_ai_credentials", "GET", "/api/user/ai-credentials"),
+    _c(
+        "set_ai_credential",
+        "PUT",
+        "/api/user/ai-credentials/openai",
+        ("openai", _TEST_KEY, "gpt-5"),
+        body={"api_key": _TEST_KEY, "model": "gpt-5"},
+    ),
+    _c(
+        "delete_ai_credential", "DELETE", "/api/user/ai-credentials/openai", ("openai",)
+    ),
+    _c("list_ai_models", "GET", "/api/ai-models"),
+    _c(
+        "list_ai_models",
+        "GET",
+        "/api/ai-models",
+        kw={"provider": "claude"},
+        q=[("provider", "claude")],
+    ),
+    _c("refresh_ai_models", "POST", "/api/admin/ai-models/refresh"),
+    # -- Admin users, server providers, free models --
+    _c("admin_list_users", "GET", "/api/admin/users"),
+    _c(
+        "admin_create_user",
+        "POST",
+        "/api/admin/users/create",
+        ("u1", "admin"),
+        body={
+            "username": "u1",
+            "role": "admin",
+            "can_view_reports": False,
+            "can_use_server_providers": False,
+        },
+    ),
+    _c(
+        "admin_create_user",
+        "POST",
+        "/api/admin/users/create",
+        ("u2", "reviewer"),
+        {"can_view_reports": True, "can_use_server_providers": True},
+        body={
+            "username": "u2",
+            "role": "reviewer",
+            "can_view_reports": True,
+            "can_use_server_providers": True,
+        },
+    ),
+    _c(
+        "admin_set_can_view_reports",
+        "PUT",
+        "/api/admin/users/alice/can-view-reports",
+        ("alice", True),
+        body={"can_view_reports": True},
+    ),
+    _c(
+        "admin_set_can_use_server_providers",
+        "PUT",
+        "/api/admin/users/alice/can-use-server-providers",
+        ("alice", True),
+        body={"can_use_server_providers": True},
+    ),
+    _c("admin_delete_user", "DELETE", "/api/admin/users/old", ("old",)),
+    _c("admin_rotate_key", "POST", "/api/admin/users/u1/rotate-key", ("u1",)),
+    _c("admin_unlock_user", "POST", "/api/admin/users/u1/unlock", ("u1",)),
+    _c(
+        "admin_set_user_disabled",
+        "PUT",
+        "/api/admin/users/u1/disabled",
+        ("u1", True),
+        body={"disabled": True},
+    ),
+    _c(
+        "admin_change_role",
+        "PUT",
+        "/api/admin/users/u1/role",
+        ("u1", "admin"),
+        body={"role": "admin"},
+    ),
+    _c("approve_user", "POST", "/api/admin/users/alice/approve", ("alice",)),
+    _c(
+        "approve_user",
+        "POST",
+        "/api/admin/users/alice/approve",
+        ("alice", True),
+        body={"can_use_server_providers": True},
+    ),
+    _c("reject_user", "POST", "/api/admin/users/alice/reject", ("alice",)),
+    _c("list_pending_users", "GET", "/api/admin/users/pending"),
+    _c("admin_component_versions", "GET", "/api/admin/component-versions"),
+    _c("server_status", "GET", "/api/admin/server-status"),
+    _c("admin_list_free_models", "GET", "/api/admin/free-models"),
+    _c(
+        "admin_set_free_models",
+        "PUT",
+        "/api/admin/free-models",
+        ([{"provider": "p", "model": "m"}],),
+        body={"models": [{"provider": "p", "model": "m"}]},
+    ),
+    _c(
+        "admin_set_free_models",
+        "PUT",
+        "/api/admin/free-models",
+        ([{"provider": "p", "model": "m"}], "v1"),
+        body={"models": [{"provider": "p", "model": "m"}], "expected_version": "v1"},
+    ),
+    _c("admin_list_server_providers", "GET", "/api/admin/server-providers"),
+    _c(
+        "admin_add_server_provider",
+        "POST",
+        "/api/admin/server-providers",
+        ("google", _TEST_KEY, "m1"),
+        body={"provider": "google", "api_key": _TEST_KEY, "verification_model": "m1"},
+    ),
+    _c(
+        "admin_store_deployment_server_provider_key",
+        "POST",
+        "/api/admin/server-providers/EnMaaS/store-deployment-key",
+        ("EnMaaS", "glm"),
+        body={"verification_model": "glm"},
+    ),
+    _c(
+        "admin_rotate_server_provider_key",
+        "POST",
+        "/api/admin/server-providers/google/rotate-key",
+        ("google", _TEST_KEY, "m1"),
+        body={"provider": "google", "api_key": _TEST_KEY, "verification_model": "m1"},
+    ),
+    _c(
+        "admin_refresh_server_provider_models",
+        "POST",
+        "/api/admin/server-providers/google/refresh-models",
+        ("google",),
+    ),
+    _c(
+        "admin_set_server_provider_models",
+        "PUT",
+        "/api/admin/server-providers/google/models",
+        ("google", [{"id": "m", "included": True, "free": False}]),
+        body={"models": [{"id": "m", "included": True, "free": False}]},
+    ),
+    _c(
+        "admin_delete_server_provider",
+        "DELETE",
+        "/api/admin/server-providers/google",
+        ("google",),
+    ),
+    # -- Admin settings, audit, transcripts --
+    _c("admin_list_settings", "GET", "/api/admin/settings", resp=[]),
+    _c(
+        "admin_list_settings",
+        "GET",
+        "/api/admin/settings",
+        kw={"reveal": True},
+        q=[("reveal_key", "__all__")],
+        resp=[],
+    ),
+    _c(
+        "admin_set_setting",
+        "PUT",
+        "/api/admin/settings",
+        ("k", "v"),
+        body={"settings": {"k": "v"}},
+    ),
+    _c("admin_reset_setting", "DELETE", "/api/admin/settings/k", ("k",)),
+    _c("admin_persist_setting", "POST", "/api/admin/settings/k/persist", ("k",)),
+    _c(
+        "admin_settings_history",
+        "GET",
+        "/api/admin/settings/history",
+        kw={"key": "k", "limit": 25},
+        q=[("limit", "25"), ("key", "k")],
+        resp=[],
+    ),
+    _c("admin_export_settings", "GET", "/api/admin/settings/export"),
+    _c(
+        "admin_export_settings",
+        "GET",
+        "/api/admin/settings/export",
+        kw={"include_sensitive": True},
+        q=[("include_sensitive", "true")],
+    ),
+    _c(
+        "admin_import_settings",
+        "POST",
+        "/api/admin/settings/import",
+        ({"version": 1, "settings": {"a": "b"}},),
+        {"dry_run": True},
+        body={"version": 1, "settings": {"a": "b"}, "dry_run": True},
+    ),
+    _c("test_integration", "POST", "/api/admin/settings/test/jenkins", ("jenkins",)),
+    _c(
+        "admin_set_tag_facets",
+        "PUT",
+        "/api/admin/settings",
+        ([{"id": "p", "name": "P", "options": []}],),
+        body={"settings": {"tag_facets": '[{"id":"p","name":"P","options":[]}]'}},
+    ),
+    _c("admin_reset_tag_facets", "DELETE", "/api/admin/settings/tag_facets"),
+    _c("admin_audit_actions", "GET", "/api/admin/audit/actions"),
+    _c("admin_verify_audit", "GET", "/api/admin/audit/verify"),
+    _c(
+        "admin_verify_audit",
+        "GET",
+        "/api/admin/audit/verify",
+        kw={"limit": 5},
+        q=[("limit", "5")],
+    ),
+    _c("admin_list_transcripts", "GET", "/api/admin/transcripts"),
+    _c(
+        "admin_list_transcripts",
+        "GET",
+        "/api/admin/transcripts",
+        kw={"job_id": "j1"},
+        q=[("job_id", "j1")],
+    ),
+    # -- Results & dashboard --
+    _c(
+        "list_results",
+        "GET",
+        "/results",
+        kw={"limit": 50},
+        q=[("limit", "50")],
+        resp=[],
+    ),
+    _c(
+        "list_results",
+        "GET",
+        "/results",
+        kw={"limit": 10, "analysis_state": "submitted"},
+        q=[("limit", "10"), ("analysis_state", "submitted")],
+        resp=[],
+    ),
+    _c("dashboard", "GET", "/api/dashboard", resp=[]),
+    _c(
+        "dashboard",
+        "GET",
+        "/api/dashboard",
+        kw={"limit": 25},
+        q=[("limit", "25")],
+        resp=[],
+    ),
+    _c(
+        "dashboard_submitters",
+        "GET",
+        "/api/dashboard/submitters",
+        resp={"submitters": ["Yuli", "myakove"]},
+        ret=["Yuli", "myakove"],
+    ),
+    _c(
+        "failed_test_names",
+        "GET",
+        "/api/dashboard/test-names",
+        kw={"q": "login", "limit": 5},
+        q=[("limit", "5"), ("q", "login")],
+        resp={"test_names": [{"test_name": "t", "failure_count": 3}]},
+        ret=[{"test_name": "t", "failure_count": 3}],
+    ),
+    _c("get_result", "GET", "/results/abc", ("abc",)),
+    _c(
+        "get_result",
+        "GET",
+        "/results/abc",
+        ("abc",),
+        {"fields": "status,result.summary"},
+        q=[("fields", "status,result.summary")],
+    ),
+    _c("list_result_fields", "GET", "/api/results/fields"),
+    _c("list_incomplete_analyses", "GET", "/api/results/incomplete", resp=[]),
+    _c(
+        "list_incomplete_analyses",
+        "GET",
+        "/api/results/incomplete",
+        kw={"limit": 25},
+        q=[("limit", "25")],
+        resp=[],
+    ),
+    _c(
+        "set_tracked_in",
+        "PUT",
+        "/results/j1/tracked-in",
+        ("j1", "t1", "https://jira/1", "jira"),
+        {"child_job_name": "c", "child_build_number": 7},
+        body={
+            "test_name": "t1",
+            "url": "https://jira/1",
+            "type": "jira",
+            "child_job_name": "c",
+            "child_build_number": 7,
+        },
+    ),
+    _c("get_tracked_in", "GET", "/results/j1/tracked-in", ("j1",)),
+    _c("delete_tracked_in", "DELETE", "/results/j1/tracked-in/3", ("j1", 3)),
+    _c("delete_job", "DELETE", "/results/abc", ("abc",)),
+    _c("abort_job", "POST", "/results/j1/abort", ("j1",)),
+    _c(
+        "delete_jobs_bulk",
+        "DELETE",
+        "/api/results/bulk",
+        (["a", "b"],),
+        body={"job_ids": ["a", "b"]},
+    ),
+    _c(
+        "get_test_entries",
+        "GET",
+        "/api/results/abc/tests",
+        ("abc",),
+        {
+            "status": ["passed"],
+            "child_job_name": "c",
+            "child_build_number": 7,
+            "offset": 10,
+            "limit": 25,
+        },
+        q=[
+            ("offset", "10"),
+            ("limit", "25"),
+            ("status", "passed"),
+            ("child_job_name", "c"),
+            ("child_build_number", "7"),
+        ],
+    ),
+    _c(
+        "get_full_result",
+        "GET",
+        "/api/results/abc/full",
+        ("abc",),
+        {
+            "status": ["failed"],
+            "child_job_name": "r",
+            "child_build_number": 7,
+            "offset": 10,
+            "limit": 25,
+        },
+        q=[
+            ("offset", "10"),
+            ("limit", "25"),
+            ("status", "failed"),
+            ("child_job_name", "r"),
+            ("child_build_number", "7"),
+        ],
+    ),
+    _c(
+        "get_full_results",
+        "GET",
+        "/api/results/full",
+        (["a", "b"],),
+        q=[("job_ids", "a"), ("job_ids", "b")],
+    ),
+    _c("re_analyze", "POST", "/re-analyze/old-1", ("old-1",), body={}, status=202),
+    _c(
+        "analyze_submitted", "POST", "/results/j1/analyze", ("j1",), body={}, status=202
+    ),
+    # -- History & classifications --
+    _c("get_test_history", "GET", "/history/test/t1", ("t1",), q=[("limit", "20")]),
+    _c(
+        "search_by_signature",
+        "GET",
+        "/history/search",
+        ("sig",),
+        q=[("signature", "sig")],
+    ),
+    _c("get_job_stats", "GET", "/history/stats/ocp", ("ocp",)),
+    _c(
+        "get_all_failures",
+        "GET",
+        "/history/failures",
+        q=[("limit", "50"), ("offset", "0")],
+    ),
+    _c(
+        "classify_test",
+        "POST",
+        "/history/classify",
+        ("t1", "FLAKY", "j1"),
+        {"reason": "dns"},
+        body={
+            "test_name": "t1",
+            "classification": "FLAKY",
+            "job_id": "j1",
+            "reason": "dns",
+            "job_name": "",
+            "references": "",
+            "child_build_number": 0,
+        },
+        status=201,
+    ),
+    _c("get_classifications", "GET", "/history/classifications"),
+    # -- Comments, reviews, overrides, failures, comment intent --
+    _c("get_comments", "GET", "/results/j1/comments", ("j1",)),
+    _c(
+        "add_comment",
+        "POST",
+        "/results/j1/comments",
+        ("j1", "t1", "hi"),
+        {"child_job_name": "c", "child_build_number": 5},
+        body={
+            "test_name": "t1",
+            "comment": "hi",
+            "child_job_name": "c",
+            "child_build_number": 5,
+        },
+        status=201,
+    ),
+    _c("delete_comment", "DELETE", "/results/j1/comments/42", ("j1", 42)),
+    _c("get_review_status", "GET", "/results/j1/review-status", ("j1",)),
+    _c(
+        "set_reviewed",
+        "PUT",
+        "/results/j1/reviewed",
+        ("j1", "t1", True),
+        body={"test_name": "t1", "reviewed": True},
+    ),
+    _c(
+        "set_reviewed",
+        "PUT",
+        "/results/j1/reviewed",
+        ("j1", "t1", False),
+        {"child_job_name": "c", "child_build_number": 5},
+        body={
+            "test_name": "t1",
+            "reviewed": False,
+            "child_job_name": "c",
+            "child_build_number": 5,
+        },
+    ),
+    _c("enrich_comments", "GET", "/results/j1/enrich-comments", ("j1",)),
+    _c(
+        "override_classification",
+        "PUT",
+        "/results/j1/override-classification",
+        ("j1", "t1", "PRODUCT BUG"),
+        body={"test_name": "t1", "classification": "PRODUCT BUG"},
+    ),
+    _c(
+        "override_pattern",
+        "PUT",
+        "/results/j1/override-pattern",
+        ("j1", "t1", "REGRESSION"),
+        body={"test_name": "t1", "pattern": "REGRESSION"},
+    ),
+    _c("get_failure", "GET", "/api/failures/u1", ("u1",)),
+    _c(
+        "re_analyze_failure",
+        "POST",
+        "/api/failures/u1/re-analyze",
+        ("u1",),
+        body={},
+        status=202,
+    ),
+    _c(
+        "analyze_comment_intent",
+        "POST",
+        "/api/analyze-comment-intent",
+        ("hi",),
+        body={"comment": "hi"},
+    ),
+    _c(
+        "analyze_comment_intent",
+        "POST",
+        "/api/analyze-comment-intent",
+        ("hi",),
+        {"job_id": "j1", "ai_provider": "claude", "ai_model": "sonnet"},
+        body={
+            "comment": "hi",
+            "job_id": "j1",
+            "ai_provider": "claude",
+            "ai_model": "sonnet",
+        },
+    ),
+    # -- Issue creation & chat issue --
+    _c("get_issue_prompt", "GET", "/results/j1/issue-prompt", ("j1",)),
+    _c(
+        "preview_github_issue",
+        "POST",
+        "/results/j1/preview-github-issue",
+        ("j1", "t1"),
+        body={"test_name": "t1"},
+    ),
+    _c(
+        "preview_github_issue",
+        "POST",
+        "/results/j1/preview-github-issue",
+        ("j1", "t1"),
+        {
+            "child_job_name": "c",
+            "child_build_number": 5,
+            "ai_provider": "claude",
+            "ai_model": "opus",
+            "issue_prompt": "v",
+        },
+        body={
+            "test_name": "t1",
+            "ai_provider": "claude",
+            "ai_model": "opus",
+            "issue_prompt": "v",
+            "child_job_name": "c",
+            "child_build_number": 5,
+        },
+    ),
+    _c(
+        "preview_jira_bug",
+        "POST",
+        "/results/j1/preview-jira-bug",
+        ("j1", "t1"),
+        {"ai_provider": "gemini", "ai_model": "pro", "issue_prompt": "ocp"},
+        body={
+            "test_name": "t1",
+            "ai_provider": "gemini",
+            "ai_model": "pro",
+            "issue_prompt": "ocp",
+        },
+    ),
+    _c(
+        "create_github_issue",
+        "POST",
+        "/results/j1/create-github-issue",
+        ("j1", "t1", "Bug", "Body"),
+        body={"test_name": "t1", "title": "Bug", "body": "Body"},
+        status=201,
+    ),
+    _c(
+        "create_jira_bug",
+        "POST",
+        "/results/j1/create-jira-bug",
+        ("j1", "t1", "Bug", "Body"),
+        {"jira_security_level": "Restricted", "jira_issue_type": "Task"},
+        body={
+            "test_name": "t1",
+            "title": "Bug",
+            "body": "Body",
+            "jira_security_level": "Restricted",
+            "jira_issue_type": "Task",
+        },
+        status=201,
+    ),
+    _c(
+        "propose_chat_issue",
+        "POST",
+        "/api/chat-issue/propose",
+        ("github", "T", "B"),
+        {"repo": "org/r", "job_id": "j1"},
+        body={
+            "target": "github",
+            "title": "T",
+            "body": "B",
+            "repo": "org/r",
+            "job_id": "j1",
+        },
+        status=201,
+    ),
+    _c(
+        "create_chat_issue",
+        "POST",
+        "/api/chat-issue",
+        ("jira", "T", "B", "d1", "CODE"),
+        {"jira_project_key": "P"},
+        body={
+            "target": "jira",
+            "title": "T",
+            "body": "B",
+            "confirmation_id": "d1",
+            "confirmation_code": "CODE",
+            "jira_project_key": "P",
+        },
+        status=201,
+    ),
+    _c(
+        "create_chat_issue",
+        "POST",
+        "/api/chat-issue",
+        ("github", "T", "B", "d1", "CODE"),
+        {"repo": "org/r", "job_id": "j1"},
+        body={
+            "target": "github",
+            "title": "T",
+            "body": "B",
+            "confirmation_id": "d1",
+            "confirmation_code": "CODE",
+            "repo": "org/r",
+            "job_id": "j1",
+        },
+        status=201,
+    ),
+    # -- User tokens, validation, Jira metadata, exporters --
+    _c("get_user_tokens", "GET", "/api/user/tokens"),
+    _c("test_user_token", "POST", "/api/user/tokens/test/github", ("github",)),
+    _c("test_user_token", "POST", "/api/user/tokens/test/jira", ("jira",)),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
+        ("github", "tok"),
+        body={"token_type": "github", "token": "tok"},
+    ),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
+        ("jira", "tok", "u@e.com"),
+        body={"token_type": "jira", "token": "tok", "email": "u@e.com"},
+    ),
+    _c(
+        "jira_projects",
+        "POST",
+        "/api/jira-projects",
+        kw={"query": "PRO"},
+        body={"query": "PRO"},
+        resp=[],
+    ),
+    _c(
+        "jira_security_levels",
+        "POST",
+        "/api/jira-security-levels",
+        ("PROJ",),
+        body={"project_key": "PROJ"},
+        resp=[],
+    ),
+    _c("push_reportportal", "POST", "/results/j1/push-reportportal", ("j1",)),
+    _c(
+        "push_reportportal",
+        "POST",
+        "/results/j1/push-reportportal",
+        ("j1",),
+        {"child_job_name": "c", "child_build_number": 42},
+        q=[("child_job_name", "c"), ("child_build_number", "42")],
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/j1/push/rp",
+        ("j1", "rp"),
+        {"child_job_name": "c", "child_build_number": 42},
+        q=[("child_job_name", "c"), ("child_build_number", "42")],
+    ),
+    # -- Token usage --
+    _c("get_token_usage", "GET", "/api/admin/token-usage"),
+    _c(
+        "get_token_usage",
+        "GET",
+        "/api/admin/token-usage",
+        kw={
+            "start_date": "2026-01-01",
+            "ai_provider": "claude",
+            "group_by": "model",
+            "credential_source": "server",
+            "username": "alice",
+            "search": "opus",
+            "limit": 5,
+        },
+        q=[
+            ("start_date", "2026-01-01"),
+            ("ai_provider", "claude"),
+            ("group_by", "model"),
+            ("credential_source", "server"),
+            ("username", "alice"),
+            ("search", "opus"),
+            ("limit", "5"),
+        ],
+    ),
+    _c(
+        "get_token_usage_summary",
+        "GET",
+        "/api/admin/token-usage/summary",
+        kw={"credential_source": "server"},
+        q=[("credential_source", "server")],
+    ),
+    _c(
+        "get_token_usage_for_job",
+        "GET",
+        "/api/admin/token-usage/j1",
+        ("j1",),
+        {"credential_source": "user", "username": "alice"},
+        q=[("credential_source", "user"), ("username", "alice")],
+    ),
+    _c(
+        "get_user_token_usage",
+        "GET",
+        "/api/user/token-usage",
+        kw={"search": "sonnet", "group_by": "model"},
+        q=[("group_by", "model"), ("search", "sonnet")],
+    ),
+    _c("get_user_token_usage_for_job", "GET", "/api/user/token-usage/j2", ("j2",)),
+    # -- Mentions & filter presets --
+    _c("get_mentionable_users", "GET", "/api/users/mentionable"),
+    _c(
+        "get_mentions",
+        "GET",
+        "/api/users/mentions",
+        kw={"limit": 50},
+        q=[("limit", "50"), ("offset", "0")],
+    ),
+    _c(
+        "get_mentions",
+        "GET",
+        "/api/users/mentions",
+        kw={"unread_only": True},
+        q=[("limit", "50"), ("offset", "0"), ("unread_only", "true")],
+    ),
+    _c(
+        "mark_mentions_read",
+        "POST",
+        "/api/users/mentions/read",
+        ([10, 20],),
+        body={"comment_ids": [10, 20]},
+    ),
+    _c("mark_all_mentions_read", "POST", "/api/users/mentions/read-all"),
+    _c(
+        "list_filter_presets",
+        "GET",
+        "/api/user/filter-presets",
+        ("dashboard",),
+        q=[("page", "dashboard")],
+        resp=[],
+    ),
+    _c(
+        "create_filter_preset",
+        "POST",
+        "/api/user/filter-presets",
+        ("P", "dashboard", {"team": ["s"]}),
+        {"scope": "server"},
+        body={
+            "name": "P",
+            "page": "dashboard",
+            "scope": "server",
+            "filters": {"team": ["s"]},
+        },
+        status=201,
+    ),
+    _c(
+        "update_filter_preset",
+        "PUT",
+        "/api/user/filter-presets/7",
+        (7,),
+        {"name": "Renamed"},
+        body={"name": "Renamed"},
+    ),
+    _c(
+        "delete_filter_preset",
+        "DELETE",
+        "/api/user/filter-presets/7",
+        (7,),
+        status=204,
+        resp=None,
+        ret=None,
+    ),
+    # -- Job metadata --
+    _c(
+        "list_jobs_metadata",
+        "GET",
+        "/api/jobs/metadata",
+        kw={"team": "t", "labels": ["a", "b"]},
+        q=[("team", "t"), ("label", "a"), ("label", "b")],
+        resp=[],
+    ),
+    _c("get_job_metadata", "GET", "/api/jobs/j1/metadata", ("j1",)),
+    _c(
+        "set_job_metadata",
+        "PUT",
+        "/api/jobs/j1/metadata",
+        ("j1",),
+        {"team": "t", "labels": ["a"]},
+        body={"team": "t", "labels": ["a"]},
+    ),
+    _c("delete_job_metadata", "DELETE", "/api/jobs/j1/metadata", ("j1",)),
+    _c(
+        "bulk_set_metadata",
+        "PUT",
+        "/api/jobs/metadata/bulk",
+        ([{"job_name": "j"}],),
+        body={"items": [{"job_name": "j"}]},
+    ),
+    _c("list_metadata_rules", "GET", "/api/jobs/metadata/rules"),
+    _c(
+        "preview_metadata_rules",
+        "POST",
+        "/api/jobs/metadata/rules/preview",
+        ("j1",),
+        body={"job_name": "j1"},
+    ),
+    # -- Chat, admin chat, support chat --
+    _c(
+        "init_chat",
+        "POST",
+        "/api/chat/j1/init",
+        ("j1", "openai", "m"),
+        body={"ai_provider": "openai", "ai_model": "m"},
+        status=202,
+    ),
+    _c(
+        "get_chat_history",
+        "GET",
+        "/api/chat/j1",
+        ("j1",),
+        {"limit": 100, "offset": 50},
+        q=[("limit", "100"), ("offset", "50")],
+    ),
+    _c(
+        "send_chat_message",
+        "POST",
+        "/api/chat/j1",
+        ("j1", "hi"),
+        body={"message": "hi"},
+        status=202,
+    ),
+    _c(
+        "send_chat_message",
+        "POST",
+        "/api/chat/j1",
+        ("j1", "hi"),
+        {"ai_provider": "claude", "ai_model": "opus"},
+        body={"message": "hi", "ai_provider": "claude", "ai_model": "opus"},
+        status=202,
+    ),
+    _c("abort_chat", "POST", "/api/chat/j1/abort", ("j1",)),
+    _c("close_chat", "POST", "/api/chat/j1/close", ("j1",)),
+    _c(
+        "init_admin_chat",
+        "POST",
+        "/api/admin/chat/init",
+        ("openai", "m"),
+        body={"ai_provider": "openai", "ai_model": "m"},
+    ),
+    _c(
+        "get_admin_chat_history",
+        "GET",
+        "/api/admin/chat",
+        kw={"limit": 100, "offset": 50},
+        q=[("limit", "100"), ("offset", "50")],
+    ),
+    _c(
+        "send_admin_chat_message",
+        "POST",
+        "/api/admin/chat",
+        ("hi",),
+        body={"message": "hi"},
+        status=202,
+    ),
+    _c(
+        "send_admin_chat_message",
+        "POST",
+        "/api/admin/chat",
+        ("hi",),
+        {"ai_provider": "claude", "ai_model": "opus"},
+        body={"message": "hi", "ai_provider": "claude", "ai_model": "opus"},
+        status=202,
+    ),
+    _c("abort_admin_chat", "POST", "/api/admin/chat/abort"),
+    _c("close_admin_chat", "POST", "/api/admin/chat/close"),
+    _c(
+        "save_admin_chat_artifact",
+        "POST",
+        "/api/admin-chat/artifacts",
+        ("<html/>", "r.html"),
+        body={"html_content": "<html/>", "filename": "r.html"},
+    ),
+    _c("get_support_chat_config", "GET", "/api/admin/support-chat/config"),
+    _c("init_support_chat", "POST", "/api/admin/support-chat/init"),
+    _c(
+        "get_support_chat_history",
+        "GET",
+        "/api/admin/support-chat",
+        kw={"limit": 50, "offset": 10},
+        q=[("limit", "50"), ("offset", "10")],
+    ),
+    _c(
+        "send_support_chat_message",
+        "POST",
+        "/api/admin/support-chat",
+        ("hello",),
+        body={"message": "hello"},
+        status=202,
+    ),
+    _c("abort_support_chat", "POST", "/api/admin/support-chat/abort"),
+    _c(
+        "list_support_chat_proposals",
+        "GET",
+        "/api/admin/support-chat/proposals",
+        kw={"session_version": "v1"},
+        q=[("session_version", "v1")],
+    ),
+    _c(
+        "apply_support_chat_proposal",
+        "POST",
+        "/api/admin/support-chat/proposals/p1/apply",
+        ("p1",),
+    ),
+    _c(
+        "cancel_support_chat_proposal",
+        "POST",
+        "/api/admin/support-chat/proposals/p1/cancel",
+        ("p1",),
+    ),
+    # -- Reports --
+    _c("report_totals", "GET", "/api/reports/totals"),
+    _c(
+        "report_classification_overrides",
+        "GET",
+        "/api/reports/classification-overrides",
+    ),
+    _c("report_issues_created", "GET", "/api/reports/issues-created"),
+]
+
+_OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
+    # Dashboard filtered repeatable & omission rules
+    _opt(
+        "dashboard_filtered",
+        "/api/dashboard/filtered",
+        {"submitted_by": ["Yuli", "mya"]},
+        q=[("submitted_by", "Yuli"), ("submitted_by", "mya")],
+    ),
+    _opt(
+        "dashboard_filtered",
+        "/api/dashboard/filtered",
+        {"submitted_by": [], "test_result": "all"},
+    ),
+    _opt("dashboard_filtered", "/api/dashboard/filtered", {"test_result": ""}),
+    _opt(
+        "dashboard_filtered",
+        "/api/dashboard/filtered",
+        {"test_result": "has_failures"},
+        q=[("test_result", "has_failures")],
+    ),
+    _opt(
+        "dashboard_filtered",
+        "/api/dashboard/filtered",
+        {"review_status": "partially_reviewed"},
+        q=[("review_status", "partially_reviewed")],
+    ),
+    _opt(
+        "dashboard_filtered",
+        "/api/dashboard/filtered",
+        {"review_status": "has_unreviewed"},
+        q=[("review_status", "has_unreviewed")],
+    ),
+    _opt(
+        "dashboard_filtered",
+        "/api/dashboard/filtered",
+        {"review_status": "fully_reviewed"},
+        q=[("review_status", "fully_reviewed")],
+    ),
+    # Admin users paging/query & audit filters/event_id/repeatable actions
+    _opt(
+        "admin_list_users",
+        "/api/admin/users",
+        {"limit": 2, "offset": 2, "q": "ali"},
+        q=[("limit", "2"), ("offset", "2"), ("q", "ali")],
+    ),
+    _opt(
+        "admin_list_audit",
+        "/api/admin/audit",
+        {
+            "actor": "alice",
+            "target_type": "job",
+            "target_id": "j1",
+            "outcome": "denied",
+            "q": "clean",
+            "since": "2026-01-01",
+            "until": "2026-02-01",
+            "event_id": 42,
+            "limit": 5,
+            "offset": 10,
+        },
+        q=[
+            ("actor", "alice"),
+            ("target_type", "job"),
+            ("target_id", "j1"),
+            ("outcome", "denied"),
+            ("q", "clean"),
+            ("since", "2026-01-01"),
+            ("until", "2026-02-01"),
+            ("id", "42"),
+            ("limit", "5"),
+            ("offset", "10"),
+        ],
+    ),
+    _opt(
+        "admin_list_audit",
+        "/api/admin/audit",
+        {"action": ["auth.login", "job.delete"]},
+        q=[("action", "auth.login"), ("action", "job.delete")],
+    ),
+    # Retention preview: omitted vs explicit 0
+    _opt("admin_results_retention_preview", "/api/admin/results-retention"),
+    _opt(
+        "admin_results_retention_preview",
+        "/api/admin/results-retention",
+        {"retention_days": 30},
+        q=[("retention_days", "30")],
+    ),
+    _opt(
+        "admin_results_retention_preview",
+        "/api/admin/results-retention",
+        {"retention_days": 0, "max_rows": 2},
+        q=[("retention_days", "0"), ("max_rows", "2")],
+    ),
+    # History exclude_job_id, classifications parent_job_name, empty provider
+    _opt(
+        "get_test_history",
+        "/history/test/t",
+        {"exclude_job_id": "j9"},
+        ("t",),
+        q=[("limit", "20"), ("exclude_job_id", "j9")],
+    ),
+    _opt(
+        "search_by_signature",
+        "/history/search",
+        {"exclude_job_id": "j9"},
+        ("s",),
+        q=[("signature", "s"), ("exclude_job_id", "j9")],
+    ),
+    _opt(
+        "get_job_stats",
+        "/history/stats/j",
+        {"exclude_job_id": "j9"},
+        ("j",),
+        q=[("exclude_job_id", "j9")],
+    ),
+    _opt(
+        "get_classifications",
+        "/history/classifications",
+        {"parent_job_name": "p"},
+        q=[("parent_job_name", "p")],
+    ),
+    _opt("list_ai_models", "/api/ai-models", {"provider": ""}),
+    # save_user_tokens SA sentinel: None omits, "" clears, non-empty sets
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"jira_token": "tok"},
+        body={"jira_token": "tok"},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"jira_sa_token": ""},
+        body={"jira_sa_token": ""},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"jira_sa_token": "ATST-tok"},
+        body={"jira_sa_token": "ATST-tok"},
+    ),
+    # Reports filter forwarding & omission (tags/exclude_tags CSV, test_name_mode, test_result)
+    _opt(
+        "report_totals",
+        "/api/reports/totals",
+        {
+            "team": "a",
+            "tier": "1",
+            "version": "v1",
+            "date_from": "2025-01-01",
+            "date_to": "2025-06-01",
+            "status": "completed",
+            "tags": ["nightly", "smoke"],
+            "exclude_tags": ["flaky", "wip"],
+            "review_status": "partially_reviewed",
+            "test_name": "needle",
+            "test_name_mode": "exact",
+            "test_result": "passed",
+        },
+        q=[
+            ("team", "a"),
+            ("tier", "1"),
+            ("version", "v1"),
+            ("date_from", "2025-01-01"),
+            ("date_to", "2025-06-01"),
+            ("test_result", "passed"),
+            ("status", "completed"),
+            ("tags", "nightly,smoke"),
+            ("exclude_tags", "flaky,wip"),
+            ("review_status", "partially_reviewed"),
+            ("test_name", "needle"),
+            ("test_name_mode", "exact"),
+        ],
+    ),
+    _opt(
+        "report_totals",
+        "/api/reports/totals",
+        {"test_name": "needle", "test_result": "all"},
+        q=[("test_name", "needle")],
+    ),
+    _opt(
+        "report_classification_overrides",
+        "/api/reports/classification-overrides",
+        {"test_result": "has_failures", "review_status": "has_unreviewed"},
+        q=[("test_result", "has_failures"), ("review_status", "has_unreviewed")],
+    ),
+    _opt(
+        "report_issues_created",
+        "/api/reports/issues-created",
+        {"test_result": "no_failures", "review_status": "fully_reviewed"},
+        q=[("test_result", "no_failures"), ("review_status", "fully_reviewed")],
+    ),
+]
+
+
+class TestHttpEndpointContracts:
+    @pytest.mark.parametrize(
+        (
+            "method_name",
+            "args",
+            "kwargs",
+            "http_method",
+            "path",
+            "query",
+            "body",
+            "status",
+            "resp_json",
+            "expected_ret",
+        ),
+        _ENDPOINT_CONTRACTS,
+        ids=[f"{r[0]}-{i}" for i, r in enumerate(_ENDPOINT_CONTRACTS)],
+    )
+    def test_endpoint_http_contract(
+        self,
+        method_name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        http_method: str,
+        path: str,
+        query: list[tuple[str, str]] | None,
+        body: dict[str, Any] | None,
+        status: int,
+        resp_json: Any,
+        expected_ret: Any,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.path) == (http_method, path)
+            assert request.url.params.multi_items() == (query or [])
+            if body is None:
+                assert not request.content
+            else:
+                assert json.loads(request.content) == body
+            return (
+                httpx.Response(204)
+                if status == 204
+                else httpx.Response(status, json=resp_json)
+            )
+
+        result = getattr(_make_client(handler), method_name)(*args, **kwargs)
+        assert result == (resp_json if expected_ret is _SAME else expected_ret)
+
+    @pytest.mark.parametrize(
+        ("method_name", "args", "kwargs", "path", "query", "body"),
+        _OPTIONAL_FIELD_CONTRACTS,
+        ids=[f"{r[0]}-{i}" for i, r in enumerate(_OPTIONAL_FIELD_CONTRACTS)],
+    )
+    def test_optional_field_omission_and_repeatable_params(
+        self,
+        method_name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        path: str,
+        query: list[tuple[str, str]],
+        body: dict[str, Any] | None,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == path
+            assert request.url.params.multi_items() == query
+            if body is not None:
+                assert json.loads(request.content) == body
+            return httpx.Response(200, json={})
+
+        getattr(_make_client(handler), method_name)(*args, **kwargs)
+
+    @pytest.mark.parametrize(
+        ("method_name", "args", "path", "version"),
+        [
+            ("clear_chat", ("job-1",), "/api/chat/job-1", "opaque-job"),
+            ("clear_admin_chat", (), "/api/admin/chat", "opaque-admin"),
+            ("clear_support_chat", (), "/api/admin/support-chat", "ver-1"),
+        ],
+    )
+    def test_clear_chat_sends_if_match_from_history(
+        self, method_name: str, args: tuple[Any, ...], path: str, version: str
+    ) -> None:
+        calls: list[tuple[str, str | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == path
+            calls.append((request.method, request.headers.get("if-match")))
+            if request.method == "GET":
+                return httpx.Response(200, json={"active_session_version": version})
+            return httpx.Response(200, json={"deleted": 1})
+
+        assert getattr(_make_client(handler), method_name)(*args) == {"deleted": 1}
+        assert calls == [("GET", None), ("DELETE", version)]
+
+    @pytest.mark.parametrize(
+        ("provider", "username"),
         [
             ("google?x", "alice"),
             ("google#frag", "bob"),
-            ("go/ogle", "carol"),
+            ("acpx/a", "carol"),
             ("github", "al?ice"),
             ("github", "al#ice"),
             ("github", "al/ice"),
         ],
     )
-    def test_identity_path_segments_are_percent_encoded(
+    def test_path_segments_are_percent_encoded(
         self, provider: str, username: str
-    ):
-        """URL-special characters in provider/username must be percent-encoded."""
-        from urllib.parse import quote
-
+    ) -> None:
         raw_paths: list[bytes] = []
 
-        def handler(request):
+        def handler(request: httpx.Request) -> httpx.Response:
             raw_paths.append(request.url.raw_path)
             return httpx.Response(200, json={"ok": True, "identities": []})
 
         client = _make_client(handler)
-
+        qp, qu = quote(provider, safe=""), quote(username, safe="")
         client.delete_user_identity(provider)
-        assert (
-            raw_paths[-1] == f"/api/user/identities/{quote(provider, safe='')}".encode()
-        )
-
         client.admin_user_identities(username)
-        assert (
-            raw_paths[-1]
-            == f"/api/admin/users/{quote(username, safe='')}/identities".encode()
-        )
-
         client.admin_delete_user_identity(username, provider)
-        expected = (
-            f"/api/admin/users/{quote(username, safe='')}"
-            f"/identities/{quote(provider, safe='')}"
-        ).encode()
-        assert raw_paths[-1] == expected
-
-    def test_sso_providers(self):
-        def handler(request):
-            assert request.url.path == "/api/auth/sso/providers"
-            return httpx.Response(200, json={"providers": []})
-
-        client = _make_client(handler)
-        assert client.sso_providers() == {"providers": []}
-
-    def test_logout(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/auth/logout"
-            return httpx.Response(200, json={"status": "logged_out"})
-
-        client = _make_client(handler)
-        result = client.logout()
-        assert result["status"] == "logged_out"
-
-    def test_auth_me(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/auth/me"
-            return httpx.Response(
-                200,
-                json={"username": "admin", "role": "admin", "is_admin": True},
-            )
-
-        client = _make_client(handler)
-        result = client.auth_me()
-        assert result["username"] == "admin"
-
-    def test_login_wrong_key(self):
-        client = _make_client(
-            lambda request: httpx.Response(401, json={"detail": "Invalid credentials"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.login("admin", "wrong-key")
-        assert exc_info.value.status_code == 401
+        client.set_ai_credential(provider, _TEST_KEY, "m1")
+        client.delete_ai_credential(provider)
+        assert raw_paths == [
+            f"/api/user/identities/{qp}".encode(),
+            f"/api/admin/users/{qu}/identities".encode(),
+            f"/api/admin/users/{qu}/identities/{qp}".encode(),
+            f"/api/user/ai-credentials/{qp}".encode(),
+            f"/api/user/ai-credentials/{qp}".encode(),
+        ]
 
 
-class TestRootCozClientAiCredentials:
-    def test_list_and_mutations(self):
-        requests = []
+# ---------------------------------------------------------------------------
+# Analyze / submit payload construction & client-side validation
+# ---------------------------------------------------------------------------
 
-        def handler(request):
-            requests.append(request)
-            if request.method == "GET":
-                return httpx.Response(
-                    200,
-                    json={"providers": [{"provider": "acpx/a", "configured": False}]},
-                )
-            return httpx.Response(200, json={"status": "ok"})
+_JENKINS_EXTRAS: dict[str, Any] = {
+    "labels": ["Nightly", "CNV"],
+    "team": "storage-platform",
+    "tier": "2",
+    "version": "5.1",
+    "additional_repos": [{"name": "infra", "url": "https://github.com/o/i"}],
+    "wait_for_completion": False,
+    "poll_interval_minutes": 5,
+    "max_wait_minutes": 30,
+    "peer_ai_configs": [{"ai_provider": "cursor", "ai_model": "gpt-5"}],
+    "peer_analysis_max_rounds": 5,
+    "ai_provider": "claude",
+    "ai_model": "opus",
+    "jenkins_ssl_verify": False,
+    "enable_jira": True,
+    "raw_prompt": "extra",
+}
+_FILE_META: dict[str, Any] = {
+    "name": "suite-8.3.3-ga",
+    "job_name": "suite",
+    "build_number": 310,
+    "build_url": "https://ci.example.com/job/suite/310/",
+    "tags": ["REPOSITORY=ga"],
+    "labels": ["CNV"],
+    "team": "platform",
+    "tier": "tier1",
+    "version": "8.3.3",
+}
+_PROW_EXTRAS: dict[str, Any] = {
+    "type": "prow",
+    "prow_job_name": "job",
+    "build_id": "123",
+    "name": "my-prow",
+    "tags": ["nightly"],
+    "prow_url": "https://prow.custom.org",
+    "gcs_bucket": "custom-bucket",
+    "ai_provider": "claude",
+}
 
-        client = _make_client(handler)
-        assert client.list_ai_credentials() == {
-            "providers": [{"provider": "acpx/a", "configured": False}]
-        }
-        client.set_ai_credential("acpx/a", "secret-key", "model-1")
-        client.delete_ai_credential("acpx/a")
-        assert [r.method for r in requests] == ["GET", "PUT", "DELETE"]
-        assert requests[0].url.path == "/api/user/ai-credentials"
-        assert all(
-            r.url.raw_path == b"/api/user/ai-credentials/acpx%2Fa" for r in requests[1:]
-        )
-        assert json.loads(requests[1].content) == {
-            "api_key": "secret-key",  # pragma: allowlist secret
-            "model": "model-1",
-        }
-        assert b"secret-key" not in requests[2].content
 
-
-class TestRootCozClientAdminUsers:
-    def test_admin_list_users(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/users"
-            return httpx.Response(
-                200,
-                json={"users": [{"username": "admin", "role": "admin"}]},
-            )
-
-        client = _make_client(handler)
-        result = client.admin_list_users()
-        assert "users" in result
-        assert result["users"][0]["username"] == "admin"
-
-    def test_admin_list_users_drops_absent_paging(self):
-        def handler(request):
-            assert dict(request.url.params) == {}
-            return httpx.Response(200, json={"users": []})
-
-        assert _make_client(handler).admin_list_users()["users"] == []
-
-    def test_admin_list_users_forwards_paging_and_query(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/users"
-            assert request.url.params.get("limit") == "2"
-            assert request.url.params.get("offset") == "2"
-            assert request.url.params.get("q") == "ali"
-            return httpx.Response(
-                200,
-                json={"users": [], "total": 3, "limit": 2, "offset": 2},
-            )
-
-        result = _make_client(handler).admin_list_users(limit=2, offset=2, q="ali")
-
-        assert result["total"] == 3
-
-    def test_admin_list_audit_forwards_filters(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/audit"
-            assert request.url.params.get("actor") == "alice"
-            assert request.url.params.get("outcome") == "denied"
-            assert request.url.params.get("target_type") == "job"
-            assert request.url.params.get("target_id") == "job-1"
-            assert request.url.params.get("q") == "cleanup"
-            assert request.url.params.get("since") == "2026-01-01T00:00:00Z"
-            assert request.url.params.get("until") == "2026-02-01T00:00:00Z"
-            assert request.url.params.get("limit") == "5"
-            assert request.url.params.get("offset") == "10"
-            return httpx.Response(
-                200,
-                json={"events": [{"action": "auth.login"}], "total": 1},
-            )
-
-        client = _make_client(handler)
-        result = client.admin_list_audit(
-            actor="alice",
-            target_type="job",
-            target_id="job-1",
-            outcome="denied",
-            q="cleanup",
-            since="2026-01-01T00:00:00Z",
-            until="2026-02-01T00:00:00Z",
-            limit=5,
-            offset=10,
-        )
-        assert result["total"] == 1
-
-    def test_admin_list_audit_forwards_event_id(self):
-        def handler(request):
-            assert request.url.params.get("id") == "42"
-            return httpx.Response(200, json={"events": [], "total": 0})
-
-        client = _make_client(handler)
-        client.admin_list_audit(event_id=42)
-
-    def test_admin_list_audit_omits_a_missing_event_id(self):
-        def handler(request):
-            assert "id" not in request.url.params
-            return httpx.Response(200, json={"events": [], "total": 0})
-
-        client = _make_client(handler)
-        client.admin_list_audit(actor="alice")
-
-    def test_admin_list_audit_repeats_each_action(self):
-        def handler(request):
-            assert request.url.params.get_list("action") == ["auth.login", "job.delete"]
-            assert "actor" not in request.url.params
-            return httpx.Response(200, json={"events": [], "total": 0})
-
-        client = _make_client(handler)
-        result = client.admin_list_audit(action=["auth.login", "job.delete"])
-        assert result["total"] == 0
-
-    def test_admin_audit_actions(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/audit/actions"
-            return httpx.Response(
-                200,
-                json={
-                    "actions": [
-                        {"action": "auth.login", "label": "Auth Login", "count": 2}
-                    ]
+class TestAnalyzeAndSubmitPayloads:
+    @pytest.mark.parametrize(
+        ("method_name", "args", "kwargs", "path", "expected_body"),
+        [
+            (
+                "analyze",
+                ("my-job", 42),
+                {},
+                "/analyze",
+                {"type": "jenkins", "job_name": "my-job", "build_number": 42},
+            ),
+            (
+                "analyze",
+                ("my-job", 1),
+                _JENKINS_EXTRAS,
+                "/analyze",
+                {
+                    "type": "jenkins",
+                    "job_name": "my-job",
+                    "build_number": 1,
+                    **_JENKINS_EXTRAS,
                 },
-            )
+            ),
+            (
+                "submit",
+                ("my-job", 42),
+                {"team": "t", "tier": "2", "version": "5.1"},
+                "/submit",
+                {
+                    "type": "jenkins",
+                    "job_name": "my-job",
+                    "build_number": 42,
+                    "team": "t",
+                    "tier": "2",
+                    "version": "5.1",
+                },
+            ),
+            (
+                "analyze_file",
+                ("<testsuites/>",),
+                {},
+                "/analyze",
+                {"type": "file", "raw_xml": "<testsuites/>"},
+            ),
+            (
+                "submit_file",
+                ("<testsuites/>",),
+                _FILE_META,
+                "/submit",
+                {"type": "file", "raw_xml": "<testsuites/>", **_FILE_META},
+            ),
+            (
+                "analyze",
+                (),
+                {
+                    "job_name": "raw-suite",
+                    "build_number": 42,
+                    "name": "raw",
+                    "build_url": "https://ci/42",
+                    "type": "raw",
+                    "failures": [{"test_name": "t1"}],
+                },
+                "/analyze",
+                {
+                    "type": "raw",
+                    "job_name": "raw-suite",
+                    "build_number": 42,
+                    "name": "raw",
+                    "build_url": "https://ci/42",
+                    "failures": [{"test_name": "t1"}],
+                },
+            ),
+            (
+                "analyze",
+                (),
+                {"type": "raw", "failures": [{"test_name": "t1"}]},
+                "/analyze",
+                {"type": "raw", "failures": [{"test_name": "t1"}]},
+            ),
+            (
+                "analyze",
+                (),
+                {"job_name": "", "type": "raw", "failures": [{"test_name": "t1"}]},
+                "/analyze",
+                {"type": "raw", "job_name": "", "failures": [{"test_name": "t1"}]},
+            ),
+            (
+                "submit",
+                (),
+                {
+                    "job_name": "raw-job",
+                    "type": "raw",
+                    "failures": [{"test_name": "t1"}],
+                },
+                "/submit",
+                {
+                    "type": "raw",
+                    "job_name": "raw-job",
+                    "failures": [{"test_name": "t1"}],
+                },
+            ),
+            (
+                "analyze",
+                (),
+                {"type": "prow", "prow_job_name": "j", "build_id": "42"},
+                "/analyze",
+                {"type": "prow", "prow_job_name": "j", "build_id": "42"},
+            ),
+            ("analyze", (), _PROW_EXTRAS, "/analyze", _PROW_EXTRAS),
+        ],
+    )
+    def test_analyze_and_submit_payloads(
+        self,
+        method_name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        path: str,
+        expected_body: dict[str, Any],
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.path) == ("POST", path)
+            body = json.loads(request.content)
+            assert body == expected_body
+            assert "sync" not in body
+            return httpx.Response(202, json={"status": "queued", "job_id": "j-1"})
+
+        assert getattr(_make_client(handler), method_name)(*args, **kwargs) == {
+            "status": "queued",
+            "job_id": "j-1",
+        }
+
+    @pytest.mark.parametrize(
+        ("method_name", "args", "kwargs", "match"),
+        [
+            ("analyze", ("", 1), {}, "job_name is required"),
+            ("analyze", ("job", None), {}, "build_number must be positive"),
+            (
+                "analyze_file",
+                ("<t/>",),
+                {"build_number": 0},
+                "build_number must be positive",
+            ),
+            (
+                "analyze_file",
+                ("<t/>",),
+                {"build_number": True},
+                "build_number must be positive",
+            ),
+            (
+                "analyze_file",
+                ("<t/>",),
+                {"build_number": 2**53},
+                "build_number must be at most",
+            ),
+            (
+                "analyze",
+                (),
+                {"type": "raw", "build_number": 0, "failures": []},
+                "build_number must be positive",
+            ),
+            (
+                "analyze",
+                (),
+                {"type": "raw", "build_number": False, "failures": []},
+                "build_number must be positive",
+            ),
+            (
+                "analyze",
+                (),
+                {"type": "raw", "build_number": -5, "failures": []},
+                "build_number must be positive",
+            ),
+        ],
+    )
+    def test_analyze_client_side_validation(
+        self,
+        method_name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        match: str,
+    ) -> None:
+        client = _make_client(lambda _: pytest.fail("HTTP must not be sent"))
+        with pytest.raises(ValueError, match=match):
+            getattr(client, method_name)(*args, **kwargs)
+
+    @pytest.mark.parametrize("document", [[], None, "not an object"])
+    def test_admin_import_settings_rejects_non_object(self, document: Any) -> None:
+        client = _make_client(lambda _: pytest.fail("HTTP must not be sent"))
+        with pytest.raises(RootCozError, match="import document must be a JSON object"):
+            client.admin_import_settings(document)
+
+
+# ---------------------------------------------------------------------------
+# Tracker credential & feedback wire contracts
+# ---------------------------------------------------------------------------
+
+
+class TestTrackerSecurityInvariants:
+    def test_tracker_bodies_never_carry_credentials(self) -> None:
+        bodies: list[dict[str, Any]] = []
+        created_suffixes = (
+            "/create-github-issue",
+            "/create-jira-bug",
+            "/api/chat-issue/propose",
+            "/api/chat-issue",
+            "/api/feedback/create",
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(request.content))
+            if request.url.path in ("/api/jira-projects", "/api/jira-security-levels"):
+                return httpx.Response(200, json=[])
+            status = 201 if request.url.path.endswith(created_suffixes) else 200
+            return httpx.Response(status, json={"url": "https://example.com/1"})
 
         client = _make_client(handler)
-        result = client.admin_audit_actions()
-        assert result["actions"][0]["label"] == "Auth Login"
+        client.preview_github_issue(
+            "j1", "t1", github_repo_url="https://github.com/o/r"
+        )
+        client.create_github_issue(
+            "j1", "t1", "Bug", "D", github_repo_url="https://github.com/o/r"
+        )
+        client.preview_jira_bug(
+            "j1", "t1", jira_project_key="P", jira_security_level="R"
+        )
+        client.create_jira_bug(
+            "j1", "t1", "Bug", "D", jira_project_key="P", jira_security_level="R"
+        )
+        client.jira_projects(query="PRO")
+        client.jira_security_levels("PROJ")
+        client.propose_chat_issue("jira", "T", "B", jira_project_key="P")
+        client.create_chat_issue("jira", "T", "B", "d1", "CODE12", jira_project_key="P")
+        client.feedback_create("T", "B")
 
-    def test_admin_verify_audit(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/audit/verify"
-            assert request.url.params.get("limit") == "5"
-            return httpx.Response(
-                200,
-                json={"checked": 5, "legacy": 0, "ok": True, "first_broken_id": None},
+        assert len(bodies) == 9
+        for body in bodies:
+            assert _CREDENTIAL_KEYS.isdisjoint(body), body
+        assert bodies[0]["github_repo_url"] == "https://github.com/o/r"
+        assert bodies[1]["github_repo_url"] == "https://github.com/o/r"
+        assert bodies[2]["jira_project_key"] == "P"
+        assert bodies[3]["jira_security_level"] == "R"
+        assert bodies[4]["query"] == "PRO"
+        assert bodies[5]["project_key"] == "PROJ"
+
+    def test_feedback_create_direct_and_signed_preview_body_shape(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.path) == (
+                "POST",
+                "/api/feedback/create",
             )
+            seen.append(json.loads(request.content))
+            return httpx.Response(201, json={"issue_number": 505})
 
         client = _make_client(handler)
-        result = client.admin_verify_audit(limit=5)
-        assert result["ok"] is True
-        assert result["checked"] == 5
+        client.feedback_create("Direct title", "Plain user feedback", labels=["bug"])
+        preview = "Formatted body\n<!--rootcoz-ai:signed-token-->"
+        client.feedback_create("Preview title", preview)
+        assert seen == [
+            {"title": "Direct title", "body": "Plain user feedback", "labels": ["bug"]},
+            {"title": "Preview title", "body": preview, "labels": []},
+        ]
 
-    def test_admin_verify_audit_omits_an_absent_limit(self):
-        def handler(request):
-            assert "limit" not in request.url.params
-            return httpx.Response(
-                200,
-                json={"checked": 1, "legacy": 0, "ok": True, "first_broken_id": None},
+
+# ---------------------------------------------------------------------------
+# Streaming downloads, atomic file replacement & symlink protection
+# ---------------------------------------------------------------------------
+
+
+class TestDownloadsAndStreaming:
+    @pytest.mark.parametrize(
+        ("method_name", "arg", "raw_path", "content", "expected_ret"),
+        [
+            (
+                "admin_download_transcript",
+                "s-1",
+                b"/api/admin/transcripts/s-1",
+                b'{"t":1}\n',
+                '{"t":1}\n',
+            ),
+            (
+                "download_admin_chat_artifact",
+                "a-1",
+                b"/api/admin-chat/artifacts/a-1",
+                b"<html/>",
+                b"<html/>",
+            ),
+        ],
+    )
+    def test_raw_downloads_and_error_handling(
+        self,
+        method_name: str,
+        arg: str,
+        raw_path: bytes,
+        content: bytes,
+        expected_ret: Any,
+    ) -> None:
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.raw_path) == ("GET", raw_path)
+            return httpx.Response(200, content=content)
+
+        assert getattr(_make_client(ok_handler), method_name)(arg) == expected_ret
+        err_client = _make_client(
+            lambda _: httpx.Response(404, json={"detail": "Not found"})
+        )
+        with pytest.raises(RootCozError, match="Not found") as exc_info:
+            getattr(err_client, method_name)(arg)
+        assert exc_info.value.status_code == 404
+
+    def test_admin_export_audit_streams_and_replaces_atomically(
+        self, tmp_path: Any
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.path) == (
+                "GET",
+                "/api/admin/audit/export",
             )
-
-        assert _make_client(handler).admin_verify_audit()["ok"] is True
-
-    def test_admin_export_audit_streams_to_a_file(self, tmp_path):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/audit/export"
             assert request.url.params.get("format") == "csv"
             assert request.url.params.get("actor") == "alice"
             assert request.url.params.get_list("action") == ["auth.login"]
@@ -2418,1945 +1884,216 @@ class TestRootCozClientAdminUsers:
             return httpx.Response(200, content=b"id,action\n1,auth.login\n")
 
         target = tmp_path / "audit.csv"
+        target.write_text("stale")
         written = _make_client(handler).admin_export_audit(
             fmt="csv", output=str(target), actor="alice", action=["auth.login"]
         )
         assert written == len(target.read_bytes())
         assert target.read_text() == "id,action\n1,auth.login\n"
-
-    def test_admin_export_audit_rejects_a_bad_status(self, tmp_path):
-        client = _make_client(
-            lambda request: httpx.Response(
-                403, json={"detail": "Admin access required"}
-            )
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.admin_export_audit(output=str(tmp_path / "audit.json"))
-        assert exc_info.value.status_code == 403
-
-    def test_admin_export_audit_writes_no_partial_file_on_a_stream_error(
-        self, tmp_path
-    ):
-        """A dropped connection must not leave an evidence file that looks valid."""
-
-        def handler(request):
-            def chunks():
-                yield b"id,action\n"
-                raise httpx.ReadError("connection dropped")
-
-            return httpx.Response(200, content=chunks())
-
-        target = tmp_path / "audit.csv"
-        with pytest.raises(RootCozError):
-            _make_client(handler).admin_export_audit(output=str(target))
-        assert not target.exists()
-        assert list(tmp_path.iterdir()) == []
-
-    def test_admin_export_audit_replaces_the_target_only_when_complete(self, tmp_path):
-        def handler(request):
-            return httpx.Response(200, content=b"id,action\n1,auth.login\n")
-
-        target = tmp_path / "audit.csv"
-        target.write_text("stale")
-        written = _make_client(handler).admin_export_audit(output=str(target))
-        assert written == len(target.read_bytes())
-        assert target.read_text() == "id,action\n1,auth.login\n"
         assert list(tmp_path.iterdir()) == [target]
 
-    def test_admin_component_versions(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/component-versions"
-            return httpx.Response(200, json={"components": {"pi": "1.0.0"}})
-
-        client = _make_client(handler)
-        result = client.admin_component_versions()
-        assert result["components"]["pi"] == "1.0.0"
-
-    def test_server_status(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/server-status"
-            return httpx.Response(
-                200,
-                json={
-                    "disk": {"available": True, "used_ratio": 0.5},
-                    "warnings": [],
-                },
-            )
-
-        result = _make_client(handler).server_status()
-        assert result["disk"]["used_ratio"] == 0.5
-
-    def test_admin_create_user(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/admin/users/create"
-            body = json.loads(request.content)
-            assert body["username"] == "newadmin"
-            assert body["role"] == "admin"
-            assert body["can_view_reports"] is False
-            assert body["can_use_server_providers"] is False
-            return httpx.Response(
-                200,
-                json={
-                    "username": "newadmin",
-                    "api_key": "not-a-real-key",  # pragma: allowlist secret
-                    "role": "admin",
-                    "can_view_reports": True,  # effective (admin), stored flag was False
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.admin_create_user("newadmin", role="admin")
-        assert result["username"] == "newadmin"
-        assert "api_key" in result
-        assert result["can_view_reports"] is True
-
-    def test_admin_create_user_with_reports(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["can_view_reports"] is True
-            return httpx.Response(
-                200,
-                json={
-                    "username": "ruser",
-                    "role": "reviewer",
-                    "can_view_reports": True,
-                    "api_key": "k",  # pragma: allowlist secret
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.admin_create_user(
-            "ruser", role="reviewer", can_view_reports=True
-        )
-        assert result["can_view_reports"] is True
-
-    def test_admin_set_can_view_reports(self):
-        def handler(request):
-            assert request.method == "PUT"
-            assert request.url.path == "/api/admin/users/alice/can-view-reports"
-            body = json.loads(request.content)
-            assert body == {"can_view_reports": True}
-            return httpx.Response(
-                200, json={"username": "alice", "can_view_reports": True}
-            )
-
-        client = _make_client(handler)
-        result = client.admin_set_can_view_reports("alice", True)
-        assert result["can_view_reports"] is True
-
-    def test_admin_set_server_provider_grant_and_approve(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body == {"can_use_server_providers": True}
-            assert request.url.path in (
-                "/api/admin/users/alice/can-use-server-providers",
-                "/api/admin/users/alice/approve",
-            )
-            assert request.method == (
-                "PUT"
-                if request.url.path.endswith("can-use-server-providers")
-                else "POST"
-            )
-            return httpx.Response(200, json={"can_use_server_providers": True})
-
-        client = _make_client(handler)
-        assert client.admin_set_can_use_server_providers("alice", True)[
-            "can_use_server_providers"
-        ]
-        assert client.approve_user("alice", True)["can_use_server_providers"]
-
-    def test_approve_without_choice_does_not_revoke_existing_grant(self):
-        def handler(request):
-            assert request.url.path == "/api/admin/users/alice/approve"
-            assert not request.content
-            return httpx.Response(200, json={"can_use_server_providers": True})
-
-        assert _make_client(handler).approve_user("alice")["can_use_server_providers"]
-
-    def test_admin_create_user_reviewer(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["role"] == "reviewer"
-            return httpx.Response(
-                200,
-                json={"username": "newuser", "role": "reviewer"},
-            )
-
-        client = _make_client(handler)
-        result = client.admin_create_user("newuser", role="reviewer")
-        assert result["role"] == "reviewer"
-
-    def test_admin_free_models_list_and_set(self):
-        state = {"seen_put": None}
-
-        def handler(request):
-            if request.method == "GET":
-                assert request.url.path == "/api/admin/free-models"
-                return httpx.Response(
-                    200,
-                    json={"models": [{"provider": "EnMaaS", "model": "glm-5-3"}]},
-                )
-            state["seen_put"] = json.loads(request.content)
-            return httpx.Response(
-                200,
-                json={"models": [{"provider": "EnMaaS", "model": "glm-5-3"}]},
-            )
-
-        client = _make_client(handler)
-        assert client.admin_list_free_models()["models"][0]["provider"] == "EnMaaS"
-        client.admin_set_free_models([{"provider": "EnMaaS", "model": "glm-5-3"}])
-        assert state["seen_put"] == {
-            "models": [{"provider": "EnMaaS", "model": "glm-5-3"}]
-        }
-
-    def test_admin_server_providers_crud(self):
-        CLI_TEST_KEY = "test-key-not-real"  # pragma: allowlist secret
-        state = {"seen": {}}
-
-        def handler(request):
-            path = request.url.path
-            state["seen"][request.method] = (path, json.loads(request.content or "{}"))
-            if request.method == "GET":
-                return httpx.Response(
-                    200,
-                    json={
-                        "providers": [
-                            {
-                                "provider": "google",
-                                "has_key": True,
-                                "verified": True,
-                                "verified_at": "",
-                                "supports_key": True,
-                                "models": [],
-                            }
-                        ]
-                    },
-                )
-            if request.method == "DELETE":
-                return httpx.Response(
-                    200,
-                    json={
-                        "ok": True,
-                        "warnings": {"selected_models": [], "free_models": []},
-                    },
-                )
-            if path.endswith("/refresh-models"):
-                return httpx.Response(
-                    200, json={"ok": True, "status": "supported", "model_count": 2}
-                )
-            return httpx.Response(200, json={"outcome": "accepted", "ok": True})
-
-        client = _make_client(handler)
-        listing = client.admin_list_server_providers()
-        assert listing["providers"][0]["provider"] == "google"
-        client.admin_add_server_provider("google", CLI_TEST_KEY, "gemini-2.5-pro")
-        assert state["seen"]["POST"] == (
-            "/api/admin/server-providers",
-            {
-                "provider": "google",
-                "api_key": CLI_TEST_KEY,
-                "verification_model": "gemini-2.5-pro",
-            },
-        )
-        client.admin_rotate_server_provider_key(
-            "google", CLI_TEST_KEY, "gemini-2.5-pro"
-        )
-        assert (
-            state["seen"]["POST"][0] == "/api/admin/server-providers/google/rotate-key"
-        )
-        refreshed = client.admin_refresh_server_provider_models("google")
-        assert refreshed == {"ok": True, "status": "supported", "model_count": 2}
-        assert (
-            state["seen"]["POST"][0]
-            == "/api/admin/server-providers/google/refresh-models"
-        )
-        client.admin_set_server_provider_models(
-            "google", [{"id": "gemini-2.5-pro", "included": True, "free": False}]
-        )
-        assert state["seen"]["PUT"] == (
-            "/api/admin/server-providers/google/models",
-            {"models": [{"id": "gemini-2.5-pro", "included": True, "free": False}]},
-        )
-        removed = client.admin_delete_server_provider("google")
-        assert removed["ok"] is True
-        assert state["seen"]["DELETE"][0] == "/api/admin/server-providers/google"
-
-    def test_admin_store_deployment_server_provider_key(self):
-        """No key in the body: the server promotes its own credential (#378)."""
-        state = {}
-
-        def handler(request):
-            state["path"] = request.url.path
-            state["body"] = json.loads(request.content or "{}")
-            return httpx.Response(
-                200,
-                json={"outcome": "accepted", "ok": True, "model_count": 3},
-            )
-
-        client = _make_client(handler)
-        result = client.admin_store_deployment_server_provider_key("EnMaaS", "glm-5-3")
-        assert result["model_count"] == 3
-        assert (
-            state["path"] == "/api/admin/server-providers/EnMaaS/store-deployment-key"
-        )
-        assert state["body"] == {"verification_model": "glm-5-3"}
-
-    def test_admin_delete_user(self):
-        def handler(request):
-            assert request.method == "DELETE"
-            assert "/api/admin/users/oldadmin" in str(request.url)
-            return httpx.Response(200, json={"deleted": "oldadmin"})
-
-        client = _make_client(handler)
-        result = client.admin_delete_user("oldadmin")
-        assert result["deleted"] == "oldadmin"
-
-    def test_admin_rotate_key(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/admin/users/myuser/rotate-key" in str(request.url)
-            return httpx.Response(
-                200,
-                json={
-                    "username": "myuser",
-                    "new_api_key": "not-a-real-key",  # pragma: allowlist secret
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.admin_rotate_key("myuser")
-        assert result["username"] == "myuser"
-        assert result["new_api_key"] == "not-a-real-key"  # pragma: allowlist secret
-
-    def test_admin_change_role(self):
-        def handler(request):
-            assert request.url.path == "/api/admin/users/myuser/role"
-            assert request.method == "PUT"
-            body = json.loads(request.content)
-            assert body["role"] == "admin"
-            return httpx.Response(
-                200,
-                json={
-                    "username": "myuser",
-                    "role": "admin",
-                    "api_key": "not-a-real-key",  # pragma: allowlist secret
-                },
-            )
-
-        client = _make_client(handler, api_key="test-key")
-        result = client.admin_change_role("myuser", "admin")
-        assert result["role"] == "admin"
-        assert result["api_key"] == "not-a-real-key"  # pragma: allowlist secret
-
-    def test_admin_create_user_forbidden(self):
-        client = _make_client(
-            lambda request: httpx.Response(
-                403, json={"detail": "Admin access required"}
-            )
+        denied = _make_client(
+            lambda _: httpx.Response(403, json={"detail": "Admin required"})
         )
         with pytest.raises(RootCozError) as exc_info:
-            client.admin_create_user("newadmin", role="admin")
+            denied.admin_export_audit(output=str(tmp_path / "denied.json"))
         assert exc_info.value.status_code == 403
 
-
-class TestAdminSettings:
-    def test_admin_list_settings(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/settings"
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "env_var": "JENKINS_URL",
-                        "value": "http://jenkins",
-                        "source": "env",
-                        "category": "jenkins",
-                    }
-                ],
-            )
-
-        client = _make_client(handler)
-        result = client.admin_list_settings()
-        assert len(result) == 1
-        assert result[0]["env_var"] == "JENKINS_URL"
-
-    def test_admin_results_retention_preview(self):
-        seen: list[dict[str, str]] = []
-
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/results-retention"
-            seen.append(dict(request.url.params))
-            return httpx.Response(
-                200,
-                json={"enabled": True, "jobs": 1, "rows": {"results": 1}},
-            )
-
-        client = _make_client(handler)
-        result = client.admin_results_retention_preview()
-        assert result["jobs"] == 1
-        # Nothing given, nothing sent: the server's stored settings decide.
-        assert seen == [{}]
-
-        client.admin_results_retention_preview(retention_days=30)
-        assert seen[-1] == {"retention_days": "30"}
-
-        client.admin_results_retention_preview(retention_days=0, max_rows=2)
-        assert seen[-1] == {"retention_days": "0", "max_rows": "2"}
-
-    def test_admin_set_setting(self):
-        def handler(request):
-            assert request.method == "PUT"
-            assert request.url.path == "/api/admin/settings"
-            body = json.loads(request.content)
-            assert body == {"settings": {"jenkins_url": "http://new"}}
-            return httpx.Response(200, json={"updated": {"jenkins_url": "http://new"}})
-
-        client = _make_client(handler)
-        result = client.admin_set_setting("jenkins_url", "http://new")
-        assert result["updated"]["jenkins_url"] == "http://new"
-
-    def test_admin_reset_setting(self):
-        def handler(request):
-            assert request.method == "DELETE"
-            assert "/api/admin/settings/jenkins_url" in str(request.url)
-            return httpx.Response(200, json={"reset": "jenkins_url"})
-
-        client = _make_client(handler)
-        result = client.admin_reset_setting("jenkins_url")
-        assert result["reset"] == "jenkins_url"
-
-    def test_admin_persist_setting(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/admin/settings/jenkins_url/persist"
-            return httpx.Response(200, json={"key": "jenkins_url", "source": "db"})
-
-        client = _make_client(handler)
-        result = client.admin_persist_setting("jenkins_url")
-        assert result == {"key": "jenkins_url", "source": "db"}
-
-    def test_admin_export_settings(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/settings/export"
-            assert "include_sensitive=true" in str(request.url)
-            return httpx.Response(
-                200,
-                json={
-                    "version": 1,
-                    "exported_at": "2025-01-01T00:00:00+00:00",
-                    "settings": {"jenkins_url": "http://jenkins"},
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.admin_export_settings(include_sensitive=True)
-        assert result["settings"] == {"jenkins_url": "http://jenkins"}
-
-    def test_admin_export_settings_default_excludes_sensitive(self):
-        def handler(request):
-            assert "include_sensitive" not in str(request.url)
-            return httpx.Response(200, json={"version": 1, "settings": {}})
-
-        client = _make_client(handler)
-        client.admin_export_settings()
-
-    def test_admin_import_settings(self):
-        document = {"version": 1, "settings": {"jenkins_url": "http://new"}}
-
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/admin/settings/import"
-            body = json.loads(request.content)
-            assert body == {**document, "dry_run": True}
-            return httpx.Response(
-                200,
-                json={
-                    "applied": {"jenkins_url": {"from": None, "to": "http://new"}},
-                    "unchanged": [],
-                    "restart_required": [],
-                    "dry_run": True,
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.admin_import_settings(document, dry_run=True)
-        assert result["dry_run"] is True
-
-    @pytest.mark.parametrize("document", [[], None, "not an object"])
-    def test_admin_import_settings_rejects_non_object(self, document):
-        """Non-object documents fail before the mapping expansion — a
-        controlled client error, never a TypeError."""
-        client = _make_client(lambda request: None)
-        with pytest.raises(RootCozError, match="import document must be a JSON object"):
-            client.admin_import_settings(document)
-
-    def test_test_integration(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/admin/settings/test/jenkins"
-            return httpx.Response(
-                200,
-                json={
-                    "ok": True,
-                    "message": "Jenkins reachable and credentials valid",
-                    "details": {"authenticated_user": "testuser"},
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.test_integration("jenkins")
-        assert result["ok"] is True
-        assert result["details"]["authenticated_user"] == "testuser"
-
-
-class TestTokenUsage:
-    def test_get_token_usage_no_params(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/token-usage"
-            return httpx.Response(
-                200,
-                json={"total_calls": 5, "total_cost_usd": 0.12, "breakdown": []},
-            )
-
-        client = _make_client(handler)
-        result = client.get_token_usage()
-        assert result["total_calls"] == 5
-
-    def test_get_token_usage_with_filters(self):
-        def handler(request):
-            assert request.url.params["start_date"] == "2026-01-01"
-            assert request.url.params["ai_provider"] == "claude"
-            assert request.url.params["group_by"] == "model"
-            assert request.url.params["credential_source"] == "server"
-            assert request.url.params["username"] == "alice"
-            assert request.url.params["search"] == "opus"
-            assert request.url.params["limit"] == "5"
-            # Params not provided should be stripped (None-filtering)
-            assert "end_date" not in request.url.params
-            return httpx.Response(
-                200,
-                json={"total_calls": 3, "breakdown": [{"group_key": "claude-sonnet"}]},
-            )
-
-        client = _make_client(handler)
-        result = client.get_token_usage(
-            start_date="2026-01-01",
-            ai_provider="claude",
-            group_by="model",
-            credential_source="server",
-            username="alice",
-            search="opus",
-            limit=5,
+    def test_download_transcript_to_file_streams_stdout_and_errors(
+        self, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        session, chunk = (
+            "00000000-0000-0000-0000-000000000003",
+            '{"type": "turn"}\n' * 100,
         )
-        assert result["total_calls"] == 3
-        assert len(result["breakdown"]) == 1
+        seen_chunks: list[int] = []
 
-    def test_get_token_usage_summary(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/admin/token-usage/summary"
-            assert request.url.params.get("credential_source") == "server"
-            return httpx.Response(
-                200,
-                json={"today": {"calls": 10}, "this_week": {"calls": 50}},
-            )
-
-        client = _make_client(handler)
-        result = client.get_token_usage_summary(credential_source="server")
-        assert result["today"]["calls"] == 10
-
-    def test_get_token_usage_for_job(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/admin/token-usage/job-123" in str(request.url)
-            assert request.url.params.get("credential_source") == "user"
-            assert request.url.params.get("username") == "alice"
-            return httpx.Response(
-                200,
-                json={
-                    "job_id": "job-123",
-                    "records": [{"call_type": "analysis", "input_tokens": 100}],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.get_token_usage_for_job(
-            "job-123", credential_source="user", username="alice"
-        )
-        assert result["job_id"] == "job-123"
-        assert len(result["records"]) == 1
-
-    def test_get_user_token_usage(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/user/token-usage"
-            assert request.url.params["search"] == "sonnet"
-            assert request.url.params["group_by"] == "model"
-            return httpx.Response(
-                200,
-                json={
-                    "total_calls": 2,
-                    "breakdown": [{"group_key": "claude / sonnet"}],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.get_user_token_usage(search="sonnet", group_by="model")
-        assert result["total_calls"] == 2
-
-    def test_get_user_token_usage_for_job(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/user/token-usage/job-456"
-            return httpx.Response(
-                200,
-                json={"job_id": "job-456", "records": [{"call_type": "chat"}]},
-            )
-
-        client = _make_client(handler)
-        result = client.get_user_token_usage_for_job("job-456")
-        assert result["job_id"] == "job-456"
-
-    def test_get_token_usage_forbidden(self):
-        client = _make_client(
-            lambda request: httpx.Response(
-                403, json={"detail": "Admin access required"}
-            )
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.get_token_usage()
-        assert exc_info.value.status_code == 403
-
-
-class TestAnalyzeCommentIntent:
-    def test_analyze_comment_intent(self):
-        expected = {"suggests_reviewed": True, "reason": "Bug filed"}
-
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/analyze-comment-intent"
-            return httpx.Response(200, json=expected)
-
-        client = _make_client(handler)
-        result = client.analyze_comment_intent(comment="Filed JIRA-123")
-        assert result == expected
-
-    def test_analyze_comment_intent_with_ai_config(self):
-        def check_payload(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/analyze-comment-intent"
-            body = json.loads(request.content)
-            assert body["comment"] == "Filed JIRA-123"
-            assert body["ai_provider"] == "claude"
-            assert body["ai_model"] == "claude-sonnet-4-20250514"
-            return httpx.Response(
-                200, json={"suggests_reviewed": True, "reason": "Bug filed"}
-            )
-
-        client = _make_client(check_payload)
-        result = client.analyze_comment_intent(
-            comment="Filed JIRA-123",
-            ai_provider="claude",
-            ai_model="claude-sonnet-4-20250514",
-        )
-        assert result["suggests_reviewed"] is True
-
-    def test_analyze_comment_intent_without_ai_config(self):
-        def check_payload(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/analyze-comment-intent"
-            body = json.loads(request.content)
-            assert "ai_provider" not in body
-            assert "ai_model" not in body
-            return httpx.Response(200, json={"suggests_reviewed": False, "reason": ""})
-
-        client = _make_client(check_payload)
-        client.analyze_comment_intent(comment="test")
-
-    def test_analyze_comment_intent_with_job_id(self):
-        def check_payload(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/analyze-comment-intent"
-            body = json.loads(request.content)
-            assert body["comment"] == "Fixed in PR #42"
-            assert body["job_id"] == "job-abc-123"
-            return httpx.Response(
-                200, json={"suggests_reviewed": True, "reason": "PR reference"}
-            )
-
-        client = _make_client(check_payload)
-        result = client.analyze_comment_intent(
-            comment="Fixed in PR #42", job_id="job-abc-123"
-        )
-        assert result["suggests_reviewed"] is True
-
-    def test_analyze_comment_intent_failure(self):
-        client = _make_client(
-            lambda request: httpx.Response(500, json={"detail": "Internal error"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.analyze_comment_intent(comment="test")
-        assert exc_info.value.status_code == 500
-
-
-class TestRootCozClientAiModels:
-    def test_list_ai_models_empty_string_provider_omits_query_param(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/ai-models"
-            assert request.url.params.get("provider") is None
-            return httpx.Response(200, json={"providers": {}})
-
-        client = _make_client(handler)
-        result = client.list_ai_models(provider="")
-        assert result == {"providers": {}}
-
-    def test_list_ai_models_no_provider(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/ai-models"
-            # No provider param
-            assert request.url.params.get("provider") is None
-            return httpx.Response(
-                200,
-                json={
-                    "providers": {
-                        "claude": [
-                            {"id": "claude-sonnet-4", "name": "Claude Sonnet 4"}
-                        ],
-                        "cursor": [],
-                    }
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.list_ai_models()
-        assert "providers" in result
-        assert len(result["providers"]["claude"]) == 1
-
-    def test_list_ai_models_with_provider(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/ai-models"
-            assert request.url.params["provider"] == "claude"
-            return httpx.Response(
-                200,
-                json={
-                    "provider": "claude",
-                    "models": [{"id": "claude-sonnet-4", "name": "Claude Sonnet 4"}],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.list_ai_models(provider="claude")
-        assert result["provider"] == "claude"
-        assert len(result["models"]) == 1
-
-    def test_list_ai_models_empty(self):
-        def handler(request):
-            return httpx.Response(200, json={"provider": "cursor", "models": []})
-
-        client = _make_client(handler)
-        result = client.list_ai_models(provider="cursor")
-        assert result["models"] == []
-
-
-class TestRootCozClientRefreshAiModels:
-    def test_refresh_ai_models(self):
-        """Test refresh_ai_models sends POST to /api/admin/ai-models/refresh."""
-        models = [
-            {"id": "claude-sonnet-4", "name": "Claude Sonnet 4"},
-            {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
-        ]
-
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/admin/ai-models/refresh"
-            return httpx.Response(200, json={"models": models, "count": 2})
-
-        client = _make_client(handler)
-        result = client.refresh_ai_models()
-        assert result["count"] == 2
-        assert len(result["models"]) == 2
-
-    def test_refresh_ai_models_error(self):
-        """Test refresh_ai_models raises on server error."""
-
-        def handler(request):
-            return httpx.Response(
-                502, json={"detail": "Failed to refresh AI models from sidecar"}
-            )
-
-        client = _make_client(handler)
-        with pytest.raises(RootCozError) as exc_info:
-            client.refresh_ai_models()
-        assert exc_info.value.status_code == 502
-
-
-class TestRootCozClientAbort:
-    def test_abort_job(self):
-        """Test abort_job sends POST to /results/{job_id}/abort."""
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/results/job-123/abort" in str(request.url)
-            return httpx.Response(200, json={"status": "aborted", "job_id": "job-123"})
-
-        client = _make_client(handler)
-        result = client.abort_job(job_id="job-123")
-        assert result["status"] == "aborted"
-
-    def test_abort_job_already_completed(self):
-        """Test abort_job for already completed job."""
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/results/job-123/abort" in str(request.url)
-            return httpx.Response(
-                200,
-                json={"status": "completed", "message": "Job already completed"},
-            )
-
-        client = _make_client(handler)
-        result = client.abort_job(job_id="job-123")
-        assert result["status"] == "completed"
-
-    def test_abort_job_not_found(self):
-        """Test abort_job for non-existent job."""
-        client = _make_client(
-            lambda request: httpx.Response(404, json={"detail": "Job not found"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.abort_job(job_id="job-123")
-        assert exc_info.value.status_code == 404
-
-    def test_abort_job_forbidden(self):
-        """Test abort_job returns error for non-owner non-admin."""
-        client = _make_client(
-            lambda request: httpx.Response(
-                403,
-                json={"detail": "Only the submitter or an admin can abort this job"},
-            )
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.abort_job(job_id="job-123")
-        assert exc_info.value.status_code == 403
-
-
-class TestRootCozClientApiKeyHeader:
-    def test_api_key_sent_as_bearer_header(self):
-        def check_header(request):
-            auth = request.headers.get("authorization", "")
-            assert auth == "Bearer test-api-key"
-            return httpx.Response(
-                200,
-                json={"username": "admin", "role": "admin", "is_admin": True},
-            )
-
-        client = _make_client(check_header, api_key="test-api-key")
-        client.auth_me()
-
-    def test_no_api_key_no_auth_header(self):
-        def check_no_auth(request):
-            auth = request.headers.get("authorization", "")
-            assert auth == ""
-            return httpx.Response(200, json={"status": "ok"})
-
-        client = _make_client(check_no_auth)
-        client.health()
-
-
-class TestRootCozClientChat:
-    def test_init_chat(self):
-        """A 202 is the success answer: preparation is a background task."""
-        response_data = {
-            "ready": False,
-            "preparing": {"phase": "preparing", "detail": ""},
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/chat/test-job-id/init" in str(request.url)
-            return httpx.Response(202, json=response_data)
-
-        client = _make_client(handler)
-        result = client.init_chat("test-job-id", "openai", "m")
-        assert result["ready"] is False
-        assert result["preparing"] == {"phase": "preparing", "detail": ""}
-
-    def test_get_chat_history(self):
-        sample = {
-            "messages": [
-                {"role": "user", "content": "Why did this test fail?"},
-                {"role": "assistant", "content": "The test failed due to a timeout."},
-            ],
-            "total": 2,
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/chat/job-1" in str(request.url)
-            assert request.url.params["limit"] == "200"
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_chat_history("job-1")
-        assert result["total"] == 2
-        assert len(result["messages"]) == 2
-        assert result["messages"][0]["role"] == "user"
-
-    def test_get_chat_history_custom_limit(self):
-        def handler(request):
-            assert request.url.params["limit"] == "10"
-            return httpx.Response(200, json={"messages": [], "total": 0})
-
-        client = _make_client(handler)
-        result = client.get_chat_history("job-1", limit=10)
-        assert result["total"] == 0
-
-    def test_get_chat_history_with_offset(self):
-        def handler(request):
-            assert request.url.params["limit"] == "100"
-            assert request.url.params["offset"] == "50"
-            return httpx.Response(200, json={"messages": [], "total": 0})
-
-        client = _make_client(handler)
-        result = client.get_chat_history("job-1", limit=100, offset=50)
-        assert result == {"messages": [], "total": 0}
-
-    def test_send_chat_message(self):
-        response_data = {
-            "user_message": {
-                "role": "user",
-                "content": "Why did this test fail?",
-                "status": "completed",
-            },
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/chat/job-1" in str(request.url)
-            body = json.loads(request.content)
-            assert body["message"] == "Why did this test fail?"
-            assert "ai_provider" not in body
-            assert "ai_model" not in body
-            return httpx.Response(202, json=response_data)
-
-        client = _make_client(handler)
-        result = client.send_chat_message("job-1", "Why did this test fail?")
-        assert result["user_message"]["role"] == "user"
-        assert result["user_message"]["status"] == "completed"
-
-    def test_send_chat_message_with_ai_config(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["message"] == "Explain the error"
-            assert body["ai_provider"] == "claude"
-            assert body["ai_model"] == "opus-4"
-            return httpx.Response(
-                202,
-                json={
-                    "user_message": {
-                        "role": "user",
-                        "content": "Explain the error",
-                        "status": "completed",
-                    },
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.send_chat_message(
-            "job-1", "Explain the error", ai_provider="claude", ai_model="opus-4"
-        )
-        assert result["user_message"]["status"] == "completed"
-
-    def test_clear_chat(self):
-        calls = []
-
-        def handler(request):
-            calls.append(request.method)
-            assert "/api/chat/job-1" in str(request.url)
-            if request.method == "GET":
-                return httpx.Response(
-                    200, json={"active_session_version": "opaque-job"}
-                )
-            assert request.headers["If-Match"] == "opaque-job"
-            return httpx.Response(200, json={"deleted": 1})
-
-        client = _make_client(handler)
-        assert client.clear_chat("job-1")["deleted"] == 1
-        assert calls == ["GET", "DELETE"]
-
-    def test_get_chat_history_not_found(self):
-        client = _make_client(
-            lambda request: httpx.Response(404, json={"detail": "Job not found"})
-        )
-        with pytest.raises(RootCozError) as exc_info:
-            client.get_chat_history("nonexistent")
-        assert exc_info.value.status_code == 404
-
-
-class TestRootCozClientAdminChat:
-    """Tests for admin chat client methods."""
-
-    def test_init_chat_explicit_selection(self):
-        with patch.object(
-            RootCozClient, "_request", return_value={"ready": True}
-        ) as request:
-            client = RootCozClient(server_url="http://localhost:8000")
-            client.init_chat("job", "openai", "m")
-            request.assert_called_once_with(
-                "POST",
-                "/api/chat/job/init",
-                json={"ai_provider": "openai", "ai_model": "m"},
-                accept_statuses=(202,),
-            )
-
-    def test_init_admin_chat_explicit_selection(self):
-        def handler(request):
-            assert request.url.path == "/api/admin/chat/init"
-            assert json.loads(request.content) == {
-                "ai_provider": "openai",
-                "ai_model": "m",
-            }
-            return httpx.Response(200, json={"ready": True, "session_id": "sid"})
-
-        assert _make_client(handler).init_admin_chat("openai", "m")["session_id"] == (
-            "sid"
-        )
-
-    def test_init_admin_chat(self):
-        response_data = {"ready": True}
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/admin/chat/init" in str(request.url)
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.init_admin_chat("openai", "m")
-        assert result["ready"] is True
-
-    def test_get_admin_chat_history(self):
-        sample = {
-            "messages": [
-                {"role": "user", "content": "What is the server status?"},
-                {"role": "assistant", "content": "All systems operational."},
-            ],
-            "total": 2,
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/admin/chat" in str(request.url)
-            assert request.url.params["limit"] == "200"
-            return httpx.Response(200, json=sample)
-
-        client = _make_client(handler)
-        result = client.get_admin_chat_history()
-        assert result["total"] == 2
-        assert len(result["messages"]) == 2
-
-    def test_get_admin_chat_history_custom_limit(self):
-        def handler(request):
-            assert request.url.params["limit"] == "10"
-            return httpx.Response(200, json={"messages": [], "total": 0})
-
-        client = _make_client(handler)
-        result = client.get_admin_chat_history(limit=10)
-        assert result["total"] == 0
-
-    def test_get_admin_chat_history_with_offset(self):
-        def handler(request):
-            assert request.url.params["limit"] == "100"
-            assert request.url.params["offset"] == "50"
-            return httpx.Response(200, json={"messages": [], "total": 0})
-
-        client = _make_client(handler)
-        result = client.get_admin_chat_history(limit=100, offset=50)
-        assert result == {"messages": [], "total": 0}
-
-    def test_send_admin_chat_message(self):
-        response_data = {
-            "user_message": {
-                "role": "user",
-                "content": "Server status?",
-                "status": "completed",
-            },
-        }
-
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/admin/chat" in str(request.url)
-            assert "/init" not in str(request.url)
-            body = json.loads(request.content)
-            assert body["message"] == "Server status?"
-            assert "ai_provider" not in body
-            assert "ai_model" not in body
-            return httpx.Response(202, json=response_data)
-
-        client = _make_client(handler)
-        result = client.send_admin_chat_message("Server status?")
-        assert result["user_message"]["status"] == "completed"
-
-    def test_send_admin_chat_message_with_ai_config(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body["message"] == "Explain"
-            assert body["ai_provider"] == "claude"
-            assert body["ai_model"] == "opus-4"
-            return httpx.Response(
-                202,
-                json={
-                    "user_message": {
-                        "role": "user",
-                        "content": "Explain",
-                        "status": "completed",
-                    },
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.send_admin_chat_message(
-            "Explain", ai_provider="claude", ai_model="opus-4"
-        )
-        assert result["user_message"]["status"] == "completed"
-
-    def test_clear_admin_chat(self):
-        calls = []
-
-        def handler(request):
-            calls.append(request.method)
-            assert "/api/admin/chat" in str(request.url)
-            if request.method == "GET":
-                return httpx.Response(
-                    200, json={"active_session_version": "opaque-admin"}
-                )
-            assert request.headers["If-Match"] == "opaque-admin"
-            return httpx.Response(200, json={"deleted": 3})
-
-        client = _make_client(handler)
-        assert client.clear_admin_chat()["deleted"] == 3
-        assert calls == ["GET", "DELETE"]
-
-    def test_abort_admin_chat(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/admin/chat/abort" in str(request.url)
-            return httpx.Response(200, json={"aborted": True})
-
-        client = _make_client(handler)
-        result = client.abort_admin_chat()
-        assert result["aborted"] is True
-
-    def test_save_admin_chat_artifact(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert "/api/admin-chat/artifacts" in str(request.url)
-            body = json.loads(request.content)
-            assert body["html_content"] == "<html>report</html>"
-            assert body["filename"] == "report.html"
-            return httpx.Response(
-                200,
-                json={
-                    "artifact_id": "abc-123",
-                    "download_url": "/api/admin-chat/artifacts/abc-123",
-                    "filename": "report.html",
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.save_admin_chat_artifact("<html>report</html>", "report.html")
-        assert result["artifact_id"] == "abc-123"
-        assert result["download_url"] == "/api/admin-chat/artifacts/abc-123"
-
-    def test_download_admin_chat_artifact(self):
-        html_content = b"<html><body>Report</body></html>"
-
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/admin-chat/artifacts/" in str(request.url)
-            return httpx.Response(
-                200,
-                content=html_content,
-                headers={"Content-Type": "text/html"},
-            )
-
-        client = _make_client(handler)
-        result = client.download_admin_chat_artifact("test-uuid")
-        assert result == html_content
-
-    def test_download_admin_chat_artifact_not_found(self):
-        def handler(request):
-            return httpx.Response(404, json={"detail": "Artifact not found"})
-
-        client = _make_client(handler)
-        with pytest.raises(RootCozError) as exc_info:
-            client.download_admin_chat_artifact("missing-uuid")
-        assert exc_info.value.status_code == 404
-
-
-class TestReports:
-    def test_report_totals(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert "/api/reports/totals" in str(request.url)
-            return httpx.Response(
-                200,
-                json={
-                    "total_jobs": 5,
-                    "total_failures": 10,
-                    "total_reviewed": 3,
-                    "total_details": 5,
-                    "jobs": [],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.report_totals()
-        assert result["total_jobs"] == 5
-
-    def test_report_totals_with_filters(self):
-        def handler(request):
-            url = str(request.url)
-            assert "team=alpha" in url
-            assert "from=2025-01-01" in url
-            assert "to=2025-06-01" in url
-            return httpx.Response(
-                200,
-                json={
-                    "total_jobs": 1,
-                    "total_failures": 2,
-                    "total_reviewed": 1,
-                    "total_details": 1,
-                    "jobs": [],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.report_totals(
-            team="alpha", date_from="2025-01-01", date_to="2025-06-01"
-        )
-        assert result["total_jobs"] == 1
-
-    def test_report_totals_sends_the_test_name_pair(self):
-        def handler(request):
-            url = str(request.url)
-            assert "test_name=prefix_needle_suffix" in url
-            assert "test_name_mode=exact" in url
-            return httpx.Response(
-                200,
-                json={
-                    "total_jobs": 0,
-                    "total_failures": 0,
-                    "total_reviewed": 0,
-                    "total_details": 0,
-                    "jobs": [],
-                },
-            )
-
-        client = _make_client(handler)
-        client.report_totals(test_name="prefix_needle_suffix", test_name_mode="exact")
-
-    def test_report_totals_leaves_the_default_mode_out(self):
-        def handler(request):
-            url = str(request.url)
-            assert "test_name=needle" in url
-            assert "test_name_mode" not in url
-            return httpx.Response(
-                200,
-                json={
-                    "total_jobs": 0,
-                    "total_failures": 0,
-                    "total_reviewed": 0,
-                    "total_details": 0,
-                    "jobs": [],
-                },
-            )
-
-        client = _make_client(handler)
-        client.report_totals(test_name="needle")
-
-    def test_report_classification_overrides(self):
-        def handler(request):
-            assert "/api/reports/classification-overrides" in str(request.url)
-            return httpx.Response(
-                200,
-                json={"total": 3, "groups": [], "details": []},
-            )
-
-        client = _make_client(handler)
-        result = client.report_classification_overrides()
-        assert result["total"] == 3
-
-    def test_report_classification_overrides_returns_breakdown_fields(self):
-        expected = {
-            "total": 4,
-            "total_reviewed": 12,
-            "ai_correct": 8,
-            "ai_accuracy_pct": 66.7,
-            "human_reviewed": 7,
-            "auto_reviewed": 3,
-            "human_ai_accuracy_pct": 42.9,
-            "reviewed_groups": 4,
-            "overridden_groups": 1,
-            "group_accuracy_pct": 75.0,
-            "groups": [],
-            "details": [],
-        }
-
-        def handler(request):
-            assert "/api/reports/classification-overrides" in str(request.url)
-            return httpx.Response(200, json=expected)
-
-        client = _make_client(handler)
-        result = client.report_classification_overrides()
-        assert result == expected
-
-    def test_report_issues_created(self):
-        def handler(request):
-            assert "/api/reports/issues-created" in str(request.url)
-            return httpx.Response(
-                200,
-                json={"total": 2, "github_total": 1, "jira_total": 1, "issues": []},
-            )
-
-        client = _make_client(handler)
-        result = client.report_issues_created()
-        assert result["total"] == 2
-        assert result["github_total"] == 1
-
-    def test_build_report_params_empty(self):
-        client = _make_client(lambda r: httpx.Response(200, json={}))
-        params = client._build_report_params()
-        assert params == {}
-
-    def test_build_report_params_with_values(self):
-        client = _make_client(lambda r: httpx.Response(200, json={}))
-        params = client._build_report_params(
-            team="a",
-            tier="1",
-            version="v1",
-            date_from="2025-01-01",
-            date_to="2025-12-31",
-        )
-        assert params == {
-            "team": "a",
-            "tier": "1",
-            "version": "v1",
-            "date_from": "2025-01-01",
-            "date_to": "2025-12-31",
-        }
-
-    def test_build_report_params_with_status_and_tags(self):
-        client = _make_client(lambda r: httpx.Response(200, json={}))
-        params = client._build_report_params(
-            status="completed",
-            tags=["nightly", "smoke"],
-        )
-        assert params == {
-            "status": "completed",
-            "tags": "nightly,smoke",
-        }
-
-    def test_build_report_params_with_exclude_tags(self):
-        client = _make_client(lambda r: httpx.Response(200, json={}))
-        params = client._build_report_params(
-            tags=["nightly"],
-            exclude_tags=["flaky", "wip"],
-        )
-        assert params == {
-            "tags": "nightly",
-            "exclude_tags": "flaky,wip",
-        }
-
-    def test_report_totals_with_status_and_tags(self):
-        def handler(request):
-            url = str(request.url)
-            assert "status=completed" in url
-            assert "tags=nightly" in url
-            return httpx.Response(
-                200,
-                json={
-                    "total_jobs": 1,
-                    "total_failures": 0,
-                    "total_reviewed": 0,
-                    "total_details": 1,
-                    "jobs": [],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.report_totals(status="completed", tags=["nightly"])
-        assert result["total_jobs"] == 1
-
-    def test_report_totals_with_review_status(self):
-        def handler(request):
-            url = str(request.url)
-            assert "review_status=reviewed" in url
-            return httpx.Response(
-                200,
-                json={
-                    "total_jobs": 2,
-                    "total_failures": 5,
-                    "total_reviewed": 3,
-                    "total_details": 2,
-                    "jobs": [],
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.report_totals(review_status="reviewed")
-        assert result["total_jobs"] == 2
-
-    def test_report_endpoints_send_and_omit_test_result(self):
-        seen: list[tuple[str, str | None]] = []
-
-        def handler(request):
-            seen.append((request.url.path, request.url.params.get("test_result")))
-            return httpx.Response(200, json={})
-
-        client = _make_client(handler)
-        client.report_totals(test_result="passed")
-        client.report_classification_overrides(test_result="has_failures")
-        client.report_issues_created(test_result="no_failures")
-        client.report_totals(test_result="all")
-        client.report_totals(test_result="")
-
-        assert seen == [
-            ("/api/reports/totals", "passed"),
-            ("/api/reports/classification-overrides", "has_failures"),
-            ("/api/reports/issues-created", "no_failures"),
-            ("/api/reports/totals", None),
-            ("/api/reports/totals", None),
-        ]
-
-    @pytest.mark.parametrize(
-        "review_status",
-        ["partially_reviewed", "has_unreviewed", "fully_reviewed"],
-    )
-    def test_report_endpoints_review_status_progress_passthrough(
-        self, review_status: str
-    ):
-        seen: list[tuple[str, str | None]] = []
-
-        def handler(request):
-            seen.append((request.url.path, request.url.params.get("review_status")))
-            return httpx.Response(200, json={})
-
-        client = _make_client(handler)
-        client.report_totals(review_status=review_status)
-        client.report_classification_overrides(review_status=review_status)
-        client.report_issues_created(review_status=review_status)
-
-        assert seen == [
-            ("/api/reports/totals", review_status),
-            ("/api/reports/classification-overrides", review_status),
-            ("/api/reports/issues-created", review_status),
-        ]
-
-
-class TestDefaultServerSettings:
-    def test_get_default_server_settings(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/default-server-settings"
-            return httpx.Response(
-                200,
-                json={
-                    "ai_provider": "gemini",
-                    "ai_model": "gemini-2.5-pro",
-                    "ai_call_timeout": 10,
-                    "tests_repo_url": "",
-                    "tests_repo_ref": "",
-                    "additional_repos": [],
-                    "peer_ai_configs": [],
-                    "peer_analysis_max_rounds": 3,
-                    "enable_jira": False,
-                    "jira_url": "",
-                    "jira_project_key": "",
-                    "get_job_artifacts": True,
-                    "jenkins_artifacts_max_size_mb": 500,
-                    "wait_for_completion": True,
-                    "poll_interval_minutes": 2,
-                    "max_wait_minutes": 0,
-                    "jenkins_url": "",
-                    "jenkins_ssl_verify": True,
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.get_default_server_settings()
-        assert result["ai_provider"] == "gemini"
-        assert result["ai_model"] == "gemini-2.5-pro"
-        assert result["enable_jira"] is False
-        assert result["peer_ai_configs"] == []
-
-
-class TestRootCozClientSaveUserTokens:
-    """Tests for save_user_tokens SA sentinel semantics."""
-
-    def test_sa_token_omitted_when_none(self):
-        """None (default) omits jira_sa_token — the stored value is preserved."""
-        captured = {}
-
-        def handler(request):
-            captured["json"] = json.loads(request.content)
-            return httpx.Response(200, json={"status": "ok"})
-
-        client = _make_client(handler)
-        client.save_user_tokens(jira_token="tok")
-        assert "jira_sa_token" not in captured["json"]
-        assert captured["json"]["jira_token"] == "tok"
-
-    def test_sa_token_cleared_with_empty_string(self):
-        """An explicit empty string clears the stored SA token."""
-        captured = {}
-
-        def handler(request):
-            captured["json"] = json.loads(request.content)
-            return httpx.Response(200, json={"status": "ok"})
-
-        client = _make_client(handler)
-        client.save_user_tokens(jira_sa_token="")
-        assert captured["json"] == {"jira_sa_token": ""}
-
-    def test_sa_token_sent_when_set(self):
-        captured = {}
-
-        def handler(request):
-            captured["json"] = json.loads(request.content)
-            return httpx.Response(200, json={"status": "ok"})
-
-        client = _make_client(handler)
-        client.save_user_tokens(jira_sa_token="ATST-tok")
-        assert captured["json"] == {"jira_sa_token": "ATST-tok"}
-
-
-class TestRootCozClientTestUserToken:
-    """Tests for test_user_token — the route takes no credential."""
-
-    def test_posts_to_the_user_scoped_route(self):
-        captured = {}
-
-        def handler(request):
-            captured["method"] = request.method
-            captured["path"] = request.url.path
-            captured["body"] = request.content
-            return httpx.Response(
-                200, json={"ok": True, "message": "GitHub connection successful"}
-            )
-
-        client = _make_client(handler)
-        result = client.test_user_token("github")
-        assert captured["method"] == "POST"
-        assert captured["path"] == "/api/user/tokens/test/github"
-        # Nothing is sent: the server tests the SAVED row only.
-        assert captured["body"] == b""
-        assert result["ok"] is True
-
-    def test_jira_integration_path(self):
-        def handler(request):
-            assert request.url.path == "/api/user/tokens/test/jira"
-            return httpx.Response(200, json={"ok": False, "message": "nope"})
-
-        assert _make_client(handler).test_user_token("jira")["ok"] is False
-
-
-class TestRootCozClientTranscripts:
-    """Tests for admin transcript client methods."""
-
-    def test_list_transcripts_no_filter(self):
-        def handler(request):
-            assert request.url.path == "/api/admin/transcripts"
-            assert "job_id" not in str(request.url)
-            return httpx.Response(
-                200,
-                json={
-                    "count": 0,
-                    "items": [],
-                    "recording_enabled": True,
-                },
-            )
-
-        client = _make_client(handler)
-        data = client.admin_list_transcripts()
-        assert data["count"] == 0
-
-    def test_list_transcripts_job_filter(self):
-        def handler(request):
-            assert request.url.params.get("job_id") == "job-1"
-            return httpx.Response(
-                200, json={"count": 1, "items": [{"session_id": "s"}]}
-            )
-
-        client = _make_client(handler)
-        data = client.admin_list_transcripts(job_id="job-1")
-        assert data["count"] == 1
-
-    def test_download_transcript_returns_raw_text(self):
-        payload = '{"turn":1}\n{"turn":2}\n'
-
-        def handler(request):
-            assert (
-                request.url.path
-                == "/api/admin/transcripts/00000000-0000-0000-0000-000000000001"
-            )
-            return httpx.Response(
-                200,
-                content=payload.encode(),
-                headers={"Content-Type": "application/x-ndjson"},
-            )
-
-        client = _make_client(handler)
-        content = client.admin_download_transcript(
-            "00000000-0000-0000-0000-000000000001"
-        )
-        assert content == payload
-
-    def test_download_transcript_error_detail(self):
-        def handler(request):
-            return httpx.Response(404, json={"detail": "Transcript not found"})
-
-        client = _make_client(handler)
-        with pytest.raises(RootCozError) as exc_info:
-            client.admin_download_transcript("00000000-0000-0000-0000-000000000002")
-        assert "Transcript not found" in str(exc_info.value)
-
-    def test_download_transcript_to_stdout_is_untouched(self, capsys):
-        """``-`` keeps streaming straight to stdout, no temp file involved."""
-        session = "00000000-0000-0000-0000-000000000007"
-        payload = '{"type": "turn"}\n'
-
-        def handler(request):
-            return httpx.Response(200, content=payload.encode())
-
-        written = _make_client(handler).admin_download_transcript_to_file(session, "-")
-        assert written == len(payload)
-        assert capsys.readouterr().out == payload
-
-    def test_download_transcript_to_file_streams(self, tmp_path):
-        """--output streams chunks to disk instead of buffering the download."""
-        session = "00000000-0000-0000-0000-000000000003"
-        payload = '{"type": "turn"}\n' * 500
-        seen_streaming = []
-
-        def handler(request):
+        def stream_handler(request: httpx.Request) -> httpx.Response:
             assert request.url.path == f"/api/admin/transcripts/{session}"
 
             def chunks():
-                for i in range(10):
-                    seen_streaming.append(i)
-                    yield payload.encode()
+                for i in range(5):
+                    seen_chunks.append(i)
+                    yield chunk.encode()
 
-            return httpx.Response(
-                200,
-                content=chunks(),
-                headers={"Content-Type": "application/x-ndjson"},
-            )
+            return httpx.Response(200, content=chunks())
 
-        client = _make_client(handler)
         target = tmp_path / "out.jsonl"
-        written = client.admin_download_transcript_to_file(session, str(target))
-        assert written == len(payload.encode()) * 10
-        assert target.read_text() == payload * 10
-
-    def test_download_transcript_to_file_error_detail(self, tmp_path):
-        def handler(request):
-            return httpx.Response(404, json={"detail": "Transcript not found"})
-
-        client = _make_client(handler)
-        with pytest.raises(RootCozError) as exc_info:
-            client.admin_download_transcript_to_file(
-                "00000000-0000-0000-0000-000000000004", str(tmp_path / "x.jsonl")
-            )
-        assert "Transcript not found" in str(exc_info.value)
-
-    def test_download_transcript_to_file_bad_path_is_clean_error(self, tmp_path):
-        """An unwritable output path raises RootCozError, not a traceback."""
-        session = "00000000-0000-0000-0000-000000000005"
-
-        def handler(request):
-            return httpx.Response(200, content=b'{"type": "turn"}\n')
-
-        client = _make_client(handler)
-        bad = tmp_path / "missing-dir" / "out.jsonl"
-        with pytest.raises(RootCozError) as exc_info:
-            client.admin_download_transcript_to_file(session, str(bad))
-        assert "Cannot write" in str(exc_info.value)
-
-    def test_get_latest_release(self):
-        response_data = {
-            "version": "4.7.0",
-            "name": "v4.7.0",
-            "body": "- **Feature** — description (#1)",
-            "published_at": "2026-10-17T00:00:00Z",
-            "html_url": "https://github.com/myk-org/rootcoz/releases/tag/v4.7.0",
-            "server_version": "4.6.0",
-            "update_available": True,
-            "releases": [
-                {
-                    "version": "4.6.1",
-                    "name": "v4.6.1",
-                    "body": "- **Fix** — something (#2)",
-                    "published_at": "2026-10-16T00:00:00Z",
-                    "html_url": "https://github.com/myk-org/rootcoz/releases/tag/v4.6.1",
-                }
-            ],
-        }
-
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/releases/latest"
-            return httpx.Response(200, json=response_data)
-
-        client = _make_client(handler)
-        result = client.get_latest_release()
-        assert result["version"] == "4.7.0"
-        assert result["server_version"] == "4.6.0"
-        assert result["update_available"] is True
-        # The new #341 releases array passes through without breaking the CLI
-        assert result["releases"][0]["version"] == "4.6.1"
-
-
-class TestRootCozClientFilterPresets:
-    """Tests for filter preset client methods (#179)."""
-
-    def test_list_filter_presets(self):
-        def handler(request):
-            assert request.method == "GET"
-            assert request.url.path == "/api/user/filter-presets"
-            assert request.url.params["page"] == "dashboard"
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "id": 1,
-                        "name": "Storage",
-                        "page": "dashboard",
-                        "scope": "user",
-                        "filters": {"team": ["storage"]},
-                        "created_at": "2026-01-01T00:00:00",
-                        "updated_at": "2026-01-01T00:00:00",
-                    }
-                ],
-            )
-
-        client = _make_client(handler)
-        result = client.list_filter_presets("dashboard")
-        assert result[0]["name"] == "Storage"
-
-    def test_create_filter_preset(self):
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/user/filter-presets"
-            body = json.loads(request.content)
-            assert body == {
-                "name": "My preset",
-                "page": "dashboard",
-                "scope": "server",
-                "filters": {"team": ["storage"]},
-            }
-            return httpx.Response(
-                201,
-                json={
-                    "id": 7,
-                    "name": "My preset",
-                    "page": "dashboard",
-                    "scope": "server",
-                    "filters": {"team": ["storage"]},
-                    "created_at": "2026-01-01T00:00:00",
-                    "updated_at": "2026-01-01T00:00:00",
-                },
-            )
-
-        client = _make_client(handler)
-        result = client.create_filter_preset(
-            "My preset", "dashboard", {"team": ["storage"]}, scope="server"
+        written = _make_client(stream_handler).admin_download_transcript_to_file(
+            session, str(target)
         )
-        assert result["id"] == 7
+        assert seen_chunks == [0, 1, 2, 3, 4]
+        assert written == len(chunk.encode()) * 5 and target.read_text() == chunk * 5
 
-    def test_update_filter_preset(self):
-        def handler(request):
-            assert request.method == "PUT"
-            assert request.url.path == "/api/user/filter-presets/7"
-            body = json.loads(request.content)
-            assert body == {"name": "Renamed"}
-            return httpx.Response(
-                200,
-                json={
-                    "id": 7,
-                    "name": "Renamed",
-                    "page": "dashboard",
-                    "scope": "user",
-                    "filters": {},
-                    "created_at": "2026-01-01T00:00:00",
-                    "updated_at": "2026-01-02T00:00:00",
-                },
+        stdout_client = _make_client(lambda _: httpx.Response(200, content=b"line\n"))
+        assert stdout_client.admin_download_transcript_to_file(session, "-") == 5
+        assert capsys.readouterr().out == "line\n"
+
+        with pytest.raises(RootCozError, match="Cannot write"):
+            stdout_client.admin_download_transcript_to_file(
+                session, str(tmp_path / "missing-dir" / "out.jsonl")
             )
+        not_found = _make_client(
+            lambda _: httpx.Response(404, json={"detail": "Transcript not found"})
+        )
+        with pytest.raises(RootCozError, match="Transcript not found"):
+            not_found.admin_download_transcript_to_file(session, str(tmp_path / "x"))
 
-        client = _make_client(handler)
-        result = client.update_filter_preset(7, name="Renamed")
-        assert result["name"] == "Renamed"
+    def test_stream_to_file_cleanup_on_drop_and_symlink_refusal(
+        self, tmp_path: Any, capsysbinary: pytest.CaptureFixture[bytes]
+    ) -> None:
+        binary = b"\x00\x89PNG\r\n\x1a\n\xff"
 
-    def test_update_filter_preset_omits_unset_fields(self):
-        def handler(request):
-            body = json.loads(request.content)
-            assert body == {"name": "Renamed"}
-            return httpx.Response(200, json={})
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.raw_path) == (
+                "GET",
+                b"/api/issue-attachments/att%2Fid",
+            )
+            return httpx.Response(200, content=binary)
 
-        client = _make_client(handler)
-        client.update_filter_preset(7, name="Renamed")
+        dest = tmp_path / "evidence.bin"
+        client = _make_client(ok_handler)
+        assert client.download_issue_attachment("att/id", str(dest)) == len(binary)
+        assert (
+            dest.read_bytes() == binary
+            and not (tmp_path / "evidence.bin.part").exists()
+        )
 
-    def test_delete_filter_preset_204(self):
-        def handler(request):
-            assert request.method == "DELETE"
-            assert request.url.path == "/api/user/filter-presets/7"
-            return httpx.Response(204)
+        assert client.download_issue_attachment("att/id", "-") == len(binary)
+        captured = capsysbinary.readouterr()
+        assert captured.out == binary and captured.err == b""
 
-        client = _make_client(handler)
-        assert client.delete_filter_preset(7) is None
+        existing = tmp_path / "keep.bin"
+        existing.write_bytes(b"original")
+
+        def drop_handler(_: httpx.Request) -> httpx.Response:
+            def broken_chunks():
+                yield b"partial"
+                raise httpx.ReadError("dropped")
+
+            return httpx.Response(200, content=broken_chunks())
+
+        with pytest.raises(RootCozError):
+            _make_client(drop_handler).download_issue_attachment("att-1", str(existing))
+        assert (
+            existing.read_bytes() == b"original"
+            and not (tmp_path / "keep.bin.part").exists()
+        )
+
+        audit_target = tmp_path / "audit-drop.csv"
+        with pytest.raises(RootCozError):
+            _make_client(drop_handler).admin_export_audit(output=str(audit_target))
+        assert (
+            not audit_target.exists()
+            and not (tmp_path / "audit-drop.csv.part").exists()
+        )
+
+        # Symlink destination and planted .part symlink are both refused safely.
+        sentinel = tmp_path / "sentinel.txt"
+        sentinel.write_bytes(b"keep-safe")
+        link_dest = tmp_path / "link-dest.bin"
+        link_dest.symlink_to(sentinel)
+        with pytest.raises(RootCozError, match="Cannot write"):
+            client.download_issue_attachment("att/id", str(link_dest))
+        assert sentinel.read_bytes() == b"keep-safe"
+
+        real_dest = tmp_path / "real-dest.bin"
+        planted_part = tmp_path / "real-dest.bin.part"
+        planted_part.symlink_to(sentinel)
+        with pytest.raises(RootCozError, match="Cannot write"):
+            client.download_issue_attachment("att/id", str(real_dest))
+        assert planted_part.is_symlink() and sentinel.read_bytes() == b"keep-safe"
+
+
+# ---------------------------------------------------------------------------
+# Issue attachments encoding, local validation, timeout & duplicate warning
+# ---------------------------------------------------------------------------
+
+_ATTACHMENT_METHODS = [
+    (
+        "create_github_issue",
+        ("job-1", "test_case", "Title", "Body"),
+        "/results/job-1/create-github-issue",
+        True,
+    ),
+    (
+        "create_jira_bug",
+        ("job-1", "test_case", "Title", "Body"),
+        "/results/job-1/create-jira-bug",
+        True,
+    ),
+    (
+        "propose_chat_issue",
+        ("github", "Title", "Body"),
+        "/api/chat-issue/propose",
+        False,
+    ),
+    (
+        "create_chat_issue",
+        ("github", "Title", "Body", "draft-1", "CODE12"),
+        "/api/chat-issue",
+        True,
+    ),
+    ("feedback_create", ("Title", "Body"), "/api/feedback/create", True),
+]
 
 
 class TestIssueAttachmentsClient:
-    """Tests for issue #505 CLI client attachment encoding, feedback, and downloads."""
-
     @pytest.mark.parametrize(
-        ("method", "args", "expected_path"),
-        [
-            (
-                "create_github_issue",
-                ("job-1", "test_case", "Title", "Body"),
-                "/results/job-1/create-github-issue",
-            ),
-            (
-                "create_jira_bug",
-                ("job-1", "test_case", "Title", "Body"),
-                "/results/job-1/create-jira-bug",
-            ),
-            (
-                "propose_chat_issue",
-                ("github", "Title", "Body"),
-                "/api/chat-issue/propose",
-            ),
-            (
-                "create_chat_issue",
-                ("github", "Title", "Body", "draft-1", "CODE12"),
-                "/api/chat-issue",
-            ),
-            (
-                "feedback_create",
-                ("Title", "Body"),
-                "/api/feedback/create",
-            ),
-        ],
+        ("method", "args", "path", "_creates"), _ATTACHMENT_METHODS
     )
     def test_attachment_payload_uses_basename_and_base64_in_order(
-        self, tmp_path, method, args, expected_path
-    ):
+        self,
+        tmp_path: Any,
+        method: str,
+        args: tuple[Any, ...],
+        path: str,
+        _creates: bool,
+    ) -> None:
         nested = tmp_path / "nested"
         nested.mkdir()
-        first = nested / "evidence.log"
+        first, second = nested / "evidence.log", nested / "shot.png"
         first.write_bytes(b"evidence")
-        second = nested / "shot.png"
         second.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == expected_path
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.path) == ("POST", path)
             payload = json.loads(request.content)
             assert _CREDENTIAL_KEYS.isdisjoint(payload)
             assert payload["attachments"] == [
                 {"filename": "evidence.log", "data_b64": "ZXZpZGVuY2U="},
                 {"filename": "shot.png", "data_b64": "iVBORw0KGgo="},
             ]
-            return httpx.Response(
-                201,
-                json={
-                    "url": "https://example.com/1",
-                    "issue_url": "https://example.com/1",
-                },
-            )
+            return httpx.Response(201, json={"url": "https://example.com/1"})
 
         getattr(_make_client(handler), method)(
             *args, attachments=[str(first), str(second)]
         )
 
     @pytest.mark.parametrize(
-        ("method", "args"),
-        [
-            ("create_github_issue", ("job-1", "test_case", "Title", "Body")),
-            ("create_jira_bug", ("job-1", "test_case", "Title", "Body")),
-            ("propose_chat_issue", ("github", "Title", "Body")),
-            ("create_chat_issue", ("github", "Title", "Body", "draft-1", "CODE12")),
-            ("feedback_create", ("Title", "Body")),
-        ],
+        ("method", "args", "_path", "_creates"), _ATTACHMENT_METHODS
     )
-    def test_no_attachments_omits_attachments_key(self, method, args):
-        def handler(request):
-            payload = json.loads(request.content)
-            assert "attachments" not in payload
+    def test_no_attachments_omits_attachments_key(
+        self, method: str, args: tuple[Any, ...], _path: str, _creates: bool
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert "attachments" not in json.loads(request.content)
             return httpx.Response(201, json={"url": "https://example.com/1"})
 
-        getattr(_make_client(handler), method)(*args)
-        getattr(_make_client(handler), method)(*args, attachments=[])
-
-    def test_feedback_create_direct_and_signed_preview_body_shape(self):
-        """feedback_create sends only FeedbackCreateRequest fields (no ai_used/token wire keys)."""
-        seen_payloads: list[dict[str, object]] = []
-
-        def handler(request):
-            assert request.method == "POST"
-            assert request.url.path == "/api/feedback/create"
-            payload = json.loads(request.content)
-            seen_payloads.append(payload)
-            return httpx.Response(
-                201,
-                json={
-                    "issue_url": "https://github.com/myk-org/rootcoz/issues/505",
-                    "issue_number": 505,
-                    "title": payload["title"],
-                },
-            )
-
         client = _make_client(handler)
-        client.feedback_create("Direct title", "Plain user feedback", labels=["bug"])
-        preview_body = "Formatted body\n<!--rootcoz-ai:signed-token-->"
-        client.feedback_create("Preview title", preview_body)
-
-        assert seen_payloads == [
-            {
-                "title": "Direct title",
-                "body": "Plain user feedback",
-                "labels": ["bug"],
-            },
-            {
-                "title": "Preview title",
-                "body": preview_body,
-                "labels": [],
-            },
-        ]
+        getattr(client, method)(*args)
+        getattr(client, method)(*args, attachments=[])
 
     @pytest.mark.parametrize(
         "kind", ["missing", "symlink", "directory", "empty", "too_large", "fifo"]
     )
     def test_local_file_errors_name_path_never_send_http_or_leak_bytes(
-        self, tmp_path, kind
-    ):
-        import os
-
-        secret_bytes = b"SUPER_SECRET_SENTINEL_BYTES_505"
+        self, tmp_path: Any, kind: str
+    ) -> None:
         path = tmp_path / "offending-evidence.log"
         if kind == "symlink":
             target = tmp_path / "secret-target.log"
-            target.write_bytes(secret_bytes)
+            target.write_bytes(b"SUPER_SECRET_SENTINEL_BYTES_505")
             path.symlink_to(target)
         elif kind == "directory":
             path.mkdir()
@@ -4369,19 +2106,14 @@ class TestIssueAttachmentsClient:
                 pytest.skip("mkfifo unavailable on this platform")
             os.mkfifo(path)
 
-        def handler(request):
-            pytest.fail("HTTP request must never be sent for invalid local attachment")
-
         with pytest.raises(RootCozError) as exc_info:
-            _make_client(handler).propose_chat_issue(
-                "github", "t", "b", attachments=[str(path)]
-            )
+            _make_client(
+                lambda _: pytest.fail("HTTP must not be sent")
+            ).propose_chat_issue("github", "t", "b", attachments=[str(path)])
         assert "offending-evidence.log" in str(exc_info.value)
         assert "SUPER_SECRET_SENTINEL_BYTES_505" not in str(exc_info.value)
 
-    def test_unreadable_file_names_path_and_sends_no_http(self, tmp_path):
-        import os
-
+    def test_unreadable_file_names_path_and_sends_no_http(self, tmp_path: Any) -> None:
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             pytest.skip("root bypasses 0000 mode check")
         path = tmp_path / "unreadable.log"
@@ -4390,12 +2122,14 @@ class TestIssueAttachmentsClient:
         try:
             with pytest.raises(RootCozError, match="unreadable.log"):
                 _make_client(
-                    lambda request: pytest.fail("HTTP must not be sent")
+                    lambda _: pytest.fail("HTTP must not be sent")
                 ).feedback_create("t", "b", attachments=[str(path)])
         finally:
             path.chmod(0o600)
 
-    def test_count_and_total_limits_name_exact_offending_path(self, tmp_path):
+    def test_count_and_total_limits_name_exact_offending_path(
+        self, tmp_path: Any
+    ) -> None:
         files = []
         for idx in range(4):
             item = tmp_path / f"item-{idx}.log"
@@ -4404,25 +2138,26 @@ class TestIssueAttachmentsClient:
 
         with pytest.raises(RootCozError) as count_exc:
             _make_client(
-                lambda request: pytest.fail("HTTP must not be sent")
+                lambda _: pytest.fail("HTTP must not be sent")
             ).create_github_issue("job-1", "test_a", "t", "b", attachments=files)
-        assert "item-3.log" in str(count_exc.value)
-        assert "maximum 3" in str(count_exc.value)
+        assert "item-3.log" in str(count_exc.value) and "maximum 3" in str(
+            count_exc.value
+        )
 
         chunk_5m = b"z" * (5 * 1024 * 1024)
-        f1 = tmp_path / "first-5m.log"
-        f2 = tmp_path / "second-5m.log"
-        f3 = tmp_path / "third-overflow.log"
+        f1, f2, f3 = (
+            tmp_path / "first-5m.log",
+            tmp_path / "second-5m.log",
+            tmp_path / "third-overflow.log",
+        )
         f1.write_bytes(chunk_5m)
         f2.write_bytes(chunk_5m)
         f3.write_bytes(b"!")
 
-        # Exact 10 MiB across two 5 MiB files succeeds locally.
         seen_lengths: list[int] = []
 
-        def ok_handler(request):
-            payload = json.loads(request.content)
-            seen_lengths.append(len(payload["attachments"]))
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            seen_lengths.append(len(json.loads(request.content)["attachments"]))
             return httpx.Response(201, json={"url": "https://example.com/1"})
 
         _make_client(ok_handler).create_jira_bug(
@@ -4430,28 +2165,24 @@ class TestIssueAttachmentsClient:
         )
         assert seen_lengths == [2]
 
-        # 10 MiB + 1 byte names the 3rd offending file and sends zero HTTP.
         with pytest.raises(RootCozError) as total_exc:
             _make_client(
-                lambda request: pytest.fail("HTTP must not be sent")
+                lambda _: pytest.fail("HTTP must not be sent")
             ).create_jira_bug(
-                "job-1",
-                "test_a",
-                "t",
-                "b",
-                attachments=[str(f1), str(f2), str(f3)],
+                "job-1", "test_a", "t", "b", attachments=[str(f1), str(f2), str(f3)]
             )
-        assert "third-overflow.log" in str(total_exc.value)
-        assert "10 MiB" in str(total_exc.value)
+        assert "third-overflow.log" in str(total_exc.value) and "10 MiB" in str(
+            total_exc.value
+        )
 
     def test_create_chat_issue_rereads_file_bytes_and_never_auto_reproposes(
-        self, tmp_path
-    ):
+        self, tmp_path: Any
+    ) -> None:
         path = tmp_path / "trace.log"
         path.write_bytes(b"v1")
         requests_seen: list[tuple[str, str]] = []
 
-        def handler(request):
+        def handler(request: httpx.Request) -> httpx.Response:
             payload = json.loads(request.content)
             requests_seen.append(
                 (request.url.path, payload["attachments"][0]["data_b64"])
@@ -4459,18 +2190,10 @@ class TestIssueAttachmentsClient:
             if request.url.path == "/api/chat-issue/propose":
                 return httpx.Response(
                     201,
-                    json={
-                        "confirmation_id": "cid-1",
-                        "confirmation_code": "ABCDEF",
-                        "title": "t",
-                        "body": "b",
-                    },
+                    json={"confirmation_id": "cid-1", "confirmation_code": "ABCDEF"},
                 )
             return httpx.Response(
-                400,
-                json={
-                    "detail": "No issue was filed: attachments do not match the approved draft."
-                },
+                400, json={"detail": "attachments do not match draft."}
             )
 
         client = _make_client(handler)
@@ -4486,142 +2209,67 @@ class TestIssueAttachmentsClient:
             ("/api/chat-issue", "djItbW9kaWZpZWQ="),
         ]
 
-    def test_attachment_encoding_escapes_terminal_controls_and_never_logs_names_or_bytes(
-        self, tmp_path, caplog
-    ):
-        import logging
-
+    def test_attachment_encoding_escapes_terminal_controls_and_never_logs_secrets(
+        self, tmp_path: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
         valid = tmp_path / "sensitive-name.log"
         valid.write_bytes(b"SECRET_PAYLOAD_VALUE")
         with caplog.at_level(logging.DEBUG, logger="rootcoz.cli.client"):
             _make_client(
-                lambda request: httpx.Response(
-                    201, json={"url": "https://example.com/1"}
-                )
+                lambda _: httpx.Response(201, json={"url": "https://example.com/1"})
             ).feedback_create("t", "b", attachments=[str(valid)])
 
-        log_text = "\n".join(record.getMessage() for record in caplog.records)
+        log_text = "\n".join(r.getMessage() for r in caplog.records)
         assert "Encoded 1 issue attachment(s)" in log_text
-        assert "sensitive-name.log" not in log_text
-        assert "SECRET_PAYLOAD_VALUE" not in log_text
-        assert "U0VDUkVUX1BBWUxPQURfVkFMVUU=" not in log_text
+        for forbidden in (
+            "sensitive-name.log",
+            "SECRET_PAYLOAD_VALUE",
+            "U0VDUkVUX1BBWUxPQURfVkFMVUU=",
+        ):
+            assert forbidden not in log_text
 
         evil_path = str(tmp_path / "bad\x1b]52;c;evil\x07name.log")
         with pytest.raises(RootCozError) as exc_info:
             _make_client(
-                lambda request: pytest.fail("HTTP must not be sent")
+                lambda _: pytest.fail("HTTP must not be sent")
             ).feedback_create("t", "b", attachments=[evil_path])
-        assert "\x1b" not in exc_info.value.detail
-        assert "\\x1b" in exc_info.value.detail
+        assert "\x1b" not in exc_info.value.detail and "\\x1b" in exc_info.value.detail
 
-    def test_download_issue_attachment_file_stdout_and_atomic_part_cleanup(
-        self, tmp_path, capsysbinary
-    ):
-        binary = b"\x00\x89PNG\r\n\x1a\n\xff"
-
-        def ok_handler(request):
-            assert request.method == "GET"
-            assert request.url.raw_path == b"/api/issue-attachments/att%2Fid"
-            return httpx.Response(200, content=binary)
-
-        dest = tmp_path / "evidence.bin"
-        client = _make_client(ok_handler)
-        assert client.download_issue_attachment("att/id", str(dest)) == len(binary)
-        assert dest.read_bytes() == binary
-        assert not (tmp_path / "evidence.bin.part").exists()
-
-        # '-' streams raw binary straight to stdout buffer with zero noise.
-        assert client.download_issue_attachment("att/id", "-") == len(binary)
-        captured = capsysbinary.readouterr()
-        assert captured.out == binary
-        assert captured.err == b""
-
-        # Interrupted stream leaves destination untouched and removes .part.
-        existing = tmp_path / "keep.bin"
-        existing.write_bytes(b"original")
-
-        def drop_handler(request):
-            def broken_chunks():
-                yield b"partial"
-                raise httpx.ReadError("dropped")
-
-            return httpx.Response(200, content=broken_chunks())
-
-        with pytest.raises(RootCozError):
-            _make_client(drop_handler).download_issue_attachment("att-1", str(existing))
-        assert existing.read_bytes() == b"original"
-        assert not (tmp_path / "keep.bin.part").exists()
-
-        # Symlink destination and planted .part symlink are refused safely.
-        sentinel = tmp_path / "sentinel.txt"
-        sentinel.write_bytes(b"keep-safe")
-        link_dest = tmp_path / "link-dest.bin"
-        link_dest.symlink_to(sentinel)
-        with pytest.raises(RootCozError, match="Cannot write"):
-            client.download_issue_attachment("att/id", str(link_dest))
-        assert sentinel.read_bytes() == b"keep-safe"
-
-        real_dest = tmp_path / "real-dest.bin"
-        planted_part = tmp_path / "real-dest.bin.part"
-        planted_part.symlink_to(sentinel)
-        with pytest.raises(RootCozError, match="Cannot write"):
-            client.download_issue_attachment("att/id", str(real_dest))
-        assert planted_part.is_symlink()
-        assert sentinel.read_bytes() == b"keep-safe"
-
-    def test_delete_issue_attachment_and_empty_id_validation(self):
+    def test_delete_and_download_issue_attachment_reject_empty_id(self) -> None:
         seen: list[tuple[str, bytes]] = []
 
-        def del_handler(request):
+        def del_handler(request: httpx.Request) -> httpx.Response:
             seen.append((request.method, request.url.raw_path))
-            return httpx.Response(
-                200,
-                json={
-                    "status": "deleted",
-                    "attachment_id": "att/id",
-                    "freed_bytes": 4096,
-                },
-            )
+            return httpx.Response(200, json={"status": "deleted", "freed_bytes": 4096})
 
         client = _make_client(del_handler)
-        resp = client.delete_issue_attachment("  att/id  ")
-        assert resp == {
-            "status": "deleted",
-            "attachment_id": "att/id",
-            "freed_bytes": 4096,
-        }
+        assert client.delete_issue_attachment("  att/id  ")["freed_bytes"] == 4096
         assert seen == [("DELETE", b"/api/issue-attachments/att%2Fid")]
 
         with pytest.raises(RootCozError, match="must not be empty"):
             client.delete_issue_attachment("   ")
+        with pytest.raises(RootCozError, match="must not be empty"):
+            client.download_issue_attachment("   ", "-")
         assert len(seen) == 1
 
     @pytest.mark.parametrize(
-        ("method", "args"),
-        [
-            ("create_github_issue", ("job-1", "test_case", "Title", "Body")),
-            ("create_jira_bug", ("job-1", "test_case", "Title", "Body")),
-            ("propose_chat_issue", ("jira", "Title", "Body")),
-            ("create_chat_issue", ("jira", "Title", "Body", "draft-1", "CODE12")),
-            ("feedback_create", ("Title", "Body")),
-        ],
+        ("method", "args", "_path", "_creates"), _ATTACHMENT_METHODS
     )
-    def test_attachment_calls_enforce_150s_minimum_timeout_and_preserve_larger_timeout(
-        self, tmp_path, method, args
-    ):
+    def test_attachment_calls_enforce_150s_min_timeout_and_preserve_larger(
+        self,
+        tmp_path: Any,
+        method: str,
+        args: tuple[Any, ...],
+        _path: str,
+        _creates: bool,
+    ) -> None:
         att_file = tmp_path / "evidence.log"
         att_file.write_bytes(b"timeout-check\n")
         seen_timeouts: list[dict[str, float | None]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen_timeouts.append(dict(request.extensions.get("timeout") or {}))
-            return httpx.Response(
-                201,
-                json={
-                    "url": "https://example.com/1",
-                    "issue_url": "https://example.com/1",
-                },
-            )
+            return httpx.Response(201, json={"url": "https://example.com/1"})
 
         def _client_with_timeout(timeout_s: float) -> RootCozClient:
             client = RootCozClient(BASE_URL, timeout=timeout_s)
@@ -4633,27 +2281,14 @@ class TestIssueAttachmentsClient:
             )
             return client
 
-        # 1) Default 30s client: text-only stays 30s, attachments bump to 150s.
         default_client = _client_with_timeout(30.0)
         getattr(default_client, method)(*args)
         getattr(default_client, method)(*args, attachments=[])
         getattr(default_client, method)(*args, attachments=[str(att_file)])
+        getattr(_client_with_timeout(15.0), method)(*args, attachments=[str(att_file)])
+        getattr(_client_with_timeout(180.0), method)(*args, attachments=[str(att_file)])
 
-        # 2) Smaller custom timeout (15s): attachments still enforce >= 150s.
-        short_client = _client_with_timeout(15.0)
-        getattr(short_client, method)(*args, attachments=[str(att_file)])
-
-        # 3) Larger custom timeout (180s): preserved when attachments are passed.
-        long_client = _client_with_timeout(180.0)
-        getattr(long_client, method)(*args, attachments=[str(att_file)])
-
-        assert [t["read"] for t in seen_timeouts] == [
-            30.0,
-            30.0,
-            150.0,
-            150.0,
-            180.0,
-        ]
+        assert [t["read"] for t in seen_timeouts] == [30.0, 30.0, 150.0, 150.0, 180.0]
         assert all(
             seen_timeouts[idx][phase] == expected
             for idx, expected in ((2, 150.0), (3, 150.0), (4, 180.0))
@@ -4661,236 +2296,32 @@ class TestIssueAttachmentsClient:
         )
 
     @pytest.mark.parametrize(
-        ("method", "args", "creates_issue"),
-        [
-            ("create_github_issue", ("job-1", "test_case", "Title", "Body"), True),
-            ("create_jira_bug", ("job-1", "test_case", "Title", "Body"), True),
-            (
-                "create_chat_issue",
-                ("jira", "Title", "Body", "draft-1", "CODE12"),
-                True,
-            ),
-            ("feedback_create", ("Title", "Body"), True),
-            ("propose_chat_issue", ("jira", "Title", "Body"), False),
-        ],
+        ("method", "args", "_path", "creates_issue"), _ATTACHMENT_METHODS
     )
     def test_attachment_timeout_warns_duplicate_for_creates_only(
-        self, tmp_path, method, args, creates_issue
-    ):
+        self,
+        tmp_path: Any,
+        method: str,
+        args: tuple[Any, ...],
+        _path: str,
+        creates_issue: bool,
+    ) -> None:
         att_file = tmp_path / "evidence.log"
         att_file.write_bytes(b"timeout-duplicate-check\n")
 
         def raise_timeout(request: httpx.Request) -> httpx.Response:
             raise httpx.ReadTimeout("Read timed out", request=request)
 
-        client = _make_client(raise_timeout)
         with pytest.raises(RootCozError) as exc_info:
-            getattr(client, method)(*args, attachments=[str(att_file)])
+            getattr(_make_client(raise_timeout), method)(
+                *args, attachments=[str(att_file)]
+            )
 
-        err = exc_info.value
-        assert err.status_code == 0
-        detail_lower = err.detail.lower()
-        assert "timed out" in detail_lower
+        detail_lower = exc_info.value.detail.lower()
+        assert exc_info.value.status_code == 0 and "timed out" in detail_lower
         if creates_issue:
             assert "may already have been filed" in detail_lower
             assert "check the tracker before retrying" in detail_lower
             assert "duplicate" in detail_lower
         else:
-            assert "filed" not in detail_lower
-            assert "duplicate" not in detail_lower
-
-
-class TestRootCozClientTagFacets:
-    def test_get_filter_facets(self):
-        seen = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen["method"] = request.method
-            seen["path"] = request.url.path
-            return httpx.Response(
-                200,
-                json={
-                    "facets": [
-                        {
-                            "id": "platform",
-                            "name": "Platform",
-                            "options": [
-                                {
-                                    "label": "AWS",
-                                    "tags": ["aws"],
-                                    "count": 4,
-                                    "missing_tags": [],
-                                }
-                            ],
-                        }
-                    ]
-                },
-            )
-
-        client = _make_client(handler)
-        data = client.get_filter_facets()
-        assert seen == {"method": "GET", "path": "/api/filters/facets"}
-        assert data["facets"][0]["id"] == "platform"
-
-    def test_admin_set_and_reset_tag_facets(self):
-        calls: list[tuple[str, str, bytes]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            calls.append((request.method, request.url.path, request.content))
-            return httpx.Response(200, json={"updated": ["tag_facets"]})
-
-        client = _make_client(handler)
-        facets = [
-            {
-                "id": "platform",
-                "name": "Platform",
-                "options": [{"label": "AWS", "tags": ["aws"]}],
-            }
-        ]
-        client.admin_set_tag_facets(facets)
-        client.admin_reset_tag_facets()
-        assert calls[0][0] == "PUT"
-        assert calls[0][1] == "/api/admin/settings"
-        sent = json.loads(calls[0][2])
-        assert json.loads(sent["settings"]["tag_facets"]) == facets
-        assert calls[1][0] == "DELETE"
-        assert calls[1][1] == "/api/admin/settings/tag_facets"
-
-    def test_file_and_raw_forward_build_number_and_build_url(self):
-        captured: list[dict] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.append(
-                {"path": request.url.path, "body": json.loads(request.content)}
-            )
-            return httpx.Response(202, json={"job_id": "j-1", "status": "queued"})
-
-        client = _make_client(handler)
-        client.submit_file(
-            "<testsuite/>",
-            name="suite-8.3.3-ga",
-            job_name="suite",
-            build_number=310,
-            build_url="https://ci.example.com/job/suite/310/",
-            tags=["REPOSITORY=ga"],
-            team="platform",
-            tier="tier1",
-            version="8.3.3",
-        )
-        client.analyze(
-            job_name="raw-suite",
-            build_number=42,
-            name="raw-suite-8.3.3",
-            build_url="https://ci.example.com/job/raw-suite/42/",
-            type="raw",
-            failures=[{"test_name": "t1", "error_message": "boom"}],
-        )
-
-        assert captured[0]["path"] == "/submit"
-        assert captured[0]["body"]["type"] == "file"
-        assert captured[0]["body"]["name"] == "suite-8.3.3-ga"
-        assert captured[0]["body"]["job_name"] == "suite"
-        assert captured[0]["body"]["build_number"] == 310
-        assert (
-            captured[0]["body"]["build_url"] == "https://ci.example.com/job/suite/310/"
-        )
-        assert captured[0]["body"]["tags"] == ["REPOSITORY=ga"]
-
-        assert captured[1]["path"] == "/analyze"
-        assert captured[1]["body"]["type"] == "raw"
-        assert captured[1]["body"]["name"] == "raw-suite-8.3.3"
-        assert captured[1]["body"]["job_name"] == "raw-suite"
-        assert captured[1]["body"]["build_number"] == 42
-        assert (
-            captured[1]["body"]["build_url"]
-            == "https://ci.example.com/job/raw-suite/42/"
-        )
-
-        with pytest.raises(ValueError, match="build_number must be positive"):
-            client.analyze_file("<testsuite/>", build_number=0)
-        with pytest.raises(ValueError, match="build_number must be positive"):
-            client.analyze_file("<testsuite/>", build_number=True)
-        with pytest.raises(ValueError, match="build_number must be positive"):
-            client.analyze(
-                type="raw",
-                build_number=0,
-                failures=[{"test_name": "t1", "error_message": "boom"}],
-            )
-        with pytest.raises(ValueError, match="build_number must be positive"):
-            client.analyze(
-                type="raw",
-                build_number=False,
-                failures=[{"test_name": "t1", "error_message": "boom"}],
-            )
-        with pytest.raises(ValueError, match="build_number must be positive"):
-            client.analyze(
-                type="raw",
-                build_number=-5,
-                failures=[{"test_name": "t1", "error_message": "boom"}],
-            )
-        with pytest.raises(ValueError, match="build_number must be at most"):
-            client.analyze_file("<testsuite/>", build_number=2**53)
-
-
-class TestRootCozClientSupportChat:
-    def test_support_chat_client_endpoints(self):
-        calls: list[tuple[str, str, dict[str, str], bytes]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            calls.append(
-                (
-                    request.method,
-                    request.url.path,
-                    dict(request.headers),
-                    request.content,
-                )
-            )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/admin/support-chat"
-            ):
-                return httpx.Response(
-                    200,
-                    json={
-                        "messages": [],
-                        "proposals": [],
-                        "active_session_version": "ver-1",
-                        "processing": False,
-                        "config": {"enabled": True, "configured": True},
-                    },
-                )
-            if (
-                request.method == "POST"
-                and request.url.path == "/api/admin/support-chat"
-            ):
-                return httpx.Response(
-                    202,
-                    json={"user_message": {"id": 1}, "assistant_message_id": 2},
-                )
-            return httpx.Response(200, json={"ok": True})
-
-        client = _make_client(handler)
-        client.get_support_chat_config()
-        client.init_support_chat()
-        client.get_support_chat_history(limit=50, offset=10)
-        client.send_support_chat_message("hello")
-        client.abort_support_chat()
-        client.clear_support_chat()
-        client.list_support_chat_proposals(session_version="ver-1")
-        client.apply_support_chat_proposal("prop-1")
-        client.cancel_support_chat_proposal("prop-1")
-
-        methods_paths = [(m, p) for m, p, _, _ in calls]
-        assert methods_paths == [
-            ("GET", "/api/admin/support-chat/config"),
-            ("POST", "/api/admin/support-chat/init"),
-            ("GET", "/api/admin/support-chat"),
-            ("POST", "/api/admin/support-chat"),
-            ("POST", "/api/admin/support-chat/abort"),
-            ("GET", "/api/admin/support-chat"),
-            ("DELETE", "/api/admin/support-chat"),
-            ("GET", "/api/admin/support-chat/proposals"),
-            ("POST", "/api/admin/support-chat/proposals/prop-1/apply"),
-            ("POST", "/api/admin/support-chat/proposals/prop-1/cancel"),
-        ]
-        assert calls[6][2].get("if-match") == "ver-1"
+            assert "filed" not in detail_lower and "duplicate" not in detail_lower
