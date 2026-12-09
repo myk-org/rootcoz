@@ -11,163 +11,112 @@ import {
 } from '../utils'
 
 describe('ciSourceLabel', () => {
-  it('returns "Prow" for prow analysis_type', () => {
-    expect(ciSourceLabel({ analysis_type: 'prow' })).toBe('Prow')
-  })
-
-  it('returns "Jenkins" for jenkins analysis_type', () => {
-    expect(ciSourceLabel({ analysis_type: 'jenkins' })).toBe('Jenkins')
-  })
-
-  it('returns "CI Build" for file analysis_type', () => {
-    expect(ciSourceLabel({ analysis_type: 'file' })).toBe('CI Build')
-  })
-
-  it('returns "CI Build" for raw analysis_type', () => {
-    expect(ciSourceLabel({ analysis_type: 'raw' })).toBe('CI Build')
-  })
-
-  it('defaults to "Jenkins" for missing analysis_type', () => {
-    expect(ciSourceLabel({ ai_provider: 'claude' })).toBe('Jenkins')
-  })
-
-  it('defaults to "Jenkins" for undefined request_params', () => {
-    expect(ciSourceLabel(undefined)).toBe('Jenkins')
-  })
-
-  it('defaults to "Jenkins" for empty request_params', () => {
-    expect(ciSourceLabel({})).toBe('Jenkins')
-  })
-
-  it('defaults to "Jenkins" for unknown analysis_type', () => {
-    expect(ciSourceLabel({ analysis_type: 'unknown_ci' })).toBe('Jenkins')
+  it.each([
+    [{ analysis_type: 'prow' }, 'Prow'],
+    [{ analysis_type: 'jenkins' }, 'Jenkins'],
+    [{ analysis_type: 'file' }, 'CI Build'],
+    [{ analysis_type: 'raw' }, 'CI Build'],
+    [{ ai_provider: 'claude' }, 'Jenkins'],
+    [undefined, 'Jenkins'],
+    [{}, 'Jenkins'],
+    [{ analysis_type: 'unknown_ci' }, 'Jenkins'],
+  ])('ciSourceLabel(%j) -> %s', (requestParams, expected) => {
+    expect(ciSourceLabel(requestParams)).toBe(expected)
   })
 })
 
 describe('sanitizeHttpHref', () => {
-  it('strips userinfo from http(s) URLs', () => {
-    expect(sanitizeHttpHref('https://token@github.com/org/repo')).toBe(
-      'https://github.com/org/repo',
-    )
-    expect(sanitizeHttpHref('https://user:pass@host.example/path')).toBe( // pragma: allowlist secret
-      'https://host.example/path',
-    )
-  })
-
-  it('rejects non-http schemes and invalid values', () => {
-    expect(sanitizeHttpHref('javascript:alert(1)')).toBeNull()
-    expect(sanitizeHttpHref('github.com/org/repo')).toBeNull()
-    expect(sanitizeHttpHref('')).toBeNull()
+  it.each([
+    ['https://token@github.com/org/repo', 'https://github.com/org/repo'],
+    ['https://user:pass@host.example/path', 'https://host.example/path'], // pragma: allowlist secret
+    ['javascript:alert(1)', null],
+    // No scheme is not a navigable http(s) href
+    ['github.com/org/repo', null],
+    ['', null],
+  ])('sanitizeHttpHref(%j) -> %s', (href, expected) => {
+    expect(sanitizeHttpHref(href)).toBe(expected)
   })
 })
 
 describe('resolveBuildUrl', () => {
-  it('prefers build_url over jenkins_url', () => {
-    expect(resolveBuildUrl({ build_url: 'https://prow.example/build', jenkins_url: 'https://jenkins.example/job/1' }))
-      .toBe('https://prow.example/build')
-  })
-
-  it('falls back to jenkins_url', () => {
-    expect(resolveBuildUrl({ jenkins_url: 'https://jenkins.example/job/1' }))
-      .toBe('https://jenkins.example/job/1')
-  })
-
-  it('returns null when neither field is set', () => {
-    expect(resolveBuildUrl({})).toBeNull()
-    expect(resolveBuildUrl(null)).toBeNull()
-  })
-
-  it('falls back to jenkins_url when build_url is invalid', () => {
-    expect(resolveBuildUrl({
-      build_url: 'javascript:alert(1)',
-      jenkins_url: 'https://jenkins.example/job/1',
-    })).toBe('https://jenkins.example/job/1')
-  })
-
-  it('strips credentials and rejects unsafe schemes', () => {
-    expect(resolveBuildUrl({ build_url: 'https://user:pass@prow.example.com/job' })) // pragma: allowlist secret
-      .toBe('https://prow.example.com/job')
-    expect(resolveBuildUrl({ build_url: 'javascript:alert(1)' })).toBeNull()
+  it.each([
+    [{ build_url: 'https://prow.example/build', jenkins_url: 'https://jenkins.example/job/1' }, 'https://prow.example/build'],
+    [{ jenkins_url: 'https://jenkins.example/job/1' }, 'https://jenkins.example/job/1'],
+    [{}, null],
+    [null, null],
+    [{ build_url: 'javascript:alert(1)', jenkins_url: 'https://jenkins.example/job/1' }, 'https://jenkins.example/job/1'],
+    [{ build_url: 'https://user:pass@prow.example.com/job' }, 'https://prow.example.com/job'], // pragma: allowlist secret
+    [{ build_url: 'javascript:alert(1)' }, null],
+  ])('resolveBuildUrl(%j) -> %s', (job, expected) => {
+    expect(resolveBuildUrl(job)).toBe(expected)
   })
 })
 
 describe('resolveBuildDisplayId', () => {
-  it('prefers request_params.build_id for Prow', () => {
-    expect(resolveBuildDisplayId({
-      build_number: 42,
-      request_params: { build_id: '2072664659076321280' },
-    })).toBe('2072664659076321280')
-  })
-
-  it('falls back to build_id then build_number', () => {
-    expect(resolveBuildDisplayId({ build_id: '999' })).toBe('999')
-    expect(resolveBuildDisplayId({ build_number: 42 })).toBe('42')
-  })
-
-  it('returns null for missing build info', () => {
-    expect(resolveBuildDisplayId({})).toBeNull()
-    expect(resolveBuildDisplayId({ build_number: 0 })).toBeNull()
+  it.each([
+    [{ build_number: 42, request_params: { build_id: '2072664659076321280' } }, '2072664659076321280'],
+    [{ build_id: '999' }, '999'],
+    [{ build_number: 42 }, '42'],
+    [{}, null],
+    // Zero is not a build
+    [{ build_number: 0 }, null],
+  ])('resolveBuildDisplayId(%j) -> %s', (job, expected) => {
+    expect(resolveBuildDisplayId(job)).toBe(expected)
   })
 })
 
 describe('resolveJobDisplayName', () => {
-  it('prefers display_name over job_name and job_id', () => {
-    expect(resolveJobDisplayName({
-      display_name: 'suite-8.3.3-ga-direct',
-      job_name: 'suite',
-      job_id: 'job-1',
-    })).toBe('suite-8.3.3-ga-direct')
-  })
-
-  it('falls back to job_name, then job_id, then explicit fallback', () => {
-    expect(resolveJobDisplayName({ job_name: 'suite', job_id: 'job-1' })).toBe('suite')
-    expect(resolveJobDisplayName({ job_id: 'job-1' })).toBe('job-1')
-    expect(resolveJobDisplayName({}, 'fallback')).toBe('fallback')
-    expect(resolveJobDisplayName(null, 'fallback')).toBe('fallback')
+  it.each([
+    [{ display_name: 'suite-8.3.3-ga-direct', job_name: 'suite', job_id: 'job-1' }, undefined, 'suite-8.3.3-ga-direct'],
+    [{ job_name: 'suite', job_id: 'job-1' }, undefined, 'suite'],
+    [{ job_id: 'job-1' }, undefined, 'job-1'],
+    [{}, 'fallback', 'fallback'],
+    [null, 'fallback', 'fallback'],
+  ])('resolveJobDisplayName(%j, %j) -> %s', (job, fallback, expected) => {
+    expect(resolveJobDisplayName(job, fallback)).toBe(expected)
   })
 })
 
 describe('parseApiTimestamp', () => {
   const EXPECTED_UTC_MS = Date.UTC(2026, 10, 20, 14, 27, 56)
 
-  it('parses naive SQLite UTC strings as UTC rather than local time', () => {
-    expect(parseApiTimestamp('2026-11-20 14:27:56').getTime()).toBe(EXPECTED_UTC_MS)
-    expect(parseApiTimestamp(' 2026-11-20 14:27:56 ').getTime()).toBe(EXPECTED_UTC_MS)
-    expect(parseApiTimestamp('2026-11-20T14:27:56').getTime()).toBe(EXPECTED_UTC_MS)
-  })
-
-  it('does not shift timestamps that already carry Z or an explicit offset', () => {
-    expect(parseApiTimestamp('2026-11-20T14:27:56Z').getTime()).toBe(EXPECTED_UTC_MS)
-    expect(parseApiTimestamp('2026-11-20T14:27:56z').getTime()).toBe(EXPECTED_UTC_MS)
-    expect(parseApiTimestamp('2026-11-20T16:27:56+02:00').getTime()).toBe(EXPECTED_UTC_MS)
-    expect(parseApiTimestamp('2026-11-20T09:27:56-05:00').getTime()).toBe(EXPECTED_UTC_MS)
-    expect(parseApiTimestamp('2026-11-20 16:27:56+0200').getTime()).toBe(EXPECTED_UTC_MS)
-  })
-
-  it('returns an invalid Date for empty, whitespace-only, or non-string inputs', () => {
-    expect(Number.isNaN(parseApiTimestamp('').getTime())).toBe(true)
-    expect(Number.isNaN(parseApiTimestamp('   ').getTime())).toBe(true)
-    expect(Number.isNaN(parseApiTimestamp(null as unknown as string).getTime())).toBe(true)
+  it.each([
+    // Naive SQLite UTC strings are read as UTC, never local
+    ['2026-11-20 14:27:56', EXPECTED_UTC_MS],
+    [' 2026-11-20 14:27:56 ', EXPECTED_UTC_MS],
+    ['2026-11-20T14:27:56', EXPECTED_UTC_MS],
+    // No double-shift when Z or an explicit offset is present
+    ['2026-11-20T14:27:56Z', EXPECTED_UTC_MS],
+    ['2026-11-20T14:27:56z', EXPECTED_UTC_MS],
+    ['2026-11-20T16:27:56+02:00', EXPECTED_UTC_MS],
+    ['2026-11-20T09:27:56-05:00', EXPECTED_UTC_MS],
+    ['2026-11-20 16:27:56+0200', EXPECTED_UTC_MS],
+    [null, NaN],
+    ['', NaN],
+    ['   ', NaN],
+  ])('parseApiTimestamp(%j)', (raw, expected) => {
+    const parsed = parseApiTimestamp(raw as string)
+    if (Number.isNaN(expected)) {
+      expect(Number.isNaN(parsed.getTime())).toBe(true)
+    } else {
+      expect(parsed.getTime()).toBe(expected)
+    }
   })
 })
 
 describe('formatTimestamp', () => {
   const EXPECTED_LOCAL = new Date(Date.UTC(2026, 10, 20, 14, 27, 56)).toLocaleString()
 
-  it('formats naive SQLite UTC strings in local time', () => {
-    expect(formatTimestamp('2026-11-20 14:27:56')).toBe(EXPECTED_LOCAL)
-  })
-
-  it('does not double-shift timestamps with Z or explicit offsets', () => {
-    expect(formatTimestamp('2026-11-20T14:27:56Z')).toBe(EXPECTED_LOCAL)
-    expect(formatTimestamp('2026-11-20T16:27:56+02:00')).toBe(EXPECTED_LOCAL)
-    expect(formatTimestamp('2026-11-20T09:27:56-05:00')).toBe(EXPECTED_LOCAL)
-  })
-
-  it('returns the fallback dash for empty or invalid timestamps', () => {
-    expect(formatTimestamp(null)).toBe(INVALID_DATE_FALLBACK)
-    expect(formatTimestamp(undefined)).toBe(INVALID_DATE_FALLBACK)
-    expect(formatTimestamp('')).toBe(INVALID_DATE_FALLBACK)
-    expect(formatTimestamp('not-a-date')).toBe(INVALID_DATE_FALLBACK)
+  it.each([
+    ['2026-11-20 14:27:56', EXPECTED_LOCAL],
+    ['2026-11-20T14:27:56Z', EXPECTED_LOCAL],
+    ['2026-11-20T16:27:56+02:00', EXPECTED_LOCAL],
+    ['2026-11-20T09:27:56-05:00', EXPECTED_LOCAL],
+    [null, INVALID_DATE_FALLBACK],
+    [undefined, INVALID_DATE_FALLBACK],
+    ['', INVALID_DATE_FALLBACK],
+    ['not-a-date', INVALID_DATE_FALLBACK],
+  ])('formatTimestamp(%j) -> %j', (raw, expected) => {
+    expect(formatTimestamp(raw as string | null | undefined)).toBe(expected)
   })
 })

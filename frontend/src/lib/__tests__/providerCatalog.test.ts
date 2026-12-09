@@ -4,9 +4,11 @@ import {
   buildProviderOptions,
   fetchModelsForProvider,
   isAnalysisAiAvailable,
+  isModelReasoningSupported,
   resetProviderCatalogCache,
   usableModels,
   useCatalogProviderLabels,
+  useEnabledProviders,
   useProviderCatalog,
   useProviderModels,
   visibleModels,
@@ -435,5 +437,173 @@ describe('providerCatalog unified module', () => {
       await waitFor(() => expect(result.current.providerKeys).toEqual(['prov3']))
       expect(getMock).toHaveBeenCalledTimes(3)
     })
+  })
+})
+
+describe('shared catalog fetch dedupe', () => {
+  it('shares one /api/ai-models request across concurrent catalog consumers', async () => {
+    const pending: Array<(value: unknown) => void> = []
+    getMock.mockImplementation(() => new Promise((resolve) => pending.push(resolve)))
+    act(() => resetProviderCatalogCache())
+
+    const a = renderHook(() => useProviderCatalog())
+    const b = renderHook(() => useEnabledProviders())
+
+    expect(getMock).toHaveBeenCalledTimes(1)
+    expect(getMock).toHaveBeenCalledWith('/api/ai-models')
+
+    await act(async () => {
+      for (const resolve of pending) {
+        resolve({
+          providers: {
+            openai: [{ id: 'gpt-5', name: 'GPT-5' }],
+            claude: [],
+            gemini: [],
+          },
+          provider_status: {
+            openai: { has_api_key: true, modelListingSupported: true, model_count: 1 },
+          },
+        })
+      }
+    })
+
+    await waitFor(() => {
+      expect(a.result.current.enabled).toEqual(['openai'])
+      expect(b.result.current).toEqual(['openai'])
+      expect(a.result.current.providerStatus.openai?.has_api_key).toBe(true)
+    })
+
+    expect(getMock).toHaveBeenCalledTimes(1)
+    a.unmount()
+    b.unmount()
+  })
+
+  it('drops case-distinct provider variants instead of overwriting one with the other', async () => {
+    getMock.mockImplementation(async () => ({
+      providers: {
+        Foo: [{ id: 'foo-model', credential_sources: ['server'], verified: true }],
+        foo: [{ id: 'other-model', credential_sources: ['server'], verified: true }],
+        openai: [{ id: 'gpt-5', credential_sources: ['server'], verified: true }],
+      },
+      provider_status: {
+        Foo: { has_api_key: true, modelListingSupported: true },
+        foo: { has_api_key: true, modelListingSupported: false },
+      },
+    }))
+    act(() => resetProviderCatalogCache())
+    const { result } = renderHook(() => useProviderCatalog())
+    // Ambiguous case-variant IDs are unusable downstream (the backend
+    // refuses ambiguous case-insensitive matches) — hide both rather than
+    // letting one silently win.
+    await waitFor(() => expect(result.current.providerKeys).toEqual(['openai']))
+    expect(result.current.providers.foo).toBeUndefined()
+    expect(result.current.providerStatus.foo).toBeUndefined()
+  })
+})
+
+describe('resetProviderCatalogCache race guards', () => {
+  it('ignores a pre-reset response while the refreshed request is pending', async () => {
+    const pending: Array<(value: unknown) => void> = []
+    getMock.mockImplementation(() => new Promise((resolve) => pending.push(resolve)))
+    act(() => resetProviderCatalogCache())
+    const { result, unmount } = renderHook(() => useProviderCatalog())
+    expect(getMock).toHaveBeenCalledTimes(1)
+    expect(getMock).toHaveBeenCalledWith('/api/ai-models')
+
+    await act(async () => {
+      resetProviderCatalogCache()
+      // Stale pre-reset answer arrives after the reset was issued.
+      pending[0]({ providers: { claude: [{ id: 'old' }] } })
+      await Promise.resolve()
+    })
+    // Generation guard discards the stale answer; the hook stays empty until refreshed.
+    expect(result.current.providerKeys).toEqual([])
+    await waitFor(() => expect(getMock).toHaveBeenCalledTimes(2))
+
+    await act(async () => {
+      pending[1]({ providers: { openai: [{ id: 'new' }] } })
+    })
+    expect(result.current.providerKeys).toEqual(['openai'])
+    // A later mount reads the committed fresh catalog without refetching.
+    const second = renderHook(() => useProviderCatalog())
+    expect(second.result.current.providerKeys).toEqual(['openai'])
+    expect(getMock).toHaveBeenCalledTimes(2)
+    second.unmount()
+    unmount()
+  })
+
+  it('keeps the refreshed catalog when the old response arrives last', async () => {
+    const pending: Array<(value: unknown) => void> = []
+    getMock.mockImplementation(() => new Promise((resolve) => pending.push(resolve)))
+    act(() => resetProviderCatalogCache())
+    const { result, unmount } = renderHook(() => useProviderCatalog())
+    expect(getMock).toHaveBeenCalledTimes(1)
+
+    act(() => resetProviderCatalogCache())
+    await waitFor(() => expect(getMock).toHaveBeenCalledTimes(2))
+
+    // Fresh answer commits first...
+    await act(async () => {
+      pending[1]({ providers: { openai: [{ id: 'new' }] } })
+    })
+    expect(result.current.providerKeys).toEqual(['openai'])
+
+    // ...then the stale pre-reset answer arrives last and must not overwrite it.
+    await act(async () => {
+      pending[0]({ providers: { claude: [{ id: 'old' }] } })
+    })
+    expect(result.current.providerKeys).toEqual(['openai'])
+    unmount()
+  })
+})
+
+describe('session support (session_supported refusal)', () => {
+  const providers: Record<string, AiModel[]> = {
+    enmaas: [
+      { id: 'listed-only', name: 'Listed only', provider: 'EnMaaS', credential_sources: ['server'], verified: true, session_supported: false },
+      { id: 'usable', name: 'Usable', provider: 'EnMaaS', credential_sources: ['server'], verified: true, session_supported: true },
+    ],
+  }
+
+  it('a pair the sidecar would refuse is not available even when it is listed', () => {
+    // A saved or preselected NO SESSION pair must not leave Start enabled.
+    expect(isAnalysisAiAvailable(providers, {}, 'enmaas', 'listed-only', false)).toBe(false)
+    expect(isAnalysisAiAvailable(providers, {}, 'enmaas', 'usable', false)).toBe(true)
+  })
+
+  it('the unverified-model bypass does not admit a refused listed row', () => {
+    // A user key without a model listing allows free typing, but a listed row
+    // the sidecar refuses still must not leave Start enabled.
+    const status = { enmaas: { has_api_key: true, modelListingSupported: false } }
+    expect(isAnalysisAiAvailable(providers, status, 'enmaas', 'listed-only', false)).toBe(false)
+    expect(isAnalysisAiAvailable(providers, status, 'enmaas', 'typed-by-hand', false)).toBe(true)
+  })
+
+  it('a model without the flag is unaffected', () => {
+    expect(
+      isAnalysisAiAvailable(
+        { enmaas: [{ id: 'plain', name: 'Plain', provider: 'EnMaaS', credential_sources: ['server'] }] },
+        {},
+        'enmaas',
+        'plain',
+        false,
+      ),
+    ).toBe(true)
+  })
+})
+
+describe('isModelReasoningSupported', () => {
+  it('returns true, false, or undefined based on catalog reasoning metadata (case-insensitive provider)', () => {
+    const providers: Record<string, AiModel[]> = {
+      openai: [
+        { id: 'o3', name: 'o3', provider: 'openai', reasoning: true },
+        { id: 'gpt-4o', name: 'GPT-4o', provider: 'openai', reasoning: false },
+        { id: 'unknown', name: 'Unknown', provider: 'openai' },
+      ],
+    }
+    expect(isModelReasoningSupported(providers, 'OpenAI', 'o3')).toBe(true)
+    expect(isModelReasoningSupported(providers, 'openai', 'gpt-4o')).toBe(false)
+    expect(isModelReasoningSupported(providers, 'openai', 'unknown')).toBeUndefined()
+    expect(isModelReasoningSupported(providers, 'missing', 'o3')).toBeUndefined()
   })
 })

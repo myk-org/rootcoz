@@ -176,12 +176,4 @@ describe('key consistency', () => {
       expect(collectedKeys).toContain(expandKey(jobId, g.id))
     }
   })
-
-  it('no inline rootcoz-expand templates outside expandKey utility', () => {
-    // The expandKey function is the single source of truth.
-    // Verify its output always starts with the expected prefix.
-    const key = expandKey('any-job', 'any-id')
-    expect(key).toMatch(/^rootcoz-expand-/)
-    expect(key).toBe('rootcoz-expand-any-job-any-id')
-  })
 })

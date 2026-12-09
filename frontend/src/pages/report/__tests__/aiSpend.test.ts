@@ -1,18 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import {
-  analyzedFailingTests,
-  peerGroups,
-  primaryGroups,
-  spendAverages,
-  stageBreakdown,
-} from '../aiSpend'
+import { analyzedFailingTests, peerGroups, primaryGroups, spendAverages, stageBreakdown } from '../aiSpend'
 import type {
-  AnalysisResult,
-  ChildJobAnalysis,
-  FailureAnalysis,
-  PeerDebate,
-  TokenUsageEntry,
-  TokenUsageSummary,
+  AnalysisResult, ChildJobAnalysis, FailureAnalysis, PeerDebate, TokenUsageEntry, TokenUsageSummary,
 } from '@/types'
 
 const call = (over: Partial<TokenUsageEntry> = {}): TokenUsageEntry => ({
@@ -68,56 +57,36 @@ describe('stageBreakdown', () => {
     expect(primary.costUsd).toBeCloseTo(0.02)
   })
 
-  it('counts a card rendered many times once per stored call', () => {
-    const one = call()
-    expect(stageBreakdown(usageSummary([one, one, one]))[0].calls).toBe(3)
-  })
-
-  it('reports stage cost as a lower bound when any call cost is unknown', () => {
-    const [stage] = stageBreakdown(usageSummary([
-      call({ cost_usd: 0.02 }),
-      call({ cost_usd: null }),
-    ]))
+  it.each([
+    { name: 'counts a card rendered many times once per stored call', calls: () => { const one = call(); return [one, one, one] }, expected: { calls: 3 } },
     // The unpriced call counts as $0 but is disclosed, not discarded.
-    expect(stage.costUsd).toBeCloseTo(0.02)
-    expect(stage.partial).toBe(true)
+    { name: 'reports stage cost as a lower bound when any call cost is unknown', calls: () => [call({ cost_usd: 0.02 }), call({ cost_usd: null })], expected: { costUsd: 0.02, partial: true } },
+    { name: 'keeps a genuine zero cost as zero', calls: () => [call({ cost_usd: 0 })], expected: { costUsd: 0, partial: false } },
+    { name: 'marks a stage whose cost is a lower bound', calls: () => [call({ cost_usd: 0.02, cost_partial: true }), call({ cost_usd: 0.01 })], expected: { costUsd: 0.03, partial: true } },
+    { name: 'is not partial when no call was flagged', calls: () => [call()], expected: { partial: false } },
+  ])('$name', ({ calls, expected: exp }) => {
+    const [stage] = stageBreakdown(usageSummary(calls()))
+    if (exp.calls !== undefined) expect(stage.calls).toBe(exp.calls)
+    if (exp.costUsd !== undefined) expect(stage.costUsd).toBeCloseTo(exp.costUsd)
+    if (exp.partial !== undefined) expect(stage.partial).toBe(exp.partial)
   })
 
-  it('keeps a genuine zero cost as zero', () => {
-    const [stage] = stageBreakdown(usageSummary([call({ cost_usd: 0 })]))
-    expect(stage.costUsd).toBe(0)
-    expect(stage.partial).toBe(false)
-  })
-
-  it('attributes failed-call waste and flags unknown outcomes', () => {
-    const [known] = stageBreakdown(usageSummary([
-      call({ call_type: 'primary', success: true, cost_usd: 0.02 }),
-      call({ call_type: 'primary', success: false, cost_usd: 0.05 }),
-    ]))
-    expect(known.failedCalls).toBe(1)
-    expect(known.outcomeKnown).toBe(true)
-    expect(known.failedCostUsd).toBeCloseTo(0.05)
-
-    const [missingOutcome] = stageBreakdown(usageSummary([
-      call({ call_type: 'reanalysis', success: undefined, cost_usd: 0.01 }),
-    ]))
-    expect(missingOutcome.failedCalls).toBe(0)
-    expect(missingOutcome.outcomeKnown).toBe(false)
-    expect(missingOutcome.failedCostUsd).toBe(0)
-  })
-
-  it('marks a stage whose cost is a lower bound', () => {
-    const [stage] = stageBreakdown(usageSummary([
-      call({ cost_usd: 0.02, cost_partial: true }),
-      call({ cost_usd: 0.01 }),
-    ]))
-    expect(stage.partial).toBe(true)
-    expect(stage.costUsd).toBeCloseTo(0.03)
-  })
-
-  it('is not partial when no call was flagged', () => {
-    const [stage] = stageBreakdown(usageSummary([call()]))
-    expect(stage.partial).toBe(false)
+  it.each([
+    { name: 'attributes failed-call waste', calls: () => [call({ call_type: 'primary', success: true, cost_usd: 0.02 }), call({ call_type: 'primary', success: false, cost_usd: 0.05 })], expected: { failedCalls: 1, outcomeKnown: true, failedCostUsd: 0.05 } },
+    { name: 'flags unknown outcomes', calls: () => [call({ call_type: 'reanalysis', success: undefined, cost_usd: 0.01 })], expected: { failedCalls: 0, outcomeKnown: false, failedCostUsd: 0 } },
+    // The failed call is fully priced, so `failedCostUsd` is a complete figure.
+    // Stage-wide partialness comes from the successful unpriced call and must not
+    // leak into the wasted-cost disclosure.
+    { name: 'does not flag a failed-spend figure because a SUCCEEDED call was unpriced', calls: () => [call({ success: false, cost_usd: 0.4 }), call({ success: true, cost_usd: null })], expected: { failedCostUsd: 0.4, partial: true, failedPartial: false } },
+    { name: 'flags the failed figure when a FAILED call is itself unpriced', calls: () => [call({ success: false, cost_usd: null }), call({ success: true, cost_usd: 0.2 })], expected: { failedPartial: true } },
+    { name: 'flags a failed call whose recorded cost covers only some turns', calls: () => [call({ success: false, cost_usd: 0.4, cost_partial: true })], expected: { failedPartial: true } },
+  ])('$name', ({ calls, expected: exp }) => {
+    const [stage] = stageBreakdown(usageSummary(calls()))
+    if (exp.failedCalls !== undefined) expect(stage.failedCalls).toBe(exp.failedCalls)
+    if (exp.outcomeKnown !== undefined) expect(stage.outcomeKnown).toBe(exp.outcomeKnown)
+    if (exp.failedCostUsd !== undefined) expect(stage.failedCostUsd).toBeCloseTo(exp.failedCostUsd)
+    if (exp.partial !== undefined) expect(stage.partial).toBe(exp.partial)
+    if (exp.failedPartial !== undefined) expect(stage.failedPartial).toBe(exp.failedPartial)
   })
 
   it('has no stages at all for a legacy result without usage', () => {
@@ -167,58 +136,62 @@ describe('primaryGroups', () => {
     expect(groups.map(g => g.usage?.total_cost_usd)).toEqual([0.1, 0.2])
   })
 
-  it('keeps failures with differing legacy signatures but one v2 signature in one group', () => {
-    const usage = summary({ total_cost_usd: 0.7 })
-    const job = result({
-      failures: [
-        failure({ test_name: 'test_a', error_signature: 'legacy-a', error_signature_v2: 'v2-sig', token_usage: usage }),
-        failure({ test_name: 'test_b', error_signature: 'legacy-b', error_signature_v2: 'v2-sig', token_usage: usage }),
+  it.each([
+    {
+      // one debate, one spend row — not two rows repeating the same cost
+      name: 'keeps failures with differing legacy signatures but one v2 signature in one group',
+      failures: () => [
+        failure({ test_name: 'test_a', error_signature: 'legacy-a', error_signature_v2: 'v2-sig', token_usage: summary({ total_cost_usd: 0.7 }) }),
+        failure({ test_name: 'test_b', error_signature: 'legacy-b', error_signature_v2: 'v2-sig', token_usage: summary({ total_cost_usd: 0.7 }) }),
       ],
-    })
-    const groups = primaryGroups(job)
-    expect(groups).toHaveLength(1)
-    expect(groups[0].failureCount).toBe(2)
-    expect(groups[0].usage?.total_cost_usd).toBe(0.7)
-    // one debate, one spend row — not two rows repeating the same cost
-    expect(peerGroups(job)).toHaveLength(0)
-    const averages = spendAverages({ total_cost_usd: 1.4 }, 2, groups, [])
-    expect(averages.totalGroups).toBe(1)
-    expect(averages.costPerUniqueGroup).toBeCloseTo(0.7)
-  })
-
-  it('keeps failures with different v2 signatures in separate groups', () => {
-    const groups = primaryGroups(result({
-      failures: [
+      groupCount: 1, failureCounts: [2], usageCosts: [0.7],
+      averages: { total: 1.4, failing: 2, costPerUniqueGroup: 0.7 },
+    },
+    {
+      name: 'keeps failures with different v2 signatures in separate groups',
+      failures: () => [
         failure({ test_name: 'test_a', error_signature: 'legacy', error_signature_v2: 'v2-a' }),
         failure({ test_name: 'test_b', error_signature: 'legacy', error_signature_v2: 'v2-b' }),
       ],
-    }))
-    expect(groups).toHaveLength(2)
-  })
-
-  it('falls back to the test name when a legacy failure has no signature', () => {
-    const groups = primaryGroups(result({ failures: [failure({ error_signature: '', test_name: 'legacy' })] }))
-    expect(groups).toHaveLength(1)
-    expect(groups[0].usage).toBeNull()
-  })
-
-  it('never reports a re-analysis attempt as the group primary cost', () => {
-    const groups = primaryGroups(result({
-      failures: [
-        // re-analysis leaves the attempt summary on the failure and no primary one
+      groupCount: 2,
+    },
+    {
+      name: 'falls back to the test name when a legacy failure has no signature',
+      failures: () => [failure({ error_signature: '', test_name: 'legacy' })],
+      groupCount: 1, usageNull: true,
+    },
+    {
+      // Re-analysis leaves the attempt summary on the failure and no primary one.
+      name: 'never reports a re-analysis attempt as the group primary cost',
+      failures: () => [
         failure({ test_name: 'reanalyzed', usage_attempt: 'attempt-1', token_usage: summary({ total_cost_usd: 9 }) }),
         failure({ test_name: 'original', token_usage: summary({ total_cost_usd: 0.4 }) }),
       ],
-    }))
-    expect(groups[0].usage?.total_cost_usd).toBe(0.4)
-  })
-
-  it('leaves group cost unavailable when only a re-analysis attempt has usage', () => {
-    const groups = primaryGroups(result({
-      failures: [failure({ usage_attempt: 'attempt-1', token_usage: summary({ total_cost_usd: 9 }) })],
-    }))
-    expect(groups[0].usage).toBeNull()
-    expect(spendAverages({ total_cost_usd: 0.5 }, 1, groups, []).costPerUniqueGroup).toBeNull()
+      usageCosts: [0.4],
+    },
+    {
+      name: 'leaves group cost unavailable when only a re-analysis attempt has usage',
+      failures: () => [failure({ usage_attempt: 'attempt-1', token_usage: summary({ total_cost_usd: 9 }) })],
+      groupCount: 1, usageNull: true,
+      averages: { total: 0.5, failing: 1, costPerUniqueGroup: null },
+    },
+  ])('$name', ({ failures: build, groupCount, failureCounts, usageCosts, usageNull, averages }) => {
+    const job = result({ failures: build() })
+    const groups = primaryGroups(job)
+    if (groupCount !== undefined) expect(groups).toHaveLength(groupCount)
+    if (failureCounts !== undefined) expect(groups.map(g => g.failureCount)).toEqual(failureCounts)
+    if (usageCosts !== undefined) expect(groups.map(g => g.usage?.total_cost_usd)).toEqual(usageCosts)
+    if (usageNull) expect(groups[0].usage).toBeNull()
+    if (averages) {
+      expect(peerGroups(job)).toHaveLength(0)
+      const computed = spendAverages({ total_cost_usd: averages.total }, averages.failing, groups, [])
+      if (averages.costPerUniqueGroup === null) {
+        expect(computed.costPerUniqueGroup).toBeNull()
+      } else {
+        expect(computed.totalGroups).toBe(1)
+        expect(computed.costPerUniqueGroup).toBeCloseTo(averages.costPerUniqueGroup)
+      }
+    }
   })
 })
 
@@ -236,10 +209,7 @@ describe('peerGroups', () => {
   })
 
   /** The same debate with usage on every round (no unattributed spend). */
-  const complete = (d: PeerDebate): PeerDebate => ({
-    ...d,
-    rounds: d.rounds.map(r => r.token_usage ? r : { ...r, token_usage: call({ call_type: 'peer', cost_usd: 0.5 }) }),
-  })
+  const complete = (d: PeerDebate): PeerDebate => ({ ...d, rounds: d.rounds.map(r => r.token_usage ? r : { ...r, token_usage: call({ call_type: 'peer', cost_usd: 0.5 }) }) })
 
   it('distinguishes rounds and same-model peers', () => {
     const [group] = peerGroups(result({ failures: [failure({ peer_debate: debate() })] }))
@@ -251,130 +221,83 @@ describe('peerGroups', () => {
     expect(group.rounds[4].usage).toBeNull()
   })
 
-  it('counts a debate shared by sibling failures once', () => {
-    const shared = debate()
-    const groups = peerGroups(result({
-      failures: [failure({ peer_debate: shared }), failure({ test_name: 'test_b', peer_debate: shared })],
-    }))
-    expect(groups).toHaveLength(1)
-    expect(groups[0].siblingCount).toBe(1)
-    // the shared debate's round-2 peer has no usage, so the total is a floor
-    expect(groups[0].partial).toBe(true)
-  })
-
-  it('reports a lower bound when an attributable round cost is unknown', () => {
-    const rounds = debate().rounds.map(r => ({ ...r, token_usage: r.token_usage ? { ...r.token_usage, cost_usd: null } : r.token_usage }))
-    const [group] = peerGroups(result({ failures: [failure({ peer_debate: { ...debate(), rounds } })] }))
-    expect(group.costUsd).toBe(0)
-    expect(group.partial).toBe(true)
-  })
-
-  it('is a marked floor when an attempted round has no usage at all', () => {
+  it.each([
+    {
+      name: 'counts a debate shared by sibling failures once',
+      failures: () => { const shared = debate(); return [failure({ peer_debate: shared }), failure({ test_name: 'test_b', peer_debate: shared })] },
+      groupCount: 1, siblingCounts: [1], partial: true, roundUsageNullAt: 4,
+    },
+    {
+      name: 'reports a lower bound when an attributable round cost is unknown',
+      failures: () => [failure({ peer_debate: { ...debate(), rounds: debate().rounds.map(r => r.token_usage ? { ...r, token_usage: { ...r.token_usage, cost_usd: null } } : r) } })],
+      costUsd: 0, partial: true,
+    },
     // the round-2 peer keeps no usage after a failed call, so the debate total is partial
-    const [group] = peerGroups(result({ failures: [failure({ peer_debate: debate() })] }))
-    expect(group.rounds[4].usage).toBeNull()
-    expect(group.partial).toBe(true)
-  })
-
-  it('keeps a debate cost when only the round-1 orchestrator lacks usage', () => {
-    const full = complete(debate())
-    const rounds = full.rounds.map(r =>
-      r.round === 1 && r.role === 'orchestrator' ? { ...r, token_usage: null } : r)
-    const [group] = peerGroups(result({ failures: [failure({ peer_debate: { ...full, rounds } })] }))
-    expect(group.costUsd).toBeCloseTo(0.2 + 0.3 + 0.4 + 0.5)
-  })
-
-  it('counts sibling debates separately when one sibling was re-analyzed', () => {
-    const original = complete(debate())
-    const reanalyzed = {
-      ...original,
-      // a re-analysis produces a new execution, even with identical content
-      debate_id: 'exec-2',
-      rounds: original.rounds.map(r => ({ ...r, details: 'new attempt', token_usage: { ...r.token_usage!, cost_usd: 0.01 } })),
+    { name: 'is a marked floor when an attempted round has no usage at all', failures: () => [failure({ peer_debate: debate() })], roundUsageNullAt: 4, partial: true },
+    {
+      name: 'keeps a debate cost when only the round-1 orchestrator lacks usage',
+      failures: () => {
+        const full = complete(debate())
+        const rounds = full.rounds.map(r => (r.round === 1 && r.role === 'orchestrator') ? { ...r, token_usage: null } : r)
+        return [failure({ peer_debate: { ...full, rounds } })]
+      },
+      costUsd: 0.2 + 0.3 + 0.4 + 0.5,
+    },
+    {
+      // a re-analysis produces a new execution, even with identical content;
+      // both debates are reported in full, neither dropped in favour of the first
+      name: 'counts sibling debates separately when one sibling was re-analyzed',
+      failures: () => {
+        const original = complete(debate())
+        const reanalyzed = { ...original, debate_id: 'exec-2', rounds: original.rounds.map(r => ({ ...r, details: 'new attempt', token_usage: { ...r.token_usage!, cost_usd: 0.01 } })) }
+        return [failure({ test_name: 'test_a', peer_debate: original }), failure({ test_name: 'test_b', peer_debate: reanalyzed }), failure({ test_name: 'test_c', peer_debate: original })]
+      },
+      groupCount: 2, siblingCounts: [0, 1], testNames: ['test_a', 'test_b'], costs: [0.05, 1.5],
+    },
+    {
+      name: 'keeps identical-content debates apart when they have different execution ids',
+      failures: () => { const first = { ...complete(debate()), debate_id: 'exec-1' }; return [failure({ peer_debate: first }), failure({ test_name: 'test_b', peer_debate: { ...first, debate_id: 'exec-2' } })] },
+      groupCount: 2, siblingCounts: [0, 0],
+    },
+    {
+      name: 'shares one debate across failures carrying the same execution id',
+      failures: () => { const shared = { ...complete(debate()), debate_id: 'exec-1' }; return [failure({ peer_debate: shared }), failure({ test_name: 'test_b', peer_debate: { ...shared } })] },
+      groupCount: 1, siblingCounts: [1],
+    },
+  ])('$name', ({ failures: build, groupCount, siblingCounts, testNames, costs, partial, costUsd, roundUsageNullAt }) => {
+    const groups = peerGroups(result({ failures: build() }))
+    if (groupCount !== undefined) expect(groups).toHaveLength(groupCount)
+    if (siblingCounts !== undefined) expect(groups.map(g => g.siblingCount).sort()).toEqual(siblingCounts)
+    if (testNames !== undefined) expect(groups.map(g => g.testName).sort()).toEqual(testNames)
+    if (costs !== undefined) {
+      const sorted = groups.map(g => g.costUsd).sort((a, b) => (a ?? 0) - (b ?? 0))
+      sorted.forEach((cost, i) => expect(cost).toBeCloseTo(costs[i]))
     }
-    const groups = peerGroups(result({
-      failures: [
-        failure({ test_name: 'test_a', peer_debate: original }),
-        failure({ test_name: 'test_b', peer_debate: reanalyzed }),
-        failure({ test_name: 'test_c', peer_debate: original }),
-      ],
-    }))
-    expect(groups).toHaveLength(2)
-    expect(groups.map(g => g.siblingCount).sort()).toEqual([0, 1])
-    expect(groups.map(g => g.testName).sort()).toEqual(['test_a', 'test_b'])
-    // both debates are reported in full; neither is dropped in favour of the first
-    expect(groups.map(g => g.costUsd).sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([0.05, 1.5])
+    if (costUsd !== undefined) expect(groups[0].costUsd).toBeCloseTo(costUsd)
+    if (partial !== undefined) expect(groups[0].partial).toBe(partial)
+    if (roundUsageNullAt !== undefined) expect(groups[0].rounds[roundUsageNullAt].usage).toBeNull()
   })
 
-  it('keeps identical-content debates apart when they have different execution ids', () => {
-    const first = { ...complete(debate()), debate_id: 'exec-1' }
-    const second = { ...first, debate_id: 'exec-2' }
-    const groups = peerGroups(result({
-      failures: [failure({ peer_debate: first }), failure({ test_name: 'test_b', peer_debate: second })],
-    }))
-    expect(groups).toHaveLength(2)
-    expect(groups.map(g => g.siblingCount)).toEqual([0, 0])
+  it.each([
+    { name: 'names the model the call was actually billed on', configuredModel: 'configured-model', usage: { provider: 'openrouter', model: 'billed-model', cost_usd: 0.4 }, agent: 'openrouter/billed-model' },
+    { name: 'falls back to the configured identity when usage records none', configuredModel: 'pro', usage: { provider: '', model: '', cost_usd: 0.4 }, agent: 'gemini/pro' },
+  ])('$name', ({ configuredModel, usage, agent }) => {
+    const [group] = peerGroups(result({ failures: [failure({ peer_debate: { ...complete(debate()), rounds: [{ ...complete(debate()).rounds[0], ai_provider: 'gemini', ai_model: configuredModel, token_usage: call(usage as Partial<TokenUsageEntry>) }] } })] }))
+    expect(group.rounds[0].agent).toBe(agent)
   })
 
-  it('shares one debate across failures carrying the same execution id', () => {
-    const shared = { ...complete(debate()), debate_id: 'exec-1' }
-    const groups = peerGroups(result({
-      failures: [
-        failure({ peer_debate: shared }),
-        failure({ test_name: 'test_b', peer_debate: { ...shared } }),
-      ],
-    }))
-    expect(groups).toHaveLength(1)
-    expect(groups[0].siblingCount).toBe(1)
-  })
-
-  it('names the model the call was actually billed on', () => {
-    const [group] = peerGroups(result({
-      failures: [failure({
-        peer_debate: {
-          ...complete(debate()),
-          rounds: [{
-            ...complete(debate()).rounds[0],
-            ai_provider: 'gemini', ai_model: 'configured-model',
-            token_usage: call({ provider: 'openrouter', model: 'billed-model', cost_usd: 0.4 }),
-          }],
-        },
-      })],
-    }))
-    expect(group.rounds[0].agent).toBe('openrouter/billed-model')
-  })
-
-  it('falls back to the configured identity when usage records none', () => {
-    const [group] = peerGroups(result({
-      failures: [failure({
-        peer_debate: {
-          ...complete(debate()),
-          rounds: [{ ...complete(debate()).rounds[0], token_usage: { ...call({ cost_usd: 0.4 }), provider: '', model: '' } }],
-        },
-      })],
-    }))
-    expect(group.rounds[0].agent).toBe('gemini/pro')
-  })
-  it('excludes a debate with unattributed rounds from the peer cost average', () => {
-    const [group] = peerGroups(result({ failures: [failure({ peer_debate: debate() })] }))
-    expect(group.partial).toBe(true)
-    const averages = spendAverages({ total_cost_usd: 1.0 }, 1, [], [group])
-    expect(averages.peerCostPerDebatedGroup).toBeNull()
-    expect(averages.peersWithKnownCost).toBe(0)
-    expect(averages.peersWithFloorCost).toBe(1)
-    expect(averages.debatedGroups).toBe(1)
-  })
-
-  it('averages a fully priced debate and counts it in the denominator', () => {
-    const [group] = peerGroups(result({ failures: [failure({ peer_debate: complete(debate()) })] }))
-    expect(group.partial).toBe(false)
-    const averages = spendAverages({ total_cost_usd: 2.0 }, 1, [], [group])
-    expect(averages.peersWithKnownCost).toBe(1)
-    expect(averages.peersWithFloorCost).toBe(0)
-    expect(averages.peerCostPerDebatedGroup).toBeCloseTo(group.costUsd)
+  it.each([
+    { name: 'excludes a debate with unattributed rounds from the peer cost average', priced: false, expected: { peerCostPerDebatedGroup: null, peersWithKnownCost: 0, peersWithFloorCost: 1, debatedGroups: 1 } },
+    { name: 'averages a fully priced debate and counts it in the denominator', priced: true, expected: { peersWithKnownCost: 1, peersWithFloorCost: 0 } },
+  ])('$name', ({ priced, expected: exp }) => {
+    const [group] = peerGroups(result({ failures: [failure({ peer_debate: priced ? complete(debate()) : debate() })] }))
+    expect(group.partial).toBe(!priced)
+    const averages = spendAverages({ total_cost_usd: priced ? 2.0 : 1.0 }, 1, [], [group])
+    const asRecord = averages as unknown as Record<string, number | null>
+    for (const [key, value] of Object.entries(exp)) expect(asRecord[key]).toBe(value)
+    if (priced) expect(averages.peerCostPerDebatedGroup).toBeCloseTo(group.costUsd ?? 0)
   })
 })
-
 
 describe('spendAverages', () => {
   const groups = primaryGroups(result({
@@ -382,57 +305,34 @@ describe('spendAverages', () => {
     child_job_analyses: [child({ failures: [failure({ test_name: 'test_b' })] })],
   }))
 
-  it('divides job cost by analyzed failing tests', () => {
-    const averages = spendAverages({ total_cost_usd: 0.5 }, 4, groups, [])
-    expect(averages.costPerFailingTest).toBeCloseTo(0.125)
-    expect(averages.totalGroups).toBe(2)
-  })
+  const singlePeerDebate = () => peerGroups(result({ failures: [failure({ peer_debate: {
+    consensus_reached: true, rounds_used: 1, max_rounds: 1, ai_configs: [],
+    rounds: [{ round: 1, ai_provider: 'g', ai_model: 'p', role: 'orchestrator', classification: '', pattern: '', details: '', agrees_with_orchestrator: true, token_usage: call({ cost_usd: 0.4 }) }],
+  } })] }))
 
-  it('is N/A with zero analyzed failures or unknown total cost', () => {
-    expect(spendAverages({ total_cost_usd: 0.5 }, 0, groups, []).costPerFailingTest).toBeNull()
-    expect(spendAverages(null, 4, groups, []).costPerFailingTest).toBeNull()
-  })
+  const unpricedPeerDebate = () => peerGroups(result({ failures: [failure({ test_name: 'test_b', error_signature: 'sig-b', peer_debate: {
+    consensus_reached: false, rounds_used: 2, max_rounds: 2, ai_configs: [],
+    rounds: [
+      { round: 1, ai_provider: 'g', ai_model: 'p', role: 'orchestrator', classification: '', pattern: '', details: '', agrees_with_orchestrator: true, token_usage: null },
+      { round: 1, ai_provider: 'g', ai_model: 'p', role: 'peer', classification: '', pattern: '', details: '', agrees_with_orchestrator: null, token_usage: null },
+    ],
+  } })] }))
 
-  it('keeps the unique-group denominator honest when cost is unavailable', () => {
-    const averages = spendAverages({ total_cost_usd: 0.5 }, 2, groups, [])
-    expect(averages.groupsWithKnownCost).toBe(1)
-    expect(averages.totalGroups).toBe(2)
-    expect(averages.costPerUniqueGroup).toBeCloseTo(0.2)
-  })
-
-  it('is N/A when no group has a known cost', () => {
-    const unknown = primaryGroups(result({ failures: [failure()] }))
-    expect(spendAverages({ total_cost_usd: 0.5 }, 1, unknown, []).costPerUniqueGroup).toBeNull()
-  })
-
-  it('averages peer cost only over debates with a known cost', () => {
-    const peer = peerGroups(result({ failures: [failure({ peer_debate: {
-      consensus_reached: true, rounds_used: 1, max_rounds: 1, ai_configs: [],
-      rounds: [{ round: 1, ai_provider: 'g', ai_model: 'p', role: 'orchestrator', classification: '', pattern: '', details: '', agrees_with_orchestrator: true, token_usage: call({ cost_usd: 0.4 }) }],
-    } })] }))
-    const averages = spendAverages({ total_cost_usd: 0.5 }, 1, groups, peer)
-    expect(averages.debatedGroups).toBe(1)
-    expect(averages.peerCostPerDebatedGroup).toBeCloseTo(0.4)
-    expect(averages.debatedGroups).toBe(1)
-    expect(averages.peersWithKnownCost).toBe(1)
-  })
-
-  it('reports the peer denominator as debates with a known cost', () => {
-    const known = peerGroups(result({ failures: [failure({ peer_debate: {
-      consensus_reached: true, rounds_used: 1, max_rounds: 1, ai_configs: [],
-      rounds: [{ round: 1, ai_provider: 'g', ai_model: 'p', role: 'orchestrator', classification: '', pattern: '', details: '', agrees_with_orchestrator: true, token_usage: call({ cost_usd: 0.4 }) }],
-    } })] }))
-    const unavailable = peerGroups(result({ failures: [failure({ test_name: 'test_b', error_signature: 'sig-b', peer_debate: {
-      consensus_reached: false, rounds_used: 2, max_rounds: 2, ai_configs: [],
-      rounds: [
-        { round: 1, ai_provider: 'g', ai_model: 'p', role: 'orchestrator', classification: '', pattern: '', details: '', agrees_with_orchestrator: true, token_usage: null },
-        { round: 1, ai_provider: 'g', ai_model: 'p', role: 'peer', classification: '', pattern: '', details: '', agrees_with_orchestrator: null, token_usage: null },
-      ],
-    } })] }))
-    const averages = spendAverages({ total_cost_usd: 0.9 }, 2, groups, [...known, ...unavailable])
-    expect(averages.debatedGroups).toBe(2)
-    expect(averages.peersWithKnownCost).toBe(1)
-    expect(averages.peerCostPerDebatedGroup).toBeCloseTo(0.4)
+  it.each([
+    { name: 'divides job cost by analyzed failing tests', run: () => spendAverages({ total_cost_usd: 0.5 }, 4, groups, []), expected: { costPerFailingTest: 0.125, totalGroups: 2 } },
+    { name: 'is N/A with zero analyzed failures', run: () => spendAverages({ total_cost_usd: 0.5 }, 0, groups, []), expected: { costPerFailingTest: null } },
+    { name: 'is N/A with an unknown total cost', run: () => spendAverages(null, 4, groups, []), expected: { costPerFailingTest: null } },
+    { name: 'keeps the unique-group denominator honest when cost is unavailable', run: () => spendAverages({ total_cost_usd: 0.5 }, 2, groups, []), expected: { groupsWithKnownCost: 1, totalGroups: 2, costPerUniqueGroup: 0.2 } },
+    { name: 'is N/A when no group has a known cost', run: () => spendAverages({ total_cost_usd: 0.5 }, 1, primaryGroups(result({ failures: [failure()] })), []), expected: { costPerUniqueGroup: null } },
+    { name: 'averages peer cost only over debates with a known cost', run: () => spendAverages({ total_cost_usd: 0.5 }, 1, groups, singlePeerDebate()), expected: { debatedGroups: 1, peerCostPerDebatedGroup: 0.4, peersWithKnownCost: 1 } },
+    { name: 'reports the peer denominator as debates with a known cost', run: () => spendAverages({ total_cost_usd: 0.9 }, 2, groups, [...singlePeerDebate(), ...unpricedPeerDebate()]), expected: { debatedGroups: 2, peersWithKnownCost: 1, peerCostPerDebatedGroup: 0.4 } },
+  ])('$name', ({ run, expected: exp }) => {
+    const averages = run()
+    const asRecord = averages as unknown as Record<string, number | null>
+    for (const [key, value] of Object.entries(exp)) {
+      if (value === null) expect(asRecord[key]).toBeNull()
+      else expect(asRecord[key]).toBeCloseTo(value)
+    }
   })
 })
 
@@ -446,112 +346,39 @@ describe('analyzedFailingTests', () => {
   })
 })
 
-describe('failed-cost partialness is independent of stage partialness', () => {
-  it('does not flag a failed-spend figure because a SUCCEEDED call was unpriced', () => {
-    // The failed call is fully priced, so `failedCostUsd` is a complete figure.
-    // Stage-wide partialness comes from the successful unpriced call and must not
-    // leak into the wasted-cost disclosure.
-    const [stage] = stageBreakdown(usageSummary([
-      call({ success: false, cost_usd: 0.4 }),
-      call({ success: true, cost_usd: null }),
-    ]))
-    expect(stage.failedCostUsd).toBeCloseTo(0.4)
-    expect(stage.partial).toBe(true)
-    expect(stage.failedPartial).toBe(false)
-  })
-
-  it('flags the failed figure when a FAILED call is itself unpriced', () => {
-    const [stage] = stageBreakdown(usageSummary([
-      call({ success: false, cost_usd: null }),
-      call({ success: true, cost_usd: 0.2 }),
-    ]))
-    expect(stage.failedPartial).toBe(true)
-  })
-
-  it('flags a failed call whose recorded cost covers only some turns', () => {
-    const [stage] = stageBreakdown(usageSummary([
-      call({ success: false, cost_usd: 0.4, cost_partial: true }),
-    ]))
-    expect(stage.failedPartial).toBe(true)
-  })
-})
-
 describe('spendAverages excludes floor-only costs from known-cost averages', () => {
-  const floorGroup = primaryGroups(result({
-    failures: [failure({
-      error_signature: 'floor',
-      token_usage: summary({
-        total_cost_usd: 0.5,
-        cost_partial: true,
-        calls: [call({ cost_usd: 0.5, cost_partial: true })],
-      }),
-    })],
-  }))
-  const exactGroup = primaryGroups(result({
-    failures: [failure({ error_signature: 'exact', token_usage: summary({ total_cost_usd: 0.2 }) })],
-  }))
+  const floorGroup = primaryGroups(result({ failures: [failure({ error_signature: 'floor', token_usage: summary({ total_cost_usd: 0.5, cost_partial: true, calls: [call({ cost_usd: 0.5, cost_partial: true })] }) })] }))
+  const exactGroup = primaryGroups(result({ failures: [failure({ error_signature: 'exact', token_usage: summary({ total_cost_usd: 0.2 }) })] }))
+  const unpricedCallGroup = primaryGroups(result({ failures: [failure({ error_signature: 'unpriced', token_usage: summary({ total_cost_usd: 0.9, cost_partial: false, calls: [call({ cost_usd: null })] }) })] }))
 
-  it('excludes a partial group rather than averaging its floor as known spend', () => {
-    const averages = spendAverages({ total_cost_usd: 0.7 }, 2, [...exactGroup, ...floorGroup], [])
+  it.each([
     // Only the exact group counts, so the mean is 0.2 — not (0.2 + 0.5) / 2.
-    expect(averages.costPerUniqueGroup).toBeCloseTo(0.2)
-    expect(averages.groupsWithKnownCost).toBe(1)
-    expect(averages.groupsWithFloorCost).toBe(1)
-    expect(averages.totalGroups).toBe(2)
-  })
-
-  it('excludes a group whose own calls carry an unpriced entry', () => {
-    const unpricedCallGroup = primaryGroups(result({
-      failures: [failure({
-        error_signature: 'unpriced',
-        token_usage: summary({ total_cost_usd: 0.9, cost_partial: false, calls: [call({ cost_usd: null })] }),
-      })],
-    }))
-    const averages = spendAverages({ total_cost_usd: 0.9 }, 1, unpricedCallGroup, [])
-    expect(averages.costPerUniqueGroup).toBeNull()
-    expect(averages.groupsWithFloorCost).toBe(1)
-  })
-
-  it('reports N/A when every priced group is a floor', () => {
-    expect(spendAverages({ total_cost_usd: 0.5 }, 1, floorGroup, []).costPerUniqueGroup).toBeNull()
+    { name: 'excludes a partial group rather than averaging its floor as known spend', run: () => spendAverages({ total_cost_usd: 0.7 }, 2, [...exactGroup, ...floorGroup], []), expected: { costPerUniqueGroup: 0.2, groupsWithKnownCost: 1, groupsWithFloorCost: 1, totalGroups: 2 } },
+    { name: 'excludes a group whose own calls carry an unpriced entry', run: () => spendAverages({ total_cost_usd: 0.9 }, 1, unpricedCallGroup, []), expected: { costPerUniqueGroup: null, groupsWithFloorCost: 1 } },
+    { name: 'reports N/A when every priced group is a floor', run: () => spendAverages({ total_cost_usd: 0.5 }, 1, floorGroup, []), expected: { costPerUniqueGroup: null } },
+  ])('$name', ({ run, expected: exp }) => {
+    const asRecord = run() as unknown as Record<string, number | null>
+    for (const [key, value] of Object.entries(exp)) {
+      if (value === null) expect(asRecord[key]).toBeNull()
+      else expect(asRecord[key]).toBeCloseTo(value)
+    }
   })
 })
 
 describe('costPerFailingTest inherits the job total disclosure', () => {
-  it('marks the average a lower bound when the job total is a floor', () => {
-    const usage = summary({
-      total_cost_usd: 0.03,
-      cost_partial: true,
-      calls: [call({ cost_usd: 0.03 }), call({ cost_usd: null })],
-    })
-    const averages = spendAverages(usage, 2, [], [])
-    expect(averages.costPerFailingTest).toBeCloseTo(0.015)
-    expect(averages.costPerFailingTestPartial).toBe(true)
-  })
-
-  it('leaves a completely priced job total unmarked', () => {
-    const usage = summary({ total_cost_usd: 0.4, cost_partial: false, calls: [call({ cost_usd: 0.4 })] })
-    expect(spendAverages(usage, 2, [], []).costPerFailingTestPartial).toBe(false)
-  })
-
-  it('flags a free $0 as complete, not as a floor', () => {
-    const usage = summary({ total_cost_usd: 0, cost_partial: false, calls: [call({ cost_usd: 0 })] })
-    expect(spendAverages(usage, 1, [], []).costPerFailingTestPartial).toBe(false)
-  })
-
-  it('recovers a legacy null total from the surviving calls instead of blanking', () => {
+  it.each([
+    { name: 'marks the average a lower bound when the job total is a floor', usage: () => summary({ total_cost_usd: 0.03, cost_partial: true, calls: [call({ cost_usd: 0.03 }), call({ cost_usd: null })] }), failing: 2, expectedPer: 0.015, expectedPartial: true },
+    { name: 'leaves a completely priced job total unmarked', usage: () => summary({ total_cost_usd: 0.4, cost_partial: false, calls: [call({ cost_usd: 0.4 })] }), failing: 2, expectedPartial: false },
+    { name: 'flags a free $0 as complete, not as a floor', usage: () => summary({ total_cost_usd: 0, cost_partial: false, calls: [call({ cost_usd: 0 })] }), failing: 1, expectedPartial: false },
     // The header resolves the same figure; the average must not stay N/A while the
     // header shows a real dollar amount.
-    const usage = summary({
-      total_cost_usd: null,
-      calls: [call({ cost_usd: 0.4 }), call({ cost_usd: 0.2 })],
-    })
-    const averages = spendAverages(usage, 2, [], [])
-    expect(averages.costPerFailingTest).toBeCloseTo(0.3)
-  })
-
-  it('keeps the average N/A when there is nothing to recover from', () => {
-    expect(spendAverages({ total_cost_usd: null, calls: [] }, 2, [], []).costPerFailingTest).toBeNull()
-    expect(spendAverages(null, 2, [], []).costPerFailingTest).toBeNull()
+    { name: 'recovers a legacy null total from the surviving calls instead of blanking', usage: () => summary({ total_cost_usd: null, calls: [call({ cost_usd: 0.4 }), call({ cost_usd: 0.2 })] }), failing: 2, expectedPer: 0.3 },
+    { name: 'keeps the average N/A when there is nothing to recover from', usage: () => summary({ total_cost_usd: null, calls: [] }), failing: 2, expectedPer: null },
+    { name: 'keeps the average N/A when there is no summary at all', usage: () => null, failing: 2, expectedPer: null },
+  ])('$name', ({ usage, failing, expectedPer, expectedPartial }) => {
+    const averages = spendAverages(usage(), failing, [], [])
+    if (expectedPer === null) expect(averages.costPerFailingTest).toBeNull()
+    else if (expectedPer !== undefined) expect(averages.costPerFailingTest).toBeCloseTo(expectedPer)
+    if (expectedPartial !== undefined) expect(averages.costPerFailingTestPartial).toBe(expectedPartial)
   })
 })

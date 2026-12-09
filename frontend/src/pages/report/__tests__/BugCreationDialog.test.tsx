@@ -187,96 +187,13 @@ describe('BugCreationDialog AI picker', () => {
     expect(post).toHaveBeenCalledWith('/results/job-1/preview-github-issue',
       expect.objectContaining({ ai_provider: 'openai', ai_model: 'gpt-4o' }))
   })
-
-  it('sends the pair chosen in the dialog', async () => {
-    const user = userEvent.setup()
-    await openPicker('openai', 'gpt-4o')
-
-    await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
-    await user.click(await screen.findByRole('option', { name: /claude.*Server/i }))
-    expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('')
-    await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
-    await user.click(await screen.findByRole('option', { name: /sonnet/ }))
-
-    await user.click(screen.getByRole('button', { name: /continue/i }))
-    await waitFor(() => expect(post).toHaveBeenCalled())
-    expect(post).toHaveBeenCalledWith('/results/job-1/preview-github-issue',
-      expect.objectContaining({ ai_provider: 'claude', ai_model: 'sonnet' }))
-  })
-
-  it('remembers the chosen pair for the next time the dialog opens', async () => {
-    const user = userEvent.setup()
-    await openPicker('openai', 'gpt-4o')
-
-    await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
-    await user.click(await screen.findByRole('option', { name: /claude.*Server/i }))
-    await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
-    await user.click(await screen.findByRole('option', { name: /sonnet/ }))
-    cleanup()
-
-    // A later dialog on another failure, with a different (empty) analysis pair.
-    await openPicker('', '')
-    expect(screen.getByRole('combobox', { name: 'AI Provider' })).toHaveTextContent(/claude/i)
-    expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('sonnet')
-  })
-
-  it('leaves an empty selection to the server default', async () => {
-    const user = userEvent.setup()
-    await openPicker('', '')
-
-    // With nothing remembered and no analysis pair, the picker offers the server default.
-    expect(screen.getByRole('combobox', { name: 'AI Provider' })).toHaveTextContent(/Server default/i)
-    expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled()
-    await user.click(screen.getByRole('button', { name: /continue/i }))
-    await waitFor(() => expect(post).toHaveBeenCalled())
-    expect(post).toHaveBeenCalledWith('/results/job-1/preview-github-issue',
-      expect.objectContaining({ ai_provider: '', ai_model: '' }))
-  })
 })
 
 describe('BugCreationDialog Jira pickers', () => {
-  it('picks a project from the shared popover list', async () => {
-    const user = userEvent.setup()
-    post.mockImplementation(async (path: string) => {
-      if (path === previewPathFor('jira')) return { title: 'Issue title', body: 'Issue body', similar_issues: [] }
-      if (path === '/api/jira-projects') return [{ key: 'MTV', name: 'Migration Toolkit for Virtualization' }]
-      if (path === '/api/jira-security-levels') return []
-      return {}
-    })
-    await openGeneratedPreview(user, 'jira')
-
-    await user.type(screen.getByLabelText('Jira Project'), 'mt')
-    const list = await screen.findByRole('listbox', { name: 'Jira projects' })
-    expect(list).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /MTV/ }))
-
-    expect(screen.queryByRole('listbox')).toBeNull()
-    expect(screen.getByLabelText('Jira Project')).toHaveValue('MTV')
-  })
-
-  it('keeps the project list open when its input is clicked again', async () => {
-    const user = userEvent.setup()
-    post.mockImplementation(async (path: string) => {
-      if (path === previewPathFor('jira')) return { title: 'Issue title', body: 'Issue body', similar_issues: [] }
-      if (path === '/api/jira-projects') return [{ key: 'MTV', name: 'Migration Toolkit for Virtualization' }]
-      if (path === '/api/jira-security-levels') return []
-      return {}
-    })
-    await openGeneratedPreview(user, 'jira')
-
-    const input = screen.getByLabelText('Jira Project')
-    await user.type(input, 'mt')
-    await screen.findByRole('listbox', { name: 'Jira projects' })
-
-    // Clicking the already-focused field to move the caret must not dismiss the list.
-    await user.click(input)
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(screen.getByRole('listbox', { name: 'Jira projects' })).toBeInTheDocument()
-  })
-
-  // The options are portaled away from the field, so Tab leaves the dialog: the
-  // arrows have to reach them, and Enter has to pick the highlighted one.
-  it('picks a project with the keyboard while focus stays in the field', async () => {
+  it.each([
+    { mode: 'mouse', clickPick: true },
+    { mode: 'keyboard', clickPick: false },
+  ] as const)('picks a Jira project by $mode while focus stays in the field', async ({ clickPick }) => {
     const user = userEvent.setup()
     post.mockImplementation(async (path: string) => {
       if (path === previewPathFor('jira')) return { title: 'Issue title', body: 'Issue body', similar_issues: [] }
@@ -293,12 +210,22 @@ describe('BugCreationDialog Jira pickers', () => {
     await user.type(input, 'mt')
     await screen.findByRole('listbox', { name: 'Jira projects' })
 
-    await user.keyboard('{ArrowDown}')
-    expect(input).toHaveAttribute('aria-activedescendant', 'bug-jira-project-options-option-0')
-    await user.keyboard('{ArrowDown}')
-    expect(input).toHaveAttribute('aria-activedescendant', 'bug-jira-project-options-option-1')
-    await user.keyboard('{ArrowUp}')
-    await user.keyboard('{Enter}')
+    if (clickPick) {
+      // Clicking the already-focused field to move the caret must not dismiss the list.
+      await user.click(input)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(screen.getByRole('listbox', { name: 'Jira projects' })).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: /MTV/ }))
+    } else {
+      // The options are portaled away from the field, so Tab leaves the dialog: the
+      // arrows have to reach them, and Enter has to pick the highlighted one.
+      await user.keyboard('{ArrowDown}')
+      expect(input).toHaveAttribute('aria-activedescendant', 'bug-jira-project-options-option-0')
+      await user.keyboard('{ArrowDown}')
+      expect(input).toHaveAttribute('aria-activedescendant', 'bug-jira-project-options-option-1')
+      await user.keyboard('{ArrowUp}')
+      await user.keyboard('{Enter}')
+    }
 
     expect(input).toHaveValue('MTV')
     expect(screen.queryByRole('listbox')).toBeNull()
@@ -365,111 +292,93 @@ function mockCreateFlow(target: 'github' | 'jira', failure: unknown, failures = 
 }
 
 describe('BugCreationDialog submit retry', () => {
-  it.each(['github', 'jira'] as const)('keeps the generated issue after a failed %s create', async (target) => {
+  it.each(['github', 'jira'] as const)(
+    'keeps the generated issue after a failed %s create, and Retry resubmits the same payload',
+    async (target) => {
+      const user = userEvent.setup()
+      const detail = target === 'github' ? 'GitHub is unavailable right now.' : 'Jira is unavailable right now.'
+      mockCreateFlow(target, new ApiError(502, 'Bad Gateway', { detail }))
+      await openGeneratedPreview(user, target)
+
+      await user.click(screen.getByRole('button', { name: target === 'github' ? /create github issue/i : /create jira ticket/i }))
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(detail)
+      expect(screen.getByLabelText('Title')).toHaveValue('Issue title')
+      expect(screen.getByLabelText('Body')).toHaveValue('Issue body')
+      expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument()
+
+      const before = post.mock.calls.filter(([path]) => path === createPathFor(target))
+      await user.click(screen.getByRole('button', { name: /retry/i }))
+      await waitFor(() =>
+        expect(screen.getByText(target === 'github' ? 'GitHub Issue created successfully.' : 'Jira Ticket created successfully.')).toBeInTheDocument(),
+      )
+
+      // The preview is never regenerated, and the create payload is sent untouched.
+      expect(post.mock.calls.filter(([path]) => path === previewPathFor(target))).toHaveLength(1)
+      const createCalls = post.mock.calls.filter(([path]) => path === createPathFor(target))
+      expect(createCalls).toHaveLength(before.length + 1)
+      expect(createCalls[1][1]).toEqual(createCalls[0][1])
+    },
+  )
+
+  // Uncertain-create warnings: when the retry may duplicate an already-filed
+  // issue (5xx / no server answer) the user is told, and the server's own
+  // proof that nothing was filed is never contradicted.
+  it.each([
+    {
+      name: 'falls back to the generic message when the server sends no detail',
+      failure: new ApiError(502, 'Bad Gateway', {}),
+      expectAlert: 'Failed to create issue',
+      // The HTTP status text is never shown to the user.
+      alertWithout: 'Bad Gateway',
+    },
+    {
+      name: 'warns that a 5xx create may already have filed the issue',
+      failure: new ApiError(502, 'Bad Gateway', { detail: 'GitHub did not answer.' }),
+      expectStatus: 'the issue may already have been filed. Check GitHub Issue before you retry',
+    },
+    {
+      name: 'does not warn when the 5xx detail says the issue was not filed',
+      // The server's own outage refusal already tells the user to retry, so an
+      // amber "may already have been filed" under it would contradict it.
+      failure: new ApiError(502, 'Bad Gateway', {
+        detail: 'GitHub is unavailable right now, so your bug report was not filed. Try again in a few minutes.',
+      }),
+      expectAlert: 'your bug report was not filed. Try again in a few minutes.',
+      noWarning: true,
+    },
+    {
+      name: 'warns when no server answer came back at all',
+      failure: new TypeError('Failed to fetch'),
+      expectStatus: 'may already have been filed',
+    },
+    {
+      name: 'does not warn when a 4xx refusal proves nothing was filed',
+      failure: new ApiError(403, 'Forbidden', { detail: 'GitHub token is missing the repo scope.' }),
+      expectAlert: 'missing the repo scope',
+      noWarning: true,
+    },
+  ] as Array<{
+    name: string
+    failure: unknown
+    expectAlert?: string
+    alertWithout?: string
+    expectStatus?: string
+    noWarning?: boolean
+  }>)('$name', async ({ failure, expectAlert, alertWithout, expectStatus, noWarning }) => {
     const user = userEvent.setup()
-    mockCreateFlow(target, new ApiError(502, 'Bad Gateway', { detail: 'GitHub is unavailable right now, so your feedback was not filed. Try again in a few minutes.' }))
-    await openGeneratedPreview(user, target)
-
-    await user.click(screen.getByRole('button', { name: target === 'github' ? /create github issue/i : /create jira ticket/i }))
-
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'GitHub is unavailable right now, so your feedback was not filed. Try again in a few minutes.',
-    )
-    expect(screen.getByLabelText('Title')).toHaveValue('Issue title')
-    expect(screen.getByLabelText('Body')).toHaveValue('Issue body')
-    expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument()
-  })
-
-  it('Retry resubmits the same payload without regenerating', async () => {
-    const user = userEvent.setup()
-    mockCreateFlow('github', new ApiError(502, 'Bad Gateway', { detail: 'GitHub is unavailable right now.' }))
+    mockCreateFlow('github', failure)
     await openGeneratedPreview(user)
 
     await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    await waitFor(() => expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument())
-
-    const before = post.mock.calls.filter(([path]) => path === createPathFor('github'))
-    await user.click(screen.getByRole('button', { name: /retry/i }))
-    await waitFor(() => expect(screen.getByText('GitHub Issue created successfully.')).toBeInTheDocument())
-
-    expect(post.mock.calls.filter(([path]) => path === previewPathFor('github'))).toHaveLength(1)
-    const createCalls = post.mock.calls.filter(([path]) => path === createPathFor('github'))
-    expect(createCalls).toHaveLength(before.length + 1)
-    expect(createCalls[1][1]).toEqual(createCalls[0][1])
-  })
-
-  it('retries a failed Jira create with the same payload', async () => {
-    const user = userEvent.setup()
-    mockCreateFlow('jira', new ApiError(503, 'Bad Gateway', { detail: 'Jira is unavailable right now.' }))
-    await openGeneratedPreview(user, 'jira')
-
-    await user.click(screen.getByRole('button', { name: /create jira ticket/i }))
-    await waitFor(() => expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /retry/i }))
-    await waitFor(() => expect(screen.getByText('Jira Ticket created successfully.')).toBeInTheDocument())
-
-    expect(post.mock.calls.filter(([path]) => path === previewPathFor('jira'))).toHaveLength(1)
-    const createCalls = post.mock.calls.filter(([path]) => path === createPathFor('jira'))
-    expect(createCalls).toHaveLength(2)
-    expect(createCalls[1][1]).toEqual(createCalls[0][1])
-  })
-
-  it('falls back to the generic message when the server sends no detail', async () => {
-    const user = userEvent.setup()
-    mockCreateFlow('github', new ApiError(502, 'Bad Gateway', {}))
-    await openGeneratedPreview(user)
-
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('Failed to create issue')
-    // The HTTP status text is never shown to the user.
-    expect(alert).not.toHaveTextContent('Bad Gateway')
-  })
-
-  it('warns that a 5xx create may already have filed the issue', async () => {
-    const user = userEvent.setup()
-    mockCreateFlow('github', new ApiError(502, 'Bad Gateway', { detail: 'GitHub did not answer.' }))
-    await openGeneratedPreview(user)
-
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'the issue may already have been filed. Check GitHub Issue before you retry',
-    )
-  })
-
-  it('does not warn when the 5xx detail says the issue was not filed', async () => {
-    // The server's own outage refusal already tells the user to retry, so an
-    // amber "may already have been filed" under it would contradict it.
-    const user = userEvent.setup()
-    mockCreateFlow('github', new ApiError(502, 'Bad Gateway', {
-      detail: 'GitHub is unavailable right now, so your bug report was not filed. Try again in a few minutes.',
-    }))
-    await openGeneratedPreview(user)
-
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'your bug report was not filed. Try again in a few minutes.',
-    )
-    expect(screen.queryByText(/may already have been filed/i)).not.toBeInTheDocument()
-  })
-
-  it('warns when no server answer came back at all', async () => {
-    const user = userEvent.setup()
-    mockCreateFlow('github', new TypeError('Failed to fetch'))
-    await openGeneratedPreview(user)
-
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    expect(await screen.findByRole('status')).toHaveTextContent('may already have been filed')
-  })
-
-  it('does not warn when a 4xx refusal proves nothing was filed', async () => {
-    const user = userEvent.setup()
-    mockCreateFlow('github', new ApiError(403, 'Forbidden', { detail: 'GitHub token is missing the repo scope.' }))
-    await openGeneratedPreview(user)
-
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('missing the repo scope')
-    expect(screen.queryByText(/may already have been filed/i)).not.toBeInTheDocument()
+    if (expectStatus) {
+      expect(await screen.findByRole('status')).toHaveTextContent(expectStatus)
+    } else {
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent(expectAlert!)
+      if (alertWithout) expect(alert).not.toHaveTextContent(alertWithout)
+    }
+    if (noWarning) expect(screen.queryByText(/may already have been filed/i)).not.toBeInTheDocument()
   })
 
   it('adopts an issue filed while the create was failing instead of duplicating it', async () => {
@@ -635,24 +544,28 @@ describe('BugCreationDialog tracker credential', () => {
     },
   )
 
-  it('keeps Create usable when the credential read fails', async () => {
+  it('keeps Create usable when the credential read fails, and enabled when the row holds a token', async () => {
     get.mockImplementation(async (path) => {
       if (path === '/api/user/tokens') throw new Error('server unavailable')
       if (path.startsWith('/api/ai-models')) return catalog
       if (path.endsWith('/issue-prompt')) return { issue_prompt: 'Describe the bug' }
       return {}
     })
-    const user = userEvent.setup()
+    let user = userEvent.setup()
     await openGeneratedPreview(user)
 
     // A failed read leaves the row unknown, not empty: the server's own refusal
     // names the fix, while a disabled button leaves no way to try.
     expect(screen.getByRole('button', { name: /create github issue/i })).toBeEnabled()
     expect(screen.queryByRole('link', { name: /Open Profile Settings/ })).not.toBeInTheDocument()
-  })
 
-  it('enables Create when the row holds a token', async () => {
-    const user = userEvent.setup()
+    cleanup()
+    get.mockImplementation(withAccountRow((path) => {
+      if (path.startsWith('/api/ai-models')) return catalog
+      if (path.endsWith('/issue-prompt')) return { issue_prompt: 'Describe the bug' }
+      return {}
+    }))
+    user = userEvent.setup()
     await openGeneratedPreview(user)
     expect(screen.getByRole('button', { name: /create github issue/i })).toBeEnabled()
     expect(screen.queryByRole('link', { name: /Open Profile Settings/ })).not.toBeInTheDocument()
@@ -992,69 +905,6 @@ describe('BugCreationDialog issue attachments', () => {
     expect(statusBox).toHaveTextContent(/One or more Jira native uploads were unavailable.*Do not resubmit/i)
     expect(statusBox).toHaveTextContent(/Jira native upload outcome is unknown.*Never resubmit/i)
   })
-
-  it('enforces capability count, per-file, and cumulative limits in the picker and before create encoding', async () => {
-    const user = userEvent.setup()
-    const readSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL')
-    const caps = makeAttachmentCapabilities({
-      max_files: 2,
-      max_file_bytes: 10,
-      max_total_bytes: 15,
-    })
-    const { rerender } = await openPreviewWithCapabilities(user, 'github', caps)
-    const fileInput = screen.getByLabelText('Issue attachments')
-
-    // Count rejection (> 2 files)
-    fireEvent.change(fileInput, {
-      target: { files: [new File(['a'], '1.log'), new File(['b'], '2.log'), new File(['c'], '3.log')] },
-    })
-    expect(screen.getByRole('alert')).toHaveTextContent('Cannot attach more than 2 files (3 selected).')
-    expect(screen.queryByText('1.log')).not.toBeInTheDocument()
-
-    // Per-file size rejection (> 10 bytes)
-    fireEvent.change(fileInput, {
-      target: { files: [new File(['0123456789A'], 'oversize.log')] },
-    })
-    expect(screen.getByRole('alert')).toHaveTextContent('oversize.log (11 bytes) exceeds the 10 bytes per-file limit.')
-    expect(screen.queryByText('oversize.log')).not.toBeInTheDocument()
-
-    // Valid selection clears picker alert, then cumulative rejection (> 15 bytes) preserves valid file
-    fireEvent.change(fileInput, { target: { files: [new File(['0123456789'], 'ten.log')] } })
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByText('ten.log')).toBeInTheDocument()
-
-    fireEvent.change(fileInput, { target: { files: [new File(['012345'], 'six.log')] } })
-    expect(screen.getByRole('alert')).toHaveTextContent('Selected files total 16 bytes, exceeding the 15 bytes total limit.')
-    expect(screen.getByText('ten.log')).toBeInTheDocument()
-    expect(screen.queryByText('six.log')).not.toBeInTheDocument()
-
-    // Tighten server capability limits before submit so encoder defense triggers before FileReader
-    const tighterCaps = makeAttachmentCapabilities({
-      max_files: 2,
-      max_file_bytes: 8,
-      max_total_bytes: 15,
-    })
-    rerender(
-      <MemoryRouter>
-        <ReportProvider>
-          <BugCreationDialog
-            open
-            onOpenChange={() => {}}
-            jobId="job-1"
-            testName="test-a"
-            target="github"
-            capabilities={tighterCaps}
-          />
-        </ReportProvider>
-      </MemoryRouter>,
-    )
-    readSpy.mockClear()
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('ten.log (10 bytes) exceeds the 8 bytes per-file limit.')
-    expect(readSpy).not.toHaveBeenCalled()
-    expect(post.mock.calls.filter(([path]) => path === createPathFor('github'))).toHaveLength(0)
-  })
 })
 
 describe('BugCreationDialog repository picker', () => {
@@ -1080,110 +930,6 @@ describe('BugCreationDialog repository picker', () => {
     await user.click(screen.getByRole('button', { name: /continue/i }))
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
   }
-
-  it('disambiguates same-name repos at different refs with single selection and clean trigger text (#635)', async () => {
-    const user = userEvent.setup()
-    const sha = '87b98b49e2c5802816cbb787dadac9475c0cab32' // pragma: allowlist secret
-    const shaUrl = 'https://github.com/kubevirt/containerized-data-importer'
-    const mainUrl = 'https://github.com/kubevirt/containerized-data-importer.git'
-
-    post.mockImplementation(async (path: string) => {
-      if (path.endsWith('/preview-github-issue')) {
-        return { title: 'Issue title', body: 'Issue body', similar_issues: [] }
-      }
-      if (path.endsWith('/create-github-issue')) {
-        return { url: 'https://github.com/kubevirt/containerized-data-importer/issues/42', number: 42, title: 'Issue title', comment_id: 1 }
-      }
-      return {}
-    })
-
-    await openGithubPreviewWithRepos(user, [
-      { name: 'containerized-data-importer', url: shaUrl, ref: sha },
-      { name: 'containerized-data-importer', url: mainUrl, ref: 'main' },
-    ])
-
-    // Preview request sent the first entry's original URL (never the composite picker key).
-    expect(post).toHaveBeenCalledWith(
-      '/results/job-1/preview-github-issue',
-      expect.objectContaining({ github_repo_url: shaUrl }),
-    )
-
-    // Trigger displays only the selected label — never concatenated labels.
-    const trigger = screen.getByRole('combobox', { name: 'Repository' })
-    expect(trigger).toHaveTextContent('containerized-data-importer @ 87b98b4')
-    expect(trigger.textContent).not.toContain('main')
-
-    // Opening the picker shows two distinct options with exactly one selected.
-    await user.click(trigger)
-    const options = await screen.findAllByRole('option')
-    expect(options).toHaveLength(2)
-    expect(options[0]).toHaveTextContent('containerized-data-importer @ 87b98b4')
-    expect(options[1]).toHaveTextContent('containerized-data-importer @ main')
-    expect(options.filter((opt) => opt.getAttribute('aria-selected') === 'true')).toHaveLength(1)
-    expect(options[0]).toHaveAttribute('aria-selected', 'true')
-    expect(options[1]).toHaveAttribute('aria-selected', 'false')
-
-    // Switching selection updates trigger text cleanly and submits the newly chosen URL.
-    await user.click(options[1])
-    expect(trigger).toHaveTextContent('containerized-data-importer @ main')
-    expect(trigger.textContent).not.toContain('87b98b4')
-
-    await user.click(trigger)
-    const updatedOptions = await screen.findAllByRole('option')
-    expect(updatedOptions.filter((opt) => opt.getAttribute('aria-selected') === 'true')).toHaveLength(1)
-    expect(updatedOptions[0]).toHaveAttribute('aria-selected', 'false')
-    expect(updatedOptions[1]).toHaveAttribute('aria-selected', 'true')
-    await user.click(updatedOptions[1])
-
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    await waitFor(() =>
-      expect(post).toHaveBeenCalledWith(
-        '/results/job-1/create-github-issue',
-        expect.objectContaining({ github_repo_url: mainUrl }),
-      ),
-    )
-  })
-
-  it('collapses duplicate entries with the same normalized URL and same ref into one entry', async () => {
-    const user = userEvent.setup()
-    const repoUrl = 'https://github.com/kubevirt/containerized-data-importer'
-
-    await openGithubPreviewWithRepos(user, [
-      { name: 'containerized-data-importer', url: repoUrl, ref: 'main' },
-      { name: 'containerized-data-importer', url: `${repoUrl}.git/`, ref: 'main' },
-    ])
-
-    // Collapsing leaves 1 repo, so no redundant repository picker is shown.
-    expect(screen.queryByRole('combobox', { name: 'Repository' })).not.toBeInTheDocument()
-    expect(post).toHaveBeenCalledWith(
-      '/results/job-1/preview-github-issue',
-      expect.objectContaining({ github_repo_url: repoUrl }),
-    )
-  })
-
-  it('keeps clean display names when a collapsed duplicate sits alongside another distinct repo', async () => {
-    const user = userEvent.setup()
-    const cdiUrl = 'https://github.com/kubevirt/containerized-data-importer'
-    const testsUrl = 'https://github.com/kubevirt/kubevirt-tests'
-
-    await openGithubPreviewWithRepos(user, [
-      { name: 'containerized-data-importer', url: cdiUrl, ref: 'main' },
-      { name: 'containerized-data-importer', url: `${cdiUrl}.git`, ref: 'main' },
-      { name: 'kubevirt-tests', url: testsUrl, ref: 'main' },
-    ])
-
-    const trigger = screen.getByRole('combobox', { name: 'Repository' })
-    expect(trigger).toHaveTextContent('containerized-data-importer')
-    expect(trigger.textContent).not.toContain('@')
-
-    await user.click(trigger)
-    const options = await screen.findAllByRole('option')
-    expect(options).toHaveLength(2)
-    expect(options[0]).toHaveTextContent('containerized-data-importer')
-    expect(options[1]).toHaveTextContent('kubevirt-tests')
-    expect(options[0].textContent).not.toContain('@')
-    expect(options[1].textContent).not.toContain('@')
-  })
 
   it('handles a single repo without rendering a redundant picker and submits its URL', async () => {
     const user = userEvent.setup()

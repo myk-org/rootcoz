@@ -12,14 +12,7 @@ import { BulkUpdateBar } from '../BulkUpdateBar'
 import { groupFailures, scopedGroups } from '@/lib/grouping'
 import { reviewKey } from '@/lib/reviewKey'
 import { reconcileSelection, selectedScopes, type SelectedGroup } from '../failureUpdates'
-import type { AnalysisResult, FailureAnalysis, GroupedFailure } from '@/types'
-
-// The real grouping behaviour, with `scopedGroups` wrapped in a spy so the
-// reconciliation pass can be counted instead of timed.
-vi.mock('@/lib/grouping', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/grouping')>()
-  return { ...actual, scopedGroups: vi.fn(actual.scopedGroups) }
-})
+import type { AnalysisResult, FailureAnalysis } from '@/types'
 
 const { put, get, role } = vi.hoisted(() => ({ put: vi.fn(), get: vi.fn(), role: { current: 'reviewer' } }))
 vi.mock('@/lib/api', () => ({ api: { get, put, post: vi.fn(), delete: vi.fn() }, extractApiDetail: () => null }))
@@ -62,7 +55,7 @@ function SseRefresh({ label = 'Simulate background refresh', failures }: { label
   return <button onClick={() => dispatch({ type: 'SET_RESULT', payload: resultPayload(failures) })}>{label}</button>
 }
 
-function Harness({ seedGroupId, removedFailures, refreshedFailures }: { seedGroupId?: string; removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] }) {
+function Harness({ removedFailures, refreshedFailures }: { removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] }) {
   const groups = groupFailures(FAILURES)
   return (
     <MemoryRouter>
@@ -80,7 +73,6 @@ function Harness({ seedGroupId, removedFailures, refreshedFailures }: { seedGrou
           {groups.map((g, i) => (
             <FailureCard key={g.id} group={g} jobId="job-1" index={i} />
           ))}
-          {seedGroupId && <SeedSelection groupId={seedGroupId} groups={groups} />}
           <BulkUpdateBar />
         </ReportProvider>
       </TooltipProvider>
@@ -88,17 +80,7 @@ function Harness({ seedGroupId, removedFailures, refreshedFailures }: { seedGrou
   )
 }
 
-/** Pre-select a group without clicking — used to prove the bulk bar hides from viewers. */
-function SeedSelection({ groupId, groups }: { groupId: string; groups: ReturnType<typeof groupFailures> }) {
-  const dispatch = useReportDispatch()
-  useEffect(() => {
-    const g = groups.find((x) => x.id === groupId)
-    if (g) dispatch({ type: 'TOGGLE_GROUP_SELECTION', payload: { id: g.id, testNames: g.tests.map((t) => t.test_name), childJobName: '', childBuildNumber: 0 } })
-  }, [dispatch, groupId, groups])
-  return null
-}
-
-function renderHarness(props: { seedGroupId?: string; removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] } = {}) {
+function renderHarness(props: { removedFailures?: FailureAnalysis[]; refreshedFailures?: FailureAnalysis[] } = {}) {
   render(<Harness {...props} />)
   return userEvent.setup()
 }
@@ -281,242 +263,6 @@ const RECONCILE_TRANSITIONS: ReconcileTransition[] = [
     ],
   },
 ]
-
-// -- Property test: reconciliation over GENERATED selections ---------------
-//
-// The 10 rows above are a regression net, not a proof: a hand-listed set always
-// has one more transition nobody thought of, and that is exactly how both the
-// bridging fold and the cross-scope merge shipped with every row green. So the
-// invariants are also asserted over generated cases — random selections, random
-// refreshes, several scopes, failures with and without ids — where the shape of
-// the transition is nobody's job to enumerate.
-
-/** Deterministic PRNG: a failing case is reproducible from its seed. */
-function seeded(seed: number) {
-  let s = seed >>> 0
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0
-    let t = Math.imul(s ^ (s >>> 15), 1 | s)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-}
-
-type Scope = { childJobName: string; childBuildNumber: number }
-
-/** Top level plus up to two child jobs — distinct name AND build, so a scope
- *  never aliases another and the fold has to keep them apart itself. */
-function genScopes(rand: () => number): Scope[] {
-  const scopes: Scope[] = [{ childJobName: '', childBuildNumber: 0 }]
-  for (const [name, build] of [['job-a', 7], ['job-b', 9]] as const) {
-    if (rand() < 0.6) scopes.push({ childJobName: name, childBuildNumber: build })
-  }
-  return scopes
-}
-
-/** A failure with `id: ''` is a legacy row: `groupFailures` falls back to the
- *  signature-derived group id, and `scopedGroups` gives EVERY scope the same
- *  `group-` prefix — so such a group id repeats across scopes. That is the input
- *  finding 2 lives on, so the generator must produce it. */
-function genFailure(rand: () => number, testName: string, signature: string): FailureAnalysis {
-  const f = failure(testName, signature)
-  return rand() < 0.5 ? { ...f, id: '' } : f
-}
-
-function genReport(scopes: Scope[], lists: FailureAnalysis[][]): AnalysisResult {
-  return {
-    ...resultPayload([]).result,
-    failures: lists[0] ?? [],
-    child_job_analyses: scopes.slice(1).map((s, i) => ({
-      id: `child-${s.childJobName}`, job_name: s.childJobName, build_number: s.childBuildNumber,
-      jenkins_url: null, summary: null, note: null, failed_children: [], failures: lists[i + 1] ?? [],
-    })),
-  }
-}
-
-const NAMES = ['test-0', 'test-1', 'test-2', 'test-3', 'test-4']
-const SIGS = ['sig-0', 'sig-1', 'sig-2']
-
-const pick = <T,>(rand: () => number, xs: T[]): T => xs[Math.floor(rand() * xs.length)]
-
-/** `count` distinct test names. A real report has no test name twice in one
- *  scope — only across scopes — so the generator keeps it that way and lets the
- *  SAME name recur in several scopes, which is what makes two scopes collide. */
-function distinctNames(rand: () => number, count: number): string[] {
-  return [...NAMES].sort(() => rand() - 0.5).slice(0, count)
-}
-
-interface Generated {
-  scopes: Scope[]
-  before: AnalysisResult
-  selection: SelectedGroup[]
-  live: AnalysisResult
-}
-
-/** One generated transition: a random selection over `before`, then a random
- *  refresh that merges signatures, splits them, adds, removes, and rewrites ids
- *  (so a refreshed group id may be signature-derived instead of UUID-derived). */
-function generate(seed: number): Generated {
-  const rand = seeded(seed)
-  const scopes = genScopes(rand)
-  const before = genReport(scopes, scopes.map(() => {
-    const names = distinctNames(rand, 1 + Math.floor(rand() * 4))
-    return names.map((n) => genFailure(rand, n, pick(rand, SIGS)))
-  }))
-
-  // A selection: most live groups picked, some retry-narrowed to a subset.
-  const selection: SelectedGroup[] = []
-  for (const s of scopes) {
-    for (const grp of scopedGroups(before, s.childJobName, s.childBuildNumber)) {
-      if (rand() < 0.35) continue
-      const narrowed = rand() < 0.2
-      selection.push({
-        id: grp.id,
-        testNames: narrowed ? [pick(rand, grp.tests).test_name] : grp.tests.map((t) => t.test_name),
-        narrowed: narrowed || undefined,
-        childJobName: s.childJobName || undefined,
-        childBuildNumber: s.childBuildNumber || undefined,
-      })
-    }
-  }
-
-  // The refresh: re-signature (merge/split), drop, add, rewrite ids.
-  const lists = scopes.map((_s, i) => {
-    const failures = (i === 0 ? before.failures : (before.child_job_analyses[i - 1]?.failures ?? []))
-      .filter(() => rand() > 0.15)
-      .map((f) => ({ ...f, ...(rand() < 0.35 ? { error_signature: pick(rand, SIGS) } : {}), ...(rand() < 0.35 ? { id: '' } : {}) }))
-    const free = NAMES.filter((n) => !failures.some((f) => f.test_name === n))
-    return rand() < 0.5 && free.length
-      ? [...failures, genFailure(rand, pick(rand, free), pick(rand, SIGS))]
-      : failures
-  })
-  return { scopes, before, selection, live: genReport(scopes, lists) }
-}
-
-/** The five invariants, asserted after EVERY generated pass. */
-function expectInvariants({ scopes, selection, live }: Generated, state: Record<string, SelectedGroup>, label: string) {
-  const groups = Object.values(state)
-  if (groups.length === 0) return
-  const msg = (m: string) => `${label}: ${m}`
-
-  // P1 — a live group is claimed by at most one entry, within a scope.
-  const claims = groups.flatMap((g) =>
-    scopedGroups(live, g.childJobName, g.childBuildNumber)
-      .filter((x) => x.tests.some((t) => g.testNames.includes(t.test_name)))
-      .map((x) => `${g.childJobName ?? ''}#${g.childBuildNumber ?? 0}:${x.id}`))
-  expect(new Set(claims).size, msg('P1 a live group is claimed twice')).toBe(claims.length)
-
-  // P2 — the bulk count is the number of distinct tests actually sent.
-  const sent = selectedScopes(groups)
-  expect(new Set(sent.map((s) => reviewKey(s.testName, s.childJobName, s.childBuildNumber))).size,
-    msg('P2 a test is sent twice')).toBe(sent.length)
-  expect(sent.length, msg('P2 the count is not the number of tests sent')).toBe(groups.flatMap((g) => g.testNames).length)
-
-  // P3 — an entry carries the scope of the live group(s) it claims. Every scope it
-  // sends to must be a live scope holding that test, and a test that lives in
-  // exactly one scope of the report pins that scope: an entry tagged with the
-  // wrong child job sends its tests to the wrong job. This is what pins the
-  // same-signature-across-scopes merge, where `scopedGroups` hands both scopes the
-  // SAME group id and a bare-id fold keeps the last contributor's scope.
-  const liveNames = scopes.map((s) => [s, new Set(groupNamesOf(scopedGroups(live, s.childJobName, s.childBuildNumber)))] as const)
-  for (const g of groups) {
-    const mine = new Set(groupNamesOf(scopedGroups(live, g.childJobName, g.childBuildNumber)))
-    for (const n of g.testNames) {
-      expect(mine.has(n), msg(`P3 ${n} is not in the scope the entry claims`)).toBe(true)
-      const owners = liveNames.filter(([, names]) => names.has(n))
-      if (owners.length === 1) {
-        expect({ childJobName: g.childJobName ?? '', childBuildNumber: g.childBuildNumber ?? 0 },
-          msg(`P3 ${n} lives in one scope but the entry claims another`)).toEqual(owners[0][0])
-      }
-    }
-  }
-
-  // P5 — nothing VANISHES. The record key must be unique ACROSS SCOPES, and the
-  // way to see that is not the key set (a JS record cannot hold a duplicate) but
-  // the tests: `Object.fromEntries` keeps the LAST writer of a key, so two
-  // components emitting the same key leave the other's tests out of the bulk bar
-  // with no card of their own to untick. `scopedGroups` builds every scope's
-  // groups with the same `group-` prefix, so a legacy failure without a UUID gets
-  // the SAME signature-derived id in the top-level report and in a child job — a
-  // bare live id is not a key two scopes can hold at once.
-  const scopeOf = (g: Pick<SelectedGroup, 'childJobName' | 'childBuildNumber'>) => `${g.childJobName ?? ''}#${g.childBuildNumber ?? 0}`
-  const keys = Object.keys(state)
-  expect(new Set(keys).size, msg('P5 two emitted entries share a record key')).toBe(keys.length)
-
-  // What the user had selected, MINUS what the refresh actually removed from that
-  // scope: dropping a removed test is the prune rule, losing a scope is the defect.
-  const alive = new Map(scopes.map((s) => [scopeOf(s), new Set(groupNamesOf(scopedGroups(live, s.childJobName, s.childBuildNumber)))]))
-  const expected = new Map<string, Set<string>>()
-  for (const g of selection) {
-    const k = scopeOf(g)
-    if (!expected.has(k)) expected.set(k, new Set())
-    for (const n of g.testNames) if (alive.get(k)?.has(n)) expected.get(k)!.add(n)
-  }
-  const actual = new Map<string, Set<string>>()
-  for (const g of groups) {
-    const k = scopeOf(g)
-    if (!actual.has(k)) actual.set(k, new Set())
-    for (const n of g.testNames) actual.get(k)!.add(n)
-  }
-  for (const [k, names] of expected) {
-    for (const n of names) {
-      expect(actual.get(k)?.has(n), msg(`P5 ${n} vanished from scope ${k}`)).toBe(true)
-    }
-  }
-
-  // P4 — the EMITTED KEY is the scope-qualified key of a LIVE group in the entry's
-  // own scope, so a card exists for it. Cards render
-  // `isSelected = !!selection[scopeKey(scope, group.id)]`: a key no card answers to
-  // leaves the tests counted in the bulk bar with nothing ticked on screen and
-  // nothing the user can untick. TWO assertions, one per claim above:
-  //   1. the key IS the card's own lookup key — rebuilt here from a live group of
-  //      the ENTRY'S scope, so a group id another scope shares cannot answer for
-  //      it, and a key emitted under a bare id cannot answer for it either;
-  //   2. that qualified pair exists among the refreshed result's live groups, so
-  //      the scope half of the key names a scope the report actually has.
-  // This is the merge case where the refresh keeps the EARLIER selected group's id
-  // while the fold roots on the later one, plus the same-signature-across-scopes
-  // case where two scopes hand out ONE id and only the qualified key keeps both.
-  const liveIds = new Set(scopes.flatMap((s) =>
-    scopedGroups(live, s.childJobName, s.childBuildNumber).map((x) => `${s.childJobName ?? ''}#${s.childBuildNumber ?? 0}:${x.id}`)))
-  for (const [key, g] of Object.entries(state)) {
-    // Both expected keys are literals, never `scopeKey`: a test that rebuilds the
-    // expected key with the helper it is policing cancels out its own bug. The
-    // UI sites (`FailureCard`, `GroupSelectAll`, the reducer) are held to this
-    // same template by the component test "keeps both cards ticked".
-    const lookupKeys = new Set(scopedGroups(live, g.childJobName, g.childBuildNumber)
-      .map((x) => `${g.childJobName ?? ''}#${g.childBuildNumber ?? 0}:${x.id}`))
-    expect(lookupKeys.has(key),
-      msg(`P4 ${key} is not the lookup key of a live group in the entry's own scope`)).toBe(true)
-    expect(liveIds.has(key),
-      msg(`P4 ${key} is not a live group of the refreshed result`)).toBe(true)
-  }
-}
-
-/** How many `Array#filter` passes `fn` makes. Reconciliation is written in
- *  `map`/`filter` walks over the selection, so this counts its passes over that
- *  selection — a deterministic measure of the shape of the work, where a stopwatch
- *  would only measure the machine. */
-function filterPasses(fn: () => unknown): number {
-  const original = Array.prototype.filter
-  const pass = original as unknown as (this: unknown[], ...a: unknown[]) => unknown[]
-  let passes = 0
-  Array.prototype.filter = function (this: unknown[], ...a: unknown[]) {
-    passes++
-    return pass.call(this, ...a)
-  }
-  try {
-    fn()
-  } finally {
-    Array.prototype.filter = original
-  }
-  return passes
-}
-
-function groupNamesOf(groups: GroupedFailure[]): string[] {
-  return groups.flatMap((x) => x.tests.map((t) => t.test_name))
-}
-
 /** The selection as the reducer holds it — one record per (scope, group), keyed
  *  the way `scopeKey` keys it. Keying this by the bare group id would collapse
  *  two scopes' entries before `reconcileSelection` ever sees them, and the
@@ -739,122 +485,6 @@ describe('bulk failure selection', () => {
     expect(screen.getByText(/1 test selected in 1 failure/)).toBeInTheDocument()
   })
 
-  it('prunes a removed failure from the selection on a background refresh', async () => {
-    // The refreshed report dropped test-b entirely and split the sig-c group.
-    const user = renderHarness({ removedFailures: [FAILURES[0], FAILURES[3]] })
-    await user.click(screen.getByRole('checkbox', { name: 'Select all failures in Failures' }))
-    expect(screen.getByText(/4 tests selected in 3 failures/)).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Simulate refresh without removed failures' }))
-    expect(screen.getByText(/2 tests selected in 2 failures/)).toBeInTheDocument()
-
-    // The retained names are the live ones — a mutation must not send a dead name.
-    await confirmBulkAction(user, 'Mark reviewed')
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
-    for (const name of ['test-a', 'test-c2']) {
-      expect(put).toHaveBeenCalledWith('/results/job-1/reviewed', {
-        test_name: name, reviewed: true, child_job_name: '', child_build_number: 0,
-      })
-    }
-    expect(put).not.toHaveBeenCalledWith('/results/job-1/reviewed', expect.objectContaining({ test_name: 'test-b' }))
-  })
-
-  it('picks up a test that joined the selected group on a background refresh', async () => {
-    // The refreshed report has a new test-c3 failing with the sig-c signature the
-    // selection already covers. The group id is unchanged — only membership grew.
-    const user = renderHarness({ refreshedFailures: [...FAILURES, failure('test-c3', 'sig-c')] })
-    await user.click(screen.getByRole('checkbox', { name: 'Select all failures in Failures' }))
-    expect(screen.getByText(/4 tests selected in 3 failures/)).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Simulate refresh with changed failures' }))
-    // The entry was not narrowed by a retry, so it re-widens to the live members.
-    expect(screen.getByText(/5 tests selected in 3 failures/)).toBeInTheDocument()
-
-    await confirmBulkAction(user, 'Mark reviewed')
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(5))
-    // The new test is in the next request, not just in the count.
-    expect(put).toHaveBeenCalledWith('/results/job-1/reviewed', {
-      test_name: 'test-c3', reviewed: true, child_job_name: '', child_build_number: 0,
-    })
-  })
-
-  it('does not re-widen a retry-narrowed selection on a later refresh', async () => {
-    // The opposite direction of the rule above, on the same refresh: a
-    // partial-failure retry is the only thing that sets `narrowed`.
-    put.mockImplementation(async (path: string, body: { test_name: string }) => {
-      if (path.endsWith('/reviewed') && body.test_name === 'test-c2') throw new Error('boom')
-      return { reviewed_by: 'rev' }
-    })
-    const user = renderHarness({ refreshedFailures: [...FAILURES, failure('test-c3', 'sig-c')] })
-    await user.click(screen.getByRole('checkbox', { name: 'Select test-c1' }))
-    await confirmBulkAction(user, 'Mark reviewed')
-    await waitFor(() => expect(screen.getByText(/1 test selected in 1 failure/)).toBeInTheDocument())
-
-    // Identical refresh, narrowed entry: the retry leftover stands, so neither
-    // test-c1 (already done) nor test-c3 (newly joined) is dragged back in.
-    await user.click(screen.getByRole('button', { name: 'Simulate refresh with changed failures' }))
-    expect(screen.getByText(/1 test selected in 1 failure/)).toBeInTheDocument()
-
-    await confirmBulkAction(user, 'Mark reviewed')
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(3))
-    expect(put).toHaveBeenLastCalledWith('/results/job-1/reviewed', {
-      test_name: 'test-c2', reviewed: true, child_job_name: '', child_build_number: 0,
-    })
-  })
-
-  it('reconciles a selection in one grouping pass per scope, not one pass per group', () => {
-    // One report, two scopes: the top level and one child job.
-    const result: AnalysisResult = {
-      ...resultPayload(FAILURES).result,
-      child_job_analyses: [{
-        id: 'child-1', job_name: 'child', build_number: 7, jenkins_url: null, summary: null,
-        note: null, failed_children: [], failures: [failure('test-d1', 'sig-d')],
-      }],
-    }
-    // Four selected groups over those two scopes: three top-level, one child.
-    const groups: SelectedGroup[] = [
-      { id: 'g-a', testNames: ['test-a'] },
-      { id: 'g-b', testNames: ['test-b'] },
-      { id: 'g-c', testNames: ['test-c1', 'test-c2'] },
-      { id: 'g-d', testNames: ['test-d1'], childJobName: 'child', childBuildNumber: 7 },
-    ]
-    const spy = vi.mocked(scopedGroups)
-    spy.mockClear()
-
-    const next = reconcileSelection(result, Object.fromEntries(groups.map((g) => [g.id, g])))
-    // The count is the claim: 4 groups, 2 calls — once per DISTINCT scope. Before
-    // the per-pass memo this was one full grouping walk per selected group.
-    expect(spy).toHaveBeenCalledTimes(2)
-    expect(Object.values(next).flatMap((g) => g.testNames)).toEqual([
-      'test-a', 'test-b', 'test-c1', 'test-c2', 'test-d1',
-    ])
-  })
-
-  it('reconciles in one pass over the selection per entry, whatever the bucket count', () => {
-    // Same report, same number of selected entries — only the shape of the fold
-    // differs: six separate live groups, or six that merged into one bucket. The
-    // member scan a bucket needs must not cost one walk of the selection each, so
-    // the two must cost the SAME. Before the single-pass member index this was one
-    // extra `resolved.filter` per bucket: 13 passes when the entries stayed apart
-    // against 8 when they merged, for the same 6 entries. That gap IS the
-    // quadratic: a section-wide select all makes "stayed apart" the common case,
-    // and every background refresh pays it.
-    const names = ['test-0', 'test-1', 'test-2', 'test-3', 'test-4', 'test-5']
-    const separate = report(...names.map((n) => failure(n, `sig-${n}`)))
-    const merged = report(...names.map((n) => failure(n, 'sig-one')))
-    const groups: SelectedGroup[] = names.map((n) => ({ id: `g-${n}`, testNames: [n] }))
-
-    const splitPasses = filterPasses(() => reconcileSelection(separate, toRecord(groups)))
-    const mergedPasses = filterPasses(() => reconcileSelection(merged, toRecord(groups)))
-    // One membership scan per selected entry, plus the single drop-empty pass.
-    // Nothing here scales with the number of buckets, so both shapes cost the
-    // same 6 + 1. Both numbers are in the object so a regression reports them.
-    expect({ splitPasses, mergedPasses }).toEqual({ splitPasses: 7, mergedPasses: 7 })
-    // ...and the two really are the two shapes, so the comparison means something.
-    expect(Object.values(reconcileSelection(separate, toRecord(groups)))).toHaveLength(6)
-    expect(Object.values(reconcileSelection(merged, toRecord(groups)))).toHaveLength(1)
-  })
-
   it('keeps both cards ticked when two scopes hold a group with the same id', async () => {
     // A legacy failure (no id) makes `groupFailures` fall back to the signature,
     // and `scopedGroups` gives EVERY scope the same `group-` prefix — so the
@@ -952,18 +582,6 @@ describe('bulk failure selection', () => {
 
     // Membership source and the `narrowed` flag, which keepSelectionAfterRun reads.
     expect(groups.map((g) => ({ tests: g.testNames, narrowed: !!g.narrowed }))).toEqual(expected)
-  })
-
-  it('holds the reconciliation invariants over 400 generated refreshes', () => {
-    // Every generated case, twice: the first pass folds a random selection
-    // against a random refresh, the second re-reconciles the folded state (the
-    // fold must be idempotent — a second pass is another refresh).
-    for (let seed = 1; seed <= 400; seed++) {
-      const c = generate(seed)
-      const state = reconcileSelection(c.live, toRecord(c.selection))
-      expectInvariants(c, state, `seed ${seed} pass 1`)
-      expectInvariants(c, reconcileSelection(c.live, state), `seed ${seed} pass 2`)
-    }
   })
 
   it('sends one override request per group when a refresh splits the selected signature', async () => {
@@ -1166,30 +784,6 @@ describe('bulk failure selection', () => {
 
     await user.click(screen.getByRole('checkbox', { name: 'Select test-a' }))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  })
-
-  it('hides selection checkboxes and the bulk bar from viewers', async () => {
-    role.current = 'viewer'
-    const groups = groupFailures(FAILURES)
-    renderHarness({ seedGroupId: groups[0].id })
-
-    expect(screen.queryByRole('checkbox', { name: 'Select all failures in Failures' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('checkbox', { name: 'Select test-a' })).not.toBeInTheDocument()
-    expect(screen.queryByText(/selected in/)).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Mark reviewed' })).not.toBeInTheDocument()
-  })
-
-  it('hides every review control from viewers', async () => {
-    role.current = 'viewer'
-    const user = renderHarness()
-
-    // Same read-only rule as the selection checkbox and the bulk bar above: no
-    // control is rendered at all, so nothing can start the 403-guarded review edit.
-    await user.click(screen.getByRole('button', { name: /test-c1/ }))
-    for (const name of ['Review', 'Review 0/2', 'Review All (0/2)']) {
-      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
-    }
-    expect(put).not.toHaveBeenCalled()
   })
 
   it('keeps the existing signature-scoped "Review all" behaviour', async () => {

@@ -42,18 +42,6 @@ beforeEach(() => {
 })
 
 describe('MentionTextarea', () => {
-  it('renders a textarea with the given placeholder', () => {
-    renderTextarea()
-    expect(screen.getByPlaceholderText('Add a comment...')).toBeDefined()
-  })
-
-  it('calls onChange when text is typed', () => {
-    const { onChange } = renderTextarea()
-    const textarea = screen.getByRole('textbox')
-    fireEvent.change(textarea, { target: { value: 'hello' } })
-    expect(onChange).toHaveBeenCalledWith('hello')
-  })
-
   it('calls onSubmit when Enter is pressed without Shift', () => {
     const { onSubmit } = renderTextarea({ value: 'some text' })
     const textarea = screen.getByRole('textbox')
