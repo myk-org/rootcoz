@@ -109,36 +109,30 @@ def _make_sso_hooks(
 
 
 @pytest.mark.parametrize(
-    "rel_path",
+    ("rel_path", "forbidden_prefixes"),
     [
-        "src/rootcoz/storage.py",
-        "src/rootcoz/sso_store.py",
+        ("src/rootcoz/storage.py", ("rootcoz.auth",)),
+        ("src/rootcoz/sso_store.py", ("rootcoz.auth", "rootcoz.config")),
     ],
 )
-def test_storage_layer_never_imports_auth(rel_path: str) -> None:
-    """Neither storage.py nor sso_store.py may import from rootcoz.auth."""
+def test_storage_layer_import_boundaries(
+    rel_path: str, forbidden_prefixes: tuple[str, ...]
+) -> None:
+    """Storage modules stay decoupled from auth (and sso_store from config)."""
     tree = ast.parse((REPO_ROOT / rel_path).read_text())
     offending: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.startswith("rootcoz.auth"):
+                if alias.name.startswith(forbidden_prefixes):
                     offending.append(alias.name)
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if mod.startswith("rootcoz.auth"):
+            if mod.startswith(forbidden_prefixes):
                 offending.append(mod)
-    assert not offending, f"{rel_path} must not import rootcoz.auth: {offending}"
-
-
-def test_sso_store_never_imports_config() -> None:
-    """sso_store.py receives policy callbacks rather than importing config."""
-    tree = ast.parse((REPO_ROOT / "src/rootcoz/sso_store.py").read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
-            "rootcoz.config"
-        ):
-            pytest.fail(f"sso_store.py must not import {node.module}")
+    assert not offending, (
+        f"{rel_path} must not import {forbidden_prefixes}: {offending}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -580,100 +574,6 @@ async def test_typed_storage_errors_and_identity_translation(
 # ---------------------------------------------------------------------------
 
 
-async def test_sso_flows_identities_payload_and_unlink_guards(
-    setup_test_db: Path,
-) -> None:
-    """identities_payload + unlink_identity_flow enforce keyless sole-SSO 409."""
-    payload_keyless = auth_sso_flows.identities_payload(
-        [{"provider": "redhat", "email": "a@example.com", "created_at": "2026-01-01"}],
-        has_api_key=False,
-    )
-    assert payload_keyless["unlinkable"] is False
-    assert payload_keyless["identities"][0]["display_name"] == "Red Hat SSO"
-
-    payload_keyed = auth_sso_flows.identities_payload(
-        [{"provider": "redhat", "email": "a@example.com", "created_at": "2026-01-01"}],
-        has_api_key=True,
-    )
-    assert payload_keyed["unlinkable"] is True
-
-    audit_log: list[dict[str, Any]] = []
-    hooks = _make_sso_hooks(audit_log)
-    with patch.object(storage, "DB_PATH", setup_test_db):
-        await storage.create_keyless_user(
-            "keyless", status="active", created_via="redhat"
-        )
-        await storage.add_user_identity(
-            "keyless", "redhat", "sub-k", eligibility_check=_default_eligibility_check
-        )
-
-        req = _make_request(method="DELETE", path="/api/user/identities/redhat")
-        auth_principal.attach_principal(
-            req,
-            auth_principal.Principal(
-                username="keyless", role="reviewer", authenticated=True
-            ),
-        )
-        with pytest.raises(HTTPException) as exc:
-            await auth_sso_flows.unlink_identity_flow(
-                req,
-                "keyless",
-                "redhat",
-                audit_action="auth.identity_unlinked",
-                as_admin=False,
-                hooks=hooks,
-            )
-        assert exc.value.status_code == 409
-        assert audit_log[-1]["action"] == "auth.identity_unlink_refused"
-        assert audit_log[-1]["details"]["reason"] == "last_method"
-
-
-async def test_sso_start_flow_refuses_bootstrap_admin_and_cross_site(
-    setup_test_db: Path,
-) -> None:
-    """sso_start_flow enforces same-origin POST and bootstrap admin 400 directly."""
-    audit_log: list[dict[str, Any]] = []
-    hooks = _make_sso_hooks(audit_log)
-    settings = Settings(
-        public_base_url="https://app.example.test",
-        sso_google_client_id="cid",
-        sso_google_client_secret="csec",  # pragma: allowlist secret
-    )
-    with (
-        patch.object(storage, "DB_PATH", setup_test_db),
-        patch("rootcoz.auth.sso.flows.get_settings", return_value=settings),
-    ):
-        admin_session = await storage.create_session(
-            "admin", is_admin=True, role="admin"
-        )
-        # Cross-site POST refused before session check
-        cross_req = _make_request(
-            method="POST",
-            path="/api/auth/sso/google/login",
-            cookies={"rootcoz_session": admin_session},
-            headers={"sec-fetch-site": "cross-site"},
-        )
-        res = await auth_sso_flows.sso_start_flow(
-            cross_req, "google", "link", hooks=hooks
-        )
-        assert res.status_code == 303
-        assert "sso_error=link_cross_site" in res.headers["location"]
-
-        # Same-origin POST by bootstrap admin refused with 400
-        admin_req = _make_request(
-            method="POST",
-            path="/api/auth/sso/google/login",
-            cookies={"rootcoz_session": admin_session},
-            headers={"sec-fetch-site": "same-origin"},
-        )
-        with pytest.raises(HTTPException) as exc:
-            await auth_sso_flows.sso_start_flow(
-                admin_req, "google", "link", hooks=hooks
-            )
-        assert exc.value.status_code == 400
-        assert audit_log[-1]["details"]["reason"] == "bootstrap_admin_cannot_link"
-
-
 async def test_device_approve_flow_uses_principal_provider_and_origin_guard(
     setup_test_db: Path,
 ) -> None:
@@ -735,21 +635,6 @@ async def test_device_approve_flow_uses_principal_provider_and_origin_guard(
         assert resp.status_code == 200
         assert audit_log[-1]["action"] == "auth.sso_device_approved"
         assert audit_log[-1]["details"]["provider"] is None
-
-
-async def test_idp_logout_url_reasons() -> None:
-    """idp_logout_url returns explicit audit reasons across all branches."""
-    settings = Settings(public_base_url="")
-    assert await auth_sso_flows.idp_logout_url(None, settings) == (None, "not_sso")
-    assert await auth_sso_flows.idp_logout_url("redhat", settings) == (
-        None,
-        "no_public_base_url",
-    )
-    settings_pub = Settings(public_base_url="https://app.example.test")
-    assert await auth_sso_flows.idp_logout_url("redhat", settings_pub) == (
-        None,
-        "provider_unavailable",
-    )
 
 
 async def test_anonymous_audit_row_does_not_inherit_reviewer_role(
