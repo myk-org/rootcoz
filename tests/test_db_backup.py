@@ -73,6 +73,17 @@ def _leaked_backup_dirs(*roots: Path) -> list[Path]:
     return leaked
 
 
+def _choose_work_root(
+    db_path: Path, *, temp_root: Path | None, required_bytes: int
+) -> Path:
+    return db_backup._select_work_root(
+        db_path,
+        temp_root=temp_root,
+        required_bytes=required_bytes,
+        accept=lambda candidate: candidate,
+    )
+
+
 def _make_abandoned_staging_dir(
     root: Path, name: str, *, mtime: float | None = None
 ) -> Path:
@@ -473,16 +484,12 @@ class TestCreateCompressedDbBackup:
         monkeypatch.setattr(os, "statvfs", fake_statvfs)
 
         # Primary wins whenever it satisfies required_bytes, even if db_path.parent has more space.
-        chosen = db_backup._choose_work_root(
-            db_path, temp_root=primary, required_bytes=required
-        )
+        chosen = _choose_work_root(db_path, temp_root=primary, required_bytes=required)
         assert chosen == primary
 
         # Falls back to db_path.parent when primary lacks space.
         free_by_dir[primary.resolve()] = required // 2
-        chosen = db_backup._choose_work_root(
-            db_path, temp_root=primary, required_bytes=required
-        )
+        chosen = _choose_work_root(db_path, temp_root=primary, required_bytes=required)
         assert chosen == db_dir
 
         # Skips symlink primary and falls back to db_path.parent.
@@ -491,7 +498,7 @@ class TestCreateCompressedDbBackup:
         free_by_dir[real_target.resolve()] = required * 20
         symlink_primary = tmp_path / "symlink-primary"
         symlink_primary.symlink_to(real_target)
-        chosen = db_backup._choose_work_root(
+        chosen = _choose_work_root(
             db_path, temp_root=symlink_primary, required_bytes=required
         )
         assert chosen == db_dir
@@ -500,7 +507,7 @@ class TestCreateCompressedDbBackup:
         symlink_db_dir = tmp_path / "symlink-db-dir"
         symlink_db_dir.symlink_to(db_dir)
         with pytest.raises(db_backup.BackupStagingError):
-            db_backup._choose_work_root(
+            _choose_work_root(
                 symlink_db_dir / "results.db",
                 temp_root=symlink_primary,
                 required_bytes=required,
@@ -642,6 +649,7 @@ class TestCreateCompressedDbBackup:
     ) -> None:
         root = tmp_path / "staging"
         root.mkdir()
+        os.chmod(root, 0o700)
         cutoff = 1_700_000_000.0
 
         stale_dir = _make_abandoned_staging_dir(root, "db-backup-stale")
@@ -681,6 +689,7 @@ class TestCreateCompressedDbBackup:
         # Symlinked root directory is skipped without touching its target.
         symlink_root_target = tmp_path / "symlink-root-target"
         symlink_root_target.mkdir()
+        os.chmod(symlink_root_target, 0o700)
         nested_stale = _make_abandoned_staging_dir(
             symlink_root_target, "db-backup-in-symlink-target", mtime=cutoff - 60
         )
@@ -695,6 +704,7 @@ class TestCreateCompressedDbBackup:
     ) -> None:
         root = tmp_path / "staging"
         root.mkdir()
+        os.chmod(root, 0o700)
         cutoff = 1_700_000_000.0
 
         # Operator folder without a staging lock file must be ignored.
@@ -850,6 +860,7 @@ class TestCreateCompressedDbBackup:
     ) -> None:
         root = tmp_path / "staging"
         root.mkdir()
+        os.chmod(root, 0o700)
         target = _make_abandoned_staging_dir(root, "db-backup-toctou")
         (target / "snapshot.db").write_bytes(b"stale-payload")
 
@@ -889,6 +900,7 @@ class TestCreateCompressedDbBackup:
     ) -> None:
         root = tmp_path / "staging"
         root.mkdir()
+        os.chmod(root, 0o700)
         external_dir = tmp_path / "external-target"
         external_dir.mkdir()
         (external_dir / "keep.txt").write_bytes(b"intact")
@@ -918,6 +930,7 @@ class TestCreateCompressedDbBackup:
 
         temp_root = tmp_path / "staging"
         temp_root.mkdir()
+        os.chmod(temp_root, 0o700)
         real_flock = db_backup._flock_ex_nb
         reclaim_results: list[tuple[int, int]] = []
         dirs_before_reclaim: list[list[Path]] = []
@@ -1013,6 +1026,7 @@ class TestCreateCompressedDbBackup:
     ) -> None:
         root = tmp_path / "staging"
         root.mkdir()
+        os.chmod(root, 0o700)
         target = _make_abandoned_staging_dir(root, "db-backup-unlinked-lock")
         lock_path = target / db_backup._STAGING_LOCK_FILENAME
         (target / "snapshot.db").write_bytes(b"keep-me")
@@ -1042,6 +1056,7 @@ class TestCreateCompressedDbBackup:
     ) -> None:
         root = tmp_path / "staging"
         root.mkdir()
+        os.chmod(root, 0o700)
         future_cutoff = time.time() + 60
 
         # Non-private (group-readable / group-writable) dirs with 0o600 markers.
@@ -1215,7 +1230,7 @@ class TestCreateCompressedDbBackup:
 
         # Both primary and db_path.parent are 0o777 (world-writable, non-sticky) -> rejected.
         with pytest.raises(db_backup.BackupStagingError):
-            db_backup._choose_work_root(
+            _choose_work_root(
                 world_db_dir / "results.db",
                 temp_root=world_primary,
                 required_bytes=required,
@@ -1228,7 +1243,7 @@ class TestCreateCompressedDbBackup:
         assert stat.S_IMODE(group_dir.stat().st_mode) == 0o770
 
         assert (
-            db_backup._choose_work_root(
+            _choose_work_root(
                 group_dir / "results.db",
                 temp_root=world_primary,
                 required_bytes=required,
@@ -1236,7 +1251,7 @@ class TestCreateCompressedDbBackup:
             == group_dir
         )
         assert (
-            db_backup._choose_work_root(
+            _choose_work_root(
                 world_db_dir / "results.db",
                 temp_root=group_dir,
                 required_bytes=required,
@@ -1251,7 +1266,7 @@ class TestCreateCompressedDbBackup:
         assert stat.S_IMODE(sticky_primary.stat().st_mode) == 0o1777
 
         assert (
-            db_backup._choose_work_root(
+            _choose_work_root(
                 world_db_dir / "results.db",
                 temp_root=sticky_primary,
                 required_bytes=required,
@@ -1283,7 +1298,7 @@ class TestCreateCompressedDbBackup:
         monkeypatch.setattr(Path, "mkdir", _enospc_mkdir)
 
         with pytest.raises(db_backup.BackupStorageError) as exc_info:
-            db_backup._choose_work_root(
+            _choose_work_root(
                 symlink_db_dir / "results.db",
                 temp_root=missing_primary,
                 required_bytes=64 * 1024,
@@ -1472,7 +1487,7 @@ class TestCreateCompressedDbBackup:
         assert stat.S_IMODE(group_db_dir.stat().st_mode) == 0o770
 
         with pytest.raises(db_backup.BackupStagingError):
-            db_backup._choose_work_root(
+            _choose_work_root(
                 group_db_dir / "results.db",
                 temp_root=group_primary,
                 required_bytes=required,
@@ -1484,7 +1499,7 @@ class TestCreateCompressedDbBackup:
         assert stat.S_IMODE(private_dir.stat().st_mode) == 0o700
 
         assert (
-            db_backup._choose_work_root(
+            _choose_work_root(
                 group_db_dir / "results.db",
                 temp_root=private_dir,
                 required_bytes=required,
@@ -1492,7 +1507,7 @@ class TestCreateCompressedDbBackup:
             == private_dir
         )
         assert (
-            db_backup._choose_work_root(
+            _choose_work_root(
                 private_dir / "results.db",
                 temp_root=group_primary,
                 required_bytes=required,
@@ -1766,6 +1781,7 @@ class TestCreateCompressedDbBackup:
 
         staging = tmp_path / "staging"
         staging.mkdir()
+        os.chmod(staging, 0o700)
         renamed_dir = staging / "renamed-before-qc"
         real_connect = db_backup.sqlite3.connect
         real_verify = db_backup._verify_open_snapshot_inode
@@ -1946,21 +1962,49 @@ class TestCreateCompressedDbBackup:
             artifact.cleanup()
         assert not artifact.work_dir.exists()
 
+    def test_reclaim_skips_direct_entries_on_group_writable_root_but_sweeps_private_container(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "group-root"
+        root.mkdir()
+        os.chmod(root, 0o770)
+        assert stat.S_IMODE(root.stat().st_mode) == 0o770
+
+        direct = _make_abandoned_staging_dir(root, "db-backup-direct")
+        (direct / "snapshot.db").write_bytes(b"keep-direct")
+
+        container = root / db_backup._staging_parent_name(os.geteuid())
+        container.mkdir()
+        os.chmod(container, 0o700)
+        nested = _make_abandoned_staging_dir(container, "db-backup-in-container")
+        (nested / "snapshot.db").write_bytes(b"stale-nested")
+
+        reclaimed, seen = db_backup.reclaim_abandoned_backups(
+            [root], older_than=time.time() + 3600
+        )
+
+        assert (reclaimed, seen) == (1, 1)
+        assert direct.is_dir()
+        assert (direct / "snapshot.db").read_bytes() == b"keep-direct"
+        assert not nested.exists()
+        assert container.is_dir()
+        assert stat.S_IMODE(container.stat().st_mode) == 0o700
+
     @pytest.mark.parametrize(
         "reason", ["group_writable", "wrong_owner", "symlink", "regular_file"]
     )
     def test_unsafe_preexisting_staging_container_raises_without_deleting(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
     ) -> None:
-        db_path = tmp_path / "source" / "results.db"
-        db_path.parent.mkdir(parents=True)
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute("CREATE TABLE t (x INT)")
-            conn.commit()
-
         root = tmp_path / "group-root"
         root.mkdir()
         os.chmod(root, 0o770)
+
+        # Place db_path inside root so temp_root == db_path.parent (no safe fallback).
+        db_path = root / "results.db"
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
 
         container = root / db_backup._staging_parent_name(os.geteuid())
         symlink_target: Path | None = None
@@ -2019,6 +2063,107 @@ class TestCreateCompressedDbBackup:
             assert container.is_dir()
             assert stat.S_IMODE(container.stat().st_mode) == expected_mode
             assert sentinel is not None and sentinel.read_bytes() == b"untouched"
+
+    @pytest.mark.parametrize("reason", ["symlink", "group_writable"])
+    def test_squatted_temp_root_container_falls_back_to_db_parent_without_touching_container(
+        self, tmp_path: Path, reason: str
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        os.chmod(db_path.parent, 0o700)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (42)")
+            conn.commit()
+
+        temp_root = tmp_path / "group-temp"
+        temp_root.mkdir()
+        os.chmod(temp_root, 0o770)
+
+        container = temp_root / db_backup._staging_parent_name(os.geteuid())
+        symlink_target: Path | None = None
+        if reason == "symlink":
+            symlink_target = tmp_path / "symlink-target"
+            symlink_target.mkdir()
+            os.chmod(symlink_target, 0o700)
+            sentinel = symlink_target / "keep.txt"
+            sentinel.write_bytes(b"untouched")
+            container.symlink_to(symlink_target)
+        else:
+            container.mkdir()
+            os.chmod(container, 0o770)
+            sentinel = container / "keep.txt"
+            sentinel.write_bytes(b"untouched")
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=temp_root)
+        try:
+            assert artifact.work_dir.parent == db_path.parent
+            assert artifact.archive_path.is_file()
+            raw = zstd.decompress(artifact.archive_path.read_bytes())
+            assert len(raw) == artifact.uncompressed_bytes
+        finally:
+            artifact.cleanup()
+
+        assert not artifact.work_dir.exists()
+        if reason == "symlink":
+            assert container.is_symlink()
+            assert os.readlink(container) == str(symlink_target)
+        else:
+            assert container.is_dir()
+            assert stat.S_IMODE(container.stat().st_mode) == 0o770
+        assert sentinel.read_bytes() == b"untouched"
+
+    def test_full_temp_root_and_squatted_db_parent_raises_staging_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        os.chmod(db_path.parent, 0o770)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.execute("INSERT INTO t (x) VALUES (42)")
+            conn.commit()
+
+        temp_root = tmp_path / "full-temp"
+        temp_root.mkdir()
+        os.chmod(temp_root, 0o700)
+
+        symlink_target = tmp_path / "symlink-target"
+        symlink_target.mkdir()
+        os.chmod(symlink_target, 0o700)
+        container = db_path.parent / db_backup._staging_parent_name(os.geteuid())
+        container.symlink_to(symlink_target)
+
+        real_statvfs = os.statvfs
+        free_by_dir = {
+            temp_root.resolve(): 0,
+            db_path.parent.resolve(): 1024 * 1024 * 1024,
+        }
+
+        def fake_statvfs(path: os.PathLike[str] | str) -> Any:
+            resolved = Path(path).resolve()
+            if resolved in free_by_dir:
+                return SimpleNamespace(
+                    f_bavail=free_by_dir[resolved] // 4096,
+                    f_frsize=4096,
+                    f_flag=0,
+                )
+            return real_statvfs(path)
+
+        monkeypatch.setattr(os, "statvfs", fake_statvfs)
+
+        with pytest.raises(db_backup.BackupStagingError) as exc_info:
+            db_backup.create_compressed_db_backup(db_path, temp_root=temp_root)
+
+        assert not isinstance(exc_info.value, db_backup.BackupStorageError)
+        msg = str(exc_info.value)
+        assert f"{temp_root}: insufficient free space" in msg
+        assert (
+            f"{db_path.parent}: Failed opening backup staging container {container}"
+            in msg
+        )
+        assert container.is_symlink()
+        assert os.readlink(container) == str(symlink_target)
 
     @pytest.mark.parametrize("st_nlink", [1, 0, 3])
     def test_create_backup_staging_dir_st_nlink_validation(
@@ -3019,6 +3164,91 @@ class TestAdminDbBackupEndpoint:
             assert app_main._backup_threads_idle()
 
         asyncio.run(_drive_pre_header_disconnect())
+
+        assert cancel_observed_in_worker is True
+        assert seen_cancel_events[0] is not None and seen_cancel_events[0].is_set()
+        assert sent_statuses == [499]
+        assert len(staged_dirs) == 1
+        assert not staged_dirs[0].exists()
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        assert db_backup.try_acquire_backup_slot() is True
+        db_backup.release_backup_slot()
+
+        events = _db_backup_audit_events()
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "failure"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "client_disconnected"
+
+    def test_pre_header_disconnect_watcher_exception_aborts_worker_and_returns_499(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rootcoz import main as app_main
+
+        worker_entered = threading.Event()
+        seen_cancel_events: list[threading.Event | None] = []
+        cancel_observed_in_worker = False
+        staged_dirs: list[Path] = []
+        real_create = db_backup.create_compressed_db_backup
+
+        def waiting_backup(
+            db_path: Path,
+            *,
+            temp_root: Path | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> db_backup.DatabaseBackupArtifact:
+            nonlocal cancel_observed_in_worker
+            seen_cancel_events.append(cancel_event)
+            artifact = real_create(db_path, temp_root=temp_root)
+            staged_dirs.append(artifact.work_dir)
+            worker_entered.set()
+            assert cancel_event is not None
+            cancel_observed_in_worker = cancel_event.wait(timeout=5.0)
+            return artifact
+
+        monkeypatch.setattr(db_backup, "create_compressed_db_backup", waiting_backup)
+
+        sent_statuses: list[int] = []
+
+        async def _drive_watcher_exception() -> None:
+            fail_receive_event = asyncio.Event()
+            sent_request = False
+
+            async def failing_receive() -> dict[str, Any]:
+                nonlocal sent_request
+                if not sent_request:
+                    sent_request = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await fail_receive_event.wait()
+                raise RuntimeError("transport receive failed")
+
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ]
+            )
+
+            async def send(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.start":
+                    sent_statuses.append(message["status"])
+
+            req_task = asyncio.create_task(app_main.app(scope, failing_receive, send))
+            assert await asyncio.to_thread(worker_entered.wait, 5.0)
+            assert not app_main._backup_threads_idle()
+
+            fail_receive_event.set()
+            await req_task
+            await app_main._wait_for_backup_threads()
+            assert app_main._backup_threads_idle()
+
+        asyncio.run(_drive_watcher_exception())
 
         assert cancel_observed_in_worker is True
         assert seen_cancel_events[0] is not None and seen_cancel_events[0].is_set()
@@ -4490,3 +4720,58 @@ class TestBackupLifespanShutdown:
         assert cancel_event.is_set()
         assert main._backup_threads_idle() is True
         assert exited == []
+
+    @pytest.mark.asyncio
+    async def test_reclaim_abandoned_workspaces_tracks_backup_reclaim_thread(
+        self, temp_db_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz import main
+
+        entered = threading.Event()
+        release = threading.Event()
+        observed_active_in_worker: list[bool] = []
+        tracked_calls: list[Any] = []
+        real_start_tracked = main._start_tracked_backup_thread
+
+        def _spy_start_tracked(*args: Any, **kwargs: Any) -> Any:
+            tracked_calls.append((args, kwargs))
+            return real_start_tracked(*args, **kwargs)
+
+        def _blocking_reclaim(
+            roots: Any, *, older_than: float | None = None
+        ) -> tuple[int, int]:
+            with main._active_backup_threads_lock:
+                observed_active_in_worker.append(bool(main._active_backup_threads))
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return (0, 0)
+
+        async def _zero_pair(*_args: Any, **_kwargs: Any) -> tuple[int, int]:
+            return (0, 0)
+
+        async def _zero_chats(*_args: Any, **_kwargs: Any) -> tuple[int, int, set[str]]:
+            return (0, 0, set())
+
+        monkeypatch.setattr(main, "_start_tracked_backup_thread", _spy_start_tracked)
+        monkeypatch.setattr(db_backup, "reclaim_abandoned_backups", _blocking_reclaim)
+        monkeypatch.setattr(main, "_reclaim_workspace_trees", _zero_pair)
+        monkeypatch.setattr(main, "_reclaim_chat_workspaces", _zero_chats)
+        monkeypatch.setattr(main, "_reclaim_artifact_extracts", _zero_pair)
+        monkeypatch.setattr(main, "_reclaim_issue_attachments", _zero_pair)
+        monkeypatch.setattr(main, "_purge_legacy_http_tools_dumps", lambda _base: 0)
+
+        with patch.object(storage, "DB_PATH", temp_db_path):
+            reclaim_task = asyncio.create_task(main._reclaim_abandoned_workspaces())
+            try:
+                assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 5.0), 5.0)
+                assert main._backup_threads_idle() is False
+                with main._active_backup_threads_lock:
+                    assert len(main._active_backup_threads) >= 1
+            finally:
+                release.set()
+            reclaimed = await asyncio.wait_for(reclaim_task, 5.0)
+
+        assert reclaimed == 0
+        assert len(tracked_calls) == 1
+        assert observed_active_in_worker == [True]
+        assert main._backup_threads_idle() is True

@@ -227,20 +227,27 @@ def _work_root_rejection_reason(
     return None
 
 
-def _choose_work_root(
+def _select_work_root[T](
     db_path: Path,
     *,
     temp_root: Path | None,
     required_bytes: int,
-) -> Path:
-    """Prefer the primary temp root when writable with enough space; else fall back."""
+    accept: Callable[[Path], T],
+) -> T:
+    """Select the first safe, writable work root with enough space accepted by *accept*.
+
+    *accept* may raise ``BackupStorageError`` or ``BackupStagingError`` to reject a
+    candidate and fall through to the next root.
+    """
     primary = temp_root if temp_root is not None else rootcoz_temp_base()
     candidates = [(primary, True), (db_path.parent, False)]
 
     seen: set[Path] = set()
-    best_free = -1
+    best_insufficient_free = -1
+    staging_attempted = False
     rejections: list[str] = []
     disk_full_exc: OSError | None = None
+    storage_exc: BackupStorageError | None = None
     rdonly_flag = getattr(os, "ST_RDONLY", 0)
     uid = os.getuid()
     has_proc_fd = Path("/proc/self/fd").is_dir()
@@ -297,29 +304,39 @@ def _choose_work_root(
             continue
 
         free_bytes = vfs.f_bavail * vfs.f_frsize
-        best_free = max(best_free, free_bytes)
-        if free_bytes >= required_bytes:
-            return candidate
-        logger.debug(
-            "Skipping backup work root %s: insufficient free space (%d < %d bytes)",
-            candidate,
-            free_bytes,
-            required_bytes,
-        )
+        if free_bytes < required_bytes:
+            best_insufficient_free = max(best_insufficient_free, free_bytes)
+            _skip(
+                candidate,
+                f"insufficient free space ({free_bytes} < {required_bytes} bytes)",
+            )
+            continue
 
-    if best_free < 0:
-        if disk_full_exc is not None:
-            raise BackupStorageError(
-                "Disk space exhausted preparing backup staging directory: "
-                f"{disk_full_exc}"
-            ) from disk_full_exc
-        detail = f" ({'; '.join(rejections)})" if rejections else ""
-        raise BackupStagingError(
-            f"No safe writable staging directory available for database backup{detail}"
+        staging_attempted = True
+        try:
+            return accept(candidate)
+        except BackupStorageError as exc:
+            if storage_exc is None:
+                storage_exc = exc
+            _skip(candidate, str(exc))
+        except BackupStagingError as exc:
+            _skip(candidate, str(exc))
+
+    detail = f" ({'; '.join(rejections)})" if rejections else ""
+    if storage_exc is not None:
+        raise storage_exc
+    if best_insufficient_free >= 0 and not staging_attempted:
+        raise BackupStorageError(
+            f"Insufficient free disk space for database backup "
+            f"(required {required_bytes} bytes, available {best_insufficient_free} bytes)"
+            f"{detail}"
         )
-    raise BackupStorageError(
-        f"Insufficient free disk space for database backup "
-        f"(required {required_bytes} bytes, available {best_free} bytes)"
+    if disk_full_exc is not None and not staging_attempted:
+        raise BackupStorageError(
+            f"Disk space exhausted preparing backup staging directory: {disk_full_exc}"
+        ) from disk_full_exc
+    raise BackupStagingError(
+        f"No safe writable staging directory available for database backup{detail}"
     )
 
 
@@ -456,6 +473,22 @@ def _open_trusted_staging_parent(base_dir: Path, *, euid: int) -> tuple[int, Pat
         if base_fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(base_fd)
+
+
+def _open_work_staging_parent(
+    db_path: Path,
+    *,
+    temp_root: Path | None,
+    required_bytes: int,
+    euid: int,
+) -> tuple[int, Path]:
+    """Select the first usable work root and open a rename-safe staging parent FD."""
+    return _select_work_root(
+        db_path,
+        temp_root=temp_root,
+        required_bytes=required_bytes,
+        accept=lambda candidate: _open_trusted_staging_parent(candidate, euid=euid),
+    )
 
 
 def _is_private_owned_lock_file(st_info: os.stat_result, euid: int) -> bool:
@@ -931,11 +964,14 @@ def _reclaim_root_fd(
     dir_path: Path,
     *,
     older_than: float | None,
+    sweep_direct: bool = True,
 ) -> tuple[int, int, list[str]]:
     """Sweep ``db-backup-*`` staging entries directly inside *dir_fd*.
 
-    Returns ``(reclaimed, seen, container_names)`` where *container_names*
-    lists matching ``.db-backup-staging`` / ``.db-backup-staging-*`` entries.
+    When *sweep_direct* is ``False`` (non-rename-safe shared roots), direct
+    ``db-backup-*`` entries are skipped and only matching
+    ``.db-backup-staging`` / ``.db-backup-staging-*`` container names are
+    collected. Returns ``(reclaimed, seen, container_names)``.
     """
     try:
         all_names = sorted(os.listdir(dir_fd))
@@ -956,7 +992,7 @@ def _reclaim_root_fd(
     for name in all_names:
         if name == _STAGING_PARENT_PREFIX or name.startswith(container_prefix):
             container_names.append(name)
-        elif name.startswith("db-backup-"):
+        elif sweep_direct and name.startswith("db-backup-"):
             entry_reclaimed, entry_seen = _reclaim_staging_entry(
                 dir_fd, dir_path, name, older_than=older_than
             )
@@ -974,16 +1010,17 @@ def reclaim_abandoned_backups(
 ) -> tuple[int, int]:
     """Sweep leftover ``db-backup-*`` staging directories left by crashed processes.
 
-    Each root is swept directly and, when present and service-owned, its
-    private ``.db-backup-staging`` / ``.db-backup-staging-<uid>`` container
-    subdirectories as well. Only service-owned, private (no group/other
-    permissions) non-symlink directories whose name starts with ``db-backup-``
-    under non-symlink root directories, containing an unlocked service-owned
-    private single-link regular staging lock marker file, are removed.
-    Directories missing the marker (e.g. operator-created folders) or currently
-    locked by an active worker are skipped without counting toward *seen*. When
-    *older_than* is given, directories modified at or after that epoch
-    timestamp are skipped. Returns ``(reclaimed, seen)``: the number of
+    Direct ``db-backup-*`` entries are swept only on rename-safe roots
+    (owner-only writable or root/service-owned sticky directories), while
+    private service-owned ``.db-backup-staging`` / ``.db-backup-staging-<uid>``
+    container subdirectories are always swept. Only service-owned, private (no
+    group/other permissions) non-symlink directories whose name starts with
+    ``db-backup-`` under non-symlink root directories, containing an unlocked
+    service-owned private single-link regular staging lock marker file, are
+    removed. Directories missing the marker (e.g. operator-created folders) or
+    currently locked by an active worker are skipped without counting toward
+    *seen*. When *older_than* is given, directories modified at or after that
+    epoch timestamp are skipped. Returns ``(reclaimed, seen)``: the number of
     directories fully removed and the number of eligible directories attempted.
     """
     seen_root_ids: set[tuple[int, int]] = set()
@@ -1011,8 +1048,9 @@ def reclaim_abandoned_backups(
                 continue
             seen_root_ids.add(root_id)
 
+            direct_safe = _is_rename_safe_parent(root_st, euid)
             dir_reclaimed, dir_seen, container_names = _reclaim_root_fd(
-                root_fd, root, older_than=older_than
+                root_fd, root, older_than=older_than, sweep_direct=direct_safe
             )
             reclaimed += dir_reclaimed
             seen += dir_seen
@@ -1048,6 +1086,7 @@ def reclaim_abandoned_backups(
                                 sub_fd,
                                 sub_path,
                                 older_than=older_than,
+                                sweep_direct=True,
                             )
                             reclaimed += sub_reclaimed
                             seen += sub_seen
@@ -1094,17 +1133,15 @@ def create_compressed_db_backup(
         ) from exc
 
     required_bytes = _required_free_bytes(footprint)
-    base_dir = _choose_work_root(
-        db_path, temp_root=temp_root, required_bytes=required_bytes
-    )
-
     euid = os.geteuid()
     release_lock: Callable[[], None] | None = None
     work_dir: Path | None = None
     work_dir_id: tuple[int, int] | None = None
     work_dir_fd: int | None = None
     archive_read_fd: int | None = None
-    parent_fd, staging_parent = _open_trusted_staging_parent(base_dir, euid=euid)
+    parent_fd, staging_parent = _open_work_staging_parent(
+        db_path, temp_root=temp_root, required_bytes=required_bytes, euid=euid
+    )
     try:
         try:
             entry_name: str | None = None

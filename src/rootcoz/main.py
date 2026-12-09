@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import copy
@@ -3506,10 +3507,12 @@ async def _reclaim_abandoned_workspaces(
     chats, chats_seen, kept = await _reclaim_chat_workspaces(job_ids)
     extracts, extracts_seen = await _reclaim_artifact_extracts(base, kept)
     attachments, attachments_seen = await _reclaim_issue_attachments(job_ids, owner_ids)
-    backups, backups_seen = await asyncio.to_thread(
-        db_backup.reclaim_abandoned_backups,
-        (base, storage.current_db_path().parent),
-        older_than=_PROCESS_STARTED_AT,
+    backup_roots = (base, storage.current_db_path().parent)
+    backups, backups_seen = await _start_tracked_backup_thread(
+        lambda: db_backup.reclaim_abandoned_backups(
+            backup_roots,
+            older_than=_PROCESS_STARTED_AT,
+        )
     )
     if backup_survivors := backups_seen - backups:
         logger.warning(
@@ -17659,6 +17662,7 @@ def _start_tracked_backup_thread[T](
     async_done = asyncio.Event()
     entry = (done_event, loop, async_done)
     started = False
+    aborted = False
 
     def _untrack() -> None:
         with _active_backup_threads_lock:
@@ -17672,6 +17676,8 @@ def _start_tracked_backup_thread[T](
     def _run() -> T:
         nonlocal started
         with _active_backup_threads_lock:
+            if aborted:
+                raise concurrent.futures.CancelledError()
             started = True
         try:
             return fn()
@@ -17689,11 +17695,13 @@ def _start_tracked_backup_thread[T](
         raise
 
     def _on_done(done_fut: asyncio.Future[T]) -> None:
+        nonlocal aborted
         if not done_fut.cancelled():
             return
         with _active_backup_threads_lock:
             if started:
                 return
+            aborted = True
         _untrack()
 
     fut.add_done_callback(_on_done)
@@ -18002,20 +18010,23 @@ async def download_database_backup(request: Request) -> Response:
                     )
                 else:
                     disconnect_exc = disconnect_task.exception()
-                    if disconnect_exc is not None:
-                        disconnect_exc_handled = True
-                        logger.warning(
-                            "Database backup disconnect watcher failed",
-                            exc_info=disconnect_exc,
-                        )
-                    elif observed_disconnect:
+                    if disconnect_exc is not None or observed_disconnect:
+                        if disconnect_exc is not None:
+                            disconnect_exc_handled = True
+                            logger.warning(
+                                "Database backup disconnect watcher failed",
+                                exc_info=disconnect_exc,
+                            )
+                            abort_detail = "disconnect watcher failed before streaming"
+                        else:
+                            abort_detail = "client disconnected before streaming"
                         if backup_task in done and not backup_task.cancelled():
                             backup_task.exception()
                         await _abort_before_streaming(
                             reason="client_disconnected",
                             message=(
                                 f"Admin '{actor}' database backup aborted "
-                                "(client disconnected before streaming)"
+                                f"({abort_detail})"
                             ),
                         )
                         return Response(status_code=499)
