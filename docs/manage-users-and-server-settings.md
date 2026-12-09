@@ -119,7 +119,7 @@ That creates an active operator who can submit analyses, and one server setting 
 
    | Tab | Settings it holds |
    | --- | --- |
-   | `Server` | `public_base_url`, `auto_push_exporters` — exactly these two |
+   | `Server` | `public_base_url`, `auto_push_exporters`, plus the Support Chat section: `enable_support_chat`, `support_chat_provider`, `support_chat_model`, `support_chat_allow_writes` |
    | `Dashboard` | `metadata_rules_file` |
    | `CI Sources` | Jenkins section: `jenkins_url`, `jenkins_user`, `jenkins_password`, `jenkins_ssl_verify`, `jenkins_timeout`, `jenkins_artifacts_max_size_mb`, `wait_for_completion`, `poll_interval_minutes`, `max_wait_minutes`; Prow section: `prow_url`, `gcs_bucket`, `prow_artifacts_max_size_mb`, `prow_artifact_max_file_size_mb`, `prow_artifacts_max_objects` |
    | `Analysis` | `ai_provider`, `ai_model`, `ai_call_timeout`, `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`, `enable_free_models`, `ambient_auth_providers`, `active_server_providers`, `record_transcripts`, `enable_auto_review`, `max_concurrent_analyses`, `tag_facets`, `get_job_artifacts` |
@@ -291,6 +291,20 @@ That creates an active operator who can submit analyses, and one server setting 
    **Disk space is not returned to the filesystem.** `DELETE` frees pages into SQLite's freelist, which new writes reuse, so growth stops — but the file does not shrink. Only a rewrite plus `VACUUM` shrinks it, and retention runs none; see [Database size and compaction](deploy-rootcoz.html#database-size-and-compaction).
 
    **Two things retention does not fix.** A writer that started before a chunk's delete can still insert one job-scoped row for a job whose row is gone (foreign keys are not enforced), and a pass killed with `SIGKILL` inside a chunk leaves that chunk's deletions out of the trail. Both are recorded as known limits rather than silently claimed as covered.
+
+15. **Support Chat (admin-only).**
+
+    The Support Chat is an assistant for operating this server. It is opt-in and off by default: enable it with `enable_support_chat` (Server Settings → Server → Support Chat), then pick `support_chat_provider` and `support_chat_model` yourself. There is no fallback to the analysis AI settings, so leaving the provider or model empty is refused with a `400` naming Server Settings → Server → Support Chat rather than quietly reusing `ai_provider` / `ai_model`. The chat runs on the server's credentials for the provider you picked, never on a personal API key. The three dependent rows appear only while `enable_support_chat` is on, and hiding them never clears a stored value.
+
+    Open it with the Support icon in the top bar, next to Guide and Feedback; the icon shows only for admins while the chat is enabled. It opens a right-hand drawer that is closed by default and closes with `Escape`. The drawer survives page navigation, and each admin's history and context are their own and persist across sessions.
+
+    **It answers from the deployment, not from job data.** The assistant reads only the documentation and source code shipped with the running version — starting from the generated version-exact guide artifacts under `docs-site/` (`llms.txt`, `llms-full.txt`, and `search-index.json`, resolved from `ROOTCOZ_DOCS_SITE_DIR` or `/usr/share/rootcoz/docs-site`) with automatic fallback to `docs/*.md`, plus `src/rootcoz` and `frontend/src` — so an answer about a setting describes the build you are on, links to the built-in `/guide/<slug>.html` pages, and never reads analyzed job data. When the code disagrees with the docs it says so instead of repeating the docs. It can also inspect the running server's settings: each key comes with its existence, source (`default`/`env`/`db`), restart flag, and description, and a sensitive setting is reported only as `is_set` true or false with no plaintext value.
+
+    **Read-Only mode is the default.** With writes off the assistant can still diagnose the server through safe tools: `test_integration`, `refresh_ai_models`, `list_ai_models`, and `get_server_status`. The drawer header shows a muted `Read-only` badge in this mode.
+
+    **Read / Write mode is proposal-based.** Turn on `support_chat_allow_writes` and the badge flips to an amber `Read / Write`. The assistant still never writes a setting directly: each suggested change renders an inline card showing the setting's label and key, the current and proposed value (or `Reset to default/env`), a restart-required notice and a value-trap warning when relevant, and the reason. Only `Apply` or `Cancel` on the card decides. Sensitive settings, server-only settings, derived settings, everything under Auth & Security, the four Support Chat governance keys, and `additional_repos` are refused both when proposed and when applied. Applying re-checks that the value has not changed since the proposal was created; a stale snapshot is refused with `409` and the card goes back to pending. Every apply and cancel writes an audit row.
+
+    The CLI mirrors all of it: `rootcoz admin support-chat config | init | send | history | abort | clear | proposals | apply | cancel`. See [API Reference](api-reference.html#support-chat-admin-only) and [CLI Command Reference](cli-reference.html).
 
 ## Advanced Usage
 

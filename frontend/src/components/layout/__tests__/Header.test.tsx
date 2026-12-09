@@ -121,4 +121,30 @@ describe('Header', () => {
     await userEvent.click(screen.getByTestId('mobile-menu-toggle'))
     expect(onToggle).toHaveBeenCalledOnce()
   })
+
+  it('hides Support Chat toggle by default and renders it when showSupportButton is true', async () => {
+    const onSupportToggle = vi.fn()
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Header mobileOpen={false} onMobileToggle={vi.fn()} />
+      </MemoryRouter>,
+    )
+    expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+
+    rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <Header
+          mobileOpen={false}
+          onMobileToggle={vi.fn()}
+          showSupportButton
+          supportOpen={false}
+          onSupportToggle={onSupportToggle}
+        />
+      </MemoryRouter>,
+    )
+    const btn = screen.getByTestId('support-chat-toggle')
+    expect(btn).toHaveAttribute('aria-expanded', 'false')
+    await userEvent.click(btn)
+    expect(onSupportToggle).toHaveBeenCalledOnce()
+  })
 })

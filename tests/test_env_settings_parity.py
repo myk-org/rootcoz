@@ -370,6 +370,18 @@ def test_sso_settings_carry_the_provider_that_owns_them(client):
         assert "section_collapsible" not in by_key[key], key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
+    # Non-collapsible Support Chat sub-section (#752) — never treated as an SSO provider.
+    for key in (
+        "enable_support_chat",
+        "support_chat_provider",
+        "support_chat_model",
+        "support_chat_allow_writes",
+    ):
+        assert by_key[key]["section"] == "support_chat", key
+        assert by_key[key]["section_label"] == "Support Chat", key
+        assert "section_collapsible" not in by_key[key], key
+        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
     # Unsectioned settings carry no section metadata.
     assert "section" not in by_key["admin_key"]
     assert "section" not in by_key["ai_model"]
@@ -1594,7 +1606,14 @@ def test_retention_budget_env_values_the_sidecar_accepted_do_not_block_boot(
 # Prow unified as non-collapsible sections under CI Sources, no "Sources" or
 # "General" tab, and Server keeps exactly two settings.
 _EXPECTED_CATEGORIES: dict[str, set[str]] = {
-    "Server": {"public_base_url", "auto_push_exporters"},
+    "Server": {
+        "public_base_url",
+        "auto_push_exporters",
+        "enable_support_chat",
+        "support_chat_provider",
+        "support_chat_model",
+        "support_chat_allow_writes",
+    },
     "Dashboard": {"metadata_rules_file"},
     "CI Sources": {
         "jenkins_url",
@@ -1789,7 +1808,7 @@ _JIRA_ALWAYS_VISIBLE = {
 
 
 def test_settings_categories_match_the_agreed_tabs():
-    """Every one of the 139 settings sits in its agreed tab (#585, #622, #749)."""
+    """Every one of the 143 settings sits in its agreed tab (#585, #622, #749, #752)."""
     actual = {
         cat: set(fields)
         for cat, fields in settings_registry.SETTINGS_CATEGORIES.items()
@@ -1804,13 +1823,17 @@ def test_settings_categories_match_the_agreed_tabs():
     assert set(settings_registry.SETTINGS_CATEGORIES["Server"]) == {
         "public_base_url",
         "auto_push_exporters",
+        "enable_support_chat",
+        "support_chat_provider",
+        "support_chat_model",
+        "support_chat_allow_writes",
     }
     assert settings_registry.SETTINGS_CATEGORIES["Dashboard"] == ["metadata_rules_file"]
     assert "get_job_artifacts" in settings_registry.SETTINGS_CATEGORIES["Analysis"]
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
     assert set(placed) == set(Settings.model_fields)
-    assert len(placed) == 139
+    assert len(placed) == 143
 
 
 def test_graft_build_settings_are_server_only_repos_settings(client, monkeypatch):
@@ -1898,14 +1921,25 @@ def test_jira_visible_when_is_emitted_only_where_declared(client):
     response = client.get("/api/admin/settings", headers=_admin_headers())
     assert response.status_code == 200
     by_key = {item["key"]: item for item in response.json()}
+    support_chat_conditional = {
+        "support_chat_provider",
+        "support_chat_model",
+        "support_chat_allow_writes",
+    }
     for key, modes in _JIRA_VISIBLE_WHEN.items():
         assert by_key[key]["visible_when"] == {
             "key": "jira_auth_mode",
             "in": modes,
         }, key
+    for key in support_chat_conditional:
+        assert by_key[key]["visible_when"] == {
+            "key": "enable_support_chat",
+            "in": ["true"],
+        }, key
     # Most settings carry no such key at all — never a null to render.
+    declared = set(_JIRA_VISIBLE_WHEN) | support_chat_conditional
     for key, item in by_key.items():
-        if key not in _JIRA_VISIBLE_WHEN:
+        if key not in declared:
             assert "visible_when" not in item, key
 
 
@@ -1920,6 +1954,7 @@ def test_every_jira_mode_surfaces_at_least_one_field():
     surfaced = {
         mode
         for rule in settings_registry.SETTING_VISIBLE_WHEN.values()
+        if rule.get("key") == "jira_auth_mode"
         for mode in rule["in"]
     }
     assert surfaced == set(JIRA_AUTH_MODES)

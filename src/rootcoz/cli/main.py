@@ -6543,11 +6543,24 @@ def _init_terminal(history: dict[str, Any]) -> dict[str, Any] | None:
 
 def _reply_terminal(
     user_msg_id: int | None,
+    *,
+    assistant_msg_id: int | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
-    """The assistant row after ``user_msg_id`` that stopped being pending."""
+    """The assistant row for this turn that stopped being pending."""
 
     def predicate(history: dict[str, Any]) -> dict[str, Any] | None:
-        for message in reversed(history.get("messages", [])):
+        messages = history.get("messages", [])
+        if assistant_msg_id is not None:
+            for message in reversed(messages):
+                if (
+                    message.get("role") == "assistant"
+                    and message.get("id") == assistant_msg_id
+                ):
+                    if message.get("status") in ("completed", "failed"):
+                        return message
+                    return None
+            return None
+        for message in reversed(messages):
             if (
                 message.get("role") == "assistant"
                 and user_msg_id
@@ -6929,6 +6942,214 @@ def admin_chat_download_artifact(
         )
     else:
         typer.echo(f"Downloaded to {out_path} ({len(content)} bytes)")
+
+
+# -- Admin Support Chat (#752) ------------------------------------------------
+
+admin_support_chat_app = typer.Typer(
+    help="Admin Support Chat assistant.", no_args_is_help=True
+)
+admin_app.add_typer(admin_support_chat_app, name="support-chat")
+
+
+@admin_support_chat_app.command("config")
+def admin_support_chat_config(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Show Support Chat server configuration."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_support_chat_config(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        mode = "Read / Write" if data.get("allow_writes") else "Read-only"
+        typer.echo(f"Enabled:      {data.get('enabled', False)}")
+        typer.echo(f"Configured:   {data.get('configured', False)}")
+        typer.echo(f"Provider:     {data.get('provider') or '(unset)'}")
+        typer.echo(f"Model:        {data.get('model') or '(unset)'}")
+        typer.echo(f"Mode:         {mode}")
+
+
+@admin_support_chat_app.command("init")
+def admin_support_chat_init(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Initialize a Support Chat session using Server Settings."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.init_support_chat(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        _echo_chat_start(
+            data,
+            "Support chat",
+            started=bool(data.get("session_id")) and bool(data.get("ready")),
+        )
+
+
+@admin_support_chat_app.command("send")
+def admin_support_chat_send(
+    message: str = typer.Argument(help="Message to send."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Send a message to Support Chat and wait for the reply."""
+    client = _get_client()
+    data = _run_client_command(
+        json_output,
+        lambda c: c.send_support_chat_message(message),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        user_msg_id = data.get("user_message", {}).get("id")
+        assistant_msg_id = data.get("assistant_message_id")
+        typer.echo("Message queued. Waiting for AI response...")
+        reply = _await_chat(
+            lambda: _last_page(
+                lambda offset: client.get_support_chat_history(offset=offset),
+                client.get_support_chat_history(),
+            ),
+            _reply_terminal(user_msg_id, assistant_msg_id=assistant_msg_id),
+            budget=120,
+            timeout_message=(
+                "\nTimed out waiting for response. "
+                "Use 'rootcoz admin support-chat history' to check later."
+            ),
+        )
+        if reply is not None:
+            _echo_chat_reply(reply)
+            _echo_turn_warning(
+                lambda offset: client.get_support_chat_history(offset=offset), reply
+            )
+
+
+@admin_support_chat_app.command("history")
+def admin_support_chat_history(
+    limit: int = typer.Option(200, "--limit", "-l", help="Maximum messages to return."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Show Support Chat history."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_support_chat_history(limit=limit),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        messages = data.get("messages", [])
+        if not messages:
+            typer.echo("No Support Chat history.")
+            return
+        for msg in messages:
+            role = msg.get("role", "unknown").upper()
+            ts = msg.get("created_at", "")
+            content = msg.get("content", "")
+            status = msg.get("status", "")
+            header = f"[{role}]"
+            if status == "failed":
+                header = "[ASSISTANT (failed)]"
+            if ts:
+                header += f" {ts}"
+            typer.echo(header)
+            typer.echo(content)
+            typer.echo("")
+
+
+@admin_support_chat_app.command("abort")
+def admin_support_chat_abort(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Abort the active Support Chat turn."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.abort_support_chat(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        typer.echo(f"Aborted {data.get('aborted', 0)} turn(s).")
+
+
+@admin_support_chat_app.command("clear")
+def admin_support_chat_clear(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Clear Support Chat history and proposals."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.clear_support_chat(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        typer.echo(f"Cleared {data.get('deleted', 0)} messages.")
+
+
+@admin_support_chat_app.command("proposals")
+def admin_support_chat_proposals(
+    session_version: str = typer.Option(
+        "", "--session-version", help="Filter proposals by session version."
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """List Support Chat setting proposals."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.list_support_chat_proposals(session_version=session_version),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        proposals = data.get("proposals", [])
+        if not proposals:
+            typer.echo("No Support Chat proposals.")
+            return
+        for p in proposals:
+            change = (
+                "reset to env/default"
+                if p.get("action") == "reset"
+                else f"{p.get('current_value', '')!r} -> {p.get('proposed_value', '')!r}"
+            )
+            typer.echo(
+                f"{p.get('id')}  [{p.get('status')}]  {p.get('setting_key')}: {change}"
+            )
+
+
+@admin_support_chat_app.command("apply")
+def admin_support_chat_apply(
+    proposal_id: str = typer.Argument(help="Proposal UUID to apply."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Apply a pending Support Chat setting proposal."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.apply_support_chat_proposal(proposal_id),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        proposal = data.get("proposal", {})
+        typer.echo(
+            f"Applied proposal {proposal.get('id', proposal_id)} "
+            f"({proposal.get('action', '')} {proposal.get('setting_key', '')})."
+        )
+        for warning in data.get("warnings") or []:
+            typer.echo(f"Warning: {warning}")
+
+
+@admin_support_chat_app.command("cancel")
+def admin_support_chat_cancel(
+    proposal_id: str = typer.Argument(help="Proposal UUID to cancel."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Cancel a pending Support Chat setting proposal."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.cancel_support_chat_proposal(proposal_id),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        proposal = data.get("proposal", {})
+        typer.echo(
+            f"Cancelled proposal {proposal.get('id', proposal_id)} "
+            f"({proposal.get('setting_key', '')})."
+        )
 
 
 # -- Reports ------------------------------------------------------------------

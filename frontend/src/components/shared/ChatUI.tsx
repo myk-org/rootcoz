@@ -1,6 +1,7 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, type FormEvent, type KeyboardEvent, type WheelEvent } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, type FormEvent, type KeyboardEvent, type ReactNode, type WheelEvent } from 'react'
 import { api, ApiError, extractApiDetail } from '@/lib/api'
 import { useSSE } from '@/lib/useSSE'
+import { useLatestRef } from '@/lib/useLatestRef'
 import { Button } from '@/components/ui/button'
 import { AnalysisModelNotice, AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
 import { formatProviderModelLabel, isAnalysisAiAvailable, useAiSelection, useCatalogProviderLabels } from '@/lib/providerCatalog'
@@ -13,7 +14,10 @@ import { Textarea } from '@/components/ui/textarea'
 import { LinkedText } from '@/components/shared/LinkedText'
 import { ChatMarkdown } from '@/components/shared/ChatMarkdown'
 import type { RepoUrl } from '@/lib/autoLink'
+import type { ChatMessage } from '@/types'
 import { Send, Loader2, Bot, User, Copy, Check, Info } from 'lucide-react'
+
+export type { ChatMessage } from '@/types'
 
 const EMPTY_REPO_URLS: RepoUrl[] = []
 
@@ -105,20 +109,7 @@ const PREP_STEPS = [
   { phase: 'starting_session', label: 'Starting AI session' },
 ] as const
 
-export interface ChatMessage {
-  id: number
-  job_id: string
-  /** `system` rows are written by the server (an issue preview), never by a model. */
-  role: 'user' | 'assistant' | 'system'
-  content: string
-  username: string
-  ai_provider: string
-  ai_model: string
-  status: string
-  created_at: string
-}
-
-type ChatHistory = { messages: ChatMessage[]; total: number; active_session_version: string; active_session?: { ai_provider: string; ai_model: string; credential_source: string } | null; preparing?: { phase: string; detail: string } | null }
+type ChatHistory = { messages: ChatMessage[]; total?: number; active_session_version: string; active_session?: { ai_provider: string; ai_model: string; credential_source: string } | null; preparing?: { phase: string; detail: string } | null }
 type SessionChoice = { provider: string; model: string; credentialSource: string }
 
 interface ChatUIProps {
@@ -127,7 +118,7 @@ interface ChatUIProps {
   /** SSE topic for the multiplexed stream (e.g. 'chat:job123' or 'admin-chat') */
   sseTopic: string
   /** Header content rendered above the chat */
-  header: React.ReactNode
+  header: ReactNode
   /** Initial AI provider */
   defaultProvider?: string
   /** Initial AI model */
@@ -136,6 +127,18 @@ interface ChatUIProps {
   emptyMessage?: string
   /** Empty state subtitle */
   emptySubtitle?: string
+  /** Layout variant: full page (default) or compact right-hand drawer */
+  variant?: 'page' | 'drawer'
+  /** When true, provider/model/credentials are server-managed (hides per-chat pickers) */
+  serverManagedModel?: boolean
+  /** Optional notice rendered above the thread that disables input (e.g. unconfigured model) */
+  disabledNotice?: ReactNode
+  /** Optional inline extras rendered directly beneath each non-pending message */
+  renderMessageExtras?: (msg: ChatMessage) => ReactNode
+  /** Optional footer rendered at the bottom of the scrollable messages list */
+  messagesFooter?: ReactNode
+  /** Called whenever history loads or refreshes with the full payload */
+  onHistoryLoaded?: (payload: Record<string, unknown>) => void
 }
 
 function StepIndicator({ label, done, active }: { label: string; done: boolean; active: boolean }) {
@@ -214,7 +217,17 @@ export function ChatUI({
   defaultModel = '',
   emptyMessage = 'Start a conversation',
   emptySubtitle = '',
+  variant = 'page',
+  serverManagedModel = false,
+  disabledNotice,
+  renderMessageExtras,
+  messagesFooter,
+  onHistoryLoaded,
 }: ChatUIProps) {
+  const isDrawer = variant === 'drawer'
+  const onHistoryLoadedRef = useLatestRef(onHistoryLoaded)
+  const serverConfigured = !disabledNotice && Boolean(defaultProvider && defaultModel)
+  const serverAutoInitKeyRef = useRef<string | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [error, setError] = useState('')
@@ -241,7 +254,7 @@ export function ChatUI({
   // "Server default" entry: an empty pair cannot start a session, so a cleared
   // entry elsewhere in the app falls back to the analysed pair instead.
   const { aiProvider, aiModel, setAiPair } = useAiSelection(defaultProvider, defaultModel, { respectCleared: false })
-  const { canUseServerProviders, canUseFreeProviders, role } = useAuth()
+  const { username: authUsername, canUseServerProviders, canUseFreeProviders, role } = useAuth()
   const { providers, providerStatus, originalIds, providerLabels } = useCatalogProviderLabels([
     sessionChoice?.provider,
     ...messages.map((m) => m.ai_provider),
@@ -382,8 +395,27 @@ export function ChatUI({
     : INIT_STEPS[initStepIndex]
   const prepVisible = !sessionStarted && (starting || Boolean(prepPhase))
   const validPair = isAnalysisAiAvailable(providers, providerStatus, aiProvider, aiModel, false, canUseServerProviders, canUseFreeProviders)
-  const canSend = Boolean(sessionStarted && !clearing && input.trim() && !sendBusy)
-  const sendBlockedReason = clearing ? 'Clearing chat session'
+  const inputDisabled = serverManagedModel
+    ? !serverConfigured || clearing || sendBusy || starting
+    : !sessionStarted || clearing || sendBusy
+  const canSend = serverManagedModel
+    ? Boolean(serverConfigured && !clearing && !starting && input.trim() && !sendBusy)
+    : Boolean(sessionStarted && !clearing && input.trim() && !sendBusy)
+  const sendBlockedReason = serverManagedModel
+    ? !serverConfigured
+      ? 'Configure Support Chat provider and model in Server Settings'
+      : clearing
+        ? 'Clearing chat session'
+        : starting
+          ? 'Starting chat session'
+          : recoveringSend
+            ? 'Checking whether your previous message is already running'
+            : sendBusy
+              ? 'Wait for the current reply to finish'
+              : !input.trim()
+                ? 'Type a message'
+                : undefined
+    : clearing ? 'Clearing chat session'
     : !sessionStarted
     ? 'Start Chat before sending'
     : recoveringSend
@@ -400,9 +432,9 @@ export function ChatUI({
   const fetchMessages = useCallback(async (): Promise<{ history: ChatHistory; generation: number }> => {
     const generation = historyGenerationRef.current
     const history = await api.get<ChatHistory>(apiBasePath)
-    if (history.total > 200) {
+    if ((history.total ?? 0) > 200) {
       const lastPage = await api.get<ChatHistory>(
-        `${apiBasePath}?offset=${Math.max(history.total - 200, 0)}`
+        `${apiBasePath}?offset=${Math.max((history.total ?? 0) - 200, 0)}`
       )
       return { history: { ...history, messages: lastPage.messages }, generation }
     }
@@ -498,7 +530,16 @@ export function ChatUI({
     setPrepPhase(history.preparing ?? null)
     settlePreparation(history)
     setHistoryFailed(false)
-    if (options.updateSession === 'always') {
+    onHistoryLoadedRef.current?.(history as unknown as Record<string, unknown>)
+    if (serverManagedModel) {
+      if (history.active_session !== undefined) {
+        if (options.updateSession === 'always' || history.active_session || !confirmedInitRef.current) {
+          applySession(history.active_session, history.active_session_version)
+        }
+      } else if (typeof history.active_session_version === 'string') {
+        sessionVersionRef.current = history.active_session_version
+      }
+    } else if (options.updateSession === 'always') {
       applySession(history.active_session, history.active_session_version)
     } else if (history.active_session !== undefined && (history.active_session || !confirmedInitRef.current)) {
       applySession(history.active_session, history.active_session_version)
@@ -553,7 +594,7 @@ export function ChatUI({
     } else {
       cancelPoll()
     }
-  }, [applySession, armStallWatchdog, cancelPoll, clearStallWatchdog, settlePreparation])
+  }, [applySession, armStallWatchdog, cancelPoll, clearStallWatchdog, onHistoryLoadedRef, serverManagedModel, settlePreparation])
 
   // Polling fallback: active when SSE has not yet confirmed delivery or a
   // transport/gateway failure interrupted syncing. Bounded at 30 minutes so
@@ -649,6 +690,74 @@ export function ChatUI({
     return () => { ignore = true }
   }, [fetchMessages, historyRetry, historyIsCurrent, applyHistoryResponse])
 
+  const initServerSession = useCallback(async (): Promise<SessionChoice | null> => {
+    if (!serverManagedModel || !serverConfigured) return null
+    if (startInFlightRef.current) return null
+    startInFlightRef.current = true
+    setStarting(true)
+    setError('')
+    try {
+      const result = await api.post<{
+        ready?: boolean
+        session_id?: string
+        ai_provider?: string
+        ai_model?: string
+        active_session_version?: string
+      }>(`${apiBasePath}/init`, {
+        ai_provider: defaultProvider,
+        ai_model: defaultModel,
+        credential_source: 'server',
+      })
+      if (!mountedRef.current) return null
+      if (result.ready === false || !result.session_id) {
+        throw new Error('Chat session unavailable. Check Server Settings and try again.')
+      }
+      const choice: SessionChoice = {
+        provider: result.ai_provider || defaultProvider,
+        model: result.ai_model || defaultModel,
+        credentialSource: 'server',
+      }
+      confirmedInitRef.current = true
+      if (typeof result.active_session_version === 'string') {
+        sessionVersionRef.current = result.active_session_version
+      }
+      setSessionChoice(choice)
+      setSessionStarted(true)
+      console.info('[ChatUI] Server-managed chat session confirmed')
+      return choice
+    } catch (err) {
+      if (!mountedRef.current) return null
+      logChatTransportError('Server-managed chat init', err, { provider: defaultProvider, model: defaultModel, credentialSource: 'server' }, null)
+      setError(formatChatError(err, 'Failed to start chat', GATEWAY_ACTION_ERROR))
+      return null
+    } finally {
+      startInFlightRef.current = false
+      if (mountedRef.current) setStarting(false)
+    }
+  }, [apiBasePath, defaultModel, defaultProvider, serverConfigured, serverManagedModel])
+
+  // Auto-initialize once per configured server pair after initial history loads.
+  useEffect(() => {
+    if (!serverManagedModel) return
+    if (!serverConfigured || loadingHistory || historyFailed || clearing || sessionStarted) return
+    const pairKey = `${defaultProvider}::${defaultModel}`
+    if (serverAutoInitKeyRef.current === pairKey) return
+    serverAutoInitKeyRef.current = pairKey
+    void initServerSession()
+  }, [serverManagedModel, serverConfigured, loadingHistory, historyFailed, clearing, sessionStarted, defaultProvider, defaultModel, initServerSession])
+
+  // Keep server-managed sessionChoice synced if live settings change the pair.
+  useEffect(() => {
+    if (!serverManagedModel || !serverConfigured) return
+    setSessionChoice(prev => {
+      if (!prev) return prev
+      if (prev.provider === defaultProvider && prev.model === defaultModel && prev.credentialSource === 'server') {
+        return prev
+      }
+      return { provider: defaultProvider, model: defaultModel, credentialSource: 'server' }
+    })
+  }, [serverManagedModel, serverConfigured, defaultProvider, defaultModel])
+
   const handleStart = async () => {
     if (startInFlightRef.current || confirmedInitRef.current || starting || clearing || loadingHistory || historyFailed || sessionStarted || !validPair) return
     startInFlightRef.current = true
@@ -701,6 +810,7 @@ export function ChatUI({
         const { history, generation } = await fetchMessages()
         if (!historyIsCurrent(generation)) return
         setMessages(history.messages)
+        onHistoryLoadedRef.current?.(history as unknown as Record<string, unknown>)
         if (history.active_session) {
           sessionVersionRef.current = history.active_session_version
           // The server decides which source it used; pin the reported one.
@@ -727,13 +837,14 @@ export function ChatUI({
     }
   }
 
-  // Cleanup repos when leaving chat (keep sessions)
+  // Cleanup repos when leaving chat (keep sessions). Server-managed support chat has no /close endpoint.
   useEffect(() => {
+    if (serverManagedModel) return
     return () => {
       // Fire-and-forget cleanup — don't await
       api.post(`${apiBasePath}/close`, {}).catch(() => {})
     }
-  }, [apiBasePath])
+  }, [apiBasePath, serverManagedModel])
 
   // Multiplexed SSE: listen for chat message updates (AI responses)
   const fetchMessagesRef = useRef(fetchMessages)
@@ -859,8 +970,22 @@ export function ChatUI({
   const handleSend = useCallback(async (e?: FormEvent) => {
     e?.preventDefault()
     const trimmed = input.trim()
-    if (!trimmed || !sessionStarted || clearing || sendBusy || sendInFlightRef.current) return
+    if (serverManagedModel) {
+      if (!trimmed || !serverConfigured || clearing || sendBusy || starting || sendInFlightRef.current) return
+    } else if (!trimmed || !sessionStarted || clearing || sendBusy || sendInFlightRef.current) {
+      return
+    }
     sendInFlightRef.current = true
+    let activeChoice = sessionChoice
+    if (serverManagedModel && !sessionStarted) {
+      activeChoice = await initServerSession()
+      if (!activeChoice || !mountedRef.current) {
+        sendInFlightRef.current = false
+        return
+      }
+    } else if (serverManagedModel && !activeChoice) {
+      activeChoice = { provider: defaultProvider, model: defaultModel, credentialSource: 'server' }
+    }
     const prevMaxId = messagesRef.current.reduce((max, m) => Math.max(max, m.id), 0)
     const sendStartedAt = Date.now()
     // A history fetch started before this send carries a snapshot without the
@@ -875,34 +1000,47 @@ export function ChatUI({
     setInput('')
 
     try {
+      const sendPayload = serverManagedModel
+        ? {
+            message: trimmed,
+            ...(activeChoice && {
+              ai_provider: activeChoice.provider,
+              ai_model: activeChoice.model,
+              credential_source: 'server',
+            }),
+          }
+        : {
+            message: trimmed,
+            ...(activeChoice && { ai_provider: activeChoice.provider, ai_model: activeChoice.model }),
+          }
       const res = await api.post<{
-        user_message: { id: number; role: string; content: string; username: string; status: string }
+        user_message?: { id: number; role?: string; content?: string; username?: string; status?: string }
+        message_id?: number
         assistant_message_id: number
-      }>(apiBasePath, {
-        message: trimmed,
-        ...(sessionChoice && { ai_provider: sessionChoice.provider, ai_model: sessionChoice.model }),
-      })
+      }>(apiBasePath, sendPayload)
 
       if (!mountedRef.current) return
+      const userMsgId = res.user_message?.id ?? res.message_id
+      const userMsgUsername = res.user_message?.username ?? authUsername
       // Insert both rows now so the busy bubble is visible before any refetch lands.
       setMessages(prev => {
         const additions: ChatMessage[] = []
         // Dedupe by id on both rows: an SSE sync may have beaten the POST response,
         // and replacing a synced row would downgrade a finished reply to pending.
-        if (!prev.some(m => m.id === res.user_message.id)) {
+        if (typeof userMsgId === 'number' && !prev.some(m => m.id === userMsgId)) {
           additions.push({
-            id: res.user_message.id,
+            id: userMsgId,
             job_id: '',
             role: 'user',
             content: trimmed,
-            username: res.user_message.username,
+            username: userMsgUsername,
             ai_provider: '',
             ai_model: '',
             status: 'completed',
             created_at: new Date().toISOString(),
           })
         }
-        if (!prev.some(m => m.id === res.assistant_message_id)) {
+        if (typeof res.assistant_message_id === 'number' && !prev.some(m => m.id === res.assistant_message_id)) {
           additions.push({
             id: res.assistant_message_id,
             job_id: '',
@@ -910,9 +1048,9 @@ export function ChatUI({
             content: '',
             status: 'pending',
             created_at: new Date().toISOString(),
-            ai_provider: sessionChoice?.provider ?? '',
-            ai_model: sessionChoice?.model ?? '',
-            username: res.user_message.username,
+            ai_provider: activeChoice?.provider ?? '',
+            ai_model: activeChoice?.model ?? '',
+            username: userMsgUsername,
           })
         }
         return additions.length ? [...prev, ...additions] : prev
@@ -922,7 +1060,7 @@ export function ChatUI({
       startPollForResponse(res.assistant_message_id)
     } catch (err) {
       if (!mountedRef.current) return
-      logChatTransportError('Chat send', err, sessionChoiceRef.current, sendStartedAt)
+      logChatTransportError('Chat send', err, activeChoice ?? sessionChoiceRef.current, sendStartedAt)
       if (isTransientTransportError(err)) {
         // The server may already have persisted the turn and pushed it over SSE
         // before the gateway timed out or dropped the connection: never encourage
@@ -947,7 +1085,7 @@ export function ChatUI({
     }
 
     inputRef.current?.focus()
-  }, [input, apiBasePath, sessionChoice, sessionStarted, clearing, sendBusy, startPollForResponse])
+  }, [input, apiBasePath, authUsername, defaultModel, defaultProvider, initServerSession, serverConfigured, serverManagedModel, sessionChoice, sessionStarted, clearing, sendBusy, starting, startPollForResponse])
 
   const copyMessage = useCallback(async (content: string, msgId: number) => {
     try {
@@ -991,9 +1129,26 @@ export function ChatUI({
         console.info('[ChatUI] New Session cancelled: history changed during preflight')
         return
       }
-      if (Boolean(active) !== sessionStarted || (active && (!sessionChoice || active.ai_provider !== sessionChoice.provider || active.ai_model !== sessionChoice.model || active.credential_source !== sessionChoice.credentialSource || sessionVersionRef.current !== history.active_session_version))) {
+      const versionMismatch =
+        sessionVersionRef.current !== null &&
+        history.active_session_version !== sessionVersionRef.current
+      const sessionChanged = serverManagedModel
+        ? (active !== undefined && Boolean(active) !== sessionStarted) || versionMismatch
+        : Boolean(active) !== sessionStarted ||
+          (active &&
+            (!sessionChoice ||
+              active.ai_provider !== sessionChoice.provider ||
+              active.ai_model !== sessionChoice.model ||
+              active.credential_source !== sessionChoice.credentialSource ||
+              sessionVersionRef.current !== history.active_session_version))
+      if (sessionChanged) {
         setMessages(history.messages)
-        applySession(active, history.active_session_version)
+        if (active !== undefined || !serverManagedModel) {
+          applySession(active, history.active_session_version)
+        } else {
+          sessionVersionRef.current = history.active_session_version
+        }
+        onHistoryLoadedRef.current?.(history as unknown as Record<string, unknown>)
         console.info('[ChatUI] New Session cancelled: active session changed in another tab')
         return
       }
@@ -1012,6 +1167,7 @@ export function ChatUI({
       sessionVersionRef.current = null
       resetScrollPin()
       setMessages([])
+      onHistoryLoadedRef.current?.({ messages: [], proposals: [], active_session_version: '', processing: false })
       console.info('[ChatUI] Chat session cleared')
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -1028,7 +1184,7 @@ export function ChatUI({
       setClearing(false)
       if (resync && mountedRef.current) syncHistory()
     }
-  }, [apiBasePath, cancelPoll, clearing, fetchMessages, sessionStarted, sessionChoice, applySession, syncHistory, resetScrollPin])
+  }, [apiBasePath, cancelPoll, clearing, fetchMessages, onHistoryLoadedRef, serverManagedModel, sessionStarted, sessionChoice, applySession, syncHistory, resetScrollPin])
 
   const handleAbort = useCallback(async () => {
     try {
@@ -1060,12 +1216,12 @@ export function ChatUI({
 
   return (
     <TooltipProvider delayDuration={200}>
-      <div className="flex flex-col h-[calc(100vh-6rem)]">
+      <div className={isDrawer ? 'flex flex-col h-full min-h-0' : 'flex flex-col h-[calc(100vh-6rem)]'}>
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-border-muted px-6 py-3 shrink-0">
-          {header}
-          <div className="flex items-center gap-3">
-            {sessionStarted ? (
+        <div className={`flex items-center justify-between border-b border-border-muted shrink-0 ${isDrawer ? 'px-4 py-2' : 'px-6 py-3'}`}>
+          {header ?? <div />}
+          <div className="flex items-center gap-2">
+            {!serverManagedModel && (sessionStarted ? (
               <span className="text-xs text-text-secondary">{sessionChoice
                 ? `${formatProviderModelLabel(sessionChoice.provider, sessionChoice.model, originalIds, ' / ', providerLabels)}${sessionChoice.credentialSource === 'server' ? ' · Server' : ' · User'}`
                 : 'Existing session · selection pinned by server'}</span>
@@ -1084,7 +1240,7 @@ export function ChatUI({
               </div>
               {/* Below the whole provider+model row, so it cannot distort the controls. */}
               <AnalysisModelNotice provider={aiProvider} forceServer={false} />
-            </div>}
+            </div>)}
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -1112,15 +1268,20 @@ export function ChatUI({
           </div>
         </div>
 
-        {!canUseServerProviders && !canUseFreeProviders && !sessionStarted && (
+        {disabledNotice && (
+          <div className={isDrawer ? 'px-4 pt-2 shrink-0' : 'px-6 pt-2 shrink-0'}>
+            {disabledNotice}
+          </div>
+        )}
+        {!serverManagedModel && !canUseServerProviders && !canUseFreeProviders && !sessionStarted && (
           <div className="px-6 pt-2">
             <CredentialAccessNotice />
           </div>
         )}
-        {!sessionStarted && !loadingHistory && (
+        {!serverManagedModel && !sessionStarted && !loadingHistory && (
           <p className="px-6 pt-2 text-xs text-text-tertiary" role="status">Select an available AI provider and model, then Start Chat. History remains visible until you clear it.</p>
         )}
-        {prepVisible && <div className="px-6 pt-2 text-xs" role="status">
+        {!serverManagedModel && prepVisible && <div className="px-6 pt-2 text-xs" role="status">
           <p>{prepStatus}</p>
           {PREP_STEPS.map((step, i) => <StepIndicator
             key={step.phase}
@@ -1141,104 +1302,122 @@ export function ChatUI({
           ref={messagesContainerRef}
           onScroll={handleMessagesScroll}
           onWheel={handleMessagesWheel}
-          className="flex-1 flex flex-col overflow-y-auto px-6 py-4 space-y-4"
+          className={isDrawer ? 'flex-1 flex flex-col overflow-y-auto px-4 py-3 space-y-3 min-h-0' : 'flex-1 flex flex-col overflow-y-auto px-6 py-4 space-y-4'}
         >
           {loadingHistory && <p className="text-sm text-text-tertiary">Loading chat history...</p>}
           {!loadingHistory && messages.length === 0 && !sending && !recoveringSend && (
-            <div className="flex flex-col items-center justify-center flex-1 text-text-tertiary">
+            <div className="flex flex-col items-center justify-center flex-1 text-text-tertiary text-center">
               <Bot className="h-12 w-12 mb-3 opacity-30" />
               <p className="text-sm">{emptyMessage}</p>
               {emptySubtitle && <p className="text-xs mt-1">{emptySubtitle}</p>}
             </div>
           )}
-          {messages.map(msg => msg.status === 'pending' ? (
-            <ChatBusyRow
-              key={msg.id}
-              label="Thinking..."
-              since={parseApiTimestamp(msg.created_at)}
-              canStop={canStop}
-              onStop={handleAbort}
-              text={streamTexts[msg.id] ?? ''}
-            />
-          ) : msg.role === 'system' ? (
-            // Server-written notice (an issue preview the user is asked to
-            // confirm): rendered verbatim, not as the assistant's words.
-            <div
-              key={msg.id}
-              className="rounded-lg border border-border-default bg-surface-elevated px-4 py-3 text-sm text-text-secondary"
-            >
-              <div className="flex items-center gap-2 text-[10px] uppercase tracking-widest text-text-tertiary">
-                <Info className="h-3 w-3" />
-                Server notice
-              </div>
-              <div className="mt-2 whitespace-pre-wrap break-words">
-                <LinkedText text={msg.content} repoUrls={EMPTY_REPO_URLS} />
-              </div>
-              <div className="mt-2 text-[10px] text-text-tertiary">
-                {formatTimestamp(msg.created_at)}
-              </div>
-            </div>
-          ) : (
-            <div
-              key={msg.id}
-              className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
-              {msg.role === 'assistant' && (
-                <div className="shrink-0 mt-1">
-                  <div className="h-7 w-7 rounded-full bg-accent-blue/15 flex items-center justify-center">
-                    <Bot className="h-4 w-4 text-accent-blue" />
+          {messages.map(msg => {
+            if (msg.status === 'pending') {
+              return (
+                <ChatBusyRow
+                  key={msg.id}
+                  label="Thinking..."
+                  since={parseApiTimestamp(msg.created_at)}
+                  canStop={canStop}
+                  onStop={handleAbort}
+                  text={streamTexts[msg.id] ?? ''}
+                />
+              )
+            }
+            if (msg.role === 'system') {
+              // Server-written notice (an issue preview the user is asked to
+              // confirm): rendered verbatim, not as the assistant's words.
+              return (
+                <div
+                  key={msg.id}
+                  className="rounded-lg border border-border-default bg-surface-elevated px-4 py-3 text-sm text-text-secondary"
+                >
+                  <div className="flex items-center gap-2 text-[10px] uppercase tracking-widest text-text-tertiary">
+                    <Info className="h-3 w-3" />
+                    Server notice
                   </div>
-                </div>
-              )}
-              <div
-                className={`max-w-[75%] rounded-lg px-4 py-3 text-sm ${
-                  msg.role === 'user'
-                    ? 'bg-accent-blue/15 text-text-primary'
-                    : msg.status === 'failed'
-                      ? 'bg-signal-red/10 text-signal-red border border-signal-red/20'
-                      : 'bg-surface-elevated text-text-secondary'
-                }`}
-              >
-                {msg.role === 'assistant' ? (
-                  <ChatMarkdown content={msg.content} />
-                ) : (
-                  <div className="whitespace-pre-wrap break-words">
+                  <div className="mt-2 whitespace-pre-wrap break-words">
                     <LinkedText text={msg.content} repoUrls={EMPTY_REPO_URLS} />
                   </div>
-                )}
-                <div className="flex items-center justify-between mt-2">
-                  <div className="flex items-center gap-2 text-[10px] text-text-tertiary">
-                    {msg.role === 'user' && msg.username && <span>{msg.username}</span>}
-                    {msg.role === 'assistant' && msg.ai_provider && (
-                      <span>{formatProviderModelLabel(msg.ai_provider, msg.ai_model, originalIds, ' / ', providerLabels)}</span>
-                    )}
-                    {msg.status === 'failed' && <span className="text-signal-red">Failed</span>}
-                    <span>{formatTimestamp(msg.created_at)}</span>
+                  <div className="mt-2 text-[10px] text-text-tertiary">
+                    {formatTimestamp(msg.created_at)}
                   </div>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        className="text-text-tertiary hover:text-text-primary transition-colors"
-                        onClick={() => copyMessage(msg.content, msg.id)}
-                        aria-label="Copy message"
-                      >
-                        {copiedMsgId === msg.id ? <Check className="h-3 w-3 text-signal-green" /> : <Copy className="h-3 w-3" />}
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent>{copiedMsgId === msg.id ? 'Copied!' : 'Copy message'}</TooltipContent>
-                  </Tooltip>
+                </div>
+              )
+            }
+            const extras = renderMessageExtras?.(msg)
+            const bubbleRow = (
+              <div
+                key={extras ? undefined : msg.id}
+                className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+              >
+                {msg.role === 'assistant' && (
+                  <div className="shrink-0 mt-1">
+                    <div className="h-7 w-7 rounded-full bg-accent-blue/15 flex items-center justify-center">
+                      <Bot className="h-4 w-4 text-accent-blue" />
+                    </div>
+                  </div>
+                )}
+                <div
+                  className={`${isDrawer ? 'max-w-[85%]' : 'max-w-[75%]'} rounded-lg px-4 py-3 text-sm ${
+                    msg.role === 'user'
+                      ? 'bg-accent-blue/15 text-text-primary'
+                      : msg.status === 'failed'
+                        ? 'bg-signal-red/10 text-signal-red border border-signal-red/20'
+                        : 'bg-surface-elevated text-text-secondary'
+                  }`}
+                >
+                  {msg.role === 'assistant' ? (
+                    <ChatMarkdown content={msg.content} />
+                  ) : (
+                    <div className="whitespace-pre-wrap break-words">
+                      <LinkedText text={msg.content} repoUrls={EMPTY_REPO_URLS} />
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between mt-2">
+                    <div className="flex items-center gap-2 text-[10px] text-text-tertiary">
+                      {msg.role === 'user' && msg.username && <span>{msg.username}</span>}
+                      {msg.role === 'assistant' && msg.ai_provider && (
+                        <span>{formatProviderModelLabel(msg.ai_provider, msg.ai_model, originalIds, ' / ', providerLabels)}</span>
+                      )}
+                      {msg.status === 'failed' && <span className="text-signal-red">Failed</span>}
+                      <span>{formatTimestamp(msg.created_at)}</span>
+                    </div>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          className="text-text-tertiary hover:text-text-primary transition-colors"
+                          onClick={() => copyMessage(msg.content, msg.id)}
+                          aria-label="Copy message"
+                        >
+                          {copiedMsgId === msg.id ? <Check className="h-3 w-3 text-signal-green" /> : <Copy className="h-3 w-3" />}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>{copiedMsgId === msg.id ? 'Copied!' : 'Copy message'}</TooltipContent>
+                    </Tooltip>
+                  </div>
+                </div>
+                {msg.role === 'user' && (
+                  <div className="shrink-0 mt-1">
+                    <div className="h-7 w-7 rounded-full bg-surface-elevated flex items-center justify-center">
+                      <User className="h-4 w-4 text-text-tertiary" />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+            if (!extras) return bubbleRow
+            return (
+              <div key={msg.id} className="space-y-2">
+                {bubbleRow}
+                <div className={isDrawer ? 'pl-10 space-y-2' : 'pl-10 max-w-[75%] space-y-2'}>
+                  {extras}
                 </div>
               </div>
-              {msg.role === 'user' && (
-                <div className="shrink-0 mt-1">
-                  <div className="h-7 w-7 rounded-full bg-surface-elevated flex items-center justify-center">
-                    <User className="h-4 w-4 text-text-tertiary" />
-                  </div>
-                </div>
-              )}
-            </div>
-          ))}
+            )
+          })}
           {/* Below the thread. Rendering here does not by itself keep it visible:
               the sticky-bottom scroll effect keys on `sending` and `recoveringSend` too. */}
           {sending && !hasPending && <ChatBusyRow label="Sending..." canStop={false} onStop={handleAbort} />}
@@ -1250,11 +1429,12 @@ export function ChatUI({
               onStop={handleAbort}
             />
           )}
+          {messagesFooter}
         </div>
 
         {/* Transient gateway notice — calm status while reconnecting on an active turn */}
         {transientNotice && (
-          <div className="px-6 py-2 flex items-center gap-2 text-xs text-signal-amber" role="status">
+          <div className={`${isDrawer ? 'px-4' : 'px-6'} py-2 flex items-center gap-2 text-xs text-signal-amber`} role="status">
             <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
             <p>{transientNotice}</p>
           </div>
@@ -1262,14 +1442,14 @@ export function ChatUI({
 
         {/* Error */}
         {error && (
-          <div className="px-6 py-2 flex items-center gap-2" role="alert">
+          <div className={`${isDrawer ? 'px-4' : 'px-6'} py-2 flex items-center gap-2`} role="alert">
             <p className="text-xs text-signal-red">{error}</p>
             {historyFailed && <Button size="sm" variant="ghost" onClick={() => { setError(''); setHistoryRetry(n => n + 1) }}>Retry history</Button>}
           </div>
         )}
 
         {/* Input area */}
-        <div className="border-t border-border-muted px-6 py-3 shrink-0">
+        <div className={`border-t border-border-muted shrink-0 ${isDrawer ? 'px-4 py-3' : 'px-6 py-3'}`}>
           <form onSubmit={handleSend} className="flex gap-2">
             <Textarea
               ref={inputRef}
@@ -1281,8 +1461,12 @@ export function ChatUI({
                 el.style.height = `${Math.min(el.scrollHeight, 300)}px`
               }}
               onKeyDown={handleKeyDown}
-              disabled={!sessionStarted || clearing || sendBusy}
-              placeholder="Ask a question... (Enter to send, Shift+Enter for newline)"
+              disabled={inputDisabled}
+              placeholder={
+                isDrawer
+                  ? 'Ask a question... (Enter to send)'
+                  : 'Ask a question... (Enter to send, Shift+Enter for newline)'
+              }
               className="flex-1 min-h-[44px] max-h-[300px] resize-y overflow-y-auto"
               rows={1}
             />

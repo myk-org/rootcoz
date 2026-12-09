@@ -263,6 +263,10 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     | `LOG_MIN_FREE_BYTES` | `0` (derive) | integer ≥ 0 | no | no | yes |
     | `ENABLE_AUTO_REVIEW` | `true` | boolean | no | no | yes |
     | `AUTO_PUSH_EXPORTERS` | empty | string | no | no | yes |
+    | `ENABLE_SUPPORT_CHAT` | `false` | boolean | no | no | yes |
+    | `SUPPORT_CHAT_PROVIDER` | empty | string | no | no | yes |
+    | `SUPPORT_CHAT_MODEL` | empty | string | no | no | yes |
+    | `SUPPORT_CHAT_ALLOW_WRITES` | `false` | boolean | no | no | yes |
 
    `MAX_WORKSPACE_GRAPH_MB` is the **only** size limit on the code-graph indexes and lives on the **Repos & workspace** tab. It caps the total bytes of all graphs in one analysis workspace; a graph that would push the workspace over the budget is dropped and retried after a backoff, so the workspace never ends above the limit. The budget covers the graphs **and** the source snapshots they are built from: `kubev2v/forklift` alone indexes 27,257 files in ~28s and occupies ~608 MB (a 557 MB source snapshot plus a 48 MB graph), which is why the default is 1 GB. The former per-repository (40 MB) and per-snapshot (2,000 files / 20 MB) caps were removed deliberately: they silently excluded the largest and most relevant clones — `kubev2v/forklift` alone is 27,257 tracked files occupying ~608 MB of workspace. Raise this value for very large repositories. Run the analysis from the container and the indexer (`trail`) ships with it; a host install must provide it itself.
 
@@ -290,6 +294,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` and `LOG_MIN_FREE_BYTES` bound the application log file — see [Bounding the application log file](deploy-rootcoz.html#bounding-the-application-log-file). All three default to `0`, which means "derive it from the filesystem holding the data directory", and all three apply at runtime: saving one rebuilds the file handler without a restart. An explicit value is used as given — the `100 MiB x 21` cap applies to the derived default, not to a value you chose.
 
     `AUTO_PUSH_EXPORTERS` takes a comma-separated exporter list such as `reportportal`, and only applies when `ENABLE_AUTO_REVIEW` is also on. It runs once every failure in the job is reviewed — whether the AI auto-reviewed it or a human did, since a human review is the stronger signal — and it pushes one analysis per scope: the job's own failures plus each child job that has failures, so a pipeline whose failures live only in child jobs still publishes them instead of sending an empty list.
+
+   The four Support Chat variables configure the admin-only assistant described in [Managing Users and Server Settings](manage-users-and-server-settings.html). `ENABLE_SUPPORT_CHAT` is opt-in and defaults to `false`, and turning it on does not finish the setup: `SUPPORT_CHAT_PROVIDER` and `SUPPORT_CHAT_MODEL` must be selected explicitly, with no fallback to `AI_PROVIDER` / `AI_MODEL` — a missing pair is refused with `400` naming Server Settings → Server → Support Chat. The three dependent rows are shown only while `ENABLE_SUPPORT_CHAT` is on; hiding them never clears a stored value. `SUPPORT_CHAT_ALLOW_WRITES` (default `false`) keeps the chat in Read-Only mode; `true` lets it propose setting changes that an admin applies through an explicit Apply / Cancel card, never through a direct write. All four apply at runtime without a restart.
    
    `ENABLE_FREE_MODELS` lets every user run the admin-declared free provider+model pairs (Users page → *Free AI models*) on server credentials; the free-providers grant is not needed for admins or users who already have `can_use_server_providers`.
 
@@ -493,6 +499,10 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `LOG_MIN_FREE_BYTES` | `log_min_free_bytes` | Server | runtime |
 | `ENABLE_AUTO_REVIEW` | `enable_auto_review` | Server | runtime |
 | `AUTO_PUSH_EXPORTERS` | `auto_push_exporters` | Server | runtime |
+| `ENABLE_SUPPORT_CHAT` | `enable_support_chat` | Server | runtime |
+| `SUPPORT_CHAT_PROVIDER` | `support_chat_provider` | Server | runtime |
+| `SUPPORT_CHAT_MODEL` | `support_chat_model` | Server | runtime |
+| `SUPPORT_CHAT_ALLOW_WRITES` | `support_chat_allow_writes` | Server | runtime |
 | `VAPID_PUBLIC_KEY` | `vapid_public_key` | Web Push | restart |
 | `VAPID_PRIVATE_KEY` | `vapid_private_key` | Web Push | restart (sensitive) |
 | `VAPID_CLAIM_EMAIL` | `vapid_claim_email` | Web Push | restart |
