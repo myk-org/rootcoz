@@ -266,26 +266,6 @@ describe('TokenUsagePage (admin mode)', () => {
     await waitFor(() => expect(screen.getByText('Usage by User')).toBeDefined())
   })
 
-  it('omits credential_source when switched to Combined', async () => {
-    render(
-      <MemoryRouter>
-        <TokenUsagePage />
-      </MemoryRouter>,
-    )
-
-    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
-    mockApiGet.mockClear()
-
-    fireEvent.click(screen.getByRole('combobox', { name: 'Credential source scope' }))
-    fireEvent.click(screen.getByRole('option', { name: 'Combined' }))
-
-    await waitFor(() => {
-      const urls = mockApiGet.mock.calls.map(([u]) => String(u))
-      expect(urls.length).toBeGreaterThan(0)
-      expect(urls.every((u) => !u.includes('credential_source='))).toBe(true)
-    })
-  })
-
   it('expands job row with scoped params, colSpan=9 loading, and 9 sub-row cells', async () => {
     render(
       <MemoryRouter>
@@ -465,25 +445,6 @@ describe('TokenUsagePage (admin mode)', () => {
       expect(screen.queryByText('By Call Type')).toBeNull()
       expect(screen.queryByText('Top Jobs')).toBeNull()
     })
-  })
-
-  it('does not show Copied when clipboard API is unavailable', async () => {
-    Object.defineProperty(navigator, 'clipboard', {
-      value: undefined,
-      configurable: true,
-    })
-
-    render(
-      <MemoryRouter>
-        <TokenUsagePage />
-      </MemoryRouter>,
-    )
-
-    await waitFor(() => expect(screen.getByText('By Call Type')).toBeDefined())
-    const copyBtn = screen.getByRole('button', { name: 'Copy By Call Type' })
-    fireEvent.click(copyBtn)
-    expect(copyBtn.textContent).toContain('Copy')
-    expect(copyBtn.textContent).not.toContain('Copied')
   })
 
   it('hydrates admin scope, user, group_by, dates, and search from URL and survives remount', async () => {

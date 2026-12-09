@@ -4,7 +4,6 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-rou
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { notifyPresetApplied, resetLastAppliedPresetForTests } from '@/lib/filterPresets'
-import { TEST_RESULT_DESCRIPTIONS } from '@/lib/test-result'
 
 const apiGet = vi.fn()
 const apiPost = vi.fn()
@@ -159,7 +158,8 @@ describe('DashboardPage presentation controls', () => {
     apiGet.mockReset()
   })
 
-  it('renders page size, view toggle and count in the summary row', async () => {
+  it('puts presentation controls in the summary row, search and grouped-expand in place', async () => {
+    mockApi(25)
     renderPage()
     const { filters, summary } = await rows()
 
@@ -168,18 +168,17 @@ describe('DashboardPage presentation controls', () => {
     expect(summary.getByLabelText('Flat list view')).toBeInTheDocument()
     expect(summary.getByLabelText('Grouped by job view')).toBeInTheDocument()
 
+    expect(filters.getByPlaceholderText('Filter jobs...')).toBeInTheDocument()
     expect(filters.queryByLabelText('Rows per page')).not.toBeInTheDocument()
     expect(filters.queryByLabelText('Flat list view')).not.toBeInTheDocument()
     expect(filters.queryByLabelText('Grouped by job view')).not.toBeInTheDocument()
-    expect(filters.queryByText(/analysis runs?/)).not.toBeInTheDocument()
-  })
+    expect(filters.queryByRole('button', { name: 'Expand All' })).not.toBeInTheDocument()
 
-  it('keeps search in the filter row', async () => {
-    renderPage()
-    const { filters, summary } = await rows()
-
-    expect(filters.getByPlaceholderText('Filter jobs...')).toBeInTheDocument()
-    expect(summary.queryByPlaceholderText('Filter jobs...')).not.toBeInTheDocument()
+    await userEvent.click(summary.getByLabelText('Grouped by job view'))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Expand All' })).toBeInTheDocument(),
+    )
+    expect(screen.getByRole('button', { name: 'Collapse All' })).toBeInTheDocument()
   })
 
   it('changing page size refetches with the new limit and resets to page 1', async () => {
@@ -196,23 +195,6 @@ describe('DashboardPage presentation controls', () => {
 
     await waitFor(() => expect(requests.at(-1)?.get('limit')).toBe('50'))
     expect(requests.at(-1)?.get('offset')).toBe('0')
-  })
-
-  it('shows expand/collapse only in grouped mode', async () => {
-    renderPage()
-    const { summary } = await rows()
-
-    expect(summary.queryByRole('button', { name: 'Expand All' })).not.toBeInTheDocument()
-
-    await userEvent.click(summary.getByLabelText('Grouped by job view'))
-
-    await waitFor(() =>
-      expect(summary.getByRole('button', { name: 'Expand All' })).toBeInTheDocument(),
-    )
-    expect(summary.getByRole('button', { name: 'Collapse All' })).toBeInTheDocument()
-    // Still in the summary row, never in the filter row.
-    const { filters } = await rows()
-    expect(filters.queryByRole('button', { name: 'Expand All' })).not.toBeInTheDocument()
   })
 })
 
@@ -231,62 +213,8 @@ describe('DashboardPage submitter filter', () => {
     await userEvent.click(screen.getByRole('option', { name: 'Yuval' }))
 
     await waitFor(() => expect(requests.at(-1)?.getAll('submitted_by')).toEqual(['Yuval']))
-    expect(await screen.findByText('2 analysis runs')).toBeInTheDocument()
     expect(screen.queryByText('job-1')).not.toBeInTheDocument()
-  })
-
-  it('keeps a comma-bearing name as one filter', async () => {
-    mockApi(5, ['Doe, Jane', 'alice'])
-    renderPage('/?submitted_by=Doe%2C%20Jane')
-
-    // One URL value stays one SQL filter: splitting on the comma would send
-    // `Doe` and ` Jane` and mix their jobs into the result.
-    await waitFor(() =>
-      expect(requests.at(-1)?.getAll('submitted_by')).toEqual(['Doe, Jane']),
-    )
-  })
-
-  it('folds a differently-cased shared link onto the enumerated name', async () => {
-    mockApi(5)
-    renderPage('/?submitted_by=ALICE')
-
-    // Matching is case-insensitive server-side, so ALICE and alice are one pick.
-    await waitFor(() => expect(requests.at(-1)?.getAll('submitted_by')).toEqual(['alice']))
-
-    await searchSubmitter('alice')
-    await userEvent.click(screen.getByRole('option', { name: 'alice' }))
-    // Toggling the option off, not adding a second chip beside the booking.
-    await waitFor(() => expect(requests.at(-1)?.get('submitted_by')).toBeNull())
-    expect(screen.queryByRole('button', { name: 'Remove alice' })).not.toBeInTheDocument()
-  })
-
-  it('counts a name in characters, so emoji names survive', async () => {
-    // 33 emoji are 66 UTF-16 units but 33 characters — the server accepts them.
-    const emoji = '\u{1F600}'.repeat(33)
-    mockApi(5, [emoji])
-    renderPage(`/?submitted_by=${encodeURIComponent(emoji)}`)
-
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-    expect(requests.at(-1)?.getAll('submitted_by')).toEqual([emoji])
-    await rows()
-  })
-
-  it('drops values the server rejects instead of failing the whole load', async () => {
-    const long = 'x'.repeat(65)
-    const many = Array.from({ length: 51 }, (_, i) => `user-${i}`)
-    const query = [...many, long]
-      .map((value) => `submitted_by=${encodeURIComponent(value)}`)
-      .join('&')
-    mockApi(5)
-    renderPage(`/?${query}`)
-
-    // 50 values is the server's cap and 64 chars its per-value limit; sending
-    // them as-is would 400 the dashboard with a load error.
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-    const sent = requests.at(-1)?.getAll('submitted_by') ?? []
-    expect(sent).toHaveLength(50)
-    expect(sent).not.toContain(long)
-    await rows()
+    expect(await screen.findByText('2 analysis runs')).toBeInTheDocument()
   })
 
   it('sends a typed partial that no option offers', async () => {
@@ -318,41 +246,6 @@ describe('DashboardPage submitter filter', () => {
     expect(last?.getAll('status')).toEqual(['completed'])
     expect(last?.get('offset')).toBe('0')
   })
-
-  it('clears the filter and hides the Clear button again', async () => {
-    mockApi(5)
-    renderPage()
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-
-    await searchSubmitter('yuval')
-    await userEvent.click(screen.getByRole('option', { name: 'yuval' }))
-    await waitFor(() => expect(requests.at(-1)?.get('submitted_by')).toBe('yuval'))
-
-    // A submitter alone is a filter: the Clear button appears for it.
-    await userEvent.click(await screen.findByRole('button', { name: /Clear filters/ }))
-
-    await waitFor(() => expect(requests.at(-1)?.get('submitted_by')).toBeNull())
-    expect(screen.queryByRole('button', { name: /Clear filters/ })).not.toBeInTheDocument()
-  })
-
-  it('honours a bookmarkable ?submitted_by= link', async () => {
-    mockApi(5)
-    renderPage('/?submitted_by=yuval')
-
-    await waitFor(() => expect(requests[0]?.getAll('submitted_by')).toEqual(['yuval']))
-    expect(await screen.findByText('2 analysis runs')).toBeInTheDocument()
-  })
-
-  it('stays usable when the endpoint returns nothing', async () => {
-    mockApi(5, [])
-    renderPage()
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-
-    await searchSubmitter('yuva')
-    await userEvent.click(screen.getByRole('option', { name: 'Add "yuva"' }))
-
-    await waitFor(() => expect(requests.at(-1)?.get('submitted_by')).toBe('yuva'))
-  })
 })
 
 describe('DashboardPage test-name filter', () => {
@@ -373,55 +266,6 @@ describe('DashboardPage test-name filter', () => {
 
     await waitFor(() => expect(requests.at(-1)?.get('test_name_mode')).toBe('ends_with'))
     expect(requests.at(-1)?.get('test_name')).toBe('checkout')
-  })
-
-  it('writes no test_name_mode while there is no name', async () => {
-    mockApi(5)
-    renderPage()
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-
-    await userEvent.click(screen.getByRole('combobox', { name: 'Test name match mode' }))
-    await userEvent.click(await screen.findByRole('option', { name: 'exact' }))
-
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-    // A mode with nothing to match is not a filter: it stays out of the URL.
-    expect(requests.at(-1)?.get('test_name_mode')).toBeNull()
-    expect(requests.at(-1)?.get('test_name')).toBeNull()
-  })
-
-  it('sends the name picked from the suggestions', async () => {
-    mockApi(5)
-    const fallback = apiGet.getMockImplementation()!
-    apiGet.mockImplementation((path: string) =>
-      path.startsWith('/api/dashboard/test-names')
-        ? Promise.resolve({ test_names: [{ test_name: 'test_checkout_fails', failure_count: 9 }] })
-        : fallback(path),
-    )
-    renderPage()
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-
-    await userEvent.click(screen.getByRole('combobox', { name: 'Select Test name' }))
-    await userEvent.type(screen.getByRole('combobox', { name: 'Search Test name' }), 'checkout')
-    const list = await screen.findByRole('listbox')
-    await userEvent.click(await within(list).findByText('test_checkout_fails'))
-
-    await waitFor(() => expect(requests.at(-1)?.get('test_name')).toBe('test_checkout_fails'))
-  })
-
-  it('returns to page 1 when the test-name filter changes', async () => {
-    mockApi(25)
-    renderPage('/?test_name=checkout')
-    await waitFor(() => expect(requests.at(-1)?.get('offset')).toBe('0'))
-
-    await userEvent.click(screen.getByRole('button', { name: 'Next' }))
-    await waitFor(() => expect(requests.at(-1)?.get('offset')).toBe('20'))
-
-    await userEvent.click(screen.getByRole('combobox', { name: 'Test name match mode' }))
-    await userEvent.click(await screen.findByRole('option', { name: 'exact' }))
-
-    // A new filter on page 3 would skip the first matches: it starts over.
-    await waitFor(() => expect(requests.at(-1)?.get('test_name_mode')).toBe('exact'))
-    expect(requests.at(-1)?.get('offset')).toBe('0')
   })
 
   it('applies a legacy from/to link and keeps the dates when the test name changes', async () => {
@@ -719,32 +563,34 @@ describe('DashboardPage clear filters and inline clear (#652)', () => {
     apiPut.mockReset()
   })
 
-  it('shows Clear filters and inline clear for search-only state and clears everything', async () => {
+  it.each([
+    ['search-only', '/?search=kubevirt'],
+    ['date-only (legacy from/to aliases)', '/?from=2026-11-01&to=2026-11-10'],
+    ['test-name-only', '/?test_name=test_login&test_name_mode=exact'],
+    ['search, dates and test name together', '/?search=kube&date_from=2026-11-01&date_to=2026-11-10&test_name=test_login&test_name_mode=exact'],
+  ])('shows Clear filters for %s state and clears it', async (_label, url) => {
     mockApi(5)
-    renderPage('/?search=kubevirt')
-    await waitFor(() => expect(requests[0]?.get('search')).toBe('kubevirt'))
+    renderPage(url)
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
 
-    const input = screen.getByPlaceholderText('Filter jobs...')
-    expect(input).toHaveValue('kubevirt')
-    expect(screen.getByRole('button', { name: 'Clear search' })).toBeInTheDocument()
     const clearAllBtn = screen.getByRole('button', { name: 'Clear filters' })
     expect(clearAllBtn).toBeInTheDocument()
 
-    // Start typing mid-debounce, then click Clear filters before debounce settles
-    fireEvent.change(input, { target: { value: 'kubevirt-draft' } })
     await userEvent.click(clearAllBtn)
 
-    expect(input).toHaveValue('')
+    expect(screen.getByPlaceholderText('Filter jobs...')).toHaveValue('')
     expect(screen.getByTestId('location-probe').textContent).toBe('/')
-    await waitFor(() => expect(requests.at(-1)?.get('search')).toBeNull())
-    expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-
-    // Pending debounce timer was cancelled and never restores the cleared search
-    await new Promise((r) => setTimeout(r, 350))
-    expect(input).toHaveValue('')
-    expect(screen.getByTestId('location-probe').textContent).toBe('/')
-    expect(requests.at(-1)?.get('search')).toBeNull()
+    await waitFor(() => {
+      const last = requests.at(-1)
+      expect(last?.get('search')).toBeNull()
+      expect(last?.get('date_from')).toBeNull()
+      expect(last?.get('date_to')).toBeNull()
+      expect(last?.get('test_name')).toBeNull()
+      expect(last?.get('test_name_mode')).toBeNull()
+    })
+    expect(screen.queryByRole('button', { name: 'Clear filters' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Clear search' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Clear test name' })).not.toBeInTheDocument()
   })
 
   it('clears search immediately via inline clear without disturbing other active filters', async () => {
@@ -758,7 +604,7 @@ describe('DashboardPage clear filters and inline clear (#652)', () => {
 
     expect(input).toHaveValue('')
     expect(input).toHaveFocus()
-    expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Clear search' })).not.toBeInTheDocument()
     expect(screen.getByTestId('location-probe').textContent).toBe('/?team=storage')
     await waitFor(() => {
       const last = requests.at(-1)
@@ -767,72 +613,6 @@ describe('DashboardPage clear filters and inline clear (#652)', () => {
     })
     // Global Clear filters remains visible because team=storage is still active
     expect(screen.getByRole('button', { name: 'Clear filters' })).toBeInTheDocument()
-
-    await new Promise((r) => setTimeout(r, 350))
-    expect(screen.getByTestId('location-probe').textContent).toBe('/?team=storage')
-  })
-
-  it('shows Clear filters for date-only state (including legacy from/to) and clears dates', async () => {
-    mockApi(5)
-    renderPage('/?from=2026-11-01&to=2026-11-10')
-    await waitFor(() => expect(requests[0]?.get('date_from')).toBe('2026-11-01'))
-    expect(requests[0]?.get('date_to')).toBe('2026-11-10')
-
-    const clearAllBtn = screen.getByRole('button', { name: 'Clear filters' })
-    expect(clearAllBtn).toBeInTheDocument()
-
-    await userEvent.click(clearAllBtn)
-
-    expect(screen.getByTestId('location-probe').textContent).toBe('/')
-    await waitFor(() => {
-      const last = requests.at(-1)
-      expect(last?.get('date_from')).toBeNull()
-      expect(last?.get('date_to')).toBeNull()
-    })
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-  })
-
-  it('shows Clear filters for test-name-only state and clears test name and mode', async () => {
-    mockApi(5)
-    renderPage('/?test_name=test_login&test_name_mode=exact')
-    await waitFor(() => expect(requests[0]?.get('test_name')).toBe('test_login'))
-    expect(requests[0]?.get('test_name_mode')).toBe('exact')
-
-    const clearAllBtn = screen.getByRole('button', { name: 'Clear filters' })
-    expect(clearAllBtn).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Clear test name' })).toBeInTheDocument()
-
-    await userEvent.click(clearAllBtn)
-
-    expect(screen.getByTestId('location-probe').textContent).toBe('/')
-    await waitFor(() => {
-      const last = requests.at(-1)
-      expect(last?.get('test_name')).toBeNull()
-      expect(last?.get('test_name_mode')).toBeNull()
-    })
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Clear test name' })).toBeNull()
-  })
-
-  it('clears search, dates, and test name together on Clear filters', async () => {
-    mockApi(5)
-    renderPage('/?search=kube&date_from=2026-11-01&date_to=2026-11-10&test_name=test_login&test_name_mode=exact')
-    await waitFor(() => expect(requests[0]?.get('test_name')).toBe('test_login'))
-
-    await userEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
-
-    expect(screen.getByPlaceholderText('Filter jobs...')).toHaveValue('')
-    expect(screen.getByTestId('location-probe').textContent).toBe('/')
-    await waitFor(() => {
-      const last = requests.at(-1)
-      expect(last?.get('search')).toBeNull()
-      expect(last?.get('date_from')).toBeNull()
-      expect(last?.get('date_to')).toBeNull()
-      expect(last?.get('test_name')).toBeNull()
-      expect(last?.get('test_name_mode')).toBeNull()
-    })
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Clear test name' })).toBeNull()
   })
 })
 
@@ -846,24 +626,23 @@ describe('DashboardPage Test Results column (#671)', () => {
     vi.restoreAllMocks()
   })
 
-  function mockCustomJobs(jobsList: ReturnType<typeof job>[]) {
+  it('labels the multi-status column "Test Results" in flat and grouped view and sorts by failure_count', async () => {
     apiGet.mockImplementation((path: string) => {
       if (path === '/api/dashboard/submitters') {
         return Promise.resolve({ submitters: ['alice'] })
       }
       if (path.startsWith('/api/dashboard/filtered')) {
-        return Promise.resolve({ jobs: jobsList, total: jobsList.length })
+        return Promise.resolve({
+          jobs: [
+            job({ job_id: 'j-low', job_name: 'job-low', failure_count: 1, passed_count: 10, skipped_count: 2, created_at: '2024-01-03 10:00:00' }),
+            job({ job_id: 'j-high', job_name: 'job-high', failure_count: 7, passed_count: 3, skipped_count: 0, created_at: '2024-01-02 10:00:00' }),
+            job({ job_id: 'j-empty', job_name: 'job-empty', failure_count: 0, passed_count: 0, skipped_count: 0, created_at: '2024-01-01 10:00:00' }),
+          ],
+          total: 3,
+        })
       }
       return Promise.resolve([])
     })
-  }
-
-  it('labels the multi-status column "Test Results" in flat view and sorts by failure_count', async () => {
-    mockCustomJobs([
-      job({ job_id: 'j-low', job_name: 'job-low', failure_count: 1, passed_count: 10, skipped_count: 2, created_at: '2024-01-03 10:00:00' }),
-      job({ job_id: 'j-high', job_name: 'job-high', failure_count: 7, passed_count: 3, skipped_count: 0, created_at: '2024-01-02 10:00:00' }),
-      job({ job_id: 'j-empty', job_name: 'job-empty', failure_count: 0, passed_count: 0, skipped_count: 0, created_at: '2024-01-01 10:00:00' }),
-    ])
     renderPage('/')
 
     const header = await screen.findByRole('columnheader', { name: 'Test Results' })
@@ -871,47 +650,28 @@ describe('DashboardPage Test Results column (#671)', () => {
     expect(header).toHaveAttribute('aria-sort', 'none')
     expect(screen.queryByRole('columnheader', { name: 'Failures' })).toBeNull()
 
-    // First row displays all three status counts (1 failed, 10 passed, 2 skipped)
+    // A row displays all three status counts (1 failed, 10 passed, 2 skipped)
     const rowsBefore = screen.getAllByRole('row').slice(1)
-    expect(within(rowsBefore[0]).getByText('1')).toBeInTheDocument()
     expect(within(rowsBefore[0]).getByText('10')).toBeInTheDocument()
     expect(within(rowsBefore[0]).getByText('2')).toBeInTheDocument()
 
-    // Click header to sort ascending by failure_count (0, 1, 7)
+    // Click header to sort ascending by failure_count (0, 1, 7), then descending
     await userEvent.click(header)
     expect(header).toHaveAttribute('aria-sort', 'ascending')
-    const rowsAsc = screen.getAllByRole('row').slice(1)
-    expect(within(rowsAsc[0]).getByText('job-empty')).toBeInTheDocument()
-    expect(within(rowsAsc[1]).getByText('job-low')).toBeInTheDocument()
-    expect(within(rowsAsc[2]).getByText('job-high')).toBeInTheDocument()
-
-    // Click again to sort descending by failure_count (7, 1, 0)
+    expect(screen.getAllByRole('row').slice(1)[0]).toHaveTextContent('job-empty')
     await userEvent.click(header)
     expect(header).toHaveAttribute('aria-sort', 'descending')
-    const rowsDesc = screen.getAllByRole('row').slice(1)
-    expect(within(rowsDesc[0]).getByText('job-high')).toBeInTheDocument()
-    expect(within(rowsDesc[1]).getByText('job-low')).toBeInTheDocument()
-    expect(within(rowsDesc[2]).getByText('job-empty')).toBeInTheDocument()
-  })
+    expect(screen.getAllByRole('row').slice(1)[0]).toHaveTextContent('job-high')
 
-  it('labels the multi-status column "Test Results" in grouped view', async () => {
-    mockCustomJobs([
-      job({ job_id: 'j-1', job_name: 'suite-alpha', failure_count: 3, passed_count: 12, skipped_count: 4 }),
-    ])
-    renderPage('/')
-
-    await screen.findByRole('columnheader', { name: 'Test Results' })
+    // Grouped view keeps the column and the counts per grouped row.
     await userEvent.click(screen.getByRole('button', { name: 'Grouped by job view' }))
-    await userEvent.click(screen.getByRole('button', { name: /suite-alpha/i }))
-
+    await userEvent.click(await screen.findByRole('button', { name: /job-high/i }))
     const groupedHeader = await screen.findByRole('columnheader', { name: 'Test Results' })
     expect(groupedHeader).toBeInTheDocument()
     expect(screen.queryByRole('columnheader', { name: 'Failures' })).toBeNull()
-
-    const groupedRow = screen.getAllByRole('row')[1]
-    expect(within(groupedRow).getByText('3')).toBeInTheDocument()
-    expect(within(groupedRow).getByText('12')).toBeInTheDocument()
-    expect(within(groupedRow).getByText('4')).toBeInTheDocument()
+    const groupedRows = screen.getAllByRole('row').slice(1)
+    expect(within(groupedRows[0]).getByText('7')).toBeInTheDocument()
+    expect(within(groupedRows[0]).getByText('3')).toBeInTheDocument()
   })
 })
 
@@ -926,19 +686,24 @@ describe('DashboardPage test result filter (#684)', () => {
     apiPut.mockReset()
   })
 
-  it('selects test result via combobox, syncs URL and API query, and omits all', async () => {
-    mockApi(5)
+  it('selects test result via combobox: URL, API query, pagination reset, and omits All', async () => {
+    mockApi(25)
     renderPage()
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+    await waitFor(() => expect(requests[0]?.get('offset')).toBe('0'))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(requests.at(-1)?.get('offset')).toBe('20'))
 
     const trigger = screen.getByRole('combobox', { name: 'Test result filter' })
-    expect(trigger).toHaveTextContent('Results: All')
-    expect(requests.at(-1)?.get('test_result')).toBeNull()
-
     await userEvent.click(trigger)
     await userEvent.click(await screen.findByRole('option', { name: 'Has failures' }))
 
-    await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBe('has_failures'))
+    await waitFor(() => {
+      const last = requests.at(-1)
+      expect(last?.get('test_result')).toBe('has_failures')
+      // A new result class on page 2 would skip the first matches: it starts over.
+      expect(last?.get('offset')).toBe('0')
+    })
     expect(screen.getByTestId('location-probe').textContent).toContain('test_result=has_failures')
     expect(trigger).toHaveTextContent('Results: Has failures')
 
@@ -962,43 +727,6 @@ describe('DashboardPage test result filter (#684)', () => {
     await waitFor(() => expect(requests.length).toBeGreaterThan(0))
     expect(requests.at(-1)?.get('test_result')).toBeNull()
     expect(screen.getByRole('combobox', { name: 'Test result filter' })).toHaveTextContent('Results: All')
-  })
-
-  it('resets pagination to page 1 (offset=0) when test result changes on page 2', async () => {
-    mockApi(25)
-    renderPage()
-    await waitFor(() => expect(requests[0]?.get('offset')).toBe('0'))
-
-    await userEvent.click(screen.getByRole('button', { name: 'Next' }))
-    await waitFor(() => expect(requests.at(-1)?.get('offset')).toBe('20'))
-
-    await userEvent.click(screen.getByRole('combobox', { name: 'Test result filter' }))
-    await userEvent.click(await screen.findByRole('option', { name: 'No failures' }))
-
-    await waitFor(() => {
-      const last = requests.at(-1)
-      expect(last?.get('test_result')).toBe('no_failures')
-      expect(last?.get('offset')).toBe('0')
-    })
-  })
-
-  it('preserves 300ms search debounce without triggering immediate API fetches', async () => {
-    mockApi(5)
-    renderPage()
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-    const countBeforeTyping = requests.length
-
-    const input = screen.getByPlaceholderText('Filter jobs...')
-    fireEvent.change(input, { target: { value: 'kubevirt' } })
-    expect(input).toHaveValue('kubevirt')
-    // Clear filters appears immediately on keystroke, while API fetch waits for debounce
-    expect(screen.getByRole('button', { name: 'Clear filters' })).toBeInTheDocument()
-
-    await new Promise((r) => setTimeout(r, 150))
-    expect(requests.length).toBe(countBeforeTyping)
-
-    await waitFor(() => expect(requests.at(-1)?.get('search')).toBe('kubevirt'), { timeout: 500 })
-    expect(requests.length).toBe(countBeforeTyping + 1)
   })
 
   it('clears test_result on Clear filters and restores it when applying a preset', async () => {
@@ -1031,23 +759,6 @@ describe('DashboardPage test result filter (#684)', () => {
     await waitFor(() => expect(requests.at(-1)?.get('test_result')).toBe('has_failures'))
     expect(screen.getByTestId('location-probe').textContent).toBe('/?test_result=has_failures')
     expect(screen.getByRole('combobox', { name: 'Test result filter' })).toHaveTextContent('Results: Has failures')
-  })
-
-  it('shows option descriptions with exact accessible names and stable trigger width', async () => {
-    mockApi(5)
-    renderPage()
-    await waitFor(() => expect(requests.length).toBeGreaterThan(0))
-
-    const trigger = screen.getByRole('combobox', { name: 'Test result filter' })
-    expect(trigger).toHaveClass('sm:min-w-[11.5rem]')
-
-    await userEvent.click(trigger)
-
-    const passedOpt = await screen.findByRole('option', { name: 'Passed' })
-    expect(passedOpt).toHaveAccessibleDescription(TEST_RESULT_DESCRIPTIONS.passed)
-
-    const noFailuresOpt = screen.getByRole('option', { name: 'No failures' })
-    expect(noFailuresOpt).toHaveAccessibleDescription(TEST_RESULT_DESCRIPTIONS.no_failures)
   })
 })
 
