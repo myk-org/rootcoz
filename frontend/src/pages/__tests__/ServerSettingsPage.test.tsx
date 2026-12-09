@@ -815,6 +815,8 @@ describe('ServerSettingsPage Jira auth', () => {
         expect(shown(key)).toBe(false)
       }
       for (const key of ALWAYS_VISIBLE) expect(shown(key)).toBe(true)
+      expect(within(row('enable_jira')!).getByRole('switch')).toBeInTheDocument()
+      expect(within(row('enable_jira_issues')!).getByRole('switch')).toBeInTheDocument()
       expect(row('jira_auth_mode')).toBeNull()
       expect(jiraAuthSelect()).toBeInTheDocument()
 
