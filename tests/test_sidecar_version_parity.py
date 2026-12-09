@@ -74,36 +74,12 @@ def _floor(requirement: str) -> tuple[int, ...]:
     return tuple(int(part) for part in match.group(1).split("."))
 
 
-def test_sidecar_requirement_floor_has_the_events_route() -> None:
-    """Both manifests must require at least the release that serves `/events`.
-
-    ``GET /sessions/:id/events`` is what streamed chat turns subscribe to; a
-    downgrade below it silently turns streaming off, with nothing failing.
-    """
-    for requirement, source in (
-        (_npm_requirement(), "sidecar-helper/package.json"),
-        (_pypi_requirement(), "pyproject.toml"),
-    ):
-        assert _floor(requirement) >= (4, 20, 1), (
-            f"{source} requires {requirement!r}, below the 4.20.1 floor that ships "
-            "GET /sessions/:id/events"
-        )
-
-
-def test_sidecar_requirement_floor_drops_orchestrator_config_bloat() -> None:
-    """Both manifests must require >=5.1.1 (slim sidecar without pi-orchestrator-config)."""
-    for requirement, source in (
-        (_npm_requirement(), "sidecar-helper/package.json"),
-        (_pypi_requirement(), "pyproject.toml"),
-    ):
-        assert _floor(requirement) >= (5, 1, 1), (
-            f"{source} requires {requirement!r}, below the 5.1.1 floor that drops "
-            "the pi-orchestrator-config / onnxruntime dependency chain"
-        )
-
-
 def test_sidecar_requirement_floor_supports_thinking_level() -> None:
-    """Both manifests must require >=7.2.0 (thinking_level + reasoning capability)."""
+    """Single monotonic floor: >=7.2.0 (thinking_level, reasoning, /events, slim deps).
+
+    Bump this one floor in place instead of appending a new test per release:
+    every older floor (4.20.1 /events, 5.1.1 slim deps) is strictly subsumed.
+    """
     for requirement, source in (
         (_npm_requirement(), "sidecar-helper/package.json"),
         (_pypi_requirement(), "pyproject.toml"),

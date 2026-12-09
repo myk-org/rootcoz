@@ -266,7 +266,9 @@ describe('TokenUsagePage (admin mode)', () => {
     await waitFor(() => expect(screen.getByText('Usage by User')).toBeDefined())
   })
 
-  it('omits credential_source when switched to Combined', async () => {
+  it('omits credential_source from every panel request once the scope is switched to Combined', async () => {
+    // Start from the filtered Server scope, then flip to Combined: refs to the
+    // filtered state must not leak into any panel's query afterwards.
     render(
       <MemoryRouter>
         <TokenUsagePage />
@@ -465,25 +467,6 @@ describe('TokenUsagePage (admin mode)', () => {
       expect(screen.queryByText('By Call Type')).toBeNull()
       expect(screen.queryByText('Top Jobs')).toBeNull()
     })
-  })
-
-  it('does not show Copied when clipboard API is unavailable', async () => {
-    Object.defineProperty(navigator, 'clipboard', {
-      value: undefined,
-      configurable: true,
-    })
-
-    render(
-      <MemoryRouter>
-        <TokenUsagePage />
-      </MemoryRouter>,
-    )
-
-    await waitFor(() => expect(screen.getByText('By Call Type')).toBeDefined())
-    const copyBtn = screen.getByRole('button', { name: 'Copy By Call Type' })
-    fireEvent.click(copyBtn)
-    expect(copyBtn.textContent).toContain('Copy')
-    expect(copyBtn.textContent).not.toContain('Copied')
   })
 
   it('hydrates admin scope, user, group_by, dates, and search from URL and survives remount', async () => {

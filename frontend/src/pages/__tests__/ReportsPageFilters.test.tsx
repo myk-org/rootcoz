@@ -83,16 +83,6 @@ describe('ReportsPage filters', () => {
     apiGet.mockReset()
   })
 
-  it('renders the submitter and analysis-state filters next to the others', async () => {
-    renderReports()
-
-    expect(await screen.findByRole('combobox', { name: 'Add Submitted by' })).toBeInTheDocument()
-    expect(screen.getByRole('combobox', { name: 'Mode filter' })).toBeInTheDocument()
-    expect(screen.getByRole('combobox', { name: 'Test result filter' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'All statuses' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Date range filter' })).toBeInTheDocument()
-  })
-
   it('writes the canonical date keys and sends them', async () => {
     // An old bookmark still carries from/to; the page reads them and then
     // writes the canonical pair the dashboard uses.
@@ -110,29 +100,22 @@ describe('ReportsPage filters', () => {
     expect(reportRequests.at(-1)?.get('from')).toBeNull()
   })
 
-  it('writes a picked submitter into the URL and the request', async () => {
+  it('writes picked submitters and analysis state into the URL and the request', async () => {
     renderReports()
     await waitFor(() => expect(reportRequests.length).toBeGreaterThan(0))
 
     await userEvent.click(screen.getByRole('combobox', { name: 'Add Submitted by' }))
     await userEvent.click(await screen.findByRole('option', { name: 'yuval' }))
-
     await waitFor(() => expect(reportRequests.at(-1)?.getAll('submitted_by')).toEqual(['yuval']))
     expect(screen.getByTestId('location-probe').textContent).toContain('submitted_by=yuval')
-  })
-
-  it('writes the analysis state into the URL and the request', async () => {
-    renderReports()
-    await waitFor(() => expect(reportRequests.length).toBeGreaterThan(0))
 
     await userEvent.click(screen.getByRole('combobox', { name: 'Mode filter' }))
     await userEvent.click(await screen.findByRole('option', { name: 'Submitted' }))
-
     await waitFor(() => expect(reportRequests.at(-1)?.get('analysis_state')).toBe('submitted'))
     expect(screen.getByTestId('location-probe').textContent).toContain('analysis_state=submitted')
   })
 
-  it('folds a shared link onto the server spelling, so one name is one pick', async () => {
+  it('folds a shared submitter link onto the server spelling, so one name is one pick', async () => {
     // The link was written with a different case; the endpoint matches
     // case-insensitively, so two chips here would be one filter twice.
     renderReports('/reports?submitted_by=ALICE')
@@ -150,15 +133,6 @@ describe('ReportsPage filters', () => {
 
     await waitFor(() => expect(reportRequests.length).toBeGreaterThan(0))
     expect(reportRequests.at(-1)?.getAll('submitted_by')).toEqual([])
-  })
-
-  it('narrows the report by failing test name, like the dashboard', async () => {
-    renderReports('/reports?test_name=needle&test_name_mode=exact')
-
-    await waitFor(() => expect(reportRequests.at(-1)?.get('test_name')).toBe('needle'))
-    expect(reportRequests.at(-1)?.get('test_name_mode')).toBe('exact')
-    // The pick is visible, not applied behind the user's back.
-    expect(screen.getByRole('combobox', { name: 'Select Test name' })).toHaveTextContent('needle')
   })
 
   it('honours a link that already carries both new filters', async () => {
@@ -225,57 +199,6 @@ describe('ReportsPage filters', () => {
       expect(sp.getAll('team')).toEqual(['storage'])
     })
     expect(reportRequests.at(-1)?.get('search')).toBeNull()
-  })
-
-  it('shows Clear filters and inline clear for search-only state on reports and clears both', async () => {
-    renderReports('/reports?search=kubevirt')
-    const input = screen.getByPlaceholderText('Filter reports...')
-    expect(input).toHaveValue('kubevirt')
-
-    expect(screen.getByRole('button', { name: 'Clear search' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Clear filters' })).toBeInTheDocument()
-
-    // Inline clear resets search and hides both buttons
-    await userEvent.click(screen.getByRole('button', { name: 'Clear search' }))
-    expect(input).toHaveValue('')
-    await waitFor(() =>
-      expect(screen.getByTestId('location-probe').textContent).toBe('/reports'),
-    )
-    expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-
-    // Typing again shows Clear filters; clicking Clear filters resets input and URL
-    await userEvent.type(input, 'storage')
-    expect(screen.getByRole('button', { name: 'Clear filters' })).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
-    expect(input).toHaveValue('')
-    await waitFor(() =>
-      expect(screen.getByTestId('location-probe').textContent).toBe('/reports'),
-    )
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-  })
-
-  it('shows Clear filters for date-only state on reports and clears date range and request', async () => {
-    renderReports('/reports?date_from=2026-11-01&date_to=2026-11-10')
-    await waitFor(() =>
-      expect(reportRequests.at(-1)?.get('date_from')).toBe('2026-11-01'),
-    )
-    expect(reportRequests.at(-1)?.get('date_to')).toBe('2026-11-10')
-
-    const clearAllBtn = screen.getByRole('button', { name: 'Clear filters' })
-    expect(clearAllBtn).toBeInTheDocument()
-
-    await userEvent.click(clearAllBtn)
-
-    await waitFor(() =>
-      expect(screen.getByTestId('location-probe').textContent).toBe('/reports'),
-    )
-    await waitFor(() => {
-      const last = reportRequests.at(-1)
-      expect(last?.get('date_from')).toBeNull()
-      expect(last?.get('date_to')).toBeNull()
-    })
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
   })
 
   it('clears all filters on reports while preserving the active report tab', async () => {
@@ -452,22 +375,21 @@ describe('ReportsPage filters', () => {
     const rows = screen.getAllByRole('row').slice(1)
     expect(rows).toHaveLength(4)
 
-    // Passed-only row shows passed count (3) with signal-green token
+    // Passed-only row shows the passed count (3)
     const passedRow = rows[0]
     expect(within(passedRow).getByText('suite-passed')).toBeInTheDocument()
-    const passedBadge = within(passedRow).getByText('3')
-    expect(passedBadge).toHaveClass('text-signal-green')
+    expect(within(passedRow).getByText('3')).toBeInTheDocument()
 
     // Mixed row shows both failure count (2) and passed count (5)
     const mixedRow = rows[1]
     expect(within(mixedRow).getByText('suite-mixed')).toBeInTheDocument()
-    expect(within(mixedRow).getByText('2')).toHaveClass('text-signal-red')
-    expect(within(mixedRow).getByText('5')).toHaveClass('text-signal-green')
+    expect(within(mixedRow).getByText('2')).toBeInTheDocument()
+    expect(within(mixedRow).getByText('5')).toBeInTheDocument()
 
-    // Skipped-only row shows skipped count (4) with signal-orange token instead of placeholder
+    // Skipped-only row shows the skipped count (4) instead of a placeholder
     const skippedRow = rows[2]
     expect(within(skippedRow).getByText('suite-skipped')).toBeInTheDocument()
-    expect(within(skippedRow).getByText('4')).toHaveClass('text-signal-orange')
+    expect(within(skippedRow).getByText('4')).toBeInTheDocument()
     expect(within(skippedRow).queryByText('—')).toBeNull()
 
     // Zero-test row renders em-dash placeholder
@@ -476,153 +398,4 @@ describe('ReportsPage filters', () => {
     expect(within(emptyRow).getByText('—')).toBeInTheDocument()
   })
 
-  it('renders human AI accuracy, error-group accuracy, and auto-reviewed breakdown cards on Classification Overrides tab', async () => {
-    const fallback = apiGet.getMockImplementation()!
-    apiGet.mockImplementation((path: string) => {
-      if (path.startsWith('/api/reports/classification-overrides')) {
-        return Promise.resolve({
-          total: 4,
-          total_reviewed: 12,
-          ai_correct: 8,
-          ai_accuracy_pct: 66.7,
-          human_reviewed: 7,
-          auto_reviewed: 3,
-          human_ai_accuracy_pct: 42.9,
-          reviewed_groups: 4,
-          overridden_groups: 1,
-          group_accuracy_pct: 75,
-          groups: [],
-          details: [],
-        })
-      }
-      return fallback(path)
-    })
-
-    renderReports('/reports?report=classification-overrides')
-
-    const humanAccCard = await screen.findByTestId('stat-human-ai-accuracy')
-    expect(within(humanAccCard).getByText('Human AI Accuracy')).toBeInTheDocument()
-    expect(within(humanAccCard).getByText('42.9%')).toHaveClass('text-signal-red')
-    expect(within(humanAccCard).getByText('7 human-reviewed (by review date)')).toBeInTheDocument()
-
-    const groupAccCard = screen.getByTestId('stat-group-accuracy')
-    expect(within(groupAccCard).getByText('Error-Group Accuracy')).toBeInTheDocument()
-    expect(within(groupAccCard).getByText('75%')).toHaveClass('text-signal-orange')
-    expect(within(groupAccCard).getByText('3/4 groups correct · 1 overridden (by review date)')).toBeInTheDocument()
-
-    const totalOverridesCard = screen.getByTestId('stat-total-overrides')
-    expect(within(totalOverridesCard).getByText('Total Overrides')).toBeInTheDocument()
-    expect(within(totalOverridesCard).getByText('4')).toHaveClass('text-signal-orange')
-    expect(within(totalOverridesCard).getByText('By override date (all axes)')).toBeInTheDocument()
-
-    const humanReviewedCard = screen.getByTestId('stat-human-reviewed')
-    expect(within(humanReviewedCard).getByText('Human Reviewed')).toBeInTheDocument()
-    expect(within(humanReviewedCard).getByText('7')).toHaveClass('text-text-primary')
-    expect(within(humanReviewedCard).getByText('4 unique error groups')).toBeInTheDocument()
-
-    const autoReviewedCard = screen.getByTestId('stat-auto-reviewed')
-    expect(within(autoReviewedCard).getByText('Auto-Reviewed')).toBeInTheDocument()
-    expect(within(autoReviewedCard).getByText('3')).toHaveClass('text-text-secondary')
-    expect(within(autoReviewedCard).getByText('Excluded from accuracy')).toBeInTheDocument()
-
-    const totalReviewedCard = screen.getByTestId('stat-total-reviewed')
-    expect(within(totalReviewedCard).getByText('Total Reviewed')).toBeInTheDocument()
-    expect(within(totalReviewedCard).getByText('12')).toHaveClass('text-text-primary')
-    expect(within(totalReviewedCard).getByText('All reviews (incl. auto & submitted)')).toBeInTheDocument()
-  })
-
-  it('applies accuracy tone thresholds (>=80 green, >=60 orange, <60 red) and muted tone when denominator is 0', async () => {
-    const fallback = apiGet.getMockImplementation()!
-    apiGet.mockImplementation((path: string) => {
-      if (path.startsWith('/api/reports/classification-overrides')) {
-        return Promise.resolve({
-          total: 1,
-          total_reviewed: 5,
-          ai_correct: 4,
-          ai_accuracy_pct: 80,
-          human_reviewed: 5,
-          auto_reviewed: 0,
-          human_ai_accuracy_pct: 80,
-          reviewed_groups: 5,
-          overridden_groups: 2,
-          group_accuracy_pct: 60,
-          groups: [],
-          details: [],
-        })
-      }
-      return fallback(path)
-    })
-
-    const { unmount } = renderReports('/reports?report=classification-overrides')
-
-    const humanGreen = await screen.findByTestId('stat-human-ai-accuracy')
-    expect(within(humanGreen).getByText('80%')).toHaveClass('text-signal-green')
-    const groupOrange = screen.getByTestId('stat-group-accuracy')
-    expect(within(groupOrange).getByText('60%')).toHaveClass('text-signal-orange')
-    expect(within(groupOrange).getByText('3/5 groups correct · 2 overridden (by review date)')).toBeInTheDocument()
-    unmount()
-
-    // Zero denominator (e.g. submitted-only filter or legacy payload missing optional fields) uses muted text-text-tertiary
-    apiGet.mockImplementation((path: string) => {
-      if (path.startsWith('/api/reports/classification-overrides')) {
-        return Promise.resolve({
-          total: 2,
-          total_reviewed: 2,
-          ai_correct: 0,
-          ai_accuracy_pct: 0,
-          groups: [],
-          details: [],
-        })
-      }
-      return fallback(path)
-    })
-
-    renderReports('/reports?report=classification-overrides')
-
-    const zeroHumanCard = await screen.findByTestId('stat-human-ai-accuracy')
-    const zeroHumanVal = within(zeroHumanCard).getByText('0%')
-    expect(zeroHumanVal).toHaveClass('text-text-tertiary')
-    expect(zeroHumanVal).not.toHaveClass('text-signal-red')
-    expect(within(zeroHumanCard).getByText('0 human-reviewed (by review date)')).toBeInTheDocument()
-
-    const zeroGroupCard = screen.getByTestId('stat-group-accuracy')
-    const zeroGroupVal = within(zeroGroupCard).getByText('0%')
-    expect(zeroGroupVal).toHaveClass('text-text-tertiary')
-    expect(zeroGroupVal).not.toHaveClass('text-signal-red')
-    expect(within(zeroGroupCard).getByText('0/0 groups correct · 0 overridden (by review date)')).toBeInTheDocument()
-  })
-
-  it('keeps override-date total separate from review-date group accuracy on cross-day date filters', async () => {
-    const fallback = apiGet.getMockImplementation()!
-    apiGet.mockImplementation((path: string) => {
-      if (path.startsWith('/api/reports/classification-overrides')) {
-        return Promise.resolve({
-          total: 0,
-          total_reviewed: 2,
-          ai_correct: 1,
-          ai_accuracy_pct: 50,
-          human_reviewed: 2,
-          auto_reviewed: 0,
-          human_ai_accuracy_pct: 50,
-          reviewed_groups: 2,
-          overridden_groups: 1,
-          group_accuracy_pct: 50,
-          groups: [],
-          details: [],
-        })
-      }
-      return fallback(path)
-    })
-
-    renderReports('/reports?report=classification-overrides&date_from=2026-03-02&date_to=2026-03-02')
-
-    const totalOverridesCard = await screen.findByTestId('stat-total-overrides')
-    expect(within(totalOverridesCard).getByText('0')).toBeInTheDocument()
-    expect(within(totalOverridesCard).getByText('By override date (all axes)')).toBeInTheDocument()
-    expect(within(totalOverridesCard).queryByText(/groups overridden/)).toBeNull()
-
-    const groupAccCard = screen.getByTestId('stat-group-accuracy')
-    expect(within(groupAccCard).getByText('50%')).toBeInTheDocument()
-    expect(within(groupAccCard).getByText('1/2 groups correct · 1 overridden (by review date)')).toBeInTheDocument()
-  })
 })

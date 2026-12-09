@@ -33,6 +33,8 @@ function mockState(
   })
 }
 
+const ONLY_GOOGLE = [{ provider: 'google', email: null, created_at: '' }]
+
 beforeEach(() => {
   role.value = 'reviewer'
   get.mockReset()
@@ -40,28 +42,17 @@ beforeEach(() => {
   window.history.replaceState({}, '', '/settings')
 })
 
-it('lists the connected providers', async () => {
-  mockState([{ provider: 'google', display_name: 'Google', email: 'a@example.com', created_at: '' }], true)
-  render(<SignInMethodsCard />)
-
-  expect(await screen.findByText('Google')).toBeTruthy()
-  expect(screen.getByText('a@example.com')).toBeTruthy()
-})
-
-it('uses server-supplied display_name without a hardcoded provider map', async () => {
+it('lists connected providers with server-supplied display names, and says when none is connected', async () => {
   mockState([{ provider: 'corp-oidc', display_name: 'Corp SSO', email: 'a@corp.example', created_at: '' }], true)
-  render(<SignInMethodsCard />)
+  const first = render(<SignInMethodsCard />)
 
   expect(await screen.findByText('Corp SSO')).toBeTruthy()
-})
+  expect(screen.getByText('a@corp.example')).toBeTruthy()
+  first.unmount()
 
-it('says no provider is connected when the list is empty', async () => {
   mockState([], true)
   render(<SignInMethodsCard />)
-
-  expect(
-    await screen.findByText(/no provider is connected yet/i),
-  ).toBeTruthy()
+  expect(await screen.findByText(/no provider is connected yet/i)).toBeTruthy()
   expect(screen.queryByText(/loading/i)).toBeNull()
 })
 
@@ -86,8 +77,8 @@ it('reports a failed load without also claiming to be loading', async () => {
   expect(screen.queryByText(/no provider is connected yet/i)).toBeNull()
 })
 
-it('offers to connect a provider that is not connected yet', async () => {
-  mockState([{ provider: 'google', email: null, created_at: '' }], true)
+it('offers to connect a provider that is not connected yet, through a same-origin POST form', async () => {
+  mockState(ONLY_GOOGLE, true)
   render(<SignInMethodsCard />)
 
   // A real same-origin POST navigation, not a link: the security property is the
@@ -102,8 +93,42 @@ it('offers to connect a provider that is not connected yet', async () => {
   expect(screen.queryByRole('link', { name: /connect github/i })).toBeNull()
 })
 
-it('cannot disconnect the only sign-in method', async () => {
-  mockState([{ provider: 'google', email: null, created_at: '' }], false)
+it('gates the connect button on the server browser-login flag', async () => {
+  // `browser_login: false` means no public origin, so the link start answers 400
+  // after the click. The provider is still configured — it is just CLI-only.
+  mockState([], true, false)
+  const noBrowser = render(<SignInMethodsCard />)
+
+  expect(await screen.findByText(/browser sign-in is turned off/i)).toBeTruthy()
+  expect(screen.getByText('rootcoz auth sso')).toBeTruthy()
+  // CLI-only providers render neither a Connect button nor any connect link.
+  expect(screen.queryByRole('button', { name: /connect/i })).toBeNull()
+  expect(screen.queryByRole('link', { name: /connect/i })).not.toBeInTheDocument()
+  noBrowser.unmount()
+
+  mockState([], true, true)
+  render(<SignInMethodsCard />)
+  expect(await screen.findByRole('button', { name: /connect github/i })).toBeTruthy()
+  expect(screen.queryByText(/browser sign-in is turned off/i)).toBeNull()
+})
+
+it.each([
+  {
+    name: 'the only sign-in method cannot be disconnected',
+    unlinkable: false,
+    reason: /only sign-in method/i,
+    also: /ask an admin to issue an API key/i,
+  },
+  {
+    name: 'a viewer is not offered the actions the server refuses',
+    role: 'viewer',
+    unlinkable: true,
+    reason: /reviewer account is required/i,
+    noConnect: true,
+  },
+])('shows $name as a disabled disconnect with its reason', async ({ role: asRole, unlinkable, reason, also, noConnect }) => {
+  role.value = asRole ?? 'reviewer'
+  mockState(ONLY_GOOGLE, unlinkable)
   render(<SignInMethodsCard />)
 
   await waitFor(() =>
@@ -112,39 +137,9 @@ it('cannot disconnect the only sign-in method', async () => {
         .disabled,
     ).toBe(true),
   )
-  expect(screen.getByText(/only sign-in method/i)).toBeTruthy()
-  expect(screen.getByText(/ask an admin to issue an API key/i)).toBeTruthy()
-})
-
-it('disconnects a provider and reloads the list', async () => {
-  mockState(
-    [
-      { provider: 'google', email: null, created_at: '' },
-      { provider: 'github', email: null, created_at: '' },
-    ],
-    true,
-  )
-  del.mockResolvedValue({ ok: true })
-  render(<SignInMethodsCard />)
-
-  const [first] = await screen.findAllByRole('button', { name: /disconnect/i })
-  await userEvent.click(first)
-  expect(del).toHaveBeenCalledWith('/api/user/identities/google')
-})
-
-it('does not offer a viewer the actions the server refuses', async () => {
-  role.value = 'viewer'
-  mockState([{ provider: 'google', email: null, created_at: '' }], true)
-  render(<SignInMethodsCard />)
-
-  await waitFor(() =>
-    expect(
-      (screen.getByRole('button', { name: /disconnect/i }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true),
-  )
-  expect(screen.getByText(/reviewer account is required/i)).toBeTruthy()
-  expect(screen.queryByRole('link', { name: /connect/i })).toBeNull()
+  expect(screen.getByText(reason)).toBeTruthy()
+  if (also) expect(screen.getByText(also)).toBeTruthy()
+  if (noConnect) expect(screen.queryByRole('link', { name: /connect/i })).toBeNull()
 })
 
 it('reports why a connect attempt came back refused', async () => {
@@ -157,76 +152,36 @@ it('reports why a connect attempt came back refused', async () => {
   ).toBeTruthy()
 })
 
-it('offers no connect button when the server has no browser sign-in', async () => {
-  // `browser_login: false` means no public origin, so the link start answers 400
-  // after the click. The provider is still configured — it is just CLI-only.
-  mockState([], true, false)
-  render(<SignInMethodsCard />)
-
-  expect(
-    await screen.findByText(/browser sign-in is turned off/i),
-  ).toBeTruthy()
-  expect(screen.getByText('rootcoz auth sso')).toBeTruthy()
-  expect(screen.queryByRole('button', { name: /connect/i })).toBeNull()
-  expect(screen.queryByRole('link', { name: /connect/i })).toBeNull()
-})
-
-it('offers the connect button when the server allows browser sign-in', async () => {
-  mockState([], true, true)
-  render(<SignInMethodsCard />)
-
-  expect(
-    await screen.findByRole('button', { name: /connect github/i }),
-  ).toBeTruthy()
-  expect(screen.queryByText(/browser sign-in is turned off/i)).toBeNull()
-})
-
-it('opens a confirmation dialog when disconnecting the only SSO provider', async () => {
+it('confirms before disconnecting the last SSO provider: cancel keeps it, confirm deletes it', async () => {
   mockState([{ provider: 'google', display_name: 'Google', email: 'a@example.com', created_at: '' }], true)
   render(<SignInMethodsCard />)
 
-  const btn = await screen.findByRole('button', { name: /disconnect/i })
-  await userEvent.click(btn)
+  await userEvent.click(await screen.findByRole('button', { name: /disconnect/i }))
 
-  // Dialog appears with the last-SSO warning
+  // Dialog appears with the last-SSO warning; nothing is deleted before a
+  // confirmation.
   const dialog = screen.getByRole('dialog')
-  expect(dialog).toBeTruthy()
   expect(screen.getByText(/Disconnect Google\?/)).toBeTruthy()
   expect(screen.getByText(/only connected SSO provider/i)).toBeTruthy()
-  expect(screen.getByText(/RootCoz API key/)).toBeTruthy()
   // Real Unicode punctuation renders — never literal JSX \uXXXX escapes
   expect(dialog.textContent).toContain('API key — make sure')
   expect(dialog.textContent).toContain('don’t get locked out')
   expect(dialog.textContent).not.toContain('\\u')
-  // api.delete was NOT called yet
   expect(del).not.toHaveBeenCalled()
-})
 
-it('cancelling the last-SSO confirmation leaves the provider linked', async () => {
-  mockState([{ provider: 'google', email: null, created_at: '' }], true)
-  render(<SignInMethodsCard />)
-
-  await userEvent.click(await screen.findByRole('button', { name: /disconnect/i }))
-  const dialog = screen.getByRole('dialog')
   await userEvent.click(within(dialog).getByRole('button', { name: /cancel/i }))
-
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(del).not.toHaveBeenCalled()
-})
-
-it('confirming the last-SSO dialog calls api.delete and closes the dialog', async () => {
-  mockState([{ provider: 'google', email: null, created_at: '' }], true)
-  del.mockResolvedValue({ ok: true })
-  render(<SignInMethodsCard />)
 
   await userEvent.click(await screen.findByRole('button', { name: /disconnect/i }))
-  const dialog = screen.getByRole('dialog')
-  await userEvent.click(within(dialog).getByRole('button', { name: /^disconnect$/i }))
+  del.mockResolvedValue({ ok: true })
+  const second = screen.getByRole('dialog')
+  await userEvent.click(within(second).getByRole('button', { name: /^disconnect$/i }))
 
   await waitFor(() => expect(del).toHaveBeenCalledWith('/api/user/identities/google'))
 })
 
-it('disconnects directly (no dialog) when user has 2+ SSO providers', async () => {
+it('disconnects directly — with no dialog — when the user has 2+ SSO providers', async () => {
   mockState(
     [
       { provider: 'google', email: null, created_at: '' },

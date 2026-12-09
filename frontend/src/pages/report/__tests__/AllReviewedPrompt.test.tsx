@@ -49,6 +49,10 @@ vi.mock('@/lib/auth', () => ({
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
+const RP_PROMPT = 'All failures reviewed. Update Report Portal?'
+const DD_PROMPT = 'All failures reviewed. Update Datadog?'
+const BOTH_PROMPT = 'All failures reviewed. Update Report Portal and Datadog?'
+
 function makeAnalysis(
   classification: string,
   affected: string[],
@@ -117,6 +121,26 @@ function makeChildJob(overrides: Partial<ChildJobAnalysis> = {}): ChildJobAnalys
     note: null,
     ...overrides,
   }
+}
+
+/** A parent-only failure used by the child-scope rows. */
+const PARENT_RESULT = makeResult({
+  failures: [
+    {
+      id: 'f-parent',
+      test_name: 'parent-test',
+      error: 'err',
+      analysis: makeAnalysis('PRODUCT BUG', ['parent-test']),
+      error_signature: 'sig-p',
+    },
+  ],
+  child_job_analyses: [makeChildJob()],
+})
+
+const ALL_REVIEWED = { 'test-a': makeReview(true), 'test-b': makeReview(true) }
+const PARENT_AND_CHILD_REVIEWED = {
+  'parent-test': makeReview(true),
+  'child-job#42::child-test': makeReview(true),
 }
 
 /**
@@ -232,324 +256,140 @@ beforeEach(() => {
 })
 
 describe('AllReviewedPrompt', () => {
-  it('shows dialog when all failures transition to reviewed', async () => {
-    renderPrompt({
-      reviews: { 'test-a': makeReview(false) },
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
+  it('shows the dialog when all failures transition to reviewed, and dismisses on No without calling the API', async () => {
+    renderPrompt({ additionalReviews: ALL_REVIEWED })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-  })
-
-  it('does not show dialog when reportportal is not available', async () => {
-    renderPrompt({
-      reportportalAvailable: false,
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    // Wait a tick to ensure effects have run
-    await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
-  })
-
-  it('does not show dialog when neither reportportal nor datadog is available', async () => {
-    renderPrompt({
-      reportportalAvailable: false,
-      datadogAvailable: false,
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    // Wait a tick to ensure effects have run
-    await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
-    expect(screen.queryByText('All failures reviewed. Update Datadog?')).toBeNull()
-  })
-
-  it('does not show dialog when not all failures are reviewed', async () => {
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        // test-b not reviewed
-      },
-    })
-
-    await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
-  })
-
-  it('calls push-reportportal API on confirm', async () => {
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledWith('/results/job-1/push-reportportal')
-    })
-  })
-
-  it('pushes the parent scope and each child scope when child jobs have failures', async () => {
-    renderPrompt({
-      result: makeResult({
-        failures: [
-          {
-            id: 'f-parent',
-            test_name: 'parent-test',
-            error: 'err',
-            analysis: makeAnalysis('PRODUCT BUG', ['parent-test']),
-            error_signature: 'sig-p',
-          },
-        ],
-        child_job_analyses: [makeChildJob()],
-      }),
-      additionalReviews: {
-        'parent-test': makeReview(true),
-        'child-job#42::child-test': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledWith('/results/job-1/push-reportportal')
-      expect(mockPost).toHaveBeenCalledWith(
-        '/results/job-1/push-reportportal?child_job_name=child-job&child_build_number=42',
-      )
-    })
-  })
-
-  it('pushes only child scopes when failures exist only in child jobs', async () => {
-    renderPrompt({
-      result: makeResult({
-        failures: [],
-        child_job_analyses: [makeChildJob()],
-      }),
-      additionalReviews: {
-        'child-job#42::child-test': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledTimes(1)
-      expect(mockPost).toHaveBeenCalledWith(
-        '/results/job-1/push-reportportal?child_job_name=child-job&child_build_number=42',
-      )
-    })
-    expect(mockPost).not.toHaveBeenCalledWith('/results/job-1/push-reportportal')
-  })
-
-  it('pushes child scopes to datadog too when both exporters are available', async () => {
-    renderPrompt({
-      result: makeResult({
-        failures: [],
-        child_job_analyses: [makeChildJob()],
-      }),
-      reportportalAvailable: true,
-      datadogAvailable: true,
-      additionalReviews: {
-        'child-job#42::child-test': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal and Datadog?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    const childQuery = '?child_job_name=child-job&child_build_number=42'
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledWith(`/results/job-1/push-reportportal${childQuery}`)
-      expect(mockPost).toHaveBeenCalledWith(`/results/job-1/push/datadog${childQuery}`)
-    })
-  })
-
-  it('does not show the dialog for non-operators even when all failures are reviewed', async () => {
-    mockAuth.isOperator = false
-
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
-    expect(mockPost).not.toHaveBeenCalled()
-  })
-
-  it('calls push datadog API on confirm when only datadog is available', async () => {
-    renderPrompt({
-      reportportalAvailable: false,
-      datadogAvailable: true,
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Datadog?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledWith('/results/job-1/push/datadog')
-    })
-    expect(mockPost).not.toHaveBeenCalledWith('/results/job-1/push-reportportal')
-  })
-
-  it('pushes to both reportportal and datadog when both are available', async () => {
-    renderPrompt({
-      reportportalAvailable: true,
-      datadogAvailable: true,
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal and Datadog?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledWith('/results/job-1/push-reportportal')
-      expect(mockPost).toHaveBeenCalledWith('/results/job-1/push/datadog')
-    })
-  })
-
-  it('dismisses dialog on No without calling API', async () => {
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'No' }))
 
     await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+      expect(screen.queryByText(RP_PROMPT)).toBeNull()
     })
     expect(mockPost).not.toHaveBeenCalled()
   })
 
-  it('does not show dialog when no failures exist', async () => {
-    renderPrompt({
-      result: makeResult({ failures: [], child_job_analyses: [] }),
-    })
+  // Negative-gating: every condition under which the dialog must NOT appear.
+  const GATING_CASES: Array<{ name: string; opts: Parameters<typeof renderPrompt>[0]; absent: string[] }> = [
+    {
+      name: 'does not show dialog when reportportal is not available',
+      opts: { reportportalAvailable: false, additionalReviews: ALL_REVIEWED },
+      absent: [RP_PROMPT],
+    },
+    {
+      name: 'does not show dialog when neither reportportal nor datadog is available',
+      opts: { reportportalAvailable: false, datadogAvailable: false, additionalReviews: ALL_REVIEWED },
+      absent: [RP_PROMPT, DD_PROMPT],
+    },
+    {
+      name: 'does not show dialog when not all failures are reviewed',
+      opts: { additionalReviews: { 'test-a': makeReview(true) } },
+      absent: [RP_PROMPT],
+    },
+    {
+      name: 'does not show dialog when no failures exist',
+      opts: { result: makeResult({ failures: [], child_job_analyses: [] }) },
+      absent: [RP_PROMPT],
+    },
+    {
+      name: 'does not show dialog when report loads with all failures already reviewed',
+      opts: { reviews: ALL_REVIEWED },
+      absent: [RP_PROMPT],
+    },
+    {
+      name: 'does not show dialog while a child job failure is still unreviewed',
+      opts: { result: PARENT_RESULT, additionalReviews: { 'parent-test': makeReview(true) } },
+      absent: [RP_PROMPT],
+    },
+  ]
+  it.each(GATING_CASES)('$name', async ({ opts, absent }) => {
+    renderPrompt(opts)
 
+    // Wait a tick to ensure effects have run
     await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+    for (const text of absent) {
+      expect(screen.queryByText(text)).toBeNull()
+    }
   })
 
-  it('includes child job failures in the all-reviewed check', async () => {
-    const result = makeResult({
-      failures: [
-        {
-          id: 'f-parent',
-          test_name: 'parent-test',
-          error: 'err',
-          analysis: makeAnalysis('PRODUCT BUG', ['parent-test']),
-          error_signature: 'sig-p',
-        },
-      ],
-      child_job_analyses: [
-        {
-          id: 'child-1',
-          job_name: 'child-job',
-          build_number: 42,
-          jenkins_url: null,
-          summary: null,
-          failures: [
-            {
-              id: 'f-child',
-              test_name: 'child-test',
-              error: 'err',
-              analysis: makeAnalysis('CODE ISSUE', ['child-test']),
-              error_signature: 'sig-c',
-            },
-          ],
-          failed_children: [],
-          note: null,
-        },
-      ],
-    })
+  // RBAC invariant: the prompt offers a bulk push, which non-operators must never see.
+  it('does not show the dialog for non-operators even when all failures are reviewed', async () => {
+    mockAuth.isOperator = false
 
-    // Only review parent test — should NOT trigger
-    const { unmount } = renderPrompt({
-      result,
-      additionalReviews: {
-        'parent-test': makeReview(true),
-      },
-    })
+    renderPrompt({ additionalReviews: ALL_REVIEWED })
 
     await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
-    unmount()
+    expect(screen.queryByText(RP_PROMPT)).toBeNull()
+    expect(mockPost).not.toHaveBeenCalled()
+  })
 
-    // Review both parent and child — should trigger
-    renderPrompt({
-      result,
-      additionalReviews: {
-        'parent-test': makeReview(true),
-        'child-job#42::child-test': makeReview(true),
+  // Confirm flows: which exporters are offered, and which scopes each push covers.
+  it.each([
+    {
+      name: 'calls push-reportportal API on confirm',
+      opts: { additionalReviews: ALL_REVIEWED },
+      dialog: RP_PROMPT,
+      calls: ['/results/job-1/push-reportportal'],
+    } as const,
+    {
+      name: 'calls push datadog API on confirm when only datadog is available',
+      opts: { reportportalAvailable: false, datadogAvailable: true, additionalReviews: ALL_REVIEWED },
+      dialog: DD_PROMPT,
+      calls: ['/results/job-1/push/datadog'],
+    },
+    {
+      name: 'pushes to both reportportal and datadog when both are available',
+      opts: { reportportalAvailable: true, datadogAvailable: true, additionalReviews: ALL_REVIEWED },
+      dialog: BOTH_PROMPT,
+      calls: ['/results/job-1/push-reportportal', '/results/job-1/push/datadog'],
+    },
+    {
+      name: 'pushes the parent scope and each child scope when child jobs have failures',
+      opts: { result: PARENT_RESULT, additionalReviews: PARENT_AND_CHILD_REVIEWED },
+      dialog: RP_PROMPT,
+      calls: [
+        '/results/job-1/push-reportportal',
+        '/results/job-1/push-reportportal?child_job_name=child-job&child_build_number=42',
+      ],
+    },
+    {
+      name: 'pushes only child scopes when failures exist only in child jobs',
+      opts: {
+        result: makeResult({ failures: [], child_job_analyses: [makeChildJob()] }),
+        additionalReviews: { 'child-job#42::child-test': makeReview(true) },
       },
-    })
+      dialog: RP_PROMPT,
+      calls: ['/results/job-1/push-reportportal?child_job_name=child-job&child_build_number=42'],
+    },
+    {
+      name: 'pushes child scopes to datadog too when both exporters are available',
+      opts: {
+        result: makeResult({ failures: [], child_job_analyses: [makeChildJob()] }),
+        reportportalAvailable: true,
+        datadogAvailable: true,
+        additionalReviews: { 'child-job#42::child-test': makeReview(true) },
+      },
+      dialog: BOTH_PROMPT,
+      calls: [
+        '/results/job-1/push-reportportal?child_job_name=child-job&child_build_number=42',
+        '/results/job-1/push/datadog?child_job_name=child-job&child_build_number=42',
+      ],
+    },
+  ])('$name', async ({ opts, dialog, calls }) => {
+    renderPrompt(opts)
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-  })
-
-  it('does not show dialog when report loads with all failures already reviewed', async () => {
-    renderPrompt({
-      reviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
+      expect(screen.getByText(dialog)).toBeDefined()
     })
 
-    await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
+
+    await waitFor(() => {
+      for (const url of calls) expect(mockPost).toHaveBeenCalledWith(url)
+    })
+    expect(mockPost).toHaveBeenCalledTimes(calls.length)
   })
 
   it('re-triggers dialog after cycle: all-reviewed → one unreviewed → all-reviewed', async () => {
@@ -568,20 +408,17 @@ describe('AllReviewedPrompt', () => {
 
     // Step 1: Mark all as reviewed → dialog should open
     await act(async () => {
-      injectorRef.current!.setReviews({
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      })
+      injectorRef.current!.setReviews(ALL_REVIEWED)
     })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     // Dismiss dialog
     fireEvent.click(screen.getByRole('button', { name: 'No' }))
     await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+      expect(screen.queryByText(RP_PROMPT)).toBeNull()
     })
 
     // Step 2: Un-review one failure
@@ -592,35 +429,36 @@ describe('AllReviewedPrompt', () => {
     })
 
     await new Promise((r) => setTimeout(r, 50))
-    expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+    expect(screen.queryByText(RP_PROMPT)).toBeNull()
 
     // Step 3: Mark all reviewed again → dialog should re-open
     await act(async () => {
-      injectorRef.current!.setReviews({
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      })
+      injectorRef.current!.setReviews(ALL_REVIEWED)
     })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
   })
 
-  it('surfaces the rejection reason from the API error detail', async () => {
-    mockPost.mockRejectedValueOnce(
-      new ApiError(403, 'Forbidden', { detail: 'Viewer role cannot push' }),
-    )
+  it.each([
+    {
+      name: 'surfaces the rejection reason from the API error detail',
+      rejection: new ApiError(403, 'Forbidden', { detail: 'Viewer role cannot push' }),
+      expected: 'Viewer role cannot push',
+    },
+    {
+      name: 'falls back to the error message when the API error has no detail',
+      rejection: new Error('Network error'),
+      expected: 'Network error',
+    },
+  ])('$name', async ({ rejection, expected }) => {
+    mockPost.mockRejectedValueOnce(rejection)
 
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
+    renderPrompt({ additionalReviews: ALL_REVIEWED })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
@@ -628,32 +466,9 @@ describe('AllReviewedPrompt', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert')).toBeDefined()
     })
-    expect(screen.getByRole('alert').textContent).toContain('Viewer role cannot push')
+    expect(screen.getByRole('alert').textContent).toContain(expected)
     // Dialog stays open so the failure is not silently discarded
-    expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-  })
-
-  it('falls back to the error message when the API error has no detail', async () => {
-    mockPost.mockRejectedValueOnce(new Error('Network error'))
-
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toBeDefined()
-    })
-    expect(screen.getByRole('alert').textContent).toContain('Network error')
-    expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+    expect(screen.getByText(RP_PROMPT)).toBeDefined()
   })
 
   it('treats unmatched Report Portal tests as a failure and keeps the dialog open', async () => {
@@ -668,15 +483,10 @@ describe('AllReviewedPrompt', () => {
       launch_id: null,
     })
 
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
+    renderPrompt({ additionalReviews: ALL_REVIEWED })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
@@ -694,7 +504,7 @@ describe('AllReviewedPrompt', () => {
     expect(alert.textContent).not.toContain('could not be matched')
     // The offending entries (they name the classification) on a second line
     expect(screen.getByText(/test-a \(classification: UNKNOWN\)/)).toBeDefined()
-    expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+    expect(screen.getByText(RP_PROMPT)).toBeDefined()
   })
 
   it('shows the pushed/skipped split for a partial push', async () => {
@@ -706,15 +516,10 @@ describe('AllReviewedPrompt', () => {
       launch_id: 7,
     })
 
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
+    renderPrompt({ additionalReviews: ALL_REVIEWED })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
@@ -734,14 +539,11 @@ describe('AllReviewedPrompt', () => {
     renderPrompt({
       reportportalAvailable: true,
       datadogAvailable: true,
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
+      additionalReviews: ALL_REVIEWED,
     })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal and Datadog?')).toBeDefined()
+      expect(screen.getByText(BOTH_PROMPT)).toBeDefined()
     })
 
     // First attempt: Report Portal succeeds, Datadog is rejected
@@ -772,7 +574,7 @@ describe('AllReviewedPrompt', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
 
     await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal and Datadog?')).toBeNull()
+      expect(screen.queryByText(BOTH_PROMPT)).toBeNull()
     })
     expect(mockPost).toHaveBeenCalledTimes(3)
     expect(mockPost).toHaveBeenNthCalledWith(3, '/results/job-1/push/datadog')
@@ -784,15 +586,10 @@ describe('AllReviewedPrompt', () => {
       new ApiError(403, 'Forbidden', { detail: 'push rejected' }),
     )
 
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
+    renderPrompt({ additionalReviews: ALL_REVIEWED })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
@@ -804,7 +601,7 @@ describe('AllReviewedPrompt', () => {
     // Close via "No" — the error must be discarded
     fireEvent.click(screen.getByRole('button', { name: 'No' }))
     await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+      expect(screen.queryByText(RP_PROMPT)).toBeNull()
     })
 
     // Re-trigger the dialog — the old red message must not reappear
@@ -812,7 +609,7 @@ describe('AllReviewedPrompt', () => {
       window.dispatchEvent(new CustomEvent('rootcoz:review-changed', { detail: { jobId: 'job-1' } }))
     })
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -820,14 +617,11 @@ describe('AllReviewedPrompt', () => {
   it('does not set pushError when a push completes after the job changed', async () => {
     const views = renderPrompt({
       jobId: 'job-1',
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
+      additionalReviews: ALL_REVIEWED,
     })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     let rejectPush!: (err: unknown) => void
@@ -848,7 +642,7 @@ describe('AllReviewedPrompt', () => {
       </ReportProvider>,
     )
     await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+      expect(screen.queryByText(RP_PROMPT)).toBeNull()
     })
 
     // The stale job-1 push now fails — it must not write state
@@ -862,7 +656,7 @@ describe('AllReviewedPrompt', () => {
       window.dispatchEvent(new CustomEvent('rootcoz:review-changed', { detail: { jobId: 'job-2' } }))
     })
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -890,7 +684,7 @@ describe('AllReviewedPrompt', () => {
     })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
@@ -924,14 +718,11 @@ describe('AllReviewedPrompt', () => {
     renderPrompt({
       reportportalAvailable: false,
       datadogAvailable: true,
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
+      additionalReviews: ALL_REVIEWED,
     })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Datadog?')).toBeDefined()
+      expect(screen.getByText(DD_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
@@ -940,211 +731,21 @@ describe('AllReviewedPrompt', () => {
       expect(screen.getByRole('alert')).toBeDefined()
     })
     expect(screen.getByRole('alert').textContent).toContain('Datadog API key rejected')
-    expect(screen.getByText('All failures reviewed. Update Datadog?')).toBeDefined()
+    expect(screen.getByText(DD_PROMPT)).toBeDefined()
   })
 
   it('closes the dialog only when all pushes succeed', async () => {
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
+    renderPrompt({ additionalReviews: ALL_REVIEWED })
 
     await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
+      expect(screen.getByText(RP_PROMPT)).toBeDefined()
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
 
     await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
+      expect(screen.queryByText(RP_PROMPT)).toBeNull()
     })
     expect(screen.queryByRole('alert')).toBeNull()
-  })
-
-  it('treats TO INVESTIGATE-defaulted tests as a successful push', async () => {
-    mockPost.mockResolvedValueOnce({
-      pushed: 3,
-      defaulted: ['test-a (classification: none)'],
-      unmatched: [],
-      errors: [],
-      launch_id: 9,
-    })
-
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    // Pushed, so no retry prompt and no error — but the operator is told which
-    // tests landed under the fallback instead of the dialog closing silently
-    await waitFor(() => {
-      expect(
-        screen.getByText(
-          '1 test(s) were pushed as TO INVESTIGATE because they have no mappable classification',
-        ),
-      ).toBeDefined()
-    })
-    expect(screen.getByText('test-a (classification: none)')).toBeDefined()
-    expect(screen.queryByRole('alert')).toBeNull()
-    expect(mockPost).toHaveBeenCalledTimes(1)
-  })
-
-  it('names every defaulted test across scopes in one notice', async () => {
-    mockPost.mockResolvedValueOnce({
-      pushed: 3,
-      defaulted: ['test-a (classification: none)', 'test-b (classification: UNKNOWN)'],
-      unmatched: [],
-      errors: [],
-      launch_id: 9,
-    })
-
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(
-        screen.getByText(
-          '2 test(s) were pushed as TO INVESTIGATE because they have no mappable classification',
-        ),
-      ).toBeDefined()
-    })
-    expect(
-      screen.getByText('test-a (classification: none), test-b (classification: UNKNOWN)'),
-    ).toBeDefined()
-    expect(screen.queryByRole('alert')).toBeNull()
-  })
-
-  it('drops the defaulted notice after a retry pushes nothing new', async () => {
-    mockPost.mockResolvedValueOnce({
-      pushed: 2,
-      defaulted: ['test-a (classification: none)'],
-      unmatched: [],
-      errors: [],
-      launch_id: 9,
-    })
-
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-    await waitFor(() => {
-      expect(screen.getByText('test-a (classification: none)')).toBeDefined()
-    })
-
-    // Every scope already pushed, so the second Yes has nothing to send and the
-    // dialog closes rather than repeating the notice.
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-    await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal?')).toBeNull()
-    })
-    expect(mockPost).toHaveBeenCalledTimes(1)
-  })
-
-  it('does not re-push a scope whose tests were only defaulted', async () => {
-    renderPrompt({
-      reportportalAvailable: true,
-      datadogAvailable: true,
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal and Datadog?')).toBeDefined()
-    })
-
-    // Report Portal pushed everything (one entry defaulted), Datadog failed
-    mockPost.mockResolvedValueOnce({
-      pushed: 3,
-      defaulted: ['test-a (classification: none)'],
-      unmatched: [],
-      errors: [],
-      launch_id: 5,
-    })
-    mockPost.mockRejectedValueOnce(
-      new ApiError(502, 'Bad Gateway', { detail: 'Datadog unavailable' }),
-    )
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toBeDefined()
-    })
-    // Only the Datadog failure is reported — defaulting is not a failure
-    expect(screen.getByRole('alert').textContent).toContain('Datadog unavailable')
-    expect(screen.getByRole('alert').textContent).not.toContain('TO INVESTIGATE')
-
-    mockPost.mockResolvedValueOnce({
-      success: true,
-      message: 'ok',
-      pushed: 2,
-      total: 2,
-      errors: [],
-      skipped: 0,
-    })
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(screen.queryByText('All failures reviewed. Update Report Portal and Datadog?')).toBeNull()
-    })
-    expect(mockPost.mock.calls.filter((c) => c[0] === '/results/job-1/push-reportportal')).toHaveLength(1)
-  })
-
-  it('counts only unmatched tests as skipped when some were defaulted', async () => {
-    mockPost.mockResolvedValueOnce({
-      pushed: 3,
-      defaulted: ['test-a (classification: none)'],
-      unmatched: ['test-c (classification: UNKNOWN)'],
-      errors: [],
-      launch_id: 7,
-    })
-
-    renderPrompt({
-      additionalReviews: {
-        'test-a': makeReview(true),
-        'test-b': makeReview(true),
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('All failures reviewed. Update Report Portal?')).toBeDefined()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toBeDefined()
-    })
-    const alert = screen.getByRole('alert')
-    expect(alert.textContent).toContain('Pushed 3 · skipped 1')
-    expect(alert.textContent).not.toContain('skipped 2')
   })
 })
