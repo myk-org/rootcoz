@@ -1,6 +1,7 @@
 """Pipeline stage boundaries persist without duplicate phase entries."""
 
-from contextlib import ExitStack, nullcontext
+from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, PropertyMock, patch
@@ -21,32 +22,133 @@ from rootcoz.models import (
 )
 from rootcoz.sources.base import CISourceResult, WorkspaceSetupResult
 
+_PLACEHOLDER = "Analysis failed; check server logs for details"
+
+
+def _amock(return_value: Any = None, *, side_effect: Any = None) -> AsyncMock:
+    return (
+        AsyncMock(side_effect=side_effect)
+        if side_effect is not None
+        else AsyncMock(return_value=return_value)
+    )
+
+
+def _fa(
+    name: str = "good",
+    *,
+    error: str = "boom",
+    sig: str = "same",
+    failed: bool = False,
+    keywords: list[str] | None = None,
+) -> FailureAnalysis:
+    report = (
+        ProductBugReport(jira_search_keywords=keywords)
+        if keywords is not None
+        else None
+    )
+    return FailureAnalysis(
+        test_name=name,
+        error=error,
+        error_signature=sig,
+        analysis=AnalysisDetail(
+            details=_PLACEHOLDER if failed else "diagnosed",
+            placeholder=failed,
+            product_bug_report=report,
+        ),
+    )
+
+
+@pytest.fixture
+def _run_pipeline(temp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(storage, "DB_PATH", temp_db_path)
+
+    async def _run(
+        job_id: str,
+        source_result: CISourceResult,
+        *,
+        body: UnifiedAnalyzeRequest | None = None,
+        merged: Settings | None = None,
+        display_name: str = "parent",
+        children: list[ChildJobAnalysis] | None = None,
+        additional_repos: list[AdditionalRepo] | None = None,
+        orchestrate: Any = None,
+        overrides: dict[str, Any] | None = None,
+        patches: Sequence[Any] = (),
+    ) -> dict[str, Any]:
+        from rootcoz.main import _process_ci_source_analysis
+
+        mocks: dict[str, Any] = {
+            "setup_analysis_workspace": _amock(
+                (WorkspaceSetupResult(tmp_path, {}), "")
+            ),
+            "_preflight_sidecar_check": _amock(True),
+            "_validate_catalog_pair": _amock(("claude", "model")),
+            "_auto_review_matching_failures": _amock(),
+            "_auto_assign_metadata": _amock(),
+            "storage.make_classifications_visible": _amock(),
+        }
+        if orchestrate is not None:
+            mocks["run_orchestrated_analysis"] = (
+                _amock(side_effect=orchestrate)
+                if callable(orchestrate) or isinstance(orchestrate, BaseException)
+                else _amock(orchestrate)
+            )
+        mocks.update(overrides or {})
+
+        with ExitStack() as stack:
+            source = stack.enter_context(
+                patch("rootcoz.main.create_source_from_request")
+            )
+            for target, obj in mocks.items():
+                full = (
+                    target
+                    if target.startswith("rootcoz.")
+                    else f"rootcoz.main.{target}"
+                )
+                stack.enter_context(patch(full, obj))
+            for extra in patches:
+                stack.enter_context(extra)
+
+            src = source.return_value
+            src.raw_xml = None
+            src.requires_pre_fetch.return_value = False
+            src.prepare_workspace = _amock([])
+            src.fetch = _amock(source_result)
+            src.analyze_children = _amock((children or [], []))
+            src.persist_fetch_metadata = _amock()
+            src.apply_workspace_files = _amock(side_effect=lambda *_args: _args[2])
+
+            await storage.init_db()
+            await storage.save_result(job_id, "", "pending", {})
+            await _process_ci_source_analysis(
+                job_id=job_id,
+                body=body
+                or UnifiedAnalyzeRequest(type="raw", failures=source_result.failures),
+                merged=merged or Settings(),
+                display_name=display_name,
+                ai_provider="claude",
+                ai_model="model",
+                peer_ai_configs=None,
+                tests_repo_url="",
+                tests_repo_ref="",
+                resolved_tests_repo_token="",
+                additional_repos_list=additional_repos or [],
+                base_url="",
+            )
+            return await storage.get_result(job_id)
+
+    return _run
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct_failed, expected", [(False, 2), (True, 3)])
 async def test_direct_and_child_failures_persist_scoped_group_count(
-    temp_db_path: Path, tmp_path: Path, direct_failed: bool, expected: int
+    _run_pipeline, direct_failed: bool, expected: int
 ) -> None:
-    from rootcoz.main import _process_ci_source_analysis
-
-    failed = FailureAnalysis(
-        test_name="bad",
-        error="boom",
-        error_signature="same",
-        # The typed flag the producer sets; the sentence in details is not read.
-        analysis=AnalysisDetail(
-            details="Analysis failed; check server logs for details", placeholder=True
-        ),
-    )
-    good = FailureAnalysis(
-        test_name="good",
-        error="boom",
-        error_signature="same",
-        analysis=AnalysisDetail(details="diagnosed"),
-    )
+    failed, good = _fa("bad", failed=True), _fa("good")
     children = [
         ChildJobAnalysis(
-            job_name=name,
+            job_name="leaf",
             build_number=number,
             all_groups_failed=True,
             failures=[
@@ -54,64 +156,18 @@ async def test_direct_and_child_failures_persist_scoped_group_count(
                 failed.model_copy(update={"test_name": "b"}),
             ],
         )
-        for name, number in (("leaf", 1), ("leaf", 2))
+        for number in (1, 2)
     ]
     source_result = CISourceResult(
         failures=[FailedTest(test_name="direct", error_message="boom")],
         child_job_infos=[("leaf", 1), ("leaf", 2)],
     )
-    with (
-        patch.object(storage, "DB_PATH", temp_db_path),
-        patch("rootcoz.main.create_source_from_request") as source,
-        patch(
-            "rootcoz.main.setup_analysis_workspace",
-            new_callable=AsyncMock,
-            return_value=(WorkspaceSetupResult(tmp_path), ""),
-        ),
-        patch(
-            "rootcoz.main._preflight_sidecar_check",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch(
-            "rootcoz.main._validate_catalog_pair",
-            new_callable=AsyncMock,
-            return_value=("claude", "model"),
-        ),
-        patch(
-            "rootcoz.main.run_orchestrated_analysis",
-            new_callable=AsyncMock,
-            return_value=([good, failed] if direct_failed else [good], []),
-        ),
-        patch("rootcoz.main._auto_review_matching_failures", new_callable=AsyncMock),
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible", new_callable=AsyncMock
-        ),
-    ):
-        source.return_value.raw_xml = None
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.analyze_children = AsyncMock(return_value=(children, []))
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        await storage.init_db()
-        await storage.save_result("direct-child", status="pending", result={})
-        await _process_ci_source_analysis(
-            job_id="direct-child",
-            body=UnifiedAnalyzeRequest(type="raw", failures=source_result.failures),
-            merged=Settings(),
-            display_name="parent",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url="",
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=[],
-            base_url="",
-        )
-        row = await storage.get_result("direct-child")
+    row = await _run_pipeline(
+        "direct-child",
+        source_result,
+        children=children,
+        orchestrate=([good, failed] if direct_failed else [good], []),
+    )
     assert row["status"] == "completed", row["result"]
     assert row["result"]["failed_analysis_groups"] == expected
 
@@ -120,134 +176,60 @@ async def test_direct_and_child_failures_persist_scoped_group_count(
 @pytest.mark.parametrize("child_success", [True, False, None])
 @pytest.mark.parametrize("fallback_crashes", [True, False])
 async def test_all_direct_groups_fail_preserves_child_report(
-    temp_db_path: Path,
-    tmp_path: Path,
-    child_success: bool | None,
-    fallback_crashes: bool,
+    _run_pipeline, child_success: bool | None, fallback_crashes: bool
 ) -> None:
-    from rootcoz.main import _process_ci_source_analysis
-
     failures = [FailedTest(test_name="direct", error_message="boom")]
-    children = [
-        ChildJobAnalysis(
-            job_name="leaf",
-            build_number=7,
-            all_groups_failed=not child_success,
-            failures=[
-                FailureAnalysis(
-                    test_name="child",
-                    error="boom",
-                    error_signature="child-sig",
-                    analysis=AnalysisDetail(
-                        details="diagnosed"
-                        if child_success
-                        else "Analysis failed; check server logs for details",
-                        placeholder=not child_success,
-                    ),
-                )
-            ],
-        )
-    ]
-    if child_success is None:
-        children = []
-    source_result = CISourceResult(
-        failures=failures, child_job_infos=[("leaf", 7)] if children else []
-    )
-    with (
-        patch.object(storage, "DB_PATH", temp_db_path),
-        patch("rootcoz.main.create_source_from_request") as source,
-        patch(
-            "rootcoz.main.setup_analysis_workspace",
-            new_callable=AsyncMock,
-            return_value=(WorkspaceSetupResult(tmp_path), ""),
-        ),
-        patch(
-            "rootcoz.main._preflight_sidecar_check",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch(
-            "rootcoz.main._validate_catalog_pair",
-            new_callable=AsyncMock,
-            return_value=("claude", "model"),
-        ),
-        patch(
-            "rootcoz.main.run_orchestrated_analysis",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("orchestrator failed"),
-        ),
-        patch(
-            "rootcoz.main.analyze_failure_group",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("secret-provider-response"),
-        ),
-        (
-            patch(
-                "rootcoz.main._run_per_group_analysis",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("fallback crashed"),
+    children = (
+        []
+        if child_success is None
+        else [
+            ChildJobAnalysis(
+                job_name="leaf",
+                build_number=7,
+                all_groups_failed=not child_success,
+                failures=[_fa("child", sig="child-sig", failed=not child_success)],
             )
-            if fallback_crashes
-            else nullcontext()
+        ]
+    )
+    review, enrich, history = (
+        _amock(),
+        _amock(issue_matching.tracker_search()),
+        _amock(),
+    )
+    overrides: dict[str, Any] = {
+        "analyze_failure_group": _amock(
+            side_effect=RuntimeError("secret-provider-response")
         ),
-        patch(
-            "rootcoz.main._auto_review_matching_failures", new_callable=AsyncMock
-        ) as review,
-        patch(
-            "rootcoz.main._enrich_result_with_jira",
-            new_callable=AsyncMock,
-            return_value=issue_matching.tracker_search(),
-        ) as enrich,
-        patch(
-            "rootcoz.main.populate_failure_history", new_callable=AsyncMock
-        ) as history,
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible", new_callable=AsyncMock
-        ),
-    ):
-        source.return_value.raw_xml = None
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.analyze_children = AsyncMock(return_value=(children, []))
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        await storage.init_db()
-        await storage.save_result("direct-child-failure", status="pending", result={})
-        await _process_ci_source_analysis(
-            job_id="direct-child-failure",
-            body=UnifiedAnalyzeRequest(type="raw", failures=failures),
-            merged=Settings(),
-            display_name="parent",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url="",
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=[],
-            base_url="",
+        "_auto_review_matching_failures": review,
+        "_enrich_result_with_jira": enrich,
+        "populate_failure_history": history,
+    }
+    if fallback_crashes:
+        overrides["_run_per_group_analysis"] = _amock(
+            side_effect=RuntimeError("fallback crashed")
         )
-        row = await storage.get_result("direct-child-failure")
+
+    row = await _run_pipeline(
+        "direct-child-failure",
+        CISourceResult(
+            failures=failures, child_job_infos=[("leaf", 7)] if children else []
+        ),
+        children=children,
+        orchestrate=RuntimeError("orchestrator failed"),
+        overrides=overrides,
+    )
     assert row["status"] == ("completed" if child_success else "failed"), row["result"]
     result = row["result"]
     assert result["failed_analysis_groups"] == (
         1 if child_success or not children else 2
     )
     assert len(result["failures"]) == 1
-    assert result["failures"][0]["analysis"]["details"] == (
-        "Analysis failed; check server logs for details"
-    )
+    assert result["failures"][0]["analysis"]["details"] == _PLACEHOLDER
     if children:
         assert result["child_job_analyses"][0]["failures"][0]["analysis"][
             "details"
-        ] == (
-            "diagnosed"
-            if child_success
-            else "Analysis failed; check server logs for details"
-        )
+        ] == ("diagnosed" if child_success else _PLACEHOLDER)
     if child_success:
-        # The summary names what the user can do, not where to read logs.
         assert "1 group(s) could not be analyzed" in result["summary"]
         assert "re-analyze the job" in result["summary"]
         assert "check server logs" not in result["summary"]
@@ -257,84 +239,31 @@ async def test_all_direct_groups_fail_preserves_child_report(
         assert "All failure group(s) failed during analysis" in result["error"]
         enrich.assert_not_awaited()
         history.assert_not_awaited()
-        review.assert_not_awaited()  # No auto-review means no auto-push.
+        review.assert_not_awaited()
     assert "secret-provider-response" not in str(result)
 
 
 @pytest.mark.asyncio
-async def test_child_only_failure_summary_names_the_refusal(
-    temp_db_path: Path, tmp_path: Path
-) -> None:
-    """A refused child names the cause; a bare count does not.
-
-    ``_normalize_child_results`` keeps the refusal sentence in a failed child's
-    note, and this path also reaches an all-failed job's summary.
-    """
+async def test_child_only_failure_summary_names_the_refusal(_run_pipeline) -> None:
+    """A refused child names the cause in both summary and error."""
     from rootcoz.ai_client import SESSION_REFUSAL_MARKER
-    from rootcoz.main import _process_ci_source_analysis
 
     sentence = (
         f"{SESSION_REFUSAL_MARKER}: the AI credential for claude/model was"
         " rejected (sidecar HTTP 401)."
     )
-    children = [
-        ChildJobAnalysis(
-            job_name="leaf",
-            build_number=1,
-            all_groups_failed=True,
-            note=sentence,
-        )
-    ]
-    source_result = CISourceResult(failures=[], child_job_infos=[("leaf", 1)])
-    with (
-        patch.object(storage, "DB_PATH", temp_db_path),
-        patch("rootcoz.main.create_source_from_request") as source,
-        patch(
-            "rootcoz.main.setup_analysis_workspace",
-            new_callable=AsyncMock,
-            return_value=(WorkspaceSetupResult(tmp_path), ""),
+    row = await _run_pipeline(
+        "child-refusal",
+        CISourceResult(failures=[], child_job_infos=[("leaf", 1)]),
+        body=UnifiedAnalyzeRequest(
+            type="raw", passed_tests=[BaseTestEntry(test_name="ok", status="passed")]
         ),
-        patch(
-            "rootcoz.main._preflight_sidecar_check",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch(
-            "rootcoz.main._validate_catalog_pair",
-            new_callable=AsyncMock,
-            return_value=("claude", "model"),
-        ),
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible", new_callable=AsyncMock
-        ),
-    ):
-        source.return_value.raw_xml = None
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.analyze_children = AsyncMock(return_value=(children, []))
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        await storage.init_db()
-        await storage.save_result("child-refusal", status="pending", result={})
-        await _process_ci_source_analysis(
-            job_id="child-refusal",
-            body=UnifiedAnalyzeRequest(
-                type="raw",
-                passed_tests=[BaseTestEntry(test_name="ok", status="passed")],
-            ),
-            merged=Settings(),
-            display_name="parent",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url="",
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=[],
-            base_url="",
-        )
-        row = await storage.get_result("child-refusal")
+        children=[
+            ChildJobAnalysis(
+                job_name="leaf", build_number=1, all_groups_failed=True, note=sentence
+            )
+        ],
+    )
     assert row["status"] == "failed", row["result"]
     assert row["result"]["summary"] == sentence
     assert row["result"]["error"] == sentence
@@ -354,203 +283,125 @@ async def test_child_only_failure_summary_names_the_refusal(
     ],
 )
 async def test_pipeline_jira_and_saving_stages(
-    temp_db_path: Path,
-    tmp_path: Path,
+    _run_pipeline,
     jira_enabled: bool,
     keywords: bool,
     partial: bool,
     dedup: bool,
     all_failed: bool,
 ) -> None:
-    from rootcoz.main import _process_ci_source_analysis
-
     body = UnifiedAnalyzeRequest(
         type="raw",
         failures=[FailedTest(test_name="test", error_message="err")],
         ai_provider="claude",
         ai_model="model",
     )
-    analysis = FailureAnalysis(
-        test_name="test",
-        error="err",
-        analysis=AnalysisDetail(
-            details="done",
-            product_bug_report=ProductBugReport(
-                jira_search_keywords=["bug"] if keywords else []
-            ),
-        ),
-    )
+    analysis = _fa("test", error="err", sig="", keywords=["bug"] if keywords else [])
+    failed = _fa("bad", error="err", sig="", failed=True)
     source_result = CISourceResult(
         failures=body.failures,
         passed_tests=[BaseTestEntry(test_name="passed", status="passed")],
         console_context="context",
     )
-    failed = FailureAnalysis(
-        test_name="bad",
-        error="err",
-        analysis=AnalysisDetail(
-            details="Analysis failed; check server logs for details", placeholder=True
-        ),
-    )
-
     if dedup:
         source_result.failures = [
-            FailedTest(test_name=name, error_message=error)
-            for name, error in (
+            FailedTest(test_name=n, error_message=e)
+            for n, e in (
                 ("good1", "good"),
                 ("good2", "good"),
                 ("bad1", "bad"),
                 ("bad2", "bad"),
             )
         ]
-        analysis.error_signature = "good-sig"
-        failed.error_signature = "bad-sig"
-        failed_duplicate = failed.model_copy(update={"test_name": "bad2"})
-        success_duplicate = analysis.model_copy(update={"test_name": "good2"})
+        analysis.error_signature, failed.error_signature = "good-sig", "bad-sig"
+        orch = (
+            [
+                analysis,
+                analysis.model_copy(update={"test_name": "good2"}),
+                failed,
+                failed.model_copy(update={"test_name": "bad2"}),
+            ],
+            [],
+        )
+    else:
+        orch = (
+            [analysis, failed] if partial else [failed] if all_failed else [analysis],
+            [],
+        )
 
-    async def jira(*_args, **_kwargs):
-        row = await storage.get_result("progress-pipeline")
-        assert row["result"]["progress_phase"] == "enriching_jira"
+    def _phase_checker(expected: str):
+        async def _check(*_args, **_kwargs) -> None:
+            row = await storage.get_result("progress-pipeline")
+            assert row["result"]["progress_phase"] == expected
 
-    async def saving(*_args, **_kwargs):
-        row = await storage.get_result("progress-pipeline")
-        assert row["result"]["progress_phase"] == "saving"
+        return _check
 
-    with (
-        patch.object(storage, "DB_PATH", temp_db_path),
-        patch("rootcoz.main.create_source_from_request") as source,
-        patch(
-            "rootcoz.main.setup_analysis_workspace",
-            new_callable=AsyncMock,
-            return_value=(WorkspaceSetupResult(tmp_path), ""),
-        ),
-        patch(
-            "rootcoz.main._preflight_sidecar_check",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch(
-            "rootcoz.main._validate_catalog_pair",
-            new_callable=AsyncMock,
-            return_value=("claude", "model"),
-        ),
-        # The non-chat sites keep the graceful default (#534): a stray
-        # ``refuse_storage_fault=True`` here would turn one failed mint into a
-        # failed analysis, so the awaited kwargs are asserted below.
-        patch(
-            "rootcoz.main._create_ai_auth_header",
-            new_callable=AsyncMock,
-            return_value="",
-        ) as mint,
-        patch(
-            "rootcoz.main.run_orchestrated_analysis",
-            new_callable=AsyncMock,
-            return_value=(
-                [analysis, success_duplicate, failed, failed_duplicate]
-                if dedup
-                else [analysis, failed]
-                if partial
-                else [failed]
-                if all_failed
-                else [analysis],
-                [],
+    mint = _amock("")
+    jira_mock = _amock(side_effect=_phase_checker("enriching_jira"))
+    history = _amock(side_effect=_phase_checker("saving"))
+    review = _amock()
+    row = await _run_pipeline(
+        "progress-pipeline",
+        source_result,
+        body=body,
+        display_name="test",
+        orchestrate=orch,
+        overrides={
+            "_create_ai_auth_header": mint,
+            "enrich_with_jira_matches": jira_mock,
+            "populate_failure_history": history,
+            "_auto_review_matching_failures": review,
+        },
+        patches=[
+            patch("rootcoz.main._resolve_enable_jira", return_value=jira_enabled),
+            patch.object(
+                Settings,
+                "jira_enabled",
+                new_callable=PropertyMock,
+                return_value=jira_enabled,
             ),
-        ),
-        patch("rootcoz.main._resolve_enable_jira", return_value=jira_enabled),
-        patch.object(
-            Settings,
-            "jira_enabled",
-            new_callable=PropertyMock,
-            return_value=jira_enabled,
-        ),
-        patch("rootcoz.main.enrich_with_jira_matches", side_effect=jira) as jira_mock,
-        patch("rootcoz.main.populate_failure_history", side_effect=saving) as history,
-        patch(
-            "rootcoz.main._auto_review_matching_failures", new_callable=AsyncMock
-        ) as review,
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible", new_callable=AsyncMock
-        ),
-    ):
-        source.return_value.raw_xml = None
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        await storage.init_db()
-        await storage.save_result("progress-pipeline", "", "pending", {})
-        await _process_ci_source_analysis(
-            job_id="progress-pipeline",
-            body=body,
-            merged=Settings(),
-            display_name="test",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url="",
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=[],
-            base_url="",
+        ],
+    )
+    assert row["status"] == ("failed" if all_failed else "completed")
+    assert row["result"]["status"] == row["status"]
+    if not all_failed:
+        assert row["result"]["passed_count"] == 1
+    if partial or all_failed:
+        assert len(row["result"]["failures"]) == (
+            4 if dedup else 1 if all_failed else 2
         )
-        row = await storage.get_result("progress-pipeline")
-        assert row["status"] == ("failed" if all_failed else "completed")
-        assert row["result"]["status"] == row["status"]
-        if not all_failed:
-            assert row["result"]["passed_count"] == 1
-        if partial or all_failed:
-            assert len(row["result"]["failures"]) == (
-                4 if dedup else 1 if all_failed else 2
+        assert row["result"]["failed_analysis_groups"] == 1
+        if all_failed:
+            assert (
+                "All failure group(s) failed during analysis" in row["result"]["error"]
             )
-            assert row["result"]["failed_analysis_groups"] == 1
-            if all_failed:
-                assert (
-                    "All failure group(s) failed during analysis"
-                    in row["result"]["error"]
-                )
-            else:
-                assert "1 group(s) could not be analyzed" in row["result"]["summary"]
-                assert (
-                    f"{2 if dedup else 1} analyzed successfully"
-                    in row["result"]["summary"]
-                )
-            if dedup:
-                assert (
-                    "Analyzed 4 test failures (2 unique errors)"
-                    in row["result"]["summary"]
-                )
-        phases = [entry["phase"] for entry in row["result"]["progress_log"]]
-        assert phases == ["fetching", "analyzing"] + (
-            ["enriching_jira"] if jira_enabled and keywords and not all_failed else []
-        ) + ([] if all_failed else ["saving"])
-        assert jira_mock.await_count == int(
-            jira_enabled and keywords and not all_failed
-        )
-        assert history.await_count == int(not all_failed)
-        assert review.await_count == int(not all_failed)
-        assert mint.await_args.kwargs == {"is_ai_session": True}, (
-            "an analysis run must mint an AI session and keep degrading on storage faults"
-        )
+        else:
+            assert "1 group(s) could not be analyzed" in row["result"]["summary"]
+            assert (
+                f"{2 if dedup else 1} analyzed successfully" in row["result"]["summary"]
+            )
+        if dedup:
+            assert (
+                "Analyzed 4 test failures (2 unique errors)" in row["result"]["summary"]
+            )
+    phases = [entry["phase"] for entry in row["result"]["progress_log"]]
+    assert phases == ["fetching", "analyzing"] + (
+        ["enriching_jira"] if jira_enabled and keywords and not all_failed else []
+    ) + ([] if all_failed else ["saving"])
+    assert jira_mock.await_count == int(jira_enabled and keywords and not all_failed)
+    assert history.await_count == int(not all_failed)
+    assert review.await_count == int(not all_failed)
+    assert mint.await_args.kwargs == {"is_ai_session": True}
 
 
 @pytest.mark.asyncio
-async def test_fully_failed_analysis_still_persists_test_entries_and_counts(
-    temp_db_path: Path,
-    tmp_path: Path,
+@pytest.mark.parametrize("persist_fails", [False, True])
+async def test_fully_failed_analysis_test_entry_persistence(
+    _run_pipeline, persist_fails: bool
 ) -> None:
-    """Regression for #306.
-
-    When every failure group fails analysis the pipeline returns early. Before
-    this fix that early return marked the job failed WITHOUT persisting test
-    outcomes or caching their counts, so the job showed zero tests even though
-    the CI source had reported them.
-    """
-    from rootcoz.main import _process_ci_source_analysis
-
-    failures = [FailedTest(test_name="boom.Test", error_message="kaboom")]
+    """Regressions #306/#307: persist entries on all-failed; never cache phantom counts."""
     source_result = CISourceResult(
-        failures=failures,
+        failures=[FailedTest(test_name="boom.Test", error_message="kaboom")],
         passed_tests=[
             BaseTestEntry(test_name="ok.Test", duration=0.5, status="passed")
         ],
@@ -558,318 +409,59 @@ async def test_fully_failed_analysis_still_persists_test_entries_and_counts(
             BaseTestEntry(test_name="skip.Test", duration=0.0, status="skipped")
         ],
     )
-    with (
-        patch.object(storage, "DB_PATH", temp_db_path),
-        patch("rootcoz.main.create_source_from_request") as source,
-        patch(
-            "rootcoz.main.setup_analysis_workspace",
-            new_callable=AsyncMock,
-            return_value=(WorkspaceSetupResult(tmp_path), ""),
-        ),
-        patch(
-            "rootcoz.main._preflight_sidecar_check",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch(
-            "rootcoz.main._validate_catalog_pair",
-            new_callable=AsyncMock,
-            return_value=("claude", "model"),
-        ),
-        patch(
-            "rootcoz.main.run_orchestrated_analysis",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("orchestrator failed"),
-        ),
-        patch(
-            "rootcoz.main.analyze_failure_group",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("group failed"),
-        ),
-        patch("rootcoz.main._auto_review_matching_failures", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main._enrich_result_with_jira",
-            new_callable=AsyncMock,
-            return_value=issue_matching.tracker_search(),
-        ),
-        patch("rootcoz.main.populate_failure_history", new_callable=AsyncMock),
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible",
-            new_callable=AsyncMock,
-        ),
-    ):
-        source.return_value.raw_xml = None
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.analyze_children = AsyncMock(return_value=([], []))
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        await storage.init_db()
-        await storage.save_result("all-failed", status="pending", result={})
-        await _process_ci_source_analysis(
-            job_id="all-failed",
-            body=UnifiedAnalyzeRequest(type="raw", failures=failures),
-            merged=Settings(),
-            display_name="parent",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url="",
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=[],
-            base_url="",
-        )
-        row = await storage.get_result("all-failed")
-        entries = (await storage.get_test_entries("all-failed", limit=100))["entries"]
-
-    # 1. still marked failed
-    assert row["status"] == "failed"
-    assert "All failure group(s) failed during analysis" in row["result"]["error"]
-
-    # 2. test outcomes actually persisted
-    statuses = {e["test_name"]: e["status"] for e in entries}
-    assert statuses == {
-        "boom.Test": "failed",
-        "ok.Test": "passed",
-        "skip.Test": "skipped",
+    write_mock = _amock(side_effect=RuntimeError("db write failed"))
+    overrides: dict[str, Any] = {
+        "analyze_failure_group": _amock(side_effect=RuntimeError("group failed")),
+        "_enrich_result_with_jira": _amock(issue_matching.tracker_search()),
+        "populate_failure_history": _amock(),
     }
+    if persist_fails:
+        overrides["replace_job_test_entries"] = write_mock
 
-    # 3. aggregate counts cached on the stored result
-    result = row["result"]
-    assert result["passed_count"] == 1
-    assert result["skipped_count"] == 1
-    assert result["failed_count"] == 1
-
-
-class _WriteAlwaysFails:
-    """Replace the real writer with one that always raises.
-
-    On the all-groups-failed path this is the ONLY call to
-    ``replace_job_test_entries`` (the ingest path does not run for this
-    flow), so making it raise proves the pipeline caches no counts for
-    entries that were never saved.
-    """
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls += 1
-        raise RuntimeError("db write failed")
-
-
-@pytest.mark.asyncio
-async def test_fully_failed_analysis_caches_no_counts_when_persist_fails(
-    temp_db_path: Path,
-    tmp_path: Path,
-) -> None:
-    """Regression for #307 review: a failed write must not leave phantom counts.
-
-    ``replace_job_test_entries`` raising on the analysis path must not leave
-    the stored result claiming test outcomes that were never persisted.
-    """
-    from rootcoz.main import _process_ci_source_analysis
-
-    flaky_write = _WriteAlwaysFails()
-    failures = [FailedTest(test_name="boom.Test", error_message="kaboom")]
-    source_result = CISourceResult(
-        failures=failures,
-        passed_tests=[
-            BaseTestEntry(test_name="ok.Test", duration=0.5, status="passed")
-        ],
-        skipped_tests=[
-            BaseTestEntry(test_name="skip.Test", duration=0.0, status="skipped")
-        ],
+    job_id = "persist-fail" if persist_fails else "all-failed"
+    row = await _run_pipeline(
+        job_id,
+        source_result,
+        orchestrate=RuntimeError("orchestrator failed"),
+        overrides=overrides,
     )
-    with (
-        patch.object(storage, "DB_PATH", temp_db_path),
-        patch("rootcoz.main.create_source_from_request") as source,
-        patch(
-            "rootcoz.main.setup_analysis_workspace",
-            new_callable=AsyncMock,
-            return_value=(WorkspaceSetupResult(tmp_path), ""),
-        ),
-        patch(
-            "rootcoz.main._preflight_sidecar_check",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch(
-            "rootcoz.main._validate_catalog_pair",
-            new_callable=AsyncMock,
-            return_value=("claude", "model"),
-        ),
-        patch(
-            "rootcoz.main.run_orchestrated_analysis",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("orchestrator failed"),
-        ),
-        patch(
-            "rootcoz.main.analyze_failure_group",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("group failed"),
-        ),
-        patch("rootcoz.main.replace_job_test_entries", new=flaky_write),
-        patch("rootcoz.main._auto_review_matching_failures", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main._enrich_result_with_jira",
-            new_callable=AsyncMock,
-            return_value=issue_matching.tracker_search(),
-        ),
-        patch("rootcoz.main.populate_failure_history", new_callable=AsyncMock),
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible", new_callable=AsyncMock
-        ),
-    ):
-        source.return_value.raw_xml = None
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.analyze_children = AsyncMock(return_value=([], []))
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        await storage.init_db()
-        await storage.save_result("persist-fail", status="pending", result={})
-        await _process_ci_source_analysis(
-            job_id="persist-fail",
-            body=UnifiedAnalyzeRequest(type="raw", failures=failures),
-            merged=Settings(),
-            display_name="parent",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url="",
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=[],
-            base_url="",
-        )
-        row = await storage.get_result("persist-fail")
-        entries = (await storage.get_test_entries("persist-fail", limit=100))["entries"]
+    entries = (await storage.get_test_entries(job_id, limit=100))["entries"]
 
-    # the write really was attempted, and it really failed
-    assert flaky_write.calls >= 1
-
-    # status is still reported correctly - a write failure must not swallow
-    # the "analysis failed" report
     assert row["status"] == "failed"
     assert "All failure group(s) failed during analysis" in row["result"]["error"]
-
-    # THE INVARIANT: cached counts must never claim more test outcomes than
-    # are actually persisted. Counted from the DB, not from the in-memory
-    # entries the failed write tried to save.
-    persisted: dict[str, int] = {}
-    for e in entries:
-        persisted[e["status"]] = persisted.get(e["status"], 0) + 1
     result = row["result"]
-    assert result.get("passed_count", 0) == persisted.get("passed", 0)
-    assert result.get("skipped_count", 0) == persisted.get("skipped", 0)
-    assert result.get("failed_count", 0) == persisted.get("failed", 0)
-
-
-def _repo_clone_patches(clone_into):
-    """Patches shared by the additional-repo tests below (#402 C4)."""
-    return (
-        patch("rootcoz.repository.RepositoryManager.clone_into", clone_into),
-        patch("rootcoz.main._auto_review_matching_failures", new_callable=AsyncMock),
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible", new_callable=AsyncMock
-        ),
-    )
-
-
-async def _run_with_additional_repos(
-    *,
-    job_id: str,
-    temp_db_path: Path,
-    tmp_path: Path,
-    clone_into,
-    additional_repos_list: list[AdditionalRepo],
-    run_orchestrated_analysis,
-    tests_repo_url: str = "",
-) -> dict[str, Any]:
-    """Drive one analysis through the real clone-then-analyse path."""
-    from rootcoz.main import _process_ci_source_analysis
-
-    source_result = CISourceResult(
-        failures=[FailedTest(test_name="direct", error_message="boom")]
-    )
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(storage, "DB_PATH", temp_db_path))
-        source = stack.enter_context(patch("rootcoz.main.create_source_from_request"))
-        stack.enter_context(
-            patch(
-                "rootcoz.main.setup_analysis_workspace",
-                new_callable=AsyncMock,
-                return_value=(WorkspaceSetupResult(tmp_path, {}), ""),
-            )
+    if persist_fails:
+        assert write_mock.await_count >= 1
+        persisted: dict[str, int] = {}
+        for entry in entries:
+            persisted[entry["status"]] = persisted.get(entry["status"], 0) + 1
+        assert (
+            result.get("passed_count", 0),
+            result.get("skipped_count", 0),
+            result.get("failed_count", 0),
+        ) == (
+            persisted.get("passed", 0),
+            persisted.get("skipped", 0),
+            persisted.get("failed", 0),
         )
-        stack.enter_context(
-            patch(
-                "rootcoz.main._preflight_sidecar_check",
-                new_callable=AsyncMock,
-                return_value=True,
-            )
-        )
-        stack.enter_context(
-            patch(
-                "rootcoz.main._validate_catalog_pair",
-                new_callable=AsyncMock,
-                return_value=("claude", "model"),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "rootcoz.main.run_orchestrated_analysis",
-                new_callable=AsyncMock,
-                side_effect=run_orchestrated_analysis,
-            )
-        )
-        for repo_patch in _repo_clone_patches(clone_into):
-            stack.enter_context(repo_patch)
-        source.return_value.raw_xml = None
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.analyze_children = AsyncMock(return_value=([], []))
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        source.return_value.apply_workspace_files = AsyncMock(
-            side_effect=lambda *_args: _args[2]
-        )
-        await storage.init_db()
-        await storage.save_result(job_id, status="pending", result={})
-        await _process_ci_source_analysis(
-            job_id=job_id,
-            body=UnifiedAnalyzeRequest(type="raw", failures=source_result.failures),
-            merged=Settings(),
-            display_name="parent",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url=tests_repo_url,
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=additional_repos_list,
-            base_url="",
-        )
-        row = await storage.get_result(job_id)
-    return row
+    else:
+        assert {e["test_name"]: e["status"] for e in entries} == {
+            "boom.Test": "failed",
+            "ok.Test": "passed",
+            "skip.Test": "skipped",
+        }
+        assert (
+            result["passed_count"],
+            result["skipped_count"],
+            result["failed_count"],
+        ) == (1, 1, 1)
 
 
 @pytest.mark.asyncio
 async def test_failed_additional_repo_clone_continues_and_warns_the_user(
-    temp_db_path: Path, tmp_path: Path
+    _run_pipeline, tmp_path: Path
 ) -> None:
-    """One repo fails to clone: the analysis still runs and the user is told (#402 C4).
-
-    The warning has to land where the UI reads it: the completed result's
-    ``progress_log`` keeps the final per-repo state, and the report renders a
-    failed one as "Repository clone failed: <name>". A server log line is not
-    enough -- nobody watching the report sees it.
-    """
+    """One repo fails to clone: analysis still runs and progress_log exposes per-repo state."""
     from git import GitCommandError
 
     def clone_into(_self, _url, target, **_kwargs):
@@ -882,51 +474,35 @@ async def test_failed_additional_repo_clone_continues_and_warns_the_user(
 
     async def orchestrate(**_kwargs):
         analyses.append("ran")
-        return [
-            FailureAnalysis(
-                test_name="good",
-                error="boom",
-                error_signature="same",
-                analysis=AnalysisDetail(details="diagnosed"),
-            )
-        ], []
+        return [_fa()], []
 
-    row = await _run_with_additional_repos(
-        job_id="repo-clone-fails",
-        temp_db_path=temp_db_path,
-        tmp_path=tmp_path,
-        clone_into=clone_into,
-        additional_repos_list=[
+    row = await _run_pipeline(
+        "repo-clone-fails",
+        CISourceResult(failures=[FailedTest(test_name="direct", error_message="boom")]),
+        additional_repos=[
             AdditionalRepo(name="one", url="https://example.com/one"),
             AdditionalRepo(name="two", url="https://example.com/two"),
         ],
-        run_orchestrated_analysis=orchestrate,
+        orchestrate=orchestrate,
+        overrides={"rootcoz.repository.RepositoryManager.clone_into": clone_into},
     )
-
-    # The clone failure is not fatal: the analysis ran to completion.
     assert row["status"] == "completed", row["result"]
     assert analyses == ["ran"]
     assert (tmp_path / "one").is_dir()
     assert not (tmp_path / "two").exists()
-
-    # ...and the failure is visible to the user, per repo, in the result payload.
-    final_state: dict[str, str] = {}
-    for entry in row["result"]["progress_log"]:
-        if entry.get("phase") == "cloning" and entry.get("repo"):
-            final_state[entry["repo"]] = entry["state"]
+    final_state = {
+        e["repo"]: e["state"]
+        for e in row["result"]["progress_log"]
+        if e.get("phase") == "cloning" and e.get("repo")
+    }
     assert final_state == {"one": "cloned", "two": "failed"}
 
 
 @pytest.mark.asyncio
 async def test_additional_repos_are_all_cloned_before_the_first_ai_call(
-    temp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    _run_pipeline, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cloning is eager: every declared repo is on disk before AI work starts (#402 C4).
-
-    Admission is pinned to two at a time so the last clones are still queued
-    when the first ones finish: a later "clone lazily on first read miss"
-    change makes the AI call land in the middle of this list.
-    """
+    """Cloning is eager: every declared repo is on disk before AI work starts (#402 C4)."""
     monkeypatch.setattr(
         "rootcoz.engine.core.get_settings",
         lambda: Settings(max_concurrent_repo_clones=2, max_concurrent_ai_calls=2),
@@ -940,139 +516,63 @@ async def test_additional_repos_are_all_cloned_before_the_first_ai_call(
 
     async def orchestrate(**_kwargs):
         events.append("ai")
-        return [
-            FailureAnalysis(
-                test_name="good",
-                error="boom",
-                error_signature="same",
-                analysis=AnalysisDetail(details="diagnosed"),
-            )
-        ], []
+        return [_fa()], []
 
     repos = [
         AdditionalRepo(name=f"repo{i}", url=f"https://example.com/repo{i}")
         for i in range(6)
     ]
-    row = await _run_with_additional_repos(
-        job_id="eager-clones",
-        temp_db_path=temp_db_path,
-        tmp_path=tmp_path,
-        clone_into=clone_into,
-        additional_repos_list=repos,
-        run_orchestrated_analysis=orchestrate,
+    row = await _run_pipeline(
+        "eager-clones",
+        CISourceResult(failures=[FailedTest(test_name="direct", error_message="boom")]),
+        additional_repos=repos,
+        orchestrate=orchestrate,
+        overrides={"rootcoz.repository.RepositoryManager.clone_into": clone_into},
     )
-
     assert row["status"] == "completed", row["result"]
     assert events[-1] == "ai"
-    assert sorted(events[:-1]) == sorted(f"clone:{repo.name}" for repo in repos)
-    assert all((tmp_path / repo.name).is_dir() for repo in repos)
+    assert sorted(events[:-1]) == sorted(f"clone:{r.name}" for r in repos)
+    assert all((tmp_path / r.name).is_dir() for r in repos)
 
 
 @pytest.mark.asyncio
-async def test_github_duplicate_search_has_its_own_phase(
-    temp_db_path: Path,
-    tmp_path: Path,
-) -> None:
+async def test_github_duplicate_search_has_its_own_phase(_run_pipeline) -> None:
     """A search the user can see is a phase, not a silent gap (D10, T21)."""
-    from rootcoz.main import _process_ci_source_analysis
-
     body = UnifiedAnalyzeRequest(
         type="raw",
         failures=[FailedTest(test_name="test", error_message="err")],
         ai_provider="claude",
         ai_model="model",
     )
-    analysis = FailureAnalysis(
-        test_name="test",
-        error="err",
-        analysis=AnalysisDetail(
-            details="done",
-            product_bug_report=ProductBugReport(
-                jira_search_keywords=["bug"],
-            ),
-        ),
-    )
-    source_result = CISourceResult(
-        failures=body.failures,
-        passed_tests=[BaseTestEntry(test_name="passed", status="passed")],
-    )
     deployment = Settings(
         tests_repo_url="https://github.com/org/product",
         github_token="deployment-token",  # pragma: allowlist secret
     )
-    merged = Settings(tests_repo_url="https://github.com/org/product")
-
-    async def jira(*_args, **_kwargs):
-        return issue_matching.tracker_search(searched=True, scope=["PROJ"])
-
-    with (
-        patch.object(storage, "DB_PATH", temp_db_path),
-        patch("rootcoz.main.get_settings", return_value=deployment),
-        patch("rootcoz.main.create_source_from_request") as source,
-        patch(
-            "rootcoz.main.setup_analysis_workspace",
-            new_callable=AsyncMock,
-            return_value=(WorkspaceSetupResult(tmp_path), ""),
+    row = await _run_pipeline(
+        "dup-phase",
+        CISourceResult(
+            failures=body.failures,
+            passed_tests=[BaseTestEntry(test_name="passed", status="passed")],
         ),
-        patch(
-            "rootcoz.main._preflight_sidecar_check",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch(
-            "rootcoz.main._validate_catalog_pair",
-            new_callable=AsyncMock,
-            return_value=("claude", "model"),
-        ),
-        patch(
-            "rootcoz.main._create_ai_auth_header",
-            new_callable=AsyncMock,
-            return_value="",
-        ),
-        patch(
-            "rootcoz.main.run_orchestrated_analysis",
-            new_callable=AsyncMock,
-            return_value=([analysis], []),
-        ),
-        patch("rootcoz.main.enrich_with_jira_matches", side_effect=jira),
-        patch("rootcoz.main.populate_failure_history", new_callable=AsyncMock),
-        patch("rootcoz.main._auto_review_matching_failures", new_callable=AsyncMock),
-        patch("rootcoz.main._auto_assign_metadata", new_callable=AsyncMock),
-        patch(
-            "rootcoz.main.storage.make_classifications_visible", new_callable=AsyncMock
-        ),
-        patch(
-            "rootcoz.github_issues.search_github_issues",
-            new_callable=AsyncMock,
-            return_value=[],
-        ),
-        patch.object(
-            Settings, "jira_enabled", new_callable=PropertyMock, return_value=True
-        ),
-    ):
-        source.return_value.raw_xml = None
-        source.return_value.requires_pre_fetch.return_value = False
-        source.return_value.prepare_workspace = AsyncMock(return_value=[])
-        source.return_value.fetch = AsyncMock(return_value=source_result)
-        source.return_value.persist_fetch_metadata = AsyncMock()
-        await storage.init_db()
-        await storage.save_result("dup-phase", "", "pending", {})
-        await _process_ci_source_analysis(
-            job_id="dup-phase",
-            body=body,
-            merged=merged,
-            display_name="test",
-            ai_provider="claude",
-            ai_model="model",
-            peer_ai_configs=None,
-            tests_repo_url="",
-            tests_repo_ref="",
-            resolved_tests_repo_token="",
-            additional_repos_list=[],
-            base_url="",
-        )
-        row = await storage.get_result("dup-phase")
-
+        body=body,
+        merged=Settings(tests_repo_url="https://github.com/org/product"),
+        display_name="test",
+        orchestrate=([_fa("test", error="err", sig="", keywords=["bug"])], []),
+        overrides={
+            "_create_ai_auth_header": _amock(""),
+            "enrich_with_jira_matches": _amock(
+                issue_matching.tracker_search(searched=True, scope=["PROJ"])
+            ),
+            "populate_failure_history": _amock(),
+            "rootcoz.github_issues.search_github_issues": _amock([]),
+        },
+        patches=[
+            patch("rootcoz.main.get_settings", return_value=deployment),
+            patch.object(
+                Settings, "jira_enabled", new_callable=PropertyMock, return_value=True
+            ),
+        ],
+    )
     phases = [entry["phase"] for entry in row["result"]["progress_log"]]
     assert phases == [
         "fetching",
