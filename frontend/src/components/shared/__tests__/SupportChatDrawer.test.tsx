@@ -361,18 +361,25 @@ describe('SupportChatDrawer', () => {
       const handle = screen.getByTestId('support-chat-resize-handle')
       expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
 
-      // Start drag at clientX=800
-      fireEvent.pointerDown(handle, { button: 0, clientX: 800 })
+      // Start drag at clientX=800 with pointerId=1
+      fireEvent.pointerDown(handle, { button: 0, clientX: 800, pointerId: 1 })
       expect(document.body.style.cursor).toBe('col-resize')
       expect(document.body.style.userSelect).toBe('none')
 
       // Drag left by 120px -> wider (440 + 120 = 560)
-      fireEvent.pointerMove(window, { clientX: 680 })
+      fireEvent.pointerMove(window, { clientX: 680, pointerId: 1 })
       expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('560px')
       expect(handle).toHaveAttribute('aria-valuenow', '560')
 
-      // Finish drag -> persists and restores body styles
-      fireEvent.pointerUp(window)
+      // A second touch/pointer must neither move the panel nor terminate the active drag
+      fireEvent.pointerMove(window, { clientX: 400, pointerId: 2 })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('560px')
+      fireEvent.pointerUp(window, { pointerId: 2 })
+      expect(document.body.style.cursor).toBe('col-resize')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBeNull()
+
+      // Finish drag with originating pointerId=1 -> persists and restores body styles
+      fireEvent.pointerUp(window, { pointerId: 1 })
       expect(document.body.style.cursor).toBe('')
       expect(document.body.style.userSelect).toBe('')
       expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('560')
@@ -430,6 +437,40 @@ describe('SupportChatDrawer', () => {
       fireEvent.keyDown(handle, { key: 'Home' })
       expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
       expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
+    })
+
+    it('moves focus into the drawer on open and traps Tab focus inside the full-screen mobile overlay', () => {
+      setupIdleMocks()
+      setViewportWidth(390) // mobile (< 768px)
+      render(
+        <MemoryRouter>
+          <button type="button" data-testid="background-control">
+            Behind Panel
+          </button>
+          <SupportChatDrawer config={BASE_CONFIG} onClose={vi.fn()} />
+        </MemoryRouter>,
+      )
+
+      const drawer = screen.getByTestId('support-chat-drawer')
+      const closeBtn = screen.getByRole('button', { name: 'Close Support Chat' })
+      const bgBtn = screen.getByTestId('background-control')
+
+      expect(drawer).toHaveAttribute('role', 'dialog')
+      expect(drawer).toHaveAttribute('aria-modal', 'true')
+      expect(closeBtn).toHaveFocus()
+
+      // Shift+Tab from first focusable element wraps inside the panel (never reaches bgBtn)
+      fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+      expect(drawer.contains(document.activeElement)).toBe(true)
+      expect(bgBtn).not.toHaveFocus()
+
+      // Tab from last focusable element wraps back to first focusable element inside the panel
+      fireEvent.keyDown(window, { key: 'Tab' })
+      expect(closeBtn).toHaveFocus()
+      expect(bgBtn).not.toHaveFocus()
+
+      // Restore desktop viewport for subsequent tests
+      setViewportWidth(1280)
     })
   })
 })

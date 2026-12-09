@@ -1822,19 +1822,42 @@ _PROVIDER_AUTH_ERROR_MARKERS: tuple[str, ...] = (
     "invalid x-api-key",
     "api_key_invalid",
     "authentication_error",
-    "unauthorized",
 )
-# Standalone HTTP 401 status token — avoids matching URL path segments
-# (``/sessions/401/prompt``), hyphenated IDs (``req-401-xyz``), underscored
-# tokens (``err_401``), or larger numbers (``4010``).
-_HTTP_401_RE = re.compile(r"(?<![a-z0-9_/-])401(?![a-z0-9_/-])")
+# Explicit HTTP 401 status shapes only — avoids matching incidental numbers like
+# context-overflow token counts ("Requested 401.", "401 tokens"), latencies
+# ("401 ms"), URL path segments ("/sessions/401/prompt"), or IDs ("req-401").
+_HTTP_401_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:[a-z]+\s+)?error\s*:\s*)?401(?=$|[\s:,{(])(?!\s*(?:ms|s|sec|seconds?|tokens?|bytes?|chars?|lines?|items?)\b)"
+    r"|(?:http(?:/\d(?:\.\d)?)?\s+|status(?:[\s_]?code)?\s*[:= ]+|error[\s_]?code\s*[:= ]+|client error\s+'|[\"']?code[\"']?\s*[:=]\s*)401\b"
+    r"|\b401\s+(?:unauthorized|authentication|invalid|incorrect|forbidden|access denied)\b"
+    r")"
+)
+_UNAUTHORIZED_ERROR_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:[a-z]+\s+)?error\s*:\s*)?unauthorized(?=$|[\s:.,!])"
+    r"|(?:401|http|status|code|error)[\"':=\s]+unauthorized\b"
+    r"|\bunauthorized\s+(?:access|request|client|key|token|credentials?)\b"
+    r")"
+)
+# An explicit non-401 HTTP status (e.g. "HTTP 429" or "Client error '400 ...'")
+# means incidental "401" / "unauthorized" words in the diagnostic body are not an
+# HTTP 401 auth failure (explicit key-rejection markers above still win, e.g.
+# Gemini's "400 INVALID_ARGUMENT: API_KEY_INVALID").
+_OTHER_HTTP_STATUS_RE = re.compile(
+    r"(?:http(?:/\d(?:\.\d)?)?\s+|client error\s+')(?!401\b)[1-5]\d{2}\b"
+)
 
 
 def _is_provider_auth_error(lower_detail: str) -> bool:
     """Match upstream provider 401 / invalid API key authentication failures."""
-    return any(
-        marker in lower_detail for marker in _PROVIDER_AUTH_ERROR_MARKERS
-    ) or bool(_HTTP_401_RE.search(lower_detail))
+    if any(marker in lower_detail for marker in _PROVIDER_AUTH_ERROR_MARKERS):
+        return True
+    if _OTHER_HTTP_STATUS_RE.search(lower_detail):
+        return False
+    return bool(
+        _HTTP_401_RE.search(lower_detail) or _UNAUTHORIZED_ERROR_RE.search(lower_detail)
+    )
 
 
 def format_chat_ai_user_error(
@@ -1843,6 +1866,7 @@ def format_chat_ai_user_error(
     is_admin: bool = False,
     ai_provider: str = "",
     ai_model: str = "",
+    credential_source: str | None = None,
 ) -> str:
     """Map raw sidecar/AI errors to user-friendly chat messages.
 
@@ -1880,6 +1904,11 @@ def format_chat_ai_user_error(
 
     if _is_provider_auth_error(lower):
         label = resolve_cached_provider_spelling(ai_provider) or "AI"
+        if credential_source == "user":
+            return (
+                f"{label} authentication failed. Check your API key in "
+                "Profile Settings."
+            )
         if not is_admin:
             return f"{label} authentication failed. Contact an administrator."
         return (
@@ -2104,18 +2133,16 @@ async def _call_with_safe_error(
             # Encoded keys (URL, JSON, base64) and rotated keys cannot be safely
             # removed by literal replacement. Keep only fixed retry/auth signals.
             detail = f"{result.text} {result.error or ''}".lower()
+            is_auth_failure = any(
+                _is_provider_auth_error(part.strip().lower())
+                for part in (result.error, result.text)
+                if part
+            )
             text = (
                 "session not found"
                 if _is_lost_session_error(detail)
                 else "authentication required"
-                if any(
-                    marker in detail
-                    for marker in (
-                        "authentication required",
-                        "not authenticated",
-                        "not logged in",
-                    )
-                )
+                if is_auth_failure
                 else "AI call failed"
             )
             return replace_ai_result(

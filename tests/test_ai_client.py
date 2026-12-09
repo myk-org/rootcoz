@@ -982,6 +982,7 @@ def test_format_chat_ai_user_error_generic_auth_non_admin() -> None:
     [
         "401 invalid API key",
         "Error: 401 invalid API key (key=sk-secret-999999 at https://gateway.internal/v1)",
+        "401 status code (no body)",
         '{"error":{"code":"invalid_api_key","message":"Incorrect API key provided: sk-secret-999999"}}',
         "Upstream returned API key rejected for sk-secret-999999",
         '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
@@ -989,6 +990,8 @@ def test_format_chat_ai_user_error_generic_auth_non_admin() -> None:
         "Client error '401 Unauthorized' for url 'http://127.0.0.1:9100/sessions/abc/prompt'",
         "HTTP 401: Unauthorized",
         "status_code=401",
+        "Unauthorized",
+        "Error: Unauthorized",
     ],
 )
 def test_format_chat_ai_user_error_upstream_401_and_invalid_key_non_echoing(
@@ -1018,6 +1021,18 @@ def test_format_chat_ai_user_error_upstream_401_and_invalid_key_non_echoing(
     assert user_msg == "EnMaaS authentication failed. Contact an administrator."
     assert "sk-secret-999999" not in user_msg
     assert "Server Settings" not in user_msg
+
+    personal_msg = ai_client.format_chat_ai_user_error(
+        raw_error,
+        is_admin=False,
+        ai_provider="EnMaaS",
+        ai_model="rits/zai-org/glm-5-3",
+        credential_source="user",
+    )
+    assert personal_msg == (
+        "EnMaaS authentication failed. Check your API key in Profile Settings."
+    )
+    assert "sk-secret-999999" not in personal_msg
 
 
 def test_format_chat_ai_user_error_resolves_canonical_provider_casing_from_cache(
@@ -1055,6 +1070,12 @@ def test_format_chat_ai_user_error_resolves_canonical_provider_casing_from_cache
         "Client error '400 Bad Request' for url 'http://127.0.0.1:9100/sessions/401/prompt'",
         "Connection refused on port 40100",
         "Request req-401-xyz timed out after 401ms",
+        "Request timed out after 401 ms",
+        "401 ms elapsed before timeout",
+        "Context window exceeded by 401 tokens",
+        "HTTP 429 Too Many Requests: Limit 1000, Requested 401.",
+        "HTTP 429: upstream mentioned unauthorized retry policy",
+        "Model output discussed unauthorized behavior",
         "Upstream err_401 happened",
     ],
 )
@@ -1413,6 +1434,10 @@ def _scripted_result(monkeypatch: pytest.MonkeyPatch, result: AIResult) -> None:
     [
         ("Session 6f2a not found", "session not found"),
         ("not authenticated: review%2Fkey", "authentication required"),
+        ("401 Unauthorized: sk-user-secret", "authentication required"),
+        ("401 status code (no body)", "authentication required"),
+        ("HTTP 401: invalid_api_key", "authentication required"),
+        ("HTTP 429 Too Many Requests: Limit 1000, Requested 401.", "AI call failed"),
         ("upstream said no", "AI call failed"),
     ],
 )

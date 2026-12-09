@@ -11,6 +11,13 @@ const LS_WIDTH_KEY = 'rootcoz-support-chat-width'
 const DEFAULT_WIDTH = 440
 const MIN_WIDTH = 320
 const KEYBOARD_RESIZE_STEP = 24
+const MOBILE_BREAKPOINT_PX = 768
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+function isMobileViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth < MOBILE_BREAKPOINT_PX
+}
 
 function getMaxWidth(): number {
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280
@@ -58,10 +65,14 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   const [renderedMessageIds, setRenderedMessageIds] = useState<Set<number>>(() => new Set())
   const [maxWidth, setMaxWidth] = useState<number>(() => getMaxWidth())
   const [width, setWidth] = useState<number>(() => readPersistedWidth(getMaxWidth()))
+  const [isMobile, setIsMobile] = useState<boolean>(() => isMobileViewport())
   const [isDragging, setIsDragging] = useState(false)
 
+  const panelRef = useRef<HTMLElement | null>(null)
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null)
   const widthRef = useRef(width)
   const maxWidthRef = useRef(maxWidth)
+  const activePointerId = useRef<number | null>(null)
   const dragStartX = useRef(0)
   const dragStartWidth = useRef(width)
 
@@ -73,12 +84,23 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
     maxWidthRef.current = maxWidth
   }, [maxWidth])
 
+  // Move keyboard focus into the panel on open so unmounting the launcher
+  // never strands focus on document.body.
+  useEffect(() => {
+    if (closeButtonRef.current) {
+      closeButtonRef.current.focus()
+    } else {
+      panelRef.current?.focus()
+    }
+  }, [])
+
   // Re-clamp width whenever the viewport resizes so the drawer never overflows.
   useEffect(() => {
     const handleResize = () => {
       const nextMax = getMaxWidth()
       maxWidthRef.current = nextMax
       setMaxWidth(nextMax)
+      setIsMobile(isMobileViewport())
       setWidth(prev => {
         const clamped = clampWidth(prev, nextMax)
         widthRef.current = clamped
@@ -103,8 +125,9 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   }, [applyWidth])
 
   const handleResizePointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return
+    if (e.button !== 0 || activePointerId.current !== null) return
     e.preventDefault()
+    activePointerId.current = typeof e.pointerId === 'number' ? e.pointerId : null
     dragStartX.current = e.clientX
     dragStartWidth.current = widthRef.current
     setIsDragging(true)
@@ -119,12 +142,15 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
     document.body.style.userSelect = 'none'
 
     const handlePointerMove = (e: PointerEvent) => {
+      if (activePointerId.current !== null && e.pointerId !== activePointerId.current) return
       // Left-edge handle on a right-side drawer: moving left increases width.
       const delta = dragStartX.current - e.clientX
       applyWidth(dragStartWidth.current + delta, false)
     }
 
-    const handlePointerEnd = () => {
+    const handlePointerEnd = (e: PointerEvent) => {
+      if (activePointerId.current !== null && e.pointerId !== activePointerId.current) return
+      activePointerId.current = null
       persistWidth(widthRef.current)
       setIsDragging(false)
     }
@@ -136,6 +162,7 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
       window.removeEventListener('pointermove', handlePointerMove)
       window.removeEventListener('pointerup', handlePointerEnd)
       window.removeEventListener('pointercancel', handlePointerEnd)
+      activePointerId.current = null
       document.body.style.cursor = prevCursor
       document.body.style.userSelect = prevUserSelect
     }
@@ -162,11 +189,37 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
     setLiveConfig(config)
   }, [config])
 
-  // Close drawer on Escape (ignore if an inner popover/dialog already handled it).
+  // Close drawer on Escape (ignore if an inner popover/dialog already handled it),
+  // and trap Tab focus inside the full-screen panel on mobile viewports (<md).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
         onClose()
+        return
+      }
+      if (e.key !== 'Tab' || !isMobileViewport()) return
+      const panel = panelRef.current
+      if (!panel) return
+      const focusable = Array.from(
+        panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter(el => !el.classList.contains('hidden'))
+      if (focusable.length === 0) {
+        e.preventDefault()
+        panel.focus()
+        return
+      }
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      const active = document.activeElement as HTMLElement | null
+      if (!active || !panel.contains(active)) {
+        e.preventDefault()
+        ;(e.shiftKey ? last : first).focus()
+      } else if (e.shiftKey && (active === first || active === panel)) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault()
+        first.focus()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -236,11 +289,14 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
 
   return (
     <aside
-      role="complementary"
+      ref={panelRef}
+      tabIndex={-1}
+      role={isMobile ? 'dialog' : 'complementary'}
+      aria-modal={isMobile ? true : undefined}
       aria-label="Support Chat"
       data-testid="support-chat-drawer"
       style={drawerStyle}
-      className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-surface-card md:inset-auto md:right-4 md:top-16 md:bottom-4 md:w-[var(--support-chat-width)] md:rounded-xl md:border md:border-border-default md:shadow-2xl"
+      className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-surface-card outline-none md:inset-auto md:right-4 md:top-16 md:bottom-4 md:w-[var(--support-chat-width)] md:rounded-xl md:border md:border-border-default md:shadow-2xl"
     >
       {/* Desktop left-edge resize handle */}
       <div
@@ -282,6 +338,7 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
+                  ref={closeButtonRef}
                   variant="ghost"
                   size="icon"
                   onClick={onClose}

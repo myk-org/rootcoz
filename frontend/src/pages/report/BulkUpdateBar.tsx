@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAuth } from '@/lib/auth'
+import { useRegisterBottomBar } from '@/lib/bottomBar'
 import { useReportState, useReportDispatch } from '@/pages/report/reportState'
 import { reviewKey } from '@/lib/reviewKey'
 import {
@@ -93,6 +94,8 @@ export function BulkUpdateBar() {
   const groups = Object.values(selection)
   // Viewers may read the report but every edit endpoint rejects them.
   const isViewer = role === 'viewer'
+  const barRef = useRef<HTMLDivElement | null>(null)
+  useRegisterBottomBar(barRef, !isViewer && groups.length > 0)
   // Latest selection, so a run only clears the scopes it covered — anything the
   // user picked while the requests were in flight survives.
   const selectionRef = useRef(selection)
@@ -268,7 +271,7 @@ export function BulkUpdateBar() {
 
   return (
     <>
-      <div className="fixed bottom-0 left-0 right-0 z-50 border-t border-border-muted bg-surface-card/95 backdrop-blur-sm px-6 py-3 animate-slide-up">
+      <div ref={barRef} className="fixed bottom-0 left-0 right-0 z-50 border-t border-border-muted bg-surface-card/95 backdrop-blur-sm px-6 py-3 animate-slide-up">
         <div className="mx-auto flex max-w-screen-xl flex-wrap items-center gap-3">
           <span className="text-sm text-text-secondary">
             {scopes.length} {scopes.length === 1 ? 'test' : 'tests'} selected in {groups.length} {groups.length === 1 ? 'failure' : 'failures'}

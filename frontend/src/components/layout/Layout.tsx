@@ -36,6 +36,8 @@ export function Layout() {
 
   const loadSupportConfigRef = useRef<() => void>(() => {})
   const supportConfigReqIdRef = useRef(0)
+  const supportFabRef = useRef<HTMLButtonElement | null>(null)
+  const restoreSupportFabFocusRef = useRef(false)
 
   useEffect(() => {
     if (!isAdmin) {
@@ -85,6 +87,17 @@ export function Layout() {
   })
 
   const supportEnabled = isAdmin && Boolean(supportConfig?.enabled)
+
+  useEffect(() => {
+    if (!supportEnabled) {
+      restoreSupportFabFocusRef.current = false
+      return
+    }
+    if (!supportOpen && restoreSupportFabFocusRef.current) {
+      restoreSupportFabFocusRef.current = false
+      supportFabRef.current?.focus()
+    }
+  }, [supportOpen, supportEnabled])
 
   // Close mobile sidebar on route change. Adjusting state during render (the
   // React-recommended "reset state on prop change" pattern) keeps the close
@@ -153,13 +166,15 @@ export function Layout() {
           <Tooltip>
             <TooltipTrigger asChild>
               <button
+                ref={supportFabRef}
                 type="button"
                 data-testid="support-chat-fab"
                 aria-label="Open Support Chat"
                 onClick={() => setSupportOpen(true)}
+                style={{ bottom: 'calc(1.25rem + var(--bottom-bar-offset, 0px))' }}
                 className={cn(
-                  'fixed bottom-5 right-5 z-40 flex h-12 w-12 items-center justify-center rounded-full',
-                  'bg-signal-blue text-white shadow-lg transition-all duration-150',
+                  'fixed right-5 z-40 flex h-12 w-12 items-center justify-center rounded-full',
+                  'bg-signal-blue text-white shadow-lg transition-[bottom,transform,box-shadow,filter] duration-150',
                   'hover:shadow-xl hover:brightness-110 active:scale-95',
                   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal-blue focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page',
                   supportConfig?.allow_writes && 'ring-2 ring-signal-amber/80',
@@ -184,7 +199,10 @@ export function Layout() {
       {supportEnabled && supportOpen && supportConfig && (
         <SupportChatDrawer
           config={supportConfig}
-          onClose={() => setSupportOpen(false)}
+          onClose={() => {
+            restoreSupportFabFocusRef.current = true
+            setSupportOpen(false)
+          }}
           onConfigUpdated={(nextCfg) => {
             setSupportConfig(nextCfg)
             if (!nextCfg.enabled) setSupportOpen(false)

@@ -218,8 +218,8 @@ describe('Layout', () => {
     const fab = await screen.findByTestId('support-chat-fab')
     expect(fab).toHaveAttribute('aria-label', 'Open Support Chat')
     expect(fab.className).toContain('fixed')
-    expect(fab.className).toContain('bottom-5')
     expect(fab.className).toContain('right-5')
+    expect(fab.style.bottom).toBe('calc(1.25rem + var(--bottom-bar-offset, 0px))')
     expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
     expect(screen.queryByTestId('support-chat-fab-writes-dot')).toBeNull()
     expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
@@ -235,10 +235,12 @@ describe('Layout', () => {
     expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
     expect(screen.queryByTestId('support-chat-fab')).toBeNull()
 
-    // Closing panel restores the FAB
+    // Closing panel restores the FAB and returns keyboard focus to it
     await user.click(screen.getByRole('button', { name: 'Close Drawer' }))
     expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
-    expect(await screen.findByTestId('support-chat-fab')).toBeInTheDocument()
+    const restoredFab = await screen.findByTestId('support-chat-fab')
+    expect(restoredFab).toBeInTheDocument()
+    expect(restoredFab).toHaveFocus()
 
     // Re-open, then disable support chat via SETTINGS_CHANGED_EVENT -> auto-closes panel & hides FAB
     await user.click(screen.getByTestId('support-chat-fab'))

@@ -3292,6 +3292,7 @@ class ChatRuntime:
                                     is_admin=effective_admin,
                                     ai_provider=ai_provider,
                                     ai_model=ai_model,
+                                    credential_source=credential_source,
                                 )
                                 await self.fail_chat_assistant_placeholder(
                                     assistant_msg_id,
