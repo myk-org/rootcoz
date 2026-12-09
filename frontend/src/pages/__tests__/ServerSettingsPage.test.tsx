@@ -46,7 +46,11 @@ vi.mock('@/lib/providerCatalog', async (importOriginal) => {
     ...actual,
     useProviderModels: (provider: string) => {
       modelListingCalls.push(provider)
-      return { models: [], refresh: vi.fn(), refreshing: false }
+      return {
+        models: (catalog.providers[provider] ?? []) as Array<{ id: string; name: string; credential_sources?: string[] }>,
+        refresh: vi.fn(),
+        refreshing: false,
+      }
     },
     useProviderCatalog: () => catalog,
   }
@@ -56,8 +60,21 @@ vi.mock('@/components/shared/ServerProvidersCard', () => ({
 }))
 vi.mock('@/components/shared/ProviderSelect', () => ({ ProviderSelect: () => null }))
 vi.mock('@/components/shared/ModelCombobox', () => ({
-  ModelCombobox: ({ className }: { className?: string }) => (
-    <div data-testid="model-combobox" className={className} />
+  ModelCombobox: ({
+    className,
+    options,
+    forceServer,
+  }: {
+    className?: string
+    options?: Array<{ id: string }>
+    forceServer?: boolean
+  }) => (
+    <div
+      data-testid="model-combobox"
+      data-option-ids={(options ?? []).map((o) => o.id).join(',')}
+      data-force-server={forceServer ? 'true' : 'false'}
+      className={className}
+    />
   ),
 }))
 
@@ -4409,8 +4426,11 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     const user = userEvent.setup()
     catalog = {
       providers: {
-        claude: [{ id: 'sonnet', name: 'Sonnet', provider: 'claude' }],
-        openai: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai' }],
+        claude: [
+          { id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'] },
+          { id: 'user-only-opus', name: 'User Only Opus', provider: 'claude', credential_sources: ['user'] },
+        ],
+        openai: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai', credential_sources: ['server'] }],
       },
       providerStatus: {},
       providerKeys: ['claude', 'openai'],
@@ -4488,11 +4508,15 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       expect(shown('support_chat_allow_writes')).toBe(true)
       expect(emittedEvents).toHaveLength(1)
 
-      // support_chat_model requests model listing for support_chat_provider (claude) and renders ModelCombobox
+      // support_chat_model requests model listing for support_chat_provider (claude),
+      // renders ModelCombobox, and excludes user-only models (#10)
       expect(modelListingCalls).toContain('claude')
       const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
       await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
-      expect(within(modelRow).getByTestId('model-combobox')).toBeInTheDocument()
+      const combo = within(modelRow).getByTestId('model-combobox')
+      expect(combo).toBeInTheDocument()
+      expect(combo).toHaveAttribute('data-option-ids', 'sonnet')
+      expect(combo).toHaveAttribute('data-force-server', 'true')
 
       // External SETTINGS_CHANGED_EVENT (e.g. from SupportProposalCard Apply) refreshes settings live
       const callsBefore = get.mock.calls.filter(([p]) => p === '/api/admin/settings').length

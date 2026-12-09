@@ -234,5 +234,15 @@ describe('Layout', () => {
       expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
       expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
     })
+
+    // Re-enabling support chat via server 'settings' SSE topic refreshes config live (#17)
+    const settingsCall = mockUseSSE.mock.calls.find(([topic]) => topic === 'settings')
+    expect(settingsCall).toBeDefined()
+    const settingsEvents = settingsCall![1] as Record<string, () => void>
+    enabled = true
+    act(() => {
+      settingsEvents['settings-changed']?.()
+    })
+    expect(await screen.findByTestId('support-chat-toggle')).toBeInTheDocument()
   })
 })

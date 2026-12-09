@@ -44,7 +44,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     clear_db_settings_cache()
     with TestClient(app) as test_client:
         yield test_client
-    support_chat._SUPPORT_TOOL_TURNS.clear()
+    support_chat.clear_all_support_tool_tokens()
     clear_settings_cache()
     clear_db_settings_cache()
 
@@ -567,7 +567,16 @@ def test_list_server_settings_scrubs_secrets_and_url_userinfo(
     assert "••••" not in raw_text
 
     by_key = {row["key"]: row for row in resp.json()["settings"]}
-    # Sensitive setting: NO 'value' field, only sensitive=True & is_set=True
+    # Sensitive setting: ONLY the 7 permitted keys (no value, no section_label, no description)
+    assert set(by_key["github_token"].keys()) == {
+        "key",
+        "label",
+        "category",
+        "sensitive",
+        "is_set",
+        "source",
+        "restart_required",
+    }
     assert by_key["github_token"]["sensitive"] is True
     assert by_key["github_token"]["is_set"] is True
     assert "value" not in by_key["github_token"]
@@ -575,6 +584,17 @@ def test_list_server_settings_scrubs_secrets_and_url_userinfo(
     assert "pass123" not in by_key["tests_repo_url"]["value"]
     assert repo_tok not in by_key["additional_repos"]["value"]
     assert by_key["additional_repos"]["blocked_from_proposals"] is True
+
+    # Free-text search filter on /api/internal/support-chat/settings (#1)
+    search_resp = client.get(
+        "/api/internal/support-chat/settings",
+        headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
+        params={"search": "jenkins timeout"},
+    )
+    assert search_resp.status_code == 200
+    found_keys = {row["key"] for row in search_resp.json()["settings"]}
+    assert "jenkins_timeout" in found_keys
+    assert "github_token" not in found_keys
 
 
 # ---------------------------------------------------------------------------
@@ -635,9 +655,13 @@ def test_proposal_apply_reset_drift_cancel_cross_admin_and_csrf(
     client: TestClient,
 ) -> None:
     _enable_support_chat(client, allow_writes=True)
+    # Match the admin's current Support Chat session version (no active session yet)
+    current_ver = client.get(
+        "/api/admin/support-chat", headers=_admin_headers()
+    ).json()["active_session_version"]
     tok = support_chat.mint_support_tool_token(
         username="admin",
-        session_version="ver-a",
+        session_version=current_ver,
         assistant_msg_id=10,
         allow_writes=True,
     )
@@ -655,6 +679,36 @@ def test_proposal_apply_reset_drift_cancel_cross_admin_and_csrf(
     assert prop["setting_key"] == "jenkins_timeout"
     assert prop["setting_label"] == "Jenkins timeout"
     assert prop["proposed_value"] == "90"
+    assert "current_value_hash" not in prop
+
+    # 1b. Default proposal TTL is 15 minutes (<= 960s, not 1800s) (#2)
+    from datetime import datetime
+
+    created_dt = datetime.strptime(prop["created_at"], "%Y-%m-%d %H:%M:%S")
+    expires_dt = datetime.strptime(prop["expires_at"], "%Y-%m-%d %H:%M:%S")
+    ttl_delta = (expires_dt - created_dt).total_seconds()
+    assert 840 <= ttl_delta <= 960, f"expected ~900s TTL, got {ttl_delta}s"
+
+    # 1c. Ended/mismatched session_version proposal cannot be applied -> 409 (#7)
+    stale_sess = asyncio.run(
+        storage.create_support_chat_proposal(
+            username="admin",
+            session_version="ended-session-version",
+            assistant_message_id=10,
+            setting_key="jenkins_timeout",
+            action="set",
+            current_value="30",
+            current_value_hash=support_chat.snapshot_value_hash("30"),
+            current_source="default",
+            proposed_value="55",
+        )
+    )
+    stale_apply = client.post(
+        f"/api/admin/support-chat/proposals/{stale_sess['id']}/apply",
+        headers=_admin_headers(),
+    )
+    assert stale_apply.status_code == 409
+    assert "ended or replaced" in stale_apply.json()["detail"].lower()
 
     # 2. Cross-admin apply/cancel -> 404 (IDOR protection)
     _, other_key = asyncio.run(storage.create_admin_user("admin_other"))
@@ -758,11 +812,12 @@ def test_proposal_apply_reset_drift_cancel_cross_admin_and_csrf(
     injected = asyncio.run(
         storage.create_support_chat_proposal(
             username="admin",
-            session_version="ver-a",
+            session_version=current_ver,
             assistant_message_id=10,
             setting_key="session_ttl_hours",
             action="set",
             current_value="24",
+            current_value_hash=support_chat.snapshot_value_hash("24"),
             current_source="default",
             proposed_value="999",
         )
@@ -772,6 +827,65 @@ def test_proposal_apply_reset_drift_cancel_cross_admin_and_csrf(
         headers=_admin_headers(),
     )
     assert blocked_apply.status_code == 403
+
+    # 9. Credentialed URL proposals refused (400 on proposed userinfo, 403 on live userinfo) (#16)
+    cred_prop = client.post(
+        "/api/internal/support-chat/proposals/set",
+        headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
+        json={
+            "key": "jenkins_url",
+            "value": "https://user:pass@jenkins.example.com",  # pragma: allowlist secret
+            "reason": "test",
+        },
+    )
+    assert cred_prop.status_code == 400
+
+    # Preserves query strings on non-credentialed URLs & detects raw query drift (#16)
+    url_prop = client.post(
+        "/api/internal/support-chat/proposals/set",
+        headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
+        json={
+            "key": "jenkins_url",
+            "value": "https://jenkins.example.com/view?tab=all",
+            "reason": "Keep query string",
+        },
+    )
+    assert url_prop.status_code == 200, url_prop.text
+    assert (
+        url_prop.json()["proposal"]["proposed_value"]
+        == "https://jenkins.example.com/view?tab=all"
+    )
+    url_applied = client.post(
+        f"/api/admin/support-chat/proposals/{url_prop.json()['proposal']['id']}/apply",
+        headers=_admin_headers(),
+    )
+    assert url_applied.status_code == 200
+    clear_settings_cache()
+    assert get_settings().jenkins_url == "https://jenkins.example.com/view?tab=all"
+
+    # Raw-value drift when only URL query changes between proposal and apply -> 409 (#16)
+    url_prop2 = client.post(
+        "/api/internal/support-chat/proposals/set",
+        headers={support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok},
+        json={
+            "key": "jenkins_url",
+            "value": "https://jenkins.example.com/view?tab=v2",
+            "reason": "Update query",
+        },
+    )
+    assert url_prop2.status_code == 200
+    client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={
+            "settings": {"jenkins_url": "https://jenkins.example.com/view?tab=other"}
+        },
+    )
+    url_drift = client.post(
+        f"/api/admin/support-chat/proposals/{url_prop2.json()['proposal']['id']}/apply",
+        headers=_admin_headers(),
+    )
+    assert url_drift.status_code == 409
 
     # Verify audit trail recorded proposal create/apply/cancel actions
     audit_page = asyncio.run(storage.list_audit_events(limit=50))
@@ -794,7 +908,10 @@ def test_support_chat_init_send_history_abort_and_clear(
     )
     _mock_server_catalog(monkeypatch, provider="anthropic", model="claude-sonnet-4")
 
+    init_tools_seen: list[list[dict]] = []
+
     async def fake_init_session(**kwargs):
+        init_tools_seen.append(kwargs.get("custom_tools") or [])
         await storage.save_ai_session_source(
             "sup-sid-1", "admin", kwargs["ai_provider"], "server"
         )
@@ -803,17 +920,21 @@ def test_support_chat_init_send_history_abort_and_clear(
     monkeypatch.setattr(support_chat, "init_support_chat_session", fake_init_session)
 
     seen_tokens: list[str] = []
+    seen_session_ids: list[str | None] = []
 
     async def fake_support_chat_with_ai(**kwargs):
         tools = kwargs.get("custom_tools") or []
         assert tools, "expected custom tools on Support Chat turn"
         tok = tools[0]["http"]["headers"][support_chat.SUPPORT_TOOL_TOKEN_HEADER]
         seen_tokens.append(tok)
+        seen_session_ids.append(kwargs.get("session_id"))
         assert support_chat.resolve_support_tool_token(tok) is not None
-        await storage.save_ai_session_source(
-            "sup-sid-2", "admin", kwargs["ai_provider"], "server"
+        # Resumes the existing sidecar session so streaming & abort target it (#4, #21, #24)
+        return (
+            True,
+            "Support reply from docs/guide.md",
+            kwargs.get("session_id") or "sup-sid-1",
         )
-        return True, "Support reply from docs/guide.md", "sup-sid-2"
 
     monkeypatch.setattr(support_chat, "support_chat_with_ai", fake_support_chat_with_ai)
 
@@ -822,6 +943,14 @@ def test_support_chat_init_send_history_abort_and_clear(
     assert init_resp.json()["ready"] is True
     assert init_resp.json()["session_id"] == "sup-sid-1"
     assert init_resp.json()["active_session_version"]
+    assert init_tools_seen and init_tools_seen[0], (
+        "init must register Support Chat custom tools"
+    )
+    # Between init and send, the session token MUST be disarmed (cannot call internal tools)
+    init_tok = init_tools_seen[0][0]["http"]["headers"][
+        support_chat.SUPPORT_TOOL_TOKEN_HEADER
+    ]
+    assert support_chat.resolve_support_tool_token(init_tok) is None
 
     send_resp = client.post(
         "/api/admin/support-chat",
@@ -830,9 +959,12 @@ def test_support_chat_init_send_history_abort_and_clear(
     )
     assert send_resp.status_code == 202
 
-    # Ephemeral turn token MUST be revoked after turn finishes
+    # Turn resumed sup-sid-1 (streaming & session_version preserved) and disarmed token after turn
+    assert seen_session_ids == ["sup-sid-1"]
     assert len(seen_tokens) == 1
+    assert seen_tokens[0] == init_tok
     assert support_chat.resolve_support_tool_token(seen_tokens[0]) is None
+    assert support_chat.has_support_session_token("sup-sid-1") is True
 
     # History returns messages, proposals, active_session_version, processing, config
     hist = client.get("/api/admin/support-chat", headers=_admin_headers())
@@ -885,7 +1017,8 @@ def test_support_chat_system_prompt_rules() -> None:
         allow_writes=False, has_docs_site=False
     )
     assert "docs/nav.json" in fallback_prompt
-    assert "/guide/<slug>.html" in fallback_prompt
+    assert "docs/<slug>.md" in fallback_prompt
+    assert "instead of inventing `/guide/<slug>.html`" in fallback_prompt
 
     rw_prompt = support_chat.build_support_system_prompt(
         allow_writes=True, has_docs_site=True
@@ -893,6 +1026,96 @@ def test_support_chat_system_prompt_rules() -> None:
     assert "propose_setting_change" in rw_prompt
     assert "propose_setting_reset" in rw_prompt
     assert "Apply/Cancel" in rw_prompt
+
+
+def test_qodo_regression_guards_repo_root_query_params_crash_recovery_and_jira_probe(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #11: resolve_repo_root() with default repo_root=None finds the real repo checkout
+    detected_root = support_chat.resolve_repo_root()
+    assert (detected_root / "docs").is_dir()
+    assert (detected_root / "src" / "rootcoz").is_dir()
+
+    # #3 & #1: Every GET custom tool uses an explicit dict for query_params (never bool True)
+    tools = support_chat.build_support_custom_tools(
+        server_url="http://127.0.0.1:8000", support_token="tok", allow_writes=True
+    )
+    by_name = {t["name"]: t for t in tools}
+    for name in (
+        "list_repo_files",
+        "search_repo",
+        "read_repo_file",
+        "list_server_settings",
+        "list_ai_models",
+    ):
+        qp = by_name[name]["http"].get("query_params")
+        assert isinstance(qp, dict), (
+            f"{name} must declare dict query_params, got {qp!r}"
+        )
+    assert "search" in by_name["list_server_settings"]["parameters"]["properties"]
+    assert (
+        by_name["list_server_settings"]["http"]["query_params"]["search"] == "{search}"
+    )
+
+    # #3: Empty/unsubstituted template optional params do NOT 422 on internal repo endpoints
+    _enable_support_chat(client, allow_writes=True)
+    tok = support_chat.mint_support_tool_token(
+        username="admin", session_version="v1", assistant_msg_id=1, allow_writes=True
+    )
+    headers = {support_chat.SUPPORT_TOOL_TOKEN_HEADER: tok}
+    r_empty = client.get(
+        "/api/internal/support-chat/repo/list",
+        headers=headers,
+        params={"prefix": "{prefix}", "limit": "{limit}"},
+    )
+    assert r_empty.status_code == 200
+    assert r_empty.json()["files"]
+
+    # #15: Support Chat Jira test probe passes record_verified=False (read-only)
+    import rootcoz.main as main_mod
+
+    jira_calls: list[dict] = []
+
+    async def fake_jira_test(settings, *, admin=False, record_verified=True):
+        jira_calls.append({"admin": admin, "record_verified": record_verified})
+        return {"ok": True, "message": "Jira connection successful"}
+
+    monkeypatch.setattr(main_mod, "_test_jira_connection", fake_jira_test)
+    r_jira = client.post("/api/internal/support-chat/test/jira", headers=headers)
+    assert r_jira.status_code == 200
+    assert jira_calls == [{"admin": True, "record_verified": False}]
+
+    # #22: Crashed 'applying' proposal past stale threshold auto-recovers to 'pending'
+    stuck = asyncio.run(
+        storage.create_support_chat_proposal(
+            username="admin",
+            session_version="v1",
+            assistant_message_id=1,
+            setting_key="jenkins_timeout",
+            action="set",
+            current_value="30",
+            current_value_hash=support_chat.snapshot_value_hash("30"),
+            current_source="default",
+            proposed_value="45",
+        )
+    )
+    claimed = asyncio.run(
+        storage.claim_support_chat_proposal_for_apply(stuck["id"], "admin")
+    )
+    assert claimed is not None and claimed["status"] == "applying"
+
+    async def _backdate_applying(pid: str) -> None:
+        async with storage._connect_db() as db:
+            await db.execute(
+                "UPDATE support_chat_proposals "
+                "SET applying_at = datetime('now', '-120 seconds') WHERE id = ?",
+                (pid,),
+            )
+            await db.commit()
+
+    asyncio.run(_backdate_applying(stuck["id"]))
+    recovered = asyncio.run(storage.get_support_chat_proposal(stuck["id"], "admin"))
+    assert recovered is not None and recovered["status"] == "pending"
 
 
 def test_docs_site_llms_artifacts_env_resolution_fallback_and_path_jail(
@@ -908,6 +1131,9 @@ def test_docs_site_llms_artifacts_env_resolution_fallback_and_path_jail(
     (secret_dir / "secret.txt").write_text("TOP_SECRET\n", encoding="utf-8")
 
     # 1. Without docs-site or ROOTCOZ_DOCS_SITE_DIR -> falls back cleanly to docs/*.md
+    assert support_chat._DEFAULT_CONTAINER_DOCS_SITE_DIR == Path(
+        "/usr/share/rootcoz/docs-site"
+    )
     monkeypatch.delenv(support_chat.DOCS_SITE_ENV_VAR, raising=False)
     assert support_chat.has_generated_docs_site(repo_root=repo) is False
     listed_no_site = support_chat.list_repo_files("", repo_root=repo)

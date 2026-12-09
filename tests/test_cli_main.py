@@ -11902,3 +11902,34 @@ class TestAdminSupportChatCLI:
         res = runner.invoke(app, ["admin", "support-chat", "send", "hello", "--json"])
         assert res.exit_code == 0, res.output
         assert json.loads(res.output)["assistant_message_id"] == 11
+
+    def test_support_chat_send_matches_exact_assistant_message_id(self, mock_client):
+        mock_client.send_support_chat_message.return_value = {
+            "user_message": {"id": 10},
+            "assistant_message_id": 11,
+        }
+        # Newer concurrent turn (id 13) also exists in history — CLI must show id 11 (#12)
+        mock_client.get_support_chat_history.return_value = {
+            "messages": [
+                {"id": 10, "role": "user", "content": "q1", "status": "completed"},
+                {
+                    "id": 11,
+                    "role": "assistant",
+                    "content": "Exact reply for turn 1",
+                    "status": "completed",
+                },
+                {"id": 12, "role": "user", "content": "q2", "status": "completed"},
+                {
+                    "id": 13,
+                    "role": "assistant",
+                    "content": "Other turn reply",
+                    "status": "completed",
+                },
+            ],
+            "total": 4,
+            "proposals": [],
+        }
+        res = runner.invoke(app, ["admin", "support-chat", "send", "q1"])
+        assert res.exit_code == 0, res.output
+        assert "Exact reply for turn 1" in res.output
+        assert "Other turn reply" not in res.output

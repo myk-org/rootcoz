@@ -6543,11 +6543,24 @@ def _init_terminal(history: dict[str, Any]) -> dict[str, Any] | None:
 
 def _reply_terminal(
     user_msg_id: int | None,
+    *,
+    assistant_msg_id: int | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
-    """The assistant row after ``user_msg_id`` that stopped being pending."""
+    """The assistant row for this turn that stopped being pending."""
 
     def predicate(history: dict[str, Any]) -> dict[str, Any] | None:
-        for message in reversed(history.get("messages", [])):
+        messages = history.get("messages", [])
+        if assistant_msg_id is not None:
+            for message in reversed(messages):
+                if (
+                    message.get("role") == "assistant"
+                    and message.get("id") == assistant_msg_id
+                ):
+                    if message.get("status") in ("completed", "failed"):
+                        return message
+                    return None
+            return None
+        for message in reversed(messages):
             if (
                 message.get("role") == "assistant"
                 and user_msg_id
@@ -6990,13 +7003,14 @@ def admin_support_chat_send(
     )
     if not _state.get("json", False):
         user_msg_id = data.get("user_message", {}).get("id")
+        assistant_msg_id = data.get("assistant_message_id")
         typer.echo("Message queued. Waiting for AI response...")
         reply = _await_chat(
             lambda: _last_page(
                 lambda offset: client.get_support_chat_history(offset=offset),
                 client.get_support_chat_history(),
             ),
-            _reply_terminal(user_msg_id),
+            _reply_terminal(user_msg_id, assistant_msg_id=assistant_msg_id),
             budget=120,
             timeout_message=(
                 "\nTimed out waiting for response. "

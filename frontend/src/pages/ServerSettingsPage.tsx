@@ -797,10 +797,21 @@ export function ServerSettingsPage() {
     ? savedSupportChatProvider
     : ''
   const {
-    models: supportChatModels,
+    models: rawSupportChatModels,
     refresh: refreshSupportChatModels,
     refreshing: refreshingSupportChatModels,
   } = useProviderModels(supportChatModelListingProvider)
+  // Support Chat uses server credentials exclusively — never offer user-key-only
+  // or session-unsupported models that Support Chat would reject at init/send.
+  const supportChatModels = useMemo(
+    () =>
+      rawSupportChatModels.filter(
+        m =>
+          (!m.credential_sources || m.credential_sources.includes('server')) &&
+          m.session_supported !== false,
+      ),
+    [rawSupportChatModels],
+  )
 
   // Additional repos & tag facets structured editors — same draft contract as peers.
   const [reposDraft, setReposDraft] = useState<RepoWithId[] | null>(null)
@@ -1757,6 +1768,8 @@ export function ServerSettingsPage() {
                 value={supportChatModelValue}
                 onChange={setSupportChatModelValue}
                 options={supportChatModels}
+                forceServer
+                disableUnsessionable
                 placeholder="Select model..."
                 className="min-w-0 flex-1 max-w-3xl"
               />

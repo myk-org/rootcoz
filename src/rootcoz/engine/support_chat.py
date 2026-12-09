@@ -8,8 +8,8 @@ Provides:
   symlink/dotfile/traversal defense.
 - Version-exact generated ``/guide/`` docs access (``docs-site/llms.txt``,
   ``docs-site/llms-full.txt``, ``docs-site/search-index.json`` from
-  ``ROOTCOZ_DOCS_SITE_DIR`` or ``/app/docs-site``, falling back to ``docs/*.md``
-  outside a container).
+  ``ROOTCOZ_DOCS_SITE_DIR`` or ``/usr/share/rootcoz/docs-site``, falling back
+  to ``docs/*.md`` outside a container).
 - Sanitized server settings serialization (sensitive keys expose only
   ``sensitive: true`` + ``is_set: bool``, never values or masked dots).
 - Custom HTTP tool declarations, system prompt builder, and AI invocation with
@@ -19,6 +19,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import os
 import secrets
@@ -31,13 +32,13 @@ from typing import Any
 
 from rootcoz import get_child_logger, settings_registry, storage
 from rootcoz.engine import chat as chat_engine
-from rootcoz.url_utils import strip_url_userinfo
+from rootcoz.url_utils import strip_url_userinfo, strip_url_userinfo_in_text
 
 logger = get_child_logger(__name__)
 
 SUPPORT_TOOL_TOKEN_HEADER = "X-Rootcoz-Support-Token"
 DOCS_SITE_ENV_VAR = "ROOTCOZ_DOCS_SITE_DIR"
-_DEFAULT_CONTAINER_DOCS_SITE_DIR = Path("/app/docs-site")
+_DEFAULT_CONTAINER_DOCS_SITE_DIR = Path("/usr/share/rootcoz/docs-site")
 _DOCS_SITE_ROOT_KEY = "docs-site"
 _DOCS_SITE_ALLOWED_FILES = frozenset({"llms.txt", "llms-full.txt", "search-index.json"})
 
@@ -62,13 +63,14 @@ _MAX_MATCH_LINE_CHARS = 300
 
 
 # ---------------------------------------------------------------------------
-# Ephemeral per-turn tool token registry (never is_ai_session=True)
+# Session-bound tool token registry with per-turn active lease
+# (never uses AI-analysis sessions, never logs tokens, never works outside turns)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class SupportToolTurnContext:
-    """Server-side authorization context bound to one Support Chat turn token."""
+    """Server-side authorization context bound to one active Support Chat turn."""
 
     username: str
     session_version: str
@@ -76,8 +78,176 @@ class SupportToolTurnContext:
     allow_writes: bool
 
 
+@dataclass(slots=True)
+class _SupportSessionTokenRecord:
+    """In-memory session-scoped Support Chat tool token with per-turn lease."""
+
+    token: str
+    username: str
+    allow_writes: bool
+    session_id: str | None = None
+    active_turn: SupportToolTurnContext | None = None
+
+
 _SUPPORT_TOOL_TURNS: dict[str, SupportToolTurnContext] = {}
+_SUPPORT_SESSION_TOKENS: dict[str, _SupportSessionTokenRecord] = {}
+_SUPPORT_PENDING_SESSION_TOKENS: dict[str, _SupportSessionTokenRecord] = {}
 _SUPPORT_TOOL_LOCK = threading.Lock()
+
+
+def snapshot_value_hash(raw_value: Any) -> str:
+    """Return a SHA-256 hex digest of an unscrubbed setting value for drift checks."""
+    text = "" if raw_value is None else str(raw_value)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def has_embedded_url_userinfo(raw_value: Any) -> bool:
+    """Return True when *raw_value* contains embedded URL userinfo credentials."""
+    if raw_value is None:
+        return False
+    text = str(raw_value)
+    if "://" not in text:
+        return False
+    return strip_url_userinfo_in_text(text) != text or strip_url_userinfo(text) != text
+
+
+def mint_support_session_token(*, username: str, allow_writes: bool) -> str:
+    """Mint an unarmed session-scoped tool token prior to sidecar session creation."""
+    norm_user = username.strip().lower()
+    token = secrets.token_urlsafe(32)
+    rec = _SupportSessionTokenRecord(
+        token=token,
+        username=norm_user,
+        allow_writes=bool(allow_writes),
+    )
+    with _SUPPORT_TOOL_LOCK:
+        _SUPPORT_PENDING_SESSION_TOKENS[token] = rec
+    logger.debug(
+        "Support chat: minted session tool token for user=%s allow_writes=%s",
+        norm_user,
+        allow_writes,
+    )
+    return token
+
+
+def bind_support_session_token(token: str, session_id: str) -> None:
+    """Bind a freshly minted session tool token to its persisted sidecar *session_id*."""
+    with _SUPPORT_TOOL_LOCK:
+        rec = _SUPPORT_PENDING_SESSION_TOKENS.pop(token, None)
+        if rec is None:
+            return
+        rec.session_id = session_id
+        _SUPPORT_SESSION_TOKENS[session_id] = rec
+
+
+def discard_support_session_token(token: str | None) -> None:
+    """Discard an unbound pending session token if sidecar session creation failed."""
+    if not token:
+        return
+    with _SUPPORT_TOOL_LOCK:
+        _SUPPORT_PENDING_SESSION_TOKENS.pop(token, None)
+
+
+def has_support_session_token(session_id: str | None) -> bool:
+    """Return True when *session_id* has an active in-memory Support Chat tool token."""
+    if not session_id:
+        return False
+    with _SUPPORT_TOOL_LOCK:
+        return session_id in _SUPPORT_SESSION_TOKENS
+
+
+def get_support_session_token(session_id: str | None) -> str | None:
+    """Return the bound tool token for *session_id*, or None if missing."""
+    if not session_id:
+        return None
+    with _SUPPORT_TOOL_LOCK:
+        rec = _SUPPORT_SESSION_TOKENS.get(session_id)
+        return rec.token if rec is not None else None
+
+
+def rebind_support_session_token(
+    old_session_id: str | None, new_session_id: str
+) -> None:
+    """Move a bound session token record from *old_session_id* to *new_session_id*."""
+    if not old_session_id or not new_session_id or old_session_id == new_session_id:
+        return
+    with _SUPPORT_TOOL_LOCK:
+        rec = _SUPPORT_SESSION_TOKENS.pop(old_session_id, None)
+        if rec is None:
+            return
+        rec.session_id = new_session_id
+        _SUPPORT_SESSION_TOKENS[new_session_id] = rec
+
+
+def arm_support_tool_turn(
+    session_id: str,
+    *,
+    username: str,
+    session_version: str,
+    assistant_msg_id: int | None,
+    allow_writes: bool,
+) -> bool:
+    """Activate the per-turn tool lease for *session_id*. Returns False if unbound."""
+    norm_user = username.strip().lower()
+    ctx = SupportToolTurnContext(
+        username=norm_user,
+        session_version=session_version,
+        assistant_msg_id=assistant_msg_id,
+        allow_writes=bool(allow_writes),
+    )
+    with _SUPPORT_TOOL_LOCK:
+        rec = _SUPPORT_SESSION_TOKENS.get(session_id)
+        if rec is None or rec.username != norm_user:
+            return False
+        rec.allow_writes = bool(allow_writes)
+        rec.active_turn = ctx
+    logger.debug(
+        "Support chat: armed turn lease for user=%s msg=%s allow_writes=%s",
+        norm_user,
+        assistant_msg_id,
+        allow_writes,
+    )
+    return True
+
+
+def disarm_support_tool_turn(session_id: str | None) -> bool:
+    """Deactivate the per-turn tool lease for *session_id* while keeping session binding."""
+    if not session_id:
+        return False
+    with _SUPPORT_TOOL_LOCK:
+        rec = _SUPPORT_SESSION_TOKENS.get(session_id)
+        if rec is None or rec.active_turn is None:
+            return False
+        rec.active_turn = None
+    return True
+
+
+def disarm_support_tool_turns_for_user(username: str) -> int:
+    """Immediately disarm all active Support Chat turn leases for *username* (e.g. abort)."""
+    norm_user = username.strip().lower()
+    if not norm_user:
+        return 0
+    disarmed = 0
+    with _SUPPORT_TOOL_LOCK:
+        for rec in _SUPPORT_SESSION_TOKENS.values():
+            if rec.username == norm_user and rec.active_turn is not None:
+                rec.active_turn = None
+                disarmed += 1
+        to_delete = [
+            tok for tok, ctx in _SUPPORT_TOOL_TURNS.items() if ctx.username == norm_user
+        ]
+        for tok in to_delete:
+            _SUPPORT_TOOL_TURNS.pop(tok, None)
+            disarmed += 1
+    return disarmed
+
+
+def revoke_support_session_token(session_id: str | None) -> bool:
+    """Remove the bound token and any active lease for one superseded *session_id*."""
+    if not session_id:
+        return False
+    with _SUPPORT_TOOL_LOCK:
+        return _SUPPORT_SESSION_TOKENS.pop(session_id, None) is not None
 
 
 def mint_support_tool_token(
@@ -87,7 +257,7 @@ def mint_support_tool_token(
     assistant_msg_id: int | None,
     allow_writes: bool,
 ) -> str:
-    """Mint a random per-turn token bound to one Support Chat turn."""
+    """Mint a standalone active per-turn token bound to one Support Chat turn."""
     norm_user = username.strip().lower()
     token = secrets.token_urlsafe(32)
     ctx = SupportToolTurnContext(
@@ -108,7 +278,7 @@ def mint_support_tool_token(
 
 
 def resolve_support_tool_token(token: str | None) -> SupportToolTurnContext | None:
-    """Resolve an active Support Chat turn token, or None if invalid/revoked."""
+    """Resolve an armed Support Chat turn token, or None if invalid/disarmed/revoked."""
     if not token or not isinstance(token, str):
         return None
     candidate = token.strip()
@@ -118,38 +288,75 @@ def resolve_support_tool_token(token: str | None) -> SupportToolTurnContext | No
         for stored_token, ctx in _SUPPORT_TOOL_TURNS.items():
             if hmac.compare_digest(stored_token, candidate):
                 return ctx
+        for rec in _SUPPORT_SESSION_TOKENS.values():
+            if hmac.compare_digest(rec.token, candidate):
+                return rec.active_turn
     return None
 
 
 def revoke_support_tool_token(token: str | None) -> bool:
-    """Revoke one active Support Chat turn token."""
+    """Revoke one active Support Chat turn or session token."""
     if not token:
         return False
+    removed = False
     with _SUPPORT_TOOL_LOCK:
-        removed = _SUPPORT_TOOL_TURNS.pop(token, None) is not None
+        if _SUPPORT_TOOL_TURNS.pop(token, None) is not None:
+            removed = True
+        if _SUPPORT_PENDING_SESSION_TOKENS.pop(token, None) is not None:
+            removed = True
+        for sid, rec in list(_SUPPORT_SESSION_TOKENS.items()):
+            if hmac.compare_digest(rec.token, token):
+                _SUPPORT_SESSION_TOKENS.pop(sid, None)
+                removed = True
     if removed:
         logger.debug("Support chat: revoked tool token")
     return removed
 
 
 def revoke_support_tool_tokens_for_user(username: str) -> int:
-    """Revoke every active Support Chat turn token belonging to *username*."""
+    """Revoke every Support Chat session/turn token belonging to *username*."""
     norm_user = username.strip().lower()
     if not norm_user:
         return 0
+    removed = 0
     with _SUPPORT_TOOL_LOCK:
         to_delete = [
             tok for tok, ctx in _SUPPORT_TOOL_TURNS.items() if ctx.username == norm_user
         ]
         for tok in to_delete:
             _SUPPORT_TOOL_TURNS.pop(tok, None)
-    if to_delete:
+            removed += 1
+        pending_del = [
+            tok
+            for tok, rec in _SUPPORT_PENDING_SESSION_TOKENS.items()
+            if rec.username == norm_user
+        ]
+        for tok in pending_del:
+            _SUPPORT_PENDING_SESSION_TOKENS.pop(tok, None)
+            removed += 1
+        session_del = [
+            sid
+            for sid, rec in _SUPPORT_SESSION_TOKENS.items()
+            if rec.username == norm_user
+        ]
+        for sid in session_del:
+            _SUPPORT_SESSION_TOKENS.pop(sid, None)
+            removed += 1
+    if removed:
         logger.info(
-            "Support chat: revoked %d active tool token(s) for user=%s",
-            len(to_delete),
+            "Support chat: revoked %d tool token(s) for user=%s",
+            removed,
             norm_user,
         )
-    return len(to_delete)
+    return removed
+
+
+def clear_all_support_tool_tokens() -> None:
+    """Clear all in-memory Support Chat tokens (test isolation helper)."""
+    with _SUPPORT_TOOL_LOCK:
+        _SUPPORT_TOOL_TURNS.clear()
+        _SUPPORT_SESSION_TOKENS.clear()
+        _SUPPORT_PENDING_SESSION_TOKENS.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +391,7 @@ def resolve_repo_root(repo_root: Path | None = None) -> Path:
     """Resolve the repository root holding ``docs/``, ``src/rootcoz/``, ``frontend/src/``."""
     if repo_root is not None:
         return repo_root.resolve()
-    local_root = Path(__file__).resolve().parents[2]
+    local_root = Path(__file__).resolve().parents[3]
     if (local_root / "docs").is_dir() or (local_root / "src" / "rootcoz").is_dir():
         return local_root
     container_root = Path("/app")
@@ -206,7 +413,7 @@ def resolve_docs_site_dir(
     1. Explicit *docs_site_dir* argument.
     2. ``ROOTCOZ_DOCS_SITE_DIR`` environment variable.
     3. ``<repo_root>/docs-site`` when *repo_root* is provided (or resolved repo root).
-    4. ``/app/docs-site`` in container deployments (only when *repo_root* is omitted).
+    4. ``/usr/share/rootcoz/docs-site`` in container deployments (only when *repo_root* is omitted).
 
     Returns ``None`` when no generated docs directory is present so callers
     gracefully fall back to ``docs/*.md``.
@@ -674,12 +881,10 @@ def sanitize_settings_for_support_chat(
                     "key": key,
                     "label": row.get("label", ""),
                     "category": row.get("category", ""),
-                    "section_label": row.get("section_label", ""),
                     "sensitive": True,
                     "is_set": bool(row.get("is_set", False)),
                     "source": row.get("source", "default"),
                     "restart_required": bool(row.get("restart_required", False)),
-                    "description": row.get("description", ""),
                 }
             )
             continue
@@ -758,7 +963,7 @@ def build_support_custom_tools(
                 "method": "GET",
                 "url": f"{base}/api/internal/support-chat/repo/list",
                 "headers": headers,
-                "query_params": True,
+                "query_params": {"prefix": "{prefix}", "limit": "{limit}"},
             },
         },
         {
@@ -793,7 +998,11 @@ def build_support_custom_tools(
                 "method": "GET",
                 "url": f"{base}/api/internal/support-chat/repo/search",
                 "headers": headers,
-                "query_params": True,
+                "query_params": {
+                    "query": "{query}",
+                    "path": "{path}",
+                    "max_results": "{max_results}",
+                },
             },
         },
         {
@@ -828,7 +1037,11 @@ def build_support_custom_tools(
                 "method": "GET",
                 "url": f"{base}/api/internal/support-chat/repo/read",
                 "headers": headers,
-                "query_params": True,
+                "query_params": {
+                    "path": "{path}",
+                    "offset": "{offset}",
+                    "limit": "{limit}",
+                },
             },
         },
         {
@@ -848,13 +1061,24 @@ def build_support_custom_tools(
                         "type": "string",
                         "description": "Optional exact setting key filter.",
                     },
+                    "search": {
+                        "type": "string",
+                        "description": (
+                            "Optional free-text search across setting key, label, "
+                            "env var, category, section, and description."
+                        ),
+                    },
                 },
             },
             "http": {
                 "method": "GET",
                 "url": f"{base}/api/internal/support-chat/settings",
                 "headers": headers,
-                "query_params": True,
+                "query_params": {
+                    "category": "{category}",
+                    "key": "{key}",
+                    "search": "{search}",
+                },
             },
         },
         {
@@ -888,7 +1112,7 @@ def build_support_custom_tools(
                 "method": "GET",
                 "url": f"{base}/api/internal/support-chat/models",
                 "headers": headers,
-                "query_params": True,
+                "query_params": {"provider": "{provider}"},
             },
         },
         {
@@ -1021,16 +1245,15 @@ def build_support_system_prompt(
         "reading `docs-site/llms.txt` for the compact page index, then search or read "
         "`docs-site/llms-full.txt`, `docs-site/search-index.json`, or `docs/<slug>.md` "
         "for details.\n"
-        "- Always link administrators to the built-in version-exact guide at "
+        "- Link administrators to the built-in version-exact guide at "
         "`/guide/<slug>.html` (for example `/guide/configuration-reference.html`), "
         "NEVER to external GitHub Pages URLs (`https://myk-org.github.io/rootcoz/...`)."
         if docs_site_available
-        else "## Version-Exact Documentation & Guide Links\n"
-        "- When `docs-site/llms.txt` is present, read it first for the compact page "
-        "index; otherwise inspect `docs/nav.json` and `docs/<slug>.md`.\n"
-        "- Always link administrators to the built-in version-exact guide at "
-        "`/guide/<slug>.html` (for example `/guide/configuration-reference.html`), "
-        "NEVER to external GitHub Pages URLs (`https://myk-org.github.io/rootcoz/...`)."
+        else "## Version-Exact Documentation\n"
+        "- Read `docs/nav.json` and `docs/<slug>.md` for documentation matching this "
+        "running version (no built `/guide/` site is mounted in this runtime).\n"
+        "- Cite the exact documentation file path `docs/<slug>.md` instead of "
+        "inventing `/guide/<slug>.html` links that are not served here."
     )
     mode_section = (
         "## Write Mode: ENABLED (Propose + Confirm)\n"

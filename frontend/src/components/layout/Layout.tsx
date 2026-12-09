@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
@@ -31,8 +31,13 @@ export function Layout() {
     }
   }
 
+  const loadSupportConfigRef = useRef<() => void>(() => {})
+
   useEffect(() => {
-    if (!isAdmin) return
+    if (!isAdmin) {
+      loadSupportConfigRef.current = () => {}
+      return
+    }
     let cancelled = false
     const loadConfig = () => {
       api
@@ -53,13 +58,26 @@ export function Layout() {
           setSupportOpen(false)
         })
     }
+    loadSupportConfigRef.current = loadConfig
     loadConfig()
     const unsubscribe = onSettingsChanged(loadConfig)
     return () => {
       cancelled = true
+      loadSupportConfigRef.current = () => {}
       unsubscribe()
     }
   }, [isAdmin])
+
+  const handleSettingsSseChange = useCallback(() => {
+    loadSupportConfigRef.current()
+  }, [])
+  const settingsSseEvents = useMemo(
+    () => ({ 'settings-changed': handleSettingsSseChange }),
+    [handleSettingsSseChange],
+  )
+  useSSE(isAdmin ? 'settings' : null, settingsSseEvents, {
+    onReconnect: handleSettingsSseChange,
+  })
 
   const supportEnabled = isAdmin && Boolean(supportConfig?.enabled)
 
