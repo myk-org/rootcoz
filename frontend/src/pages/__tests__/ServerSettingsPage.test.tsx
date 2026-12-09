@@ -184,9 +184,9 @@ const baseSettings = (): TestSetting[] => [
   mk('ai_provider', 'Analysis', 'gemini'),
   mk('ai_model', 'Analysis', 'gemini-2.5-pro'),
   mk('active_server_providers', 'Analysis', '', { options: ['gemini', 'openai', 'vertex-claude'] }),
-  mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', { section: 'jenkins', section_label: 'Jenkins' }),
-  mk('jenkins_user', 'CI Sources', 'bot', { section: 'jenkins', section_label: 'Jenkins' }),
-  mk('jenkins_password', 'CI Sources', 'secret', { sensitive: true, section: 'jenkins', section_label: 'Jenkins' }),
+  mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', { section: 'jenkins', section_label: 'Jenkins', section_collapsible: true }),
+  mk('jenkins_user', 'CI Sources', 'bot', { section: 'jenkins', section_label: 'Jenkins', section_collapsible: true }),
+  mk('jenkins_password', 'CI Sources', 'secret', { sensitive: true, section: 'jenkins', section_label: 'Jenkins', section_collapsible: true }),
   // Jira — jira_auth_mode (managed by the auth method selector), the five
   // shared settings, and each method's own credential/URL/SSL fields.
   mk('jira_auth_mode', 'Jira', ''),
@@ -211,7 +211,7 @@ const baseSettings = (): TestSetting[] => [
   mk('reportportal_url', 'Report Portal', 'https://rp.example.com'),
   mk('datadog_api_key', 'Datadog', '', { sensitive: true }),
   mk('enable_datadog', 'Datadog', 'false', { type: 'boolean' }),
-  mk('prow_url', 'CI Sources', 'https://prow.example.com', { section: 'prow', section_label: 'Prow' }),
+  mk('prow_url', 'CI Sources', 'https://prow.example.com', { section: 'prow', section_label: 'Prow', section_collapsible: true }),
   mk('admin_key', 'Auth & Security', 'key', { sensitive: true }),
   mk('vapid_public_key', 'Notifications', 'vk'),
 ].map(s => JIRA_MODES[s.key]
@@ -249,6 +249,13 @@ const row = (key: string) => document.querySelector(`[data-setting-key="${key}"]
 const section = (id: string) => document.querySelector(`[data-setting-section="${id}"]`) as HTMLElement | null
 const shown = (key: string) => row(key) !== null
 const waitForRow = (key: string) => waitFor(() => expect(shown(key)).toBe(true))
+const waitForSection = (id: string) => waitFor(() => expect(section(id)).not.toBeNull())
+async function expandSection(id: string, label: string) {
+  await waitForSection(id)
+  const btn = within(section(id)!).getByRole('button', { name: new RegExp(`^${label}\\b`, 'i') })
+  if (btn.getAttribute('aria-expanded') !== 'true') fireEvent.click(btn)
+  return btn
+}
 
 // jsdom has no layout, so scrolling a row into view is a no-op that must still
 // be callable — and observable, to prove the link actually lands on the row.
@@ -478,7 +485,7 @@ describe('ServerSettingsPage tabs and search', () => {
 
     // Clicking another tab before HIGHLIGHT_MS expires must NOT yank the admin back
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('prow_url')
+    await waitForSection('prow')
     expect(shown('admin_key')).toBe(false)
   })
 
@@ -488,7 +495,7 @@ describe('ServerSettingsPage tabs and search', () => {
       () => new Promise((r) => { resolveTest = r }),
     )
     const { router } = renderRouted('/admin/settings?tab=CI+Sources')
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
 
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
 
@@ -500,7 +507,7 @@ describe('ServerSettingsPage tabs and search', () => {
     await act(async () => {
       await router.navigate(-1)
     })
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
 
     // Button must be immediately re-enabled so the returning admin can retry
     expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
@@ -1068,7 +1075,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jira)' }))
     expect(testIntegration).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
 
     // Backend persists jira_verified_method and the in-flight probe resolves ok
     jira.setVerified('basic')
@@ -1100,7 +1107,7 @@ describe('ServerSettingsPage Jira auth method selection', () => {
 
     // Tab round-trip + retry starts a newer probe (resolvers[2]) that supersedes resolvers[1]
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
     await waitForRow('jira_project_key')
 
@@ -1146,7 +1153,7 @@ describe('ServerSettingsPage test connection buttons', () => {
       expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
     }
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     // Uniquely addressable by accessible name without scoping to a section container
     const jenkinsBtn = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
     const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
@@ -1174,7 +1181,7 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
 
     const banner = await within(section('jenkins')!).findByRole('status')
@@ -1213,7 +1220,7 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Prow)' }))
 
@@ -1227,7 +1234,7 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     // Returning to the tab must not show either stale result and both buttons are re-enabled
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
     expect(screen.queryByRole('status')).toBeNull()
@@ -1246,7 +1253,7 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
 
     const jenkinsBtn = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
     const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
@@ -1316,6 +1323,7 @@ describe('ServerSettingsPage test connection buttons', () => {
   it('disables only the edited section test button while a field in that section is being edited', async () => {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await expandSection('jenkins', 'Jenkins')
     await waitForRow('jenkins_url')
 
     const jenkinsButton = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
@@ -1652,6 +1660,7 @@ describe('ServerSettingsPage save refetch gating', () => {
   it('keeps controls disabled until the post-save refetch resolves', async () => {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await expandSection('jenkins', 'Jenkins')
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
 
     // The post-save silent refetch stays pending until we resolve it
@@ -1698,15 +1707,16 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
 
   // The marker is the key of a row that only that tab renders (the env var is
   // a tooltip now, E2E-F27).
-  async function openTab(name: string, markerKey: string) {
+  async function openTab(name: string, markerKey: string, sectionToExpand?: [string, string]) {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name }))
+    if (sectionToExpand) await expandSection(sectionToExpand[0], sectionToExpand[1])
     await waitForRow(markerKey)
   }
 
   it('clears the cached reveal on save — row shows the fresh value without a remount, and a new reveal shows the new value', async () => {
     const revealed = mockGet({ revealed: { jenkins_password: 'decrypted-old' } })
-    await openTab('CI Sources', 'jenkins_password')
+    await openTab('CI Sources', 'jenkins_password', ['jenkins', 'Jenkins'])
 
     // Reveal → row shows the decrypted value
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
@@ -1752,7 +1762,7 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
       if (key) return new Promise<TestSetting[]>((r) => { resolveReveal = r })
       return baseSettings()
     })
-    await openTab('CI Sources', 'jenkins_password')
+    await openTab('CI Sources', 'jenkins_password', ['jenkins', 'Jenkins'])
 
     // Start the reveal — its response is deferred
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
@@ -1787,7 +1797,7 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
     const pw = settings.find((s) => s.key === 'jenkins_password')!
     pw.source = 'db'
     mockGet({ revealed: { jenkins_password: 'decrypted-old' }, base: settings }) // pragma: allowlist secret
-    await openTab('CI Sources', 'jenkins_password')
+    await openTab('CI Sources', 'jenkins_password', ['jenkins', 'Jenkins'])
 
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
     await waitFor(() =>
@@ -1825,6 +1835,7 @@ describe('ServerSettingsPage revealed value cache (#343)', () => {
 
     // Save jenkins_password — an unrelated key — on another tab
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await expandSection('jenkins', 'Jenkins')
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_PASSWORD' }))
     fireEvent.change(screen.getByLabelText('Edit JENKINS_PASSWORD'), {
       target: { value: 'new-pass' },
@@ -2652,6 +2663,7 @@ describe('ServerSettingsPage export and import settings', () => {
 
     // Reveal a sensitive value, then open its editor with a stale draft
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await expandSection('jenkins', 'Jenkins')
     await waitForRow('jenkins_password')
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
     await waitFor(() =>
@@ -2685,6 +2697,7 @@ describe('ServerSettingsPage export and import settings', () => {
 
     // Open an editor on a setting the import document will not contain
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
+    await expandSection('jenkins', 'Jenkins')
     await waitForRow('jenkins_user')
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
     fireEvent.change(screen.getByLabelText('Edit JENKINS_USER'), {
@@ -3494,7 +3507,7 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
     expect(statusProbeCalls()).toBe(0)
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     expect(statusProbeCalls()).toBe(0)
 
     fireEvent.click(screen.getByRole('tab', { name: 'Data & retention' }))
@@ -3786,7 +3799,7 @@ describe('ServerSettingsPage shipped tab taxonomy (#585 E2E)', () => {
     expect(screen.getByTestId('server-providers-card')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     expect(screen.queryByTestId('server-providers-card')).toBeNull()
   })
 
@@ -3811,7 +3824,7 @@ describe('ServerSettingsPage shipped tab taxonomy (#585 E2E)', () => {
     expect(await screen.findByText('2.0 KiB · 3 files · oldest: 2d 0h')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
     expect(screen.queryByText(/oldest:/)).toBeNull()
   })
 
@@ -4316,42 +4329,56 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(within(row('metadata_rules_file')!).getByLabelText('Restart required')).toBeInTheDocument()
   })
 
-  it('renders Jenkins and Prow sections under CI Sources with independent test buttons, section-scoped banners, and section-scoped edit disable', async () => {
+  it('renders Jenkins and Prow sections collapsed by default under CI Sources, toggles independently, and scopes test buttons/banners/edit-disable per section', async () => {
     renderPage()
     await waitForRow('public_base_url')
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForRow('jenkins_url')
+    await waitForSection('jenkins')
 
     const jenkinsSection = section('jenkins')!
     const prowSection = section('prow')!
     expect(jenkinsSection).not.toBeNull()
     expect(prowSection).not.toBeNull()
 
-    // First non-collapsible section omits top divider when there are no ungrouped rows above it;
-    // subsequent non-collapsible sections keep the divider.
-    expect(jenkinsSection.className).not.toContain('border-t')
-    expect(prowSection.className).toContain('border-t')
+    // Non-SSO collapsible sections never carry SSO-only attributes or status badges
+    expect(jenkinsSection.hasAttribute('data-sso-provider')).toBe(false)
+    expect(prowSection.hasAttribute('data-sso-provider')).toBe(false)
+    expect(within(jenkinsSection).queryByText(/Configured|Partial|Not configured/)).toBeNull()
+    expect(within(prowSection).queryByText(/Configured|Partial|Not configured/)).toBeNull()
 
-    expect(within(jenkinsSection).getByRole('heading', { name: 'Jenkins' })).toBeInTheDocument()
-    expect(within(prowSection).getByRole('heading', { name: 'Prow' })).toBeInTheDocument()
+    // Both sections start collapsed with accessible buttons and setting counts
+    const jenkinsToggle = within(jenkinsSection).getByRole('button', { name: /^Jenkins\b/i })
+    const prowToggle = within(prowSection).getByRole('button', { name: /^Prow\b/i })
+    expect(jenkinsToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(prowToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(jenkinsToggle).toHaveTextContent('(3 settings)')
+    expect(prowToggle).toHaveTextContent('(1 setting)')
+    expect(shown('jenkins_url')).toBe(false)
+    expect(shown('prow_url')).toBe(false)
 
-    // Independent Test connection calls and section-scoped banners (no double horizontal margin)
+    // Independent Test connection calls and section-scoped banners work even while collapsed
     testIntegration.mockResolvedValueOnce({ ok: true, message: 'Jenkins OK' } as never)
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
     const jenkinsBanner = await within(jenkinsSection).findByRole('status')
     expect(testIntegration).toHaveBeenCalledWith('jenkins')
     expect(jenkinsBanner).toHaveTextContent('Jenkins OK')
-    expect(jenkinsBanner.className).toContain('mx-0')
     expect(within(prowSection).queryByRole('status')).toBeNull()
+    expect(jenkinsToggle).toHaveAttribute('aria-expanded', 'false')
 
     testIntegration.mockResolvedValueOnce({ ok: false, message: 'Prow unreachable' } as never)
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Prow)' }))
     const prowBanner = await within(prowSection).findByRole('status')
     expect(testIntegration).toHaveBeenCalledWith('prow')
     expect(prowBanner).toHaveTextContent('Prow unreachable')
-    expect(prowBanner.className).toContain('mx-0')
     expect(within(jenkinsSection).getByRole('status')).toHaveTextContent('Jenkins OK')
+
+    // Expanding Prow reveals only Prow rows (Jenkins stays collapsed), and toggling closes it again
+    fireEvent.click(prowToggle)
+    expect(prowToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(jenkinsToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('prow_url')).toBe(true)
+    expect(shown('jenkins_url')).toBe(false)
 
     // Editing a Prow setting disables only Prow's Test connection button (Jenkins stays enabled)
     fireEvent.click(within(prowSection).getByRole('button', { name: 'Edit PROW_URL' }))
@@ -4362,9 +4389,30 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     const user = userEvent.setup()
     await user.hover(screen.getByRole('button', { name: 'Test connection (Prow)' }).parentElement!)
     expect(await screen.findByRole('tooltip')).toHaveTextContent('Save changes before testing')
+
+    // Collapsing Prow mid-edit cancels the hidden edit and immediately re-enables Prow's test button
+    fireEvent.click(prowToggle)
+    expect(prowToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('prow_url')).toBe(false)
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
+
+    // Collapsing Jenkins while a save PUT is still in flight keeps Test connection disabled until save finishes
+    const jenkinsToggle2 = within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })
+    fireEvent.click(jenkinsToggle2)
+    fireEvent.click(within(section('jenkins')!).getByRole('button', { name: 'Edit JENKINS_USER' }))
+    let resolvePut!: () => void
+    put.mockImplementationOnce(() => new Promise<void>((r) => { resolvePut = r }) as never)
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(jenkinsToggle2)
+    expect(jenkinsToggle2).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeDisabled()
+    await act(async () => { resolvePut() })
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled(),
+    )
   })
 
-  it('matches rows in CI Sources sections when searching by section_label even if description omits the section name', async () => {
+  it('auto-expands matching collapsible CI Sources sections when searching by section_label, allows collapsing during search without leaking post-search state, and cancels filtered-out edits on collapse', async () => {
     get.mockResolvedValue([
       mk('wait_for_completion', 'CI Sources', 'true', {
         type: 'boolean',
@@ -4372,17 +4420,28 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
         description: 'Wait until the build finishes.',
         section: 'jenkins',
         section_label: 'Jenkins',
+        section_collapsible: true,
+      }),
+      mk('prow_url', 'CI Sources', 'https://prow.example.com', {
+        label: 'Prow Deck URL',
+        description: 'Deck endpoint.',
+        section: 'prow',
+        section_label: 'Prow',
+        section_collapsible: true,
       }),
       mk('gcs_bucket', 'CI Sources', 'test-bucket', {
         label: 'GCS bucket',
         description: 'Bucket storing CI job logs.',
         section: 'prow',
         section_label: 'Prow',
+        section_collapsible: true,
       }),
     ] as never)
 
     renderPage()
-    await waitForRow('wait_for_completion')
+    await waitForSection('jenkins')
+    expect(shown('wait_for_completion')).toBe(false)
+    expect(shown('gcs_bucket')).toBe(false)
     const search = screen.getByLabelText('Search settings')
 
     fireEvent.change(search, { target: { value: 'jenkins' } })
@@ -4390,36 +4449,72 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(shown('wait_for_completion')).toBe(true)
     expect(shown('gcs_bucket')).toBe(false)
 
-    fireEvent.change(search, { target: { value: 'prow' } })
-    await waitFor(() => expect(shown('gcs_bucket')).toBe(true))
+    // Clicking an auto-opened section during search collapses it without leaking into post-search state
+    const jenkinsSearchToggle = within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })
+    expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(jenkinsSearchToggle)
+    expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('wait_for_completion')).toBe(false)
+
+    // Clearing search returns Jenkins to its collapsed default (never flipped open by search)
+    fireEvent.change(search, { target: { value: '' } })
+    await waitForSection('jenkins')
+    expect(within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('wait_for_completion')).toBe(false)
+
+    // Editing a Prow field, filtering it out via search, and collapsing Prow still cancels it and re-enables Test connection
+    await expandSection('prow', 'Prow')
+    fireEvent.click(within(section('prow')!).getByRole('button', { name: 'Edit PROW_URL' }))
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
+
+    fireEvent.change(search, { target: { value: 'gcs_bucket' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+    expect(shown('gcs_bucket')).toBe(true)
+    expect(shown('prow_url')).toBe(false)
+
+    fireEvent.click(within(section('prow')!).getByRole('button', { name: /^Prow\b/i }))
+    expect(shown('gcs_bucket')).toBe(false)
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
   })
 
-  it('resolves legacy ?tab=Jenkins, ?tab=Prow, and localStorage values to CI Sources', async () => {
-    // ?tab=Jenkins
-    const first = renderRouted('/admin/settings?tab=Jenkins')
-    await waitForRow('jenkins_url')
-    expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
-    first.unmount()
+  it.each([
+    { label: '?tab=Jenkins', entry: '/admin/settings?tab=Jenkins', stored: null, openSection: 'jenkins', openLabel: 'Jenkins', openKey: 'jenkins_url', closedSection: 'prow', closedKey: 'prow_url' },
+    { label: '?tab=Prow', entry: '/admin/settings?tab=Prow', stored: null, openSection: 'prow', openLabel: 'Prow', openKey: 'prow_url', closedSection: 'jenkins', closedKey: 'jenkins_url' },
+    { label: 'localStorage=Jenkins', entry: '/admin/settings', stored: 'Jenkins', openSection: 'jenkins', openLabel: 'Jenkins', openKey: 'jenkins_url', closedSection: 'prow', closedKey: 'prow_url' },
+    { label: 'localStorage=Prow', entry: '/admin/settings', stored: 'Prow', openSection: 'prow', openLabel: 'Prow', openKey: 'prow_url', closedSection: 'jenkins', closedKey: 'jenkins_url' },
+  ])('resolves legacy $label to CI Sources, auto-expands only $openSection, and stays manually collapsible', async ({ entry, stored, openSection, openLabel, openKey, closedSection, closedKey }) => {
+    if (stored) localStorage.setItem('rootcoz_settings_tab', stored)
+    renderRouted(entry)
+    await waitForRow(openKey)
 
-    // ?tab=Prow
-    const second = renderRouted('/admin/settings?tab=Prow')
-    await waitForRow('prow_url')
     expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
-    second.unmount()
+    const openBtn = within(section(openSection)!).getByRole('button', { name: new RegExp(`^${openLabel}\\b`, 'i') })
+    expect(openBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(shown(closedKey)).toBe(false)
+    expect(within(section(closedSection)!).getByRole('button', { name: /^(Jenkins|Prow)\b/i })).toHaveAttribute('aria-expanded', 'false')
 
-    // localStorage = 'Jenkins'
-    localStorage.setItem('rootcoz_settings_tab', 'Jenkins')
-    const third = renderRouted('/admin/settings')
-    await waitForRow('jenkins_url')
-    expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
-    third.unmount()
+    // User can still collapse the auto-expanded section manually
+    fireEvent.click(openBtn)
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false')
+    expect(shown(openKey)).toBe(false)
+  })
 
-    // localStorage = 'Prow'
-    localStorage.setItem('rootcoz_settings_tab', 'Prow')
-    renderRouted('/admin/settings')
-    await waitForRow('prow_url')
+  it.each([
+    { key: 'jenkins_url', openSection: 'jenkins', openLabel: 'Jenkins', closedKey: 'prow_url' },
+    { key: 'prow_url', openSection: 'prow', openLabel: 'Prow', closedKey: 'jenkins_url' },
+  ])('?highlight=$key activates CI Sources, auto-expands only $openSection, and allows collapsing during the highlight window', async ({ key, openSection, openLabel, closedKey }) => {
+    renderRouted(`/admin/settings?highlight=${key}`)
+    await waitForRow(key)
+
     expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
+    expect(shown(key)).toBe(true)
+    expect(shown(closedKey)).toBe(false)
+
+    // Clicking the header while the highlight is still active collapses it and stays collapsed
+    const toggle = within(section(openSection)!).getByRole('button', { name: new RegExp(`^${openLabel}\\b`, 'i') })
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown(key)).toBe(false)
   })
 
   it('gates Support Chat settings by enable_support_chat, pairs support_chat_model with ModelCombobox, and syncs SETTINGS_CHANGED_EVENT', async () => {

@@ -2,6 +2,7 @@
 
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import jenkins
@@ -9,40 +10,35 @@ import pytest
 import requests
 
 from rootcoz.jenkins import JenkinsClient
+from rootcoz.sources.jenkins_source import JenkinsSource
 
 
 class TestJenkinsClientInit:
     """Tests for JenkinsClient initialization."""
 
+    @pytest.mark.parametrize(
+        ("extra_kwargs", "expected_timeout"),
+        [
+            pytest.param({}, 30, id="default_timeout"),
+            pytest.param({"timeout": 60}, 60, id="custom_timeout"),
+        ],
+    )
     @patch("rootcoz.jenkins.jenkins.Jenkins.__init__", return_value=None)
-    def test_timeout_passed_to_parent(self, mock_init):
-        """Test that timeout parameter is passed to parent Jenkins class."""
+    def test_timeout_passed_to_parent(
+        self, mock_init, extra_kwargs: dict, expected_timeout: int
+    ) -> None:
+        """Timeout parameter (default or explicit) is forwarded to parent Jenkins."""
         JenkinsClient(
             url="http://jenkins.example.com",
             username="user",
             password="pass",  # pragma: allowlist secret
-            timeout=60,
+            **extra_kwargs,
         )
         mock_init.assert_called_once_with(
             url="http://jenkins.example.com",
             username="user",
             password="pass",  # pragma: allowlist secret
-            timeout=60,
-        )
-
-    @patch("rootcoz.jenkins.jenkins.Jenkins.__init__", return_value=None)
-    def test_default_timeout(self, mock_init):
-        """Test that default timeout is 30 seconds."""
-        JenkinsClient(
-            url="http://jenkins.example.com",
-            username="user",
-            password="pass",  # pragma: allowlist secret
-        )
-        mock_init.assert_called_once_with(
-            url="http://jenkins.example.com",
-            username="user",
-            password="pass",  # pragma: allowlist secret
-            timeout=30,
+            timeout=expected_timeout,
         )
 
     @patch("rootcoz.jenkins.jenkins.Jenkins.__init__", return_value=None)
@@ -122,7 +118,7 @@ class TestGetWhoamiSecurity:
         response._content = json.dumps(payload).encode()
         with patch.object(client, "jenkins_request", return_value=response) as req:
             assert client.get_whoami_security() == payload
-        assert req.call_args[0][0].url == ("http://jenkins.example.com/whoAmI/api/json")
+        assert req.call_args[0][0].url == "http://jenkins.example.com/whoAmI/api/json"
 
     def test_401_normalized_to_authentication_failed(self) -> None:
         """python-jenkins's generic 401 error becomes authentication failed."""
@@ -156,148 +152,78 @@ class TestGetWhoamiSecurity:
 class TestParseJenkinsUrl:
     """Tests for the parse_jenkins_url static method."""
 
-    def test_parse_simple_url(self) -> None:
-        """Test parsing a simple Jenkins build URL."""
-        url = "https://jenkins.example.com/job/my-job/123/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "my-job"
-        assert build_number == 123
+    @pytest.mark.parametrize(
+        ("url", "expected_job", "expected_build"),
+        [
+            ("https://jenkins.example.com/job/my-job/123/", "my-job", 123),
+            ("https://jenkins.example.com/job/my-job/456", "my-job", 456),
+            (
+                "https://jenkins.example.com/job/folder/job/my-job/789/",
+                "folder/job/my-job",
+                789,
+            ),
+            (
+                "https://jenkins.example.com/job/org/job/team/job/project/job/my-job/101/",
+                "org/job/team/job/project/job/my-job",
+                101,
+            ),
+            ("https://jenkins.example.com/job/my-job-2.0/42/", "my-job-2.0", 42),
+            (
+                "https://jenkins.example.com/job/project/job/main/123/",
+                "project/job/main",
+                123,
+            ),
+            ("https://jenkins.example.com:8443/job/my-job/55/", "my-job", 55),
+            ("http://jenkins.local/job/my-job/1/", "my-job", 1),
+            ("https://jenkins.example.com/ci/job/my-job/10/", "my-job", 10),
+        ],
+    )
+    def test_parse_valid_urls(
+        self, url: str, expected_job: str, expected_build: int
+    ) -> None:
+        assert JenkinsClient.parse_jenkins_url(url) == (expected_job, expected_build)
 
-    def test_parse_url_without_trailing_slash(self) -> None:
-        """Test parsing URL without trailing slash."""
-        url = "https://jenkins.example.com/job/my-job/456"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "my-job"
-        assert build_number == 456
-
-    def test_parse_nested_folder_url(self) -> None:
-        """Test parsing URL with nested folders."""
-        url = "https://jenkins.example.com/job/folder/job/my-job/789/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "folder/job/my-job"
-        assert build_number == 789
-
-    def test_parse_deeply_nested_folder_url(self) -> None:
-        """Test parsing URL with deeply nested folders."""
-        url = "https://jenkins.example.com/job/org/job/team/job/project/job/my-job/101/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "org/job/team/job/project/job/my-job"
-        assert build_number == 101
-
-    def test_parse_url_with_special_characters_in_job_name(self) -> None:
-        """Test parsing URL with special characters in job name."""
-        url = "https://jenkins.example.com/job/my-job-2.0/42/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "my-job-2.0"
-        assert build_number == 42
-
-    def test_parse_url_with_query_params(self) -> None:
-        """Test parsing URL with query parameters (should be ignored)."""
-        # Note: urlparse handles query params separately, path won't include them
-        url = "https://jenkins.example.com/job/my-job/123/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "my-job"
-        assert build_number == 123
-
-    def test_parse_url_invalid_no_build_number(self) -> None:
-        """Test that URL without build number raises ValueError."""
-        url = "https://jenkins.example.com/job/my-job/"
-        with pytest.raises(ValueError) as exc_info:
+    @pytest.mark.parametrize(
+        ("url", "match"),
+        [
+            ("https://jenkins.example.com/job/my-job/", "Could not parse build number"),
+            (
+                "https://jenkins.example.com/",
+                "Invalid Jenkins URL format|Could not parse build number",
+            ),
+            (
+                "https://jenkins.example.com/job/my-job/not-a-number/",
+                "Could not parse build number",
+            ),
+        ],
+    )
+    def test_parse_invalid_urls(self, url: str, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
             JenkinsClient.parse_jenkins_url(url)
-        assert "Could not parse build number" in str(exc_info.value)
-
-    def test_parse_url_invalid_format(self) -> None:
-        """Test that invalid URL format raises ValueError."""
-        url = "https://jenkins.example.com/"
-        with pytest.raises(ValueError) as exc_info:
-            JenkinsClient.parse_jenkins_url(url)
-        # Could raise either "Invalid Jenkins URL format" or "Could not parse build number"
-        assert "Invalid Jenkins URL format" in str(
-            exc_info.value
-        ) or "Could not parse build number" in str(exc_info.value)
-
-    def test_parse_url_invalid_build_number(self) -> None:
-        """Test that non-numeric build number raises ValueError."""
-        url = "https://jenkins.example.com/job/my-job/not-a-number/"
-        with pytest.raises(ValueError) as exc_info:
-            JenkinsClient.parse_jenkins_url(url)
-        assert "Could not parse build number" in str(exc_info.value)
-
-    def test_parse_url_multibranch_pipeline(self) -> None:
-        """Test parsing multibranch pipeline URL."""
-        url = "https://jenkins.example.com/job/project/job/main/123/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "project/job/main"
-        assert build_number == 123
-
-    def test_parse_url_with_different_port(self) -> None:
-        """Test parsing URL with non-standard port."""
-        url = "https://jenkins.example.com:8443/job/my-job/55/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "my-job"
-        assert build_number == 55
-
-    def test_parse_url_http_scheme(self) -> None:
-        """Test parsing URL with http scheme."""
-        url = "http://jenkins.local/job/my-job/1/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "my-job"
-        assert build_number == 1
-
-    def test_parse_url_with_context_path(self) -> None:
-        """Test parsing URL with context path before /job/."""
-        url = "https://jenkins.example.com/ci/job/my-job/10/"
-        job_name, build_number = JenkinsClient.parse_jenkins_url(url)
-        assert job_name == "my-job"
-        assert build_number == 10
 
 
 class TestJenkinsSourceFromStoredParams:
     """Tests for JenkinsSource.from_stored_params build_number validation."""
 
-    def _settings(self):
-        from types import SimpleNamespace
-
-        return SimpleNamespace(jenkins_url="https://jenkins.example.com")
-
-    def test_valid_int(self) -> None:
-        from rootcoz.sources.jenkins_source import JenkinsSource
-
+    @pytest.mark.parametrize(
+        ("build_number", "expected"),
+        [
+            (42, 42),
+            ("99", 99),
+            (True, None),
+            ("not-a-number", None),
+        ],
+    )
+    def test_build_number_validation(
+        self, build_number: object, expected: int | None
+    ) -> None:
+        settings = SimpleNamespace(jenkins_url="https://jenkins.example.com")
         source = JenkinsSource.from_stored_params(
-            {"job_name": "my-job", "build_number": 42},
-            self._settings(),
+            {"job_name": "my-job", "build_number": build_number},
+            settings,
         )
-        assert source is not None
-        assert source.build_number == 42
-
-    def test_valid_numeric_string(self) -> None:
-        from rootcoz.sources.jenkins_source import JenkinsSource
-
-        source = JenkinsSource.from_stored_params(
-            {"job_name": "my-job", "build_number": "99"},
-            self._settings(),
-        )
-        assert source is not None
-        assert source.build_number == 99
-
-    def test_rejects_bool(self) -> None:
-        from rootcoz.sources.jenkins_source import JenkinsSource
-
-        assert (
-            JenkinsSource.from_stored_params(
-                {"job_name": "my-job", "build_number": True},
-                self._settings(),
-            )
-            is None
-        )
-
-    def test_rejects_non_numeric_string(self) -> None:
-        from rootcoz.sources.jenkins_source import JenkinsSource
-
-        assert (
-            JenkinsSource.from_stored_params(
-                {"job_name": "my-job", "build_number": "not-a-number"},
-                self._settings(),
-            )
-            is None
-        )
+        if expected is None:
+            assert source is None
+        else:
+            assert source is not None
+            assert source.build_number == expected

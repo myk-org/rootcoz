@@ -3,6 +3,8 @@
 import base64
 import json
 import logging
+import traceback
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import quote
@@ -12,7 +14,6 @@ import pi_sidecar_client
 import pytest
 from fastapi import HTTPException
 from pi_sidecar_client import AIResult, SidecarClient
-from pi_sidecar_client import call_ai as sidecar_real_call_ai
 
 from rootcoz import ai_catalog, ai_client, encryption, issue_matching, main, storage
 from rootcoz.ai_client import _call_ai as real_internal_call_ai
@@ -21,8 +22,7 @@ from rootcoz.ai_client import call_ai_once as real_call_ai_once
 from rootcoz.engine import chat
 from tests.conftest import capture_main_logs, principal_state
 
-# Every module a credential travels through on these paths: a leak in any of them
-# is exactly what the ``not in caplog.text`` assertions look for, and none of them
+# Every module a credential travels through on these paths: none of them
 # propagates, so a capture has to attach a handler to each.
 _CREDENTIAL_LOGGERS = (
     "rootcoz.main",
@@ -33,11 +33,45 @@ _CREDENTIAL_LOGGERS = (
 )
 
 
+def _encode_secret(secret: str, encoding: str) -> str:
+    return {
+        "raw": secret,
+        "url": quote(secret, safe=""),
+        "base64": base64.b64encode(secret.encode()).decode(),
+        "urlsafe": base64.urlsafe_b64encode(secret.encode()).decode(),
+        "json": json.dumps(secret, ensure_ascii=True)[1:-1].replace("/", r"\/"),
+    }[encoding]
+
+
+@contextmanager
+def _as_user(username: str = "alice"):
+    token = ai_client.ai_username.set(username)
+    try:
+        yield
+    finally:
+        ai_client.ai_username.reset(token)
+
+
+def _patch_user_key(
+    monkeypatch: pytest.MonkeyPatch,
+    secret: str | None,
+    *,
+    provider: str = "p",
+    model: str = "m",
+    source: str = "user",
+) -> None:
+    monkeypatch.setattr(
+        ai_catalog,
+        "resolve_ai_selection",
+        AsyncMock(return_value=ai_catalog.ResolvedAiSelection(provider, model, source)),
+    )
+    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
+
+
 @pytest.fixture(autouse=True)
 async def session_provenance_db(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "provenance.db")
     await storage.init_db()
-    await storage.save_ai_session_source("existing", "alice", "p", "user")
 
 
 @pytest.fixture
@@ -49,17 +83,59 @@ async def mock_selected_key_generation(monkeypatch):
         return await ai_client.session_key(provider), 0
 
     monkeypatch.setattr(storage, "get_user_ai_credential_with_generation", lookup)
-    token = ai_client.ai_username.set("alice")
-    try:
+    with _as_user("alice"):
         yield
+
+
+@pytest.fixture
+async def make_mock_sidecar(monkeypatch):
+    """Build a real ``SidecarClient`` backed by an ``httpx.MockTransport``."""
+    clients: list[SidecarClient] = []
+
+    async def _make(
+        handler,
+        *,
+        secret: str | None = None,
+        patch_chat: bool = False,
+        patch_pi: bool = False,
+        patch_internal: bool = False,
+        patch_selection: bool = True,
+    ):
+        requests: list[httpx.Request] = []
+
+        def _wrapped(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return handler(request)
+
+        client = SidecarClient(base_url="http://sidecar.invalid")
+        await client._client.aclose()
+        client._client = httpx.AsyncClient(
+            base_url="http://sidecar.invalid",
+            transport=httpx.MockTransport(_wrapped),
+        )
+        clients.append(client)
+        monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
+        if patch_chat:
+            monkeypatch.setattr(chat, "get_sidecar_client", lambda: client)
+        if patch_pi:
+            monkeypatch.setattr(pi_sidecar_client, "get_sidecar_client", lambda: client)
+        if patch_internal:
+            # Import-time capture of the production implementation: conftest
+            # rebinds this module attribute to its deny mock.
+            monkeypatch.setattr(ai_client, "_call_ai", real_internal_call_ai)
+        if patch_selection:
+            _patch_user_key(monkeypatch, secret)
+        return client, requests
+
+    try:
+        yield _make
     finally:
-        ai_client.ai_username.reset(token)
+        for client in clients:
+            await client.close()
 
 
 @pytest.mark.asyncio
-async def test_credential_map_encrypted_atomic_and_isolated(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "credentials.db")
-    await storage.init_db()
+async def test_credential_map_encrypted_atomic_and_isolated():
     await storage.create_admin_user("alice")
     await storage.create_admin_user("bob")
     await storage.update_user_ai_credential("alice", "provider-a", "secret-alpha")
@@ -69,7 +145,7 @@ async def test_credential_map_encrypted_atomic_and_isolated(tmp_path, monkeypatc
         "provider-b": "secret-beta",
     }
     assert await storage.get_user_ai_credentials("bob") == {}
-    assert b"secret-alpha" not in (tmp_path / "credentials.db").read_bytes()
+    assert b"secret-alpha" not in storage.DB_PATH.read_bytes()
     await storage.update_user_ai_credential("alice", "provider-a", None)
     assert await storage.get_user_ai_credentials("alice") == {
         "provider-b": "secret-beta"
@@ -77,129 +153,68 @@ async def test_credential_map_encrypted_atomic_and_isolated(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_capability_fails_closed_and_exact_key(monkeypatch):
+async def test_capability_discovery_and_session_key_fail_closed(monkeypatch):
     monkeypatch.setattr(ai_client, "list_models", AsyncMock(return_value=[]))
     client = AsyncMock()
     client.get_providers.return_value = [
         {"provider": "unknown", "supportsSessionApiKey": False},
         {"provider": "supported", "supportsSessionApiKey": True},
-        {"provider": "cli-hidden", "supportsSessionApiKey": False},
-    ]
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    assert await ai_client.supported_key_providers() == ["supported"]
-    client.get_providers.return_value = [
-        {"provider": "supported", "supportsSessionApiKey": False}
-    ]
-    assert await ai_client.supported_key_providers() == []
-
-    monkeypatch.setattr(
-        storage,
-        "get_user_ai_credential_with_generation",
-        AsyncMock(
-            side_effect=lambda _user, provider: (
-                {
-                    "supported": "wrong-key",
-                    "unknown": "bad-key",
-                    "unregistered": "bad-key",
-                }.get(provider),
-                0,
-            )
-        ),
-    )
-    token = ai_client.ai_username.set("alice")
-    try:
-        with pytest.raises(ValueError, match="capability unavailable"):
-            await ai_client.session_key("supported")
-        with pytest.raises(ValueError, match="capability unavailable"):
-            await ai_client.session_key("unknown")
-        with pytest.raises(ValueError, match="capability unavailable"):
-            await ai_client.session_key("unregistered")
-    finally:
-        ai_client.ai_username.reset(token)
-    assert await ai_client.session_key("supported") is None
-
-
-@pytest.mark.asyncio
-async def test_key_lookup_checks_only_selected_provider(monkeypatch):
-    monkeypatch.setattr(
-        storage,
-        "get_user_ai_credential_with_generation",
-        AsyncMock(return_value=("key", 0)),
-    )
-    client = AsyncMock()
-    client.get_providers.return_value = [
         {"provider": "acpx/a", "supportsSessionApiKey": True},
-        {"provider": "other", "supportsSessionApiKey": False},
-    ]
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "list_models", AsyncMock(return_value=[]))
-    token = ai_client.ai_username.set("alice")
-    try:
-        assert await ai_client.session_key("acpx/a") == "key"
-    finally:
-        ai_client.ai_username.reset(token)
-    client.get_providers.assert_awaited_once_with()
-
-
-@pytest.mark.asyncio
-async def test_cli_providers_follow_sidecar_capability(monkeypatch):
-    client = AsyncMock()
-    client.get_providers.return_value = [
         {"provider": "cli-keyed", "supportsSessionApiKey": True},
         {"provider": "cli-ambient", "supportsSessionApiKey": False},
     ]
     monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
+    stored = {
+        "supported": "wrong-key",
+        "acpx/a": "slash-key",
+        "cli-keyed": "cli-key",
+        "cli-ambient": "other",
+        "unknown": "bad-key",
+        "unregistered": "bad-key",
+    }
     monkeypatch.setattr(
         storage,
         "get_user_ai_credential_with_generation",
-        AsyncMock(
-            side_effect=lambda _user, provider: (
-                {"cli-keyed": "key", "cli-ambient": "other"}.get(provider),
-                0,
-            )
-        ),
+        AsyncMock(side_effect=lambda _u, p: (stored.get(p), 0)),
     )
-    assert await ai_client.supported_key_providers() == ["cli-keyed"]
-    token = ai_client.ai_username.set("alice")
-    try:
-        assert await ai_client.session_key("cli-keyed") == "key"
-        with pytest.raises(ValueError, match="capability unavailable"):
-            await ai_client.session_key("cli-ambient")
-    finally:
-        ai_client.ai_username.reset(token)
 
+    assert await ai_client.supported_key_providers() == [
+        "acpx/a",
+        "cli-keyed",
+        "supported",
+    ]
+    client.get_providers.reset_mock()
+    with _as_user("alice"):
+        assert await ai_client.session_key("acpx/a") == "slash-key"
+        client.get_providers.assert_awaited_once_with()
+        assert await ai_client.session_key("cli-keyed") == "cli-key"
+        for blocked in ("cli-ambient", "unknown", "unregistered"):
+            with pytest.raises(ValueError, match="capability unavailable"):
+                await ai_client.session_key(blocked)
 
-@pytest.mark.asyncio
-async def test_discovery_failure_fails_closed(monkeypatch):
-    client = AsyncMock()
-    client.get_providers.side_effect = RuntimeError("unavailable")
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(
-        storage,
-        "get_user_ai_credential_with_generation",
-        AsyncMock(return_value=("key", 0)),
-    )
+    # Revoked capability and discovery errors both fail closed; no-user returns None.
+    client.get_providers.return_value = [
+        {"provider": "supported", "supportsSessionApiKey": False}
+    ]
     assert await ai_client.supported_key_providers() == []
-    token = ai_client.ai_username.set("alice")
-    try:
-        with pytest.raises(ValueError, match="capability unavailable"):
-            await ai_client.session_key("openai")
-    finally:
-        ai_client.ai_username.reset(token)
+    with _as_user("alice"), pytest.raises(ValueError, match="capability unavailable"):
+        await ai_client.session_key("supported")
+    assert await ai_client.session_key("supported") is None
+
+    client.get_providers.side_effect = RuntimeError("unavailable")
+    assert await ai_client.supported_key_providers() == []
+    with _as_user("alice"), pytest.raises(ValueError, match="capability unavailable"):
+        await ai_client.session_key("supported")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["accepted", "rejected", "inconclusive"])
-async def test_verify_replacement_only_saves_accepted(tmp_path, monkeypatch, outcome):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "verify.db")
-    await storage.init_db()
+async def test_verify_replacement_only_saves_accepted(monkeypatch, outcome):
     await storage.create_admin_user("alice")
     await storage.update_user_ai_credential("alice", "openai", "previous-key")
     monkeypatch.setattr(
         main, "supported_key_providers", AsyncMock(return_value=["openai"])
     )
-    from rootcoz import ai_client
-
     verify = AsyncMock(return_value=outcome)
     monkeypatch.setattr(ai_client, "verify_ai_key", verify)
     request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
@@ -207,7 +222,7 @@ async def test_verify_replacement_only_saves_accepted(tmp_path, monkeypatch, out
         "openai",
         main.AiCredentialInput(
             api_key="replacement-key",  # pragma: allowlist secret
-            model="gpt-4o",
+            model=" gpt-4o ",
         ),
         request,
     )
@@ -225,180 +240,87 @@ async def test_verify_replacement_only_saves_accepted(tmp_path, monkeypatch, out
 
 
 @pytest.mark.asyncio
-async def test_credential_strips_model_before_verification(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "model.db")
-    await storage.init_db()
-    await storage.create_admin_user("alice")
-    monkeypatch.setattr(
-        main, "supported_key_providers", AsyncMock(return_value=["openai"])
-    )
-    verify = AsyncMock(return_value="accepted")
-    monkeypatch.setattr(ai_client, "verify_ai_key", verify)
-    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-    await main.set_user_ai_credential(
-        "openai",
-        main.AiCredentialInput(
-            api_key="candidate-key",  # pragma: allowlist secret
-            model=" gpt-4o ",
-        ),
-        request,
-    )
-    verify.assert_awaited_once_with("openai", "gpt-4o", "candidate-key")
-    assert (await storage.get_user_ai_credentials("alice"))["openai"] == "candidate-key"
-
-
-@pytest.mark.asyncio
-async def test_live_verification_transport_timeout_preserves_key(monkeypatch):
-    def handler(request):
-        raise httpx.ReadTimeout("candidate-key")
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://sidecar"
-    ) as http:
-        monkeypatch.setattr(
-            ai_client, "get_sidecar_client", lambda: SimpleNamespace(_client=http)
-        )
-        assert (
-            await ai_client.verify_ai_key("openai", "gpt-4o", "candidate-key")
-            == "inconclusive"
-        )
-
-
-@pytest.mark.asyncio
-async def test_live_verification_uses_key_and_cleans_session(monkeypatch):
-    import httpx
-
-    from rootcoz import ai_client
-
-    requests = []
-
-    def handler(request):
-        requests.append(request)
-        if request.method == "POST" and request.url.path == "/sessions":
-            candidate_key = json.loads(request.content)["api_key"]
-            assert candidate_key == "candidate-key"  # pragma: allowlist secret
+@pytest.mark.parametrize(
+    "stage,code,error,expected",
+    [
+        ("accepted", 200, None, "accepted"),
+        ("timeout", 0, None, "inconclusive"),
+        ("session", 401, "invalid_api_key", "rejected"),
+        ("session", 403, "model access denied candidate-key", "inconclusive"),
+        ("session", 403, "403 unauthorized candidate-key", "inconclusive"),
+        ("session", 403, "invalid_api_key candidate-key", "rejected"),
+        ("session", 503, "outage", "inconclusive"),
+        ("prompt", 200, "401 invalid_api_key", "rejected"),
+        ("prompt", 400, "invalid_api_key", "rejected"),
+        ("prompt", 200, "rate limit", "inconclusive"),
+        ("prompt", 200, "403 model access denied candidate-key", "inconclusive"),
+        ("prompt", 403, "model access denied candidate-key", "inconclusive"),
+        ("prompt", 403, "invalid_api_key candidate-key", "rejected"),
+    ],
+)
+async def test_live_verification_outcomes(
+    make_mock_sidecar, stage, code, error, expected
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if stage == "timeout":
+            raise httpx.ReadTimeout("candidate-key")
+        if request.url.path == "/sessions":
+            if stage == "session":
+                return httpx.Response(code, json={"error": f"{error} candidate-key"})
+            assert (
+                json.loads(request.content)["api_key"]
+                == "candidate-key"  # pragma: allowlist secret
+            )
             return httpx.Response(201, json={"session_id": "test-session"})
-        if request.method == "POST":
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if stage == "accepted":
             return httpx.Response(200, json={"text": "OK"})
-        return httpx.Response(204)
+        return httpx.Response(code, json={"error": error})
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://sidecar"
-    ) as http:
-        client = SimpleNamespace(_client=http, delete_session=AsyncMock())
-        monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-        assert (
-            await ai_client.verify_ai_key("openai", "gpt-4o", "candidate-key")
-            == "accepted"
-        )
-        client.delete_session.assert_awaited_once_with("test-session")
-        assert [r.url.path for r in requests] == [
-            "/sessions",
-            "/sessions/test-session/prompt",
+    _, requests = await make_mock_sidecar(handler, patch_selection=False)
+    assert (
+        await ai_client.verify_ai_key("openai", "gpt-4o", "candidate-key") == expected
+    )
+    if stage in ("accepted", "prompt"):
+        assert [(r.method, r.url.path) for r in requests] == [
+            ("POST", "/sessions"),
+            ("POST", "/sessions/test-session/prompt"),
+            ("DELETE", "/sessions/test-session"),
         ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "code,error,expected",
-    [
-        (401, "invalid_api_key", "rejected"),
-        (403, "model access denied candidate-key", "inconclusive"),
-        (403, "403 unauthorized candidate-key", "inconclusive"),
-        (403, "invalid_api_key candidate-key", "rejected"),
-        (503, "outage", "inconclusive"),
-    ],
-)
-async def test_live_verification_failure_is_safe(monkeypatch, code, error, expected):
-    import httpx
-
-    from rootcoz import ai_client
-
-    def handler(request):
-        return httpx.Response(code, json={"error": f"{error} candidate-key"})
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://sidecar"
-    ) as http:
-        monkeypatch.setattr(
-            ai_client, "get_sidecar_client", lambda: SimpleNamespace(_client=http)
-        )
-        assert (
-            await ai_client.verify_ai_key("openai", "gpt-4o", "candidate-key")
-            == expected
-        )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "code,error,expected",
-    [
-        (200, "401 invalid_api_key", "rejected"),
-        (400, "invalid_api_key", "rejected"),
-        (200, "rate limit", "inconclusive"),
-        (200, "403 model access denied candidate-key", "inconclusive"),
-        (403, "model access denied candidate-key", "inconclusive"),
-        (403, "invalid_api_key candidate-key", "rejected"),
-    ],
-)
-async def test_prompt_auth_failure_never_saves(monkeypatch, code, error, expected):
-    def handler(request):
-        if request.url.path == "/sessions":
-            return httpx.Response(200, json={"session_id": "test-session"})
-        return httpx.Response(code, json={"error": error})
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://sidecar"
-    ) as http:
-        sidecar = SimpleNamespace(_client=http, delete_session=AsyncMock())
-        monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: sidecar)
-        assert (
-            await ai_client.verify_ai_key("openai", "gpt-4o", "candidate-key")
-            == expected
-        )
-        sidecar.delete_session.assert_awaited_once_with("test-session")
-
-
-@pytest.mark.asyncio
 async def test_model_restriction_preserves_stored_key_and_hides_provider_error(
-    tmp_path, monkeypatch, caplog
+    monkeypatch, make_mock_sidecar, caplog
 ):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "restricted.db")
-    await storage.init_db()
     await storage.create_admin_user("alice")
     await storage.update_user_ai_credential("alice", "openai", "previous-key")
     monkeypatch.setattr(
         main, "supported_key_providers", AsyncMock(return_value=["openai"])
     )
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sessions":
             return httpx.Response(200, json={"session_id": "test-session"})
+        if request.method == "DELETE":
+            return httpx.Response(204)
         return httpx.Response(
             403, json={"error": "403 model access denied candidate-key"}
         )
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://sidecar"
-    ) as http:
-        monkeypatch.setattr(
-            ai_client,
-            "get_sidecar_client",
-            lambda: SimpleNamespace(_client=http, delete_session=AsyncMock()),
+    await make_mock_sidecar(handler, patch_selection=False)
+    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
+    with capture_main_logs(caplog, logging.WARNING, logger=_CREDENTIAL_LOGGERS):
+        response = await main.set_user_ai_credential(
+            "openai",
+            main.AiCredentialInput(
+                api_key="candidate-key",  # pragma: allowlist secret
+                model="restricted",
+            ),
+            request,
         )
-        request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-        with capture_main_logs(caplog, logging.WARNING, logger=_CREDENTIAL_LOGGERS):
-            response = await main.set_user_ai_credential(
-                "openai",
-                main.AiCredentialInput(
-                    api_key="candidate-key",  # pragma: allowlist secret
-                    model="restricted",
-                ),
-                request,
-            )
-            # Positive control: the capture does see these loggers, so a key in a
-            # log line would be found by the assertions below.
-            ai_client.logger.warning("capture control reached caplog")
+        ai_client.logger.warning("capture control reached caplog")
     assert b'"outcome":"inconclusive"' in response.body
     assert b"candidate-key" not in response.body
     assert b"model access denied" not in response.body
@@ -409,38 +331,7 @@ async def test_model_restriction_preserves_stored_key_and_hides_provider_error(
 
 
 @pytest.mark.asyncio
-async def test_api_status_redacts_and_rejects_unsupported(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "api.db")
-    await storage.init_db()
-    await storage.create_admin_user("alice")
-    monkeypatch.setattr(
-        main, "supported_key_providers", AsyncMock(return_value=["custom"])
-    )
-    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-    monkeypatch.setattr(ai_client, "verify_ai_key", AsyncMock(return_value="accepted"))
-    body = main.AiCredentialInput(api_key="private-value", model="m")
-    response = await main.set_user_ai_credential("custom", body, request)
-    assert response.headers["cache-control"] == "no-store"
-    status = await main.get_user_ai_credentials(request)
-    assert (
-        status.body
-        == b'{"providers":[{"provider":"custom","configured":true,"supports_user_keys":true}]}'
-    )
-    assert b"private-value" not in status.body
-    with pytest.raises(HTTPException) as exc:
-        await main.set_user_ai_credential("unsupported", body, request)
-    assert exc.value.status_code == 400
-    await main.delete_user_ai_credential("custom", request)
-    assert (
-        (await main.get_user_ai_credentials(request)).body
-        == b'{"providers":[{"provider":"custom","configured":false,"supports_user_keys":true}]}'
-    )
-
-
-@pytest.mark.asyncio
-async def test_openai_key_without_server_auth_or_catalog_models(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "openai.db")
-    await storage.init_db()
+async def test_credential_api_crud_validation_and_routes(monkeypatch):
     await storage.create_admin_user("alice")
     client = AsyncMock()
     client.get_providers.return_value = [
@@ -450,28 +341,68 @@ async def test_openai_key_without_server_auth_or_catalog_models(tmp_path, monkey
     monkeypatch.setattr(ai_client, "list_models", AsyncMock(return_value=[]))
     monkeypatch.setattr(ai_client, "verify_ai_key", AsyncMock(return_value="accepted"))
     request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-    assert (await main.get_user_ai_credentials(request)).body == (
-        b'{"providers":[{"provider":"openai","configured":false,"supports_user_keys":true}]}'
+
+    def _entry(configured: bool) -> bytes:
+        flag = "true" if configured else "false"
+        return (
+            f'{{"providers":[{{"provider":"openai","configured":{flag},'
+            '"supports_user_keys":true}]}'
+        ).encode()
+
+    assert (await main.get_user_ai_credentials(request)).body == _entry(False)
+    body = main.AiCredentialInput(
+        api_key="private-value",  # pragma: allowlist secret
+        model="m",
     )
+    response = await main.set_user_ai_credential("openai", body, request)
+    assert response.headers["cache-control"] == "no-store"
+    status = await main.get_user_ai_credentials(request)
+    assert status.body == _entry(True)
+    assert b"private-value" not in status.body
+    with _as_user("alice"):
+        assert (
+            await ai_client.session_key("openai")
+            == "private-value"  # pragma: allowlist secret
+        )
+    ai_client.list_models.assert_not_awaited()
+
+    for bad_provider, bad_key in (
+        ("unsupported", "private-value"),
+        ("openai", "\ufeff"),
+        ("openai", " \ufeff\u00a0"),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await main.set_user_ai_credential(
+                bad_provider,
+                main.AiCredentialInput(api_key=bad_key, model="m"),
+                request,
+            )
+        assert exc.value.status_code == 400
     await main.set_user_ai_credential(
         "openai",
-        main.AiCredentialInput(
-            api_key="user-key",  # pragma: allowlist secret
-            model="m",
-        ),
+        main.AiCredentialInput(api_key="\u200b\ufefflong-enough", model="m"),
         request,
     )
-    assert (await main.get_user_ai_credentials(request)).body == (
-        b'{"providers":[{"provider":"openai","configured":true,"supports_user_keys":true}]}'
+    await main.delete_user_ai_credential("openai", request)
+    assert (await main.get_user_ai_credentials(request)).body == _entry(False)
+
+    with pytest.raises(HTTPException) as exc:
+        await main.get_user_ai_credentials(
+            SimpleNamespace(state=principal_state(username="bootstrap"))
+        )
+    assert exc.value.status_code == 403 and "database" in exc.value.detail.lower()
+
+    routes = [
+        r
+        for r in main.app.routes
+        if getattr(r, "path", "").startswith("/api/user/ai-credentials/")
+    ]
+    assert all("{provider:path}" in r.path for r in routes)
+    assert all(
+        r.path_regex.match("/api/user/ai-credentials/openai%2Fcustom")
+        or r.path_regex.match("/api/user/ai-credentials/openai/custom")
+        for r in routes
     )
-    token = ai_client.ai_username.set("alice")
-    try:
-        assert (
-            await ai_client.session_key("openai") == "user-key"
-        )  # pragma: allowlist secret
-    finally:
-        ai_client.ai_username.reset(token)
-    ai_client.list_models.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -480,182 +411,208 @@ async def test_openai_key_without_server_auth_or_catalog_models(tmp_path, monkey
 async def test_sidecar_exception_never_exposes_user_key(
     monkeypatch, caplog, sidecar_name, session_id
 ):
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(
-        ai_client, "session_key", AsyncMock(return_value="secret-value")
-    )
-
+    if session_id:
+        await storage.save_ai_session_source(session_id, "alice", "p", "user")
+    _patch_user_key(monkeypatch, "secret-value")
     monkeypatch.setattr(
         storage,
         "get_user_ai_credentials",
         AsyncMock(return_value={"p": "secret-value"}),
     )
-    token = ai_client.ai_username.set("alice")
 
     async def fail(*args, **kwargs):
         raise RuntimeError("sidecar secret-value failed")
 
     monkeypatch.setattr(ai_client, "_call_user_session", fail)
-    with capture_main_logs(caplog, logging.ERROR, logger=_CREDENTIAL_LOGGERS):
+    caller = real_call_ai if sidecar_name == "_call_ai" else real_call_ai_once
+    with (
+        _as_user("alice"),
+        capture_main_logs(caplog, logging.ERROR, logger=_CREDENTIAL_LOGGERS),
+    ):
         try:
-            await (real_call_ai if sidecar_name == "_call_ai" else real_call_ai_once)(
-                "prompt", ai_provider="p", ai_model="m", session_id=session_id
-            )
+            await caller("prompt", ai_provider="p", ai_model="m", session_id=session_id)
         except Exception as exc:
             assert exc.__context__ is None
             logging.getLogger(__name__).exception("Caller logged sidecar failure")
-            import traceback
-
             rendered = traceback.format_exc()
-    # Positive control: the capture saw the caller's own rendered line.
     assert "Caller logged sidecar failure" in caplog.text
     assert "secret-value" not in rendered + caplog.text
     assert "RuntimeError" in rendered
-    ai_client.ai_username.reset(token)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sidecar_name", ["_call_ai", "_call_ai_once"])
-@pytest.mark.parametrize("session_id", [None, "existing"])
-@pytest.mark.asyncio
-async def test_failed_sidecar_result_redacted_before_chat_logging(
-    monkeypatch, caplog, sidecar_name, session_id
+@pytest.mark.parametrize(
+    "mode,sidecar_name,session_id",
+    [
+        ("failed", "_call_ai", None),
+        ("failed", "_call_ai", "existing"),
+        ("failed", "_call_ai_once", None),
+        ("failed", "_call_ai_once", "existing"),
+        ("success", "_call_ai_once", None),
+        ("issue_filter", "_call_ai_once", None),
+    ],
+)
+async def test_sidecar_result_redacted_without_mutating_original(
+    monkeypatch, caplog, mode, sidecar_name, session_id
 ):
     secret = "user-test-key"  # pragma: allowlist secret
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    original = AIResult(
-        success=False, text=f"sidecar rejected {secret}", error=f"error: {secret}"
+    if session_id:
+        await storage.save_ai_session_source(session_id, "alice", "p", "user")
+    _patch_user_key(monkeypatch, secret)
+    original = (
+        AIResult(success=True, text=f"analysis mentions {secret}")
+        if mode == "success"
+        else AIResult(
+            success=False,
+            text=f"sidecar rejected {secret}",
+            error=f"error: {secret}",
+        )
     )
     monkeypatch.setattr(
         ai_client, "_call_user_session", AsyncMock(return_value=original)
     )
-    token = ai_client.ai_username.set("alice")
-    try:
-        with capture_main_logs(caplog, logging.ERROR, logger=_CREDENTIAL_LOGGERS):
-            result = await (
-                real_call_ai if sidecar_name == "_call_ai" else real_call_ai_once
-            )("prompt", ai_provider="p", ai_model="m", session_id=session_id)
-            logging.getLogger(__name__).error(
-                "AI failure: %s / %s", result.text, result.error
+    if mode == "issue_filter":
+        monkeypatch.setattr(issue_matching, "call_ai_once", real_call_ai_once)
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            issue_matching.logger,
+            "warning",
+            lambda fmt, *args: warnings.append(fmt % args),
+        )
+        with _as_user("alice"):
+            assert (
+                await issue_matching.filter_issue_matches_with_ai(
+                    "bug", "description", [{"key": "TEST-1"}], "p", "m"
+                )
+                is None
             )
-        assert not result.success
-        # Positive control: the capture saw the caller's own rendered line.
-        assert "AI failure:" in caplog.text
-        assert secret not in result.text + (result.error or "") + caplog.text
-        assert result.text and result.error
+        assert secret not in str(warnings) and "AI call failed" in str(warnings)
+        return
+
+    caller = real_call_ai if sidecar_name == "_call_ai" else real_call_ai_once
+    with (
+        _as_user("alice"),
+        capture_main_logs(caplog, logging.ERROR, logger=_CREDENTIAL_LOGGERS),
+    ):
+        result = await caller(
+            "prompt", ai_provider="p", ai_model="m", session_id=session_id
+        )
+        logging.getLogger(__name__).error(
+            "AI result: %s / %s", result.text, result.error
+        )
+    assert "AI result:" in caplog.text
+    assert secret not in result.text + (result.error or "") + caplog.text
+    if mode == "success":
+        assert result.text == "analysis mentions [REDACTED]"
+        assert original.text == f"analysis mentions {secret}"
+    else:
+        assert not result.success and result.text and result.error
         assert original.text == f"sidecar rejected {secret}"
-    finally:
-        ai_client.ai_username.reset(token)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_id", [None, "existing"])
-@pytest.mark.parametrize("failure", ["response", "exception"])
-async def test_real_sidecar_http_error_never_logs_user_key(
-    monkeypatch, caplog, capsys, session_id, failure, mock_selected_key_generation
+@pytest.mark.parametrize(
+    "stage,caller_name,session_id,failure,encoding",
+    [
+        ("prompt", "call_ai", None, "response", "raw"),
+        ("prompt", "call_ai", None, "exception", "raw"),
+        ("prompt", "call_ai", "existing", "response", "raw"),
+        ("prompt", "call_ai", "existing", "exception", "raw"),
+        ("prompt", "call_ai_once", None, "response", "url"),
+        ("prompt", "call_ai_once", None, "response", "json"),
+        ("prompt", "call_ai_once", None, "response", "base64"),
+        ("create", "call_ai", None, "response", "raw"),
+        ("create", "call_ai", None, "exception", "raw"),
+        ("create", "call_ai_once", None, "response", "base64"),
+        ("cleanup", "call_ai", None, "exception", "raw"),
+    ],
+)
+async def test_real_sidecar_error_never_logs_user_key(
+    make_mock_sidecar,
+    caplog,
+    capsys,
+    mock_selected_key_generation,
+    stage,
+    caller_name,
+    session_id,
+    failure,
+    encoding,
 ):
-    secret = "rotated-secret-test"  # pragma: allowlist secret
-    requests = []
+    secret = "review/key"  # pragma: allowlist secret
+    encoded = _encode_secret(secret, encoding)
+    if session_id:
+        await storage.save_ai_session_source(session_id, "alice", "p", "user")
 
-    def handle(request):
-        requests.append(request)
+    def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sessions":
+            if stage == "create":
+                if failure == "exception":
+                    raise RuntimeError(f"session failed: {encoded}")
+                return httpx.Response(400, json={"error": f"rejected {encoded}"})
             return httpx.Response(200, json={"session_id": "created"})
         if request.url.path.endswith("/prompt"):
+            if stage == "cleanup":
+                return httpx.Response(400, json={"error": "prompt failed"})
             if failure == "exception":
-                raise RuntimeError(f"HTTP failure: {secret}")
-            return httpx.Response(400, json={"error": f"sidecar rejected {secret}"})
+                raise RuntimeError(f"HTTP failure: {encoded}")
+            return httpx.Response(400, json={"error": f"rejected {encoded}"})
+        if stage == "cleanup" and request.method == "DELETE":
+            raise RuntimeError(f"cleanup failed: {encoded}")
         return httpx.Response(204)
 
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
+    _, requests = await make_mock_sidecar(
+        handle, secret=secret, patch_pi=True, patch_internal=True
     )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(pi_sidecar_client, "get_sidecar_client", lambda: client)
-    # Import-time capture of the production implementation: conftest rebinds
-    # this module attribute to its deny mock, so binding the library's
-    # ``call_ai`` here would silently skip rootcoz's server-keyed prompt path.
-    monkeypatch.setattr(ai_client, "_call_ai", real_internal_call_ai)
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
+    caller = real_call_ai if caller_name == "call_ai" else real_call_ai_once
+    with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
+        result = await caller(
+            "prompt", ai_provider="p", ai_model="m", session_id=session_id, tools=[]
+        )
+        logging.getLogger(__name__).error(
+            "AI failed: %s / %s", result.text, result.error
+        )
+
+    assert not result.success and "AI failed:" in caplog.text
+    surface = caplog.text + capsys.readouterr().err + result.text + (result.error or "")
+    assert secret not in surface and encoded not in surface
+    if stage == "create" and failure == "response":
+        assert result.text == result.error and result.text.startswith(
+            "AI session refused:"
+        )
+    elif failure == "response" or stage == "create":
+        assert result.text == result.error == "AI call failed"
+    expected_methods = (
+        ["POST"] if stage == "create" or session_id else ["POST", "POST", "DELETE"]
     )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    token = ai_client.ai_username.set("alice")
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai(
-                "prompt", ai_provider="p", ai_model="m", session_id=session_id, tools=[]
-            )
-            assert not result.success
-            logging.getLogger(__name__).error("AI failed: %s", result.text)
-        # Positive control: the capture saw the caller's own rendered line.
-        assert "AI failed:" in caplog.text
-        assert secret not in caplog.text + capsys.readouterr().err + result.text + (
-            result.error or ""
-        )
-        if failure == "response":
-            assert result.text == "AI call failed"
-        assert len([r for r in requests if r.url.path == "/sessions"]) == (
-            0 if session_id else 1
-        )
-        if session_id:
-            assert all(b"api_key" not in r.content for r in requests)
-            assert [r.method for r in requests] == ["POST"]
-        else:
-            assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
-    finally:
-        ai_client.ai_username.reset(token)
-        await client.close()
+    assert [r.method for r in requests] == expected_methods
+    if stage == "create":
+        assert result.session_id is None
+    elif stage == "cleanup":
+        assert result.session_id == "created"
+    elif session_id:
+        assert all(b"api_key" not in r.content for r in requests)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_id", [None, "existing"])
 async def test_real_sidecar_http_error_never_logs_server_key(
-    monkeypatch, caplog, capsys, session_id
+    monkeypatch, make_mock_sidecar, caplog, capsys, session_id
 ):
-    """The server-keyed branch of the real ``_call_ai`` keeps the key out of logs.
-
-    It also keeps a sanitized cause instead of collapsing to "AI call failed":
-    a server failure is diagnosable, a user-keyed one is not echoed.
-    """
+    """Server-keyed real ``_call_ai`` keeps the key out of logs while preserving cause."""
     secret = "server-test-key-value"  # pragma: allowlist secret
-    requests = []
+    if session_id:
+        await storage.save_ai_session_source(session_id, "alice", "p", "user")
 
-    def handle(request):
-        requests.append(request)
+    def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sessions":
             return httpx.Response(200, json={"session_id": "created"})
         if request.url.path.endswith("/prompt"):
             return httpx.Response(400, json={"error": f"sidecar rejected {secret}"})
         return httpx.Response(204)
 
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
+    _, requests = await make_mock_sidecar(
+        handle, secret=None, patch_pi=True, patch_internal=True
     )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(pi_sidecar_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "_call_ai", real_internal_call_ai)
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=None))
     monkeypatch.setattr(
         ai_client,
         "server_provider_key_with_generation",
@@ -665,163 +622,195 @@ async def test_real_sidecar_http_error_never_logs_server_key(
     monkeypatch.setattr(
         ai_client, "_collect_server_redact_keys", AsyncMock(return_value=(secret,))
     )
-    token = ai_client.ai_username.set("alice")
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai_once(
-                "prompt", ai_provider="p", ai_model="m", session_id=session_id, tools=[]
-            )
-            logging.getLogger(__name__).error(
-                "AI failure: %s / %s", result.text, result.error
-            )
-        assert "AI failure:" in caplog.text
-        assert not result.success
-        assert secret not in caplog.text + capsys.readouterr().err
-        assert secret not in result.text + (result.error or "")
-        # A server failure keeps its (sanitized) cause.
-        assert result.text != "AI call failed"
-        assert "sidecar rejected" in result.text
-        sessions = [r for r in requests if r.url.path == "/sessions"]
-        assert len(sessions) == (0 if session_id else 1)
-        assert [r.method for r in requests][:1] == ["POST"]
-    finally:
-        ai_client.ai_username.reset(token)
-        await client.close()
+    with (
+        _as_user("alice"),
+        capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS),
+    ):
+        result = await real_call_ai_once(
+            "prompt", ai_provider="p", ai_model="m", session_id=session_id, tools=[]
+        )
+        logging.getLogger(__name__).error(
+            "AI failure: %s / %s", result.text, result.error
+        )
+    assert not result.success and "AI failure:" in caplog.text
+    assert secret not in caplog.text + capsys.readouterr().err
+    assert secret not in result.text + (result.error or "")
+    assert result.text != "AI call failed" and "sidecar rejected" in result.text
+    assert len([r for r in requests if r.url.path == "/sessions"]) == (
+        0 if session_id else 1
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "detail, expected",
+    "detail,expected",
     [
         ("session not found: review%2Fkey", "session not found"),
         ("not authenticated: review%2Fkey", "authentication required"),
-        # The sidecar's actual lost-session body carries the session UUID between
-        # the words; the retry signal must survive key redaction.
         ("Session 3a67c516-a2ea-4cb0-869f-0c81a81932ac not found", "session not found"),
+        ("boom", "AI call failed"),
     ],
 )
-async def test_keyed_failure_preserves_safe_retry_and_auth_signal(
+async def test_keyed_failure_preserves_safe_signals_and_transcript_id(
     monkeypatch, detail, expected
 ):
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value="review/key"))
-    monkeypatch.setattr(
-        ai_client,
-        "_call_user_session",
-        AsyncMock(return_value=AIResult(success=False, text=detail, error=detail)),
-    )
-    result = await real_call_ai_once("prompt", ai_provider="p", ai_model="m")
-    assert result.text == result.error == expected
-
-
-@pytest.mark.asyncio
-async def test_failed_keyed_call_keeps_transcript_session_id(monkeypatch):
-    """A failed one-shot call still correlates with its recorded transcript.
-
-    The redaction wrapper replaces the failed result; the non-dataclass
-    transcript id must survive that copy, and the usage recorder reads it
-    after session cleanup has cleared ``session_id``.
-    """
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value="review/key"))
+    _patch_user_key(monkeypatch, "review/key")
+    transcript_id = "11111111-2222-3333-4444-555555555555"
 
     async def failing_user_session(*args, **kwargs):
-        result = AIResult(success=False, text="boom", error="boom", session_id="old")
-        result.transcript_session_id = "11111111-2222-3333-4444-555555555555"
+        result = AIResult(success=False, text=detail, error=detail, session_id="old")
+        result.transcript_session_id = transcript_id
         return result
 
     monkeypatch.setattr(ai_client, "_call_user_session", failing_user_session)
     result = await real_call_ai_once("prompt", ai_provider="p", ai_model="m")
     assert result.success is False
-    assert result.session_id != "11111111-2222-3333-4444-555555555555"
-    assert (
-        getattr(result, "transcript_session_id", None)
-        == "11111111-2222-3333-4444-555555555555"
-    )
+    assert result.text == result.error == expected
+    assert result.session_id != transcript_id
+    assert getattr(result, "transcript_session_id", None) == transcript_id
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("encoded", ["url", "json", "base64"])
-async def test_real_sidecar_encoded_prompt_error_never_logs_user_key(
-    monkeypatch, caplog, encoded
+@pytest.mark.parametrize(
+    "session_id,error_body,expected_ok,expected_text",
+    [
+        (None, None, True, ""),
+        ("existing", None, True, ""),
+        ("existing", "authentication required", False, "authentication required"),
+    ],
+)
+async def test_keyed_prompt_http_200_usage_never_logs_encoded_key(
+    make_mock_sidecar,
+    caplog,
+    mock_selected_key_generation,
+    session_id,
+    error_body,
+    expected_ok,
+    expected_text,
 ):
-    import base64
-
     secret = "review/key"  # pragma: allowlist secret
-    variants = {
-        "url": quote(secret, safe=""),
-        "json": r"review\/key",
-        "base64": base64.b64encode(secret.encode()).decode(),
-    }
+    encoded = _encode_secret(secret, "base64")
+    if session_id:
+        await storage.save_ai_session_source(session_id, "alice", "p", "user")
 
-    def handle(request):
+    def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sessions":
             return httpx.Response(200, json={"session_id": "created"})
         if request.url.path.endswith("/prompt"):
-            return httpx.Response(400, json={"error": f"rejected {variants[encoded]}"})
+            payload = {
+                "text": "",
+                "usage": {"input_tokens": 7, "output_tokens": 3, "note": encoded},
+            }
+            if error_body:
+                payload["error"] = f"{error_body}: {encoded}"
+            return httpx.Response(200, json=payload)
         return httpx.Response(204)
 
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
+    _, requests = await make_mock_sidecar(handle, secret=secret)
+    with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
+        result = await real_call_ai(
+            "prompt", ai_provider="p", ai_model="m", session_id=session_id, tools=[]
+        )
+        ai_client.logger.warning("capture control reached caplog")
+
+    assert (result.success, result.text, result.session_id) == (
+        expected_ok,
+        expected_text,
+        session_id or "created",
     )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
+    if error_body:
+        assert result.error == expected_text
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (7, 3)
+    assert len([r for r in requests if r.url.path == "/sessions"]) == (
+        0 if session_id else 1
     )
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai_once("prompt", ai_provider="p", ai_model="m")
-            logging.getLogger(__name__).error(
-                "AI failed: %s / %s", result.text, result.error
-            )
-        assert not result.success
-        assert result.text == result.error == "AI call failed"
-        # Positive control: the capture saw the caller's own rendered line.
-        assert "AI failed:" in caplog.text
-        assert secret not in caplog.text
-        assert variants[encoded] not in caplog.text + result.text + result.error
-    finally:
-        await client.close()
+    assert "capture control reached caplog" in caplog.text
+    assert encoded not in caplog.text and secret not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_chat_initial_creation_encoded_error_never_logs_user_key(
-    monkeypatch, caplog
+@pytest.mark.parametrize("encoding", ["raw", "url", "base64", "urlsafe", "json"])
+async def test_real_sidecar_success_echo_is_not_logged_or_persisted(
+    make_mock_sidecar, tmp_path, caplog, encoding, mock_selected_key_generation
+):
+    secret = "review/key+é"  # pragma: allowlist secret
+    encoded = _encode_secret(secret, encoding)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sessions":
+            assert json.loads(request.content)["api_key"] == secret
+            return httpx.Response(200, json={"session_id": "created"})
+        if request.url.path.endswith("/prompt"):
+            return httpx.Response(
+                200,
+                json={
+                    "text": f"analysis: {encoded} done",
+                    "usage": {"input_tokens": 7},
+                },
+            )
+        return httpx.Response(204)
+
+    _, requests = await make_mock_sidecar(handle, secret=secret)
+    with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
+        result = await real_call_ai_once(
+            "prompt", ai_provider="p", ai_model="m", tools=[]
+        )
+        logging.getLogger(__name__).info("Analysis: %s", result.text)
+    stored = tmp_path / "analysis.txt"
+    stored.write_text(result.text)
+    assert (result.success, result.text, result.session_id) == (
+        True,
+        "analysis: [REDACTED] done",
+        None,
+    )
+    assert result.usage.input_tokens == 7
+    assert "Analysis: analysis: [REDACTED] done" in caplog.text
+    assert encoded not in caplog.text + stored.read_text()
+    assert secret not in caplog.text + stored.read_text()
+    assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["create_http", "create_exc", "prompt_new", "prompt_resumed"]
+)
+async def test_failed_chat_redacts_user_key(
+    tmp_path,
+    monkeypatch,
+    make_mock_sidecar,
+    caplog,
+    mock_selected_key_generation,
+    mode,
 ):
     secret = "review/key"  # pragma: allowlist secret
-    encoded = base64.b64encode(secret.encode()).decode()
+    encoded = _encode_secret(secret, "base64")
+    if mode == "create_exc":
+        client = AsyncMock()
+        client.create_session.side_effect = ValueError(secret)
+        monkeypatch.setattr(chat, "get_sidecar_client", lambda: client)
+        _patch_user_key(monkeypatch, secret)
+        messages: list[str] = []
+        monkeypatch.setattr(
+            chat.logger, "warning", lambda fmt, *args: messages.append(fmt % args)
+        )
+        assert (
+            await chat._create_chat_session(
+                system_prompt="", ai_provider="p", ai_model="m"
+            )
+            is None
+        )
+        assert "_create_chat_session" in messages[0] and secret not in messages[0]
+        return
 
-    def handle(request):
-        assert request.url.path == "/sessions"
-        assert request.content and secret.encode() in request.content
-        return httpx.Response(400, json={"error": f"rejected {encoded}"})
+    if mode == "create_http":
 
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(chat, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    try:
+        def create_handle(request: httpx.Request) -> httpx.Response:
+            assert (
+                request.url.path == "/sessions" and secret.encode() in request.content
+            )
+            return httpx.Response(400, json={"error": f"rejected {encoded}"})
+
+        await make_mock_sidecar(create_handle, secret=secret, patch_chat=True)
         with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
             assert (
                 await chat._create_chat_session(
@@ -829,375 +818,53 @@ async def test_chat_initial_creation_encoded_error_never_logs_user_key(
                 )
                 is None
             )
-            # Positive control: the capture does see these loggers.
             chat.logger.warning("capture control reached caplog")
         assert "capture control reached caplog" in caplog.text
-        assert encoded not in caplog.text
-        assert secret not in caplog.text
-    finally:
-        await client.close()
+        assert encoded not in caplog.text and secret not in caplog.text
+        return
 
+    session_id = "existing" if mode == "prompt_resumed" else None
+    if session_id:
+        await storage.save_ai_session_source(session_id, "alice", "p", "user")
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("session_id", [None, "existing"])
-async def test_keyed_prompt_empty_text_usage_never_logs_encoded_key(
-    monkeypatch, caplog, session_id, mock_selected_key_generation
-):
-    secret = "review/key"  # pragma: allowlist secret
-    encoded = base64.b64encode(secret.encode()).decode()
-    requests = []
-
-    def handle(request):
-        requests.append(request)
+    def prompt_handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sessions":
             return httpx.Response(200, json={"session_id": "created"})
         if request.url.path.endswith("/prompt"):
-            return httpx.Response(
-                200, json={"text": "", "usage": {"input_tokens": 7, "note": encoded}}
-            )
+            return httpx.Response(400, json={"error": f"sidecar rejected {secret}"})
         return httpx.Response(204)
 
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    token = ai_client.ai_username.set("alice")
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai(
-                "prompt", ai_provider="p", ai_model="m", session_id=session_id, tools=[]
-            )
-            # Positive control: the capture does see these loggers.
-            ai_client.logger.warning("capture control reached caplog")
-        assert result.success and result.text == ""
-        assert result.usage.input_tokens == 7
-        assert result.session_id == (session_id or "created")
-        assert len([r for r in requests if r.url.path == "/sessions"]) == (
-            0 if session_id else 1
-        )
-        assert "capture control reached caplog" in caplog.text
-        assert encoded not in caplog.text
-        assert secret not in caplog.text
-    finally:
-        ai_client.ai_username.reset(token)
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_keyed_prompt_http_200_error_keeps_usage_without_logging_response(
-    tmp_path, monkeypatch, caplog
-):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "error.db")
-    await storage.init_db()
-    await storage.save_ai_session_source("existing", "alice", "p", "user")
-    secret = "review/key"  # pragma: allowlist secret
-    encoded = base64.b64encode(secret.encode()).decode()
-
-    def handle(request):
-        assert request.url.path == "/sessions/existing/prompt"
-        return httpx.Response(
-            200,
-            json={
-                "text": "",
-                "error": f"authentication required: {encoded}",
-                "usage": {"output_tokens": 3, "note": encoded},
-            },
-        )
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    token = ai_client.ai_username.set("alice")
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai(
-                "prompt", ai_provider="p", ai_model="m", session_id="existing"
-            )
-            # Positive control: the capture does see these loggers.
-            ai_client.logger.warning("capture control reached caplog")
-        assert (result.success, result.text, result.error, result.session_id) == (
-            False,
-            "authentication required",
-            "authentication required",
-            "existing",
-        )
-        assert result.usage.output_tokens == 3
-        assert "capture control reached caplog" in caplog.text
-        assert encoded not in caplog.text
-    finally:
-        ai_client.ai_username.reset(token)
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_real_sidecar_creation_encoded_error_never_logs_user_key(
-    monkeypatch, caplog
-):
-    import base64
-
-    secret = "review/key"  # pragma: allowlist secret
-    encoded = base64.b64encode(secret.encode()).decode()
-
-    def handle(request):
-        return httpx.Response(400, json={"error": f"rejected {encoded}"})
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai_once(
-                "prompt", ai_provider="p", ai_model="m", tools=[]
-            )
-            # Positive control: the capture does see these loggers.
-            ai_client.logger.warning("capture control reached caplog")
-        assert not result.success
-        assert result.text == result.error == "AI call failed"
-        assert "capture control reached caplog" in caplog.text
-        assert encoded not in caplog.text
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["response", "exception"])
-async def test_real_sidecar_creation_error_never_logs_user_key(
-    monkeypatch, caplog, failure
-):
-    secret = "new-user-secret"  # pragma: allowlist secret
-
-    def handle(request):
-        if failure == "exception":
-            raise RuntimeError(f"session failed: {secret}")
-        return httpx.Response(400, json={"error": f"session failed: {secret}"})
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai(
-                "prompt", ai_provider="p", ai_model="m", tools=[]
-            )
-            logging.getLogger(__name__).error(
-                "AI failed: %s / %s", result.text, result.error
-            )
-        assert (result.success, result.text, result.error, result.session_id) == (
-            False,
-            "AI call failed",
-            "AI call failed",
-            None,
-        )
-        # Positive control: the capture saw the caller's own rendered line.
-        assert "AI failed:" in caplog.text
-        assert secret not in caplog.text
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_real_sidecar_keyed_once_preserves_usage_and_cleans_up(
-    monkeypatch, mock_selected_key_generation
-):
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        if request.url.path == "/sessions":
-            assert (
-                b'"api_key":"user-key"' in request.content  # pragma: allowlist secret
-            )
-            return httpx.Response(200, json={"session_id": "created"})
-        if request.url.path.endswith("/prompt"):
-            return httpx.Response(
-                200,
-                json={"text": "reply", "usage": {"input_tokens": 7}},
-            )
-        return httpx.Response(204)
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value="user-key"))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    try:
-        result = await real_call_ai_once(
-            "prompt", ai_provider="p", ai_model="m", tools=[]
-        )
-        assert (result.success, result.text, result.session_id) == (True, "reply", None)
-        assert result.usage.input_tokens == 7
-        assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_real_sidecar_wrapper_logs_raw_resumed_exception(monkeypatch, caplog):
-    secret = "rotated-secret-test"  # pragma: allowlist secret
-
-    def handle(request):
-        raise RuntimeError(f"HTTP failure: {secret}")
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(pi_sidecar_client, "get_sidecar_client", lambda: client)
-    try:
-        with capture_main_logs(
-            caplog, logging.ERROR, logger=(pi_sidecar_client.logger,)
-        ):
-            await sidecar_real_call_ai("prompt", session_id="existing")
-        assert secret in caplog.text  # raw wrapper is unsafe for resumed sessions
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_failed_issue_filter_result_does_not_log_key(monkeypatch):
-    secret = "user-test-key"  # pragma: allowlist secret
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_client,
-        "_call_user_session",
-        AsyncMock(
-            return_value=AIResult(
-                success=False,
-                text=f"sidecar rejected {secret}",
-                error=f"error: {secret}",
-            )
-        ),
-    )
-    monkeypatch.setattr(issue_matching, "call_ai_once", real_call_ai_once)
-    warnings = []
-    monkeypatch.setattr(
-        issue_matching.logger, "warning", lambda fmt, *args: warnings.append(fmt % args)
-    )
-    token = ai_client.ai_username.set("alice")
-    try:
-        assert (
-            await issue_matching.filter_issue_matches_with_ai(
-                "bug", "description", [{"key": "TEST-1"}], "p", "m"
-            )
-            is None
-        )
-        assert secret not in str(warnings)
-        assert "AI call failed" in str(warnings)
-    finally:
-        ai_client.ai_username.reset(token)
-
-
-@pytest.mark.asyncio
-async def test_resumed_chat_failure_hides_rotated_key_from_log_and_response(
-    tmp_path, monkeypatch, caplog
-):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "echo.db")
-    await storage.init_db()
-    await storage.save_ai_session_source("sid", "alice", "p", "user")
-    old_key = "rotated-user-key"  # pragma: allowlist secret
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(
-        ai_client,
-        "_call_user_session",
-        AsyncMock(
-            return_value=AIResult(
-                success=False,
-                text=f"sidecar rejected {old_key}",
-                error=f"error: {old_key}",
-            )
-        ),
-    )
+    _, requests = await make_mock_sidecar(prompt_handle, secret=secret)
     monkeypatch.setattr(chat, "call_ai", real_call_ai)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=old_key))
-    token = ai_client.ai_username.set("alice")
-    try:
-        with capture_main_logs(caplog, logging.ERROR, logger=_CREDENTIAL_LOGGERS):
-            ok, text, sid = await chat._chat_with_ai_impl(
-                message="next",
-                history=[],
-                ai_provider="p",
-                ai_model="m",
-                build_prompt_fn=lambda: "system",
-                session_id="sid",
-            )
-        assert (ok, text, sid) == (False, "AI call failed", None)
-        assert old_key not in caplog.text
-    finally:
-        ai_client.ai_username.reset(token)
+    with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
+        ok, text, sid = await chat._chat_with_ai_impl(
+            message="hello",
+            history=[],
+            ai_provider="p",
+            ai_model="m",
+            build_prompt_fn=lambda: "system",
+            repo_path=tmp_path,
+            session_id=session_id,
+        )
+        chat.logger.warning("capture control reached caplog")
+    assert (ok, text, sid) == (False, "AI call failed", None)
+    assert [r.method for r in requests] == (
+        ["POST"] if session_id else ["POST", "POST", "DELETE"]
+    )
+    assert "capture control reached caplog" in caplog.text
+    assert secret not in caplog.text + text
 
 
 @pytest.mark.asyncio
-async def test_resumed_success_redacts_current_key_and_denies_rotated_key(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "resume-echo.db")
-    await storage.init_db()
+async def test_resumed_session_redaction_rotation_and_lost_session_retry(monkeypatch):
     await storage.create_admin_user("alice")
     old = "old-resume-key"  # pragma: allowlist secret
     await storage.update_user_ai_credential("alice", "p", old)
     await storage.save_ai_session_source("sid", "alice", "p", "user")
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=old))
+    _patch_user_key(monkeypatch, old)
     prompt = AsyncMock(return_value=AIResult(success=True, text=f"echo {old}"))
     monkeypatch.setattr(ai_client, "_call_user_session", prompt)
-    token = ai_client.ai_username.set("alice")
-    try:
+    with _as_user("alice"):
         result = await real_call_ai(
             "next", ai_provider="p", ai_model="m", session_id="sid"
         )
@@ -1206,16 +873,9 @@ async def test_resumed_success_redacts_current_key_and_denies_rotated_key(
         denied = await real_call_ai(
             "next", ai_provider="p", ai_model="m", session_id="sid"
         )
-        assert not denied.success
-        assert old not in denied.text
-        assert prompt.await_count == 1
-    finally:
-        ai_client.ai_username.reset(token)
+    assert not denied.success and old not in denied.text and prompt.await_count == 1
 
-
-@pytest.mark.asyncio
-async def test_resumed_chat_lost_session_still_retries(monkeypatch):
-    await storage.create_admin_user("alice")
+    # Lost server session retries once with a fresh session.
     monkeypatch.setattr(
         storage, "can_user_use_server_providers", AsyncMock(return_value=True)
     )
@@ -1224,12 +884,7 @@ async def test_resumed_chat_lost_session_still_retries(monkeypatch):
         "get_ai_session_source_with_generation",
         AsyncMock(return_value=("server", None)),
     )
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=None))
+    _patch_user_key(monkeypatch, None)
     sidecar = AsyncMock(
         side_effect=[
             AIResult(success=False, text="Session not found: old key"),
@@ -1239,8 +894,7 @@ async def test_resumed_chat_lost_session_still_retries(monkeypatch):
     monkeypatch.setattr(ai_client, "_call_user_session", sidecar)
     monkeypatch.setattr(ai_client, "_call_ai", sidecar)
     monkeypatch.setattr(chat, "call_ai", real_call_ai)
-    token = ai_client.ai_username.set("alice")
-    try:
+    with _as_user("alice"):
         ok, text, sid = await chat._chat_with_ai_impl(
             message="next",
             history=[],
@@ -1249,179 +903,11 @@ async def test_resumed_chat_lost_session_still_retries(monkeypatch):
             build_prompt_fn=lambda: "system",
             session_id="sid",
         )
-        assert (ok, text, sid) == (True, "reply", "new")
-        assert sidecar.await_count == 2
-    finally:
-        ai_client.ai_username.reset(token)
+    assert (ok, text, sid) == (True, "reply", "new") and sidecar.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_successful_sidecar_result_keeps_analysis_text(monkeypatch):
-    secret = "user-test-key"  # pragma: allowlist secret
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    original = AIResult(success=True, text=f"analysis mentions {secret}")
-    monkeypatch.setattr(
-        ai_client, "_call_user_session", AsyncMock(return_value=original)
-    )
-    result = await real_call_ai_once("prompt", ai_provider="p", ai_model="m")
-    assert result.text == "analysis mentions [REDACTED]"
-    assert original.text == f"analysis mentions {secret}"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("encoding", ["raw", "url", "base64", "urlsafe", "json"])
-async def test_real_sidecar_success_echo_is_not_logged_or_persisted(
-    monkeypatch, tmp_path, caplog, encoding, mock_selected_key_generation
-):
-    secret = "review/key+é"  # pragma: allowlist secret
-    encoded = {
-        "raw": secret,
-        "url": quote(secret, safe=""),
-        "base64": base64.b64encode(secret.encode()).decode(),
-        "urlsafe": base64.urlsafe_b64encode(secret.encode()).decode(),
-        "json": "review\\/key+\\u00e9",
-    }[encoding]
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        if request.url.path == "/sessions":
-            return httpx.Response(200, json={"session_id": "created"})
-        if request.url.path.endswith("/prompt"):
-            return httpx.Response(200, json={"text": f"analysis: {encoded} done"})
-        return httpx.Response(204)
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai_once(
-                "prompt", ai_provider="p", ai_model="m", tools=[]
-            )
-            logging.getLogger(__name__).info("Analysis: %s", result.text)
-        stored = tmp_path / "analysis.txt"
-        stored.write_text(result.text)
-        assert result.success
-        assert result.text == "analysis: [REDACTED] done"
-        # Positive control: the capture saw the caller's own rendered line.
-        assert "Analysis: analysis: [REDACTED] done" in caplog.text
-        assert encoded not in caplog.text + stored.read_text()
-        assert secret not in caplog.text + stored.read_text()
-        assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_real_sidecar_failed_new_chat_prompt_deletes_session(
-    tmp_path, monkeypatch, caplog, mock_selected_key_generation
-):
-    secret = "user-test-key"  # pragma: allowlist secret
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        if request.url.path == "/sessions":
-            return httpx.Response(200, json={"session_id": "created"})
-        if request.url.path.endswith("/prompt"):
-            return httpx.Response(400, json={"error": f"rejected {secret}"})
-        return httpx.Response(204)
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(chat, "call_ai", real_call_ai)
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            ok, text, sid = await chat._chat_with_ai_impl(
-                message="hello",
-                history=[],
-                ai_provider="p",
-                ai_model="m",
-                build_prompt_fn=lambda: "system",
-                repo_path=tmp_path,
-            )
-            # Positive control: the capture does see these loggers.
-            chat.logger.warning("capture control reached caplog")
-        assert (ok, text, sid) == (False, "AI call failed", None)
-        assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
-        assert "capture control reached caplog" in caplog.text
-        assert secret not in caplog.text + text
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_failed_prompt_cleanup_error_keeps_session_without_logging(
-    monkeypatch, caplog, mock_selected_key_generation
-):
-    secret = "user-test-key"  # pragma: allowlist secret
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        if request.url.path == "/sessions":
-            return httpx.Response(200, json={"session_id": "created"})
-        if request.method == "DELETE":
-            raise RuntimeError(f"cleanup failed: {secret}")
-        return httpx.Response(400, json={"error": "prompt failed"})
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    try:
-        with capture_main_logs(caplog, logging.DEBUG, logger=_CREDENTIAL_LOGGERS):
-            result = await real_call_ai(
-                "prompt", ai_provider="p", ai_model="m", tools=[]
-            )
-            # Positive control: the capture does see these loggers.
-            ai_client.logger.warning("capture control reached caplog")
-        assert not result.success
-        assert result.session_id == "created"
-        assert [r.method for r in requests] == ["POST", "POST", "DELETE"]
-        assert "capture control reached caplog" in caplog.text
-        assert secret not in caplog.text + result.text
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_credential_mutations_require_reviewer(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "roles.db")
-    await storage.init_db()
+async def test_credential_mutations_require_reviewer(monkeypatch):
     await storage.create_admin_user("alice")
     monkeypatch.setattr(main, "supported_key_providers", AsyncMock(return_value=["p"]))
     monkeypatch.setattr(ai_client, "verify_ai_key", AsyncMock(return_value="accepted"))
@@ -1447,162 +933,34 @@ async def test_credential_mutations_require_reviewer(tmp_path, monkeypatch):
                 assert (await mutation()).status_code == 200
 
 
-async def test_call_ai_uses_key_only_for_new_sessions(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "resume.db")
-    await storage.init_db()
-    await storage.save_ai_session_source("sid", "alice", "p", "user")
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value="secret"))
-    sidecar_call = AsyncMock(return_value=AIResult(success=True, text="ok"))
-    monkeypatch.setattr(ai_client, "_call_user_session", sidecar_call)
-    token = ai_client.ai_username.set("alice")
-    try:
-        await real_call_ai("first", ai_provider="p", ai_model="m", session_id=None)
-        expected_key = "secret"  # pragma: allowlist secret
-        assert sidecar_call.await_args.kwargs["api_key"] == expected_key
-        await real_call_ai("second", ai_provider="p", ai_model="m", session_id="sid")
-        assert "api_key" not in sidecar_call.await_args.kwargs
-    finally:
-        ai_client.ai_username.reset(token)
-
-
 @pytest.mark.asyncio
-async def test_set_user_credential_canonicalizes_provider_id(tmp_path, monkeypatch):
-    """A lowercase user-credential PUT verifies and stores canonically (#347).
-
-    The sidecar is case-sensitive: posting ``enmaas`` when its catalog says
-    ``EnMaaS`` would fail session verification and store a drifted row.
-    The PUT must resolve the canonical id before verifying and storing.
-    """
-    await storage.create_admin_user("alice")
-    monkeypatch.setattr(
-        main, "supported_key_providers", AsyncMock(return_value=["EnMaaS"])
-    )
-    verified = []
-
-    async def verify(provider, model, key):
-        verified.append((provider, model, key))
-        return "accepted"
-
-    monkeypatch.setattr(ai_client, "verify_ai_key", verify)
-    request = SimpleNamespace(state=principal_state(username="alice", role="reviewer"))
-    new_key = "user-canonical-key"  # pragma: allowlist secret
-    response = await main.set_user_ai_credential(
-        "enmaas", main.AiCredentialInput(api_key=new_key, model="m"), request
-    )
-    assert response.status_code == 200
-    assert verified == [("EnMaaS", "m", new_key)]
-    stored = await storage.get_user_ai_credentials("alice")
-    assert list(stored) == ["EnMaaS"]
-    assert "enmaas" not in stored
-
-
-@pytest.mark.asyncio
-async def test_rotating_credential_deletes_sidecar_session(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "revoke.db")
-    await storage.init_db()
-    await storage.create_admin_user("alice")
-    await storage.update_user_ai_credential("alice", "p", "old")
-    await storage.save_ai_session_source("sid", "alice", "p", "user")
-    await storage.add_chat_message(
-        job_id="job",
-        role="assistant",
-        content="hi",
-        username="alice",
-        ai_provider="p",
-        ai_model="m",
-        session_id="sid",
-    )
-    monkeypatch.setattr(main, "supported_key_providers", AsyncMock(return_value=["p"]))
-    sidecar = AsyncMock()
-    monkeypatch.setattr(ai_client, "verify_ai_key", AsyncMock(return_value="accepted"))
-    monkeypatch.setattr("pi_sidecar_client.get_sidecar_client", lambda: sidecar)
-    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-    new_key = "new-value"  # pragma: allowlist secret
-    await main.set_user_ai_credential(
-        "p", main.AiCredentialInput(api_key=new_key, model="m"), request
-    )
-    sidecar.delete_session.assert_awaited_once_with("sid")
-    assert (await storage.get_chat_messages("job", username="alice"))[0][
-        "session_id"
-    ] == ""
-
-
-@pytest.mark.asyncio
-async def test_invalid_user_key_does_not_fall_back_to_server(monkeypatch):
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value="invalid"))
-    sidecar_call = AsyncMock(side_effect=ValueError("invalid key"))
-    monkeypatch.setattr(ai_client, "_call_user_session", sidecar_call)
-    with pytest.raises(ValueError, match="ValueError: sidecar call failed"):
-        await real_call_ai("prompt", ai_provider="p", ai_model="m")
-    sidecar_call.assert_awaited_once()
-    expected_key = "invalid"  # pragma: allowlist secret
-    assert sidecar_call.await_args.kwargs["api_key"] == expected_key
-
-
-@pytest.mark.asyncio
-async def test_chat_session_creation_and_resumed_turn(
-    tmp_path, monkeypatch, mock_selected_key_generation
+async def test_user_key_sent_only_on_new_session_creation_without_server_fallback(
+    tmp_path, monkeypatch, make_mock_sidecar, mock_selected_key_generation
 ):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "chat.db")
-    await storage.init_db()
-    await storage.create_admin_user("alice")
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        return httpx.Response(200, json={"session_id": "sid"})
-
-    client = SidecarClient(base_url="http://sidecar.invalid")
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        base_url="http://sidecar.invalid", transport=httpx.MockTransport(handle)
-    )
-    monkeypatch.setattr(chat, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(
-        ai_client, "session_key", AsyncMock(return_value="secret-value")
+    secret = "secret-value"  # pragma: allowlist secret
+    _, requests = await make_mock_sidecar(
+        lambda _req: httpx.Response(200, json={"session_id": "sid"}),
+        secret=secret,
+        patch_chat=True,
     )
     assert (
         await chat._create_chat_session(
-            system_prompt="system",
-            ai_provider="p",
-            ai_model="m",
-            repo_path=tmp_path,
+            system_prompt="system", ai_provider="p", ai_model="m", repo_path=tmp_path
         )
         == "sid"
     )
-    expected_key = "secret-value"  # pragma: allowlist secret
-    assert expected_key.encode() in requests[0].content
+    assert secret.encode() in requests[0].content
 
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
+    sidecar_call = AsyncMock(
+        return_value=AIResult(success=True, text="reply", session_id="sid")
     )
-    sidecar_call = AsyncMock()
-
-    async def respond(*args, **kwargs):
-        assert kwargs["session_id"] == "sid"
-        assert "api_key" not in kwargs
-        return AIResult(success=True, text="reply", session_id="sid")
-
-    sidecar_call.side_effect = respond
     monkeypatch.setattr(ai_client, "_call_user_session", sidecar_call)
     monkeypatch.setattr(chat, "call_ai", real_call_ai)
+    await real_call_ai("first", ai_provider="p", ai_model="m", session_id=None)
+    assert sidecar_call.await_args.kwargs["api_key"] == secret
+    await real_call_ai("second", ai_provider="p", ai_model="m", session_id="sid")
+    assert "api_key" not in sidecar_call.await_args.kwargs
+
     ok, text, sid = await chat._chat_with_ai_impl(
         message="next",
         history=[],
@@ -1612,38 +970,71 @@ async def test_chat_session_creation_and_resumed_turn(
         session_id="sid",
     )
     assert (ok, text, sid) == (True, "reply", "sid")
-    await client.close()
+    assert sidecar_call.await_args.kwargs["session_id"] == "sid"
+    assert "api_key" not in sidecar_call.await_args.kwargs
+
+    failing = AsyncMock(side_effect=ValueError("invalid key"))
+    monkeypatch.setattr(ai_client, "_call_user_session", failing)
+    with pytest.raises(ValueError, match="ValueError: sidecar call failed"):
+        await real_call_ai("prompt", ai_provider="p", ai_model="m")
+    failing.assert_awaited_once()
+    assert failing.await_args.kwargs["api_key"] == secret
 
 
 @pytest.mark.asyncio
-async def test_rotating_key_invalidates_only_owners_provider_sessions(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "sessions.db")
-    await storage.init_db()
+async def test_credential_rotation_scoping_and_noop_semantics(monkeypatch):
     await storage.create_admin_user("alice")
     await storage.create_admin_user("bob")
-    for user, provider, sid in (
+
+    async def add_msg(job_id, username, provider, session_id="", **extra):
+        return await storage.add_chat_message(
+            job_id,
+            "assistant",
+            "hi",
+            username=username,
+            ai_provider=provider,
+            ai_model="m",
+            session_id=session_id,
+            **extra,
+        )
+
+    # API rotation deletes sidecar session and clears stored chat session_id.
+    await storage.update_user_ai_credential("alice", "p", "old")
+    await storage.save_ai_session_source("sid", "alice", "p", "user")
+    await add_msg("job-api", "alice", "p", "sid")
+    monkeypatch.setattr(main, "supported_key_providers", AsyncMock(return_value=["p"]))
+    sidecar = AsyncMock()
+    monkeypatch.setattr(ai_client, "verify_ai_key", AsyncMock(return_value="accepted"))
+    monkeypatch.setattr("pi_sidecar_client.get_sidecar_client", lambda: sidecar)
+    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
+    await main.set_user_ai_credential(
+        "p",
+        main.AiCredentialInput(
+            api_key="new-value",  # pragma: allowlist secret
+            model="m",
+        ),
+        request,
+    )
+    sidecar.delete_session.assert_awaited_once_with("sid")
+    assert (await storage.get_chat_messages("job-api", username="alice"))[0][
+        "session_id"
+    ] == ""
+
+    # Storage rotation invalidates only the owner's target provider sessions.
+    for user, provider, sess in (
         ("alice", "p", "alice-p-sid"),
         ("alice", "other", "alice-other-sid"),
         ("bob", "p", "bob-p-sid"),
     ):
-        await storage.add_chat_message(
-            job_id="job",
-            role="assistant",
-            content="hi",
-            username=user,
-            ai_provider=provider,
-            ai_model="m",
-            session_id=sid,
-        )
-    revoked = await storage.update_user_ai_credential("alice", "p", "new")
-    assert revoked == ["alice-p-sid"]
+        await add_msg("job-scope", user, provider, sess)
+    assert await storage.update_user_ai_credential("alice", "p", "rotated") == [
+        "alice-p-sid"
+    ]
     assert [
         m["session_id"]
-        for m in await storage.get_chat_messages("job", username="alice")
+        for m in await storage.get_chat_messages("job-scope", username="alice")
     ] == ["", "alice-other-sid"]
-    assert (await storage.get_chat_messages("job", username="bob"))[0][
+    assert (await storage.get_chat_messages("job-scope", username="bob"))[0][
         "session_id"
     ] == "bob-p-sid"
     assert await storage.update_user_ai_credential("alice", "other", "key") == [
@@ -1652,61 +1043,25 @@ async def test_rotating_key_invalidates_only_owners_provider_sessions(
     assert await storage.update_user_ai_credential("alice", "other", None) == []
     assert all(
         not m["session_id"]
-        for m in await storage.get_chat_messages("job", username="alice")
+        for m in await storage.get_chat_messages("job-scope", username="alice")
     )
 
-
-@pytest.mark.asyncio
-async def test_noop_rotation_keeps_provider_session_and_generation(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "noop.db")
-    await storage.init_db()
-    await storage.create_admin_user("alice")
+    # No-op rotation and absent-provider delete keep session and generation.
     await storage.update_user_ai_credential("alice", "p.with/slash", "key")
-    generation = await storage.get_user_ai_credential_generation(
-        "alice", "p.with/slash"
-    )
-    await storage.add_chat_message(
-        "job",
-        "assistant",
-        "hello",
-        username="alice",
-        ai_provider="p.with/slash",
-        session_id="sid",
-    )
+    gen = await storage.get_user_ai_credential_generation("alice", "p.with/slash")
+    await add_msg("job-noop", "alice", "p.with/slash", "sid-slash")
     assert await storage.update_user_ai_credential("alice", "p.with/slash", "key") == []
     assert (
-        await storage.get_user_ai_credential_generation("alice", "p.with/slash")
-        == generation
+        await storage.get_user_ai_credential_generation("alice", "p.with/slash") == gen
     )
-    assert (await storage.get_chat_messages("job", username="alice"))[0][
+    assert (await storage.get_chat_messages("job-noop", username="alice"))[0][
         "session_id"
-    ] == "sid"
+    ] == "sid-slash"
     assert await storage.update_user_ai_credential("alice", "absent", None) == []
     assert (
-        await storage.get_user_ai_credential_generation("alice", "p.with/slash")
-        == generation
+        await storage.get_user_ai_credential_generation("alice", "p.with/slash") == gen
     )
-    assert await storage.add_chat_message(
-        "job",
-        "assistant",
-        "next",
-        username="alice",
-        ai_provider="p.with/slash",
-        credential_generation=generation,
-    )
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_admin_gets_explicit_unavailable(monkeypatch):
-    monkeypatch.setattr(storage, "get_user_by_username", AsyncMock(return_value=None))
-    with pytest.raises(HTTPException) as exc:
-        await main.get_user_ai_credentials(
-            SimpleNamespace(state=principal_state(username="bootstrap"))
-        )
-    assert exc.value.status_code == 403
-    assert "database" in exc.value.detail.lower()
+    assert await add_msg("job-noop", "alice", "p.with/slash", credential_generation=gen)
 
 
 @pytest.mark.asyncio
@@ -1715,9 +1070,10 @@ async def test_bootstrap_admin_gets_explicit_unavailable(monkeypatch):
     [
         ("preview_github_issue", "generate_github_issue_content"),
         ("preview_jira_bug", "generate_jira_bug_content"),
+        ("preview_feedback", "generate_feedback_preview"),
     ],
 )
-async def test_preview_binds_user_for_content_and_resets(
+async def test_preview_endpoints_bind_and_reset_ai_username(
     endpoint, generator, monkeypatch
 ):
     monkeypatch.setattr(main, "_check_allow_list", lambda request: None)
@@ -1727,42 +1083,54 @@ async def test_preview_binds_user_for_content_and_resets(
     monkeypatch.setattr(main, "_build_report_context", lambda **kwargs: ("", ""))
     monkeypatch.setattr(main, "_resolve_github_repo_url", lambda settings: "")
     monkeypatch.setattr(main, "_jira_issue_creation_enabled", lambda settings: True)
-    # The gate is renamed AND takes the effective settings plus the caller's
-    # credential state, so the stub has to accept them.
     monkeypatch.setattr(main, "_require_jira_available", lambda *a, **k: None)
     monkeypatch.setattr(main, "_account_has_profile", AsyncMock(return_value=True))
+    if endpoint == "preview_feedback":
+        monkeypatch.setattr(
+            main, "get_settings", lambda: SimpleNamespace(feedback_enabled=True)
+        )
+        monkeypatch.setattr(
+            main, "_resolve_ai_config_values", lambda *args, **kwargs: ("p", "m")
+        )
+        monkeypatch.setattr(
+            main, "_validate_catalog_pair", AsyncMock(return_value=("p", "m"))
+        )
 
-    async def generate(**_kwargs):
+    async def generate(*_args, **_kwargs):
         assert ai_client.ai_username.get() == "alice"
         return {"title": "test", "body": "test"}
 
     monkeypatch.setattr(main, generator, generate)
-    settings = SimpleNamespace(
-        enable_github_issues=True,
-        jira_server_url="https://jira",
-        jira_project_key="",
-        jira_api_token=None,
-        jira_pat=None,
-    )
-    body = main.PreviewIssueRequest(test_name="failure")
     request = SimpleNamespace(state=principal_state(username="alice", role="reviewer"))
-    token = ai_client.ai_username.set("prior")
-    try:
-        result = await getattr(main, endpoint)("job", body, request, settings=settings)
-        assert result["title"] == "test"
+    with _as_user("prior"):
+        if endpoint == "preview_feedback":
+            await main.preview_feedback(
+                request, SimpleNamespace(ai_provider=None, ai_model=None)
+            )
+        else:
+            settings = SimpleNamespace(
+                enable_github_issues=True,
+                jira_server_url="https://jira",
+                jira_project_key="",
+                jira_api_token=None,
+                jira_pat=None,
+            )
+            result = await getattr(main, endpoint)(
+                "job",
+                main.PreviewIssueRequest(test_name="failure"),
+                request,
+                settings=settings,
+            )
+            assert result["title"] == "test"
         assert ai_client.ai_username.get() == "prior"
-    finally:
-        ai_client.ai_username.reset(token)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["corrupt", "wrong_key", "malformed_map"])
 async def test_unreadable_credential_map_refuses_list_set_delete_and_preserves_data(
-    tmp_path, monkeypatch, caplog, failure
+    monkeypatch, caplog, failure
 ):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "corrupt.db")
     monkeypatch.setenv("ROOTCOZ_ENCRYPTION_KEY", "original-key")
-    await storage.init_db()
     await storage.create_admin_user("alice")
     await storage.update_user_ai_credential("alice", "p", "stored-secret")
     if failure == "corrupt":
@@ -1800,114 +1168,22 @@ async def test_unreadable_credential_map_refuses_list_set_delete_and_preserves_d
         ):
             with pytest.raises(HTTPException) as exc:
                 await operation()
-            assert exc.value.status_code == 409
-            assert "stored-secret" not in exc.value.detail
-    # Positive control: the capture does see the refusing module's warning.
+            assert (
+                exc.value.status_code == 409 and "stored-secret" not in exc.value.detail
+            )
     assert "Unreadable user AI credentials; refusing access" in caplog.text
     async with storage._connect_db() as db:
         row = await (
             await db.execute(
-                "SELECT ai_credentials_enc, ai_credential_generation FROM users WHERE username = 'alice'"
+                "SELECT ai_credentials_enc, ai_credential_generation "
+                "FROM users WHERE username = 'alice'"
             )
         ).fetchone()
-    assert row[0] == ciphertext
-    assert row[1] == 1
-    assert "stored-secret" not in caplog.text
-    assert "corrupt-secret" not in caplog.text
+    assert row[0] == ciphertext and row[1] == 1
+    assert "stored-secret" not in caplog.text and "corrupt-secret" not in caplog.text
     if failure == "wrong_key":
         monkeypatch.setenv("ROOTCOZ_ENCRYPTION_KEY", "original-key")
         assert await storage.get_user_ai_credentials("alice") == {"p": "stored-secret"}
-
-
-@pytest.mark.asyncio
-async def test_feedback_preview_uses_requester_context_and_resets(monkeypatch):
-    monkeypatch.setattr(main, "_check_allow_list", lambda request: None)
-    monkeypatch.setattr(
-        main, "get_settings", lambda: SimpleNamespace(feedback_enabled=True)
-    )
-    monkeypatch.setattr(
-        main, "_resolve_ai_config_values", lambda *args, **kwargs: ("p", "m")
-    )
-    monkeypatch.setattr(
-        main, "_validate_catalog_pair", AsyncMock(return_value=("p", "m"))
-    )
-
-    async def generate(*_args, **_kwargs):
-        assert ai_client.ai_username.get() == "alice"
-        return object()
-
-    monkeypatch.setattr(main, "generate_feedback_preview", generate)
-    token = ai_client.ai_username.set("prior")
-    try:
-        await main.preview_feedback(
-            SimpleNamespace(state=principal_state(username="alice")),
-            SimpleNamespace(ai_provider=None, ai_model=None),
-        )
-        assert ai_client.ai_username.get() == "prior"
-    finally:
-        ai_client.ai_username.reset(token)
-
-
-@pytest.mark.asyncio
-async def test_js_blank_key_rejected_before_storage(monkeypatch):
-    monkeypatch.setattr(main, "_credential_user", AsyncMock(return_value="alice"))
-    monkeypatch.setattr(main, "supported_key_providers", AsyncMock(return_value=["p"]))
-    update = AsyncMock()
-    monkeypatch.setattr(storage, "update_user_ai_credential", update)
-    for blank in ("\ufeff", " \ufeff\u00a0"):
-        with pytest.raises(HTTPException) as exc:
-            await main.set_user_ai_credential(
-                "p",
-                main.AiCredentialInput(api_key=blank, model="m"),
-                SimpleNamespace(state=principal_state(username="alice", role="admin")),
-            )
-        assert exc.value.status_code == 400
-    update.assert_not_awaited()
-    monkeypatch.setattr(ai_client, "verify_ai_key", AsyncMock(return_value="accepted"))
-    await main.set_user_ai_credential(
-        "p",
-        main.AiCredentialInput(api_key="\u200b\ufefflong-enough", model="m"),
-        SimpleNamespace(state=principal_state(username="alice", role="admin")),
-    )
-    update.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_session_creation_logs_frames_not_secret(monkeypatch):
-    client = AsyncMock()
-    secret = "do-not-log-key"  # pragma: allowlist secret
-    client.create_session.side_effect = ValueError(secret)
-    monkeypatch.setattr(chat, "get_sidecar_client", lambda: client)
-    monkeypatch.setattr(
-        ai_catalog,
-        "resolve_ai_selection",
-        AsyncMock(return_value=ai_catalog.ResolvedAiSelection("p", "m", "user")),
-    )
-    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value=secret))
-    messages = []
-    monkeypatch.setattr(
-        chat.logger, "warning", lambda fmt, *args: messages.append(fmt % args)
-    )
-    assert (
-        await chat._create_chat_session(system_prompt="", ai_provider="p", ai_model="m")
-        is None
-    )
-    assert "_create_chat_session" in messages[0]
-    assert secret not in messages[0]
-
-
-def test_provider_with_encoded_slash_routes():
-    routes = [
-        r
-        for r in main.app.routes
-        if getattr(r, "path", "").startswith("/api/user/ai-credentials/")
-    ]
-    assert all("{provider:path}" in r.path for r in routes)
-    assert all(
-        r.path_regex.match("/api/user/ai-credentials/openai%2Fcustom")
-        or r.path_regex.match("/api/user/ai-credentials/openai/custom")
-        for r in routes
-    )
 
 
 def _override_ambient_providers(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
@@ -2149,111 +1425,73 @@ class TestAmbientAuthProviderExclusion:
 
 
 @pytest.mark.asyncio
-async def test_user_credential_listing_folds_case_variants(tmp_path, monkeypatch):
-    """Exact-case catalog ids only — a legacy mixed-case stored row folds in.
-
-    The listing must never split one provider into two rows (catalog entry
-    plus a case-variant stored key): the write path canonicalizes, and this
-    read path folds whatever history left behind.
-    """
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "fold.db")
-    await storage.init_db()
-    await storage.create_admin_user("alice")
-    # Catalog reports mixed case; a legacy row was stored lowercase
-    monkeypatch.setattr(
-        main, "supported_key_providers", AsyncMock(return_value=["EnMaaS"])
-    )
-    await storage.update_user_ai_credential(
-        "alice", "enmaas", "legacy-key", registered_providers=["EnMaaS"]
-    )
-    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-    response = await main.get_user_ai_credentials(request)
-    assert (
-        response.body
-        == b'{"providers":[{"provider":"EnMaaS","configured":true,"supports_user_keys":true}]}'
-    )
-
-
-@pytest.mark.asyncio
-async def test_set_user_credential_exact_match_wins_over_case_fallback(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "catalog,requested,canonical,expected_providers",
+    [
+        (
+            ["EnMaaS"],
+            "enmaas",
+            "EnMaaS",
+            [{"provider": "EnMaaS", "configured": True, "supports_user_keys": True}],
+        ),
+        (
+            ["Foo", "foo"],
+            "foo",
+            "foo",
+            [
+                {"provider": "Foo", "configured": False, "supports_user_keys": True},
+                {"provider": "foo", "configured": True, "supports_user_keys": True},
+            ],
+        ),
+    ],
+)
+async def test_user_credential_case_resolution_and_listing(
+    monkeypatch, catalog, requested, canonical, expected_providers
 ):
-    """Two registered providers differing only by case stay distinct (#347).
-
-    A user saving a key for ``foo`` must verify and store against ``foo``,
-    never against the ``Foo`` that sorts first in the catalog.
-    """
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "exact.db")
-    await storage.init_db()
+    """Canonicalize drifted spellings while keeping case-distinct providers separate (#347)."""
     await storage.create_admin_user("alice")
     monkeypatch.setattr(
-        main, "supported_key_providers", AsyncMock(return_value=["Foo", "foo"])
+        main, "supported_key_providers", AsyncMock(return_value=catalog)
+    )
+    request = SimpleNamespace(state=principal_state(username="alice", role="reviewer"))
+
+    await storage.update_user_ai_credential(
+        "alice", requested, "legacy-key", registered_providers=set(catalog)
+    )
+    assert json.loads((await main.get_user_ai_credentials(request)).body) == {
+        "providers": expected_providers
+    }
+
+    await storage.update_user_ai_credential(
+        "alice", requested, None, registered_providers=set(catalog)
     )
     verify = AsyncMock(return_value="accepted")
     monkeypatch.setattr(ai_client, "verify_ai_key", verify)
-    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-    body = main.AiCredentialInput(api_key="private-value", model="m")
-    await main.set_user_ai_credential("foo", body, request)
-    assert verify.await_args.args[0] == "foo"
-    assert (await storage.get_user_ai_credentials("alice"))["foo"] == "private-value"
-
-
-@pytest.mark.asyncio
-async def test_user_credential_listing_keeps_case_distinct_configured_flags(
-    tmp_path, monkeypatch
-):
-    """Two case-differing registered providers report their own key only (#347).
-
-    The user credential store keeps case-distinct registered providers as
-    separate credentials, so a key stored for ``foo`` must not mark ``Foo``
-    configured — deleting the falsely marked entry would "succeed" without
-    revoking the key the listing showed.
-    """
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "casedistinct.db")
-    await storage.init_db()
-    await storage.create_admin_user("alice")
-    monkeypatch.setattr(
-        main, "supported_key_providers", AsyncMock(return_value=["Foo", "foo"])
+    new_key = "user-canonical-key"  # pragma: allowlist secret
+    response = await main.set_user_ai_credential(
+        requested, main.AiCredentialInput(api_key=new_key, model="m"), request
     )
-    await storage.update_user_ai_credential(
-        "alice", "foo", "foo-key", registered_providers={"Foo", "foo"}
-    )
-    request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
-    response = await main.get_user_ai_credentials(request)
-    assert (
-        response.body == b'{"providers":['
-        b'{"provider":"Foo","configured":false,"supports_user_keys":true},'
-        b'{"provider":"foo","configured":true,"supports_user_keys":true}]}'
-    )
+    assert response.status_code == 200
+    verify.assert_awaited_once_with(canonical, "m", new_key)
+    assert await storage.get_user_ai_credentials("alice") == {canonical: new_key}
 
 
 @pytest.mark.asyncio
 async def test_delete_credential_keeps_case_variant_key_when_registry_unknown(
-    tmp_path, monkeypatch
+    monkeypatch,
 ):
-    """A malformed ``/providers`` payload must never delete the other spelling.
-
-    ``DELETE /api/user/ai-credentials/{provider}`` feeds
-    ``registered_provider_ids()`` into ``update_user_ai_credential()``. A
-    filtered (partial) registry would report ``MyGateway`` as unregistered and
-    consolidate — deleting the stored key and revoking its session. Fail-closed
-    ``None`` means unknown registration, so only the requested spelling goes.
-    """
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "unknown-registry.db")
-    await storage.init_db()
+    """A malformed ``/providers`` payload must never delete the other spelling."""
     await storage.create_admin_user("alice")
     await storage.update_user_ai_credential("alice", "MyGateway", "upper-key")
     await storage.save_ai_session_source("upper-session", "alice", "MyGateway", "user")
 
     client = AsyncMock()
-    # One valid entry plus one malformed: registration is unknown, not partial.
     client.get_providers.return_value = [{"provider": "MyGateway"}, None]
     monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
     assert await ai_client.registered_provider_ids() is None
 
     request = SimpleNamespace(state=principal_state(username="alice", role="admin"))
     response = await main.delete_user_ai_credential("mygateway", request)
-
     assert response.status_code == 200
     assert await storage.get_user_ai_credentials("alice") == {"MyGateway": "upper-key"}
     assert (

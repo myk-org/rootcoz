@@ -256,10 +256,15 @@ def test_sso_sections_and_conditional_visibility(client):
         assert by_key[generic]["section"] == "sso", generic
         assert "section_collapsible" not in by_key[generic], generic
 
-    for key, sec in (("jenkins_url", "jenkins"), ("prow_url", "prow")):
-        assert by_key[key]["section"] == sec
-        assert "section_collapsible" not in by_key[key]
-        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER
+    # Collapsible CI Sources sub-sections (#749, #769) — never treated as SSO providers.
+    for key, sec, label in (
+        ("jenkins_url", "jenkins", "Jenkins"),
+        ("prow_url", "prow", "Prow"),
+    ):
+        assert by_key[key]["section"] == sec, key
+        assert by_key[key]["section_label"] == label, key
+        assert by_key[key]["section_collapsible"] is True, key
+        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
     # Non-collapsible Support Chat sub-section (#752) conditional on feature flag.
     support_chat_conditional = {

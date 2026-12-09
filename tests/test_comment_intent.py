@@ -2,11 +2,13 @@
 
 import asyncio
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from pi_sidecar_client import AIResult
+from starlette.testclient import TestClient
 
 from rootcoz import storage
 from tests.conftest import build_test_env
@@ -16,145 +18,132 @@ _ADMIN_AUTH_HEADERS = {
 }  # pragma: allowlist secret
 
 
-@pytest.fixture
-def _mock_settings(temp_db_path: Path):
-    """Mock settings with AI provider configured."""
-    env = build_test_env(
-        AI_PROVIDER="gemini",
-        AI_MODEL="gemini-2.5-flash",
-        DB_PATH=str(temp_db_path),
-        GEMINI_API_KEY="test-key",  # pragma: allowlist secret
-    )
-    with patch.dict(os.environ, env, clear=True):
-        from rootcoz.config import clear_settings_cache
+@contextmanager
+def _intent_client(temp_db_path: Path, *, with_ai_env: bool = True):
+    """Build a TestClient with or without server-level AI env vars."""
+    env_kwargs: dict[str, str] = {"DB_PATH": str(temp_db_path)}
+    if with_ai_env:
+        env_kwargs.update(
+            AI_PROVIDER="gemini",
+            AI_MODEL="gemini-2.5-flash",
+            GEMINI_API_KEY="test-key",  # pragma: allowlist secret
+        )
+    env = build_test_env(**env_kwargs)
+    if not with_ai_env:
+        env.pop("AI_PROVIDER", None)
+        env.pop("AI_MODEL", None)
 
+    from rootcoz.config import clear_settings_cache
+    from rootcoz.main import app
+
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(storage, "DB_PATH", temp_db_path),
+    ):
         clear_settings_cache()
         try:
-            yield
+            with TestClient(app, headers=_ADMIN_AUTH_HEADERS) as c:
+                yield c
         finally:
             clear_settings_cache()
 
 
-@pytest.fixture
-def client(_mock_settings, temp_db_path: Path):
-    """Create a test client with mocked dependencies."""
+def _store_job_with_ai_config(
+    temp_db_path: Path, job_id: str, ai_provider: str, ai_model: str
+) -> None:
+    result_data = {
+        "job_id": job_id,
+        "status": "completed",
+        "summary": "test",
+        "request_params": {"ai_provider": ai_provider, "ai_model": ai_model},
+        "failures": [],
+    }
+
+    async def _save() -> None:
+        await storage.init_db()
+        await storage.save_result(job_id, "http://jenkins/1", "completed", result_data)
+
     with patch.object(storage, "DB_PATH", temp_db_path):
-        from starlette.testclient import TestClient
+        asyncio.run(_save())
 
-        from rootcoz.main import app
 
-        with TestClient(app, headers=_ADMIN_AUTH_HEADERS) as c:
-            yield c
+@pytest.fixture
+def client(temp_db_path: Path):
+    with _intent_client(temp_db_path, with_ai_env=True) as c:
+        yield c
 
 
 class TestAnalyzeCommentIntent:
     """Tests for /api/analyze-comment-intent endpoint."""
 
-    def test_comment_suggests_reviewed(self, client) -> None:
-        """Comment with a bug link implies reviewed."""
-        ai_response = AIResult(
-            success=True,
-            text='{"suggests_reviewed": true, "reason": "Bug filed with Jira link"}',
-        )
+    @pytest.mark.parametrize(
+        ("ai_response", "comment", "expected_reviewed", "expected_reason"),
+        [
+            pytest.param(
+                AIResult(
+                    success=True,
+                    text='{"suggests_reviewed": true, "reason": "Bug filed with Jira link"}',
+                ),
+                "Filed JIRA-123 for this failure",
+                True,
+                "Bug filed with Jira link",
+                id="suggests_reviewed",
+            ),
+            pytest.param(
+                AIResult(
+                    success=True,
+                    text='{"suggests_reviewed": false, "reason": "Sharing a URL for context"}',
+                ),
+                "Here's the docs link: https://docs.example.com/troubleshooting",
+                False,
+                "Sharing a URL for context",
+                id="context_only",
+            ),
+            pytest.param(
+                AIResult(success=False, text="AI service unavailable"),
+                "Fixed in commit abc123",
+                False,
+                "",
+                id="ai_failure_default",
+            ),
+            pytest.param(
+                AIResult(success=True, text="This is not valid JSON at all"),
+                "some comment",
+                False,
+                "",
+                id="invalid_json_default",
+            ),
+        ],
+    )
+    def test_intent_classification_and_fallbacks(
+        self,
+        client: TestClient,
+        ai_response: AIResult,
+        comment: str,
+        expected_reviewed: bool,
+        expected_reason: str,
+    ) -> None:
         with patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai:
             response = client.post(
-                "/api/analyze-comment-intent",
-                json={"comment": "Filed JIRA-123 for this failure"},
+                "/api/analyze-comment-intent", json={"comment": comment}
             )
-
         assert response.status_code == 200
         data = response.json()
-        assert data["suggests_reviewed"] is True
-        assert data["reason"] == "Bug filed with Jira link"
+        assert data["suggests_reviewed"] is expected_reviewed
+        assert data["reason"] == expected_reason
         mock_ai.assert_called_once()
 
-    def test_comment_does_not_suggest_reviewed(self, client) -> None:
-        """Comment sharing a URL for context does not imply reviewed."""
-        ai_response = AIResult(
-            success=True,
-            text='{"suggests_reviewed": false, "reason": "Sharing a URL for context, no resolution indicated"}',
-        )
-        with patch("rootcoz.main.call_ai_once", return_value=ai_response):
-            response = client.post(
-                "/api/analyze-comment-intent",
-                json={
-                    "comment": "Here's the docs link: https://docs.example.com/troubleshooting"
-                },
-            )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["suggests_reviewed"] is False
-
-    def test_ai_failure_returns_false(self, client) -> None:
-        """AI call failure returns safe default (suggests_reviewed=False)."""
-        ai_response = AIResult(
-            success=False,
-            text="AI service unavailable",
-        )
-        with patch("rootcoz.main.call_ai_once", return_value=ai_response):
-            response = client.post(
-                "/api/analyze-comment-intent",
-                json={"comment": "Fixed in commit abc123"},
-            )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["suggests_reviewed"] is False
-        assert data["reason"] == ""
-
-    def test_ai_returns_invalid_json(self, client) -> None:
-        """Unparseable AI response returns safe default."""
-        ai_response = AIResult(
-            success=True,
-            text="This is not valid JSON at all",
-        )
-        with patch("rootcoz.main.call_ai_once", return_value=ai_response):
-            response = client.post(
-                "/api/analyze-comment-intent",
-                json={"comment": "some comment"},
-            )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["suggests_reviewed"] is False
-
-    def test_records_ai_usage(self, client) -> None:
-        """Token usage is recorded for comment intent calls."""
-        ai_response = AIResult(
-            success=True,
-            text='{"suggests_reviewed": false, "reason": "test"}',
-        )
-        with (
-            patch("rootcoz.main.call_ai_once", return_value=ai_response),
-            patch("rootcoz.token_tracking.record_ai_usage") as mock_record,
-        ):
-            response = client.post(
-                "/api/analyze-comment-intent",
-                json={"comment": "test comment"},
-            )
-
-        assert response.status_code == 200
-        mock_record.assert_called_once()
-        call_kwargs = mock_record.call_args
-        assert call_kwargs.kwargs["job_id"] == "comment-intent"
-        assert call_kwargs.kwargs["call_type"] == "comment_intent"
-
-    def test_missing_comment_field(self, client) -> None:
-        """Missing comment field returns 422."""
-        response = client.post(
-            "/api/analyze-comment-intent",
-            json={},
-        )
-        assert response.status_code == 422
-
-    def test_accepts_ai_provider_and_model(self, client) -> None:
-        """Request body can include optional ai_provider and ai_model."""
+    def test_records_usage_and_forwards_provider_and_model(
+        self, client: TestClient
+    ) -> None:
         ai_response = AIResult(
             success=True,
             text='{"suggests_reviewed": true, "reason": "Bug filed"}',
         )
-        with patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai:
+        with (
+            patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai,
+            patch("rootcoz.token_tracking.record_ai_usage") as mock_record,
+        ):
             response = client.post(
                 "/api/analyze-comment-intent",
                 json={
@@ -163,205 +152,135 @@ class TestAnalyzeCommentIntent:
                     "ai_model": "claude-sonnet-4-20250514",
                 },
             )
-
         assert response.status_code == 200
         assert response.json()["suggests_reviewed"] is True
-        call_kwargs = mock_ai.call_args
-        assert call_kwargs.kwargs["ai_provider"] == "claude"
-        assert call_kwargs.kwargs["ai_model"] == "claude-sonnet-4-20250514"
+        assert mock_ai.call_args.kwargs["ai_provider"] == "claude"
+        assert mock_ai.call_args.kwargs["ai_model"] == "claude-sonnet-4-20250514"
+        mock_record.assert_called_once()
+        assert mock_record.call_args.kwargs["job_id"] == "comment-intent"
+        assert mock_record.call_args.kwargs["call_type"] == "comment_intent"
+
+    def test_missing_comment_field_returns_422(self, client: TestClient) -> None:
+        assert client.post("/api/analyze-comment-intent", json={}).status_code == 422
 
 
 class TestAnalyzeCommentIntentJobFallback:
-    """Tests for AI config fallback from the analyzed job's stored config."""
+    """Tests for AI config fallback and precedence across body, env, and stored job."""
 
-    @pytest.fixture
-    def _mock_settings_no_ai(self, temp_db_path: Path):
-        """Mock settings with NO AI provider/model env vars."""
-        env = build_test_env(
-            DB_PATH=str(temp_db_path),
-        )
-        # Remove AI_PROVIDER and AI_MODEL so env fallback is empty
-        env.pop("AI_PROVIDER", None)
-        env.pop("AI_MODEL", None)
-        with patch.dict(os.environ, env, clear=True):
-            from rootcoz.config import clear_settings_cache
-
-            clear_settings_cache()
-            try:
-                yield
-            finally:
-                clear_settings_cache()
-
-    @pytest.fixture
-    def client_no_ai(self, _mock_settings_no_ai, temp_db_path: Path):
-        """Test client without server-level AI config."""
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            from starlette.testclient import TestClient
-
-            from rootcoz.main import app
-
-            with TestClient(app, headers=_ADMIN_AUTH_HEADERS) as c:
-                yield c
-
-    @staticmethod
-    def _store_job_with_ai_config(
-        temp_db_path: Path, job_id: str, ai_provider: str, ai_model: str
-    ):
-        """Store a job result with AI config in request_params."""
-        result_data = {
-            "job_id": job_id,
-            "status": "completed",
-            "summary": "test",
-            "request_params": {
-                "ai_provider": ai_provider,
-                "ai_model": ai_model,
-            },
-            "failures": [],
-        }
-
-        async def _save():
-            await storage.init_db()
-            await storage.save_result(
-                job_id, "http://jenkins/1", "completed", result_data
-            )
-
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            asyncio.run(_save())
-
-    def test_fallback_to_job_ai_config(self, client_no_ai, temp_db_path: Path) -> None:
-        """When no env vars or body AI config, fall back to job's stored config."""
-        self._store_job_with_ai_config(
-            temp_db_path, "job-123", "claude", "claude-sonnet-4-20250514"
-        )
+    @pytest.mark.parametrize(
+        ("with_ai_env", "job_ai", "body_extra", "expected_provider", "expected_model"),
+        [
+            pytest.param(
+                False,
+                ("claude", "claude-sonnet-4-20250514"),
+                {},
+                "claude",
+                "claude-sonnet-4-20250514",
+                id="job_fallback",
+            ),
+            pytest.param(
+                False,
+                ("gemini", "gemini-2.5-flash"),
+                {"ai_provider": "claude", "ai_model": "claude-sonnet-4-20250514"},
+                "claude",
+                "claude-sonnet-4-20250514",
+                id="body_over_job",
+            ),
+            pytest.param(
+                True,
+                ("claude", "claude-sonnet-4-20250514"),
+                {},
+                "gemini",
+                "gemini-2.5-flash",
+                id="env_over_job",
+            ),
+        ],
+    )
+    def test_ai_config_precedence(
+        self,
+        temp_db_path: Path,
+        with_ai_env: bool,
+        job_ai: tuple[str, str],
+        body_extra: dict,
+        expected_provider: str,
+        expected_model: str,
+    ) -> None:
+        _store_job_with_ai_config(temp_db_path, "job-1", *job_ai)
         ai_response = AIResult(
-            success=True,
-            text='{"suggests_reviewed": true, "reason": "Bug filed"}',
+            success=True, text='{"suggests_reviewed": true, "reason": "ok"}'
         )
-        with patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai:
-            response = client_no_ai.post(
+        with (
+            _intent_client(temp_db_path, with_ai_env=with_ai_env) as c,
+            patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai,
+        ):
+            resp = c.post(
                 "/api/analyze-comment-intent",
-                json={"comment": "Filed JIRA-123", "job_id": "job-123"},
+                json={"comment": "Filed JIRA-123", "job_id": "job-1", **body_extra},
             )
+        assert resp.status_code == 200
+        assert mock_ai.call_args.kwargs["ai_provider"] == expected_provider
+        assert mock_ai.call_args.kwargs["ai_model"] == expected_model
 
-        assert response.status_code == 200
-        assert response.json()["suggests_reviewed"] is True
-        call_kwargs = mock_ai.call_args
-        assert call_kwargs.kwargs["ai_provider"] == "claude"
-        assert call_kwargs.kwargs["ai_model"] == "claude-sonnet-4-20250514"
-
-    def test_no_ai_config_anywhere_returns_400(
-        self, client_no_ai, temp_db_path: Path
-    ) -> None:
-        """When no AI config available (no env, no body, no job), return 400."""
-        response = client_no_ai.post(
-            "/api/analyze-comment-intent",
-            json={"comment": "Filed JIRA-123"},
-        )
-        assert response.status_code == 400
-
-    def test_body_ai_config_takes_precedence_over_job(
-        self, client_no_ai, temp_db_path: Path
-    ) -> None:
-        """Body-level AI config takes precedence over job's stored config."""
-        self._store_job_with_ai_config(
-            temp_db_path, "job-456", "gemini", "gemini-2.5-flash"
-        )
-        ai_response = AIResult(
-            success=True,
-            text='{"suggests_reviewed": false, "reason": "No resolution"}',
-        )
-        with patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai:
-            response = client_no_ai.post(
-                "/api/analyze-comment-intent",
-                json={
-                    "comment": "Checking logs",
-                    "job_id": "job-456",
-                    "ai_provider": "claude",
-                    "ai_model": "claude-sonnet-4-20250514",
-                },
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param({"comment": "Filed JIRA-123"}, id="no_job_id"),
+            pytest.param(
+                {"comment": "Filed JIRA-123", "job_id": "nonexistent"},
+                id="nonexistent_job_id",
+            ),
+        ],
+    )
+    def test_no_ai_config_returns_400(self, temp_db_path: Path, payload: dict) -> None:
+        with _intent_client(temp_db_path, with_ai_env=False) as c:
+            assert (
+                c.post("/api/analyze-comment-intent", json=payload).status_code == 400
             )
-
-        assert response.status_code == 200
-        call_kwargs = mock_ai.call_args
-        assert call_kwargs.kwargs["ai_provider"] == "claude"
-        assert call_kwargs.kwargs["ai_model"] == "claude-sonnet-4-20250514"
-
-    def test_nonexistent_job_id_no_env_returns_400(
-        self, client_no_ai, temp_db_path: Path
-    ) -> None:
-        """Non-existent job_id with no other AI config returns 400."""
-        response = client_no_ai.post(
-            "/api/analyze-comment-intent",
-            json={"comment": "Filed JIRA-123", "job_id": "nonexistent"},
-        )
-        assert response.status_code == 400
-
-    def test_env_ai_config_takes_precedence_over_job(
-        self, _mock_settings, temp_db_path: Path
-    ) -> None:
-        """Server-level env AI config takes precedence over job's stored config."""
-        self._store_job_with_ai_config(
-            temp_db_path, "job-789", "claude", "claude-sonnet-4-20250514"
-        )
-        ai_response = AIResult(
-            success=True,
-            text='{"suggests_reviewed": true, "reason": "Bug filed"}',
-        )
-        # _mock_settings has AI_PROVIDER=gemini, AI_MODEL=gemini-2.5-flash in env
-        with patch.object(storage, "DB_PATH", temp_db_path):
-            from starlette.testclient import TestClient
-
-            from rootcoz.main import app
-
-            with (
-                TestClient(app, headers=_ADMIN_AUTH_HEADERS) as client_env,
-                patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai,
-            ):
-                response = client_env.post(
-                    "/api/analyze-comment-intent",
-                    json={"comment": "Filed JIRA-123", "job_id": "job-789"},
-                )
-
-        assert response.status_code == 200
-        call_kwargs = mock_ai.call_args
-        # env vars are gemini/gemini-2.5-flash (from _mock_settings)
-        assert call_kwargs.kwargs["ai_provider"] == "gemini"
-        assert call_kwargs.kwargs["ai_model"] == "gemini-2.5-flash"
 
 
 class TestCommentIntentTurnUsability:
     """#569: the ninth `call_ai_once` site names its own ``accept_turn``."""
 
-    def test_error_bearing_narration_is_not_a_usable_turn(self, client) -> None:
-        ai_response = AIResult(
-            success=False,
-            text="Let me look at the comment...",
-            error="503 Service Unavailable",
-            status_code=503,
-        )
+    @pytest.mark.parametrize(
+        ("ai_response", "expected_reviewed", "check_accept_turn"),
+        [
+            pytest.param(
+                AIResult(
+                    success=False,
+                    text="Let me look at the comment...",
+                    error="503 Service Unavailable",
+                    status_code=503,
+                ),
+                False,
+                True,
+                id="error_bearing_narration_unusable",
+            ),
+            pytest.param(
+                AIResult(
+                    success=True,
+                    text='{"suggests_reviewed": true, "reason": "linked"}',
+                    error="503 Service Unavailable",
+                ),
+                True,
+                False,
+                id="completed_json_turn_usable",
+            ),
+        ],
+    )
+    def test_turn_usability(
+        self,
+        client: TestClient,
+        ai_response: AIResult,
+        expected_reviewed: bool,
+        check_accept_turn: bool,
+    ) -> None:
         with patch("rootcoz.main.call_ai_once", return_value=ai_response) as mock_ai:
             response = client.post(
-                "/api/analyze-comment-intent",
-                json={"comment": "filed"},
+                "/api/analyze-comment-intent", json={"comment": "filed"}
             )
         assert response.status_code == 200
-        assert response.json()["suggests_reviewed"] is False
-        assert "accept_turn" in mock_ai.call_args.kwargs
-        accept_turn = mock_ai.call_args.kwargs["accept_turn"]
-        # The validator is exactly the endpoint's own parser.
-        assert accept_turn('{"suggests_reviewed": true}') is True
-        assert accept_turn("Let me look at the comment...") is False
-
-    def test_completed_json_turn_still_answers(self, client) -> None:
-        ai_response = AIResult(
-            success=True,
-            text='{"suggests_reviewed": true, "reason": "linked"}',
-            error="503 Service Unavailable",
-        )
-        with patch("rootcoz.main.call_ai_once", return_value=ai_response):
-            response = client.post(
-                "/api/analyze-comment-intent",
-                json={"comment": "JIRA-1"},
-            )
-        assert response.status_code == 200
-        assert response.json()["suggests_reviewed"] is True
+        assert response.json()["suggests_reviewed"] is expected_reviewed
+        if check_accept_turn:
+            accept_turn = mock_ai.call_args.kwargs["accept_turn"]
+            assert accept_turn('{"suggests_reviewed": true}') is True
+            assert accept_turn("Let me look at the comment...") is False

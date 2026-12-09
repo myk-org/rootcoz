@@ -100,6 +100,24 @@ def test_category_order_is_contiguous_and_emitted_in_metadata() -> None:
         assert item["category_order"] == expected_order[spec.category]
 
 
+def test_ci_sources_sections_collapsible_and_isolated_from_sso_providers() -> None:
+    """CI Sources sections are collapsible and never leak into FIELD_TO_SSO_PROVIDER (#769)."""
+    ci_rows = [
+        item
+        for item in settings_registry.get_settings_metadata()
+        if item["category"] == "CI Sources"
+    ]
+    assert {row["section"] for row in ci_rows} == {"jenkins", "prow"}
+    for row in ci_rows:
+        assert row["section_collapsible"] is True, row["key"]
+        assert row["key"] not in settings_registry.FIELD_TO_SSO_PROVIDER, row["key"]
+
+    # Non-SSO collapsible sections must never leak into FIELD_TO_SSO_PROVIDER.
+    assert set(settings_registry.FIELD_TO_SSO_PROVIDER) == set(
+        settings_registry.sso_provider_settings()
+    )
+
+
 def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
 
