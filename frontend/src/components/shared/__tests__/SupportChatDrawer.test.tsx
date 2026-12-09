@@ -421,7 +421,7 @@ describe('SupportChatDrawer', () => {
       expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
     })
 
-    it('moves focus into the drawer on open and wraps Tab/Shift+Tab inside the full-screen mobile overlay (including matchMedia 48rem)', () => {
+    it('moves focus into the drawer on open and wraps Tab/Shift+Tab inside the full-screen mobile overlay (including matchMedia 48rem)', async () => {
       setupIdleMocks()
       // Simulate large root font size (e.g. 20px => 48rem = 960px) on an 800px viewport:
       // innerWidth > 768, yet matchMedia('(min-width: 48rem)').matches is false.
@@ -439,12 +439,13 @@ describe('SupportChatDrawer', () => {
       })
 
       try {
+        const onClose = vi.fn()
         render(
           <MemoryRouter>
             <button type="button" data-testid="background-control">
               Behind Panel
             </button>
-            <SupportChatDrawer config={BASE_CONFIG} onClose={vi.fn()} />
+            <SupportChatDrawer config={BASE_CONFIG} onClose={onClose} />
           </MemoryRouter>,
         )
 
@@ -454,7 +455,11 @@ describe('SupportChatDrawer', () => {
 
         expect(drawer).toHaveAttribute('role', 'dialog')
         expect(drawer).toHaveAttribute('aria-modal', 'true')
-        expect(closeBtn).toHaveFocus()
+        // Focus lands on the panel container, NOT the Close button tooltip trigger,
+        // so opening never pops a stray tooltip and the first Escape closes immediately.
+        expect(drawer).toHaveFocus()
+        expect(closeBtn).not.toHaveFocus()
+        expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
 
         const focusables = Array.from(
           drawer.querySelectorAll<HTMLElement>(
@@ -465,7 +470,12 @@ describe('SupportChatDrawer', () => {
         const lastFocusable = focusables[focusables.length - 1]
         expect(lastFocusable).not.toBe(closeBtn)
 
-        // Shift+Tab from first focusable wraps specifically to the LAST focusable control inside the panel
+        // First Escape immediately after mount closes the drawer (no stray tooltip intercepting)
+        const user = userEvent.setup()
+        await user.keyboard('{Escape}')
+        expect(onClose).toHaveBeenCalledTimes(1)
+
+        // Shift+Tab from panel container wraps specifically to the LAST focusable control inside the panel
         fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
         expect(lastFocusable).toHaveFocus()
         expect(closeBtn).not.toHaveFocus()

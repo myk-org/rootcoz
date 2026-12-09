@@ -81,7 +81,6 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
   const [isDragging, setIsDragging] = useState(false)
 
   const panelRef = useRef<HTMLElement | null>(null)
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null)
   const widthRef = useRef(width)
   const maxWidthRef = useRef(maxWidth)
   const activePointerId = useRef<number | null>(null)
@@ -96,14 +95,11 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
     maxWidthRef.current = maxWidth
   }, [maxWidth])
 
-  // Move keyboard focus into the panel on open so unmounting the launcher
-  // never strands focus on document.body.
+  // Move keyboard focus into the panel container on open (not the Close
+  // button, whose Radix TooltipTrigger would pop open a stray tooltip and
+  // swallow the first Escape keypress).
   useEffect(() => {
-    if (closeButtonRef.current) {
-      closeButtonRef.current.focus()
-    } else {
-      panelRef.current?.focus()
-    }
+    panelRef.current?.focus()
   }, [])
 
   // Re-clamp width whenever the viewport resizes so the drawer never overflows,
@@ -391,7 +387,6 @@ export function SupportChatDrawer({ config, onClose, onConfigUpdated }: SupportC
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
-                  ref={closeButtonRef}
                   variant="ghost"
                   size="icon"
                   onClick={onClose}

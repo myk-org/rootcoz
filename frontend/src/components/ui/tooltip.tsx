@@ -9,13 +9,14 @@ const TooltipTrigger = TooltipPrimitive.Trigger
 const TooltipContent = React.forwardRef<
   React.ComponentRef<typeof TooltipPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Content>
->(({ className, sideOffset = 4, ...props }, ref) => (
+>(({ className, sideOffset = 4, collisionPadding = 8, ...props }, ref) => (
   <TooltipPrimitive.Portal>
     <TooltipPrimitive.Content
       ref={ref}
       sideOffset={sideOffset}
+      collisionPadding={collisionPadding}
       className={cn(
-        "z-50 overflow-hidden rounded-md bg-surface-elevated px-3 py-1.5 text-xs text-text-primary shadow-md animate-fade-in border border-border-muted",
+        "z-[250] max-w-sm whitespace-normal break-words overflow-hidden rounded-md bg-surface-elevated px-3 py-1.5 text-xs text-text-primary shadow-md animate-fade-in border border-border-muted",
         className,
       )}
       {...props}
