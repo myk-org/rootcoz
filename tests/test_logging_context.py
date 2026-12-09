@@ -27,7 +27,7 @@ from rootcoz.sources.jenkins_source import (
     handle_jenkins_exception,
     wait_for_jenkins_completion,
 )
-from tests.conftest import forget_duplicate_history
+from tests.conftest import capture_main_logs, forget_duplicate_history
 
 pytestmark = pytest.mark.xdist_group("logging_context")
 
@@ -209,6 +209,23 @@ class TestDuplicateFilterExemption:
         lines = stream.getvalue().splitlines()
         assert lines.count("same ordinary line") == 1
         assert lines.count("[AUDIT] same audit line") == 2
+
+    def test_capture_main_logs_detaches_only_on_outermost_exit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Outer exit detaches caplog.handler so records cannot leak into later tests."""
+        main_logger = logging.getLogger("rootcoz.main")
+        line = "outer capture line"
+        try:
+            with capture_main_logs(caplog, level=logging.WARNING):
+                with capture_main_logs(caplog, level=logging.WARNING):
+                    pass
+                assert caplog.handler in main_logger.handlers
+                main_logger.warning(line)
+            assert caplog.handler not in main_logger.handlers
+            assert caplog.messages == [line]
+        finally:
+            main_logger.removeHandler(caplog.handler)
 
 
 class TestRenderedMessageDedup:

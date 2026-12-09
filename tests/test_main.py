@@ -18200,6 +18200,39 @@ class TestCanViewReports:
             is False
         )
 
+        # Admin create with role=reviewer, can_view_reports=True -> response, list, login, and /api/reports/totals all reflect grant
+        rev = test_client.post(
+            "/api/admin/users/create",
+            json={
+                "username": "withreports",
+                "role": "reviewer",
+                "can_view_reports": True,
+            },
+        )
+        assert rev.status_code == 200 and rev.json()["can_view_reports"] is True
+        listed_rev = test_client.get("/api/admin/users").json()["users"]
+        assert (
+            next(u for u in listed_rev if u["username"] == "withreports")[
+                "can_view_reports"
+            ]
+            is True
+        )
+        rev_login = test_client.post(
+            "/api/auth/login",
+            json={"username": "withreports", "api_key": rev.json()["api_key"]},
+            headers=unauth,
+        )
+        assert rev_login.status_code == 200
+        assert rev_login.json()["can_view_reports"] is True
+        assert (
+            test_client.get(
+                "/api/reports/totals",
+                cookies={"rootcoz_session": rev_login.cookies["rootcoz_session"]},
+                headers=unauth,
+            ).status_code
+            == 200
+        )
+
         # Admin create with role=admin, can_view_reports=False -> effective True in response & /me, stored False in DB
         adm = test_client.post(
             "/api/admin/users/create",

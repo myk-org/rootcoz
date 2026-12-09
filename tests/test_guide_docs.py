@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -246,3 +247,24 @@ def test_guide_missing_built_dir_redirects_root_and_404s_subpaths(
 
     resp_asset = anon_client.get("/guide/assets/missing.js", follow_redirects=False)
     assert resp_asset.status_code == 404
+
+
+def test_guide_offloads_filesystem_lookup_to_thread(
+    anon_client: TestClient,
+    docs_site: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """serve_guide_docs runs the blocking docs lookup via asyncio.to_thread."""
+    real_to_thread = asyncio.to_thread
+    seen: list[object] = []
+
+    async def spy_to_thread(func: object, *args: object, **kwargs: object) -> object:
+        seen.append(func)
+        return await real_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rootcoz_main.asyncio, "to_thread", spy_to_thread)
+    resp = anon_client.get("/guide/index.html")
+    assert resp.status_code == 200
+    assert rootcoz_main._lookup_guide_target in seen, (
+        "serve_guide_docs must offload _lookup_guide_target via asyncio.to_thread"
+    )

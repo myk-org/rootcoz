@@ -95,6 +95,11 @@ def test_p3_slim_node_runtime_without_gnupg_or_global_npm_upgrade() -> None:
     assert "/usr/include/node" not in active, (
         "Final stage must not copy Node C/C++ headers"
     )
+    assert "COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node" in active
+    assert (
+        "COPY --from=node-runtime /usr/local/lib/node_modules/npm "
+        "/usr/local/lib/node_modules/npm"
+    ) in active
 
 
 def test_p4_runtime_uses_python_slim_and_direct_uvicorn() -> None:
@@ -108,19 +113,29 @@ def test_p4_runtime_uses_python_slim_and_direct_uvicorn() -> None:
     )
 
     active = _active_lines(final_body)
-    assert "/app/.venv/bin/uvicorn" in active, (
-        "Final stage must invoke uvicorn directly from /app/.venv/bin"
+    assert (
+        'CMD ["/app/.venv/bin/uvicorn", "rootcoz.main:app", "--host", "0.0.0.0"]'
+        in active
     )
     assert '"uv"' not in active, "Final stage CMD must not invoke uv"
+    assert 'PATH="/app/.venv/bin:${PATH}"' in active
+    assert 'PATH="/app/sidecar-helper/bin:${PATH}"' in active
 
 
 def test_p5_sidecar_builder_prunes_build_bloat_and_preserves_runtime_assets() -> None:
     """sidecar-builder must strip maps/intermediates/docs/tests and non-target prebuilds."""
     _, sidecar_body = _stage_by_name("sidecar-builder")
     active = _active_lines(sidecar_body)
-    assert "*.map" in active and "prebuilds" in active, (
-        "sidecar-builder must prune source maps and non-target prebuilds"
-    )
+    for token in (
+        "-name '*.map'",
+        "-name '*.o'",
+        "-name 'obj.target'",
+        "-name 'test'",
+        "-name 'tests'",
+        "-name 'docs'",
+        "-name 'prebuilds'",
+    ):
+        assert token in active, f"sidecar-builder pruning missing {token!r}"
 
     # Must never prune `doc` (yaml/dist/doc is runtime code)
     assert "-name 'doc'" not in active, (
@@ -171,3 +186,27 @@ def test_build_identity_args_follow_last_run() -> None:
         assert pos > last_run_pos, (
             f"{arg} must remain after the last RUN for layer caching"
         )
+
+
+def test_dockerfile_builds_and_copies_docs_site() -> None:
+    """Dockerfile builds docs with the pinned docs group and copies them read-only."""
+    from rootcoz import main as rootcoz_main
+
+    content = DOCKERFILE.read_text(encoding="utf-8")
+    assert re.search(
+        r"^FROM\s+ghcr\.io/astral-sh/uv:python3\.14-bookworm-slim\s+AS\s+docs-builder\b",
+        content,
+        re.MULTILINE,
+    )
+    assert "uv sync --frozen --no-install-project --only-group docs" in content
+    assert "/docs-build/.venv/bin/pi-docsite --docs-dir /docs-src" in content
+    assert "--project-name rootcoz" in content
+    assert "chmod -R a+rX,go-w /docs-site" in content
+    assert (
+        "RUN mkdir -p /usr/share/rootcoz && chown root:0 /usr/share/rootcoz "
+        "&& chmod 0755 /usr/share/rootcoz" in content
+    )
+    copy_line = "COPY --chown=root:0 --from=docs-builder /docs-site /usr/share/rootcoz/docs-site"
+    assert copy_line in content
+    assert content.index(copy_line) < content.index("ARG GIT_COMMIT=")
+    assert rootcoz_main._DEFAULT_DOCS_SITE_DIR == Path("/usr/share/rootcoz/docs-site")

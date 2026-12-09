@@ -493,6 +493,11 @@ class TestRuntimeSync:
         assert transcripts_module.deployment_record_transcripts() is expected
 
     def test_entrypoint_capture_idiom_preserves_deployment_value(self, env_bridge):
+        entrypoint = Path("entrypoint.sh").read_text()
+        capture = entrypoint.index("ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS=")
+        source = entrypoint.index(". /data/pi-sidecar/env")
+        assert capture < source
+
         write_transcript_env_bridge(True)
         res = subprocess.run(
             [

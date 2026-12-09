@@ -1075,6 +1075,40 @@ class TestNotificationsApi:
     ) -> None:
         assert client_with_push.request(method, path, json=payload).status_code == 401
 
+    @pytest.mark.parametrize(
+        ("path", "payload"),
+        [
+            (
+                "/api/notifications/subscribe",
+                {**_SUB_PAYLOAD, "endpoint": "http://push.example.com/sub/1"},
+            ),
+            (
+                "/api/notifications/subscribe",
+                {**_SUB_PAYLOAD, "endpoint": "https://127.0.0.1:9443/sub/1"},
+            ),
+            (
+                "/api/notifications/subscribe",
+                {**_SUB_PAYLOAD, "endpoint": "https://169.254.169.254/latest"},
+            ),
+            (
+                "/api/notifications/subscribe",
+                {**_SUB_PAYLOAD, "endpoint": "not-a-valid-url"},
+            ),
+            (
+                "/api/notifications/unsubscribe",
+                {"endpoint": "http://push.example.com/sub/1"},
+            ),
+        ],
+    )
+    def test_push_endpoints_reject_invalid_urls_with_422(
+        self, client_with_push, path: str, payload: dict
+    ) -> None:
+        headers = _login_user(client_with_push, "alice")
+        assert (
+            client_with_push.post(path, json=payload, headers=headers).status_code
+            == 422
+        )
+
     def test_subscribe_and_unsubscribe_lifecycle(self, client_with_push) -> None:
         headers = _login_user(client_with_push, "alice")
         sub = client_with_push.post(

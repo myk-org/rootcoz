@@ -10,9 +10,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from rootcoz.main import AuthMiddleware, app
+from tests.conftest import make_app_client
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+AGENTS = (REPO_ROOT / "AGENTS.md").read_text()
 API_REFERENCE = (REPO_ROOT / "docs" / "api-reference.md").read_text()
 
 
@@ -63,6 +67,36 @@ def test_the_sso_surfaces_stay_public() -> None:
     ]
     for path in expected:
         assert _public(path), f"{path} must stay public — it runs before a session"
+    for doc_path in (
+        "/api/auth/sso/providers",
+        "/api/auth/sso/{provider}/login",
+        "/api/auth/sso/ticket",
+        "/api/auth/sso/create",
+        "/api/auth/sso/link",
+        "/api/auth/sso/device/start",
+        "/api/auth/sso/device/poll",
+        "/login/device",
+    ):
+        assert doc_path in AGENTS, f"{doc_path} is public but not named in AGENTS.md"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/auth/sso/providers"),
+        ("POST", "/api/auth/sso/ticket"),
+        ("POST", "/api/auth/sso/device/start"),
+        ("GET", "/api/auth/sso/google/login"),
+        ("GET", "/api/auth/sso/google/callback"),
+    ],
+)
+def test_a_public_sso_route_answers_without_a_session(
+    temp_db_path: Path, method: str, path: str
+) -> None:
+    """Exempted SSO routes reach their handlers anonymously (never rejected with 401)."""
+    with next(make_app_client(temp_db_path)) as client:
+        resp = client.request(method, path, follow_redirects=False)
+    assert resp.status_code != 401, f"{method} {path} unexpectedly required auth"
 
 
 def test_the_device_approval_surfaces_stay_authenticated() -> None:
@@ -101,3 +135,12 @@ def test_the_guide_docs_routes_stay_public_and_documented() -> None:
         assert not _public(path), f"{path} must stay authenticated — not a doc shape"
     assert "`/guide`" in API_REFERENCE
     assert "`/guide/{path}`" in API_REFERENCE
+    for doc in (
+        "/guide",
+        "/guide/<page>.html",
+        "/guide/assets/<asset>",
+        "/guide/search-index.json",
+        "/guide/llms.txt",
+        "/guide/llms-full.txt",
+    ):
+        assert doc in AGENTS, f"{doc} must be named in AGENTS.md"

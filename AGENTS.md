@@ -100,9 +100,10 @@ Keep the unit-test suite lean, readable, and coupled to behavior rather than imp
 
 ### Provider-Agnostic AI Integrations (MANDATORY)
 
-**AI providers are 100% agnostic and discovered dynamically from `pi-sidecar`.**
+**AI providers are discovered dynamically from `pi-sidecar`; new code must stay provider-agnostic.**
 
-- **Never write per-provider special cases, hardcoded provider workarounds, or provider-specific fixes.** Provider IDs, model catalogs, capabilities (such as reasoning support), and auth flows come from `pi-sidecar` — never from branching on a specific provider name or vendor quirk.
+- **Never write per-provider special cases, hardcoded provider workarounds, or provider-specific fixes.** Dynamic provider IDs, model catalogs, and capabilities (such as reasoning support) come from `pi-sidecar` — never from branching on a specific provider name or vendor quirk.
+- **Preserve RootCoz's existing compatibility layer:** RootCoz owns the public compatibility aliases (`claude`/`gemini` → sidecar provider IDs), ambient credential resolution, and the offline fallback model snapshot (`src/rootcoz/ai_client.py`). When touching those shared paths, keep deployed credential names and public aliases working without adding new provider-specific branches.
 - **Fix the shared provider-agnostic path.** When one provider behaves differently across surfaces (analysis, peer debate, chat, support chat, settings, CLI, or UI pickers), find and fix the shared provider-agnostic code path — and eliminate any duplicated selector, normalization, or catalog logic instead of patching one surface or one provider.
 
 ### Tech Stack

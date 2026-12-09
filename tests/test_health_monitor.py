@@ -238,6 +238,15 @@ def test_a_flapping_condition_cannot_pace_notifications(
     assert recoveries == [float(c * 420 + 360) for c in range(6)]
 
 
+def test_thresholds_from_settings_converts_percent_to_fraction() -> None:
+    """Percent is a setting, a fraction is the predicate: converted once, here."""
+    thresholds = Thresholds.from_settings(_settings(health_alert_error_rate_percent=10))
+    assert thresholds.error_rate == pytest.approx(0.1)
+    assert thresholds.health_down_seconds == float(300)
+    assert thresholds.error_rate_seconds == float(600)
+    assert thresholds.stuck_analysis_seconds == float(7200)
+
+
 def test_error_rate_needs_the_minimum_request_volume_and_names_its_threshold(
     _fresh_monitor: HealthMonitor,
 ) -> None:

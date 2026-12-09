@@ -62,6 +62,29 @@ class TestMaskSensitiveFields:
             ),
             pytest.param(
                 {
+                    "jenkins_url": "https://user:s3cret@jenkins.example.com/job/1",  # pragma: allowlist secret
+                    "nested": {
+                        "repo": "https://ghp_secret@github.com/org/repo.git",  # pragma: allowlist secret
+                        "urls": [
+                            "https://tok:pw@gitlab.example.com/p/r.git",  # pragma: allowlist secret
+                            "https://plain.example.com/ok",
+                        ],
+                    },
+                },
+                {
+                    "jenkins_url": "https://***@jenkins.example.com/job/1",
+                    "nested": {
+                        "repo": "https://***@github.com/org/repo.git",
+                        "urls": [
+                            "https://***@gitlab.example.com/p/r.git",
+                            "https://plain.example.com/ok",
+                        ],
+                    },
+                },
+                id="url-credentials-in-ordinary-fields",
+            ),
+            pytest.param(
+                {
                     "a": {
                         "b": [
                             {

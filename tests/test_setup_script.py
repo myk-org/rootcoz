@@ -457,12 +457,16 @@ def test_main_rerun_reuses_defaults_and_preserves_custom_keys(
         secret=True,
     )
 
-    assert _run_main(tmp_path, ["", "", "", "", ""], "") == 0
+    assert (
+        _run_main(tmp_path, ["", "", "openshift", "new.apps.example.com", "", ""], "")
+        == 0
+    )
     assert "Loaded existing values" in capsys.readouterr().out
     loaded_sec = yaml.safe_load(sec.read_text())
     assert loaded_sec["ai"]["geminiApiKey"] == "kept-gemini"  # pragma: allowlist secret
     assert loaded_sec["admin"]["key"] == "e" * _K
     loaded_gen = yaml.safe_load(gen.read_text())
+    assert loaded_gen["route"] == {"enabled": True, "host": "new.apps.example.com"}
     assert loaded_gen["ai"]["model"] == "gemini-2.5-flash"
     assert loaded_gen["resources"] == {"limits": {"cpu": "4", "memory": "8Gi"}}
     assert loaded_gen["nodeSelector"] == {"disktype": "ssd"}

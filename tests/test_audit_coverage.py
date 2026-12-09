@@ -409,7 +409,10 @@ def test_outcomes_control_flow_rules(
     functions = _functions(ast.parse(source))
     outcomes = _route_outcomes(functions["handler"], functions, assume_audit)
     assert outcomes == expected_outcomes
-    assert (outcomes == {True}) is (expected_outcomes == {True})
+    if len(functions) == 1:
+        assert _audited(functions["handler"], set(assume_audit)) is (
+            expected_outcomes == {True}
+        )
 
 
 def test_exemptions_are_not_stale() -> None:
