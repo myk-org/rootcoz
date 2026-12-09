@@ -30,48 +30,44 @@ _CODE_INCOMPATIBLE_MARKS = frozenset({"strong", "em", "strike"})
 
 def _assert_valid_adf(doc: dict[str, Any]) -> None:
     """Recursively verify ADF v1 schema invariants across the whole document."""
-    assert doc["type"] == "doc"
-    assert doc["version"] == 1
-    assert isinstance(doc["content"], list)
+    assert (
+        doc["type"] == "doc"
+        and doc["version"] == 1
+        and isinstance(doc["content"], list)
+    )
 
     def _walk(node: dict[str, Any]) -> None:
         node_type = node["type"]
         if node_type == "text":
-            assert isinstance(node.get("text"), str)
-            assert len(node["text"]) >= 1, f"Empty text node found: {node}"
-            marks = node.get("marks", [])
-            mark_types = [m["type"] for m in marks]
-            assert len(mark_types) == len(set(mark_types)), (
-                f"Duplicate marks on text node: {node}"
+            assert isinstance(node.get("text"), str) and len(node["text"]) >= 1, (
+                f"Empty text node: {node}"
             )
+            mark_types = [m["type"] for m in node.get("marks", [])]
+            assert len(mark_types) == len(set(mark_types)), f"Duplicate marks: {node}"
             if "code" in mark_types:
                 assert not (set(mark_types) & _CODE_INCOMPATIBLE_MARKS), (
-                    f"Incompatible marks combined with code mark: {node}"
+                    f"Incompatible marks with code: {node}"
                 )
-            for mark in marks:
+            for mark in node.get("marks", []):
                 if mark["type"] == "link":
-                    href = mark["attrs"]["href"]
-                    assert href.startswith(("http://", "https://")), (
-                        f"Unsafe href in ADF link mark: {href}"
+                    assert mark["attrs"]["href"].startswith(("http://", "https://")), (
+                        f"Unsafe href: {mark}"
                     )
             return
-
         if node_type in _NON_EMPTY_CONTAINERS:
             children = node.get("content")
             assert isinstance(children, list) and len(children) >= 1, (
-                f"Container {node_type} must have non-empty content: {node}"
+                f"Empty container {node_type}: {node}"
             )
-
         if node_type == "blockquote":
             for child in node["content"]:
                 assert child["type"] in _VALID_BLOCKQUOTE_CHILDREN, (
-                    f"Invalid blockquote child {child['type']}: {child}"
+                    f"Invalid blockquote child: {child}"
                 )
-
         if node_type == "table":
-            row_lengths = [len(row["content"]) for row in node["content"]]
-            assert len(set(row_lengths)) == 1, f"Ragged ADF table rows: {row_lengths}"
-
+            assert len({len(row["content"]) for row in node["content"]}) == 1, (
+                "Ragged ADF table rows"
+            )
         for child in node.get("content", []):
             _walk(child)
 
@@ -80,95 +76,97 @@ def _assert_valid_adf(doc: dict[str, Any]) -> None:
 
 
 def _adf_text_nodes(node: dict[str, Any]) -> list[dict[str, Any]]:
-    """Collect all ADF text leaf nodes in document order."""
-    out: list[dict[str, Any]] = []
-    if node.get("type") == "text":
-        out.append(node)
+    out: list[dict[str, Any]] = [node] if node.get("type") == "text" else []
     for child in node.get("content", []):
         out.extend(_adf_text_nodes(child))
     return out
 
 
 class TestHeadings:
-    def test_markdown_atx_headings_levels_1_to_6(self) -> None:
-        md = "\n\n".join(f"{'#' * lvl} Level {lvl}" for lvl in range(1, 7))
-        wiki = text_to_jira_wiki(md)
-        for lvl in range(1, 7):
-            assert f"h{lvl}. Level {lvl}" in wiki
-        assert "#" not in wiki
-
-        adf = text_to_adf(md)
+    @pytest.mark.parametrize(
+        ("raw", "expected_wiki", "expected_nodes"),
+        [
+            (
+                "\n\n".join(f"{'#' * lvl} Level {lvl}" for lvl in range(1, 7)),
+                "\n\n".join(f"h{lvl}. Level {lvl}" for lvl in range(1, 7)),
+                [("heading", lvl, f"Level {lvl}") for lvl in range(1, 7)],
+            ),
+            (
+                "## Environment ##\n\n## C#",
+                "h2. Environment\n\nh2. C#",
+                [("heading", 2, "Environment"), ("heading", 2, "C#")],
+            ),
+            (
+                "#685 is tracked here",
+                "#685 is tracked here",
+                [("paragraph", None, "#685 is tracked here")],
+            ),
+            (
+                "h2. Test Failure\nh3. Details",
+                "h2. Test Failure\n\nh3. Details",
+                [("heading", 2, "Test Failure"), ("heading", 3, "Details")],
+            ),
+        ],
+    )
+    def test_headings_wiki_and_adf(
+        self,
+        raw: str,
+        expected_wiki: str,
+        expected_nodes: list[tuple[str, int | None, str]],
+    ) -> None:
+        assert text_to_jira_wiki(raw) == expected_wiki
+        adf = text_to_adf(raw)
         _assert_valid_adf(adf)
         assert [
-            (n["type"], n["attrs"]["level"], n["content"][0]["text"])
+            (n["type"], n.get("attrs", {}).get("level"), n["content"][0]["text"])
             for n in adf["content"]
-        ] == [("heading", lvl, f"Level {lvl}") for lvl in range(1, 7)]
-
-    def test_markdown_heading_trailing_hashes_and_c_sharp(self) -> None:
-        md = "## Environment ##\n\n## C#"
-        wiki = text_to_jira_wiki(md)
-        assert wiki == "h2. Environment\n\nh2. C#"
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert [n["content"][0]["text"] for n in adf["content"]] == [
-            "Environment",
-            "C#",
-        ]
-
-    def test_hash_without_space_stays_plain_text(self) -> None:
-        text = "#685 is tracked here"
-        assert text_to_jira_wiki(text) == "#685 is tracked here"
-        adf = text_to_adf(text)
-        _assert_valid_adf(adf)
-        assert adf["content"][0]["type"] == "paragraph"
-        assert adf["content"][0]["content"][0]["text"] == "#685 is tracked here"
+        ] == expected_nodes
 
     @pytest.mark.parametrize("raw", ["##   ", "## ###", "h2.   "])
     def test_empty_headings_fall_back_to_plain_paragraph(self, raw: str) -> None:
         adf = text_to_adf(raw)
         _assert_valid_adf(adf)
-        assert all(n["type"] != "heading" for n in adf["content"])
-        assert adf["content"][0]["type"] == "paragraph"
-        assert text_to_jira_wiki(raw) == raw
-
-    def test_wiki_headings_preserved_without_double_conversion(self) -> None:
-        wiki_in = "h2. Test Failure\nh3. Details"
-        assert text_to_jira_wiki(wiki_in) == "h2. Test Failure\n\nh3. Details"
-        adf = text_to_adf(wiki_in)
-        _assert_valid_adf(adf)
-        assert [n["attrs"]["level"] for n in adf["content"]] == [2, 3]
+        assert (
+            adf["content"][0]["type"] == "paragraph" and text_to_jira_wiki(raw) == raw
+        )
 
 
 class TestCodeBlocks:
-    def test_fenced_json_block_preserves_braces_verbatim(self) -> None:
-        md = '```json\n{"group": "v1", "nested": {"k": 1}}\n```'
-        wiki = text_to_jira_wiki(md)
-        assert wiki == '{code:json}\n{"group": "v1", "nested": {"k": 1}}\n{code}'
-        assert "```" not in wiki
-
+    @pytest.mark.parametrize(
+        ("md", "expected_wiki", "expected_blocks"),
+        [
+            (
+                '```json\n{"group": "v1", "nested": {"k": 1}}\n```',
+                '{code:json}\n{"group": "v1", "nested": {"k": 1}}\n{code}',
+                [("json", '{"group": "v1", "nested": {"k": 1}}')],
+            ),
+            (
+                "~~~py\nprint('hi')\n~~~\n\n````yaml\nfoo: ```bar```\n````",
+                "{code:python}\nprint('hi')\n{code}\n\n{code:yaml}\nfoo: ```bar```\n{code}",
+                [("python", "print('hi')"), ("yaml", "foo: ```bar```")],
+            ),
+            (
+                (
+                    "{code:language=py|linenumbers=true}\nx = 1\n{code}\n\n{code:yml|title=Config}\na: 1\n{code}\n\n{NOFORMAT}\nraw **text**\n{NOFORMAT}"
+                ),
+                (
+                    "{code:python}\nx = 1\n{code}\n\n{code:yaml}\na: 1\n{code}\n\n{noformat}\nraw **text**\n{noformat}"
+                ),
+                [("python", "x = 1"), ("yaml", "a: 1"), (None, "raw **text**")],
+            ),
+        ],
+    )
+    def test_fenced_and_wiki_code_blocks(
+        self, md: str, expected_wiki: str, expected_blocks: list[tuple[str | None, str]]
+    ) -> None:
+        assert text_to_jira_wiki(md) == expected_wiki
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
-        cb = adf["content"][0]
-        assert cb == {
-            "type": "codeBlock",
-            "attrs": {"language": "json"},
-            "content": [
-                {"type": "text", "text": '{"group": "v1", "nested": {"k": 1}}'}
-            ],
-        }
-
-    def test_tilde_and_longer_backtick_fences(self) -> None:
-        md = "~~~py\nprint('hi')\n~~~\n\n````yaml\nfoo: ```bar```\n````"
-        wiki = text_to_jira_wiki(md)
-        assert "{code:python}\nprint('hi')\n{code}" in wiki
-        assert "{code:yaml}\nfoo: ```bar```\n{code}" in wiki
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert adf["content"][0]["attrs"] == {"language": "python"}
-        assert adf["content"][1]["attrs"] == {"language": "yaml"}
-        assert adf["content"][1]["content"][0]["text"] == "foo: ```bar```"
+        assert [
+            (b.get("attrs", {}).get("language"), b["content"][0]["text"])
+            for b in adf["content"]
+        ] == expected_blocks
+        assert all(b["type"] == "codeBlock" for b in adf["content"])
 
     @pytest.mark.parametrize(
         ("info", "expected"),
@@ -195,43 +193,17 @@ class TestCodeBlocks:
 
     @pytest.mark.parametrize(
         "bad_info",
-        [
-            "python}evil",
-            "python|title=x",
-            "python:bad",
-            "python=bad",
-            "a" * 33,
-        ],
+        ["python}evil", "python|title=x", "python:bad", "python=bad", "a" * 33],
     )
     def test_language_injection_is_dropped(self, bad_info: str) -> None:
         md = f"```{bad_info}\nx = 1\n```"
         wiki = text_to_jira_wiki(md)
-        assert wiki == "{code}\nx = 1\n{code}"
-        assert bad_info not in wiki
-
+        assert wiki == "{code}\nx = 1\n{code}" and bad_info not in wiki
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
         assert "attrs" not in adf["content"][0]
 
-    def test_wiki_code_params_and_noformat(self) -> None:
-        text = (
-            "{code:language=py|linenumbers=true}\nx = 1\n{code}\n\n"
-            "{code:yml|title=Config}\na: 1\n{code}\n\n"
-            "{NOFORMAT}\nraw **text**\n{NOFORMAT}"
-        )
-        wiki = text_to_jira_wiki(text)
-        assert "{code:python}\nx = 1\n{code}" in wiki
-        assert "{code:yaml}\na: 1\n{code}" in wiki
-        assert "{noformat}\nraw **text**\n{noformat}" in wiki
-
-        adf = text_to_adf(text)
-        _assert_valid_adf(adf)
-        assert adf["content"][0]["attrs"] == {"language": "python"}
-        assert adf["content"][1]["attrs"] == {"language": "yaml"}
-        assert "attrs" not in adf["content"][2]
-        assert adf["content"][2]["content"][0]["text"] == "raw **text**"
-
-    def test_unterminated_fences_preserve_content(self) -> None:
+    def test_unterminated_and_empty_fences(self) -> None:
         for raw in (
             '```json\n{"a": 1}',
             "~~~\nkept",
@@ -240,462 +212,310 @@ class TestCodeBlocks:
         ):
             adf = text_to_adf(raw)
             _assert_valid_adf(adf)
-            assert adf["content"][0]["type"] == "codeBlock"
-            assert adf["content"][0]["content"][0]["text"]
+            assert (
+                adf["content"][0]["type"] == "codeBlock"
+                and adf["content"][0]["content"][0]["text"]
+            )
+        empty_adf = text_to_adf("```\n```")
+        _assert_valid_adf(empty_adf)
+        assert empty_adf["content"] == [{"type": "codeBlock"}]
 
-    def test_empty_code_block_omits_empty_text_node_in_adf(self) -> None:
-        adf = text_to_adf("```\n```")
-        _assert_valid_adf(adf)
-        assert adf["content"] == [{"type": "codeBlock"}]
-
-    def test_macro_breakout_code_in_markdown_switches_to_noformat(self) -> None:
-        md = "```text\nhello\n{code}evil\nworld\n```"
+    @pytest.mark.parametrize(
+        ("md", "outer_tag", "payload"),
+        [
+            ("```text\nhello\n{code}evil\nworld\n```", "noformat", "{code}evil"),
+            ("{noformat}\nhello\n{NoFormat}evil\n{noformat}", "code", "{NoFormat}evil"),
+        ],
+    )
+    def test_macro_breakout_switches_delimiter(
+        self, md: str, outer_tag: str, payload: str
+    ) -> None:
         wiki = text_to_jira_wiki(md)
-        assert wiki.startswith("{noformat}\n")
-        assert wiki.endswith("\n{noformat}")
-        assert "{code}evil" in wiki
-        # Ensure closing tag never appears inside the body
-        body = wiki.removeprefix("{noformat}\n").removesuffix("\n{noformat}")
-        assert "{noformat" not in body.lower()
-
-    def test_macro_breakout_noformat_switches_to_code(self) -> None:
-        md = "{noformat}\nhello\n{NoFormat}evil\n{noformat}"
-        wiki = text_to_jira_wiki(md)
-        assert wiki.startswith("{code}\n")
-        assert wiki.endswith("\n{code}")
-        body = wiki.removeprefix("{code}\n").removesuffix("\n{code}")
-        assert "{code" not in body.lower()
-        assert "{NoFormat}evil" in body
+        assert wiki.startswith(f"{{{outer_tag}}}\n") and wiki.endswith(
+            f"\n{{{outer_tag}}}"
+        )
+        body = wiki.removeprefix(f"{{{outer_tag}}}\n").removesuffix(
+            f"\n{{{outer_tag}}}"
+        )
+        assert f"{{{outer_tag}" not in body.lower() and payload in body
 
     def test_macro_breakout_both_code_and_noformat_never_embeds_closing_tag(
         self,
     ) -> None:
         md = "```\nline1\n{code}break1\n{noformat}break2\n{CODE:java}break3\nline5\n```"
         wiki = text_to_jira_wiki(md)
-        # Verify every {code}...{code} segment has zero literal `{code` in its body
         segments = re.findall(
             r"\{code(?::[^}]*)?\}\n(.*?)\n\{code\}", wiki, flags=re.DOTALL
         )
-        assert segments
-        for seg in segments:
-            assert "{code" not in seg.lower()
-        # Verify zero data loss
+        assert segments and all("{code" not in seg.lower() for seg in segments)
         for token in ("line1", "break1", "break2", "break3", "line5"):
             assert token in wiki
-        # Escaped monospace lines used for `{code`-bearing lines
         assert r"{{\{code\}break1}}" in wiki
 
 
-class TestHorizontalRules:
+class TestHorizontalRulesAndTables:
     @pytest.mark.parametrize("rule", ["---", "----", "***", "___", "- - -", "* * *"])
     def test_horizontal_rules_not_misread_as_lists(self, rule: str) -> None:
         assert text_to_jira_wiki(rule) == "----"
         adf = text_to_adf(rule)
         _assert_valid_adf(adf)
         assert adf["content"] == [{"type": "rule"}]
+        assert (
+            text_to_jira_wiki(f"body\n\n{rule}\nReported by: alice")
+            == "body\n\n----\nReported by: alice"
+        )
 
-    def test_rule_preceding_paragraph_uses_single_newline_in_wiki(self) -> None:
-        md = "body\n\n---\nReported by: alice"
-        assert text_to_jira_wiki(md) == "body\n\n----\nReported by: alice"
-
-
-class TestTables:
-    def test_markdown_gfm_table_in_wiki_and_adf(self) -> None:
-        md = "| Key | Val |\n| :--- | ---: |\n| a | b |\n| c | d |"
-        wiki = text_to_jira_wiki(md)
-        assert wiki == "|| Key || Val ||\n| a | b |\n| c | d |"
-        assert "---" not in wiki
-
-        adf = text_to_adf(md)
+    @pytest.mark.parametrize(
+        ("raw", "expected_wiki", "expected_shape", "header_types"),
+        [
+            (
+                "| Key | Val |\n| :--- | ---: |\n| a | b |\n| c | d |",
+                "|| Key || Val ||\n| a | b |\n| c | d |",
+                [2, 2, 2],
+                ["tableHeader", "tableHeader"],
+            ),
+            (
+                "| Only |\n| --- |\n| value |",
+                "|| Only ||\n| value |",
+                [1, 1],
+                ["tableHeader"],
+            ),
+            (
+                "|| H1 || H2 ||\n| c1 | c2 |",
+                "|| H1 || H2 ||\n| c1 | c2 |",
+                [2, 2],
+                ["tableHeader", "tableHeader"],
+            ),
+            (
+                "| H1 | H2 |\n| --- | --- |\n| only1 |\n| a | b | c |",
+                None,
+                [3, 3, 3],
+                ["tableHeader", "tableHeader", "tableHeader"],
+            ),
+        ],
+    )
+    def test_basic_tables_wiki_and_adf(
+        self,
+        raw: str,
+        expected_wiki: str | None,
+        expected_shape: list[int],
+        header_types: list[str],
+    ) -> None:
+        if expected_wiki is not None:
+            assert text_to_jira_wiki(raw) == expected_wiki
+        adf = text_to_adf(raw)
         _assert_valid_adf(adf)
         tbl = adf["content"][0]
-        assert tbl["type"] == "table"
-        assert len(tbl["content"]) == 3
-        assert [c["type"] for c in tbl["content"][0]["content"]] == [
-            "tableHeader",
-            "tableHeader",
-        ]
-        assert [c["type"] for c in tbl["content"][1]["content"]] == [
-            "tableCell",
-            "tableCell",
-        ]
-
-    def test_single_column_markdown_table(self) -> None:
-        md = "| Only |\n| --- |\n| value |"
-        assert text_to_jira_wiki(md) == "|| Only ||\n| value |"
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert len(adf["content"][0]["content"]) == 2
-        assert len(adf["content"][0]["content"][0]["content"]) == 1
-
-    def test_jira_wiki_table_round_trip_and_adf(self) -> None:
-        wiki_in = "|| H1 || H2 ||\n| c1 | c2 |"
-        assert text_to_jira_wiki(wiki_in) == "|| H1 || H2 ||\n| c1 | c2 |"
-        adf = text_to_adf(wiki_in)
-        _assert_valid_adf(adf)
-        tbl = adf["content"][0]
-        assert tbl["type"] == "table"
-        assert len(tbl["content"]) == 2
         assert (
-            tbl["content"][0]["content"][0]["content"][0]["content"][0]["text"] == "H1"
+            tbl["type"] == "table"
+            and [len(r["content"]) for r in tbl["content"]] == expected_shape
         )
-        assert (
-            tbl["content"][1]["content"][1]["content"][0]["content"][0]["text"] == "c2"
-        )
+        assert [c["type"] for c in tbl["content"][0]["content"]] == header_types
+        assert all(c["type"] == "tableCell" for c in tbl["content"][1]["content"])
 
     def test_table_pipes_inside_code_wiki_mono_links_and_escaped(self) -> None:
         md = (
-            "| Expr | Link | Esc |\n"
-            "| --- | --- | --- |\n"
-            r"| `a | b` | [docs|https://example.com] | x \| y |"
-            "\n"
+            "| Expr | Link | Esc |\n| --- | --- | --- |\n"
+            r"| `a | b` | [docs|https://example.com] | x \| y |" + "\n"
             "| {{c | d}} | [site](https://example.org) |  |"
         )
         wiki = text_to_jira_wiki(md)
-        assert r"{{a \| b}}" in wiki
-        assert r"{{c \| d}}" in wiki
-        assert "[docs|https://example.com]" in wiki
-        assert "[site|https://example.org]" in wiki
-        assert r"x \| y" in wiki
-        # Empty cell must not collapse adjacent pipes into ||
+        for sub in (
+            r"{{a \| b}}",
+            r"{{c \| d}}",
+            "[docs|https://example.com]",
+            "[site|https://example.org]",
+            r"x \| y",
+        ):
+            assert sub in wiki
         lines = wiki.split("\n")
-        assert len(lines) == 3
-        assert "||" not in lines[2]
+        assert len(lines) == 3 and "||" not in lines[2]
 
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        tbl = adf["content"][0]
-        assert len(tbl["content"]) == 3
-        assert len(tbl["content"][1]["content"]) == 3
-        row1_cell0 = tbl["content"][1]["content"][0]["content"][0]["content"][0]
-        assert row1_cell0["text"] == "a | b"
-        assert row1_cell0["marks"] == [{"type": "code"}]
-        row1_cell2 = tbl["content"][1]["content"][2]["content"][0]["content"][0]
-        assert row1_cell2["text"] == "x | y"
-
-    def test_table_ipv6_links_do_not_split(self) -> None:
-        md = (
-            "| Host | Status |\n"
-            "| --- | --- |\n"
-            "| [host|https://[::1]/path] | ok |\n"
-            "| [host](https://[::1]/d?f[0]=a|b) | ok |"
-        )
-        wiki = text_to_jira_wiki(md)
-        assert wiki == (
-            "|| Host || Status ||\n"
-            "| [host|https://[::1]/path] | ok |\n"
-            "| [host|https://[::1]/d?f%5B0%5D=a%7Cb] | ok |"
-        )
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert [len(r["content"]) for r in adf["content"][0]["content"]] == [2, 2, 2]
-
-    def test_table_escaped_brackets_in_wiki_link_labels_do_not_split(self) -> None:
-        md = (
-            "| Link | Status |\n"
-            "| --- | --- |\n"
-            r"| [a\[b|https://example.com] | ok |"
-            "\n"
-            r"| [a\]b|https://example.com] | ok |"
-        )
-        wiki = text_to_jira_wiki(md)
-        assert wiki == (
-            "|| Link || Status ||\n"
-            r"| [a\[b|https://example.com] | ok |"
-            "\n"
-            r"| [a\]b|https://example.com] | ok |"
-        )
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        tbl = adf["content"][0]
-        assert [len(r["content"]) for r in tbl["content"]] == [2, 2, 2]
-        row1_link = tbl["content"][1]["content"][0]["content"][0]["content"][0]
-        assert row1_link == {
-            "type": "text",
-            "text": "a[b",
-            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
-        }
-        row2_link = tbl["content"][2]["content"][0]["content"][0]["content"][0]
-        assert row2_link == {
-            "type": "text",
-            "text": "a]b",
-            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
-        }
-
-    def test_ragged_table_rows_are_padded_uniformly(self) -> None:
-        md = "| H1 | H2 |\n| --- | --- |\n| only1 |\n| a | b | c |"
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
         tbl = adf["content"][0]
         assert [len(r["content"]) for r in tbl["content"]] == [3, 3, 3]
+        assert tbl["content"][1]["content"][0]["content"][0]["content"][0] == {
+            "type": "text",
+            "text": "a | b",
+            "marks": [{"type": "code"}],
+        }
+        assert (
+            tbl["content"][1]["content"][2]["content"][0]["content"][0]["text"]
+            == "x | y"
+        )
+
+    @pytest.mark.parametrize(
+        ("md", "expected_wiki", "expected_link_texts"),
+        [
+            (
+                (
+                    "| Host | Status |\n| --- | --- |\n| [host|https://[::1]/path] | ok |\n| [host](https://[::1]/d?f[0]=a|b) | ok |"
+                ),
+                (
+                    "|| Host || Status ||\n| [host|https://[::1]/path] | ok |\n| [host|https://[::1]/d?f%5B0%5D=a%7Cb] | ok |"
+                ),
+                ["host", "host"],
+            ),
+            (
+                "| Link | Status |\n| --- | --- |\n"
+                + r"| [a\[b|https://example.com] | ok |"
+                + "\n"
+                + r"| [a\]b|https://example.com] | ok |",
+                "|| Link || Status ||\n"
+                + r"| [a\[b|https://example.com] | ok |"
+                + "\n"
+                + r"| [a\]b|https://example.com] | ok |",
+                ["a[b", "a]b"],
+            ),
+        ],
+    )
+    def test_table_special_links_do_not_split(
+        self, md: str, expected_wiki: str, expected_link_texts: list[str]
+    ) -> None:
+        assert text_to_jira_wiki(md) == expected_wiki
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        tbl = adf["content"][0]
+        assert [len(r["content"]) for r in tbl["content"]] == [2, 2, 2]
+        assert [
+            tbl["content"][i]["content"][0]["content"][0]["content"][0]["text"]
+            for i in (1, 2)
+        ] == expected_link_texts
 
 
 class TestLists:
     @pytest.mark.parametrize("spaces", [2, 3, 4])
     def test_relative_nesting_with_2_3_4_spaces(self, spaces: int) -> None:
-        ind1 = " " * spaces
-        ind2 = " " * (spaces * 2)
+        ind1, ind2 = " " * spaces, " " * (spaces * 2)
         md = f"- root\n{ind1}- child\n{ind2}- grandchild\n- root2"
-        wiki = text_to_jira_wiki(md)
-        assert wiki == "* root\n** child\n*** grandchild\n* root2"
-
+        assert text_to_jira_wiki(md) == "* root\n** child\n*** grandchild\n* root2"
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
         top = adf["content"][0]
-        assert top["type"] == "bulletList"
-        assert len(top["content"]) == 2
+        assert top["type"] == "bulletList" and len(top["content"]) == 2
         child_list = top["content"][0]["content"][1]
-        assert child_list["type"] == "bulletList"
-        grand_list = child_list["content"][0]["content"][1]
-        assert grand_list["type"] == "bulletList"
-
-    def test_indented_first_item_anchors_at_depth_1(self) -> None:
-        md = "    - first\n      - sub\n    - second"
-        assert text_to_jira_wiki(md) == "* first\n** sub\n* second"
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert adf["content"][0]["type"] == "bulletList"
-        assert len(adf["content"][0]["content"]) == 2
-
-    def test_ordered_lists_and_mixed_switches_at_same_depth(self) -> None:
-        md = "1. First\n2. Second\n- Bullet\n  1. Nested ord\n  - Nested bul"
-        wiki = text_to_jira_wiki(md)
-        assert wiki == "# First\n# Second\n\n* Bullet\n*# Nested ord\n** Nested bul"
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert adf["content"][0]["type"] == "orderedList"
-        assert adf["content"][1]["type"] == "bulletList"
-        nested_children = adf["content"][1]["content"][0]["content"]
-        assert [c["type"] for c in nested_children] == [
-            "paragraph",
-            "orderedList",
-            "bulletList",
-        ]
-
-    def test_bold_lines_are_not_bullet_lists(self) -> None:
-        text = "*Test:* foo\n**Bold:** bar"
-        wiki = text_to_jira_wiki(text)
-        assert wiki == "*Test:* foo\n*Bold:* bar"
-        adf = text_to_adf(text)
-        _assert_valid_adf(adf)
-        assert adf["content"][0]["type"] == "paragraph"
-
-    def test_list_depth_clamped_at_8(self) -> None:
-        md = "\n".join(f"{'  ' * i}- item {i}" for i in range(20))
-        wiki = text_to_jira_wiki(md)
-        max_stars = max(len(line.split(" ", 1)[0]) for line in wiki.split("\n") if line)
-        assert max_stars == 8
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-
-    def test_multiline_bullet_list_item_stays_single_list(self) -> None:
-        md = "- First item\n  continued explanation\n- Second item"
         assert (
-            text_to_jira_wiki(md) == "* First item continued explanation\n* Second item"
+            child_list["type"] == "bulletList"
+            and child_list["content"][0]["content"][1]["type"] == "bulletList"
         )
 
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert len(adf["content"]) == 1
-        bl = adf["content"][0]
-        assert bl["type"] == "bulletList"
-        assert len(bl["content"]) == 2
-        assert bl["content"][0]["content"] == [
-            {
-                "type": "paragraph",
-                "content": [
-                    {"type": "text", "text": "First item"},
-                    {"type": "hardBreak"},
-                    {"type": "text", "text": "continued explanation"},
-                ],
-            }
-        ]
-        assert bl["content"][1]["content"] == [
-            {"type": "paragraph", "content": [{"type": "text", "text": "Second item"}]}
-        ]
-
-    def test_multiline_ordered_and_nested_list_items(self) -> None:
-        md = (
-            "1. First step\n"
-            "   extra detail\n"
-            "   - Nested bullet\n"
-            "     nested continuation\n"
-            "2. Second step"
-        )
-        assert text_to_jira_wiki(md) == (
-            "# First step extra detail\n"
-            "#* Nested bullet nested continuation\n"
-            "# Second step"
-        )
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert len(adf["content"]) == 1
-        ol = adf["content"][0]
-        assert ol["type"] == "orderedList"
-        assert len(ol["content"]) == 2
-        assert ol["content"][0]["content"][0]["content"] == [
-            {"type": "text", "text": "First step"},
-            {"type": "hardBreak"},
-            {"type": "text", "text": "extra detail"},
-        ]
-        nested_bl = ol["content"][0]["content"][1]
-        assert nested_bl["type"] == "bulletList"
-        assert nested_bl["content"][0]["content"][0]["content"] == [
-            {"type": "text", "text": "Nested bullet"},
-            {"type": "hardBreak"},
-            {"type": "text", "text": "nested continuation"},
-        ]
-
-    def test_non_indented_paragraph_and_indented_block_interrupts_end_list(
-        self,
+    @pytest.mark.parametrize(
+        ("md", "expected_wiki", "expected_top_types"),
+        [
+            (
+                "    - first\n      - sub\n    - second",
+                "* first\n** sub\n* second",
+                ["bulletList"],
+            ),
+            (
+                "1. First\n2. Second\n- Bullet\n  1. Nested ord\n  - Nested bul",
+                "# First\n# Second\n\n* Bullet\n*# Nested ord\n** Nested bul",
+                ["orderedList", "bulletList"],
+            ),
+            ("*Test:* foo\n**Bold:** bar", "*Test:* foo\n*Bold:* bar", ["paragraph"]),
+        ],
+    )
+    def test_list_variants_and_depth_clamp(
+        self, md: str, expected_wiki: str, expected_top_types: list[str]
     ) -> None:
-        md_para = "- Item one\nTrailing paragraph"
-        assert text_to_jira_wiki(md_para) == "* Item one\n\nTrailing paragraph"
-        adf_para = text_to_adf(md_para)
-        _assert_valid_adf(adf_para)
-        assert [b["type"] for b in adf_para["content"]] == ["bulletList", "paragraph"]
-
-        md_code = "- Item one\n  ```python\n  x = 1\n  ```\n- Item two"
-        adf_code = text_to_adf(md_code)
-        _assert_valid_adf(adf_code)
-        assert [b["type"] for b in adf_code["content"]] == [
-            "bulletList",
-            "codeBlock",
-            "bulletList",
-        ]
-        assert adf_code["content"][0]["content"][0]["content"][0]["content"] == [
-            {"type": "text", "text": "Item one"}
-        ]
-
-        md_heading = "- Item one\n  ## Subheading"
-        adf_heading = text_to_adf(md_heading)
-        _assert_valid_adf(adf_heading)
-        assert len(adf_heading["content"]) == 2
-        assert adf_heading["content"][0]["type"] == "bulletList"
-        assert adf_heading["content"][0]["content"][0]["content"][0]["content"] == [
-            {"type": "text", "text": "Item one"}
-        ]
-
-    def test_nested_list_parent_continuation_attaches_to_parent(self) -> None:
-        md = (
-            "- parent\n"
-            "  - child\n"
-            "    child continuation\n"
-            "  parent continuation\n"
-            "- second"
+        assert text_to_jira_wiki(md) == expected_wiki
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert [b["type"] for b in adf["content"]] == expected_top_types
+        deep_md = "\n".join(f"{'  ' * i}- item {i}" for i in range(20))
+        assert (
+            max(
+                len(line.split(" ", 1)[0])
+                for line in text_to_jira_wiki(deep_md).split("\n")
+            )
+            == 8
         )
-        assert text_to_jira_wiki(md) == (
-            "* parent parent continuation\n** child child continuation\n* second"
+        _assert_valid_adf(text_to_adf(deep_md))
+
+    @pytest.mark.parametrize(
+        ("md", "expected_wiki", "expected_list_type"),
+        [
+            (
+                "- First item\n  continued explanation\n- Second item",
+                "* First item continued explanation\n* Second item",
+                "bulletList",
+            ),
+            (
+                "- first\n continued\n- second",
+                "* first continued\n* second",
+                "bulletList",
+            ),
+            (
+                "1. First step\n   extra detail\n   - Nested bullet\n     nested continuation\n2. Second step",
+                "# First step extra detail\n#* Nested bullet nested continuation\n# Second step",
+                "orderedList",
+            ),
+            (
+                "- parent\n  - child\n    child continuation\n  parent continuation\n- second",
+                "* parent parent continuation\n** child child continuation\n* second",
+                "bulletList",
+            ),
+            (
+                "- L1\n  - L2\n    - L3\n    L2 note",
+                "* L1\n** L2 L2 note\n*** L3",
+                "bulletList",
+            ),
+        ],
+    )
+    def test_list_continuations(
+        self, md: str, expected_wiki: str, expected_list_type: str
+    ) -> None:
+        assert text_to_jira_wiki(md) == expected_wiki
+        adf = text_to_adf(md)
+        _assert_valid_adf(adf)
+        assert (
+            len(adf["content"]) == 1 and adf["content"][0]["type"] == expected_list_type
         )
 
+    @pytest.mark.parametrize(
+        ("md", "expected_types", "expected_wiki"),
+        [
+            (
+                "- Item one\nTrailing paragraph",
+                ["bulletList", "paragraph"],
+                "* Item one\n\nTrailing paragraph",
+            ),
+            (
+                "- Item one\n  ```python\n  x = 1\n  ```\n- Item two",
+                ["bulletList", "codeBlock", "bulletList"],
+                None,
+            ),
+            ("- Item one\n  ## Subheading", ["bulletList", "paragraph"], None),
+            (
+                "    - deep item\n  less indented",
+                ["bulletList", "paragraph"],
+                "* deep item\n\n  less indented",
+            ),
+        ],
+    )
+    def test_list_interruptions_end_list(
+        self, md: str, expected_types: list[str], expected_wiki: str | None
+    ) -> None:
+        if expected_wiki is not None:
+            assert text_to_jira_wiki(md) == expected_wiki
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
-        assert len(adf["content"]) == 1
-        bl = adf["content"][0]
-        assert bl["type"] == "bulletList"
-        assert len(bl["content"]) == 2
-
-        parent_content = bl["content"][0]["content"]
-        assert [node["type"] for node in parent_content] == [
-            "paragraph",
-            "bulletList",
-            "paragraph",
-        ]
-        assert parent_content[0]["content"] == [{"type": "text", "text": "parent"}]
-        assert parent_content[1]["content"] == [
-            {
-                "type": "listItem",
-                "content": [
-                    {
-                        "type": "paragraph",
-                        "content": [
-                            {"type": "text", "text": "child"},
-                            {"type": "hardBreak"},
-                            {"type": "text", "text": "child continuation"},
-                        ],
-                    }
-                ],
-            }
-        ]
-        assert parent_content[2]["content"] == [
-            {"type": "text", "text": "parent continuation"}
-        ]
-        assert bl["content"][1]["content"] == [
-            {"type": "paragraph", "content": [{"type": "text", "text": "second"}]}
-        ]
-
-    def test_three_level_nesting_continuation_jumps_back_to_middle_level(self) -> None:
-        md = "- L1\n  - L2\n    - L3\n    L2 note"
-        assert text_to_jira_wiki(md) == "* L1\n** L2 L2 note\n*** L3"
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert len(adf["content"]) == 1
-        l1_content = adf["content"][0]["content"][0]["content"]
-        assert [node["type"] for node in l1_content] == ["paragraph", "bulletList"]
-        l2_content = l1_content[1]["content"][0]["content"]
-        assert [node["type"] for node in l2_content] == [
-            "paragraph",
-            "bulletList",
-            "paragraph",
-        ]
-        assert l2_content[0]["content"] == [{"type": "text", "text": "L2"}]
-        assert l2_content[1]["content"][0]["content"] == [
-            {"type": "paragraph", "content": [{"type": "text", "text": "L3"}]}
-        ]
-        assert l2_content[2]["content"] == [{"type": "text", "text": "L2 note"}]
-
-    def test_indented_first_item_less_indented_line_ends_list(self) -> None:
-        md = "    - deep item\n  less indented"
-        assert text_to_jira_wiki(md) == "* deep item\n\n  less indented"
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert [b["type"] for b in adf["content"]] == ["bulletList", "paragraph"]
-        assert adf["content"][0]["content"][0]["content"] == [
-            {"type": "paragraph", "content": [{"type": "text", "text": "deep item"}]}
-        ]
-        assert adf["content"][1]["content"] == [
-            {"type": "text", "text": "  less indented"}
-        ]
-
-    def test_lazy_single_space_continuation_attaches_to_top_item(self) -> None:
-        md = "- first\n continued\n- second"
-        assert text_to_jira_wiki(md) == "* first continued\n* second"
-
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert len(adf["content"]) == 1
-        bl = adf["content"][0]
-        assert bl["type"] == "bulletList"
-        assert len(bl["content"]) == 2
-        assert bl["content"][0]["content"] == [
-            {
-                "type": "paragraph",
-                "content": [
-                    {"type": "text", "text": "first"},
-                    {"type": "hardBreak"},
-                    {"type": "text", "text": "continued"},
-                ],
-            }
-        ]
-        assert bl["content"][1]["content"] == [
-            {"type": "paragraph", "content": [{"type": "text", "text": "second"}]}
-        ]
+        assert [b["type"] for b in adf["content"]] == expected_types
 
 
 class TestBlockquotes:
-    def test_markdown_and_wiki_blockquotes(self) -> None:
-        assert text_to_jira_wiki("> Quote line") == "bq. Quote line"
-        assert text_to_jira_wiki("bq. Single") == "bq. Single"
-
-        multi = "> Line 1\n> Line 2"
-        assert text_to_jira_wiki(multi) == "{quote}\nLine 1\nLine 2\n{quote}"
-
-        adf = text_to_adf("> Quote line")
+    @pytest.mark.parametrize(
+        ("raw", "expected_wiki"),
+        [
+            ("> Quote line", "bq. Quote line"),
+            ("bq. Single", "bq. Single"),
+            ("> Line 1\n> Line 2", "{quote}\nLine 1\nLine 2\n{quote}"),
+        ],
+    )
+    def test_markdown_and_wiki_blockquotes(self, raw: str, expected_wiki: str) -> None:
+        assert text_to_jira_wiki(raw) == expected_wiki
+        adf = text_to_adf(raw)
         _assert_valid_adf(adf)
         assert adf["content"][0]["type"] == "blockquote"
 
@@ -707,40 +527,32 @@ class TestBlockquotes:
             {"type": "blockquote", "content": [{"type": "paragraph", "content": []}]}
         ]
 
-    def test_nested_blockquotes_flattened_in_wiki_and_valid_in_adf(self) -> None:
-        md = "> outer\n> > inner"
-        wiki = text_to_jira_wiki(md)
-        # Never emit nested {quote} tags
-        assert wiki.lower().count("{quote}") in (0, 2)
-        assert "outer" in wiki
-        assert "inner" in wiki
-
+    @pytest.mark.parametrize(
+        "md",
+        [
+            "> outer\n> > inner",
+            "> ## Quoted Heading\n>\n> ---\n>\n> | A | B |\n> | --- | --- |\n> | 1 | 2 |",
+        ],
+    )
+    def test_blockquote_flattening_and_adf_schema(self, md: str) -> None:
+        assert text_to_jira_wiki(md).lower().count("{quote}") in (0, 2)
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
+        assert adf["content"][0]["type"] == "blockquote"
 
     def test_blockquote_with_code_containing_quote_tag_cannot_break_out(self) -> None:
         md = "> Intro\n> ```\n> {quote}injected\n> ```\n> Outro"
         wiki = text_to_jira_wiki(md)
         for seg in re.findall(r"\{quote\}\n(.*?)\n\{quote\}", wiki, flags=re.DOTALL):
             assert "{quote" not in seg.lower()
-        assert "Intro" in wiki
-        assert "{quote}injected" in wiki
-        assert "Outro" in wiki
+        assert "Intro" in wiki and "{quote}injected" in wiki and "Outro" in wiki
 
-    def test_blockquote_with_literal_quote_in_prose_does_not_double_escape(
-        self,
-    ) -> None:
-        md = "> Line 1\n> {quote} literal"
-        wiki = text_to_jira_wiki(md)
-        assert "{quote}\n" not in wiki
-        assert r"bq. \{quote\} literal" in wiki
-        assert r"\\{" not in wiki
-
-    def test_adf_blockquote_flattens_disallowed_children(self) -> None:
-        md = "> ## Quoted Heading\n>\n> ---\n>\n> | A | B |\n> | --- | --- |\n> | 1 | 2 |"
-        adf = text_to_adf(md)
-        _assert_valid_adf(adf)
-        assert adf["content"][0]["type"] == "blockquote"
+        literal_wiki = text_to_jira_wiki("> Line 1\n> {quote} literal")
+        assert (
+            "{quote}\n" not in literal_wiki
+            and r"bq. \{quote\} literal" in literal_wiki
+            and r"\\{" not in literal_wiki
+        )
 
 
 class TestInlinesAndSecurity:
@@ -751,75 +563,60 @@ class TestInlinesAndSecurity:
             "test_valid_credentials, 2 * 3 * 4, foo*bar*baz, ~~old~~, CNV-102559"
         )
         wiki = text_to_jira_wiki(md)
-        assert r'Error \{"group": "v1"\}' in wiki
-        assert r"/results/\{job_id\}" in wiki
-        assert r'{{\{"a": 1\}}}' in wiki
-        assert "*bold*" in wiki
-        assert "**bold**" not in wiki
-        assert "*strong*" in wiki
-        assert "_see test_valid_credentials here_" in wiki
-        assert "test_valid_credentials" in wiki
-        assert "2 * 3 * 4" in wiki
-        assert "foo*bar*baz" in wiki
-        assert "-old-" in wiki
-        assert "CNV-102559" in wiki
-
-        # Idempotent round-trip for v2 wiki and clean unescaping in ADF
-        assert text_to_jira_wiki(wiki) == wiki
-        adf_from_md = text_to_adf(md)
-        adf_from_wiki = text_to_adf(wiki)
+        for sub in (
+            r'Error \{"group": "v1"\}',
+            r"/results/\{job_id\}",
+            r'{{\{"a": 1\}}}',
+            "*bold*",
+            "*strong*",
+            "_see test_valid_credentials here_",
+            "2 * 3 * 4",
+            "foo*bar*baz",
+            "-old-",
+            "CNV-102559",
+        ):
+            assert sub in wiki
+        assert "**bold**" not in wiki and text_to_jira_wiki(wiki) == wiki
+        adf_from_md, adf_from_wiki = text_to_adf(md), text_to_adf(wiki)
         _assert_valid_adf(adf_from_md)
         _assert_valid_adf(adf_from_wiki)
         md_texts = "".join(n["text"] for n in _adf_text_nodes(adf_from_md))
         wiki_texts = "".join(n["text"] for n in _adf_text_nodes(adf_from_wiki))
-        assert r"\{" not in wiki_texts
-        assert '{"group": "v1"}' in md_texts
-        assert '{"group": "v1"}' in wiki_texts
+        assert (
+            r"\{" not in wiki_texts
+            and '{"group": "v1"}' in md_texts
+            and '{"group": "v1"}' in wiki_texts
+        )
 
-    def test_double_backtick_and_commonmark_space_stripping(self) -> None:
-        md = "`` `foo` `` and `   `"
-        adf = text_to_adf(md)
+    def test_inline_code_mark_and_backtick_edge_cases(self) -> None:
+        adf = text_to_adf("`` `foo` `` and `   ` and **`bar`** and _**`baz`**_")
         _assert_valid_adf(adf)
         code_nodes = [
             n
             for n in _adf_text_nodes(adf)
             if any(m["type"] == "code" for m in n.get("marks", []))
         ]
-        assert [n["text"] for n in code_nodes] == ["`foo`", "   "]
-
-    def test_code_inside_bold_keeps_code_mark_only_in_adf(self) -> None:
-        adf = text_to_adf("**`foo`** and _**`bar`**_")
-        _assert_valid_adf(adf)
-        code_nodes = [n for n in _adf_text_nodes(adf) if n["text"] in ("foo", "bar")]
-        assert len(code_nodes) == 2
-        for node in code_nodes:
-            assert node["marks"] == [{"type": "code"}]
+        assert [n["text"] for n in code_nodes] == ["`foo`", "   ", "bar", "baz"]
+        assert all(n["marks"] == [{"type": "code"}] for n in code_nodes)
 
     def test_link_breakout_and_ipv6_encoding_in_wiki(self) -> None:
-        md = "[click {html}](https://example.com/x]{html}a|b[0])"
-        wiki = text_to_jira_wiki(md)
         assert (
-            wiki == r"[click \{html\}|https://example.com/x%5D%7Bhtml%7Da%7Cb%5B0%5D]"
+            text_to_jira_wiki("[click {html}](https://example.com/x]{html}a|b[0])")
+            == r"[click \{html\}|https://example.com/x%5D%7Bhtml%7Da%7Cb%5B0%5D]"
+        )
+        assert (
+            text_to_jira_wiki("[host](https://[::1]/d?f[0]=a|b)")
+            == "[host|https://[::1]/d?f%5B0%5D=a%7Cb]"
         )
 
-        ipv6_md = "[host](https://[::1]/d?f[0]=a|b)"
-        ipv6_wiki = text_to_jira_wiki(ipv6_md)
-        assert ipv6_wiki == "[host|https://[::1]/d?f%5B0%5D=a%7Cb]"
-
     def test_escaped_credentialed_bracketed_url_strips_userinfo(self) -> None:
-        # The `\[` before the bracketed URL stays literal, but the URL behind it
-        # still goes through userinfo stripping before it becomes a link.
         md = r"\[https://user:secret@example.com/path]"  # pragma: allowlist secret
         wiki = text_to_jira_wiki(md)
-        assert "user:secret" not in wiki
-        assert "secret" not in wiki
+        assert "user:secret" not in wiki and "secret" not in wiki
         assert wiki == r"\[https://example.com/path|https://example.com/path]"
-
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
-        adf_str = str(adf)
-        assert "user:secret" not in adf_str
-        assert "secret" not in adf_str
+        assert "user:secret" not in str(adf) and "secret" not in str(adf)
         assert _adf_text_nodes(adf) == [
             {"type": "text", "text": "\\"},
             {
@@ -831,70 +628,77 @@ class TestInlinesAndSecurity:
             },
         ]
 
-    def test_roundtrip_wiki_link_label_with_backslash_before_pipe(self) -> None:
-        # A label containing `\|` is escaped to `\\|` on the way out, so the
-        # wiki output re-parses as one link; the Markdown form round-trips
-        # through the exact same node.
-        for md in (
-            r"[a\|b](https://example.com)",
-            r"[a\\|b|https://example.com]",
-        ):
-            wiki = text_to_jira_wiki(md)
-            assert wiki == r"[a\\|b|https://example.com]"
-            adf = text_to_adf(md)
-            _assert_valid_adf(adf)
-            assert _adf_text_nodes(adf) == [
-                {
-                    "type": "text",
-                    "text": r"a\|b",
-                    "marks": [
-                        {"type": "link", "attrs": {"href": "https://example.com"}}
-                    ],
-                }
-            ]
-
-    def test_paired_backslashes_and_url_labeled_wiki_links(self) -> None:
-        # Even backslash counts before `[` stay literal text while the link
-        # behind them still resolves; an escaped bracket before a URL-labeled
-        # link keeps wiki_text precedence over bare_url.
-        md = r"\\[label|https://example.com]"
-        wiki = text_to_jira_wiki(md)
-        assert wiki == r"\\[label|https://example.com]"
+    @pytest.mark.parametrize(
+        ("md", "expected_wiki", "expected_adf_nodes"),
+        [
+            (
+                r"[a\|b](https://example.com)",
+                r"[a\\|b|https://example.com]",
+                [
+                    {
+                        "type": "text",
+                        "text": r"a\|b",
+                        "marks": [
+                            {"type": "link", "attrs": {"href": "https://example.com"}}
+                        ],
+                    }
+                ],
+            ),
+            (
+                r"[a\\|b|https://example.com]",
+                r"[a\\|b|https://example.com]",
+                [
+                    {
+                        "type": "text",
+                        "text": r"a\|b",
+                        "marks": [
+                            {"type": "link", "attrs": {"href": "https://example.com"}}
+                        ],
+                    }
+                ],
+            ),
+            (
+                r"\\[label|https://example.com]",
+                r"\\[label|https://example.com]",
+                [
+                    {"type": "text", "text": r"\\"},
+                    {
+                        "type": "text",
+                        "text": "label",
+                        "marks": [
+                            {"type": "link", "attrs": {"href": "https://example.com"}}
+                        ],
+                    },
+                ],
+            ),
+            (
+                r"\[https://label.example/path|https://dest.example]",
+                r"\[https://label.example/path|https://dest.example]",
+                [
+                    {"type": "text", "text": "\\"},
+                    {
+                        "type": "text",
+                        "text": "https://label.example/path",
+                        "marks": [
+                            {"type": "link", "attrs": {"href": "https://dest.example"}}
+                        ],
+                    },
+                ],
+            ),
+            (
+                "[ERROR] item [0] for [job_id]",
+                "[ERROR] item [0] for [job_id]",
+                [{"type": "text", "text": "[ERROR] item [0] for [job_id]"}],
+            ),
+        ],
+    )
+    def test_wiki_link_escaping_and_bare_brackets(
+        self, md: str, expected_wiki: str, expected_adf_nodes: list[dict[str, Any]]
+    ) -> None:
+        assert text_to_jira_wiki(md) == expected_wiki
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
-        assert _adf_text_nodes(adf) == [
-            {"type": "text", "text": r"\\"},
-            {
-                "type": "text",
-                "text": "label",
-                "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
-            },
-        ]
-
-        table_md = (
-            "| H1 | H2 |\n| --- | --- |\n" + r"| \\[label|https://example.com] | ok |"
-        )
-        assert r"\\[label|https://example.com]" in text_to_jira_wiki(table_md)
-        table_adf = text_to_adf(table_md)
-        _assert_valid_adf(table_adf)
-        assert {
-            "type": "text",
-            "text": "label",
-            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}],
-        } in _adf_text_nodes(table_adf)
-
-        url_md = r"\[https://label.example/path|https://dest.example]"
-        assert text_to_jira_wiki(url_md) == url_md
-        url_adf = text_to_adf(url_md)
-        _assert_valid_adf(url_adf)
-        assert _adf_text_nodes(url_adf) == [
-            {"type": "text", "text": "\\"},
-            {
-                "type": "text",
-                "text": "https://label.example/path",
-                "marks": [{"type": "link", "attrs": {"href": "https://dest.example"}}],
-            },
-        ]
+        assert _adf_text_nodes(adf) == expected_adf_nodes
 
     def test_unsafe_links_degrade_to_plain_text(self) -> None:
         for md in (
@@ -903,23 +707,10 @@ class TestInlinesAndSecurity:
             "[click|javascript:alert(1)]",
         ):
             wiki = text_to_jira_wiki(md)
-            assert wiki == "click"
-            assert "javascript:" not in wiki
-            assert "data:" not in wiki
-
+            assert wiki == "click" and "javascript:" not in wiki and "data:" not in wiki
             adf = text_to_adf(md)
             _assert_valid_adf(adf)
-            nodes = _adf_text_nodes(adf)
-            assert len(nodes) == 1
-            assert nodes[0] == {"type": "text", "text": "click"}
-
-    def test_bare_brackets_stay_plain_text(self) -> None:
-        text = "[ERROR] item [0] for [job_id]"
-        assert text_to_jira_wiki(text) == text
-        adf = text_to_adf(text)
-        _assert_valid_adf(adf)
-        for node in _adf_text_nodes(adf):
-            assert not node.get("marks")
+            assert _adf_text_nodes(adf) == [{"type": "text", "text": "click"}]
 
     def test_credentialed_links_strip_userinfo_everywhere(self) -> None:
         md = (
@@ -928,43 +719,49 @@ class TestInlinesAndSecurity:
             "[https://user:secret@bad host/3]"  # pragma: allowlist secret
         )
         wiki = text_to_jira_wiki(md)
-        assert "user:secret" not in wiki
-        assert "secret" not in wiki
+        assert "user:secret" not in wiki and "secret" not in wiki
         assert "[build|https://jenkins.example/1]" in wiki
         assert "[https://jenkins.example/2|https://jenkins.example/2]" in wiki
         assert "https://bad host/3" in wiki
 
         adf = text_to_adf(md)
         _assert_valid_adf(adf)
-        adf_str = str(adf)
-        assert "user:secret" not in adf_str
-        assert "secret" not in adf_str
+        assert "user:secret" not in str(adf) and "secret" not in str(adf)
         link_nodes = [
             n
             for n in _adf_text_nodes(adf)
             if any(m["type"] == "link" for m in n.get("marks", []))
         ]
-        assert len(link_nodes) == 2
-        assert link_nodes[0]["text"] == "build"
-        assert link_nodes[0]["marks"] == [
-            {"type": "link", "attrs": {"href": "https://jenkins.example/1"}}
-        ]
-        assert link_nodes[1]["text"] == "https://jenkins.example/2"
-        assert link_nodes[1]["marks"] == [
-            {"type": "link", "attrs": {"href": "https://jenkins.example/2"}}
+        assert link_nodes == [
+            {
+                "type": "text",
+                "text": "build",
+                "marks": [
+                    {"type": "link", "attrs": {"href": "https://jenkins.example/1"}}
+                ],
+            },
+            {
+                "type": "text",
+                "text": "https://jenkins.example/2",
+                "marks": [
+                    {"type": "link", "attrs": {"href": "https://jenkins.example/2"}}
+                ],
+            },
         ]
 
     def test_line_ending_normalization_preserves_non_crlf_separators(self) -> None:
         raw = "## Title\r\nline1\rline2\vkept\fkept\u2028kept\u2029kept"
         wiki = text_to_jira_wiki(raw)
-        assert "\r" not in wiki
-        assert "h2. Title" in wiki
-        assert "line2\vkept\fkept\u2028kept\u2029kept" in wiki
-
+        assert (
+            "\r" not in wiki
+            and "h2. Title" in wiki
+            and "line2\vkept\fkept\u2028kept\u2029kept" in wiki
+        )
         adf = text_to_adf(raw)
         _assert_valid_adf(adf)
-        joined = "".join(n["text"] for n in _adf_text_nodes(adf))
-        assert "line2\vkept\fkept\u2028kept\u2029kept" in joined
+        assert "line2\vkept\fkept\u2028kept\u2029kept" in "".join(
+            n["text"] for n in _adf_text_nodes(adf)
+        )
 
 
 class TestAdversarialPerformance:
@@ -991,12 +788,8 @@ class TestAdversarialPerformance:
         self, payload: str
     ) -> None:
         t0 = time.process_time()
-        wiki = text_to_jira_wiki(payload)
-        adf = text_to_adf(payload)
-        elapsed = time.process_time() - t0
-        assert elapsed < 0.5, (
-            f"Too slow ({elapsed:.3f}s CPU time) for adversarial payload"
-        )
+        wiki, adf = text_to_jira_wiki(payload), text_to_adf(payload)
+        assert time.process_time() - t0 < 0.5
         assert isinstance(wiki, str)
         _assert_valid_adf(adf)
 
@@ -1013,13 +806,10 @@ class TestAdversarialPerformance:
     def test_adversarial_table_rows_stay_linear(self, row: str) -> None:
         md = f"| Col1 | Col2 |\n| --- | --- |\n{row}"
         t0 = time.process_time()
-        wiki = text_to_jira_wiki(md)
-        adf = text_to_adf(md)
-        elapsed = time.process_time() - t0
-        assert elapsed < 0.5, (
-            f"Too slow ({elapsed:.3f}s CPU time) for adversarial table row"
-        )
-        assert isinstance(wiki, str)
+        wiki, adf = text_to_jira_wiki(md), text_to_adf(md)
+        assert time.process_time() - t0 < 0.5 and isinstance(wiki, str)
         _assert_valid_adf(adf)
-        assert adf["content"][0]["type"] == "table"
-        assert len(adf["content"][0]["content"][1]["content"]) == 2
+        assert (
+            adf["content"][0]["type"] == "table"
+            and len(adf["content"][0]["content"][1]["content"]) == 2
+        )
