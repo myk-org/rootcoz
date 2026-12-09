@@ -929,6 +929,31 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
     )
     assert (persisted_level, persisted_locked) == ("low", True)
 
+    # 3c. replace_ai_result preserves creation-time thinking_level & backup lock across redaction
+    raw_res = ai_client.AIResult(
+        success=True, text="secret", session_id="sess-redacted"
+    )
+    raw_res._created_thinking_level = "high"
+    raw_res._created_backup_locked = True
+    raw_res.thinking_level = "high"
+    redacted_res = ai_client.replace_ai_result(raw_res, text="[REDACTED]")
+    assert redacted_res._created_thinking_level == "high"
+    assert redacted_res._created_backup_locked is True
+    assert redacted_res.thinking_level == "high"
+
+    # 3d. Transient DB error in is_session_allowed_under_free_cap raises when raise_on_error=True
+    with (
+        patch.object(
+            storage,
+            "get_ai_session_thinking_meta",
+            new=AsyncMock(side_effect=RuntimeError("db busy")),
+        ),
+        pytest.raises(RuntimeError, match="db busy"),
+    ):
+        await ai_client.is_session_allowed_under_free_cap(
+            "sess-uncached-glitch", "off", raise_on_error=True
+        )
+
     # 4. Post-restart resumed session reads persisted DB thinking_level (not fallback "off")
     ai_client._session_thinking_levels.pop("sess-clamped", None)
     resumed_res = ai_client.AIResult(success=True, text="ok", session_id="sess-clamped")

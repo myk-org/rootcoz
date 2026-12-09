@@ -1849,11 +1849,13 @@ class ChatRuntime:
             active.get("thinking_level")
         )
         if source == "server":
-            ceiling = await ai_client.free_model_thinking_ceiling(username, "server")
+            ceiling = await ai_client.free_model_thinking_ceiling(
+                username, "server", raise_on_error=True
+            )
             if (
                 ceiling is not None
                 and not await ai_client.is_session_allowed_under_free_cap(
-                    active["session_id"], ceiling
+                    active["session_id"], ceiling, raise_on_error=True
                 )
             ):
                 logger.info(

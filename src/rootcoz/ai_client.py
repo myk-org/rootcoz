@@ -183,13 +183,17 @@ def clamp_thinking_level(requested: str, ceiling: str) -> str:
 async def free_model_thinking_ceiling(
     username: str,
     credential_source: str,
+    *,
+    raise_on_error: bool = False,
 ) -> str | None:
     """Return ``free_models_max_thinking_level`` when the caller lacks a full server grant.
 
     Returns ``None`` for user-keyed calls and for callers holding full
     ``can_use_server_providers`` (including bootstrap/role admins). Fails closed
     when *username* is empty or the grant lookup fails so server-key calls can
-    never silently bypass the free-model ceiling.
+    never silently bypass the free-model ceiling. Pass ``raise_on_error=True``
+    when the caller must not mistake a transient DB glitch for an ineligible
+    session (e.g. ``available_chat_session`` before revoking a live session).
     """
     if credential_source != "server":
         return None
@@ -201,6 +205,8 @@ async def free_model_thinking_ceiling(
         try:
             has_full_server_grant = await can_user_use_server_providers(username)
         except sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError:
+            if raise_on_error:
+                raise
             has_full_server_grant = False
     if has_full_server_grant:
         return None
@@ -2134,6 +2140,9 @@ _AI_RESULT_DYNAMIC_ATTRIBUTES = (
     "transcript_session_id",
     "credential_source",
     "stop_reason",
+    "thinking_level",
+    "_created_thinking_level",
+    "_created_backup_locked",
 )
 
 
@@ -3178,6 +3187,8 @@ async def _fail_closed_on_rotation(
 
 async def _resolve_session_cap_meta(
     session_id: str | None,
+    *,
+    raise_on_error: bool = False,
 ) -> tuple[str | None, bool]:
     """Resolve ``(thinking_level, backup_models_locked)`` from memory or DB.
 
@@ -3205,6 +3216,8 @@ async def _resolve_session_cap_meta(
         if not db_level:
             db_level = await get_chat_session_thinking_level(session_id)
     except Exception:
+        if raise_on_error:
+            raise
         logger.debug(
             "Unable to read persisted thinking metadata for session %s",
             session_id,
@@ -3220,13 +3233,17 @@ async def _resolve_session_cap_meta(
 async def is_session_allowed_under_free_cap(
     session_id: str | None,
     ceiling: str,
+    *,
+    raise_on_error: bool = False,
 ) -> bool:
     """Single source of truth for whether *session_id* may resume under *ceiling*.
 
     Shared by ``call_ai`` and ``ChatRuntime.available_chat_session`` so Start
     and Send never disagree on legacy, over-cap, or backup-unlocked sessions.
     """
-    active_session_thinking, backup_locked = await _resolve_session_cap_meta(session_id)
+    active_session_thinking, backup_locked = await _resolve_session_cap_meta(
+        session_id, raise_on_error=raise_on_error
+    )
     if active_session_thinking is None or not backup_locked:
         return False
     cap = normalize_thinking_level(ceiling)
@@ -3512,13 +3529,8 @@ async def call_ai(
         session_id=session_id,
     )
     if not session_id and result.session_id and user_key is None:
-        created_level = (
-            getattr(result, "_created_thinking_level", None)
-            or get_session_thinking_level(result.session_id)
-            or result.thinking_level
-            or effective_thinking
-        )
-        created_locked = bool(getattr(result, "_created_backup_locked", True))
+        created_level = getattr(result, "_created_thinking_level", None)
+        created_locked = getattr(result, "_created_backup_locked", None)
         await _remember_session_source(
             result.session_id,
             provider,
