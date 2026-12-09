@@ -242,6 +242,24 @@ DIR_OPEN_FLAGS = (
 )
 
 
+def is_private_owned_dir(st_info: os.stat_result, euid: int) -> bool:
+    """Return True if *st_info* is a directory owned by *euid* with no group/other perms."""
+    return (
+        stat.S_ISDIR(st_info.st_mode)
+        and st_info.st_uid == euid
+        and (st_info.st_mode & 0o077) == 0
+    )
+
+
+def is_rename_safe_parent(st_info: os.stat_result, euid: int) -> bool:
+    """Return True if *st_info* prevents other non-root users from renaming our entries."""
+    if not stat.S_ISDIR(st_info.st_mode):
+        return False
+    return (st_info.st_uid == euid and (st_info.st_mode & 0o022) == 0) or (
+        bool(st_info.st_mode & stat.S_ISVTX) and st_info.st_uid in (0, euid)
+    )
+
+
 def purge_legacy_http_tools_dumps(directory: Path) -> int:
     """Safely unlink all regular ``.*.rootcoz-http-tools.json`` files directly under *directory*."""
     try:

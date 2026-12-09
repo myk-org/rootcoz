@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -2701,3 +2702,74 @@ class TestRootCozClientDbBackup:
             assert list(dropoff.glob(".rootcoz-dl-*")) == []
         finally:
             os.chmod(dropoff, 0o700)
+
+    @staticmethod
+    def _patch_stage_open_emfile(monkeypatch: pytest.MonkeyPatch) -> None:
+        real_open = os.open
+
+        def _fail_stage_open(path, flags, *args, **kwargs):
+            if (
+                kwargs.get("dir_fd") is not None
+                and isinstance(path, str)
+                and path.startswith(".rootcoz-dl-")
+            ):
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _fail_stage_open)
+
+    def test_write_stream_atomic_dir_fd_emfile_cleans_stage_dir_in_rename_safe_parent(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        os.chmod(tmp_path, 0o700)
+        self._patch_stage_open_emfile(monkeypatch)
+
+        response = httpx.Response(200, content=b"backup-payload")
+        with pytest.raises(OSError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(tmp_path / "backup.db.zst"),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == errno.EMFILE
+        assert list(tmp_path.glob(".rootcoz-dl-*")) == []
+
+    def test_write_stream_atomic_dir_fd_emfile_skips_rmdir_in_shared_parent(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o770)
+
+        rmdir_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        real_rmdir = os.rmdir
+
+        def _spy_rmdir(*args, **kwargs):
+            rmdir_calls.append((args, kwargs))
+            return real_rmdir(*args, **kwargs)
+
+        self._patch_stage_open_emfile(monkeypatch)
+        monkeypatch.setattr(os, "rmdir", _spy_rmdir)
+
+        response = httpx.Response(200, content=b"backup-payload")
+        with pytest.raises(OSError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(shared / "backup.db.zst"),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == errno.EMFILE
+        assert rmdir_calls == []
+        leftover = list(shared.glob(".rootcoz-dl-*"))
+        assert len(leftover) == 1
+        assert leftover[0].is_dir()

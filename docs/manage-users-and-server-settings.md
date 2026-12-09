@@ -318,9 +318,9 @@ rootcoz admin db-backup -o backup.db.zst
 - **Verify and decompress a backup.** Extract and check the archive in a fresh private temporary directory, separate from the live data directory, so the extracted database can never pair with leftover `-wal`/`-shm` sidecars from the running server:
 
   ```bash
-  verify_dir=$(mktemp -d)
-  zstd -d backup.db.zst -o "$verify_dir/results.db"
-  sqlite3 "$verify_dir/results.db" "PRAGMA integrity_check;"
+  verify_dir=$(mktemp -d) \
+    && zstd -d backup.db.zst -o "$verify_dir/results.db" \
+    && sqlite3 -readonly "$verify_dir/results.db" "PRAGMA integrity_check;"
   ```
 
   An intact database prints `ok`. Verification checks the archive in isolation and does not install it: to restore, stop RootCoz first and move the existing database file together with its `-wal` and `-shm` sidecars aside before placing the verified database at the exact configured `DB_PATH` (default `<data-dir>/results.db`) — install it at that path, not merely next to the old file, so a deployment with a custom database basename never leaves `DB_PATH` empty on restart.

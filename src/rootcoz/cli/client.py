@@ -17,7 +17,11 @@ from urllib.parse import quote
 
 import httpx
 
-from rootcoz.temp_paths import DIR_OPEN_FLAGS
+from rootcoz.temp_paths import (
+    DIR_OPEN_FLAGS,
+    is_private_owned_dir,
+    is_rename_safe_parent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -303,14 +307,24 @@ def _write_stream_atomic_dir_fd(
                     os.unlink("payload.part", dir_fd=stage_fd)
             with contextlib.suppress(OSError):
                 os.close(stage_fd)
-        if parent_fd is not None and stage_name is not None and stage_id is not None:
-            with contextlib.suppress(OSError):
-                cur_st = os.lstat(stage_name, dir_fd=parent_fd)
-                if (
-                    stat.S_ISDIR(cur_st.st_mode)
-                    and (cur_st.st_dev, cur_st.st_ino) == stage_id
-                ):
-                    os.rmdir(stage_name, dir_fd=parent_fd)
+        if parent_fd is not None and stage_name is not None:
+            if stage_id is not None:
+                with contextlib.suppress(OSError):
+                    cur_st = os.lstat(stage_name, dir_fd=parent_fd)
+                    if (
+                        stat.S_ISDIR(cur_st.st_mode)
+                        and (cur_st.st_dev, cur_st.st_ino) == stage_id
+                    ):
+                        os.rmdir(stage_name, dir_fd=parent_fd)
+            else:
+                with contextlib.suppress(OSError):
+                    euid = os.geteuid()
+                    parent_st = os.fstat(parent_fd)
+                    # In a shared non-sticky parent the name-to-inode identity cannot be trusted; leaking an empty dir beats removing another user's.
+                    if is_rename_safe_parent(parent_st, euid):
+                        cur_st = os.lstat(stage_name, dir_fd=parent_fd)
+                        if is_private_owned_dir(cur_st, euid):
+                            os.rmdir(stage_name, dir_fd=parent_fd)
         if parent_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(parent_fd)

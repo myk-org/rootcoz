@@ -10,6 +10,7 @@ import asyncio
 import errno
 import logging
 import os
+import stat
 import threading
 import time
 from collections.abc import Iterator
@@ -29,6 +30,8 @@ from rootcoz.temp_paths import (
     cleanup_path_off_loop,
     delete_marker,
     delete_tree,
+    is_private_owned_dir,
+    is_rename_safe_parent,
     reusable_path_lock,
 )
 from rootcoz.temp_paths import logger as reaper_logger
@@ -1099,3 +1102,74 @@ def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
     assert res_capped.failed > 0
     assert "directory not descended" in caplog.text
     assert deep_leaf.exists()
+
+
+def _fake_stat(mode: int, uid: int) -> os.stat_result:
+    return os.stat_result((mode, 0, 0, 0, uid, 0, 0, 0, 0, 0))
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid", "euid", "expected"),
+    [
+        pytest.param(stat.S_IFDIR | 0o700, 1000, 1000, True, id="private-owned-dir"),
+        pytest.param(stat.S_IFDIR | 0o750, 1000, 1000, False, id="group-bits-set"),
+        pytest.param(stat.S_IFDIR | 0o705, 1000, 1000, False, id="other-bits-set"),
+        pytest.param(stat.S_IFDIR | 0o700, 1001, 1000, False, id="wrong-uid"),
+        pytest.param(stat.S_IFREG | 0o700, 1000, 1000, False, id="regular-file"),
+    ],
+)
+def test_is_private_owned_dir(mode: int, uid: int, euid: int, expected: bool) -> None:
+    assert is_private_owned_dir(_fake_stat(mode, uid), euid) is expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid", "euid", "expected"),
+    [
+        pytest.param(stat.S_IFDIR | 0o700, 1000, 1000, True, id="owner-only-private"),
+        pytest.param(stat.S_IFDIR | 0o755, 1000, 1000, True, id="owner-only-writable"),
+        pytest.param(
+            stat.S_IFDIR | 0o770, 1000, 1000, False, id="group-writable-no-sticky"
+        ),
+        pytest.param(
+            stat.S_IFDIR | 0o777, 1000, 1000, False, id="world-writable-no-sticky"
+        ),
+        pytest.param(
+            stat.S_IFDIR | stat.S_ISVTX | 0o777,
+            0,
+            1000,
+            True,
+            id="sticky-owned-by-root",
+        ),
+        pytest.param(
+            stat.S_IFDIR | stat.S_ISVTX | 0o777,
+            1000,
+            1000,
+            True,
+            id="sticky-owned-by-euid",
+        ),
+        pytest.param(
+            stat.S_IFDIR | stat.S_ISVTX | 0o777,
+            2000,
+            1000,
+            False,
+            id="sticky-owned-by-foreign-non-root",
+        ),
+        pytest.param(
+            stat.S_IFDIR | 0o755,
+            0,
+            1000,
+            False,
+            id="non-sticky-owned-by-root",
+        ),
+        pytest.param(stat.S_IFREG | 0o700, 1000, 1000, False, id="regular-file"),
+        pytest.param(
+            stat.S_IFREG | stat.S_ISVTX | 0o777,
+            0,
+            1000,
+            False,
+            id="sticky-regular-file",
+        ),
+    ],
+)
+def test_is_rename_safe_parent(mode: int, uid: int, euid: int, expected: bool) -> None:
+    assert is_rename_safe_parent(_fake_stat(mode, uid), euid) is expected
