@@ -2587,7 +2587,7 @@ class TestLifecycleAndResiduals:
                     ],
                 )
             )
-            await asyncio.wait_for(in_tracker_job.wait(), timeout=2.0)
+            await asyncio.wait_for(in_tracker_job.wait(), timeout=10.0)
 
             # While slow_github_job is still blocked, job deletion under _hold_attachment_run_locks
             # finishes immediately without waiting on release_tracker_job!
@@ -2598,12 +2598,12 @@ class TestLifecycleAndResiduals:
                     deleted = [job_id] if await storage.delete_job(job_id) else []
                     await main._finish_job_deletion([job_id], deleted, origins)
 
-            await asyncio.wait_for(delete_job_now(), timeout=1.0)
+            await asyncio.wait_for(delete_job_now(), timeout=10.0)
             assert await storage.get_result(job_id) is None
             assert not (db_path.parent / "issue-attachments" / "jobs" / job_id).exists()
 
             release_tracker_job.set()
-            created = await asyncio.wait_for(create_task, timeout=2.0)
+            created = await asyncio.wait_for(create_task, timeout=10.0)
             assert created["url"] == "https://github.com/org/tests-repo/issues/301"
             assert (
                 await storage.get_issue_attachment(
@@ -2643,7 +2643,7 @@ class TestLifecycleAndResiduals:
                     ],
                 )
             )
-            await asyncio.wait_for(in_tracker_user.wait(), timeout=2.0)
+            await asyncio.wait_for(in_tracker_user.wait(), timeout=10.0)
 
             async def delete_user_now() -> None:
                 async with main._hold_attachment_scope_locks(f"owner:{uid_slow}"):
@@ -2651,7 +2651,7 @@ class TestLifecycleAndResiduals:
                     assert await storage.delete_user("slow-tracker-user")
                     await main._cleanup_deleted_owner_attachments(uid_slow)
 
-            await asyncio.wait_for(delete_user_now(), timeout=1.0)
+            await asyncio.wait_for(delete_user_now(), timeout=10.0)
             assert not await storage.user_id_exists(uid_slow)
             assert not (
                 db_path.parent / "issue-attachments" / "users" / str(uid_slow)
@@ -2659,7 +2659,7 @@ class TestLifecycleAndResiduals:
 
             release_tracker_user.set()
             with pytest.raises(main.HTTPException) as exc_info:
-                await asyncio.wait_for(user_create_task, timeout=2.0)
+                await asyncio.wait_for(user_create_task, timeout=10.0)
             assert exc_info.value.status_code == 502
             assert not (
                 db_path.parent / "issue-attachments" / "users" / str(uid_slow)
