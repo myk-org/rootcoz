@@ -2448,6 +2448,12 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
         get_server_credential_generation,
     )
 
+    def _session_meta(sid: str) -> tuple[str, bool]:
+        return (
+            get_session_thinking_level(sid) or "",
+            _is_session_backup_locked(sid),
+        )
+
     if server_key is not None:
         # Snapshot the generation BEFORE the sidecar creates the session: a
         # rotation during creation must not leave a row bound to the new key.
@@ -2469,6 +2475,7 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
             "server",
             client.delete_session,
             server_generation,
+            get_thinking_meta=_session_meta,
         )
     if key is None:
         server_generation = await get_server_credential_generation(
@@ -2483,6 +2490,7 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
             "server",
             client.delete_session,
             server_generation,
+            get_thinking_meta=_session_meta,
         )
     if error := _validate_api_key(key):
         raise ValueError(error)
@@ -2510,6 +2518,7 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
         "user",
         client.delete_session,
         generation,
+        get_thinking_meta=_session_meta,
     )
 
 
@@ -2531,6 +2540,8 @@ async def _remember_session_source(
             account_id,
             bootstrap_admin=account_id is None,
             expected_generation=expected_generation,
+            thinking_level=get_session_thinking_level(session_id) or "",
+            backup_models_locked=_is_session_backup_locked(session_id),
         )
     except AiSessionCollisionError:
         # The sidecar returned an ID already owned by another session.
@@ -3138,28 +3149,51 @@ async def _fail_closed_on_rotation(
     return collapsed
 
 
-async def _resolve_persisted_session_thinking(session_id: str | None) -> str | None:
-    """Resolve a session's applied thinking level from memory or DB."""
-    if not session_id:
-        return None
-    cached = get_session_thinking_level(session_id)
-    if cached is not None:
-        return cached
-    try:
-        from rootcoz.storage import get_chat_session_thinking_level
+async def _resolve_session_cap_meta(
+    session_id: str | None,
+) -> tuple[str | None, bool]:
+    """Resolve ``(thinking_level, backup_models_locked)`` from memory or DB.
 
-        persisted = await get_chat_session_thinking_level(session_id)
+    Persisting both flags on ``ai_session_sources`` lets within-cap free chats
+    and peer sessions keep working across cache evictions and restarts while
+    still failing closed on pre-upgrade or unknown sessions.
+    """
+    if not session_id:
+        return None, False
+    with _session_thinking_lock:
+        if session_id in _session_thinking_levels:
+            return (
+                _session_thinking_levels[session_id],
+                bool(_session_backup_locked.get(session_id, False)),
+            )
+    db_level: str | None = None
+    db_locked = False
+    try:
+        from rootcoz.storage import (
+            get_ai_session_thinking_meta,
+            get_chat_session_thinking_level,
+        )
+
+        db_level, db_locked = await get_ai_session_thinking_meta(session_id)
+        if not db_level:
+            db_level = await get_chat_session_thinking_level(session_id)
     except Exception:
         logger.debug(
-            "Unable to read persisted thinking_level for session %s",
+            "Unable to read persisted thinking metadata for session %s",
             session_id,
             exc_info=True,
         )
-        return None
-    if persisted and persisted in THINKING_LEVELS:
-        _remember_session_thinking_level(session_id, persisted)
-        return persisted
-    return None
+        return None, False
+    if db_level and db_level in THINKING_LEVELS:
+        _remember_session_thinking_level(session_id, db_level, backup_locked=db_locked)
+        return db_level, db_locked
+    return None, db_locked
+
+
+async def _resolve_persisted_session_thinking(session_id: str | None) -> str | None:
+    """Resolve a session's applied thinking level from memory or DB."""
+    level, _ = await _resolve_session_cap_meta(session_id)
+    return level
 
 
 async def _resolve_result_thinking_level(
@@ -3364,11 +3398,14 @@ async def call_ai(
     if session_id and ceiling is not None:
         # Fail closed when a resumed session under a free-model cap cannot be
         # verified both within the cap AND created with backup failover disabled
-        # (e.g. evicted peer cache, post-restart legacy session, or prior grant).
-        active_session_thinking = await _resolve_persisted_session_thinking(session_id)
+        # (checked in memory and backed by ai_session_sources so evictions and
+        # restarts never break valid free chats).
+        active_session_thinking, backup_locked = await _resolve_session_cap_meta(
+            session_id
+        )
         if (
             active_session_thinking is None
-            or not _is_session_backup_locked(session_id)
+            or not backup_locked
             or THINKING_LEVELS.index(active_session_thinking)
             > THINKING_LEVELS.index(ceiling)
         ):
@@ -3377,7 +3414,7 @@ async def call_ai(
                 ceiling,
                 session_id,
                 active_session_thinking,
-                _is_session_backup_locked(session_id),
+                backup_locked,
             )
             return AIResult(
                 success=False,

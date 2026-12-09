@@ -3012,6 +3012,15 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "ai_session_sources", "server_credential_generation", "INTEGER"
         )
+        await _migrate_add_column(
+            db, "ai_session_sources", "thinking_level", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _migrate_add_column(
+            db,
+            "ai_session_sources",
+            "backup_models_locked",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
         await _migrate_add_column(db, "ai_session_sources", "claim_token", "TEXT")
         await _migrate_add_column(
             db, "ai_session_sources", "claim_expires_at", "INTEGER"
@@ -12562,6 +12571,8 @@ async def create_ai_session_with_source(
     source: str,
     delete: Callable[[str], Awaitable[None]] | None = None,
     expected_generation: int | None = None,
+    *,
+    get_thinking_meta: Callable[[str], tuple[str, bool]] | None = None,
 ) -> str:
     """Create outside the write lock, then persist only the selected key's generation."""
     if source == "user" and expected_generation is None:
@@ -12575,6 +12586,9 @@ async def create_ai_session_with_source(
             await db.execute("SELECT id FROM users WHERE username = ?", (username,))
         ).fetchone()
     session_id = await create()
+    thinking_level, backup_models_locked = (
+        get_thinking_meta(session_id) if get_thinking_meta is not None else ("", False)
+    )
     active_collision = False
 
     async def _insert() -> None:
@@ -12626,9 +12640,9 @@ async def create_ai_session_with_source(
             cursor = await db.execute(
                 "INSERT INTO ai_session_sources "
                 "(session_id, username, provider, credential_source, credential_generation, "
-                "server_credential_generation) "
+                "server_credential_generation, thinking_level, backup_models_locked) "
                 "VALUES (?, ?, ?, ?, (SELECT COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) "
-                "FROM users WHERE username = ?), ?) "
+                "FROM users WHERE username = ?), ?, ?, ?) "
                 "ON CONFLICT(session_id) DO NOTHING",
                 (
                     session_id,
@@ -12638,6 +12652,8 @@ async def create_ai_session_with_source(
                     provider,
                     username,
                     expected_generation if source == "server" else None,
+                    thinking_level or "",
+                    1 if backup_models_locked else 0,
                 ),
             )
             if not cursor.rowcount:
@@ -12676,6 +12692,8 @@ async def save_ai_session_source(
     *,
     bootstrap_admin: bool = False,
     expected_generation: int | None = None,
+    thinking_level: str = "",
+    backup_models_locked: bool = False,
 ) -> None:
     """Remember the source of a sidecar session, never its key.
 
@@ -12734,9 +12752,9 @@ async def save_ai_session_source(
             cursor = await db.execute(
                 "INSERT INTO ai_session_sources "
                 "(session_id, username, provider, credential_source, credential_generation, "
-                "server_credential_generation) "
+                "server_credential_generation, thinking_level, backup_models_locked) "
                 "VALUES (?, ?, ?, ?, (SELECT COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) "
-                "FROM users WHERE username = ?), ?) "
+                "FROM users WHERE username = ?), ?, ?, ?) "
                 "ON CONFLICT(session_id) DO NOTHING",
                 (
                     session_id,
@@ -12746,6 +12764,8 @@ async def save_ai_session_source(
                     provider,
                     username,
                     expected_generation if source == "server" else None,
+                    thinking_level or "",
+                    1 if backup_models_locked else 0,
                 ),
             )
             if not cursor.rowcount:
@@ -12755,6 +12775,26 @@ async def save_ai_session_source(
     # A session whose source row is lost to a lock is unusable to every later
     # turn, so a contended ``BEGIN IMMEDIATE`` is retried, not reported.
     await _retry_contended(_insert)
+
+
+async def get_ai_session_thinking_meta(
+    session_id: str,
+) -> tuple[str | None, bool]:
+    """Return persisted ``(thinking_level, backup_models_locked)`` for *session_id*."""
+    if not session_id:
+        return None, False
+    async with _connect_db() as db:
+        row = await (
+            await db.execute(
+                "SELECT thinking_level, backup_models_locked "
+                "FROM ai_session_sources WHERE session_id = ?",
+                (session_id,),
+            )
+        ).fetchone()
+        if not row:
+            return None, False
+        level = str(row["thinking_level"]) if row["thinking_level"] else None
+        return level, bool(row["backup_models_locked"])
 
 
 async def delete_revoked_ai_session(
@@ -14635,11 +14675,18 @@ async def _latest_chat_session_on(
     """Latest Start row on an open connection, or None when none is usable."""
     row = await (
         await db.execute(
-            "SELECT ai_provider, ai_model, session_id, thinking_level, "
-            "requested_thinking_level FROM chat_messages "
-            "WHERE job_id = ? AND username = ? AND role = 'assistant' "
-            "AND (session_id != '' OR session_revoked = 1) "
-            "ORDER BY id DESC LIMIT 1",
+            "SELECT m.ai_provider, m.ai_model, m.session_id, m.thinking_level, "
+            "CASE WHEN m.requested_thinking_level != '' THEN m.requested_thinking_level "
+            "ELSE COALESCE("
+            "(SELECT r.requested_thinking_level FROM chat_messages r "
+            "WHERE r.session_id = m.session_id "
+            "AND r.requested_thinking_level != '' "
+            "ORDER BY r.id DESC LIMIT 1), ''"
+            ") END AS requested_thinking_level "
+            "FROM chat_messages m "
+            "WHERE m.job_id = ? AND m.username = ? AND m.role = 'assistant' "
+            "AND (m.session_id != '' OR m.session_revoked = 1) "
+            "ORDER BY m.id DESC LIMIT 1",
             (job_id, username),
         )
     ).fetchone()

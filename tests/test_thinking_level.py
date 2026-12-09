@@ -868,6 +868,19 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
         requested_thinking_level="xhigh",
     )
     runtime = main._chat_runtime
+    # Even after a subsequent completed assistant reply (which has empty
+    # requested_thinking_level), retrying unchanged "xhigh" still succeeds.
+    await storage.add_chat_message(
+        job_id="job-r2",
+        role="assistant",
+        content="first reply",
+        username="alice",
+        ai_provider="openai",
+        ai_model="o3",
+        session_id="sess-clamped",
+        status="completed",
+        thinking_level="high",
+    )
     await runtime._check_chat_thinking_level(
         "job-r2", "alice", "openai", "o3", "user", "xhigh"
     )
@@ -876,6 +889,22 @@ async def test_round2_guards_cap_message_backup_models_clamped_retry_and_resumed
             "job-r2", "alice", "openai", "o3", "user", "low"
         )
     assert exc_info.value.status_code == 409
+
+    # 3b. Persisted backup_models_locked + thinking_level survive cache eviction
+    await storage.save_ai_session_source(
+        "sess-free-persisted",
+        "alice",
+        "openai",
+        "server",
+        thinking_level="low",
+        backup_models_locked=True,
+    )
+    ai_client._session_thinking_levels.pop("sess-free-persisted", None)
+    ai_client._session_backup_locked.pop("sess-free-persisted", None)
+    persisted_level, persisted_locked = await ai_client._resolve_session_cap_meta(
+        "sess-free-persisted"
+    )
+    assert (persisted_level, persisted_locked) == ("low", True)
 
     # 4. Post-restart resumed session reads persisted DB thinking_level (not fallback "off")
     ai_client._session_thinking_levels.pop("sess-clamped", None)

@@ -131,6 +131,14 @@ async def test_deactivated_provider_mid_chat_gets_deactivation_message(
             ]
         ),
     )
+    await storage.save_ai_session_source(
+        "s1",
+        "alice",
+        "cursor",
+        "server",
+        thinking_level="off",
+        backup_models_locked=True,
+    )
     monkeypatch.setattr(
         storage,
         "get_ai_session_source_with_generation",
