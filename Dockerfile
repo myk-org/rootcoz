@@ -22,6 +22,12 @@ RUN npm run build \
     && test -f /frontend/dist/favicon.svg && test ! -e /frontend/dist/icons.svg \
     && find /frontend/dist -not -type l -exec chmod g+w {} +
 
+# Stage read-only frontend runtime source for Support Chat (strip tests)
+RUN cp -a /frontend/src /frontend-src \
+    && find /frontend-src -type d -name '__tests__' -prune -exec rm -rf {} + \
+    && find /frontend-src -type f \( -name '*.test.*' -o -name '*.spec.*' \) -exec rm -f {} + \
+    && chmod -R a+rX,go-w /frontend-src
+
 # Sidecar build stage
 FROM registry.access.redhat.com/ubi9/nodejs-22-minimal AS sidecar-builder
 
@@ -70,6 +76,26 @@ RUN set -e \
                 done' _ "$NODE_PREBUILD" {} +; \
     fi \
     && find /sidecar/dist /sidecar/node_modules /sidecar/package.json -not -type l -exec chmod g+w {} +
+
+# Documentation build stage — renders docs/*.md + docs/nav.json into a static site
+# using the uv.lock-pinned pi-docsite dependency group and stages only the generated
+# web outputs with read-only permissions (a+rX,go-w).
+FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim AS docs-builder
+
+WORKDIR /docs-build
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project --only-group docs
+
+WORKDIR /docs-src
+COPY docs/*.md docs/nav.json ./
+RUN /docs-build/.venv/bin/pi-docsite --docs-dir /docs-src \
+        --project-name rootcoz \
+        --repo-url https://github.com/myk-org/rootcoz \
+        --tagline "AI-powered CI failure analysis for Jenkins, Prow, and JUnit XML" \
+    && mkdir -p /docs-site \
+    && cp -r /docs-src/*.html /docs-src/assets /docs-src/search-index.json \
+        /docs-src/llms.txt /docs-src/llms-full.txt /docs-site/ \
+    && chmod -R a+rX,go-w /docs-site
 
 # Node.js runtime stage — copy only the node binary and bundled npm (used in
 # DEV_MODE=true), omitting /usr/include/node headers, gnupg, corepack, and yarn.
@@ -143,6 +169,11 @@ COPY --chown=appuser:0 --from=builder /app/src /app/src
 # Copy built frontend assets from frontend builder (already g+w)
 COPY --chown=appuser:0 --from=frontend-builder /frontend/dist /app/frontend/dist
 
+# Copy built versioned documentation site under a root-owned, non-writable parent
+# (/usr/share/rootcoz is 0755 root:0, preventing appuser/GID-0 from renaming or replacing it)
+RUN mkdir -p /usr/share/rootcoz && chown root:0 /usr/share/rootcoz && chmod 0755 /usr/share/rootcoz
+COPY --chown=root:0 --from=docs-builder /docs-site /usr/share/rootcoz/docs-site
+
 # Copy sidecar (already pruned and g+w)
 COPY --chown=appuser:0 --from=sidecar-builder /sidecar/dist /app/sidecar-helper/dist
 COPY --chown=appuser:0 --from=sidecar-builder /sidecar/node_modules /app/sidecar-helper/node_modules
@@ -156,10 +187,15 @@ RUN test -x /app/sidecar-helper/node_modules/.bin/trail \
     && ln -sf /app/sidecar-helper/node_modules/.bin/pi /app/sidecar-helper/bin/pi \
     && chown -h appuser:0 /app/sidecar-helper/bin/trail /app/sidecar-helper/bin/pi
 
-# Copy entrypoint script and set permissions on the two build-context files only
+# Copy read-only docs and pruned frontend source for Support Chat (root:0, go-w)
+COPY --chown=root:0 --from=frontend-builder /frontend-src /app/frontend/src
+COPY --chown=root:0 docs/*.md docs/nav.json /app/docs/
+
+# Copy entrypoint script and set permissions on the build-context files only
 COPY --chown=appuser:0 entrypoint.sh /app/entrypoint.sh
 RUN chmod g+w /app/third_party/graft-LICENSE \
-    && chmod +x,g+w /app/entrypoint.sh
+    && chmod +x,g+w /app/entrypoint.sh \
+    && find /app/docs -not -type l -exec chmod a+rX,go-w {} +
 
 # Switch back to non-root user for runtime
 USER appuser

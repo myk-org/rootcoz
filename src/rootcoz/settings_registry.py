@@ -17,11 +17,14 @@ import asyncio
 import ipaddress
 import logging
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, get_args
+from weakref import WeakKeyDictionary
 
 import httpx
 from annotated_types import Ge, Gt, Le, Lt
@@ -465,7 +468,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "Server",
         (
-            # Exactly two: where the server is reachable, and where it pushes.
+            # Deployment reachability, auto-push exporters, and admin Support Chat.
             SettingSpec(
                 "public_base_url",
                 defaults_hidden=True,
@@ -476,6 +479,38 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 defaults_hidden=True,
                 options_source="exporters",
                 multiple=True,
+            ),
+            SettingSpec(
+                "enable_support_chat",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+            ),
+            SettingSpec(
+                "support_chat_provider",
+                defaults_hidden=True,
+                options_source="providers",
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
+                "support_chat_model",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
+                "support_chat_allow_writes",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
             ),
         ),
     ),
@@ -1064,6 +1099,29 @@ SERVER_ONLY_SETTINGS: frozenset[str] = _NON_MODEL_SERVER_ONLY_SETTINGS | frozens
 DERIVED_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.derived
 )
+SUPPORT_CHAT_GOVERNANCE_SETTINGS: frozenset[str] = frozenset(
+    {
+        "enable_support_chat",
+        "support_chat_allow_writes",
+        "support_chat_provider",
+        "support_chat_model",
+    }
+)
+SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
+    SENSITIVE_SETTINGS
+    | SERVER_ONLY_SETTINGS
+    | DERIVED_SETTINGS
+    | frozenset(SETTINGS_CATEGORIES.get("Auth & Security", ()))
+    | SUPPORT_CHAT_GOVERNANCE_SETTINGS
+    | frozenset({"additional_repos"})
+)
+
+
+def is_support_chat_setting_blocked(key: str) -> bool:
+    """Return True when Support Chat must never propose or apply changes to *key*."""
+    return key in SUPPORT_CHAT_BLOCKED_SETTINGS
+
+
 DEFAULTS_HIDDEN_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.defaults_hidden
 )
@@ -1796,6 +1854,9 @@ async def normalize_enumerated_value(
     if key == "ambient_auth_providers":
         ids, error = await normalize_ambient_auth_providers(value, hooks=hooks)
         return ", ".join(ids), error
+    if key == "support_chat_provider":
+        stripped = str(value).strip()
+        return (normalize_provider(stripped) if stripped else ""), None
     if key == "datadog_site":
         site = normalize_datadog_site(str(value))
         if not site:
@@ -2218,6 +2279,39 @@ async def _run_with_tag_facets_lock[T](
         return result, facet_changes
 
 
+_SETTINGS_MUTATION_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    WeakKeyDictionary()
+)
+_SETTINGS_MUTATION_DEPTH: ContextVar[int] = ContextVar(
+    "_settings_mutation_depth", default=0
+)
+
+
+@asynccontextmanager
+async def settings_mutation_lock() -> AsyncIterator[None]:
+    """Re-entrant per-loop lock serializing all server-settings mutations & proposal applies."""
+    depth = _SETTINGS_MUTATION_DEPTH.get()
+    if depth > 0:
+        token = _SETTINGS_MUTATION_DEPTH.set(depth + 1)
+        try:
+            yield
+        finally:
+            _SETTINGS_MUTATION_DEPTH.reset(token)
+        return
+
+    loop = asyncio.get_running_loop()
+    lock = _SETTINGS_MUTATION_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SETTINGS_MUTATION_LOCKS[loop] = lock
+    async with lock:
+        token = _SETTINGS_MUTATION_DEPTH.set(1)
+        try:
+            yield
+        finally:
+            _SETTINGS_MUTATION_DEPTH.reset(token)
+
+
 async def update_settings(
     settings_updates: dict[str, Any],
     username: str,
@@ -2238,11 +2332,12 @@ async def update_settings(
         warnings = await save_settings_to_db(settings_updates, username, hooks=hooks)
         return list(settings_updates.keys()), warnings
 
-    (changed_keys, warnings), facet_changes = await _run_with_tag_facets_lock(
-        "tag_facets" in settings_updates,
-        _run,
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+    async with settings_mutation_lock():
+        (changed_keys, warnings), facet_changes = await _run_with_tag_facets_lock(
+            "tag_facets" in settings_updates,
+            _run,
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
 
     return UpdateSettingsResult(
         changed_keys=changed_keys,
@@ -2304,11 +2399,12 @@ async def persist_setting(
             )
         await save_settings_to_db({key: value_to_save}, username, hooks=hooks)
 
-    _, facet_changes = await _run_with_tag_facets_lock(
-        key == "tag_facets",
-        _run,
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+    async with settings_mutation_lock():
+        _, facet_changes = await _run_with_tag_facets_lock(
+            key == "tag_facets",
+            _run,
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
 
     return PersistSettingResult(key=key, tag_facet_changes=facet_changes)
 
@@ -2352,11 +2448,12 @@ async def reset_setting(
         active_hooks.broadcast_change()
         return content
 
-    content, facet_changes = await _run_with_tag_facets_lock(
-        key == "tag_facets",
-        _run,
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+    async with settings_mutation_lock():
+        content, facet_changes = await _run_with_tag_facets_lock(
+            key == "tag_facets",
+            _run,
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
 
     return ResetSettingResult(content=content, tag_facet_changes=facet_changes)
 
@@ -2509,31 +2606,34 @@ async def import_settings(
             status_code=422, detail=f"Invalid settings: {'; '.join(errors)}"
         )
 
-    applied, unchanged, restart_required = diff_import_updates(
-        updates, await storage.get_server_settings()
-    )
-    content: dict[str, Any] = {
-        "applied": applied,
-        "unchanged": unchanged,
-        "restart_required": restart_required,
-    }
-    if body.get("dry_run"):
-        content["dry_run"] = True
-        return ImportSettingsResult(
-            content=content,
-            dry_run=True,
-            changed_keys=[],
-            redacted_keys=[],
-            unchanged_count=len(unchanged),
-            tag_facet_changes=[],
+    async with settings_mutation_lock():
+        applied, unchanged, restart_required = diff_import_updates(
+            updates, await storage.get_server_settings()
         )
+        content: dict[str, Any] = {
+            "applied": applied,
+            "unchanged": unchanged,
+            "restart_required": restart_required,
+        }
+        if body.get("dry_run"):
+            content["dry_run"] = True
+            return ImportSettingsResult(
+                content=content,
+                dry_run=True,
+                changed_keys=[],
+                redacted_keys=[],
+                unchanged_count=len(unchanged),
+                tag_facet_changes=[],
+            )
 
-    applied_updates = {key: value for key, value in updates.items() if key in applied}
-    warnings, facet_changes = await _run_with_tag_facets_lock(
-        "tag_facets" in applied,
-        lambda: save_settings_to_db(applied_updates, username, hooks=hooks),
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+        applied_updates = {
+            key: value for key, value in updates.items() if key in applied
+        }
+        warnings, facet_changes = await _run_with_tag_facets_lock(
+            "tag_facets" in applied,
+            lambda: save_settings_to_db(applied_updates, username, hooks=hooks),
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
 
     if warnings:
         content["warnings"] = warnings

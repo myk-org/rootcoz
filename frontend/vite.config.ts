@@ -62,6 +62,7 @@ export default defineConfig({
       '/history': createSpaProxy(),
       '/status': createSpaProxy(),
       '/health': BACKEND_URL,
+      '/guide': BACKEND_URL,
     },
   },
 })

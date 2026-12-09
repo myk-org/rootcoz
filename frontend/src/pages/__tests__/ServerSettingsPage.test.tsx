@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, RouterProvider, createMemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from '@/lib/api'
+import { SETTINGS_CHANGED_EVENT } from '@/lib/supportChat'
 import { ServerSettingsPage } from '../ServerSettingsPage'
 
 vi.mock('@/lib/api', () => ({
@@ -45,7 +46,11 @@ vi.mock('@/lib/providerCatalog', async (importOriginal) => {
     ...actual,
     useProviderModels: (provider: string) => {
       modelListingCalls.push(provider)
-      return { models: [], refresh: vi.fn(), refreshing: false }
+      return {
+        models: (catalog.providers[provider] ?? []) as Array<{ id: string; name: string; credential_sources?: string[] }>,
+        refresh: vi.fn(),
+        refreshing: false,
+      }
     },
     useProviderCatalog: () => catalog,
   }
@@ -55,8 +60,21 @@ vi.mock('@/components/shared/ServerProvidersCard', () => ({
 }))
 vi.mock('@/components/shared/ProviderSelect', () => ({ ProviderSelect: () => null }))
 vi.mock('@/components/shared/ModelCombobox', () => ({
-  ModelCombobox: ({ className }: { className?: string }) => (
-    <div data-testid="model-combobox" className={className} />
+  ModelCombobox: ({
+    className,
+    options,
+    forceServer,
+  }: {
+    className?: string
+    options?: Array<{ id: string }>
+    forceServer?: boolean
+  }) => (
+    <div
+      data-testid="model-combobox"
+      data-option-ids={(options ?? []).map((o) => o.id).join(',')}
+      data-force-server={forceServer ? 'true' : 'false'}
+      className={className}
+    />
   ),
 }))
 
@@ -4402,5 +4420,116 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     renderRouted('/admin/settings')
     await waitForRow('prow_url')
     expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
+  })
+
+  it('gates Support Chat settings by enable_support_chat, pairs support_chat_model with ModelCombobox, and syncs SETTINGS_CHANGED_EVENT', async () => {
+    const user = userEvent.setup()
+    catalog = {
+      providers: {
+        claude: [
+          { id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'] },
+          { id: 'user-only-opus', name: 'User Only Opus', provider: 'claude', credential_sources: ['user'] },
+        ],
+        openai: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai', credential_sources: ['server'] }],
+      },
+      providerStatus: {},
+      providerKeys: ['claude', 'openai'],
+      loaded: true,
+    }
+
+    const supportSettings = (enabled: boolean, provider = 'claude', model = 'sonnet') => [
+      mk('ai_provider', 'Analysis', 'openai'),
+      mk('ai_model', 'Analysis', 'gpt-4o'),
+      mk('enable_support_chat', 'Server', enabled ? 'true' : 'false', {
+        type: 'boolean',
+        label: 'Enable Support Chat',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+      }),
+      mk('support_chat_provider', 'Server', provider, {
+        label: 'Support Chat provider',
+        options_source: 'providers',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+        visible_when: { key: 'enable_support_chat', in: ['true'] },
+      }),
+      mk('support_chat_model', 'Server', model, {
+        label: 'Support Chat model',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+        visible_when: { key: 'enable_support_chat', in: ['true'] },
+      }),
+      mk('support_chat_allow_writes', 'Server', 'false', {
+        type: 'boolean',
+        label: 'Allow Support Chat writes',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+        visible_when: { key: 'enable_support_chat', in: ['true'] },
+      }),
+    ]
+
+    let currentSettings = supportSettings(false, '', '')
+    get.mockImplementation(async (path: string) => {
+      if (path === '/api/admin/settings') return currentSettings as never
+      if (path === '/api/ai-models') return { providers: catalog.providers } as never
+      return [] as never
+    })
+    put.mockImplementation(async (_path: string, body: unknown) => {
+      const updates = (body as { settings: Record<string, string> }).settings
+      if ('enable_support_chat' in updates) {
+        currentSettings = supportSettings(updates.enable_support_chat === 'true', 'claude', 'sonnet')
+      }
+      return { warnings: [] } as never
+    })
+
+    const emittedEvents: Event[] = []
+    const onSettingsEvent = (e: Event) => emittedEvents.push(e)
+    window.addEventListener(SETTINGS_CHANGED_EVENT, onSettingsEvent)
+
+    try {
+      renderRouted('/admin/settings?tab=Server')
+      await waitForRow('enable_support_chat')
+
+      // Gated rows are hidden when enable_support_chat is false
+      expect(shown('support_chat_provider')).toBe(false)
+      expect(shown('support_chat_model')).toBe(false)
+      expect(shown('support_chat_allow_writes')).toBe(false)
+
+      // Toggling enable_support_chat reveals Support Chat rows and emits SETTINGS_CHANGED_EVENT
+      const enableRow = document.querySelector('[data-setting-key="enable_support_chat"]') as HTMLElement
+      await user.click(within(enableRow).getByRole('switch'))
+
+      await waitFor(() => expect(shown('support_chat_model')).toBe(true))
+      expect(shown('support_chat_provider')).toBe(true)
+      expect(shown('support_chat_allow_writes')).toBe(true)
+      expect(emittedEvents).toHaveLength(1)
+
+      // support_chat_model requests model listing for support_chat_provider (claude),
+      // renders ModelCombobox, and excludes user-only models (#10)
+      expect(modelListingCalls).toContain('claude')
+      const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+      await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
+      const combo = within(modelRow).getByTestId('model-combobox')
+      expect(combo).toBeInTheDocument()
+      expect(combo).toHaveAttribute('data-option-ids', 'sonnet')
+      expect(combo).toHaveAttribute('data-force-server', 'true')
+
+      // External SETTINGS_CHANGED_EVENT (e.g. from SupportProposalCard Apply) refreshes settings live
+      const callsBefore = get.mock.calls.filter(([p]) => p === '/api/admin/settings').length
+      currentSettings = supportSettings(true, 'claude', 'claude-opus-4')
+      act(() => {
+        window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT))
+      })
+      await waitFor(() => {
+        const callsAfter = get.mock.calls.filter(([p]) => p === '/api/admin/settings').length
+        expect(callsAfter).toBe(callsBefore + 1)
+      })
+    } finally {
+      window.removeEventListener(SETTINGS_CHANGED_EVENT, onSettingsEvent)
+    }
   })
 })

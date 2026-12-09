@@ -2410,6 +2410,7 @@ async def _prompt_safely(
     on_delta: Callable[[str], None] | None = None,
     redact_key: str | None = None,
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> AIResult:
     """Mirror the sidecar prompt result without logging untrusted response fields.
 
@@ -2428,7 +2429,18 @@ async def _prompt_safely(
     """
     if on_delta is not None:
         return await _stream_prompt_safely(
-            client, session_id, message, timeout, on_delta, redact_key, accept_turn
+            client,
+            session_id,
+            message,
+            timeout,
+            on_delta,
+            redact_key,
+            accept_turn,
+            should_abort=should_abort,
+        )
+    if should_abort is not None and should_abort():
+        return AIResult(
+            success=False, text="Aborted by user.", error="Aborted by user."
         )
     response = await client._client.post(
         f"/sessions/{session_id}/prompt",
@@ -2531,6 +2543,7 @@ async def _stream_prompt_safely(
     on_delta: Callable[[str], None],
     redact_key: str | None,
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> AIResult:
     """Answer one turn, forwarding `text_delta` frames to ``on_delta``.
 
@@ -2545,7 +2558,16 @@ async def _stream_prompt_safely(
     if redact_key and len(redact_key) < _MIN_SAFE_REDACT_KEY:
         # Every fragment would be "[REDACTED]": do not stream this turn at all.
         return await _prompt_safely(
-            client, session_id, message, timeout, accept_turn=accept_turn
+            client,
+            session_id,
+            message,
+            timeout,
+            accept_turn=accept_turn,
+            should_abort=should_abort,
+        )
+    if should_abort is not None and should_abort():
+        return AIResult(
+            success=False, text="Aborted by user.", error="Aborted by user."
         )
     async with AsyncExitStack() as stack:
         try:
@@ -2565,11 +2587,25 @@ async def _stream_prompt_safely(
                 type(exc).__name__,
             )
             return await _prompt_safely(
-                client, session_id, message, timeout, accept_turn=accept_turn
+                client,
+                session_id,
+                message,
+                timeout,
+                accept_turn=accept_turn,
+                should_abort=should_abort,
+            )
+        if should_abort is not None and should_abort():
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
             )
         prompt_task = asyncio.ensure_future(
             _prompt_safely(
-                client, session_id, message, timeout, accept_turn=accept_turn
+                client,
+                session_id,
+                message,
+                timeout,
+                accept_turn=accept_turn,
+                should_abort=should_abort,
             )
         )
         frames = _iter_sse_events(response).__aiter__()
@@ -2700,6 +2736,7 @@ async def _run_session_prompt(
     stream_redact_key: str | None = None,
     accept_turn: Callable[[str], bool] | None = None,
     ai_call_timeout: float | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> AIResult:
     """One prompt turn on a session, created here when the caller has none.
 
@@ -2710,11 +2747,24 @@ async def _run_session_prompt(
     client = get_sidecar_client()
     created = False
     try:
+        if should_abort is not None and should_abort():
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
+            )
         if not session_id:
             session_id = await create(client)
             created = True
         if not session_id:
             raise ValueError("Missing AI session ID")
+        if should_abort is not None and should_abort():
+            if created:
+                try:
+                    await delete_ai_session(client, session_id)
+                except httpx.HTTPError, OSError, RuntimeError, ValueError:
+                    logger.warning("Unable to clean up aborted AI session")
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
+            )
         result = await _prompt_safely(
             client,
             session_id,
@@ -2723,6 +2773,7 @@ async def _run_session_prompt(
             on_delta=on_delta,
             redact_key=stream_redact_key,
             accept_turn=accept_turn,
+            should_abort=should_abort,
         )
         result.session_id = session_id
         # Correlation handle for recorded transcripts (#328): the JSONL
@@ -2788,6 +2839,7 @@ async def _call_user_session(
     on_delta: Callable[[str], None] | None = None,
     stream_redact_key: str | None = None,
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
     **kwargs: Any,
 ) -> AIResult:
     """Avoid the sidecar convenience wrapper, which logs raw resumed-session errors.
@@ -2823,6 +2875,7 @@ async def _call_user_session(
         stream_redact_key=stream_redact_key,
         accept_turn=accept_turn,
         ai_call_timeout=kwargs.get("ai_call_timeout"),
+        should_abort=should_abort,
     )
 
 
@@ -2832,6 +2885,7 @@ async def _call_ai(
     ai_provider: str = "",
     ai_model: str = "",
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
     **kwargs: Any,
 ) -> AIResult:
     """Server-credential turn: the same prompt path, never the library wrapper.
@@ -2869,6 +2923,7 @@ async def _call_ai(
         stream_redact_key=kwargs.get("stream_redact_key"),
         accept_turn=accept_turn,
         ai_call_timeout=kwargs.get("ai_call_timeout"),
+        should_abort=should_abort,
     )
 
 
@@ -2927,13 +2982,24 @@ async def call_ai(
     ai_model: str = "",
     pinned_credential_source: str | None = None,
     thinking_level: str | None = None,
+    force_credential_source: bool = False,
     **kwargs: Any,
 ) -> AIResult:
     """Call Pi-sidecar with a validated, unchanged catalog pair."""
     on_delta: Callable[[str], None] | None = kwargs.pop("on_delta", None)
     accept_turn: Callable[[str], bool] | None = kwargs.pop("accept_turn", None)
     requested_thinking = normalize_thinking_level(thinking_level)
-    selection = await ai_catalog.resolve_ai_selection(ai_provider, ai_model)
+    should_abort: Callable[[], bool] | None = kwargs.pop("should_abort", None)
+    preferred_source: ai_catalog.CredentialSource | None = (
+        pinned_credential_source  # type: ignore[assignment]
+        if force_credential_source and pinned_credential_source in ("user", "server")
+        else None
+    )
+    selection = await ai_catalog.resolve_ai_selection(
+        ai_provider,
+        ai_model,
+        preferred_source=preferred_source,
+    )
     provider, model = selection.as_pair()
     # user key drives the credential source; a server key (#347) only
     # replaces the deployment's env/ambient credentials inside the session.
@@ -3054,6 +3120,12 @@ async def call_ai(
         kwargs["stream_redact_key"] = redact_key if source == "user" else server_key
     if accept_turn is not None:
         kwargs["accept_turn"] = accept_turn
+    if should_abort is not None:
+        if should_abort():
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
+            )
+        kwargs["should_abort"] = should_abort
     effective_thinking = await effective_thinking_level_for_call(
         username, provider, model, source, requested_thinking
     )

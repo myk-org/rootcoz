@@ -67,6 +67,7 @@ import { ServerProvidersCard } from '@/components/shared/ServerProvidersCard'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
+import { emitSettingsChanged, isSupportChatSettingKey, onSettingsChanged } from '@/lib/supportChat'
 import { parseTagFacetsJson, serializeTagFacets } from '@/lib/tagFacets'
 import type { AiModelsResponse, ServerStatusDisk, TagFacet } from '@/types'
 
@@ -754,6 +755,31 @@ export function ServerSettingsPage() {
   const modelListingProvider = aiProviderKeys.includes(normalizeProvider(effectiveAiProvider)) ? effectiveAiProvider : ''
   const { models: aiModels, refresh: refreshModels, refreshing: refreshingModels } = useProviderModels(modelListingProvider)
 
+  // Support Chat model editing — paired exclusively with support_chat_provider (no fallback to ai_provider)
+  const [supportChatModelEditing, setSupportChatModelEditing] = useState(false)
+  const [supportChatModelValue, setSupportChatModelValue] = useState('')
+  const savedSupportChatProvider = state.settings.find(s => s.key === 'support_chat_provider')?.value || ''
+  const savedSupportChatModel = state.settings.find(s => s.key === 'support_chat_model')?.value || ''
+  const supportChatModelListingProvider = aiProviderKeys.includes(normalizeProvider(savedSupportChatProvider))
+    ? savedSupportChatProvider
+    : ''
+  const {
+    models: rawSupportChatModels,
+    refresh: refreshSupportChatModels,
+    refreshing: refreshingSupportChatModels,
+  } = useProviderModels(supportChatModelListingProvider)
+  // Support Chat uses server credentials exclusively — never offer user-key-only
+  // or session-unsupported models that Support Chat would reject at init/send.
+  const supportChatModels = useMemo(
+    () =>
+      rawSupportChatModels.filter(
+        m =>
+          (!m.credential_sources || m.credential_sources.includes('server')) &&
+          m.session_supported !== false,
+      ),
+    [rawSupportChatModels],
+  )
+
   // Additional repos & tag facets structured editors — same draft contract as peers.
   const [reposDraft, setReposDraft] = useState<RepoWithId[] | null>(null)
   const [tagFacetsDraft, setTagFacetsDraft] = useState<TagFacet[] | null>(null)
@@ -922,6 +948,23 @@ export function ServerSettingsPage() {
 
   useSSE('settings', settingsEvents)
 
+  // Sync live with Support Chat: refresh when SupportProposalCard applies a change,
+  // and broadcast when this page saves/resets/imports Support Chat settings.
+  const selfEmittingSettingsRef = useRef(false)
+  const notifySettingsChanged = useCallback(() => {
+    selfEmittingSettingsRef.current = true
+    try {
+      emitSettingsChanged()
+    } finally {
+      selfEmittingSettingsRef.current = false
+    }
+  }, [])
+
+  useEffect(() => onSettingsChanged(() => {
+    if (selfEmittingSettingsRef.current) return
+    void fetchSettingsRef.current(true)
+  }), [fetchSettingsRef])
+
   // Choices for the enumerated settings whose list lives in another endpoint
   // (exporters, the provider catalog, the user table). Loaded once per source,
   // off the render path so a slow sidecar never blocks the page.
@@ -954,6 +997,9 @@ export function ServerSettingsPage() {
       dispatch({ type: 'CLEAR_REVEALED', keys: Object.keys(updates) })
       dispatch({ type: 'SAVE_SUCCESS', keepEditor: opts?.keepEditor })
       if (result?.warnings?.length) setSaveWarning(result.warnings.join(' '))
+      if (Object.keys(updates).some(isSupportChatSettingKey)) {
+        notifySettingsChanged()
+      }
       return null
     } catch (err) {
       let msg = 'Failed to save'
@@ -989,6 +1035,13 @@ export function ServerSettingsPage() {
       if (key === 'peer_ai_configs') clearPeerDraft()
       if (key === 'additional_repos') setReposDraft(null)
       if (key === 'tag_facets') setTagFacetsDraft(null)
+      if (key === 'support_chat_model') {
+        setSupportChatModelEditing(false)
+        setSupportChatModelValue('')
+      }
+      if (isSupportChatSettingKey(key)) {
+        notifySettingsChanged()
+      }
     } catch {
       // silently fail – data will refetch anyway
     } finally {
@@ -1010,6 +1063,9 @@ export function ServerSettingsPage() {
     try {
       await api.persistSetting(key)
       await fetchSettings(true)
+      if (isSupportChatSettingKey(key)) {
+        notifySettingsChanged()
+      }
     } catch (err) {
       const msg = err instanceof ApiError
         ? extractApiDetail(err) ?? `Save to DB failed (${err.status})`
@@ -1093,6 +1149,7 @@ export function ServerSettingsPage() {
       // (masked) values show and editors never pre-fill a stale secret.
       dispatch({ type: 'CLEAR_REVEALED', keys: importedKeys })
       await fetchSettings(true)
+      notifySettingsChanged()
     } catch (err) {
       setSettingsIoError(
         err instanceof ApiError
@@ -1164,6 +1221,12 @@ export function ServerSettingsPage() {
     const error = await saveSettingValue('ai_model', value)
     if (error) return
     setAiModelEditing(false)
+  }
+
+  async function handleSaveSupportChatModel(value: string) {
+    const error = await saveSettingValue('support_chat_model', value)
+    if (error) return
+    setSupportChatModelEditing(false)
   }
 
   // ---- Additional repos structured editor ----
@@ -1639,6 +1702,61 @@ export function ServerSettingsPage() {
               </Tooltip>
             </div>
             {!effectiveAiProvider && (
+              <p className="text-xs text-signal-amber">Select a provider first to see available models</p>
+            )}
+          </AiSettingRow>
+        )
+      }
+
+      if (setting.key === 'support_chat_model') {
+        return (
+          <AiSettingRow
+            key={setting.key}
+            setting={setting}
+            editing={supportChatModelEditing}
+            saveToDbNode={saveToDbNode(setting)}
+            onStartEdit={(v) => { setSupportChatModelValue(v); setSupportChatModelEditing(true) }}
+            onCancel={() => {
+              setSupportChatModelEditing(false)
+              setSupportChatModelValue(savedSupportChatModel)
+            }}
+            onSave={() => handleSaveSupportChatModel(supportChatModelValue)}
+            onReset={() => handleReset(setting.key)}
+            saving={state.saving}
+            historyKey={state.historyKey}
+            history={state.history}
+            historyLoading={state.historyLoading}
+            onShowHistory={() => handleShowHistory(setting.key)}
+            configureLabel="Configure model"
+            notConfiguredLabel="Not configured"
+          >
+            <div className="flex items-center gap-2">
+              <ModelCombobox
+                value={supportChatModelValue}
+                onChange={setSupportChatModelValue}
+                options={supportChatModels}
+                forceServer
+                disableUnsessionable
+                placeholder="Select model..."
+                className="min-w-0 flex-1 max-w-3xl"
+              />
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={refreshSupportChatModels}
+                    disabled={refreshingSupportChatModels || !savedSupportChatProvider}
+                    className="h-8 w-8 shrink-0"
+                    aria-label="Refresh Support Chat models"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${refreshingSupportChatModels ? 'animate-spin' : ''}`} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Refresh models from sidecar</TooltipContent>
+              </Tooltip>
+            </div>
+            {!savedSupportChatProvider && (
               <p className="text-xs text-signal-amber">Select a provider first to see available models</p>
             )}
           </AiSettingRow>
@@ -2212,15 +2330,15 @@ export function ServerSettingsPage() {
     <TooltipProvider delayDuration={200}>
       <div className="space-y-6">
         {/* Header */}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
             <h1 className="font-display text-xl font-bold text-text-primary">Server Settings</h1>
             <p className="mt-0.5 text-sm text-text-tertiary">
               {state.settings.length} settings across {groups.length} {groups.length === 1 ? 'category' : 'categories'}
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="relative w-full sm:w-72">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+            <div className="relative w-full min-w-[180px] flex-1 sm:w-64 sm:flex-initial">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-tertiary" />
               <Input
                 value={searchInput}

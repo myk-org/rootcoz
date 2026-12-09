@@ -49,7 +49,7 @@ from rootcoz.ai_client import (
 from rootcoz.config import Settings, get_settings
 from rootcoz.encryption import decrypt_sensitive_fields, get_hmac_secret
 from rootcoz.engine import chat as chat_engine
-from rootcoz.engine import graft_http, session_tools
+from rootcoz.engine import graft_http, session_tools, support_chat
 from rootcoz.jira import (
     JiraConnection,
     JiraOAuthMintError,
@@ -68,6 +68,7 @@ from rootcoz.url_utils import mask_url_credentials_in_text, strip_nonprintable
 logger = get_child_logger(__name__)
 
 ADMIN_CHAT_JOB_ID = "__admin_chat__"
+SUPPORT_CHAT_JOB_ID = storage.SUPPORT_CHAT_JOB_ID
 CHAT_INDEX_DEADLINE_SECONDS = 180
 
 # Payload-carrying SSE broadcast queue cap (shared with log/audit streams).
@@ -210,6 +211,7 @@ class PreparedTurn:
     ai_call_timeout: int | None
     extra: dict[str, Any] = dataclass_field(default_factory=dict)
     refusal_message: str | None = None
+    override_session_id: str | None = None
 
 
 @asynccontextmanager
@@ -481,6 +483,11 @@ class ChatModeAdapter(ABC):
     conversation_id: str
     log_label: str
     is_admin_mode: bool
+    cleanup_workspace_on_clear: bool = True
+    uses_chat_workspace: bool = True
+
+    def isolated_workspace_path(self) -> Path:
+        raise NotImplementedError
 
     def track_turn(self, runtime: ChatRuntime) -> AbstractAsyncContextManager[None]:
         return _noop_async_cm()
@@ -495,6 +502,9 @@ class ChatModeAdapter(ABC):
         return None
 
     async def before_clear(self, runtime: ChatRuntime, username: str) -> Any:
+        return None
+
+    async def on_clear_locked(self, runtime: ChatRuntime, username: str) -> None:
         return None
 
     async def after_clear(
@@ -518,7 +528,21 @@ class ChatModeAdapter(ABC):
         workspace: Path,
         username: str,
         context: dict[str, Any],
+        assistant_msg_id: int | None = None,
+        session_version: str = "",
+        session_id: str | None = None,
     ) -> PreparedTurn: ...
+
+    async def after_session_persisted(
+        self,
+        runtime: ChatRuntime,
+        *,
+        username: str,
+        assistant_msg_id: int,
+        previous_session_id: str | None,
+        new_session_id: str | None,
+    ) -> None:
+        return None
 
     @abstractmethod
     async def call_ai(
@@ -614,6 +638,9 @@ class JobChatAdapter(ChatModeAdapter):
         workspace: Path,
         username: str,
         context: dict[str, Any],
+        assistant_msg_id: int | None = None,
+        session_version: str = "",
+        session_id: str | None = None,
     ) -> PreparedTurn:
         result_data = context["result_data"]
         params = result_data.get("request_params", {})
@@ -795,6 +822,9 @@ class AdminChatAdapter(ChatModeAdapter):
         workspace: Path,
         username: str,
         context: dict[str, Any],
+        assistant_msg_id: int | None = None,
+        session_version: str = "",
+        session_id: str | None = None,
     ) -> PreparedTurn:
         settings = runtime.host.get_settings()
         server_url = runtime.host.build_internal_server_url()
@@ -875,6 +905,286 @@ class AdminChatAdapter(ChatModeAdapter):
         return None
 
 
+class SupportChatAdapter(ChatModeAdapter):
+    """Mode adapter for admin-only Support Chat (#752)."""
+
+    conversation_id = SUPPORT_CHAT_JOB_ID
+    log_label = "Support chat"
+    is_admin_mode = True
+    cleanup_workspace_on_clear = False
+    uses_chat_workspace = False
+
+    def __init__(self) -> None:
+        self._active_session_id: str | None = None
+
+    def isolated_workspace_path(self) -> Path:
+        return support_chat.ensure_support_chat_cwd()
+
+    async def on_clear_locked(self, runtime: ChatRuntime, username: str) -> None:
+        # Revoke tokens and delete proposals INSIDE the chat lock BEFORE
+        # notify_chat_changed fires so no other tab sees empty history + stale cards.
+        support_chat.revoke_support_tool_tokens_for_user(username)
+        await storage.delete_support_chat_proposals_for_user(username)
+
+    async def issue_blocked_notice(
+        self, runtime: ChatRuntime, *, message: str, username: str
+    ) -> str:
+        return ""
+
+    async def prepare_turn(
+        self,
+        runtime: ChatRuntime,
+        *,
+        workspace: Path,
+        username: str,
+        context: dict[str, Any],
+        assistant_msg_id: int | None = None,
+        session_version: str = "",
+        session_id: str | None = None,
+    ) -> PreparedTurn:
+        settings = runtime.host.get_settings()
+        if not settings.enable_support_chat:
+            return PreparedTurn(
+                custom_tools=[],
+                tool_fingerprint=(),
+                tracker_unavailable={},
+                ai_call_timeout=settings.ai_call_timeout,
+                refusal_message="Support Chat is disabled in Server Settings.",
+            )
+        if not await runtime.host.ai_admin_role_current(username):
+            logger.info(
+                "Support chat: access revoked before AI call for user %s", username
+            )
+            return PreparedTurn(
+                custom_tools=[],
+                tool_fingerprint=(),
+                tracker_unavailable={},
+                ai_call_timeout=settings.ai_call_timeout,
+                refusal_message="Admin access required",
+            )
+
+        allow_writes = bool(settings.support_chat_allow_writes)
+        desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
+
+        active_sid = session_id
+        known_fp = (
+            runtime.chat_session_tracker_targets.get(active_sid) if active_sid else None
+        )
+        # Never resume a session whose in-memory token was evicted/restarted or
+        # whose write-mode fingerprint no longer matches — rebuild BEFORE call_ai
+        # so streaming, abort targeting, and session_version stay exact.
+        needs_fresh = (
+            not active_sid
+            or known_fp != desired_fp
+            or not support_chat.has_support_session_token(active_sid)
+        )
+        override_sid: str | None = None
+        if needs_fresh:
+            try:
+                selection, allow_writes = await runtime._resolve_support_chat_selection(
+                    username
+                )
+                desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
+                active_sid = await runtime._create_and_persist_support_session(
+                    username,
+                    selection,
+                    allow_writes,
+                    previous_session_id=session_id,
+                )
+            except HTTPException as exc:
+                return PreparedTurn(
+                    custom_tools=[],
+                    tool_fingerprint=(),
+                    tracker_unavailable={},
+                    ai_call_timeout=settings.ai_call_timeout,
+                    refusal_message=str(exc.detail),
+                )
+            override_sid = active_sid
+
+        if not active_sid:
+            return PreparedTurn(
+                custom_tools=[],
+                tool_fingerprint=(),
+                tracker_unavailable={},
+                ai_call_timeout=settings.ai_call_timeout,
+                refusal_message="Support Chat session unavailable. Please try again.",
+            )
+
+        bound_token = support_chat.get_support_session_token(active_sid)
+        if not bound_token:
+            return PreparedTurn(
+                custom_tools=[],
+                tool_fingerprint=(),
+                tracker_unavailable={},
+                ai_call_timeout=settings.ai_call_timeout,
+                refusal_message="Support Chat tool token unavailable. Please try again.",
+            )
+
+        active_version = runtime.chat_session_version(
+            SUPPORT_CHAT_JOB_ID, username, active_sid
+        )
+        support_chat.arm_support_tool_turn(
+            active_sid,
+            username=username,
+            session_version=active_version,
+            assistant_msg_id=assistant_msg_id,
+            allow_writes=allow_writes,
+        )
+        replay_history = support_chat.session_needs_history_replay(active_sid)
+        self._active_session_id = active_sid
+        custom_tools = support_chat.build_support_custom_tools(
+            server_url=runtime.host.build_internal_server_url(),
+            support_token=bound_token,
+            allow_writes=allow_writes,
+        )
+        return PreparedTurn(
+            custom_tools=custom_tools,
+            tool_fingerprint=desired_fp,
+            tracker_unavailable={},
+            ai_call_timeout=settings.ai_call_timeout,
+            extra={
+                "allow_writes": allow_writes,
+                "replay_history": replay_history,
+                "runtime": runtime,
+                "username": username,
+                "assistant_msg_id": assistant_msg_id,
+            },
+            override_session_id=override_sid,
+        )
+
+    async def after_session_persisted(
+        self,
+        runtime: ChatRuntime,
+        *,
+        username: str,
+        assistant_msg_id: int,
+        previous_session_id: str | None,
+        new_session_id: str | None,
+    ) -> None:
+        if new_session_id:
+            support_chat.mark_support_session_history_replayed(new_session_id)
+        # If the sidecar rebuilt a lost session mid-turn, move the session token
+        # binding, revoke the superseded session, and re-bind pending proposals.
+        if (
+            new_session_id
+            and previous_session_id
+            and new_session_id != previous_session_id
+        ):
+            support_chat.rebind_support_session_token(
+                previous_session_id, new_session_id
+            )
+            self._active_session_id = new_session_id
+            await runtime._revoke_superseded_support_session(previous_session_id)
+            new_version = runtime.chat_session_version(
+                SUPPORT_CHAT_JOB_ID, username, new_session_id
+            )
+            await storage.update_support_chat_proposal_session_version(
+                username, assistant_msg_id, new_version
+            )
+
+    async def call_ai(
+        self,
+        prepared: PreparedTurn,
+        *,
+        message: str,
+        history: list[dict[str, Any]],
+        ai_provider: str,
+        ai_model: str,
+        workspace: Path,
+        session_id: str | None,
+        pinned_credential_source: str,
+        on_delta: Callable[[str], None],
+        on_warning: Callable[[str], None],
+        thinking_level: str = ai_client.DEFAULT_THINKING_LEVEL,
+    ) -> tuple[bool, str, str | None]:
+        allow_writes = bool(prepared.extra.get("allow_writes", False))
+        replay_history = bool(prepared.extra.get("replay_history", False))
+        runtime: ChatRuntime | None = prepared.extra.get("runtime")
+        username = str(prepared.extra.get("username") or "")
+        assistant_msg_id: int | None = prepared.extra.get("assistant_msg_id")
+
+        lock_key = f"{SUPPORT_CHAT_JOB_ID}:{username}"
+
+        def _is_aborted() -> bool:
+            return (
+                runtime is not None
+                and bool(username)
+                and runtime.get_chat_abort_signal(lock_key).is_set()
+            )
+
+        async def _rebuild_lost_session() -> str | None:
+            if _is_aborted():
+                return None
+            rebuilt = await support_chat.init_support_chat_session(
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                cwd=workspace,
+                allow_writes=allow_writes,
+                custom_tools=prepared.custom_tools,
+                thinking_level=thinking_level,
+            )
+            if not rebuilt:
+                return None
+            if _is_aborted():
+                if runtime is not None and username:
+                    await runtime._call_discard_unsaved_ai_session(
+                        rebuilt, username, ai_provider
+                    )
+                return None
+            if session_id:
+                support_chat.rebind_support_session_token(session_id, rebuilt)
+            self._active_session_id = rebuilt
+            if runtime is not None and username:
+                runtime.active_turn_session_ids[lock_key] = rebuilt
+                new_version = runtime.chat_session_version(
+                    SUPPORT_CHAT_JOB_ID, username, rebuilt
+                )
+                support_chat.arm_support_tool_turn(
+                    rebuilt,
+                    username=username,
+                    session_version=new_version,
+                    assistant_msg_id=assistant_msg_id,
+                    allow_writes=allow_writes,
+                )
+            return rebuilt
+
+        return await support_chat.support_chat_with_ai(
+            message=message,
+            history=history,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            cwd=workspace,
+            allow_writes=allow_writes,
+            ai_call_timeout=prepared.ai_call_timeout,
+            session_id=session_id,
+            custom_tools=prepared.custom_tools,
+            on_delta=on_delta,
+            on_warning=on_warning,
+            replay_history=replay_history,
+            rebuild_session_fn=_rebuild_lost_session,
+            should_abort=_is_aborted,
+            thinking_level=thinking_level,
+        )
+
+    async def verify_post_ai_access(
+        self, runtime: ChatRuntime, username: str
+    ) -> str | None:
+        if not await runtime.host.ai_admin_role_current(username):
+            logger.info(
+                "Support chat: access revoked during AI call for user %s", username
+            )
+            return "Admin access required"
+        if not runtime.host.get_settings().enable_support_chat:
+            logger.info("Support chat: disabled during AI call for user %s", username)
+            return "Support Chat is disabled in Server Settings."
+        return None
+
+    def cleanup_after_turn(self, runtime: ChatRuntime) -> None:
+        if self._active_session_id is not None:
+            support_chat.disarm_support_tool_turn(self._active_session_id)
+            self._active_session_id = None
+
+
 class ChatRuntime:
     """Single deep runtime owning all chat concurrency, lifecycle, streaming, and turns."""
 
@@ -895,6 +1205,9 @@ class ChatRuntime:
         # Per-user chat serialization locks & refcounts.
         self.chat_locks: dict[str, asyncio.Lock] = {}
         self.chat_lock_refs: dict[str, int] = {}
+        # Active in-flight sidecar session_id per `<job_id>:<username>` so
+        # Stop/abort targets live rebuilt sessions before DB persistence finishes.
+        self.active_turn_session_ids: dict[str, str] = {}
         # Per-job lifecycle barrier & deletion coordination.
         self.chat_job_barriers: dict[str, asyncio.Lock] = {}
         self.chat_jobs_deleting: set[str] = set()
@@ -2355,12 +2668,307 @@ class ChatRuntime:
             self._call_notify_chat_changed(ADMIN_CHAT_JOB_ID, username=username)
         return {"ready": True, "session_id": session_id or ""}
 
+    # -- Support chat initialization & enqueue (#752) --
+
+    def support_chat_config_payload(self) -> dict[str, Any]:
+        """Return live Support Chat configuration state for admin UI/CLI."""
+        settings = self.host.get_settings()
+        provider = (settings.support_chat_provider or "").strip()
+        model = (settings.support_chat_model or "").strip()
+        return {
+            "enabled": bool(settings.enable_support_chat),
+            "configured": bool(provider and model),
+            "provider": provider,
+            "model": model,
+            "allow_writes": bool(settings.support_chat_allow_writes),
+        }
+
+    async def _resolve_support_chat_selection(
+        self, username: str
+    ) -> tuple[ai_catalog.ResolvedAiSelection, bool]:
+        """Validate live Support Chat settings and resolve server-only AI selection."""
+        settings = self.host.get_settings()
+        if not settings.enable_support_chat:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Support Chat is disabled. Enable it in "
+                    "Server Settings → Server → Support Chat."
+                ),
+            )
+        provider = (settings.support_chat_provider or "").strip()
+        model = (settings.support_chat_model or "").strip()
+        if not provider or not model:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Support Chat requires an explicit AI provider and model. "
+                    "Configure them in Server Settings → Server → Support Chat."
+                ),
+            )
+        try:
+            selection = await ai_catalog.resolve_ai_selection(
+                provider,
+                model,
+                username=username,
+                preferred_source="server",
+            )
+        except ai_client.InactiveServerProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if selection.credential_source != "server":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Support Chat uses server credentials only. Configure a server "
+                    "provider and model in Server Settings → Server → Support Chat."
+                ),
+            )
+        try:
+            await ai_catalog.check_server_provider_grant(
+                username, selection.provider, selection.model
+            )
+        except ai_client.InactiveServerProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return selection, bool(settings.support_chat_allow_writes)
+
+    async def _revoke_superseded_support_session(
+        self, old_session_id: str | None
+    ) -> None:
+        """Tombstone and delete a superseded Support Chat sidecar session."""
+        if not old_session_id:
+            return
+        support_chat.revoke_support_session_token(old_session_id)
+        self.chat_session_tracker_targets.pop(old_session_id, None)
+        await storage.revoke_ai_session_source(old_session_id)
+        await self._call_revoke_ai_sessions([old_session_id])
+
+    async def _create_and_persist_support_session(
+        self,
+        username: str,
+        selection: ai_catalog.ResolvedAiSelection,
+        allow_writes: bool,
+        *,
+        previous_session_id: str | None = None,
+    ) -> str:
+        """Create and persist a fresh Support Chat sidecar session with bound tools."""
+        cwd = support_chat.ensure_support_chat_cwd()
+        ai_provider, ai_model = selection.as_pair()
+        session_token = support_chat.mint_support_session_token(
+            username=username,
+            allow_writes=allow_writes,
+        )
+        custom_tools = support_chat.build_support_custom_tools(
+            server_url=self.host.build_internal_server_url(),
+            support_token=session_token,
+            allow_writes=allow_writes,
+        )
+        async with self._scoped_chat_init_context(
+            username, ai_provider, "server"
+        ) as credential_generation:
+            try:
+                session_id = await support_chat.init_support_chat_session(
+                    ai_provider=ai_provider,
+                    ai_model=ai_model,
+                    cwd=cwd,
+                    allow_writes=allow_writes,
+                    custom_tools=custom_tools,
+                )
+            except SessionCreationRefused as exc:
+                support_chat.discard_support_session_token(session_token)
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            except httpx.HTTPStatusError as exc:
+                support_chat.discard_support_session_token(session_token)
+                raise chat_start_sidecar_error(exc) from None
+            except Exception:
+                support_chat.discard_support_session_token(session_token)
+                raise
+        if not session_id:
+            support_chat.discard_support_session_token(session_token)
+            return ""
+        support_chat.bind_support_session_token(session_token, session_id)
+        persisted = await self._persist_init_session(
+            conversation_id=SUPPORT_CHAT_JOB_ID,
+            username=username,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            session_id=session_id,
+            credential_generation=credential_generation,
+            tool_fingerprint=("support_chat", f"writes:{int(allow_writes)}"),
+        )
+        if not persisted:
+            support_chat.revoke_support_session_token(session_id)
+            return ""
+        if previous_session_id and previous_session_id != persisted:
+            await self._revoke_superseded_support_session(previous_session_id)
+        return persisted
+
+    async def init_support_chat(self, username: str) -> dict[str, Any]:
+        """Initialize or reuse Support Chat session from live server Settings."""
+        async with self.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"):
+            selection, allow_writes = await self._resolve_support_chat_selection(
+                username
+            )
+            ai_provider, ai_model = selection.as_pair()
+            active = await self.available_chat_session(SUPPORT_CHAT_JOB_ID, username)
+            latest = await storage.get_latest_chat_session(
+                SUPPORT_CHAT_JOB_ID, username
+            )
+            existing_fp = (
+                self.chat_session_tracker_targets.get(latest["session_id"])
+                if latest
+                else None
+            )
+            desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
+            needs_reinit = (
+                not active
+                or not latest
+                or (active["ai_provider"], active["ai_model"])
+                != (ai_provider, ai_model)
+                or active.get("credential_source") != "server"
+                or existing_fp != desired_fp
+                or not support_chat.has_support_session_token(latest["session_id"])
+            )
+            if needs_reinit or latest is None:
+                session_id = await self._create_and_persist_support_session(
+                    username,
+                    selection,
+                    allow_writes,
+                    previous_session_id=latest["session_id"] if latest else None,
+                )
+            else:
+                session_id = latest["session_id"]
+
+        logger.info(
+            "Support chat init: user=%s provider=%s model=%s allow_writes=%s session=%s",
+            username,
+            ai_provider,
+            ai_model,
+            allow_writes,
+            session_id,
+        )
+        if session_id:
+            self._call_notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
+        return {
+            "ready": True,
+            "session_id": session_id,
+            "ai_provider": ai_provider,
+            "ai_model": ai_model,
+            "allow_writes": allow_writes,
+            "active_session_version": self.chat_session_version(
+                SUPPORT_CHAT_JOB_ID, username, session_id or None
+            ),
+        }
+
+    async def enqueue_support_chat_message(
+        self,
+        *,
+        message: str,
+        username: str,
+        background_tasks: BackgroundTasks,
+        background_runner: Callable[..., Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Queue a Support Chat message, auto-reinitializing if settings changed."""
+        adapter = SupportChatAdapter()
+        async with self.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"):
+            selection, allow_writes = await self._resolve_support_chat_selection(
+                username
+            )
+            ai_provider, ai_model = selection.as_pair()
+            active = await self.available_chat_session(SUPPORT_CHAT_JOB_ID, username)
+            latest = await storage.get_latest_chat_session(
+                SUPPORT_CHAT_JOB_ID, username
+            )
+            existing_fp = (
+                self.chat_session_tracker_targets.get(latest["session_id"])
+                if latest
+                else None
+            )
+            desired_fp = ("support_chat", f"writes:{int(allow_writes)}")
+            if (
+                not active
+                or not latest
+                or (active["ai_provider"], active["ai_model"])
+                != (ai_provider, ai_model)
+                or active.get("credential_source") != "server"
+                or existing_fp != desired_fp
+                or not support_chat.has_support_session_token(latest["session_id"])
+            ):
+                logger.info(
+                    "Support chat: auto-initializing session for user=%s (%s/%s, writes=%s)",
+                    username,
+                    ai_provider,
+                    ai_model,
+                    allow_writes,
+                )
+                await self._create_and_persist_support_session(
+                    username,
+                    selection,
+                    allow_writes,
+                    previous_session_id=latest["session_id"] if latest else None,
+                )
+
+            user_msg_id, assistant_msg_id = await storage.add_chat_message_pair(
+                job_id=SUPPORT_CHAT_JOB_ID,
+                user_content=message,
+                username=username,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+            )
+
+        logger.info(
+            "Support chat: queued user message %d for %s", user_msg_id, username
+        )
+        self._call_notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
+
+        if background_runner is not None:
+            background_tasks.add_task(
+                background_runner,
+                user_msg_id=user_msg_id,
+                assistant_msg_id=assistant_msg_id,
+                message=message,
+                ai_provider_override=ai_provider,
+                ai_model_override=ai_model,
+                username=username,
+                is_admin=True,
+                credential_source="server",
+            )
+        else:
+            background_tasks.add_task(
+                self.process_turn,
+                adapter,
+                user_msg_id=user_msg_id,
+                assistant_msg_id=assistant_msg_id,
+                message=message,
+                ai_provider_override=ai_provider,
+                ai_model_override=ai_model,
+                username=username,
+                is_admin=True,
+                credential_source="server",
+            )
+
+        return {
+            "user_message": {
+                "id": user_msg_id,
+                "role": "user",
+                "content": message,
+                "username": username,
+                "status": "completed",
+            },
+            "assistant_message_id": assistant_msg_id,
+        }
+
     # -- Unified abort --
 
     async def abort_chat_turn(
         self, job_id: str, username: str, *, admin: bool = False
     ) -> int:
         """Abort one user's live turn — shared by both job chat and admin chat."""
+        if job_id == SUPPORT_CHAT_JOB_ID:
+            support_chat.disarm_support_tool_turns_for_user(username)
         self.get_chat_abort_signal(f"{job_id}:{username}").set()
 
         pending = await storage.get_pending_chat_messages(job_id, username=username)
@@ -2369,11 +2977,12 @@ class ChatRuntime:
                 msg["id"], job_id, username, "Aborted by user."
             )
 
-        target_session_id = None
-        for msg in pending:
-            if msg.get("session_id"):
-                target_session_id = msg["session_id"]
-                break
+        target_session_id = self.active_turn_session_ids.get(f"{job_id}:{username}")
+        if not target_session_id:
+            for msg in pending:
+                if msg.get("session_id"):
+                    target_session_id = msg["session_id"]
+                    break
         if not target_session_id:
             active = await storage.get_latest_chat_session(job_id, username)
             if active:
@@ -2632,9 +3241,13 @@ class ChatRuntime:
                                         )
                                         break
 
-                                workspace = await self._call_enter_chat_workspace(
-                                    conversation_id, username, f"{label} message"
-                                )
+                                workspace: Path | None
+                                if adapter.uses_chat_workspace:
+                                    workspace = await self._call_enter_chat_workspace(
+                                        conversation_id, username, f"{label} message"
+                                    )
+                                else:
+                                    workspace = adapter.isolated_workspace_path()
                                 if workspace is None:
                                     await self.fail_chat_assistant_placeholder(
                                         assistant_msg_id,
@@ -2644,11 +3257,19 @@ class ChatRuntime:
                                     )
                                     return
 
+                                current_version = self.chat_session_version(
+                                    conversation_id,
+                                    username,
+                                    last_session_id or None,
+                                )
                                 prepared = await adapter.prepare_turn(
                                     self,
                                     workspace=workspace,
                                     username=username,
                                     context=context,
+                                    assistant_msg_id=assistant_msg_id,
+                                    session_version=current_version,
+                                    session_id=last_session_id,
                                 )
                                 if prepared.refusal_message is not None:
                                     await self.fail_chat_assistant_placeholder(
@@ -2658,6 +3279,9 @@ class ChatRuntime:
                                         prepared.refusal_message,
                                     )
                                     return
+
+                                if prepared.override_session_id is not None:
+                                    last_session_id = prepared.override_session_id
 
                                 # A resumed session keeps its creation-time tools, so
                                 # rebuild when the tool/graph fingerprint changed.
@@ -2694,6 +3318,8 @@ class ChatRuntime:
                                 )
                                 return
 
+                            if last_session_id:
+                                self.active_turn_session_ids[lock_key] = last_session_id
                             turn_warnings: list[str] = []
                             turn_started = _time.monotonic()
                             (
@@ -2841,6 +3467,23 @@ class ChatRuntime:
                                 )
                                 return
 
+                            try:
+                                await adapter.after_session_persisted(
+                                    self,
+                                    username=username,
+                                    assistant_msg_id=assistant_msg_id,
+                                    previous_session_id=last_session_id,
+                                    new_session_id=new_session_id,
+                                )
+                            except Exception:
+                                # The reply is already committed to storage; never
+                                # let post-persist cleanup overwrite it with an error.
+                                logger.exception(
+                                    "%s: post-persist session cleanup failed for %s, msg %d",
+                                    label,
+                                    conversation_id,
+                                    assistant_msg_id,
+                                )
                             logger.info(
                                 "%s: message %d processed for %s (session=%s, provider=%s, model=%s, elapsed=%.1fs)",
                                 label,
@@ -2881,6 +3524,7 @@ class ChatRuntime:
                     )
                     raise
                 finally:
+                    self.active_turn_session_ids.pop(lock_key, None)
                     self.cleanup_chat_state(lock_key)
                     adapter.cleanup_after_turn(self)
                     # Do NOT revoke auth_header — it's embedded in custom tool HTTP
@@ -2907,14 +3551,18 @@ class ChatRuntime:
                 conversation_id, username=username
             )
             await self.cleanup_revoked_ai_sessions()
+            await adapter.on_clear_locked(self, username)
             self._call_notify_chat_changed(conversation_id, username=username)
-            await self.host.cleanup_path_off_loop(
-                conversation_id,
-                chat_engine.get_chat_workspace(conversation_id, username),
-                partial(
-                    chat_engine.cleanup_chat_repos, conversation_id, username=username
-                ),
-            )
+            if adapter.cleanup_workspace_on_clear:
+                await self.host.cleanup_path_off_loop(
+                    conversation_id,
+                    chat_engine.get_chat_workspace(conversation_id, username),
+                    partial(
+                        chat_engine.cleanup_chat_repos,
+                        conversation_id,
+                        username=username,
+                    ),
+                )
 
         await adapter.after_clear(self, username, pre_clear_state)
         self.cleanup_chat_state(lock_key)

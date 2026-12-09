@@ -4,6 +4,7 @@ import contextvars
 import copy
 import csv
 import hashlib
+import hmac
 import html
 import io
 import ipaddress
@@ -50,6 +51,7 @@ from fastapi import Path as ApiPath
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
+    FileResponse,
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
@@ -97,6 +99,7 @@ from rootcoz.ai_client import (
     update_model_catalog,
 )
 from rootcoz.attribution import AiProvenance, apply_ai_attribution
+from rootcoz.auth import api_key as auth_api_key
 from rootcoz.auth import approval as auth_approval
 from rootcoz.auth import lifecycle as auth_lifecycle
 from rootcoz.auth import password as auth_password
@@ -155,6 +158,7 @@ from rootcoz.encryption import (
     strip_sensitive_from_response,
 )
 from rootcoz.engine import chat_runtime as _chat_runtime_mod
+from rootcoz.engine import support_chat as support_chat_engine
 from rootcoz.engine.chat import (
     CHAT_TOOL_REJECTED_FIELDS,
     CHAT_TOOL_REJECTED_TEMPLATE,
@@ -162,12 +166,14 @@ from rootcoz.engine.chat import (
 from rootcoz.engine.chat_runtime import (
     _UNSET_SESSION,
     ADMIN_CHAT_JOB_ID,
+    SUPPORT_CHAT_JOB_ID,
     AdminChatAdapter,
     ChatInitHandshake,
     ChatPreparation,
     ChatRuntime,
     ChatRuntimeHost,
     JobChatAdapter,
+    SupportChatAdapter,
     _PayloadBroadcast,
     _PayloadSubscription,
     chat_start_sidecar_error,
@@ -3717,6 +3723,95 @@ if _FRONTEND_DIR.is_dir():
     )
     logger.info("Static assets directory mounted at /assets/")
 
+# Versioned static documentation site (built into /usr/share/rootcoz/docs-site by Dockerfile)
+PUBLIC_DOCS_FALLBACK_URL = "https://myk-org.github.io/rootcoz/"
+_DEFAULT_DOCS_SITE_DIR = Path("/usr/share/rootcoz/docs-site")
+_GUIDE_DOCS_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' https://api.github.com; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'self'"
+)
+
+
+def _get_docs_site_dir() -> Path | None:
+    """Return the built documentation site directory if present on disk."""
+    env_dir = os.environ.get("ROOTCOZ_DOCS_SITE_DIR")
+    if env_dir:
+        candidate = Path(env_dir)
+        if candidate.is_dir():
+            return candidate.resolve()
+        logger.debug(
+            "ROOTCOZ_DOCS_SITE_DIR does not exist or is not a directory: %s",
+            env_dir,
+        )
+    if _DEFAULT_DOCS_SITE_DIR.is_dir():
+        return _DEFAULT_DOCS_SITE_DIR.resolve()
+    return None
+
+
+def _resolve_guide_file(docs_dir: Path, doc_path: str) -> Path | None:
+    """Resolve *doc_path* strictly within *docs_dir*, rejecting traversal and symlinks."""
+    if "\x00" in doc_path or "\\" in doc_path or doc_path.startswith("/"):
+        logger.debug("Rejected malformed guide path: %r", doc_path)
+        return None
+
+    if not doc_path:
+        rel_path = "index.html"
+    elif doc_path.endswith("/"):
+        rel_path = f"{doc_path}index.html"
+    else:
+        rel_path = doc_path
+
+    parts = rel_path.split("/")
+    if any(not part or part.startswith(".") for part in parts):
+        logger.debug("Rejected disallowed guide path segments: %r", doc_path)
+        return None
+
+    root = docs_dir.resolve()
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            logger.debug("Rejected symlink in guide path: %r", doc_path)
+            return None
+
+    try:
+        resolved = current.resolve(strict=True)
+    except OSError:
+        return None
+
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        logger.debug("Rejected non-file or out-of-root guide path: %r", doc_path)
+        return None
+
+    return resolved
+
+
+def _lookup_guide_target(doc_path: str) -> tuple[bool, Path | None]:
+    """Locate the docs root and resolve *doc_path* synchronously (for thread offload)."""
+    docs_dir = _get_docs_site_dir()
+    if docs_dir is None:
+        return (False, None)
+    return (True, _resolve_guide_file(docs_dir, doc_path))
+
+
+if (_initial_docs_dir := _get_docs_site_dir()) is not None:
+    logger.info(
+        "Built documentation site available at /guide/ from %s",
+        _initial_docs_dir,
+    )
+else:
+    logger.debug(
+        "Built documentation site not found; /guide/ will redirect to %s",
+        PUBLIC_DOCS_FALLBACK_URL,
+    )
+
 
 class ErrorTrackingMiddleware(BaseHTTPMiddleware):
     """Track request counts and error rates for monitoring."""
@@ -3963,6 +4058,28 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
         auth_principal.attach_principal(request, auth_principal.ANONYMOUS_PRINCIPAL)
+
+        # Internal Support Chat tool routes authenticate EXCLUSIVELY via the
+        # ephemeral per-turn X-Rootcoz-Support-Token header (never regular
+        # cookies/Bearer or AI-analysis session tokens, and never public).
+        if path.startswith("/api/internal/support-chat/"):
+            raw_token = request.headers.get(
+                support_chat_engine.SUPPORT_TOOL_TOKEN_HEADER, ""
+            )
+            turn_ctx = support_chat_engine.resolve_support_tool_token(raw_token)
+            if turn_ctx is None:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Invalid or expired Support Chat tool token"},
+                )
+            request.state.support_tool_ctx = turn_ctx
+            support_user_token = user_var.set(turn_ctx.username)
+            support_username_token = ai_username.set(turn_ctx.username)
+            try:
+                return await call_next(request)
+            finally:
+                ai_username.reset(support_username_token)
+                user_var.reset(support_user_token)
 
         # Public paths and static assets pass through (except /login which may
         # need a trusted-proxy redirect).
@@ -5461,7 +5578,9 @@ async def _ai_admin_role_current(username: str) -> bool:
     return await auth_principal.is_admin_role_current(username)
 
 
-_ADMIN_MULTIPLEX_TOPICS = frozenset({"token-usage", "settings", "admin-chat"})
+_ADMIN_MULTIPLEX_TOPICS = frozenset(
+    {"token-usage", "settings", "admin-chat", "support-chat"}
+)
 _ADMIN_SSE_RECHECK_INTERVAL_SECONDS = auth_principal.ADMIN_SSE_RECHECK_INTERVAL_SECONDS
 
 
@@ -16016,6 +16135,14 @@ async def stream_multiplexed(
             registrations.append(
                 ("admin-chat", ev, None, _chat_listeners, listener_key)
             )
+        elif topic == "support-chat":
+            if not is_admin:
+                continue
+            listener_key = _chat_channel_key(SUPPORT_CHAT_JOB_ID, username)
+            ev = asyncio.Event()
+            registrations.append(
+                ("support-chat", ev, None, _chat_listeners, listener_key)
+            )
         # Unknown topics are silently ignored
 
     if not registrations and not navbar_requested:
@@ -16173,6 +16300,7 @@ async def stream_multiplexed(
                             "token-usage": "usage-changed",
                             "settings": "settings-changed",
                             "admin-chat": "chat-changed",
+                            "support-chat": "chat-changed",
                         }
                         # For results:X, comments:X, chat:X — extract the base topic
                         base = prefix.split(":")[0] if ":" in prefix else prefix
@@ -19765,6 +19893,7 @@ async def delete_user_endpoint(request: Request, username: str) -> dict[str, Any
             ),
             notify_pending_count_changed=notify_pending_count_changed,
             cleanup_revoked_ai_sessions=_cleanup_revoked_ai_sessions,
+            revoke_support_tool_tokens=support_chat_engine.revoke_support_tool_tokens_for_user,
         ),
     )
     await record_audit(
@@ -19806,6 +19935,9 @@ async def change_user_role_endpoint(request: Request, username: str) -> JSONResp
 
     # Promoting a pending user removes them from the pending list.
     notify_pending_count_changed()
+
+    if new_role != "admin":
+        support_chat_engine.revoke_support_tool_tokens_for_user(username)
 
     await record_audit(
         action="admin.user_role_change",
@@ -22404,7 +22536,7 @@ def _jira_settings_fingerprint(settings: Settings) -> str:
 
 
 async def _test_jira_connection(
-    settings: Settings, *, admin: bool = False
+    settings: Settings, *, admin: bool = False, record_verified: bool = True
 ) -> dict[str, Any]:
     """Current-user ping against the effective Jira connection resolution.
 
@@ -22499,7 +22631,7 @@ async def _test_jira_connection(
     auth_mode = {"sa": "oauth", "cloud": "basic", "server": "pat", "atst": "atst"}[
         connection.mode
     ]
-    if not admin:
+    if not admin or not record_verified:
         return _test_result(
             True, "Jira connection successful", auth_mode=auth_mode, user=user
         )
@@ -25441,6 +25573,1501 @@ async def clear_admin_chat_history(request: Request) -> dict[str, Any]:
         _admin_chat_adapter(),
         username=auth_principal.get_principal(request).username,
         if_match=lambda: request.headers.get("if-match", ""),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Admin-only Support Chat routes & internal tool endpoints (#752)
+# ---------------------------------------------------------------------------
+
+
+def _require_support_chat_same_origin(request: Request) -> None:
+    """Enforce same-origin CSRF proof on ambient-credential mutating requests."""
+    principal = auth_principal.get_principal(request)
+    if principal.auth_strategy == auth_api_key.ApiKeyStrategy.name:
+        return
+    if not auth_sso_flows.request_is_same_origin(request, get_settings()):
+        raise HTTPException(
+            status_code=403,
+            detail="Cross-origin request rejected; same-origin proof required",
+        )
+
+
+async def _require_support_tool_context(
+    request: Request, *, require_writes: bool = False
+) -> support_chat_engine.SupportToolTurnContext:
+    """Verify per-turn Support Chat tool token, live admin role, and feature flags."""
+    raw_token = request.headers.get(support_chat_engine.SUPPORT_TOOL_TOKEN_HEADER, "")
+    ctx = support_chat_engine.resolve_support_tool_token(raw_token)
+    if ctx is None:
+        raise HTTPException(
+            status_code=403, detail="Invalid or expired Support Chat tool token"
+        )
+    if not await _ai_admin_role_current(ctx.username):
+        support_chat_engine.revoke_support_tool_tokens_for_user(ctx.username)
+        raise HTTPException(status_code=403, detail="Admin access required")
+    settings = get_settings()
+    if not settings.enable_support_chat:
+        raise HTTPException(
+            status_code=403,
+            detail="Support Chat is disabled in Server Settings",
+        )
+    if require_writes and (
+        not ctx.allow_writes or not settings.support_chat_allow_writes
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Support Chat write mode is disabled in Server Settings",
+        )
+    return ctx
+
+
+def _clean_support_query_str(raw: str, param_name: str) -> str:
+    """Normalize an optional string query param, treating template placeholders as empty."""
+    cleaned = (raw or "").strip()
+    if cleaned == f"{{{param_name}}}":
+        return ""
+    return cleaned
+
+
+def _parse_optional_support_int(
+    raw: str,
+    *,
+    param_name: str,
+    default: int,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    """Parse an optional integer query param, falling back on empty/template values."""
+    cleaned = _clean_support_query_str(raw, param_name)
+    if not cleaned:
+        return default
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid integer for '{param_name}': {cleaned}"
+        ) from exc
+    if value < minimum or (maximum is not None and value > maximum):
+        bound = f"{minimum}-{maximum}" if maximum is not None else f">={minimum}"
+        raise HTTPException(
+            status_code=400,
+            detail=f"Parameter '{param_name}' out of range ({bound})",
+        )
+    return value
+
+
+def _decorate_support_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Attach the human-readable setting label and drop internal hash fields."""
+    key = str(proposal.get("setting_key") or "")
+    out = {
+        k: v
+        for k, v in proposal.items()
+        if k not in ("current_value_hash", "applying_at")
+    }
+    out["setting_label"] = settings_registry.setting_label(key) if key else ""
+    return out
+
+
+@app.get("/api/admin/support-chat/config", operation_id="getSupportChatConfig")
+async def get_support_chat_config(request: Request) -> dict[str, Any]:
+    """Return live Support Chat configuration for admins."""
+    _require_admin(request)
+    return strip_sensitive_from_response(_chat_runtime.support_chat_config_payload())
+
+
+@app.get("/api/admin/support-chat", operation_id="getSupportChatHistory")
+async def get_support_chat_history(
+    request: Request,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Get Support Chat history, pending/resolved proposals, and live config."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    payload = await _chat_runtime.read_chat_history_payload(
+        SUPPORT_CHAT_JOB_ID, username, limit=limit, offset=offset
+    )
+    proposals = [
+        _decorate_support_proposal(p)
+        for p in await storage.list_support_chat_proposals(username)
+    ]
+    payload["proposals"] = proposals
+    payload["processing"] = any(
+        m.get("status") == "pending" for m in payload["messages"]
+    )
+    payload["config"] = _chat_runtime.support_chat_config_payload()
+    return strip_sensitive_from_response(payload)
+
+
+@app.post("/api/admin/support-chat/init", operation_id="initSupportChat")
+async def init_support_chat(request: Request) -> dict[str, Any]:
+    """Initialize or reuse the Support Chat session using Server Settings."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+        result = await _chat_runtime.init_support_chat(username)
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.init",
+            actor=username,
+            message=f"Admin '{username}' Support Chat init refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    await record_audit(
+        action="support_chat.init",
+        actor=username,
+        message=f"Admin '{username}' initialized Support Chat",
+        details={
+            "ai_provider": result.get("ai_provider", ""),
+            "ai_model": result.get("ai_model", ""),
+            "allow_writes": bool(result.get("allow_writes", False)),
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(result)
+
+
+@app.post(
+    "/api/admin/support-chat",
+    status_code=202,
+    operation_id="sendSupportChatMessage",
+)
+async def send_support_chat_message(
+    body: ChatMessageRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
+    """Queue a Support Chat message for AI processing."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+        result = await _chat_runtime.enqueue_support_chat_message(
+            message=body.message,
+            username=username,
+            background_tasks=background_tasks,
+        )
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.message",
+            actor=username,
+            message=f"Admin '{username}' Support Chat message refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    await record_audit(
+        action="support_chat.message",
+        actor=username,
+        message=f"Admin '{username}' queued a Support Chat message",
+        details={"assistant_message_id": result.get("assistant_message_id")},
+        request=request,
+    )
+    return strip_sensitive_from_response(result)
+
+
+@app.post("/api/admin/support-chat/abort", operation_id="abortSupportChat")
+async def abort_support_chat(request: Request) -> dict[str, Any]:
+    """Abort the currently processing Support Chat turn for this admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.abort",
+            actor=username,
+            message=f"Admin '{username}' Support Chat abort refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    logger.info("Support chat: admin %s aborted support chat", username)
+    aborted = await _chat_runtime.abort_chat_turn(
+        SUPPORT_CHAT_JOB_ID, username, admin=True
+    )
+    await record_audit(
+        action="support_chat.abort",
+        actor=username,
+        message=f"Admin '{username}' aborted Support Chat",
+        details={"aborted": aborted},
+        request=request,
+    )
+    return {"aborted": aborted}
+
+
+@app.delete("/api/admin/support-chat", operation_id="clearSupportChatHistory")
+async def clear_support_chat_history(request: Request) -> dict[str, Any]:
+    """Clear Support Chat messages and proposals for the current admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+        result = await _chat_runtime.clear_history(
+            SupportChatAdapter(),
+            username=username,
+            if_match=lambda: request.headers.get("if-match", ""),
+        )
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.clear",
+            actor=username,
+            message=f"Admin '{username}' Support Chat clear refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    await record_audit(
+        action="support_chat.clear",
+        actor=username,
+        message=f"Admin '{username}' cleared Support Chat history",
+        details={"deleted": result.get("deleted", 0)},
+        request=request,
+    )
+    return result
+
+
+@app.get("/api/admin/support-chat/stream", operation_id="supportChatStream")
+async def support_chat_stream(request: Request) -> StreamingResponse:
+    """SSE stream for real-time Support Chat message and proposal updates."""
+    _require_admin(request)
+    _require_authenticated(request)
+    return _chat_sse_response(
+        request,
+        auth_principal.get_principal(request).username,
+        SUPPORT_CHAT_JOB_ID,
+        auth_check=_make_admin_sse_auth_check(request),
+    )
+
+
+@app.get("/api/admin/support-chat/proposals", operation_id="listSupportChatProposals")
+async def list_support_chat_proposals_endpoint(
+    request: Request,
+    session_version: str = Query(default=""),
+) -> dict[str, Any]:
+    """List Support Chat setting proposals for the current admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    proposals = [
+        _decorate_support_proposal(p)
+        for p in await storage.list_support_chat_proposals(
+            username, session_version=session_version or None
+        )
+    ]
+    return strip_sensitive_from_response({"proposals": proposals})
+
+
+@app.post(
+    "/api/admin/support-chat/proposals/{proposal_id}/apply",
+    operation_id="applySupportChatProposal",
+)
+async def apply_support_chat_proposal(
+    proposal_id: str, request: Request
+) -> dict[str, Any]:
+    """Atomically apply one pending Support Chat setting proposal after re-checks."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+    except HTTPException:
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"Admin '{username}' proposal apply refused (CSRF)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "cross_origin"},
+            request=request,
+        )
+        raise
+
+    if not await _ai_admin_role_current(username):
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"User '{username}' proposal apply refused (admin role revoked)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "not_admin"},
+            request=request,
+        )
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    settings = get_settings()
+    if not settings.enable_support_chat:
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"Admin '{username}' proposal apply refused (Support Chat disabled)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "support_chat_disabled"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403, detail="Support Chat is disabled in Server Settings"
+        )
+    if not settings.support_chat_allow_writes:
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"Admin '{username}' proposal apply refused (write mode disabled)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "writes_disabled"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Support Chat write mode is disabled in Server Settings",
+        )
+
+    warnings: list[str] = []
+    # Lock order: chat_lock -> settings_mutation_lock (clear/init/enqueue/cancel
+    # hold chat_lock and never acquire settings_mutation_lock, so deadlock is impossible).
+    async with (
+        _chat_runtime.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"),
+        settings_registry.settings_mutation_lock(),
+    ):
+        claimed = await storage.claim_support_chat_proposal_for_apply(
+            proposal_id, username
+        )
+        if claimed is None:
+            existing = await storage.get_support_chat_proposal(proposal_id, username)
+            if existing is None:
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' attempted to apply unknown proposal {proposal_id}",
+                    target_type="setting",
+                    target_id=proposal_id,
+                    outcome="denied",
+                    details={"proposal_id": proposal_id, "reason": "not_found"},
+                    request=request,
+                )
+                raise HTTPException(status_code=404, detail="Proposal not found")
+            await record_audit(
+                action="support_chat.proposal_apply",
+                actor=username,
+                message=f"Admin '{username}' proposal apply conflict ({existing['status']})",
+                target_type="setting",
+                target_id=existing["setting_key"],
+                outcome="denied",
+                details={
+                    "proposal_id": proposal_id,
+                    "key": existing["setting_key"],
+                    "reason": f"status_{existing['status']}",
+                },
+                request=request,
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=f"Proposal cannot be applied (status: {existing['status']})",
+            )
+
+        key = str(claimed["setting_key"])
+        action = str(claimed["action"])
+        claim_held = True
+        storage.mark_proposal_apply_active(proposal_id)
+
+        async def _release_claim_once() -> None:
+            nonlocal claim_held
+            if claim_held:
+                claim_held = False
+                await storage.finalize_support_chat_proposal(
+                    proposal_id, username, "pending"
+                )
+
+        try:
+            # Re-verify session binding: ended/replaced sessions cannot apply old proposals.
+            current_session_ver = await _chat_runtime.current_chat_session_version(
+                SUPPORT_CHAT_JOB_ID, username
+            )
+            stored_session_ver = str(claimed.get("session_version") or "")
+            if not stored_session_ver or not hmac.compare_digest(
+                stored_session_ver, current_session_ver
+            ):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply conflict (ended session)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "session_mismatch",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "This proposal belongs to an ended or replaced Support Chat "
+                        "session and can no longer be applied."
+                    ),
+                )
+
+            if (
+                key not in Settings.model_fields
+                or settings_registry.is_support_chat_setting_blocked(key)
+            ):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply refused (blocked setting '{key}')",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "blocked_setting",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Setting '{key}' cannot be modified via Support Chat",
+                )
+
+            live_rows = await settings_registry.list_admin_settings()
+            live_row = next((row for row in live_rows if row.get("key") == key), None)
+            if live_row is None:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply failed (setting '{key}' missing)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="failure",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "unknown_key",
+                    },
+                    request=request,
+                )
+                raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+            live_raw_value = (
+                "" if live_row.get("value") is None else str(live_row.get("value"))
+            )
+            live_scrubbed = support_chat_engine._scrub_non_sensitive_value(
+                key, live_raw_value
+            )
+            live_source = str(live_row.get("source", "default"))
+            stored_hash = str(claimed.get("current_value_hash") or "")
+            value_drifted = (
+                support_chat_engine.snapshot_value_hash(live_raw_value) != stored_hash
+                if stored_hash
+                else live_scrubbed != (claimed.get("current_value") or "")
+            )
+            if value_drifted or live_source != str(claimed.get("current_source", "")):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply conflict (setting '{key}' drifted)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "settings_drift",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Setting '{key}' changed since this proposal was created "
+                        "(value or source drifted). Ask Support Chat to create a new proposal."
+                    ),
+                )
+
+            # Re-verify live authorization immediately before mutating settings
+            # inside the serialized lock so demotion or toggling writes off mid-flight wins.
+            if not await _ai_admin_role_current(username):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"User '{username}' proposal apply refused (admin role revoked)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "not_admin",
+                    },
+                    request=request,
+                )
+                raise HTTPException(status_code=403, detail="Admin access required")
+            live_settings = get_settings()
+            if not live_settings.enable_support_chat:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply refused (Support Chat disabled)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "support_chat_disabled",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="Support Chat is disabled in Server Settings",
+                )
+            if not live_settings.support_chat_allow_writes:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply refused (write mode disabled)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "writes_disabled",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="Support Chat write mode is disabled in Server Settings",
+                )
+
+            if action == "set":
+                proposed_val = claimed.get("proposed_value")
+                if support_chat_engine.has_url_secret_components(
+                    key, live_raw_value
+                ) or support_chat_engine.has_url_secret_components(key, proposed_val):
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal apply refused (URL secret components '{key}')",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="denied",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "credentialed_url",
+                        },
+                        request=request,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"Setting '{key}' involves URL credentials, query "
+                            "parameters, or fragments and must be edited directly "
+                            "in Server Settings"
+                        ),
+                    )
+                try:
+                    update_res = await settings_registry.update_settings(
+                        {key: proposed_val},
+                        username,
+                        hooks=_settings_hooks(),
+                        on_tag_facet_changes=_tag_facet_audit_hook(
+                            actor=username, request=request
+                        ),
+                    )
+                except HTTPException as exc:
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal apply rejected for '{key}'",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="failure",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "validation_error",
+                            "status_code": exc.status_code,
+                        },
+                        request=request,
+                    )
+                    raise
+                warnings = list(update_res.warnings)
+            elif action == "reset":
+                restored_val = settings_registry.settings_env_value(
+                    key
+                ) or live_row.get("default", "")
+                if support_chat_engine.has_url_secret_components(
+                    key, live_raw_value
+                ) or support_chat_engine.has_url_secret_components(key, restored_val):
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal reset refused (URL secret components '{key}')",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="denied",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "credentialed_url",
+                        },
+                        request=request,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"Setting '{key}' involves URL credentials, query "
+                            "parameters, or fragments and must be reset directly "
+                            "in Server Settings"
+                        ),
+                    )
+                try:
+                    reset_res = await settings_registry.reset_setting(
+                        key,
+                        username,
+                        hooks=_settings_hooks(),
+                        on_tag_facet_changes=_tag_facet_audit_hook(
+                            actor=username, request=request
+                        ),
+                    )
+                except HTTPException as exc:
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal reset rejected for '{key}'",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="failure",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "reset_error",
+                            "status_code": exc.status_code,
+                        },
+                        request=request,
+                    )
+                    raise
+                warnings = list(reset_res.content.get("warnings") or [])
+            else:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply failed (invalid action '{action}')",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="failure",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "invalid_action",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=400, detail=f"Unsupported proposal action: {action}"
+                )
+
+            claim_held = False
+            finalized = await storage.finalize_support_chat_proposal(
+                proposal_id, username, "applied"
+            )
+            if not finalized:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Proposal state changed before finalization completed",
+                )
+        except HTTPException:
+            await _release_claim_once()
+            raise
+        except Exception:
+            await _release_claim_once()
+            await record_audit(
+                action="support_chat.proposal_apply",
+                actor=username,
+                message=f"Admin '{username}' proposal apply failed unexpectedly for '{key}'",
+                target_type="setting",
+                target_id=key,
+                outcome="failure",
+                details={
+                    "proposal_id": proposal_id,
+                    "key": key,
+                    "reason": "internal_error",
+                },
+                request=request,
+            )
+            raise
+        finally:
+            storage.unmark_proposal_apply_active(proposal_id)
+
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
+    updated = await storage.get_support_chat_proposal(proposal_id, username)
+    logger.info(
+        "Support chat: admin %s applied proposal %s (%s %s)",
+        username,
+        proposal_id,
+        action,
+        key,
+    )
+    await record_audit(
+        action="support_chat.proposal_apply",
+        actor=username,
+        message=f"Admin '{username}' applied Support Chat proposal ({action} {key})",
+        target_type="setting",
+        target_id=key,
+        details={
+            "proposal_id": proposal_id,
+            "key": key,
+            "action": action,
+            "restart_required": bool(claimed.get("restart_required", False)),
+        },
+        request=request,
+    )
+    response_body: dict[str, Any] = {
+        "applied": True,
+        "proposal": _decorate_support_proposal(updated) if updated else updated,
+    }
+    if warnings:
+        response_body["warnings"] = warnings
+    return strip_sensitive_from_response(response_body)
+
+
+@app.post(
+    "/api/admin/support-chat/proposals/{proposal_id}/cancel",
+    operation_id="cancelSupportChatProposal",
+)
+async def cancel_support_chat_proposal_endpoint(
+    proposal_id: str, request: Request
+) -> dict[str, Any]:
+    """Cancel one pending Support Chat setting proposal owned by the current admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+    except HTTPException:
+        await record_audit(
+            action="support_chat.proposal_cancel",
+            actor=username,
+            message=f"Admin '{username}' proposal cancel refused (CSRF)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "cross_origin"},
+            request=request,
+        )
+        raise
+
+    async with _chat_runtime.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"):
+        cancelled = await storage.cancel_support_chat_proposal(proposal_id, username)
+        existing = (
+            await storage.get_support_chat_proposal(proposal_id, username)
+            if cancelled is None
+            else None
+        )
+    if cancelled is None:
+        if existing is None:
+            await record_audit(
+                action="support_chat.proposal_cancel",
+                actor=username,
+                message=f"Admin '{username}' attempted to cancel unknown proposal {proposal_id}",
+                target_type="setting",
+                target_id=proposal_id,
+                outcome="denied",
+                details={"proposal_id": proposal_id, "reason": "not_found"},
+                request=request,
+            )
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        await record_audit(
+            action="support_chat.proposal_cancel",
+            actor=username,
+            message=f"Admin '{username}' proposal cancel conflict ({existing['status']})",
+            target_type="setting",
+            target_id=existing["setting_key"],
+            outcome="denied",
+            details={
+                "proposal_id": proposal_id,
+                "key": existing["setting_key"],
+                "reason": f"status_{existing['status']}",
+            },
+            request=request,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=f"Proposal cannot be cancelled (status: {existing['status']})",
+        )
+
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
+    logger.info(
+        "Support chat: admin %s cancelled proposal %s (%s)",
+        username,
+        proposal_id,
+        cancelled["setting_key"],
+    )
+    await record_audit(
+        action="support_chat.proposal_cancel",
+        actor=username,
+        message=(
+            f"Admin '{username}' cancelled Support Chat proposal "
+            f"({cancelled['action']} {cancelled['setting_key']})"
+        ),
+        target_type="setting",
+        target_id=cancelled["setting_key"],
+        details={
+            "proposal_id": proposal_id,
+            "key": cancelled["setting_key"],
+            "action": cancelled["action"],
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(
+        {"proposal": _decorate_support_proposal(cancelled)}
+    )
+
+
+# -- Internal Support Chat tool routes (X-Rootcoz-Support-Token only) --------
+
+
+@app.get("/api/internal/support-chat/repo/list", include_in_schema=False)
+async def internal_support_repo_list(
+    request: Request,
+    prefix: str = Query(default=""),
+    limit: str = Query(default=""),
+) -> dict[str, Any]:
+    """List allowlisted RootCoz repository files for Support Chat tools."""
+    await _require_support_tool_context(request)
+    clean_prefix = _clean_support_query_str(prefix, "prefix")
+    parsed_limit = _parse_optional_support_int(
+        limit, param_name="limit", default=200, minimum=1, maximum=500
+    )
+    try:
+        return await asyncio.to_thread(
+            support_chat_engine.list_repo_files, clean_prefix, limit=parsed_limit
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/internal/support-chat/repo/search", include_in_schema=False)
+async def internal_support_repo_search(
+    request: Request,
+    query: str = Query(...),
+    path: str = Query(default=""),
+    max_results: str = Query(default=""),
+) -> dict[str, Any]:
+    """Literal case-insensitive substring search across allowlisted repo files."""
+    await _require_support_tool_context(request)
+    clean_path = _clean_support_query_str(path, "path")
+    parsed_max = _parse_optional_support_int(
+        max_results, param_name="max_results", default=30, minimum=1, maximum=50
+    )
+    try:
+        return await support_chat_engine.async_search_repo(
+            query, path=clean_path, max_results=parsed_max
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/internal/support-chat/repo/read", include_in_schema=False)
+async def internal_support_repo_read(
+    request: Request,
+    path: str = Query(...),
+    offset: str = Query(default=""),
+    limit: str = Query(default=""),
+) -> dict[str, Any]:
+    """Read a bounded slice of an allowlisted repository file."""
+    await _require_support_tool_context(request)
+    parsed_offset = _parse_optional_support_int(
+        offset, param_name="offset", default=1, minimum=1
+    )
+    parsed_limit = _parse_optional_support_int(
+        limit, param_name="limit", default=200, minimum=1, maximum=400
+    )
+    try:
+        return await asyncio.to_thread(
+            support_chat_engine.read_repo_file,
+            path,
+            offset=parsed_offset,
+            limit=parsed_limit,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/internal/support-chat/settings", include_in_schema=False)
+async def internal_support_list_settings(
+    request: Request,
+    category: str = Query(default=""),
+    key: str = Query(default=""),
+    search: str = Query(default=""),
+) -> dict[str, Any]:
+    """Return sanitized server settings for Support Chat tools (zero secret values)."""
+    await _require_support_tool_context(request)
+    clean_category = _clean_support_query_str(category, "category")
+    clean_key = _clean_support_query_str(key, "key")
+    clean_search = _clean_support_query_str(search, "search")
+    rows = await settings_registry.list_admin_settings()
+    sanitized = support_chat_engine.sanitize_settings_for_support_chat(rows)
+    if clean_category:
+        cat_lower = clean_category.lower()
+        sanitized = [
+            row
+            for row in sanitized
+            if str(row.get("category", "")).lower() == cat_lower
+        ]
+    if clean_key:
+        sanitized = [row for row in sanitized if row.get("key") == clean_key]
+    if clean_search:
+        tokens = [tok for tok in clean_search.lower().split() if tok]
+        if tokens:
+            sanitized = [
+                row
+                for row in sanitized
+                if all(
+                    tok
+                    in " ".join(
+                        str(row.get(field, ""))
+                        for field in (
+                            "key",
+                            "label",
+                            "env_var",
+                            "category",
+                            "section_label",
+                            "description",
+                        )
+                    ).lower()
+                    for tok in tokens
+                )
+            ]
+    return {"settings": sanitized}
+
+
+@app.get("/api/internal/support-chat/status", include_in_schema=False)
+async def internal_support_server_status(request: Request) -> dict[str, Any]:
+    """Return live server status for Support Chat diagnostics."""
+    await _require_support_tool_context(request)
+    return strip_sensitive_from_response(
+        await server_status.collect_server_status(
+            db_path=storage.DB_PATH,
+            transcripts_dir=sidecar_transcripts.resolve_transcripts_dir(),
+            log_dir=Path(_LOG_FILE).parent if _LOG_FILE else None,
+            sse_clients=_sse_client_count(),
+            chat_turns=_chat_turns_in_flight(),
+        )
+    )
+
+
+@app.get("/api/internal/support-chat/models", include_in_schema=False)
+async def internal_support_list_models(
+    request: Request,
+    provider: str = Query(default=""),
+) -> dict[str, Any]:
+    """List AI providers/models visible to the Support Chat admin."""
+    ctx = await _require_support_tool_context(request)
+    clean_provider = _clean_support_query_str(provider, "provider")
+    try:
+        catalog = await ai_catalog.load_scoped_catalog(ctx.username)
+        if clean_provider:
+            exact_provider, models, status_entry = catalog.models_for(clean_provider)
+            if not models and status_entry is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown Pi-sidecar provider: {exact_provider}",
+                )
+            payload: dict[str, Any] = {"provider": exact_provider, "models": models}
+            if status_entry is not None:
+                payload["modelListingSupported"] = status_entry["modelListingSupported"]
+                if status_entry.get("unavailable"):
+                    payload["unavailable"] = True
+            return strip_sensitive_from_response(payload)
+        return strip_sensitive_from_response(
+            {
+                "providers": catalog.providers,
+                "provider_status": dict(catalog.provider_status),
+            }
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post("/api/internal/support-chat/models/refresh", include_in_schema=False)
+async def internal_support_refresh_models(request: Request) -> dict[str, Any]:
+    """Trigger AI model catalog refresh from Support Chat."""
+    ctx = await _require_support_tool_context(request)
+    try:
+        from pi_sidecar_client import get_sidecar_client
+
+        client = get_sidecar_client()
+        models = await client.refresh_models()
+        update_model_catalog(models)
+        catalog = build_friendly_catalog(models)
+        deployment_counts = await capture_deployment_provider_listings(force=True)
+        await record_audit(
+            action="support_chat.models_refresh",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat refreshed AI models for admin '{ctx.username}'",
+            details={"scope": "all", "provider_count": len(catalog)},
+            request=request,
+        )
+        return strip_sensitive_from_response(
+            {
+                "count": len(models),
+                "provider_count": len(catalog),
+                "deployment_providers": deployment_counts,
+            }
+        )
+    except Exception as exc:
+        logger.exception("Support chat: failed to refresh AI models")
+        await record_audit(
+            action="support_chat.models_refresh",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat failed to refresh AI models for admin '{ctx.username}'",
+            outcome="failure",
+            details={"scope": "all"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=502, detail="Failed to refresh AI models from sidecar"
+        ) from exc
+
+
+@app.post("/api/internal/support-chat/test/{integration}", include_in_schema=False)
+async def internal_support_test_integration(
+    request: Request, integration: str
+) -> JSONResponse:
+    """Run an integration connectivity test from Support Chat."""
+    ctx = await _require_support_tool_context(request)
+    key = integration.lower().strip()
+    tester = _INTEGRATION_TESTERS.get(key)
+    if tester is None:
+        await record_audit(
+            action="support_chat.integration_test",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat integration test refused (unknown '{key}')",
+            outcome="denied",
+            details={"integration": key, "reason": "unknown_integration"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400, detail=f"Unknown integration: {integration}"
+        )
+    # Read-only Jira probe must never mutate jira_verified_method in Server Settings.
+    probe = (
+        _test_jira_connection(get_settings(), admin=True, record_verified=False)
+        if key == "jira"
+        else tester(get_settings())
+    )
+    response = await _finish_integration_test(key, ctx.username, probe)
+    await record_audit(
+        action="support_chat.integration_test",
+        actor=ctx.username,
+        actor_role="admin",
+        is_admin=True,
+        message=f"Support Chat tested integration '{key}' for admin '{ctx.username}'",
+        details={"integration": key},
+        request=request,
+    )
+    return response
+
+
+@app.post("/api/internal/support-chat/proposals/set", include_in_schema=False)
+async def internal_support_propose_set(request: Request) -> dict[str, Any]:
+    """Create a pending Support Chat proposal to set a non-sensitive server setting."""
+    ctx = await _require_support_tool_context(request, require_writes=True)
+    body = await _read_json_object(request)
+    key = str(body.get("key") or "").strip()
+    raw_value = body.get("value")
+    reason = str(body.get("reason") or "").strip()
+
+    if not key or key not in Settings.model_fields:
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (unknown setting '{key}')",
+            target_type="setting",
+            target_id=key or None,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "unknown_key"},
+            request=request,
+        )
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+    if settings_registry.is_support_chat_setting_blocked(key):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (blocked setting '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "blocked_setting"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=f"Setting '{key}' cannot be proposed or modified via Support Chat",
+        )
+
+    str_value = "" if raw_value is None else str(raw_value)
+    if not str_value:
+        empty_err = settings_registry.empty_override_error(key)
+        if empty_err:
+            await record_audit(
+                action="support_chat.proposal_create",
+                actor=ctx.username,
+                actor_role="admin",
+                is_admin=True,
+                message=f"Support Chat proposal refused (invalid empty value for '{key}')",
+                target_type="setting",
+                target_id=key,
+                outcome="denied",
+                details={"key": key, "action": "set", "reason": "empty_forbidden"},
+                request=request,
+            )
+            raise HTTPException(status_code=400, detail=empty_err)
+
+    updates: dict[str, Any] = {key: str_value}
+    errors = await settings_registry.validate_settings_updates(
+        updates, hooks=_settings_hooks()
+    )
+    if errors:
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (validation failed for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "validation_error"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400, detail=f"Invalid value for '{key}': {'; '.join(errors)}"
+        )
+
+    canonical_value = settings_registry.normalize_setting_override(
+        key, "" if updates[key] is None else str(updates[key])
+    )
+    if support_chat_engine.has_url_secret_components(key, canonical_value):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (URL secret components for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "embedded_credentials"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Do not include URL credentials, query parameters, or fragments in "
+                "Support Chat proposals; configure those URLs directly in Server Settings."
+            ),
+        )
+
+    live_rows = await settings_registry.list_admin_settings()
+    live_row = next((row for row in live_rows if row.get("key") == key), None)
+    if live_row is None:
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+    live_raw_value = "" if live_row.get("value") is None else str(live_row.get("value"))
+    if support_chat_engine.has_url_secret_components(key, live_raw_value):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (live setting '{key}' has URL secret components)",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "credentialed_url"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Setting '{key}' currently contains URL credentials, query parameters, "
+                "or fragments and cannot be modified via Support Chat; edit it directly "
+                "in Server Settings."
+            ),
+        )
+
+    current_value = support_chat_engine._scrub_non_sensitive_value(key, live_raw_value)
+    current_value_hash = support_chat_engine.snapshot_value_hash(live_raw_value)
+    current_source = str(live_row.get("source", "default"))
+    restart_required = bool(live_row.get("restart_required", False))
+    value_traps = live_row.get("value_traps") or {}
+    value_trap = (
+        str(value_traps.get(canonical_value, ""))
+        if isinstance(value_traps, dict)
+        else ""
+    )
+
+    # Re-verify turn token right before insert so an aborted turn cannot post proposals.
+    rechecked_ctx = await _require_support_tool_context(request, require_writes=True)
+    if rechecked_ctx != ctx:
+        raise HTTPException(
+            status_code=403, detail="Support Chat turn ended or was aborted"
+        )
+
+    proposal = await storage.create_support_chat_proposal(
+        username=ctx.username,
+        session_version=ctx.session_version,
+        assistant_message_id=ctx.assistant_msg_id,
+        setting_key=key,
+        action="set",
+        current_value=current_value,
+        current_value_hash=current_value_hash,
+        current_source=current_source,
+        proposed_value=canonical_value,
+        restart_required=restart_required,
+        value_trap=value_trap,
+        reason=reason,
+    )
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=ctx.username)
+    await record_audit(
+        action="support_chat.proposal_create",
+        actor=ctx.username,
+        actor_role="admin",
+        is_admin=True,
+        message=f"Support Chat proposed setting change for '{key}' (admin '{ctx.username}')",
+        target_type="setting",
+        target_id=key,
+        details={
+            "proposal_id": proposal["id"],
+            "key": key,
+            "action": "set",
+            "restart_required": restart_required,
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(
+        {"proposal": _decorate_support_proposal(proposal)}
+    )
+
+
+@app.post("/api/internal/support-chat/proposals/reset", include_in_schema=False)
+async def internal_support_propose_reset(request: Request) -> dict[str, Any]:
+    """Create a pending Support Chat proposal to reset a DB-overridden server setting."""
+    ctx = await _require_support_tool_context(request, require_writes=True)
+    body = await _read_json_object(request)
+    key = str(body.get("key") or "").strip()
+    reason = str(body.get("reason") or "").strip()
+
+    if not key or key not in Settings.model_fields:
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (unknown setting '{key}')",
+            target_type="setting",
+            target_id=key or None,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "unknown_key"},
+            request=request,
+        )
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+    if settings_registry.is_support_chat_setting_blocked(key):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (blocked setting '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "blocked_setting"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=f"Setting '{key}' cannot be proposed or modified via Support Chat",
+        )
+
+    live_rows = await settings_registry.list_admin_settings()
+    live_row = next((row for row in live_rows if row.get("key") == key), None)
+    if live_row is None:
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+    if live_row.get("source") != "db":
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (no DB override for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "no_db_override"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400, detail=f"Setting '{key}' has no DB override to reset"
+        )
+
+    live_raw_value = "" if live_row.get("value") is None else str(live_row.get("value"))
+    restored_value = settings_registry.settings_env_value(key) or live_row.get(
+        "default", ""
+    )
+    if support_chat_engine.has_url_secret_components(
+        key, live_raw_value
+    ) or support_chat_engine.has_url_secret_components(key, restored_value):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (URL secret components for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "credentialed_url"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Setting '{key}' involves URL credentials, query parameters, or "
+                "fragments and must be reset directly in Server Settings."
+            ),
+        )
+    current_value = support_chat_engine._scrub_non_sensitive_value(key, live_raw_value)
+    current_value_hash = support_chat_engine.snapshot_value_hash(live_raw_value)
+    restart_required = bool(live_row.get("restart_required", False))
+
+    # Re-verify turn token right before insert so an aborted turn cannot post proposals.
+    rechecked_ctx = await _require_support_tool_context(request, require_writes=True)
+    if rechecked_ctx != ctx:
+        raise HTTPException(
+            status_code=403, detail="Support Chat turn ended or was aborted"
+        )
+
+    proposal = await storage.create_support_chat_proposal(
+        username=ctx.username,
+        session_version=ctx.session_version,
+        assistant_message_id=ctx.assistant_msg_id,
+        setting_key=key,
+        action="reset",
+        current_value=current_value,
+        current_value_hash=current_value_hash,
+        current_source="db",
+        proposed_value=None,
+        restart_required=restart_required,
+        value_trap="",
+        reason=reason,
+    )
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=ctx.username)
+    await record_audit(
+        action="support_chat.proposal_create",
+        actor=ctx.username,
+        actor_role="admin",
+        is_admin=True,
+        message=f"Support Chat proposed resetting '{key}' (admin '{ctx.username}')",
+        target_type="setting",
+        target_id=key,
+        details={
+            "proposal_id": proposal["id"],
+            "key": key,
+            "action": "reset",
+            "restart_required": restart_required,
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(
+        {"proposal": _decorate_support_proposal(proposal)}
+    )
+
+
+# Versioned static documentation routes — must be BEFORE the SPA catch-all
+@app.get("/guide", include_in_schema=False)
+async def redirect_guide_root() -> RedirectResponse:
+    """Redirect bare /guide to /guide/ so relative asset URLs resolve cleanly."""
+    return RedirectResponse(url="/guide/", status_code=307)
+
+
+@app.get("/guide/", include_in_schema=False)
+@app.get("/guide/{doc_path:path}", include_in_schema=False)
+async def serve_guide_docs(doc_path: str = "") -> Response:
+    """Serve versioned static documentation built into the image."""
+    has_site, resolved = await asyncio.to_thread(_lookup_guide_target, doc_path)
+    if not has_site:
+        if doc_path in ("", "index.html"):
+            logger.info(
+                "Built docs site not present; redirecting /guide/%s to %s",
+                doc_path,
+                PUBLIC_DOCS_FALLBACK_URL,
+            )
+            return RedirectResponse(url=PUBLIC_DOCS_FALLBACK_URL, status_code=302)
+        raise HTTPException(status_code=404, detail="Documentation not found")
+
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Documentation page not found")
+
+    return FileResponse(
+        resolved,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": _GUIDE_DOCS_CSP,
+            "Cache-Control": "no-cache",
+        },
     )
 
 
