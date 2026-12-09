@@ -61,6 +61,7 @@ function Harness({
       <button onClick={() => setAiPair('claude', '')}>pick provider</button>
       <button onClick={() => setAiPair('', '')}>pick server default</button>
       <button onClick={() => setAiPair('claude', 'sonn', { commit: false })}>type model</button>
+      <button onClick={() => setAiPair('openai', 'gpt-4o-typo')}>commit typo</button>
       <button onClick={resetAiPair}>reset</button>
     </>
   )
@@ -382,5 +383,13 @@ describe('useAiSelection', () => {
     // Uncommitted typing draft stays on screen so pickers can flag it unavailable.
     await click('type model')
     await waitFor(() => expect(pair()).toBe('claude/sonn'))
+  })
+
+  it('keeps a mistyped committed model ID in local mode instead of silently reverting to the fallback', async () => {
+    await mount({ provider: 'openai', model: 'gpt-4o', remember: false })
+    await waitFor(() => expect(pair()).toBe('openai/gpt-4o'))
+
+    await click('commit typo')
+    await waitFor(() => expect(pair()).toBe('openai/gpt-4o-typo'))
   })
 })

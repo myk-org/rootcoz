@@ -784,7 +784,7 @@ export function useAiSelection(
   // external write or user change drops it. Local mode keeps overrides in
   // `localPick` tagged with `username` so an in-tab account switch clears them.
   const [draft, setDraft] = useState<{ entry: AiPairEntry | null; pair: AiPair } | null>(null)
-  const [localPick, setLocalPick] = useState<{ owner: string; pair: AiPair; committed: boolean } | null>(null)
+  const [localPick, setLocalPick] = useState<{ owner: string; pair: AiPair; verifiedUsable: boolean } | null>(null)
   // The one availability rule, shared by a remembered pair, a committed local pick,
   // and a surface fallback: a pair the loaded catalog cannot serve is not a selection (#591).
   const usable = useCallback((provider: string, model: string) => (
@@ -793,12 +793,13 @@ export function useAiSelection(
 
   const remembered = remember ? (entry?.pair ?? null) : null
   const clearedIgnored = !respectCleared && remembered?.provider === '' && remembered.model === ''
-  // Same retirement / grant-revocation guard for committed local picks on open forms:
-  // derived during render so there is no stale frame or setState-in-effect, while
-  // uncommitted drafts (mid-typing) stay untouched so pickers can flag them invalid.
+  // Retirement / grant-revocation guard for open forms: only a committed local pick
+  // that was usable when picked is cleared if the catalog or grants later revoke it.
+  // Mistyped or never-available IDs (and mid-typing drafts) stay selected so forms
+  // flag them invalid instead of silently running the default model.
   const localPickUnavailable = Boolean(
     !remember &&
-    localPick?.committed &&
+    localPick?.verifiedUsable &&
     localPick.owner === username &&
     localPick.pair.provider &&
     localPick.pair.model &&
@@ -819,7 +820,8 @@ export function useAiSelection(
   const setAiPair = useCallback((provider: string, model: string, { commit = true } = {}) => {
     const pair = { provider: normalizeProvider(provider), model }
     if (!remember) {
-      setLocalPick({ owner: username, pair, committed: commit })
+      const verifiedUsable = commit && Boolean(pair.provider && pair.model) && usable(pair.provider, pair.model)
+      setLocalPick({ owner: username, pair, verifiedUsable })
       return
     }
     if (provider && model) {
@@ -837,7 +839,7 @@ export function useAiSelection(
       writeLastAiPair(owner, pair)
       setDraft(null)
     } else setDraft({ entry, pair })
-  }, [remember, username, entry, owner])
+  }, [remember, username, entry, owner, usable])
 
   const resetAiPair = useCallback(() => {
     setLocalPick(null)
