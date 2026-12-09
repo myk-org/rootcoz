@@ -1597,8 +1597,8 @@ async def test_oidc_missing_id_token_refused_without_userinfo_and_audited(
         ("https://accounts.google.com", None),
         ("https://accounts.google.com/", None),
         ("accounts.google.com", None),
-        ("https://accounts.google.com", {"iat": int(time.time()) - 60}),
-        ("https://accounts.google.com", {"nbf": int(time.time()) - 5}),
+        ("https://accounts.google.com", lambda now: {"iat": now - 60}),
+        ("https://accounts.google.com", lambda now: {"nbf": now - 5}),
         ("https://accounts.google.com", {"exp": 10**400}),
     ],
     ids=[
@@ -1610,16 +1610,12 @@ async def test_oidc_missing_id_token_refused_without_userinfo_and_audited(
         "huge-pos-exp",
     ],
 )
-async def test_oidc_id_token_valid_claims(
-    issuer: str, overrides: dict[str, object] | None
-) -> None:
+async def test_oidc_id_token_valid_claims(issuer: str, overrides: object) -> None:
     """Valid Google issuer forms, clock-skewed iat, past nbf, and huge positive exp pass."""
-    token, key_set = _signed_id_token(issuer=issuer, overrides=overrides)
+    resolved = overrides(int(time.time())) if callable(overrides) else overrides
+    token, key_set = _signed_id_token(issuer=issuer, overrides=resolved)
     claims = await _verify(token, key_set)
     assert (claims["sub"], claims["email"]) == ("sub-1", "alice@example.com")
-
-
-_NOW = int(time.time())
 
 
 @pytest.mark.parametrize(
@@ -1656,8 +1652,8 @@ _NOW = int(time.time())
         ({"overrides": {"exp": None}}, None, False, "exp"),
         ({"overrides": {"iat": None}}, None, False, "iat"),
         ({"overrides": {"iat": "yesterday"}}, None, False, "iat"),
-        ({"overrides": {"nbf": _NOW + 300}}, None, False, ""),
-        ({"overrides": {"iat": _NOW + 300}}, None, False, ""),
+        (lambda now: {"overrides": {"nbf": now + 300}}, None, False, ""),
+        (lambda now: {"overrides": {"iat": now + 300}}, None, False, ""),
         ({"overrides": {"exp": -(10**400)}}, None, False, "expired"),
         ({}, None, True, ""),
         *[
@@ -1668,10 +1664,14 @@ _NOW = int(time.time())
     ],
 )
 async def test_oidc_id_token_refused_claims(
-    kwargs: dict, provider: OIDCProvider | None, use_foreign_key: bool, msg_substr: str
+    kwargs: object,
+    provider: OIDCProvider | None,
+    use_foreign_key: bool,
+    msg_substr: str,
 ) -> None:
     """Forged keys, bad iss/aud/azp/nonce, expired/future/missing/NaN/inf/bool/negative-overflow dates fail."""
-    token, key_set = _signed_id_token(**kwargs)
+    resolved_kwargs = kwargs(int(time.time())) if callable(kwargs) else kwargs
+    token, key_set = _signed_id_token(**resolved_kwargs)
     verify_keys = _rsa_keypair("foreign")[1] if use_foreign_key else key_set
     with pytest.raises(AuthError) as exc:
         await _verify(token, verify_keys, provider=provider)
