@@ -55,7 +55,10 @@ describe('Header', () => {
 
   it('renders the User Guide link', () => {
     renderHeader()
-    expect(screen.getByText('Guide')).toBeDefined()
+    const link = screen.getByRole('link', { name: 'Guide' })
+    expect(link).toHaveAttribute('href', '/guide/')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
   })
 
   it('renders the user badge', () => {
