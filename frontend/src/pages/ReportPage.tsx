@@ -3,7 +3,7 @@ import { useParams, useNavigate, useLocation, Link } from 'react-router-dom'
 import { useSSE } from '@/lib/useSSE'
 import { api } from '@/lib/api'
 import { useClipboard } from '@/lib/useClipboard'
-import { parseApiTimestamp, isAnalysisTimeout, formatDuration, formatTimestamp, ciSourceLabel, resolveBuildUrl, resolveBuildDisplayId } from '@/lib/utils'
+import { parseApiTimestamp, isAnalysisTimeout, formatDuration, formatTimestamp, ciSourceLabel, resolveBuildUrl, resolveBuildDisplayId, resolveJobDisplayName } from '@/lib/utils'
 import { buildRepoUrls, type RepoUrl } from '@/lib/autoLink'
 import { groupFailures } from '@/lib/grouping'
 import { useExpandCollapseAll } from '@/lib/useExpandCollapseAll'
@@ -494,8 +494,17 @@ function ReportContent() {
       <div className="-mx-4 px-4 py-3 border-b border-border-muted sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="font-display text-lg font-bold text-text-primary truncate">
-            {result.job_name || result.job_id}
+            {resolveJobDisplayName(result)}
           </h1>
+          {result.display_name && result.job_name && result.display_name !== result.job_name && (
+            <span
+              className="font-mono text-xs text-text-tertiary"
+              title="Stable job name"
+              data-testid="stable-job-name"
+            >
+              {result.job_name}
+            </span>
+          )}
           {buildDisplayId && (
             buildUrl ? (
               <a href={buildUrl} target="_blank" rel="noopener noreferrer" className="font-mono text-sm text-text-link hover:underline">

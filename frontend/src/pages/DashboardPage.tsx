@@ -32,7 +32,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { Skeleton } from '@/components/ui/skeleton'
-import { parseApiTimestamp, isAnalysisTimeout, formatDuration, formatTimestamp, resolveBuildDisplayId } from '@/lib/utils'
+import { parseApiTimestamp, isAnalysisTimeout, formatDuration, formatTimestamp, resolveBuildDisplayId, resolveJobDisplayName } from '@/lib/utils'
 import { StatusChip } from '@/components/shared/StatusChip'
 import { Pagination } from '@/components/shared/Pagination'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -133,7 +133,7 @@ function relativeTime(iso: string): string {
 }
 
 function getJobDisplayName(job: DashboardJob | null | undefined): string {
-  return job?.job_name || job?.job_id || ''
+  return resolveJobDisplayName(job)
 }
 
 /** Caps the filtered endpoint enforces on submitted_by (src/rootcoz/main.py). */
@@ -546,7 +546,7 @@ export function DashboardPage() {
     copy.sort((a, b) => {
       let cmp = 0
       switch (sortKey) {
-        case 'job_name': cmp = (a.job_name ?? '').localeCompare(b.job_name ?? ''); break
+        case 'job_name': cmp = getJobDisplayName(a).localeCompare(getJobDisplayName(b)); break
         case 'status': {
           const sa = isAnalysisTimeout(a.status, a.error, a.summary) ? 'timeout' : a.status
           const sb = isAnalysisTimeout(b.status, b.error, b.summary) ? 'timeout' : b.status
@@ -646,7 +646,7 @@ export function DashboardPage() {
   }
 
   const bulkDeleteDescription = useMemo(() => {
-    const names = jobs.filter((j) => selectedIds.has(j.job_id)).map((j) => j.job_name || j.job_id)
+    const names = jobs.filter((j) => selectedIds.has(j.job_id)).map((j) => getJobDisplayName(j))
     return `Permanently delete ${names.join(', ')}? This cannot be undone.`
   }, [jobs, selectedIds])
 
@@ -969,6 +969,11 @@ export function DashboardPage() {
                           <span className="ml-2 font-mono text-xs text-text-tertiary">#{buildDisplayId}</span>
                         )}
                       </div>
+                      {job.display_name && job.job_name && job.display_name !== job.job_name && (
+                        <div className="font-mono text-[11px] text-text-tertiary truncate" title={`Job: ${job.job_name}`}>
+                          {job.job_name}
+                        </div>
+                      )}
                       <MetadataBadges metadata={job.metadata} />
                       <JobTagBadges tags={job.tags} className="flex flex-wrap gap-1 mt-1" />
                       {failureHint && (

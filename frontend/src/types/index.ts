@@ -235,6 +235,7 @@ export interface TrackerSearch {
 export interface AnalysisResult {
   job_id: string
   job_name: string
+  display_name?: string
   build_number: number | string
   build_id?: string
   build_url?: string | null
@@ -293,6 +294,7 @@ export interface DashboardJob {
   reviewed_count: number
   comment_count: number
   job_name?: string
+  display_name?: string
   build_number?: number
   build_id?: string
   failure_count?: number

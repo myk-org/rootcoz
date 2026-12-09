@@ -6,10 +6,11 @@ import { ChatUI } from '@/components/shared/ChatUI'
 import { ArrowLeft, Loader2 } from 'lucide-react'
 import { normalizeProvider } from '@/lib/providerCatalog'
 
-import { resolveBuildDisplayId } from '@/lib/utils'
+import { resolveBuildDisplayId, resolveJobDisplayName } from '@/lib/utils'
 
 interface JobInfo {
   job_name: string
+  display_name?: string
   build_number?: number | string
   build_id?: string
   summary: string
@@ -76,7 +77,7 @@ export function ChatPage() {
       </Button>
       <div>
         <h1 className="text-sm font-display font-medium text-text-primary">
-          Chat: {jobInfo?.job_name || jobId}
+          Chat: {resolveJobDisplayName(jobInfo, jobId)}
           {buildDisplayId ? ` #${buildDisplayId}` : ''}
         </h1>
         <p className="text-xs text-text-tertiary truncate max-w-lg">{jobInfo?.summary}</p>

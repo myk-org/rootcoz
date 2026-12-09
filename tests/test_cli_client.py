@@ -4755,3 +4755,64 @@ class TestRootCozClientTagFacets:
         assert json.loads(sent["settings"]["tag_facets"]) == facets
         assert calls[1][0] == "DELETE"
         assert calls[1][1] == "/api/admin/settings/tag_facets"
+
+    def test_file_and_raw_forward_build_number_and_build_url(self):
+        captured: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(
+                {"path": request.url.path, "body": json.loads(request.content)}
+            )
+            return httpx.Response(202, json={"job_id": "j-1", "status": "queued"})
+
+        client = _make_client(handler)
+        client.submit_file(
+            "<testsuite/>",
+            name="suite-8.3.3-ga",
+            job_name="suite",
+            build_number=310,
+            build_url="https://ci.example.com/job/suite/310/",
+            tags=["REPOSITORY=ga"],
+            team="platform",
+            tier="tier1",
+            version="8.3.3",
+        )
+        client.analyze(
+            job_name="raw-suite",
+            build_number=42,
+            name="raw-suite-8.3.3",
+            build_url="https://ci.example.com/job/raw-suite/42/",
+            type="raw",
+            failures=[{"test_name": "t1", "error_message": "boom"}],
+        )
+
+        assert captured[0]["path"] == "/submit"
+        assert captured[0]["body"]["type"] == "file"
+        assert captured[0]["body"]["name"] == "suite-8.3.3-ga"
+        assert captured[0]["body"]["job_name"] == "suite"
+        assert captured[0]["body"]["build_number"] == 310
+        assert (
+            captured[0]["body"]["build_url"] == "https://ci.example.com/job/suite/310/"
+        )
+        assert captured[0]["body"]["tags"] == ["REPOSITORY=ga"]
+
+        assert captured[1]["path"] == "/analyze"
+        assert captured[1]["body"]["type"] == "raw"
+        assert captured[1]["body"]["name"] == "raw-suite-8.3.3"
+        assert captured[1]["body"]["job_name"] == "raw-suite"
+        assert captured[1]["body"]["build_number"] == 42
+        assert (
+            captured[1]["body"]["build_url"]
+            == "https://ci.example.com/job/raw-suite/42/"
+        )
+
+        with pytest.raises(ValueError, match="build_number must be positive"):
+            client.analyze_file("<testsuite/>", build_number=0)
+        with pytest.raises(ValueError, match="build_number must be positive"):
+            client.analyze_file("<testsuite/>", build_number=True)
+        with pytest.raises(ValueError, match="build_number must be positive"):
+            client.analyze(
+                type="raw",
+                build_number=-5,
+                failures=[{"test_name": "t1", "error_message": "boom"}],
+            )

@@ -6,6 +6,7 @@ import {
   parseApiTimestamp,
   resolveBuildDisplayId,
   resolveBuildUrl,
+  resolveJobDisplayName,
   sanitizeHttpHref,
 } from '../utils'
 
@@ -106,6 +107,23 @@ describe('resolveBuildDisplayId', () => {
   it('returns null for missing build info', () => {
     expect(resolveBuildDisplayId({})).toBeNull()
     expect(resolveBuildDisplayId({ build_number: 0 })).toBeNull()
+  })
+})
+
+describe('resolveJobDisplayName', () => {
+  it('prefers display_name over job_name and job_id', () => {
+    expect(resolveJobDisplayName({
+      display_name: 'suite-8.3.3-ga-direct',
+      job_name: 'suite',
+      job_id: 'job-1',
+    })).toBe('suite-8.3.3-ga-direct')
+  })
+
+  it('falls back to job_name, then job_id, then explicit fallback', () => {
+    expect(resolveJobDisplayName({ job_name: 'suite', job_id: 'job-1' })).toBe('suite')
+    expect(resolveJobDisplayName({ job_id: 'job-1' })).toBe('job-1')
+    expect(resolveJobDisplayName({}, 'fallback')).toBe('fallback')
+    expect(resolveJobDisplayName(null, 'fallback')).toBe('fallback')
   })
 })
 

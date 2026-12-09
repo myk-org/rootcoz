@@ -322,6 +322,13 @@ def strip_url_userinfo_in_text(text: str) -> str:
     return _URL_IN_TEXT.sub(lambda match: strip_url_userinfo(match.group(0)), text)
 
 
+def strip_url_credentials_in_text(text: str) -> str:
+    """Strip userinfo, query, and fragment from every http(s)/git URL in text."""
+    if not text:
+        return text
+    return _URL_IN_TEXT.sub(lambda match: strip_url_credentials(match.group(0)), text)
+
+
 def mask_url_userinfo_in_text(text: str) -> str:
     """Replace userinfo in http(s)/git URLs in free text with ``***`` (display only)."""
     if not text:

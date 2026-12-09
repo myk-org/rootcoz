@@ -27,6 +27,7 @@ from rootcoz.models import (
     FailureAnalysis,
 )
 from rootcoz.temp_paths import cleanup_off_loop, delete_tree
+from rootcoz.url_utils import sanitize_http_href
 
 INGEST_COMPLETE_SUMMARY = (
     "CI results have been collected and stored. AI analysis has not run. "
@@ -311,39 +312,96 @@ class CISource(ABC):
         return value.strip() if isinstance(value, str) and value.strip() else None
 
     @staticmethod
+    def _normalize_build_number(value: Any) -> int | None:
+        """Return a positive integer build number, or ``None``."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value if value > 0 else None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.isdigit():
+                parsed = int(stripped)
+                return parsed if parsed > 0 else None
+        return None
+
+    @staticmethod
+    def _normalize_build_url(value: Any) -> str:
+        """Return a sanitized http(s) build URL without userinfo, or ``""``."""
+        return sanitize_http_href(value) if isinstance(value, str) else ""
+
+    @staticmethod
     def _extract_job_name(body: Any) -> str | None:
         """Return a stripped explicit ``job_name`` from ``body``, or ``None``."""
         return CISource._normalize_job_name(getattr(body, "job_name", None))
 
     @staticmethod
-    def _persist_optional_job_name(
+    def _extract_build_number(body: Any) -> int | None:
+        """Return a positive ``build_number`` from ``body``, or ``None``."""
+        return CISource._normalize_build_number(getattr(body, "build_number", None))
+
+    @staticmethod
+    def _extract_build_url(body: Any) -> str:
+        """Return a sanitized ``build_url`` from ``body``, or ``""``."""
+        return CISource._normalize_build_url(getattr(body, "build_url", None))
+
+    @staticmethod
+    def _build_optional_identity(
+        job_name: str | None, build_number: int | None
+    ) -> dict[str, Any]:
+        """Build an identity dict carrying optional ``job_name`` and ``build_number``."""
+        identity: dict[str, Any] = {}
+        if job_name:
+            identity["job_name"] = job_name
+        if build_number is not None:
+            identity["build_number"] = build_number
+        return identity
+
+    @staticmethod
+    def _persist_optional_build_identity(
         body: Any, base_params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Persist an optional explicit ``job_name`` onto ``base_params``."""
+        """Persist optional ``job_name``, ``build_number``, and ``build_url``."""
         job_name = CISource._extract_job_name(body)
         if job_name:
             base_params["job_name"] = job_name
+        build_number = CISource._extract_build_number(body)
+        if build_number is not None:
+            base_params["build_number"] = build_number
+        build_url = CISource._extract_build_url(body)
+        if build_url:
+            base_params["build_url"] = build_url
         return base_params
 
     @staticmethod
-    def _restore_optional_job_name(
+    def _restore_optional_build_identity(
         decrypted_params: dict[str, Any], fields: dict[str, Any]
     ) -> dict[str, Any]:
-        """Restore an optional stored ``job_name`` into re-analyze ``fields``."""
-        job_name = decrypted_params.get("job_name")
-        if isinstance(job_name, str) and job_name.strip():
+        """Restore optional ``job_name``, ``build_number``, and ``build_url``."""
+        job_name = CISource._normalize_job_name(decrypted_params.get("job_name"))
+        if job_name:
             fields["job_name"] = job_name
+        build_number = CISource._normalize_build_number(
+            decrypted_params.get("build_number")
+        )
+        if build_number is not None:
+            fields["build_number"] = build_number
+        build_url = CISource._normalize_build_url(decrypted_params.get("build_url"))
+        if build_url:
+            fields["build_url"] = build_url
         return fields
 
     @classmethod
     def pre_persist_identity_from_request(cls, body: Any) -> dict[str, Any]:
         """Identity fields to stamp on the initial result before ``fetch``.
 
-        Stamps an explicit ``job_name`` when present on the request; otherwise
-        returns an empty dict (display name only until fetch).
+        Stamps an explicit ``job_name`` and positive ``build_number`` when
+        present on the request; otherwise returns an empty dict (display name
+        only until fetch).
         """
-        job_name = cls._extract_job_name(body)
-        return {"job_name": job_name} if job_name else {}
+        return cls._build_optional_identity(
+            cls._extract_job_name(body), cls._extract_build_number(body)
+        )
 
     @classmethod
     def from_analyze_request(cls, body: Any, merged: Any) -> CISource:

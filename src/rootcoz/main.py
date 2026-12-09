@@ -2179,7 +2179,7 @@ def _reconstruct_from_params(
         "type": analysis_type,
         "job_name": result_data.get("job_name") or params.get("job_name"),
         "build_number": result_data.get("build_number") or params.get("build_number"),
-        "name": params.get("name") or None,
+        "name": params.get("original_name") or params.get("name") or None,
         "ai_provider": params.get("ai_provider", ""),
         "ai_model": params.get("ai_model", ""),
         "wait_for_completion": params.get("wait_for_completion", True),
@@ -2233,6 +2233,14 @@ def _reconstruct_from_params(
     ):
         if type_field in params:
             unified_fields[type_field] = params[type_field]
+    if analysis_type in ("file", "raw"):
+        stored_build_url = (
+            params.get("build_url")
+            or result_data.get("build_url")
+            or result_data.get("jenkins_url")
+        )
+        if stored_build_url:
+            unified_fields["build_url"] = stored_build_url
 
     # Rule 2 of #562: a stored malformed URL must degrade, never raise here.
     body = UnifiedAnalyzeRequest.model_validate(
@@ -2410,6 +2418,8 @@ async def _preserve_request_params(job_id: str, result_data: dict[str, Any]) -> 
             "job_name",
             "build_number",
             "build_id",
+            "build_url",
+            "jenkins_url",
             "analyzed_by",
             "analyzed_at",
         ):
@@ -5029,6 +5039,7 @@ async def _auto_review_matching_failures(
                         auto_push_names, settings
                     ),
                     analysis_timestamp=analysis_timestamp,
+                    build_url=str((stored or {}).get("build_url") or ""),
                 )
                 for plugin_name in auto_push_names:
                     logger.info(
@@ -5578,6 +5589,7 @@ async def _preflight_sidecar_check(
     fail_data = fail_result.model_dump(mode="json")
     fail_data["error"] = fail_result.summary
     fail_data["job_name"] = job_name or display_name
+    fail_data["display_name"] = display_name
     if build_number is not None:
         fail_data["build_number"] = build_number
     if jenkins_url:
@@ -5981,6 +5993,7 @@ async def _finish_ci_ingest(
     )
     result_data = analysis_result.model_dump(mode="json")
     result_data["job_name"] = display_name
+    result_data["display_name"] = display_name
     _stamp_result_metadata(result_data, source_result)
     child_job_analyses: list[Any] = []
     child_test_scopes: list[tuple[str, int, list[dict[str, Any]]]] = []
@@ -6190,8 +6203,10 @@ async def _enqueue_ci_source_analysis(
                 resolved_enqueue_user_id
             )
     initial_status = source_cls.initial_status(body, persist_merged)
-    # Prefer a known build URL at enqueue time (e.g. Jenkins waiting jobs).
+    # Prefer a known build URL at enqueue time (e.g. Jenkins waiting jobs, file/raw build_url).
     initial_build_url = source_cls.pre_enqueue_build_url(body, persist_merged)
+    if initial_build_url:
+        stamp_build_url(initial_result, initial_build_url)
     if prior:
         merged_result = dict(prior)
         for key, value in initial_result.items():
@@ -6549,6 +6564,7 @@ async def _analyze_failures_or_exit(
             fail_data = fail_result.model_dump(mode="json")
             fail_data["error"] = fail_result.summary
             fail_data["job_name"] = display_name
+            fail_data["display_name"] = display_name
             _stamp_result_metadata(fail_data, source_result)
             await _preserve_request_params(job_id, fail_data)
             await _attach_token_usage(job_id, fail_data)
@@ -6579,6 +6595,7 @@ async def _analyze_failures_or_exit(
             result_data = analysis_result.model_dump(mode="json")
             result_data["error"] = analysis_result.summary
             result_data["job_name"] = display_name
+            result_data["display_name"] = display_name
             _stamp_result_metadata(result_data, source_result)
             await _preserve_request_params(job_id, result_data)
             await update_status(job_id, "failed", result_data)
@@ -6595,6 +6612,7 @@ async def _analyze_failures_or_exit(
         )
         result_data = analysis_result.model_dump(mode="json")
         result_data["job_name"] = display_name
+        result_data["display_name"] = display_name
         _stamp_result_metadata(result_data, source_result)
         await _preserve_request_params(job_id, result_data)
         # Persist test outcomes and cache counts so /full and the dashboard
@@ -6720,6 +6738,7 @@ async def _analyze_failures_or_exit(
         fail_data = fail_result.model_dump(mode="json")
         fail_data["error"] = fail_result.summary
         fail_data["job_name"] = display_name
+        fail_data["display_name"] = display_name
         if child_job_analyses:
             fail_data["child_job_analyses"] = [
                 c.model_dump(mode="json") for c in child_job_analyses
@@ -7087,7 +7106,10 @@ async def _process_ci_source_analysis(
             ai_provider,
             ai_model,
             display_name,
-            job_name=body.job_name or "",
+            job_name=metadata_job_name,
+            build_number=_preflight_build_number,
+            jenkins_url=source_result.build_url or "",
+            source_warnings=source_result.warnings or None,
         ):
             return
 
@@ -7179,6 +7201,7 @@ async def _process_ci_source_analysis(
                     result_data = fail_result.model_dump(mode="json")
                     result_data["error"] = summary
                     result_data["job_name"] = display_name
+                    result_data["display_name"] = display_name
                     result_data["child_job_analyses"] = [
                         c.model_dump(mode="json") for c in child_job_analyses
                     ]
@@ -7251,6 +7274,7 @@ async def _process_ci_source_analysis(
                 )
                 result_data = analysis_result.model_dump(mode="json")
                 result_data["job_name"] = display_name
+                result_data["display_name"] = display_name
                 result_data["child_job_analyses"] = [
                     c.model_dump(mode="json") for c in child_job_analyses
                 ]
@@ -7453,6 +7477,7 @@ async def _process_ci_source_analysis(
                 result_data["failed_analysis_groups"],
             )
         result_data["job_name"] = display_name
+        result_data["display_name"] = display_name
         if child_job_analyses:
             result_data["child_job_analyses"] = [
                 c.model_dump(mode="json") for c in child_job_analyses
@@ -7560,6 +7585,7 @@ async def _process_ci_source_analysis(
         _stamp_result_metadata(fail_data, source_result)
         await _preserve_request_params(job_id, fail_data)
         fail_data.setdefault("job_name", display_name)
+        fail_data.setdefault("display_name", display_name)
 
         # Attach token usage even on failure
         await _attach_token_usage(job_id, fail_data)
@@ -14494,6 +14520,7 @@ async def push_to_exporter(
                     [plugin_name], settings
                 ),
                 analysis_timestamp=_stored_analysis_timestamp(stored),
+                build_url=str(stored.get("build_url") or ""),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -14646,6 +14673,33 @@ def _stored_analysis_timestamp(stored: dict[str, Any]) -> int | None:
     return None
 
 
+def _extract_user_export_tags(result_data: dict[str, Any]) -> list[str]:
+    """Return user-provided tags from *result_data*, excluding system/submitter tags."""
+    raw_tags = result_data.get("tags")
+    if not isinstance(raw_tags, list):
+        return []
+    submitted_by = (
+        str((result_data.get("request_params") or {}).get("submitted_by") or "")
+        .strip()
+        .lower()
+    )
+    excluded = set(_SYSTEM_TAGS)
+    if submitted_by:
+        excluded.add(submitted_by)
+    user_tags: list[str] = []
+    seen: set[str] = set()
+    for tag in raw_tags:
+        if not isinstance(tag, str):
+            continue
+        stripped = tag.strip()
+        lowered = stripped.lower()
+        if not stripped or lowered in excluded or lowered in seen:
+            continue
+        seen.add(lowered)
+        user_tags.append(stripped)
+    return user_tags
+
+
 async def _build_export_context(
     *,
     job_id: str,
@@ -14657,6 +14711,7 @@ async def _build_export_context(
     fetch_history: bool = True,
     fetch_tracked_in_links: bool = True,
     analysis_timestamp: int | None = None,
+    build_url: str = "",
 ) -> ExportContext:
     """Build an ExportContext from stored result data.
 
@@ -14691,9 +14746,10 @@ async def _build_export_context(
     """
     base_url = sanitize_http_href(_extract_base_url()).rstrip("/")
     report_url = f"{base_url}/results/{job_id}" if base_url else ""
-    # The top-level job name, read before scoping replaces result_data with
-    # the child subtree: it is the fallback key for the job metadata.
+    # The top-level job name and user tags, read before scoping replaces
+    # result_data with the child subtree.
     parent_job_name = result_data.get("job_name", "")
+    user_tags = _extract_user_export_tags(result_data)
 
     # Scope to child job when requested. The same resolver serves the push
     # gate, so a push can never be reviewed against a different subtree
@@ -14806,7 +14862,12 @@ async def _build_export_context(
         job_name=result_data.get("job_name", ""),
         build_number=str(resolve_display_build_id(result_data)),
         jenkins_url=sanitize_http_href(
-            str(result_data.get("build_url") or result_data.get("jenkins_url") or "")
+            str(
+                result_data.get("build_url")
+                or result_data.get("jenkins_url")
+                or build_url
+                or ""
+            )
         ),
         failures=failures_data,
         report_url=report_url,
@@ -14818,6 +14879,7 @@ async def _build_export_context(
         reviewed_by=reviewed_by,
         analysis_timestamp=analysis_timestamp,
         job_metadata=job_metadata,
+        tags=user_tags,
     )
 
 

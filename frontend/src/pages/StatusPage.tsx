@@ -3,7 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { useSSE } from '@/lib/useSSE'
 import { api, ApiError } from '@/lib/api'
 import { isSafeHref } from '@/lib/autoLink'
-import { formatTimestamp, isAnalysisTimeout, INVALID_DATE_FALLBACK, ciSourceLabel, resolveBuildUrl, resolveBuildDisplayId, sanitizeHttpHref } from '@/lib/utils'
+import { formatTimestamp, isAnalysisTimeout, INVALID_DATE_FALLBACK, ciSourceLabel, resolveBuildUrl, resolveBuildDisplayId, resolveJobDisplayName, sanitizeHttpHref } from '@/lib/utils'
 import type { ResultResponse } from '@/types'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -336,7 +336,7 @@ export function StatusPage() {
           <div className="mx-auto max-w-[1400px] px-4 py-3 sm:px-6 lg:px-8">
             <div className="flex flex-wrap items-center gap-3">
               <h1 className="font-display text-lg font-bold text-text-primary truncate">
-                {data.result.job_name || jobId}
+                {resolveJobDisplayName(data.result, jobId ?? '')}
               </h1>
               {buildDisplayId && (
                 buildUrl ? (
@@ -499,6 +499,9 @@ export function StatusPage() {
             {/* Metadata rows */}
             <div className="w-full space-y-2 rounded-md border border-border-muted bg-surface-elevated/50 p-4 text-sm">
               <Row label="JOB ID" value={jobId ?? '—'} mono />
+              {data?.result?.display_name && data.result.display_name !== data.result.job_name && (
+                <Row label="NAME" value={data.result.display_name} mono />
+              )}
               {data?.result?.job_name && (
                 <Row label="JOB" value={data.result.job_name} mono />
               )}

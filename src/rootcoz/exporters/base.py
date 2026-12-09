@@ -62,6 +62,8 @@ class ExportContext:
         job_metadata: Declared ``team``/``tier``/``version`` (plus labels) of
             the pushed job; empty when the job has no metadata row. Exporters
             never touch storage, so this is resolved by the push pipeline.
+        tags: User-provided job tags (excluding system and submitter tags)
+            forwarded to exporters that support custom event tags.
     """
 
     job_id: str
@@ -78,6 +80,12 @@ class ExportContext:
     reviewed_by: dict[str, str] = field(default_factory=dict)
     analysis_timestamp: int | None = None
     job_metadata: dict[str, Any] = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
+
+    @property
+    def build_url(self) -> str:
+        """CI-agnostic alias for the sanitized build URL (``jenkins_url``)."""
+        return self.jenkins_url
 
     def __post_init__(self) -> None:
         """Strip embedded URL credentials from every exported URL field."""
