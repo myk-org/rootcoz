@@ -246,6 +246,7 @@ describe('DatadogButton', () => {
     expect(screen.queryByText('Events pushed, but the metric scoreboard failed.')).toBeNull()
     // Both failures are visible: the event error and the scoreboard error
     expect(screen.getByText('Pushed 1 of 2 Datadog event(s)')).toBeDefined()
+    expect(screen.getByText('event 1 failed')).toBeDefined()
     expect(screen.getByTestId('datadog-push-series-error').textContent).toContain('Failed to push 4 Datadog metric series')
   })
 
