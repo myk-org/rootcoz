@@ -5,7 +5,7 @@ afterEach(() => {
   localStorage.clear()
 })
 
-const KEY = (username: string) => `rootcoz_last_ai_pair:${username}`
+const KEY = (username: string) => `rootcoz_last_chat_ai_pair:${username}`
 
 describe('lastAiPair store', () => {
   it('round-trips a pair per username and keeps two users apart', () => {
@@ -55,6 +55,11 @@ describe('lastAiPair store', () => {
     localStorage.setItem(KEY('alice'), JSON.stringify(['claude', 'sonnet']))
     expect(readLastAiPair('alice')).toBeNull()
     localStorage.setItem(KEY('alice'), JSON.stringify({ provider: 'claude' }))
+    expect(readLastAiPair('alice')).toBeNull()
+  })
+
+  it('ignores legacy non-chat rootcoz_last_ai_pair entries', () => {
+    localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'claude', model: 'sonnet' }))
     expect(readLastAiPair('alice')).toBeNull()
   })
 

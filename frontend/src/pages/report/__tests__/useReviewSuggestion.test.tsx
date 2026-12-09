@@ -4,6 +4,7 @@ import { useEffect } from 'react'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
 import { useAiSelection } from '@/lib/providerCatalog'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { useReviewSuggestion } from '../useReviewSuggestion'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
@@ -369,12 +370,12 @@ describe('useReviewSuggestion – out-of-order intent responses', () => {
 })
 
 /* ------------------------------------------------------------------ */
-/*  AI pair selection (remembered per user, shared by every surface)   */
+/*  AI pair selection (scoped locally per comment surface)             */
 /* ------------------------------------------------------------------ */
 
 function AiHarness() {
-  const { aiProvider, aiModel, setAiPair } = useAiSelection('openai', 'gpt-4o')
-  const { maybeSuggest } = useReviewSuggestion({ jobId: 'job-1', testName: 'test-a' })
+  const { aiProvider, aiModel, setAiPair } = useAiSelection()
+  const { maybeSuggest } = useReviewSuggestion({ jobId: 'job-1', testName: 'test-a', aiProvider, aiModel })
   return (
     <>
       <span>{aiProvider}/{aiModel}</span>
@@ -385,14 +386,21 @@ function AiHarness() {
   )
 }
 
-describe('remembered AI selection', () => {
+describe('scoped comment-intent AI selection', () => {
   beforeEach(() => {
     mockPost.mockResolvedValue({ suggests_reviewed: false, reason: '' })
   })
 
-  it('sends the selected pair to analyze-comment-intent', async () => {
+  it.each([
+    ['selected complete pair', 'pick', { ai_provider: 'claude', ai_model: 'sonnet' }],
+    ['provider without a model', 'pick-provider-only', {}],
+  ])('handles %s on analyze-comment-intent without persisting to localStorage', async (_label, buttonId, expectedOverride) => {
+    writeLastAiPair('alice', { provider: 'openai', model: 'gpt-4o' })
     render(<ReportProvider><AiHarness /></ReportProvider>)
-    fireEvent.click(screen.getByTestId('pick'))
+    // Starts on server default, ignoring remembered chat pair.
+    expect(screen.getByText('/')).toBeDefined()
+
+    fireEvent.click(screen.getByTestId(buttonId))
     await act(async () => {
       fireEvent.click(screen.getByTestId('suggest'))
     })
@@ -400,27 +408,17 @@ describe('remembered AI selection', () => {
       expect(mockPost).toHaveBeenCalledWith('/api/analyze-comment-intent', {
         comment: 'fixed in PR #1',
         job_id: 'job-1',
-        ai_provider: 'claude',
-        ai_model: 'sonnet',
+        ...expectedOverride,
       })
+    })
+    // Never overwrites the user's chat-remembered pair.
+    expect(readLastAiPair('alice')?.pair).toEqual({
+      provider: 'openai',
+      model: 'gpt-4o',
     })
   })
 
-  it('omits the pair when a provider is chosen without a model', async () => {
-    render(<ReportProvider><AiHarness /></ReportProvider>)
-    fireEvent.click(screen.getByTestId('pick-provider-only'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('suggest'))
-    })
-    await waitFor(() => {
-      expect(mockPost).toHaveBeenCalledWith('/api/analyze-comment-intent', {
-        comment: 'fixed in PR #1',
-        job_id: 'job-1',
-      })
-    })
-  })
-
-  it('keeps the last choice on later surfaces instead of reverting to their default', async () => {
+  it('keeps an override scoped to its own surface instead of bleeding into siblings', async () => {
     render(
       <ReportProvider>
         <AiHarness />
@@ -429,9 +427,8 @@ describe('remembered AI selection', () => {
     )
     fireEvent.click(screen.getAllByTestId('pick')[0])
     await waitFor(() => {
-      expect(screen.getAllByText('claude/sonnet')).toHaveLength(2)
+      expect(screen.getAllByText('claude/sonnet')).toHaveLength(1)
     })
-    // Both surfaces read the same remembered pair; neither falls back to its default.
-    expect(screen.queryByText('openai/gpt-4o')).toBeNull()
+    expect(screen.getAllByText('/')).toHaveLength(1)
   })
 })

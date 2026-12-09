@@ -801,24 +801,29 @@ export function useProviderModels(provider: string) {
 // 5. Remembered user AI pair selection
 // ============================================================================
 
+const NOOP = () => {}
+
 /**
- * The last AI pair this user picked, shared by every AI-assisted surface (issue
- * creation, comment intent, feedback, chat) and remembered across page loads.
- * Three states: nothing remembered falls back to the surface defaults, an explicitly
- * cleared pair means the server default ('' — fallbacks ignored), and a remembered
- * pair is used as-is. A half pair (provider picked, model not yet, or a model still
- * being typed) is a draft local to this mount and is never persisted.
+ * AI provider/model selection hook with catalog + grant availability checking.
  *
- * `respectCleared: false` treats a cleared pair as "use my fallbacks" instead, for
- * surfaces whose fallbacks are a pair to run (chat's server config, the new-analysis
- * form's server default).
+ * By default (`remember: false`), overrides stay local to the current mount so a
+ * choice in New Analysis, Feedback, Issue Creation, or Comment Intent never carries
+ * over to other surfaces. Pass `remember: true` (chat only) to persist committed
+ * selections per user in `lastAiPair`.
+ *
+ * When `remember` is enabled, three states exist: nothing remembered falls back to
+ * the surface defaults, an explicitly cleared pair means the server default ('' —
+ * fallbacks ignored unless `respectCleared: false`), and a remembered pair is used
+ * as-is. A half pair (provider picked, model not yet, or a model still being typed)
+ * is a draft local to this mount and is never persisted.
+ *
  * A fallback is judged by the same catalog rule as a remembered pair: one the server
  * cannot serve is no selection at all (#591), and the stored default is never written.
  */
 export function useAiSelection(
   fallbackProvider = '',
   fallbackModel = '',
-  { respectCleared = true }: { respectCleared?: boolean } = {},
+  { remember = false, respectCleared = true }: { remember?: boolean; respectCleared?: boolean } = {},
 ) {
   const {
     username, canUseServerProviders, canUseFreeProviders, authenticated, loading: authLoading,
@@ -826,24 +831,56 @@ export function useAiSelection(
   const { providers, providerKeys, providerStatus, settled: catalogSettled } = useProviderCatalog()
   // An empty or failed /api/ai-models says nothing about any pair.
   const catalogLoaded = providerKeys.length > 0
-  // Re-reads on every write for this user, so all mounted surfaces stay in sync.
+  // Only remembered surfaces (chat) subscribe to per-user storage; every other
+  // surface stays isolated to its own mount so overrides never bleed across.
   const entry = useSyncExternalStore(
-    useCallback((onChange) => subscribeLastAiPair(username, onChange), [username]),
-    useCallback(() => readLastAiPair(username), [username]),
+    useCallback((onChange) => (remember ? subscribeLastAiPair(username, onChange) : NOOP), [remember, username]),
+    useCallback(() => (remember ? readLastAiPair(username) : null), [remember, username]),
   )
-  // The in-progress pick, tagged with the entry it was derived from: any write for
-  // this user (from here or another surface) and any username change drops it, so a
-  // stale draft can never shadow the remembered pair.
+  // Remembered mode keeps in-progress picks in `draft` keyed to `entry` so any
+  // external write or user change drops it. Local mode keeps overrides in
+  // `localPick` tagged with `username` so an in-tab account switch clears them.
   const [draft, setDraft] = useState<{ entry: AiPairEntry | null; pair: AiPair } | null>(null)
-  const remembered = entry?.pair ?? null
+  const [localPick, setLocalPick] = useState<{ owner: string; pair: AiPair; verifiedUsable: boolean } | null>(null)
+  // The one availability rule, shared by a remembered pair, a committed local pick,
+  // and a surface fallback: a pair the loaded catalog cannot serve is not a selection (#591).
+  const usable = useCallback((provider: string, model: string) => (
+    catalogLoaded && isAnalysisAiAvailable(providers, providerStatus, provider, model, false, canUseServerProviders, canUseFreeProviders)
+  ), [catalogLoaded, providers, providerStatus, canUseServerProviders, canUseFreeProviders])
+
+  const remembered = remember ? (entry?.pair ?? null) : null
   const clearedIgnored = !respectCleared && remembered?.provider === '' && remembered.model === ''
-  const sel = draft && draft.entry === entry ? draft.pair : (clearedIgnored ? null : remembered)
+  // Retirement / grant-revocation guard for open forms: only a committed local pick
+  // that was usable when picked is cleared if the catalog or grants later revoke it.
+  // Mistyped or never-available IDs (and mid-typing drafts) stay selected so forms
+  // flag them invalid instead of silently running the default model.
+  const localPickUnavailable = Boolean(
+    !remember &&
+    localPick?.verifiedUsable &&
+    localPick.owner === username &&
+    localPick.pair.provider &&
+    localPick.pair.model &&
+    catalogLoaded &&
+    authenticated &&
+    !authLoading &&
+    !usable(localPick.pair.provider, localPick.pair.model),
+  )
+  const localPair =
+    localPick && localPick.owner === username && !localPickUnavailable ? localPick.pair : null
+  const sel = remember
+    ? (draft && draft.entry === entry ? draft.pair : (clearedIgnored ? null : remembered))
+    : localPair
   // Writes go to the user this selection was read for, never to whatever username
   // is current — an in-tab logout→login must not copy a pair into the next account.
   const owner = entry?.owner ?? username
 
   const setAiPair = useCallback((provider: string, model: string, { commit = true } = {}) => {
     const pair = { provider: normalizeProvider(provider), model }
+    if (!remember) {
+      const verifiedUsable = commit && Boolean(pair.provider && pair.model) && usable(pair.provider, pair.model)
+      setLocalPick({ owner: username, pair, verifiedUsable })
+      return
+    }
     if (provider && model) {
       // Keystrokes in the model combobox arrive per character; only a pick, blur or
       // Enter may store them, or a half-typed model id becomes the remembered pair.
@@ -859,19 +896,19 @@ export function useAiSelection(
       writeLastAiPair(owner, pair)
       setDraft(null)
     } else setDraft({ entry, pair })
-  }, [entry, owner])
+  }, [remember, username, entry, owner, usable])
 
-  // The one availability rule, shared by a remembered pair and a surface fallback:
-  // a pair the loaded catalog cannot serve is not a selection (#591).
-  const usable = useCallback((provider: string, model: string) => (
-    catalogLoaded && isAnalysisAiAvailable(providers, providerStatus, provider, model, false, canUseServerProviders, canUseFreeProviders)
-  ), [catalogLoaded, providers, providerStatus, canUseServerProviders, canUseFreeProviders])
+  const resetAiPair = useCallback(() => {
+    setLocalPick(null)
+    setDraft(null)
+  }, [])
 
   // A remembered pair this user can no longer use would be a dead selection, so it is
   // dropped and the surface falls back to its own default. Judged on the entry only —
   // a draft is this mount's business and must not keep the check from running.
   const pair = entry?.pair
   useEffect(() => {
+    if (!remember) return
     if (!entry || entry.owner !== username) return
     if (!pair || !pair.provider || !pair.model) return
     // An empty or failed /api/ai-models must not wipe a good pair, and the server
@@ -881,7 +918,12 @@ export function useAiSelection(
     console.debug('[ai-pair] dropped unavailable remembered pair', `${pair.provider}/${pair.model}`)
     // Removing the entry is enough: any draft keyed to it stops being shown.
     writeLastAiPair(entry.owner, null)
-  }, [entry, pair, username, catalogLoaded, authenticated, authLoading, usable])
+  }, [remember, entry, pair, username, catalogLoaded, authenticated, authLoading, usable])
+
+  useEffect(() => {
+    if (!localPickUnavailable || !localPick) return
+    console.debug('[ai-pair] ignored unavailable local pair', `${localPick.pair.provider}/${localPick.pair.model}`)
+  }, [localPickUnavailable, localPick])
 
   // The fallback (a surface's own default, or the stored server default) is applied
   // only once the catalog proves this server serves it. Before that nothing is applied:
@@ -902,5 +944,6 @@ export function useAiSelection(
     // (issue preview) must wait instead of posting an empty one (#591).
     aiPending: fallbackProvider !== '' && !sel && (!catalogSettled || authLoading),
     setAiPair,
+    resetAiPair,
   }
 }
