@@ -1,10 +1,11 @@
-import { act, renderHook, waitFor } from '@testing-library/react'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildProviderOptions,
   fetchModelsForProvider,
   isAnalysisAiAvailable,
   isModelReasoningSupported,
+  refreshAdminProviderCatalog,
   resetProviderCatalogCache,
   usableModels,
   useCatalogProviderLabels,
@@ -45,6 +46,7 @@ vi.mock('@/lib/auth', () => ({
 }))
 
 afterEach(() => {
+  cleanup()
   act(() => {
     resetProviderCatalogCache()
   })
@@ -474,6 +476,111 @@ describe('providerCatalog unified module', () => {
       })
       await waitFor(() => expect(result.current.providerKeys).toEqual(['prov3']))
       expect(getMock).toHaveBeenCalledTimes(3)
+    })
+
+    it('refreshAdminProviderCatalog waits for the triggered catalog GET before resolving and usableModels ignores prototype keys', async () => {
+      // Prototype keys on a plain object must never throw
+      expect(usableModels({}, 'constructor', true, {})).toEqual([])
+      expect(visibleModels({}, 'toString', false, {}, true, false)).toEqual([])
+
+      let resolveReload!: (v: AiModelsResponse) => void
+      let fetchCount = 0
+      getMock.mockImplementation(() => {
+        fetchCount++
+        if (fetchCount === 1) {
+          return Promise.resolve({
+            providers: { openai: [{ id: 'm1', name: 'M1', provider: 'openai', credential_sources: ['server'] }] },
+            provider_status: {},
+          } satisfies AiModelsResponse)
+        }
+        return new Promise<AiModelsResponse>((r) => {
+          resolveReload = r
+        })
+      })
+      postMock.mockResolvedValue({ ok: true })
+
+      const { result, unmount } = renderHook(() => useProviderCatalog())
+      await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m1']))
+
+      let settled = false
+      const refreshPromise = refreshAdminProviderCatalog().then(() => {
+        settled = true
+      })
+
+      // POST finishes, GET is still pending -> refreshPromise must stay unsettled
+      await waitFor(() => expect(fetchCount).toBe(2))
+      expect(settled).toBe(false)
+
+      await act(async () => {
+        resolveReload({
+          providers: {
+            openai: [
+              { id: 'm1', name: 'M1', provider: 'openai', credential_sources: ['server'] },
+              { id: 'm2', name: 'M2', provider: 'openai', credential_sources: ['server'] },
+            ],
+          },
+          provider_status: {},
+        })
+        await refreshPromise
+      })
+
+      expect(settled).toBe(true)
+      expect(getMock).toHaveBeenCalledTimes(2)
+      await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m1', 'm2']))
+
+      // A mid-flight reset whose first replacement fails (leaving the hook on
+      // SETTLED_EMPTY_CATALOG) followed by a successful retry must wake mounted
+      // hooks with the retried models; an active-generation failure still rejects.
+      let resolveSuperseded!: (v: AiModelsResponse) => void
+      let rejectMidFlight!: (e: Error) => void
+      let resolveRetry!: (v: AiModelsResponse) => void
+      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((r) => { resolveSuperseded = r }))
+      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((_r, rej) => { rejectMidFlight = rej }))
+      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((r) => { resolveRetry = r }))
+
+      let secondOutcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+      const secondRefresh = refreshAdminProviderCatalog()
+        .then(() => { secondOutcome = 'resolved' })
+        .catch(() => { secondOutcome = 'rejected' })
+
+      await waitFor(() => expect(getMock).toHaveBeenCalledTimes(3))
+      act(() => {
+        resetProviderCatalogCache()
+      })
+      await waitFor(() => expect(getMock).toHaveBeenCalledTimes(4))
+      // Mid-flight replacement fails -> hook settles to empty catalog
+      await act(async () => {
+        rejectMidFlight(new Error('transient error'))
+        await Promise.resolve()
+      })
+      await waitFor(() => expect(result.current.providerKeys).toEqual([]))
+      // Superseded request now settles -> refreshAdminProviderCatalog starts retry (call 5)
+      await act(async () => {
+        resolveSuperseded({ providers: {}, provider_status: {} })
+        await Promise.resolve()
+      })
+      await waitFor(() => expect(getMock).toHaveBeenCalledTimes(5))
+      expect(secondOutcome).toBe('pending')
+
+      // Retry succeeds -> refreshAdminProviderCatalog wakes hooks so models return
+      await act(async () => {
+        resolveRetry({
+          providers: {
+            openai: [{ id: 'm3', name: 'M3', provider: 'openai', credential_sources: ['server'] }],
+          },
+          provider_status: {},
+        })
+        await secondRefresh
+      })
+      expect(secondOutcome).toBe('resolved')
+      await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m3']))
+
+      // Active-generation reload failure rejects so callers can surface the error
+      getMock.mockRejectedValueOnce(new Error('sidecar unavailable'))
+      await act(async () => {
+        await expect(refreshAdminProviderCatalog()).rejects.toThrow('sidecar unavailable')
+      })
+      unmount()
     })
 
     it('reports an empty catalog as loaded, a failed fetch as not loaded, and reuses the warm cache until reset', async () => {

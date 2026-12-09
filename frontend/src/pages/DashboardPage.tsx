@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useRegisterBottomBar } from '@/lib/bottomBar'
 import { useLatestRef } from '@/lib/useLatestRef'
 import { useSSE } from '@/lib/useSSE'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
@@ -470,6 +471,8 @@ export function DashboardPage() {
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const bulkBarRef = useRef<HTMLDivElement | null>(null)
+  useRegisterBottomBar(bulkBarRef, canDelete && selectedIds.size > 0)
   const [bulkDeleting, setBulkDeleting] = useState(false)
   const [bulkDeleteConfirm, setBulkDeleteConfirm] = useState(false)
   const [bulkResultMessage, setBulkResultMessage] = useState<string | null>(null)
@@ -1301,7 +1304,7 @@ export function DashboardPage() {
         )}
 
         {canDelete && selectedIds.size > 0 && (
-          <div className="fixed bottom-0 left-0 right-0 z-50 border-t border-border-muted bg-surface-card/95 backdrop-blur-sm px-6 py-3 animate-slide-up">
+          <div ref={bulkBarRef} className="fixed bottom-0 left-0 right-0 z-50 border-t border-border-muted bg-surface-card/95 backdrop-blur-sm px-6 py-3 animate-slide-up">
             <div className="mx-auto flex max-w-screen-xl items-center justify-between">
               <span className="text-sm text-text-secondary">
                 {selectedIds.size} {selectedIds.size === 1 ? 'job' : 'jobs'} selected

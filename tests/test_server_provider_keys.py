@@ -1127,7 +1127,7 @@ async def test_refresh_mid_capture_races(client, monkeypatch, mode):
         ),
         "del_gen_read": (
             storage,
-            "get_server_credential_generation",
+            "get_server_ai_credential_with_generation",
             storage.delete_server_ai_provider,
         ),
     }

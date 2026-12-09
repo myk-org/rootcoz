@@ -264,4 +264,236 @@ describe('SupportChatDrawer', () => {
       window.removeEventListener(SETTINGS_CHANGED_EVENT, onSettingsEvent)
     }
   })
+
+  describe('desktop resize handle', () => {
+    function setupIdleMocks() {
+      get.mockImplementation(async (path: string) =>
+        path.startsWith('/api/ai-models')
+          ? CATALOG
+          : {
+              messages: [],
+              proposals: [],
+              active_session_version: 'v1',
+              processing: false,
+              config: BASE_CONFIG,
+            },
+      )
+      post.mockResolvedValue({
+        session_id: 's1',
+        ai_provider: 'claude',
+        ai_model: 'claude-sonnet-4',
+        active_session_version: 'v1',
+      })
+    }
+
+    function setViewportWidth(value: number) {
+      Object.defineProperty(window, 'innerWidth', {
+        writable: true,
+        configurable: true,
+        value,
+      })
+    }
+
+    it.each([
+      { label: 'valid stored width', stored: '560', expected: '560' },
+      { label: 'non-numeric fallback', stored: 'not-a-number', expected: '440' },
+      { label: 'whitespace fallback', stored: '   ', expected: '440' },
+      { label: 'below minimum clamped', stored: '120', expected: '320' },
+      { label: 'above 75vw max clamped', stored: '2000', expected: '900' },
+    ])('loads and clamps persisted width ($label)', ({ stored, expected }) => {
+      setupIdleMocks()
+      setViewportWidth(1200) // maxWidth = floor(1200 * 0.75) = 900
+      localStorage.setItem('rootcoz-support-chat-width', stored)
+
+      renderDrawer()
+      const drawer = screen.getByTestId('support-chat-drawer')
+      const handle = screen.getByRole('separator', { name: 'Resize Support Chat drawer' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe(`${expected}px`)
+      expect(handle).toHaveAttribute('aria-orientation', 'vertical')
+      expect(handle).toHaveAttribute('aria-valuemin', '320')
+      expect(handle).toHaveAttribute('aria-valuemax', '900')
+      expect(handle).toHaveAttribute('aria-valuenow', expected)
+      expect(handle).toHaveAttribute('tabindex', '0')
+    })
+
+    it('re-clamps drawer width and aria-valuemax when the viewport narrows', () => {
+      setupIdleMocks()
+      setViewportWidth(1200)
+      localStorage.setItem('rootcoz-support-chat-width', '2000')
+      renderDrawer()
+      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('900px')
+
+      act(() => {
+        setViewportWidth(800) // nextMax = floor(800 * 0.75) = 600
+        window.dispatchEvent(new Event('resize'))
+      })
+      expect(screen.getByTestId('support-chat-drawer').style.getPropertyValue('--support-chat-width')).toBe('600px')
+      expect(screen.getByRole('separator', { name: 'Resize Support Chat drawer' })).toHaveAttribute(
+        'aria-valuemax',
+        '600',
+      )
+    })
+
+    it('drags to resize, persists to localStorage, and restores body styles cleanly', () => {
+      setupIdleMocks()
+      setViewportWidth(1280) // maxWidth = 960
+      renderDrawer()
+
+      const drawer = screen.getByTestId('support-chat-drawer')
+      const handle = screen.getByTestId('support-chat-resize-handle')
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+
+      // Start drag at clientX=800 with pointerId=1
+      fireEvent.pointerDown(handle, { button: 0, clientX: 800, pointerId: 1 })
+      expect(document.body.style.cursor).toBe('col-resize')
+      expect(document.body.style.userSelect).toBe('none')
+
+      // Drag left by 120px -> wider (440 + 120 = 560)
+      fireEvent.pointerMove(window, { clientX: 680, pointerId: 1 })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('560px')
+      expect(handle).toHaveAttribute('aria-valuenow', '560')
+
+      // A second touch/pointer must neither move the panel nor terminate the active drag
+      fireEvent.pointerMove(window, { clientX: 400, pointerId: 2 })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('560px')
+      fireEvent.pointerUp(window, { pointerId: 2 })
+      expect(document.body.style.cursor).toBe('col-resize')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBeNull()
+
+      // Finish drag with originating pointerId=1 -> persists and restores body styles
+      fireEvent.pointerUp(window, { pointerId: 1 })
+      expect(document.body.style.cursor).toBe('')
+      expect(document.body.style.userSelect).toBe('')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('560')
+
+      // Double-click resets to 440px and persists
+      fireEvent.doubleClick(handle)
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+      expect(handle).toHaveAttribute('aria-valuenow', '440')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
+    })
+
+    it('restores body cursor and userSelect if unmounted mid-drag', () => {
+      setupIdleMocks()
+      setViewportWidth(1280)
+      const { unmount } = renderDrawer()
+
+      const handle = screen.getByTestId('support-chat-resize-handle')
+      fireEvent.pointerDown(handle, { button: 0, clientX: 800 })
+      expect(document.body.style.cursor).toBe('col-resize')
+      expect(document.body.style.userSelect).toBe('none')
+
+      unmount()
+      expect(document.body.style.cursor).toBe('')
+      expect(document.body.style.userSelect).toBe('')
+    })
+
+    it('supports keyboard ArrowLeft, ArrowRight, Enter, and Home resizing', () => {
+      setupIdleMocks()
+      setViewportWidth(1280)
+      renderDrawer()
+
+      const drawer = screen.getByTestId('support-chat-drawer')
+      const handle = screen.getByRole('separator', { name: 'Resize Support Chat drawer' })
+
+      // ArrowLeft widens by 24px (440 -> 464)
+      fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('464px')
+      expect(handle).toHaveAttribute('aria-valuenow', '464')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('464')
+
+      // ArrowRight narrows by 24px (464 -> 440 -> 416)
+      fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('416px')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('416')
+
+      // Enter resets to 440
+      fireEvent.keyDown(handle, { key: 'Enter' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
+
+      // Widen again then Home resets to 440
+      fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('464px')
+      fireEvent.keyDown(handle, { key: 'Home' })
+      expect(drawer.style.getPropertyValue('--support-chat-width')).toBe('440px')
+      expect(localStorage.getItem('rootcoz-support-chat-width')).toBe('440')
+    })
+
+    it('moves focus into the drawer on open and wraps Tab/Shift+Tab inside the full-screen mobile overlay (including matchMedia 48rem)', async () => {
+      setupIdleMocks()
+      // Simulate large root font size (e.g. 20px => 48rem = 960px) on an 800px viewport:
+      // innerWidth > 768, yet matchMedia('(min-width: 48rem)').matches is false.
+      setViewportWidth(800)
+      const originalMatchMedia = window.matchMedia
+      Object.defineProperty(window, 'matchMedia', {
+        writable: true,
+        configurable: true,
+        value: vi.fn().mockImplementation((query: string) => ({
+          matches: query !== '(min-width: 48rem)',
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      })
+
+      try {
+        const onClose = vi.fn()
+        render(
+          <MemoryRouter>
+            <button type="button" data-testid="background-control">
+              Behind Panel
+            </button>
+            <SupportChatDrawer config={BASE_CONFIG} onClose={onClose} />
+          </MemoryRouter>,
+        )
+
+        const drawer = screen.getByTestId('support-chat-drawer')
+        const closeBtn = screen.getByRole('button', { name: 'Close Support Chat' })
+        const bgBtn = screen.getByTestId('background-control')
+
+        expect(drawer).toHaveAttribute('role', 'dialog')
+        expect(drawer).toHaveAttribute('aria-modal', 'true')
+        // Focus lands on the panel container, NOT the Close button tooltip trigger,
+        // so opening never pops a stray tooltip and the first Escape closes immediately.
+        expect(drawer).toHaveFocus()
+        expect(closeBtn).not.toHaveFocus()
+        expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+
+        const focusables = Array.from(
+          drawer.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter(el => !el.classList.contains('hidden'))
+        expect(focusables.length).toBeGreaterThan(1)
+        const lastFocusable = focusables[focusables.length - 1]
+        expect(lastFocusable).not.toBe(closeBtn)
+
+        // First Escape immediately after mount closes the drawer (no stray tooltip intercepting)
+        const user = userEvent.setup()
+        await user.keyboard('{Escape}')
+        expect(onClose).toHaveBeenCalledTimes(1)
+
+        // Shift+Tab from panel container wraps specifically to the LAST focusable control inside the panel
+        fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+        expect(lastFocusable).toHaveFocus()
+        expect(closeBtn).not.toHaveFocus()
+        expect(bgBtn).not.toHaveFocus()
+
+        // Tab from last focusable wraps specifically back to the FIRST focusable control (closeBtn)
+        fireEvent.keyDown(window, { key: 'Tab' })
+        expect(closeBtn).toHaveFocus()
+        expect(lastFocusable).not.toHaveFocus()
+        expect(bgBtn).not.toHaveFocus()
+      } finally {
+        Object.defineProperty(window, 'matchMedia', {
+          writable: true,
+          configurable: true,
+          value: originalMatchMedia,
+        })
+        setViewportWidth(1280)
+      }
+    })
+  })
 })

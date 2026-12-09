@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
+import { LifeBuoy } from 'lucide-react'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
 import { SupportChatDrawer } from '@/components/shared/SupportChatDrawer'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
 import { onSettingsChanged } from '@/lib/supportChat'
 import { useJobUrlPaste } from '@/lib/useJobUrlPaste'
 import { useSSE } from '@/lib/useSSE'
+import { cn } from '@/lib/utils'
 import type { SupportChatConfig } from '@/types'
 import { useHasMoreBelow } from './useHasMoreBelow'
 
@@ -33,6 +36,8 @@ export function Layout() {
 
   const loadSupportConfigRef = useRef<() => void>(() => {})
   const supportConfigReqIdRef = useRef(0)
+  const supportFabRef = useRef<HTMLButtonElement | null>(null)
+  const restoreSupportFabFocusRef = useRef(false)
 
   useEffect(() => {
     if (!isAdmin) {
@@ -83,6 +88,17 @@ export function Layout() {
 
   const supportEnabled = isAdmin && Boolean(supportConfig?.enabled)
 
+  useEffect(() => {
+    if (!supportEnabled) {
+      restoreSupportFabFocusRef.current = false
+      return
+    }
+    if (!supportOpen && restoreSupportFabFocusRef.current) {
+      restoreSupportFabFocusRef.current = false
+      supportFabRef.current?.focus()
+    }
+  }, [supportOpen, supportEnabled])
+
   // Close mobile sidebar on route change. Adjusting state during render (the
   // React-recommended "reset state on prop change" pattern) keeps the close
   // in the same commit as the navigation instead of an extra effect pass.
@@ -124,9 +140,6 @@ export function Layout() {
       <Header
         mobileOpen={mobileOpen}
         onMobileToggle={() => setMobileOpen(prev => !prev)}
-        showSupportButton={supportEnabled}
-        supportOpen={supportOpen}
-        onSupportToggle={() => setSupportOpen(prev => !prev)}
       />
       <div className="flex flex-1 overflow-hidden">
         <Sidebar
@@ -147,17 +160,55 @@ export function Layout() {
             />
           )}
         </div>
-        {supportEnabled && supportOpen && supportConfig && (
-          <SupportChatDrawer
-            config={supportConfig}
-            onClose={() => setSupportOpen(false)}
-            onConfigUpdated={(nextCfg) => {
-              setSupportConfig(nextCfg)
-              if (!nextCfg.enabled) setSupportOpen(false)
-            }}
-          />
-        )}
       </div>
+      {supportEnabled && !supportOpen && (
+        <TooltipProvider delayDuration={200}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                ref={supportFabRef}
+                type="button"
+                data-testid="support-chat-fab"
+                aria-label="Open Support Chat"
+                onClick={() => setSupportOpen(true)}
+                style={{ bottom: 'calc(1.25rem + var(--bottom-bar-offset, 0px))' }}
+                className={cn(
+                  'fixed right-5 z-40 flex h-12 w-12 items-center justify-center rounded-full',
+                  'bg-signal-blue text-white shadow-lg transition-[bottom,transform,box-shadow,filter] duration-150',
+                  'hover:shadow-xl hover:brightness-110 active:scale-95',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal-blue focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page',
+                  supportConfig?.allow_writes && 'ring-2 ring-signal-amber/80',
+                )}
+              >
+                <LifeBuoy className="h-5 w-5" aria-hidden="true" />
+                {supportConfig?.allow_writes && (
+                  <span
+                    data-testid="support-chat-fab-writes-dot"
+                    aria-hidden="true"
+                    className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-surface-page bg-signal-amber"
+                  />
+                )}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="left">
+              {supportConfig?.allow_writes ? 'Support Chat (Read / Write)' : 'Support Chat'}
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      )}
+      {supportEnabled && supportOpen && supportConfig && (
+        <SupportChatDrawer
+          config={supportConfig}
+          onClose={() => {
+            restoreSupportFabFocusRef.current = true
+            setSupportOpen(false)
+          }}
+          onConfigUpdated={(nextCfg) => {
+            setSupportConfig(nextCfg)
+            if (!nextCfg.enabled) setSupportOpen(false)
+          }}
+        />
+      )}
     </div>
   )
 }

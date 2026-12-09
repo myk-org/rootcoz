@@ -343,7 +343,9 @@ export function usableModels(
   // pair when they hold the free-providers grant; free models pass the
   // server-credential filter in both toggle states.
   const serverAllowed = (model: AiModel) => canUseServer || (canUseFree && model.free === true)
-  return (providers[normalizeProvider(provider)] ?? []).filter((model) =>
+  const key = normalizeProvider(provider)
+  const entries = Object.hasOwn(providers, key) && Array.isArray(providers[key]) ? providers[key] : []
+  return entries.filter((model) =>
     model.credential_sources?.some((source) =>
       forceServer
         ? serverAllowed(model) && source === 'server'
@@ -463,7 +465,15 @@ export type CatalogState = {
   loaded: boolean
 }
 
-const EMPTY_CATALOG: CatalogState = { providerKeys: [], providers: {}, enabled: [], providerStatus: {}, originalIds: {}, settled: false, loaded: false }
+const EMPTY_CATALOG: CatalogState = {
+  providerKeys: [],
+  providers: Object.create(null) as Record<string, AiModel[]>,
+  enabled: [],
+  providerStatus: Object.create(null) as Record<string, ProviderStatus>,
+  originalIds: Object.create(null) as Record<string, string>,
+  settled: false,
+  loaded: false,
+}
 /** A request that answered with nothing: terminal, unlike `EMPTY_CATALOG`. */
 const SETTLED_EMPTY_CATALOG: CatalogState = { ...EMPTY_CATALOG, settled: true }
 
@@ -471,8 +481,8 @@ const SETTLED_EMPTY_CATALOG: CatalogState = { ...EMPTY_CATALOG, settled: true }
 const catalogInflight = new Map<string, Promise<CatalogState>>()
 const catalogCache = new Map<string, CatalogState>()
 let catalogGeneration = 0
-/** Mounted useProviderCatalog consumers — notified on cache reset. */
-const catalogSubscribers = new Set<() => void>()
+/** Mounted useProviderCatalog consumers and their active cache keys — notified on cache reset. */
+const catalogSubscribers = new Map<() => void, string>()
 
 function catalogKeyFor(username: string, isAdmin: boolean, authenticated: boolean): string {
   if (!authenticated || !username) return 'anon'
@@ -530,7 +540,7 @@ export function resetProviderCatalogCache(): void {
   catalogInflight.clear()
   catalogCache.clear()
   // Wake every mounted hook — cacheKey alone does not change on refresh.
-  for (const notify of [...catalogSubscribers]) {
+  for (const notify of [...catalogSubscribers.keys()]) {
     notify()
   }
 }
@@ -564,11 +574,11 @@ export function useProviderCatalog(): CatalogState {
 
   useEffect(() => {
     const notify = () => setReloadToken((n) => n + 1)
-    catalogSubscribers.add(notify)
+    catalogSubscribers.set(notify, cacheKey)
     return () => {
       catalogSubscribers.delete(notify)
     }
-  }, [])
+  }, [cacheKey])
 
   useEffect(() => {
     let ignore = false
@@ -652,6 +662,54 @@ export async function fetchModelsForProvider(provider: string): Promise<ModelOpt
 }
 
 /**
+ * Trigger a sidecar model refresh, invalidate the shared catalog cache, and
+ * await the reloaded catalog fetch for any mounted `useProviderCatalog` consumers
+ * so callers keep their loading indicator active until fresh options arrive.
+ */
+export async function refreshAdminProviderCatalog(): Promise<void> {
+  await api.post('/api/admin/ai-models/refresh')
+  catalogGeneration++
+  catalogInflight.clear()
+  catalogCache.clear()
+  let expectedGeneration = catalogGeneration
+  const activeKeys = new Set(catalogSubscribers.values())
+  // Pre-start the deduped catalog GETs before waking subscribers so hooks reuse
+  // the same in-flight promise and this call resolves only once data lands.
+  const initialReloads = [...activeKeys].map((key) => loadProviderCatalog(key))
+  for (const notify of [...catalogSubscribers.keys()]) {
+    notify()
+  }
+  if (initialReloads.length > 0) {
+    try {
+      await Promise.all(initialReloads)
+    } catch (err) {
+      // Ignore errors from a reload already superseded by a newer cache reset.
+      if (catalogGeneration === expectedGeneration) throw err
+    }
+  }
+  // If another reset (e.g. key-scoped provider refresh) invalidated our
+  // generation mid-flight, wait for the replacement catalog fetch too so
+  // callers do not clear loading state before the latest models arrive.
+  while (catalogGeneration !== expectedGeneration) {
+    expectedGeneration = catalogGeneration
+    const replacementKeys = new Set(catalogSubscribers.values())
+    if (replacementKeys.size === 0) break
+    const pending = [...replacementKeys].map((key) => loadProviderCatalog(key))
+    try {
+      await Promise.all(pending)
+    } catch (err) {
+      if (catalogGeneration === expectedGeneration) throw err
+      continue
+    }
+    // Wake subscribers so any hook that settled to an empty catalog on an
+    // earlier failed attempt immediately reads the freshly cached catalog.
+    for (const notify of [...catalogSubscribers.keys()]) {
+      notify()
+    }
+  }
+}
+
+/**
  * Provider models with admin refresh support.
  * Resets the shared catalog cache synchronously after refresh so mounted
  * `useProviderCatalog` consumers refetch without a dynamic import boundary.
@@ -704,8 +762,7 @@ export function useProviderModels(provider: string) {
     const startProviderSeq = providerSeqRef.current
     setRefreshing(true)
     try {
-      await api.post('/api/admin/ai-models/refresh')
-      resetProviderCatalogCache()
+      await refreshAdminProviderCatalog()
       if (
         mountedRef.current &&
         currentProvider &&

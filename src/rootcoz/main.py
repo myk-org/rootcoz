@@ -17086,9 +17086,10 @@ async def refresh_ai_models(request: Request) -> dict[str, Any]:
         update_model_catalog(models)
         catalog = build_friendly_catalog(models)
         # A forced refresh also re-reads every deployment-credential listing
-        # (#372): the admin asked for live models, and a custom provider keyed
-        # from the deployment env has no stored key to refresh.
+        # (#372) AND stored server-key provider listings so permission drift
+        # on server keys is picked up by the provider/model pickers immediately.
         deployment_counts = await capture_deployment_provider_listings(force=True)
+        await capture_stored_server_provider_listings(known_providers=catalog.keys())
         logger.info(
             "Model refresh complete: %d models available across %d provider(s)",
             len(models),
@@ -20737,6 +20738,134 @@ async def _clear_stale_deployment_listings(
     return cleared
 
 
+_SERVER_KEY_REFRESH_TIMEOUT = 15.0
+_server_key_refresh_locks: dict[str, asyncio.Lock] = {}
+
+
+def _server_key_refresh_lock(provider: str) -> asyncio.Lock:
+    """Return the per-provider lock serializing key-scoped discovery & capture."""
+    key = provider.lower()
+    lock = _server_key_refresh_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _server_key_refresh_locks[key] = lock
+    return lock
+
+
+async def capture_stored_server_provider_listings(
+    *,
+    known_providers: Iterable[str] = (),
+) -> dict[str, int]:
+    """Best-effort re-capture of key-scoped model listings for stored server keys.
+
+    Runs stored providers concurrently with a per-provider timeout so one slow
+    or unresponsive provider never stalls global catalog refresh, resolves the
+    canonical spelling via ``ai_client._catalog_provider_spelling`` against all
+    known providers before checking key capability (so an exact-match provider
+    that no longer accepts keys never sends its credential to a differently
+    cased sibling), records ``unavailable`` on discovery timeout, and shares
+    ``_server_key_refresh_lock`` with ``refresh_server_provider_models``.
+    """
+    try:
+        stored_rows = await storage.list_server_ai_providers()
+    except sqlite3.Error, OSError:
+        logger.warning("Unable to list stored server providers during catalog refresh")
+        return {}
+    if not stored_rows:
+        return {}
+    try:
+        supported = await asyncio.wait_for(
+            supported_key_providers(), timeout=_SERVER_KEY_REFRESH_TIMEOUT
+        )
+    except Exception:
+        logger.warning(
+            "Unable to fetch supported key providers during catalog refresh",
+            exc_info=True,
+        )
+        return {}
+    supported_set = set(supported)
+    all_registered = set(known_providers) | supported_set
+
+    async def _refresh_one(
+        db_provider: str, sidecar_provider: str, expected_generation: int | None
+    ) -> tuple[str, int | None]:
+        lock = _server_key_refresh_lock(db_provider)
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=_SERVER_KEY_REFRESH_TIMEOUT)
+        except TimeoutError:
+            logger.warning(
+                "Skipping global server-key refresh for provider=%s: targeted refresh busy",
+                db_provider,
+            )
+            return db_provider, None
+        try:
+            (
+                key,
+                generation,
+            ) = await storage.get_server_ai_credential_with_generation(
+                db_provider, exact_case=True
+            )
+            if (
+                not key
+                or generation is None
+                or (
+                    expected_generation is not None
+                    and generation != expected_generation
+                )
+            ):
+                return db_provider, None
+            try:
+                discovery = await asyncio.wait_for(
+                    _discover_key_scoped_models(sidecar_provider, key),
+                    timeout=_SERVER_KEY_REFRESH_TIMEOUT,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "Timed out refreshing server-key models for provider=%s",
+                    db_provider,
+                )
+                discovery = None
+            models, _status = await _capture_key_scoped_models(
+                db_provider,
+                key,
+                discovery=discovery,
+                keep_on_failure=True,
+                generation=generation,
+            )
+            return db_provider, len(models)
+        except Exception:
+            logger.warning(
+                "Best-effort server-key model refresh failed for provider=%s",
+                db_provider,
+                exc_info=True,
+            )
+            return db_provider, None
+        finally:
+            lock.release()
+
+    from rootcoz.ai_client import _catalog_provider_spelling
+
+    tasks = []
+    for row in stored_rows:
+        db_provider = row.get("provider")
+        if not db_provider:
+            continue
+        resolved = _catalog_provider_spelling(all_registered, db_provider)
+        if resolved not in supported_set:
+            continue
+        tasks.append(_refresh_one(db_provider, resolved, row.get("generation")))
+    if not tasks:
+        return {}
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    counts: dict[str, int] = {}
+    for item in results:
+        if isinstance(item, tuple):
+            prov, count = item
+            if count is not None:
+                counts[prov] = count
+    return counts
+
+
 async def capture_deployment_provider_listings(
     *,
     force: bool = False,
@@ -21627,13 +21756,32 @@ async def refresh_server_provider_models(
             status_code=400, detail="Provider does not support session API keys"
         )
     provider = canonical
-    try:
-        key = await storage.get_server_ai_credential(provider)
-    except storage.UnreadableAiCredentialsError:
-        raise HTTPException(
-            status_code=500, detail="Stored server AI credentials are unreadable"
-        ) from None
-    if key is None:
+    # Serialize key+generation read and discovery+capture per provider so a
+    # concurrent key rotation or overlapping global refresh cannot pair an old
+    # key with a new generation or overwrite a newer capture.
+    captured_stored: tuple[list[dict[str, Any]], str] | None = None
+    async with _server_key_refresh_lock(provider):
+        try:
+            key, generation = await storage.get_server_ai_credential_with_generation(
+                provider
+            )
+        except storage.UnreadableAiCredentialsError:
+            raise HTTPException(
+                status_code=500, detail="Stored server AI credentials are unreadable"
+            ) from None
+        if key is not None and generation is not None:
+            # Same key, so a failed discovery keeps the last captured listing
+            # (#350 r2); the generation binding still discards the refresh when
+            # a concurrent rotation moves the credential on.
+            discovery = await _discover_key_scoped_models(provider, key)
+            captured_stored = await _capture_key_scoped_models(
+                provider,
+                key,
+                discovery=discovery,
+                keep_on_failure=True,
+                generation=generation,
+            )
+    if captured_stored is None:
         # Deployment-env credential (#372): nothing is stored to read, but the
         # provider is keyed by the manifest's env reference and flagged for
         # key-scoped listing — a capture with that key is what refresh means.
@@ -21677,25 +21825,7 @@ async def refresh_server_provider_models(
             ),
             headers={"Cache-Control": "no-store"},
         )
-    # A None generation means the provider was removed between the key read
-    # and this read — never bind a capture to "no credential" (#350 r3): an
-    # unbound write would re-insert the rows the removal just deleted.
-    generation = await storage.get_server_credential_generation(provider)
-    if generation is None:
-        raise HTTPException(
-            status_code=404, detail=f"Provider '{provider}' has no stored key"
-        )
-    # Same key, so a failed discovery keeps the last captured listing
-    # (#350 r2); the generation binding still discards the refresh when a
-    # concurrent rotation moves the credential on.
-    discovery = await _discover_key_scoped_models(provider, key)
-    models, status = await _capture_key_scoped_models(
-        provider,
-        key,
-        discovery=discovery,
-        keep_on_failure=True,
-        generation=generation,
-    )
+    models, status = captured_stored
     await record_audit(
         action="provider.models_refresh",
         actor=auth_principal.get_principal(request).username,
@@ -22431,25 +22561,44 @@ async def reset_admin_setting(request: Request, key: str) -> JSONResponse:
     """Reset a server setting to its env/default value (removes DB override)."""
     _require_admin(request)
     username = auth_principal.get_principal(request).username or "admin"
-    result = await settings_registry.reset_setting(
-        key,
-        username,
-        hooks=_settings_hooks(),
-        on_tag_facet_changes=_tag_facet_audit_hook(actor=username, request=request),
-    )
+    actor_display = auth_principal.get_principal(request).username
+    # Hold settings_mutation_lock() across both the reset and its per-key audit
+    # writes so paired resets are searchable by each target_id AND no concurrent
+    # settings mutation can interleave between their audit rows.
+    async with settings_registry.settings_mutation_lock():
+        result = await settings_registry.reset_setting(
+            key,
+            username,
+            hooks=_settings_hooks(),
+            on_tag_facet_changes=_tag_facet_audit_hook(actor=username, request=request),
+            hold_lock=False,
+        )
+        deleted_keys = result.deleted_keys or [key]
+        first_key, *extra_keys = deleted_keys
+        shared_details = {"keys": deleted_keys} if extra_keys else {}
+        await record_audit(
+            action="settings.reset",
+            actor=username,
+            message=f"Admin setting reset: key={first_key}, by={actor_display}",
+            target_type="setting",
+            target_id=first_key,
+            details={**_audit_setting_details(first_key), **shared_details},
+            request=request,
+        )
+        for extra_key in extra_keys:
+            await record_audit(
+                action="settings.reset",
+                actor=username,
+                message=f"Admin setting reset: key={extra_key}, by={actor_display}",
+                target_type="setting",
+                target_id=extra_key,
+                details={**_audit_setting_details(extra_key), **shared_details},
+                request=request,
+            )
     logger.info(
-        "Admin setting reset: key=%s, by=%s",
-        key,
-        auth_principal.get_principal(request).username,
-    )
-    await record_audit(
-        action="settings.reset",
-        actor=username,
-        message=f"Admin setting reset: key={key}, by={auth_principal.get_principal(request).username}",
-        target_type="setting",
-        target_id=key,
-        details=_audit_setting_details(key),
-        request=request,
+        "Admin setting reset: keys=%s, by=%s",
+        deleted_keys,
+        actor_display,
     )
     return JSONResponse(content=result.content)
 

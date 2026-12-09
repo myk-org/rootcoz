@@ -1932,6 +1932,73 @@ async def validate_and_normalize_tag_facets(
     return serialize_tag_facets(parsed_facets)
 
 
+_SUPPORT_CHAT_PAIR_KEYS: frozenset[str] = frozenset(
+    {"enable_support_chat", "support_chat_provider", "support_chat_model"}
+)
+
+
+def support_chat_pairing_error(
+    effective: Settings,
+    *,
+    touched_keys: frozenset[str] | set[str] | None = None,
+) -> str | None:
+    """Validate that Support Chat's enable flag and provider/model pair stay coherent.
+
+    Enforced across PUT, DELETE (reset), persist, and import:
+    - Turning Support Chat OFF alone (`enable_support_chat=false` without modifying
+      provider/model) is always permitted so legacy half-configured setups can be disabled.
+    - Otherwise ``support_chat_provider`` and ``support_chat_model`` must be both set
+      or both empty, and ``enable_support_chat`` may be true only when both are set.
+    """
+    if (
+        touched_keys is not None
+        and touched_keys == {"enable_support_chat"}
+        and not effective.enable_support_chat
+    ):
+        return None
+    provider = (effective.support_chat_provider or "").strip()
+    model = (effective.support_chat_model or "").strip()
+    if bool(provider) != bool(model):
+        return (
+            "support_chat_provider and support_chat_model must be configured together "
+            "(both set or both empty)"
+        )
+    if effective.enable_support_chat and not (provider and model):
+        return (
+            "enable_support_chat requires both support_chat_provider and "
+            "support_chat_model to be configured"
+        )
+    return None
+
+
+def _setting_reset_fallback(key: str) -> Any:
+    """Return the effective value ``key`` falls back to when its DB override is removed."""
+    env_val = settings_env_value(key)
+    default_val = Settings.model_fields[key].default
+    return (
+        env_val
+        if env_val is not None and (env_val != "" or not isinstance(default_val, bool))
+        else default_val
+    )
+
+
+def _support_chat_pair_validation_error(settings_updates: dict[str, Any]) -> str | None:
+    """Check Support Chat enable/pair invariants for ``settings_updates`` against current state."""
+    touched = settings_updates.keys() & _SUPPORT_CHAT_PAIR_KEYS
+    if not touched:
+        return None
+    candidate = {
+        key: ("" if value is None else value)
+        for key, value in settings_updates.items()
+        if key in _SUPPORT_CHAT_PAIR_KEYS
+    }
+    try:
+        effective = validate_effective_setting(candidate)
+    except ValidationError:
+        return None
+    return support_chat_pairing_error(effective, touched_keys=touched)
+
+
 def validate_effective_setting(updates: dict[str, Any]) -> Settings:
     """Validate candidate setting values merged on top of currently effective values."""
     return Settings.model_validate(get_settings().model_dump(mode="python") | updates)
@@ -1987,6 +2054,7 @@ async def validate_settings_updates(
     *,
     allow_missing_facet_tags: bool = False,
     hooks: SettingsRuntimeHooks | None = None,
+    check_support_chat_pair: bool = True,
 ) -> list[str]:
     """Validate admin settings updates; return per-entry error messages.
 
@@ -2163,6 +2231,13 @@ async def validate_settings_updates(
                 " sign-in — without it this provider is hidden from the login page"
             )
 
+    if (
+        not errors
+        and check_support_chat_pair
+        and (pair_error := _support_chat_pair_validation_error(settings_updates))
+    ):
+        errors.append(pair_error)
+
     return errors
 
 
@@ -2191,10 +2266,11 @@ class PersistSettingResult:
 
 @dataclass(frozen=True)
 class ResetSettingResult:
-    """Outcome of resetting one DB setting override."""
+    """Outcome of resetting one (or paired) DB setting override."""
 
     content: dict[str, Any]
     tag_facet_changes: list[dict[str, Any]]
+    deleted_keys: list[str]
 
 
 @dataclass(frozen=True)
@@ -2421,6 +2497,12 @@ async def persist_setting(
         env_value = str(getattr(validated, key))
 
     async def _run() -> None:
+        if key in _SUPPORT_CHAT_PAIR_KEYS and (
+            # Re-validate under settings_mutation_lock so a concurrent write
+            # clearing provider/model cannot slip past the pair invariant.
+            pair_error := _support_chat_pair_validation_error({key: env_value})
+        ):
+            raise HTTPException(status_code=400, detail=pair_error)
         value_to_save = env_value
         if key == "tag_facets":
             value_to_save = await validate_and_normalize_tag_facets(
@@ -2446,6 +2528,7 @@ async def reset_setting(
     *,
     hooks: SettingsRuntimeHooks | None = None,
     on_tag_facet_changes: TagFacetAuditCallback | None = None,
+    hold_lock: bool = True,
 ) -> ResetSettingResult:
     """Remove a DB setting override so the env/default value governs again."""
     active_hooks = hooks or default_runtime_hooks()
@@ -2456,16 +2539,65 @@ async def reset_setting(
             status_code=400, detail=f"Server-only setting (env var only): {key}"
         )
 
-    async def _run() -> dict[str, Any]:
-        deleted = await storage.delete_server_setting(key, deleted_by=username)
-        if not deleted:
+    async def _run() -> tuple[dict[str, Any], list[str]]:
+        keys_to_delete = [key]
+        if key in _SUPPORT_CHAT_PAIR_KEYS:
+            db_settings = await storage.get_server_settings()
+            if key not in db_settings:
+                raise HTTPException(
+                    status_code=404, detail=f"Setting '{key}' has no DB override"
+                )
+            effective_after_reset = validate_effective_setting(
+                {key: _setting_reset_fallback(key)}
+            )
+            pair_error = support_chat_pairing_error(
+                effective_after_reset, touched_keys={key}
+            )
+            if pair_error:
+                # When Support Chat is disabled and both provider and model are
+                # DB overrides with empty env fallbacks, resetting either clears
+                # both atomically instead of deadlocking at 400.
+                partner = (
+                    "support_chat_model"
+                    if key == "support_chat_provider"
+                    else "support_chat_provider"
+                    if key == "support_chat_model"
+                    else None
+                )
+                if (
+                    partner
+                    and not effective_after_reset.enable_support_chat
+                    and partner in db_settings
+                ):
+                    effective_both = validate_effective_setting(
+                        {
+                            key: _setting_reset_fallback(key),
+                            partner: _setting_reset_fallback(partner),
+                        }
+                    )
+                    if (
+                        support_chat_pairing_error(
+                            effective_both, touched_keys={key, partner}
+                        )
+                        is None
+                    ):
+                        keys_to_delete.append(partner)
+                        pair_error = None
+                if pair_error:
+                    raise HTTPException(status_code=400, detail=pair_error)
+        deleted_keys = await storage.delete_server_settings_batch(
+            keys_to_delete, deleted_by=username
+        )
+        if key not in deleted_keys:
             raise HTTPException(
                 status_code=404, detail=f"Setting '{key}' has no DB override"
             )
-        remove_from_db_settings_cache([key])
+        remove_from_db_settings_cache(deleted_keys)
         if key in LOG_FILE_SETTINGS:
             active_hooks.apply_log_file()
         content: dict[str, Any] = {"reset": key}
+        if len(deleted_keys) > 1:
+            content["reset_keys"] = deleted_keys
         if key == "record_transcripts" or key in SIDECAR_BRIDGE_SETTINGS:
             synced = await apply_transcript_recording_setting(hooks=active_hooks)
             if not synced and key == "record_transcripts":
@@ -2477,16 +2609,27 @@ async def reset_setting(
                     )
                 ]
         active_hooks.broadcast_change()
-        return content
+        return content, deleted_keys
 
-    async with settings_mutation_lock():
-        content, facet_changes = await _run_with_tag_facets_lock(
+    if hold_lock:
+        async with settings_mutation_lock():
+            (content, deleted_keys), facet_changes = await _run_with_tag_facets_lock(
+                key == "tag_facets",
+                _run,
+                on_tag_facet_changes=on_tag_facet_changes,
+            )
+    else:
+        (content, deleted_keys), facet_changes = await _run_with_tag_facets_lock(
             key == "tag_facets",
             _run,
             on_tag_facet_changes=on_tag_facet_changes,
         )
 
-    return ResetSettingResult(content=content, tag_facet_changes=facet_changes)
+    return ResetSettingResult(
+        content=content,
+        tag_facet_changes=facet_changes,
+        deleted_keys=deleted_keys,
+    )
 
 
 def _transform_additional_repos(
@@ -2623,7 +2766,10 @@ async def import_settings(
     }
 
     errors = await validate_settings_updates(
-        updates, allow_missing_facet_tags=True, hooks=hooks
+        updates,
+        allow_missing_facet_tags=True,
+        hooks=hooks,
+        check_support_chat_pair=False,
     )
     for key, value in updates.items():
         if key in DERIVED_SETTINGS:
@@ -2638,6 +2784,8 @@ async def import_settings(
         )
 
     async with settings_mutation_lock():
+        if pair_error := _support_chat_pair_validation_error(updates):
+            raise HTTPException(status_code=400, detail=pair_error)
         applied, unchanged, restart_required = diff_import_updates(
             updates, await storage.get_server_settings()
         )

@@ -344,7 +344,7 @@ export function ModelCombobox({
       : null
 
   return (
-    <div ref={containerRef} className={cn('relative', className)}>
+    <div ref={containerRef} data-testid="model-combobox" className={cn('relative', className)}>
       {hasDeniedServer && <ServerAccessHint id={`${listboxId}-server-help`} />}
       <div className="relative">
         <input

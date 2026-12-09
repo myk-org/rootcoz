@@ -879,6 +879,12 @@ async def test_revocation_discovery_indexes_exist(initialized_db) -> None:
         ),
         ("Session xyz not found", {}, ("session expired",), ()),
         (
+            "Session 401 not found",
+            {"is_admin": True, "ai_provider": "EnMaaS"},
+            ("session expired",),
+            (),
+        ),
+        (
             "Error: Authentication required",
             {"is_admin": True, "ai_provider": "claude"},
             ("claude", "server settings"),
@@ -901,6 +907,122 @@ def test_format_chat_ai_user_error(
     msg = ai_client.format_chat_ai_user_error(raw_error, **kwargs).lower()
     assert all(n in msg for n in must_contain)
     assert all(f not in msg for f in must_not_contain)
+
+
+@pytest.mark.parametrize(
+    "raw_error",
+    [
+        "401 invalid API key",
+        "Error: 401 invalid API key (key=sk-secret-999999 at https://gateway.internal/v1)",
+        "401 status code (no body)",
+        '{"error":{"code":"invalid_api_key","message":"Incorrect API key provided: sk-secret-999999"}}',
+        "Upstream returned API key rejected for sk-secret-999999",
+        '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+        "400 INVALID_ARGUMENT: API_KEY_INVALID (API key not valid)",
+        "Client error '401 Unauthorized' for url 'http://127.0.0.1:9100/sessions/abc/prompt'",
+        "HTTP 401: Unauthorized",
+        "status_code=401",
+        '{"statusCode":401,"message":"Access denied"}',
+        '{"code":"401","message":"Access denied due to invalid subscription key or wrong API endpoint."}',
+        "403 Your API key was reported as leaked",
+        "HTTP 429 Too Many Requests; 401 Unauthorized",
+        "HTTP 429 Too Many Requests\n401 Unauthorized",
+        "HTTP 429 Too Many Requests 401 Unauthorized",
+        "Unauthorized",
+        "Error: Unauthorized",
+    ],
+)
+def test_format_chat_ai_user_error_upstream_401_and_invalid_key_non_echoing(
+    monkeypatch: pytest.MonkeyPatch, raw_error: str
+) -> None:
+    monkeypatch.setattr(ai_client, "_model_catalog_cache", None)
+
+    admin_msg = ai_client.format_chat_ai_user_error(
+        raw_error,
+        is_admin=True,
+        ai_provider="EnMaaS",
+        ai_model="rits/zai-org/glm-5-3",
+    )
+    assert admin_msg == (
+        "EnMaaS authentication failed. Check provider credentials in "
+        "Server Settings → Analysis."
+    )
+    assert "sk-secret-999999" not in admin_msg
+    assert "gateway.internal" not in admin_msg
+
+    user_msg = ai_client.format_chat_ai_user_error(
+        raw_error,
+        is_admin=False,
+        ai_provider="EnMaaS",
+        ai_model="rits/zai-org/glm-5-3",
+    )
+    assert user_msg == "EnMaaS authentication failed. Contact an administrator."
+    assert "sk-secret-999999" not in user_msg
+    assert "Server Settings" not in user_msg
+
+    personal_msg = ai_client.format_chat_ai_user_error(
+        raw_error,
+        is_admin=False,
+        ai_provider="EnMaaS",
+        ai_model="rits/zai-org/glm-5-3",
+        credential_source="user",
+    )
+    assert personal_msg == (
+        "EnMaaS authentication failed. Check your API key in Profile Settings."
+    )
+    assert "sk-secret-999999" not in personal_msg
+
+
+@pytest.mark.parametrize(
+    ("input_provider", "expected_label"),
+    [
+        ("enmaas", "EnMaaS"),
+        ("", "AI"),
+    ],
+)
+def test_format_chat_ai_user_error_resolves_canonical_provider_casing_from_cache(
+    monkeypatch: pytest.MonkeyPatch, input_provider: str, expected_label: str
+) -> None:
+    monkeypatch.setattr(
+        ai_client,
+        "_model_catalog_cache",
+        [{"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"}],
+    )
+    msg = ai_client.format_chat_ai_user_error(
+        "401 invalid API key",
+        is_admin=True,
+        ai_provider=input_provider,
+    )
+    assert msg == (
+        f"{expected_label} authentication failed. Check provider credentials in "
+        "Server Settings → Analysis."
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_error",
+    [
+        "Client error '400 Bad Request' for url 'http://127.0.0.1:9100/sessions/401/prompt'",
+        "Connection refused on port 40100",
+        "Request req-401-xyz timed out after 401ms",
+        "Request timed out after 401 ms",
+        "401 ms elapsed before timeout",
+        "Context window exceeded by 401 tokens",
+        "HTTP 429 Too Many Requests: Limit 1000, Requested 401.",
+        "HTTP 429: upstream mentioned unauthorized retry policy",
+        "Model output discussed unauthorized behavior",
+        "Upstream err_401 happened",
+    ],
+)
+def test_format_chat_ai_user_error_401_substrings_do_not_false_positive(
+    raw_error: str,
+) -> None:
+    assert (
+        ai_client.format_chat_ai_user_error(
+            raw_error, is_admin=True, ai_provider="EnMaaS"
+        )
+        == "AI call failed. Please try again."
+    )
 
 
 @pytest.mark.asyncio
@@ -1087,15 +1209,64 @@ async def test_completed_turn_over_2048_chars_and_unusable_turns(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("detail", "expected"),
+    ("partial_text", "detail", "expected"),
     [
-        ("Session 6f2a not found", "session not found"),
-        ("not authenticated: review%2Fkey", "authentication required"),
-        ("upstream said no", "AI call failed"),
+        ("Let me look at the logs...", "Session 6f2a not found", "session not found"),
+        (
+            "Let me look at the logs...",
+            "not authenticated: review%2Fkey",
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            "401 Unauthorized: sk-user-secret",
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            "401 status code (no body)",
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            "HTTP 401: invalid_api_key",
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            '{"statusCode":401,"message":"denied"}',
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            '{"code":"401","message":"bad subscription"}',
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            "403 Your API key was reported as leaked",
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            "HTTP 429 Too Many Requests; 401 Unauthorized",
+            "authentication required",
+        ),
+        (
+            "Let me look at the logs...",
+            "HTTP 429 Too Many Requests: Limit 1000, Requested 401.",
+            "AI call failed",
+        ),
+        (
+            'Example error payload: {"statusCode":401}',
+            "HTTP 429 Too Many Requests",
+            "AI call failed",
+        ),
+        ("Let me look at the logs...", "upstream said no", "AI call failed"),
     ],
 )
 async def test_user_credential_failure_tokens_survive_partial_narration(
-    monkeypatch: pytest.MonkeyPatch, detail: str, expected: str
+    monkeypatch: pytest.MonkeyPatch, partial_text: str, detail: str, expected: str
 ) -> None:
     sel = ai_catalog.ResolvedAiSelection("openai", "model", "user")
     monkeypatch.setattr(ai_catalog, "resolve_ai_selection", AsyncMock(return_value=sel))
@@ -1106,7 +1277,7 @@ async def test_user_credential_failure_tokens_survive_partial_narration(
         AsyncMock(
             return_value=AIResult(
                 success=False,
-                text="Let me look at the logs...",
+                text=partial_text,
                 error=detail,
                 session_id="s-user",
             )
@@ -1336,19 +1507,50 @@ async def test_server_session_resume_generation_check(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text_template", "error_template", "expected_signal"),
+    [
+        (
+            "Incorrect API key provided: {key}",
+            "Incorrect API key provided: {key}",
+            "authentication required",
+        ),
+        (
+            "401 invalid API key ({key})",
+            "401 invalid API key ({key})",
+            "authentication required",
+        ),
+        (
+            'Example error payload: {{"statusCode":401}} ({key})',
+            "HTTP 429 Too Many Requests",
+            "AI call failed",
+        ),
+        (
+            "Upstream gateway error echoing {key}",
+            "Upstream gateway error echoing {key}",
+            "AI call failed",
+        ),
+    ],
+)
 async def test_server_key_rotated_mid_turn_fails_closed(
-    initialized_db, monkeypatch: pytest.MonkeyPatch
+    initialized_db,
+    monkeypatch: pytest.MonkeyPatch,
+    text_template: str,
+    error_template: str,
+    expected_signal: str,
 ) -> None:
     old_key = "server-key-" + "o" * 20  # pragma: allowlist secret
     await storage.set_server_ai_credential("openai", old_key, "admin")
     delete = AsyncMock()
+    raw_text = text_template.format(key=old_key)
+    raw_error = error_template.format(key=old_key)
 
     async def rotate_then_fail(*_args: Any, **_kwargs: Any) -> AIResult:
         await storage.set_server_ai_credential("openai", "rotated-" + "n" * 20, "admin")
         return AIResult(
             success=False,
-            text=f"Incorrect API key provided: {old_key}",
-            error=f"Incorrect API key provided: {old_key}",
+            text=raw_text,
+            error=raw_error,
             session_id="s-rot",
         )
 
@@ -1358,7 +1560,9 @@ async def test_server_key_rotated_mid_turn_fails_closed(
         ai_client, "get_sidecar_client", lambda: AsyncMock(delete_session=delete)
     )
     result = await real_call_ai_once("prompt", ai_provider="openai", ai_model="model")
-    assert result.success is False and result.text == "AI call failed"
+    assert result.success is False
+    assert result.text == expected_signal
+    assert result.error == expected_signal
     assert old_key not in result.text and old_key not in (result.error or "")
     delete.assert_awaited_once_with("s-rot")
 

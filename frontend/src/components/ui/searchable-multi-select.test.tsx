@@ -320,4 +320,62 @@ describe('SearchableMultiSelect disabled', () => {
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(onSave).not.toHaveBeenCalled()
   })
+
+  it.each([
+    {
+      name: 'does not jump past a disabled exact match onto a prefix match on Enter',
+      options: [
+        { value: 'foo-proxy', label: 'Foo Proxy' },
+        { value: 'foo', label: 'foo', disabled: true, hint: 'unavailable' },
+      ],
+      query: 'foo',
+      expectedOnEnter: null,
+      expectedAfterArrowDown: ['foo-proxy'],
+    },
+    {
+      name: 'selects an enabled case-variant exact match when a disabled sibling precedes it',
+      options: [
+        { value: 'Linux', disabled: true, hint: 'assigned elsewhere' },
+        { value: 'linux' },
+      ],
+      query: 'linux',
+      expectedOnEnter: ['linux'],
+      expectedAfterArrowDown: null,
+    },
+    {
+      name: 'does not select a different-case sibling when the exact typed spelling is disabled',
+      options: [
+        { value: 'Linux', disabled: true, hint: 'assigned elsewhere' },
+        { value: 'linux' },
+      ],
+      query: 'Linux',
+      expectedOnEnter: null,
+      expectedAfterArrowDown: ['linux'],
+    },
+  ])('$name', ({ options, query, expectedOnEnter, expectedAfterArrowDown }) => {
+    const onChange = vi.fn()
+    render(
+      <SearchableMultiSelect
+        label="PROVIDER"
+        multiple={false}
+        values={[]}
+        options={options}
+        onChange={onChange}
+      />,
+    )
+    fireEvent.click(screen.getByRole('combobox', { name: 'Select PROVIDER' }))
+    const input = screen.getByRole('combobox', { name: 'Search PROVIDER' })
+    fireEvent.change(input, { target: { value: query } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    if (expectedOnEnter) {
+      expect(onChange).toHaveBeenCalledWith(expectedOnEnter)
+    } else {
+      expect(onChange).not.toHaveBeenCalled()
+    }
+    if (expectedAfterArrowDown) {
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(onChange).toHaveBeenCalledWith(expectedAfterArrowDown)
+    }
+  })
 })

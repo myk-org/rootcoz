@@ -202,11 +202,21 @@ def test_disabled_and_unconfigured_support_chat_refusals(
     )
     assert send_disabled.status_code == 403
 
-    # Enable WITHOUT provider/model (even when AI_PROVIDER/AI_MODEL are configured) -> 400
+    # Enable WITHOUT provider/model via PUT is rejected at the settings boundary (400).
     monkeypatch.setenv("AI_PROVIDER", "anthropic")
     monkeypatch.setenv("AI_MODEL", "claude-sonnet-4")
     clear_settings_cache()
-    _enable_support_chat(client, provider="", model="", allow_writes=False)
+    bad_put = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"enable_support_chat": "true"}},
+    )
+    assert bad_put.status_code == 400
+
+    # Even when ENABLE_SUPPORT_CHAT=true arrives via env without provider/model,
+    # runtime init/send still refuse with 400 (no fallback to AI_PROVIDER/AI_MODEL).
+    monkeypatch.setenv("ENABLE_SUPPORT_CHAT", "true")
+    clear_settings_cache()
 
     init_unset = client.post("/api/admin/support-chat/init", headers=_admin_headers())
     assert init_unset.status_code == 400
@@ -1543,3 +1553,222 @@ async def test_resolve_ai_selection_preferred_server_never_falls_back_to_user_ke
         await ai_catalog.resolve_ai_selection(
             "anthropic", "user-only-model", username="alice", preferred_source="server"
         )
+
+
+@pytest.mark.parametrize(
+    ("catalog_snapshot", "expected_provider"),
+    [
+        ([{"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"}], "EnMaaS"),
+        (None, "enmaas"),
+        (
+            [
+                {"provider": "EnMaaS", "id": "rits/zai-org/glm-5-3"},
+                {"provider": "enmaas", "id": "other-model"},
+            ],
+            "enmaas",
+        ),
+    ],
+    ids=["warm-unique", "cold-cache", "ambiguous-case-variants"],
+)
+def test_support_chat_config_resolves_canonical_provider_casing_from_cached_catalog(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    catalog_snapshot: list[dict[str, str]] | None,
+    expected_provider: str,
+) -> None:
+    """GET /api/admin/support-chat/config and history config match catalog casing."""
+    _enable_support_chat(
+        client,
+        provider="EnMaaS",
+        model="rits/zai-org/glm-5-3",
+        allow_writes=False,
+    )
+    assert get_settings().support_chat_provider == "enmaas"
+
+    network_discovery = AsyncMock(
+        side_effect=AssertionError("support_chat_config_payload must not hit network")
+    )
+    monkeypatch.setattr(ai_client, "_get_model_catalog", network_discovery)
+    monkeypatch.setattr(ai_client, "_model_catalog_cache", catalog_snapshot)
+
+    cfg = client.get("/api/admin/support-chat/config", headers=_admin_headers())
+    assert cfg.status_code == 200
+    assert cfg.json() == {
+        "enabled": True,
+        "configured": True,
+        "provider": expected_provider,
+        "model": "rits/zai-org/glm-5-3",
+        "allow_writes": False,
+        "thinking_level": "off",
+    }
+
+    history = client.get("/api/admin/support-chat", headers=_admin_headers())
+    assert history.status_code == 200
+    assert history.json()["config"]["provider"] == expected_provider
+    assert history.json()["config"]["model"] == "rits/zai-org/glm-5-3"
+    network_discovery.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("setup_enabled", "put_payload", "expected_status"),
+    [
+        (False, {"enable_support_chat": "true"}, 400),
+        (False, {"support_chat_provider": "anthropic"}, 400),
+        (False, {"support_chat_model": "claude-sonnet-4"}, 400),
+        (
+            False,
+            {
+                "enable_support_chat": "true",
+                "support_chat_provider": "anthropic",
+            },
+            400,
+        ),
+        (
+            False,
+            {
+                "enable_support_chat": "true",
+                "support_chat_model": "claude-sonnet-4",
+            },
+            400,
+        ),
+        (
+            False,
+            {
+                "enable_support_chat": "true",
+                "support_chat_provider": "anthropic",
+                "support_chat_model": "claude-sonnet-4",
+            },
+            200,
+        ),
+        (True, {"enable_support_chat": "false"}, 200),
+        (True, {"support_chat_provider": ""}, 400),
+        (True, {"support_chat_model": ""}, 400),
+        (True, {"support_chat_provider": "", "support_chat_model": ""}, 400),
+        (
+            True,
+            {"support_chat_provider": "openai", "support_chat_model": "gpt-5"},
+            200,
+        ),
+    ],
+    ids=[
+        "enable-without-pair",
+        "provider-without-model",
+        "model-without-provider",
+        "enable-provider-only",
+        "enable-model-only",
+        "atomic-enable-with-pair",
+        "disable-when-enabled",
+        "clear-provider-while-enabled",
+        "clear-model-while-enabled",
+        "clear-both-while-enabled",
+        "switch-complete-pair-while-enabled",
+    ],
+)
+def test_support_chat_settings_pairing_invariant_on_put_delete_and_import(
+    client: TestClient,
+    setup_enabled: bool,
+    put_payload: dict[str, str],
+    expected_status: int,
+) -> None:
+    """PUT, DELETE (reset), and import enforce atomic Support Chat enable + pair invariants."""
+    if setup_enabled:
+        _enable_support_chat(
+            client, provider="anthropic", model="claude-sonnet-4", allow_writes=False
+        )
+
+    resp = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": put_payload},
+    )
+    assert resp.status_code == expected_status, resp.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "expected_status"),
+    [
+        ("DELETE", "/api/admin/settings/support_chat_provider", None, 400),
+        ("DELETE", "/api/admin/settings/support_chat_model", None, 400),
+        ("DELETE", "/api/admin/settings/enable_support_chat", None, 200),
+        (
+            "POST",
+            "/api/admin/settings/import",
+            {
+                "version": settings_registry.SETTINGS_EXPORT_VERSION,
+                "settings": {
+                    "enable_support_chat": "true",
+                    "support_chat_provider": "",
+                    "support_chat_model": "",
+                },
+            },
+            400,
+        ),
+        (
+            "POST",
+            "/api/admin/settings/import",
+            {
+                "version": settings_registry.SETTINGS_EXPORT_VERSION,
+                "settings": {"support_chat_provider": ""},
+            },
+            400,
+        ),
+    ],
+    ids=[
+        "reset-provider-while-active-refused",
+        "reset-model-while-active-refused",
+        "reset-enable-flag-allowed",
+        "import-enabled-without-pair-refused-400",
+        "import-half-cleared-pair-refused-400",
+    ],
+)
+def test_support_chat_settings_reset_and_import_invariants(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    body: dict[str, object] | None,
+    expected_status: int,
+) -> None:
+    _enable_support_chat(
+        client, provider="anthropic", model="claude-sonnet-4", allow_writes=False
+    )
+    kwargs = {"json": body} if body is not None else {}
+    resp = client.request(method, path, headers=_admin_headers(), **kwargs)
+    assert resp.status_code == expected_status, resp.text
+
+    # When disabled, resetting either provider or model clears both DB overrides atomically
+    # AND records settings.reset audit entries for both keys.
+    if path == "/api/admin/settings/enable_support_chat":
+        reset_pair = client.delete(
+            "/api/admin/settings/support_chat_provider", headers=_admin_headers()
+        )
+        assert reset_pair.status_code == 200, reset_pair.text
+        assert reset_pair.json()["reset_keys"] == [
+            "support_chat_provider",
+            "support_chat_model",
+        ]
+        db_vals = asyncio.run(storage.get_server_settings())
+        assert "support_chat_provider" not in db_vals
+        assert "support_chat_model" not in db_vals
+        audit_page = asyncio.run(storage.list_audit_events(limit=50))
+        reset_events = {
+            row["target_id"]: row
+            for row in audit_page["events"]
+            if row["action"] == "settings.reset"
+        }
+        assert {"support_chat_provider", "support_chat_model"} <= set(reset_events)
+        assert reset_events["support_chat_provider"]["details"]["keys"] == [
+            "support_chat_provider",
+            "support_chat_model",
+        ]
+
+        # Legacy half-configured env setup can always be turned OFF via PUT
+        monkeypatch.setenv("ENABLE_SUPPORT_CHAT", "true")
+        monkeypatch.setenv("SUPPORT_CHAT_PROVIDER", "anthropic")
+        clear_settings_cache()
+        turn_off = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={"settings": {"enable_support_chat": "false"}},
+        )
+        assert turn_off.status_code == 200, turn_off.text

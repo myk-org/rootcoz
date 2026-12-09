@@ -3894,7 +3894,7 @@ async def _chat_turn(monkeypatch, tmp_path, handler, session_id=None):
         (
             {"text": "", "error": "Incorrect API key provided"},
             False,
-            "AI call failed",
+            "openai authentication failed. Check your API key in Profile Settings.",
             None,
             [],
             ["POST", "POST", "DELETE"],
@@ -3941,17 +3941,27 @@ async def test_chat_turn_error_bearing_and_stop_reason_outcomes(
             monkeypatch, tmp_path, handle
         )
     assert success is expected_success
-    assert text == expected_text
+    if expected_success:
+        assert text == expected_text
+    else:
+        # A user-keyed failure never echoes the provider body: the fixed auth signal
+        # flows through format_chat_ai_user_error into the user-visible chat sentence.
+        assert "Incorrect API key" not in text
+        assert (
+            ai_client.format_chat_ai_user_error(
+                text,
+                is_admin=False,
+                ai_provider="openai",
+                ai_model="m",
+                credential_source="user",
+            )
+            == expected_text
+        )
     assert session_id == expected_session
     assert warnings == expected_warnings
     assert [r.method for r in requests] == expected_methods
     if expected_warnings:
         assert "AI turn completed with a warning" in caplog.text
-    if not expected_success:
-        assert (
-            ai_client.format_chat_ai_user_error(text)
-            == "AI call failed. Please try again."
-        )
 
 
 @pytest.mark.asyncio

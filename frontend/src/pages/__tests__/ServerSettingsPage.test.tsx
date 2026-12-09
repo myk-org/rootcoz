@@ -28,13 +28,12 @@ vi.mock('@/lib/auth', () => ({
     canUseFreeProviders: false,
   }),
 }))
-/** Providers the page asked for a model listing — never one the catalog lacks (#591). */
-let modelListingCalls: string[] = []
 /** Mutable catalog, so a test can serve (or not serve) the stored default. */
 let catalog: {
   providers: Record<string, unknown[]>
   providerStatus: Record<string, unknown>
   providerKeys: string[]
+  originalIds?: Record<string, string>
   /** Succeeds with an answer — left absent for "no answer yet". */
   loaded?: boolean
 } = {
@@ -44,37 +43,23 @@ vi.mock('@/lib/providerCatalog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/providerCatalog')>()
   return {
     ...actual,
-    useProviderModels: (provider: string) => {
-      modelListingCalls.push(provider)
-      return {
-        models: (catalog.providers[provider] ?? []) as Array<{ id: string; name: string; credential_sources?: string[] }>,
-        refresh: vi.fn(),
-        refreshing: false,
-      }
-    },
     useProviderCatalog: () => catalog,
+    useProviderOptions: (currentValues?: string | string[]) => {
+      const current = Array.isArray(currentValues)
+        ? currentValues
+        : currentValues
+          ? [currentValues]
+          : []
+      return actual.buildProviderOptions(catalog.providerKeys, current, catalog.originalIds)
+    },
   }
 })
 vi.mock('@/components/shared/ServerProvidersCard', () => ({
   ServerProvidersCard: () => <div data-testid="server-providers-card" />,
 }))
-vi.mock('@/components/shared/ProviderSelect', () => ({ ProviderSelect: () => null }))
-vi.mock('@/components/shared/ModelCombobox', () => ({
-  ModelCombobox: ({
-    options,
-    forceServer,
-  }: {
-    className?: string
-    options?: Array<{ id: string }>
-    forceServer?: boolean
-  }) => (
-    <div
-      data-testid="model-combobox"
-      data-option-ids={(options ?? []).map((o) => o.id).join(',')}
-      data-force-server={forceServer ? 'true' : 'false'}
-    />
-  ),
-}))
+
+// Radix Select invokes pointer-capture APIs absent in jsdom.
+HTMLElement.prototype.hasPointerCapture = () => false
 
 interface TestSetting {
   key: string
@@ -345,7 +330,6 @@ beforeEach(() => {
   vi.clearAllMocks()
   localStorage.clear()
   scrollIntoView.mockClear()
-  modelListingCalls = []
   // No catalog by default: the peer editor renders its empty pickers.
   catalog = { providers: {}, providerStatus: {}, providerKeys: [] }
   get.mockResolvedValue(baseSettings() as never)
@@ -1921,7 +1905,7 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
       status?: RegExp
       noStatus?: boolean
       notStatus?: RegExp
-      listed?: string
+      listedOption?: RegExp
       notListed?: string
       noWrites?: boolean
     }> = [
@@ -1951,7 +1935,7 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
         setup: () => { catalog = catalogServing({ gemini: 'gemini-2.5-pro' }) },
         provider: 'gemini', model: 'gemini-2.5-pro',
         noStatus: true,
-        listed: 'gemini',
+        listedOption: /gemini-2\.5-pro/,
       },
       {
         name: 'blames the provider for a status-only provider entry absent from catalog',
@@ -1979,7 +1963,7 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
       },
     ]
 
-    it.each(cases)('$name', async ({ setup, provider, model, status, noStatus, notStatus, listed, notListed, noWrites }) => {
+    it.each(cases)('$name', async ({ setup, provider, model, status, noStatus, notStatus, listedOption, notListed, noWrites }) => {
       setup()
       storedDefault(provider, model)
       renderPage()
@@ -1990,9 +1974,13 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
       if (noStatus) expect(within(providerRow).queryByRole('status')).toBeNull()
       if (status) expect(within(providerRow).getByRole('status')).toHaveTextContent(status)
       if (notStatus) expect(within(providerRow).getByRole('status')).not.toHaveTextContent(notStatus)
-      // No model listing for a provider the catalog does not offer — that is the 400.
-      if (listed) expect(modelListingCalls).toContain(listed)
-      if (notListed) expect(modelListingCalls).not.toContain(notListed)
+      // No per-provider model listing request for a provider the catalog does not offer.
+      if (notListed) expect(get).not.toHaveBeenCalledWith(`/api/ai-models?provider=${notListed}`)
+      if (listedOption) {
+        fireEvent.click(within(row('ai_model')!).getByRole('button', { name: 'Configure model' }))
+        fireEvent.focus(within(row('ai_model')!).getByRole('combobox'))
+        expect(screen.getByRole('option', { name: listedOption })).toBeInTheDocument()
+      }
       // The stored default is displayed, never cleared or rewritten by rendering.
       if (noWrites) {
         expect(put).not.toHaveBeenCalled()
@@ -3704,22 +3692,24 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
 // ---------------------------------------------------------------------------
 
 describe('ServerSettingsPage Support chat', () => {
-  it('gates Support Chat settings by enable_support_chat, pairs support_chat_model with ModelCombobox, and syncs SETTINGS_CHANGED_EVENT', async () => {
+  it('gates Support Chat enable atomically until provider+model are picked, enforces paired saves, and syncs SETTINGS_CHANGED_EVENT (#771)', async () => {
     const user = userEvent.setup()
     catalog = {
       providers: {
         claude: [
-          { id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'] },
-          { id: 'user-only-opus', name: 'User Only Opus', provider: 'claude', credential_sources: ['user'] },
+          { id: 'sonnet', name: 'Sonnet', provider: 'claude', credential_sources: ['server'], verified: true },
+          { id: 'user-only-opus', name: 'User Only Opus', provider: 'claude', credential_sources: ['user'], verified: true },
         ],
-        openai: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai', credential_sources: ['server'] }],
+        openai: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai', credential_sources: ['server'], verified: true }],
+        useronly: [{ id: 'u1', name: 'U1', provider: 'useronly', credential_sources: ['user'], verified: true }],
       },
       providerStatus: {},
-      providerKeys: ['claude', 'openai'],
+      providerKeys: ['claude', 'openai', 'useronly'],
+      originalIds: { claude: 'claude', openai: 'openai', useronly: 'useronly' },
       loaded: true,
     }
 
-    const supportSettings = (enabled: boolean, provider = 'claude', model = 'sonnet') => [
+    const supportSettings = (enabled: boolean, provider = '', model = '') => [
       mk('ai_provider', 'Analysis', 'openai'),
       mk('ai_model', 'Analysis', 'gpt-4o'),
       mk('enable_support_chat', 'Server', enabled ? 'true' : 'false', {
@@ -3762,9 +3752,14 @@ describe('ServerSettingsPage Support chat', () => {
     })
     put.mockImplementation(async (_path: string, body: unknown) => {
       const updates = (body as { settings: Record<string, string> }).settings
-      if ('enable_support_chat' in updates) {
-        currentSettings = supportSettings(updates.enable_support_chat === 'true', 'claude', 'sonnet')
-      }
+      const nextEnabled = 'enable_support_chat' in updates
+        ? updates.enable_support_chat === 'true'
+        : currentSettings.find(s => s.key === 'enable_support_chat')?.value === 'true'
+      const nextProvider = updates.support_chat_provider
+        ?? currentSettings.find(s => s.key === 'support_chat_provider')?.value ?? ''
+      const nextModel = updates.support_chat_model
+        ?? currentSettings.find(s => s.key === 'support_chat_model')?.value ?? ''
+      currentSettings = supportSettings(nextEnabled, nextProvider, nextModel)
       return { warnings: [] } as never
     })
 
@@ -3781,26 +3776,83 @@ describe('ServerSettingsPage Support chat', () => {
       expect(shown('support_chat_model')).toBe(false)
       expect(shown('support_chat_allow_writes')).toBe(false)
 
-      // Toggling enable_support_chat reveals Support Chat rows and emits SETTINGS_CHANGED_EVENT
+      // Bug A: Toggling enable_support_chat ON without provider/model enters local draft
+      // — does NOT call PUT yet, reveals ProviderSelect + ModelCombobox immediately!
       const enableRow = document.querySelector('[data-setting-key="enable_support_chat"]') as HTMLElement
       await user.click(within(enableRow).getByRole('switch'))
-
-      await waitFor(() => expect(shown('support_chat_model')).toBe(true))
+      expect(put).not.toHaveBeenCalled()
+      expect(emittedEvents).toHaveLength(0)
       expect(shown('support_chat_provider')).toBe(true)
-      expect(shown('support_chat_allow_writes')).toBe(true)
+      expect(shown('support_chat_model')).toBe(true)
+      expect(within(enableRow).getByRole('status')).toHaveTextContent(/Select a provider and model/i)
+
+      // Provider row refresh button is enabled even before any provider is chosen
+      const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
+      await user.click(within(providerRow).getByRole('button', { name: 'Refresh Support Chat providers' }))
+      await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/ai-models/refresh'))
+
+      // Pick server provider ("Claude"); user-only provider ("useronly") is excluded
+      await user.click(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' }))
+      expect(screen.queryByRole('option', { name: /useronly/i })).not.toBeInTheDocument()
+      await user.click(screen.getByRole('option', { name: 'Claude' }))
+
+      // Bug B: Clicking Save on provider without selecting a model is refused (still 0 PUTs!)
+      await user.click(within(providerRow).getByRole('button', { name: 'Save' }))
+      expect(put).not.toHaveBeenCalled()
+
+      // Typing a user-only model manually is also rejected before any PUT
+      const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+      const comboInput = within(modelRow).getByRole('combobox')
+      await user.type(comboInput, 'user-only-opus')
+      await user.click(within(modelRow).getByRole('button', { name: 'Save' }))
+      expect(put).not.toHaveBeenCalled()
+      expect(screen.getByText(/not available with server credentials/i)).toBeInTheDocument()
+
+      // Select valid server model in real ModelCombobox (user-only-opus excluded), then Save persists atomically
+      await user.clear(comboInput)
+      await user.click(comboInput)
+      expect(screen.queryByRole('option', { name: /user-only-opus/ })).not.toBeInTheDocument()
+      fireEvent.mouseDown(screen.getByRole('option', { name: /sonnet/ }))
+
+      await user.click(within(modelRow).getByRole('button', { name: 'Save' }))
+      await waitFor(() =>
+        expect(put).toHaveBeenCalledWith('/api/admin/settings', {
+          settings: {
+            enable_support_chat: 'true',
+            support_chat_provider: 'claude',
+            support_chat_model: 'sonnet',
+          },
+        }),
+      )
       expect(emittedEvents).toHaveLength(1)
 
-      // support_chat_model requests model listing for support_chat_provider (claude),
-      // renders ModelCombobox, and excludes user-only models (#10)
-      expect(modelListingCalls).toContain('claude')
-      const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+      // Shared refresh button triggers POST /api/admin/ai-models/refresh
+      post.mockClear()
       await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
-      const combo = within(modelRow).getByTestId('model-combobox')
-      expect(combo).toBeInTheDocument()
-      expect(combo).toHaveAttribute('data-option-ids', 'sonnet')
-      expect(combo).toHaveAttribute('data-force-server', 'true')
+      await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
+      await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/ai-models/refresh'))
 
-      // External SETTINGS_CHANGED_EVENT (e.g. from SupportProposalCard Apply) refreshes settings live
+      // Switching support_chat_provider clears model draft; canceling + reopening model editor
+      // must NOT re-seed the old provider's saved model ("sonnet")
+      await user.click(within(providerRow).getByRole('button', { name: 'Configure provider' }))
+      await user.click(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' }))
+      await user.click(screen.getByRole('option', { name: 'OpenAI' }))
+      await user.click(within(modelRow).getByRole('button', { name: 'Cancel' }))
+      await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
+      expect(within(modelRow).getByRole('combobox')).toHaveValue('')
+      const putsBefore = put.mock.calls.length
+      await user.click(within(providerRow).getByRole('button', { name: 'Save' }))
+      expect(put).toHaveBeenCalledTimes(putsBefore)
+
+      // Toggling enable_support_chat OFF saves immediately
+      await user.click(within(enableRow).getByRole('switch'))
+      await waitFor(() =>
+        expect(put).toHaveBeenLastCalledWith('/api/admin/settings', {
+          settings: { enable_support_chat: 'false' },
+        }),
+      )
+
+      // External SETTINGS_CHANGED_EVENT refreshes settings live
       const callsBefore = get.mock.calls.filter(([p]) => p === '/api/admin/settings').length
       currentSettings = supportSettings(true, 'claude', 'claude-opus-4')
       act(() => {
@@ -3813,5 +3865,206 @@ describe('ServerSettingsPage Support chat', () => {
     } finally {
       window.removeEventListener(SETTINGS_CHANGED_EVENT, onSettingsEvent)
     }
+  })
+
+  it.each([
+    {
+      label: 'mixed-case custom provider',
+      storedProvider: 'customgw',
+      catalogKey: 'CustomGW',
+      expectedProviderLabel: 'CustomGW',
+    },
+    {
+      label: 'hyphenated built-in provider',
+      storedProvider: 'amazon-bedrock',
+      catalogKey: 'amazon-bedrock',
+      expectedProviderLabel: 'Amazon Bedrock',
+    },
+  ])(
+    'displays canonical $label in support_chat_provider and renders disabled session-unsupported models with tooltip reason in real ModelCombobox (#771)',
+    async ({ storedProvider, catalogKey, expectedProviderLabel }) => {
+      const user = userEvent.setup()
+      const unsupportedReason = 'Missing contextWindow/maxTokens in models.json'
+      const providerModels = [
+        {
+          id: 'model-ready',
+          name: 'Ready Model',
+          provider: catalogKey,
+          credential_sources: ['server'],
+          verified: true,
+          session_supported: true,
+        },
+        {
+          id: 'model-undeclared',
+          name: 'Undeclared Model',
+          provider: catalogKey,
+          credential_sources: ['server'],
+          verified: true,
+          session_supported: false,
+          session_unsupported_reason: unsupportedReason,
+        },
+        {
+          id: 'model-user-only',
+          name: 'User Only Model',
+          provider: catalogKey,
+          credential_sources: ['user'],
+          verified: true,
+          session_supported: true,
+        },
+      ]
+      catalog = {
+        providers: { [storedProvider]: providerModels },
+        providerStatus: {},
+        providerKeys: [storedProvider],
+        originalIds: { [storedProvider]: catalogKey },
+        loaded: true,
+      }
+
+      const settings = [
+        mk('enable_support_chat', 'Server', 'true', {
+          type: 'boolean',
+          label: 'Enable Support Chat',
+          section: 'support_chat',
+          section_label: 'Support Chat',
+          section_collapsible: false,
+        }),
+        mk('support_chat_provider', 'Server', storedProvider, {
+          label: 'Support Chat provider',
+          options_source: 'providers',
+          section: 'support_chat',
+          section_label: 'Support Chat',
+          section_collapsible: false,
+          visible_when: { key: 'enable_support_chat', in: ['true'] },
+        }),
+        mk('support_chat_model', 'Server', 'model-ready', {
+          label: 'Support Chat model',
+          section: 'support_chat',
+          section_label: 'Support Chat',
+          section_collapsible: false,
+          visible_when: { key: 'enable_support_chat', in: ['true'] },
+        }),
+      ]
+      get.mockImplementation(async (path: string) => {
+        if (path === '/api/admin/settings') return settings as never
+        if (path === '/api/ai-models') return { providers: { [catalogKey]: providerModels } } as never
+        return [] as never
+      })
+
+      renderRouted('/admin/settings?tab=Server')
+      await waitForRow('support_chat_provider')
+
+      // Collapsed provider badge and open ProviderSelect both display canonical label
+      const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
+      expect(within(providerRow).getByText(expectedProviderLabel)).toBeInTheDocument()
+      await user.click(within(providerRow).getByRole('button', { name: 'Configure provider' }))
+      expect(within(providerRow).getByRole('combobox', { name: 'Support Chat provider' })).toHaveTextContent(
+        expectedProviderLabel,
+      )
+
+      // Real ModelCombobox shows supported model enabled, session-unsupported model disabled with
+      // aria-disabled="true" + tooltip reason, and omits user-only models.
+      const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+      await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
+      const comboInput = within(modelRow).getByRole('combobox')
+      await user.click(comboInput)
+
+      const readyOption = screen.getByRole('option', { name: /model-ready/ })
+      expect(readyOption).not.toHaveAttribute('aria-disabled', 'true')
+      expect(screen.queryByRole('option', { name: /model-user-only/ })).not.toBeInTheDocument()
+
+      const unsupportedOption = screen.getByRole('option', { name: /model-undeclared/ })
+      expect(unsupportedOption).toHaveAttribute('aria-disabled', 'true')
+      fireEvent.mouseDown(unsupportedOption)
+      expect(comboInput).toHaveValue('model-ready')
+      await user.hover(unsupportedOption)
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(unsupportedReason)
+    },
+  )
+
+  it('survives prototype-key providers before catalog load, blocks unloaded Support Chat saves, and keeps Save locked if a concurrent model refresh fails (#771)', async () => {
+    const user = userEvent.setup()
+    // Empty plain-object catalog + prototype-key provider ("constructor") must not crash,
+    // and saving Support Chat while catalog is unloaded is refused before any PUT.
+    catalog = { providers: {}, providerStatus: {}, providerKeys: [], loaded: false }
+    const settings = [
+      mk('enable_support_chat', 'Server', 'true', {
+        type: 'boolean',
+        label: 'Enable Support Chat',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+      }),
+      mk('support_chat_provider', 'Server', 'constructor', {
+        label: 'Support Chat provider',
+        options_source: 'providers',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+        visible_when: { key: 'enable_support_chat', in: ['true'] },
+      }),
+      mk('support_chat_model', 'Server', 'm1', {
+        label: 'Support Chat model',
+        section: 'support_chat',
+        section_label: 'Support Chat',
+        section_collapsible: false,
+        visible_when: { key: 'enable_support_chat', in: ['true'] },
+      }),
+    ]
+    let rejectSave!: (err: Error) => void
+    put.mockImplementationOnce(() => new Promise<void>((_, rej) => { rejectSave = rej }) as never)
+    post.mockRejectedValueOnce(new Error('sidecar down'))
+    get.mockImplementation(async (path: string) => {
+      if (path === '/api/admin/settings') return settings as never
+      if (path === '/api/ai-models') return { providers: {} } as never
+      return [] as never
+    })
+
+    const { unmount } = renderRouted('/admin/settings?tab=Server')
+    await waitForRow('support_chat_provider')
+    const providerRow = document.querySelector('[data-setting-key="support_chat_provider"]') as HTMLElement
+    expect(within(providerRow).getByText('constructor')).toBeInTheDocument()
+
+    // Unloaded catalog blocks Support Chat Save without calling PUT
+    const modelRowBefore = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+    await user.click(within(modelRowBefore).getByRole('button', { name: 'Configure model' }))
+    await user.click(within(modelRowBefore).getByRole('button', { name: 'Save' }))
+    expect(put).not.toHaveBeenCalled()
+    expect(screen.getByText(/catalog has not loaded yet/i)).toBeInTheDocument()
+    unmount()
+
+    // Once catalog loads, start saving while triggering a failing refresh -> Save & Cancel stay locked,
+    // switch is disabled, and the refresh failure renders independently without overwriting a save error!
+    catalog = {
+      providers: {
+        constructor: [
+          { id: 'm1', name: 'M1', provider: 'constructor', credential_sources: ['server'], verified: true },
+        ],
+      },
+      providerStatus: {},
+      providerKeys: ['constructor'],
+      originalIds: { constructor: 'constructor' },
+      loaded: true,
+    }
+    renderRouted('/admin/settings?tab=Server')
+    await waitForRow('support_chat_model')
+    const modelRow = document.querySelector('[data-setting-key="support_chat_model"]') as HTMLElement
+    await user.click(within(modelRow).getByRole('button', { name: 'Configure model' }))
+    const saveBtn = within(modelRow).getByRole('button', { name: 'Save' })
+    const cancelBtn = within(modelRow).getByRole('button', { name: 'Cancel' })
+    const enableRow = document.querySelector('[data-setting-key="enable_support_chat"]') as HTMLElement
+    await user.click(saveBtn)
+    expect(saveBtn).toBeDisabled()
+    expect(cancelBtn).toBeDisabled()
+    expect(within(enableRow).getByRole('switch')).toBeDisabled()
+
+    await user.click(within(modelRow).getByRole('button', { name: 'Refresh Support Chat models' }))
+    await waitFor(() => expect(screen.getByText('Failed to refresh AI models')).toBeInTheDocument())
+    expect(saveBtn).toBeDisabled()
+
+    await act(async () => {
+      rejectSave(new Error('write rejected'))
+    })
+    await waitFor(() => expect(screen.getByText('Failed to save')).toBeInTheDocument())
+    expect(screen.getByText('Failed to refresh AI models')).toBeInTheDocument()
   })
 })

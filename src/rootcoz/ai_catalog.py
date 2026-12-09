@@ -329,7 +329,10 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                     target = pairs[pair]
                 if listing:
                     ai_client._mark_session_support(
-                        provider, entry, declared_session_models, mark_on=target
+                        provider,
+                        entry,
+                        declared_session_models,
+                        mark_on=target,
                     )
                 usable.add(pair)
             status[provider]["model_count"] = len(usable)

@@ -2798,7 +2798,9 @@ class ChatRuntime:
     def support_chat_config_payload(self) -> dict[str, Any]:
         """Return live Support Chat configuration state for admin UI/CLI."""
         settings = self.host.get_settings()
-        provider = (settings.support_chat_provider or "").strip()
+        provider = ai_client.resolve_cached_provider_spelling(
+            settings.support_chat_provider
+        )
         model = (settings.support_chat_model or "").strip()
         thinking_level = ai_client.normalize_thinking_level(
             settings.support_chat_thinking_level
@@ -3523,6 +3525,7 @@ class ChatRuntime:
                                     is_admin=effective_admin,
                                     ai_provider=ai_provider,
                                     ai_model=ai_model,
+                                    credential_source=credential_source,
                                 )
                                 await self.fail_chat_assistant_placeholder(
                                     assistant_msg_id,

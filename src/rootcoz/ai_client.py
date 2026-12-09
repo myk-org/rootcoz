@@ -1450,6 +1450,19 @@ def _cached_catalog_provider_ids() -> list[str]:
     )
 
 
+def resolve_cached_provider_spelling(provider: str) -> str:
+    """Return the cached catalog's canonical spelling for *provider*, if unambiguous.
+
+    Reads only the in-memory ``_model_catalog_cache`` snapshot and never triggers
+    network discovery. Falls back to the stripped input when the cache is cold
+    or has zero/ambiguous case-insensitive matches.
+    """
+    cleaned = (provider or "").strip()
+    if not cleaned:
+        return ""
+    return _catalog_provider_spelling(_cached_catalog_provider_ids(), cleaned)
+
+
 # Pi's own models.json tolerance, mirrored: one optional leading UTF-8 BOM,
 # ``//`` line comments and trailing commas are accepted. String literals are
 # left untouched, so a ``"https://host"`` value survives. Block comments are
@@ -1973,12 +1986,72 @@ def _is_rootcoz_actionable_error(text: str) -> bool:
     )
 
 
+_PROVIDER_AUTH_ERROR_MARKERS: tuple[str, ...] = (
+    "authentication required",
+    "not authenticated",
+    "not logged in",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "api key rejected",
+    "api key not valid",
+    "api key was reported as leaked",
+    "api key has expired",
+    "api key expired",
+    "api key revoked",
+    "api key disabled",
+    "api key is disabled",
+    "invalid subscription key",
+    "invalid x-api-key",
+    "api_key_invalid",
+    "authentication_error",
+)
+# Explicit HTTP 401 status shapes only — avoids matching incidental numbers like
+# context-overflow token counts ("Requested 401.", "401 tokens"), latencies
+# ("401 ms"), URL path segments ("/sessions/401/prompt"), or IDs ("req-401"),
+# while accepting structured JSON fields like {"statusCode":401} and {"code":"401"}.
+_HTTP_401_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:[a-z]+\s+)?error\s*:\s*)?401(?=$|[\s:,{(])(?!\s*(?:ms|s|sec|seconds?|tokens?|bytes?|chars?|lines?|items?)\b)"
+    r"|(?:http(?:/\d(?:\.\d)?)?\s+|[\"']?(?:status(?:[\s_]?code)?|error[\s_]?code|code)[\"']?\s*[:=]\s*[\"']?|(?:status(?:[\s_]?code)?|error[\s_]?code)\s+|client error\s+')401(?:\b|[\"'])"
+    r"|\b401\s+(?:unauthorized|authentication|invalid|incorrect|forbidden|access denied)\b"
+    r")"
+)
+_UNAUTHORIZED_ERROR_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:[a-z]+\s+)?error\s*:\s*)?unauthorized(?=$|[\s:.,!])"
+    r"|(?:401|http|status|code|error)[\"':=\s]+unauthorized\b"
+    r"|\bunauthorized\s+(?:access|request|client|key|token|credentials?)\b"
+    r")"
+)
+
+
+def _is_provider_auth_clause(clause: str) -> bool:
+    """Evaluate a single diagnostic clause for provider auth failure."""
+    cleaned = clause.strip()
+    if not cleaned:
+        return False
+    return (
+        any(marker in cleaned for marker in _PROVIDER_AUTH_ERROR_MARKERS)
+        or bool(_HTTP_401_RE.search(cleaned))
+        or bool(_UNAUTHORIZED_ERROR_RE.search(cleaned))
+    )
+
+
+def _is_provider_auth_error(lower_detail: str) -> bool:
+    """Match upstream provider 401 / invalid API key authentication failures."""
+    return any(
+        _is_provider_auth_clause(clause) for clause in re.split(r"[;\n]+", lower_detail)
+    )
+
+
 def format_chat_ai_user_error(
     response_text: str,
     *,
     is_admin: bool = False,
     ai_provider: str = "",
     ai_model: str = "",
+    credential_source: str | None = None,
 ) -> str:
     """Map raw sidecar/AI errors to user-friendly chat messages.
 
@@ -1999,21 +2072,6 @@ def format_chat_ai_user_error(
         return text
     lower = text.lower()
 
-    friendly = normalize_provider(ai_provider)
-    generic_auth_markers = (
-        "authentication required",
-        "not authenticated",
-        "not logged in",
-    )
-    if any(s in lower for s in generic_auth_markers):
-        label = friendly or "AI"
-        if not is_admin:
-            return f"{label} authentication failed. Contact an administrator."
-        return (
-            f"{label} authentication failed. Check provider credentials in "
-            "Server Settings → AI."
-        )
-
     # True lost-session cases from sidecar ("Session <id> not found"), not URL paths
     if _is_lost_session_error(lower):
         return "AI session expired. Please try sending your message again."
@@ -2028,7 +2086,38 @@ def format_chat_ai_user_error(
     # chat, ask for a grant — so it must not be replaced by "please try again".
     if _is_rootcoz_actionable_error(text):
         return text
+
+    if _is_provider_auth_error(lower):
+        label = resolve_cached_provider_spelling(ai_provider) or "AI"
+        if credential_source == "user":
+            return (
+                f"{label} authentication failed. Check your API key in "
+                "Profile Settings."
+            )
+        if not is_admin:
+            return f"{label} authentication failed. Contact an administrator."
+        return (
+            f"{label} authentication failed. Check provider credentials in "
+            "Server Settings → Analysis."
+        )
     return "AI call failed. Please try again."
+
+
+def _collapse_failed_turn_signal(result: AIResult) -> AIResult:
+    """Collapse a failed turn to fixed retry/auth signals without echoing raw text."""
+    # Prefer the explicit diagnostic error when supplied: partial assistant text
+    # emitted before a transient failure can quote example errors (such as
+    # `{"statusCode":401}`) that are not the failure cause.
+    diagnostic = (result.error or "").strip() or (result.text or "").strip()
+    lower = diagnostic.lower()
+    text = (
+        "session not found"
+        if _is_lost_session_error(lower)
+        else "authentication required"
+        if _is_provider_auth_error(lower)
+        else "AI call failed"
+    )
+    return replace_ai_result(result, text=text, error=text if result.error else None)
 
 
 def _is_lost_session_error(lower_detail: str) -> bool:
@@ -2248,24 +2337,7 @@ async def _call_with_safe_error(
                 return result
             # Encoded keys (URL, JSON, base64) and rotated keys cannot be safely
             # removed by literal replacement. Keep only fixed retry/auth signals.
-            detail = f"{result.text} {result.error or ''}".lower()
-            text = (
-                "session not found"
-                if _is_lost_session_error(detail)
-                else "authentication required"
-                if any(
-                    marker in detail
-                    for marker in (
-                        "authentication required",
-                        "not authenticated",
-                        "not logged in",
-                    )
-                )
-                else "AI call failed"
-            )
-            return replace_ai_result(
-                result, text=text, error=text if result.error else None
-            )
+            return _collapse_failed_turn_signal(result)
         # Server: keep the cause, bounded, redacted and printable.
         text = _sanitize_diagnostic(result.text, all_keys) or "AI call failed"
         error = _sanitize_diagnostic(result.error, all_keys) if result.error else None
@@ -3156,24 +3228,7 @@ async def _fail_closed_on_rotation(
             else None,
         )
     else:
-        detail = f"{result.text or ''} {result.error or ''}".lower()
-        text = (
-            "session not found"
-            if _is_lost_session_error(detail)
-            else "authentication required"
-            if any(
-                marker in detail
-                for marker in (
-                    "authentication required",
-                    "not authenticated",
-                    "not logged in",
-                )
-            )
-            else "AI call failed"
-        )
-        collapsed = replace_ai_result(
-            result, text=text, error=text if result.error else None
-        )
+        collapsed = _collapse_failed_turn_signal(result)
     session_id = getattr(result, "session_id", None)
     if session_id:
         try:
@@ -3674,6 +3729,7 @@ __all__ = [
     "normalize_provider",
     "normalize_thinking_level",
     "public_provider_name",
+    "resolve_cached_provider_spelling",
     "resolve_catalog_pair",
     "validate_optional_thinking_level",
 ]
