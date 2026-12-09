@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections import Counter
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import quote
@@ -1388,6 +1387,14 @@ _OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
 ]
 
 
+def _query_groups(items: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """Group query pairs by key, preserving value order within each key."""
+    grouped: dict[str, list[str]] = {}
+    for key, val in items:
+        grouped.setdefault(key, []).append(val)
+    return grouped
+
+
 class TestHttpEndpointContracts:
     @pytest.mark.parametrize(
         (
@@ -1424,7 +1431,9 @@ class TestHttpEndpointContracts:
             nonlocal calls
             calls += 1
             assert (request.method, request.url.path) == (http_method, path)
-            assert Counter(request.url.params.multi_items()) == Counter(query or [])
+            assert _query_groups(request.url.params.multi_items()) == _query_groups(
+                query or []
+            )
             if body is None:
                 assert not request.content
             else:
@@ -1459,7 +1468,9 @@ class TestHttpEndpointContracts:
             nonlocal calls
             calls += 1
             assert request.url.path == path
-            assert Counter(request.url.params.multi_items()) == Counter(query)
+            assert _query_groups(request.url.params.multi_items()) == _query_groups(
+                query
+            )
             if body is not None:
                 assert json.loads(request.content) == body
             return httpx.Response(200, json={})
