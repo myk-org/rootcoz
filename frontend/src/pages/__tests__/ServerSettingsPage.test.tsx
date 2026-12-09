@@ -1260,7 +1260,7 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
     suggested_defaults: {
       greenwave_subject_type: 'brew-build',
       greenwave_default_subject_identifier: 'hco-bundle-registry-container-{tag}',
-      greenwave_default_product_version: 'cnv-{release}',
+      greenwave_default_product_version: 'cnv-{ver}',
       greenwave_default_testcase: '',
     },
   }
@@ -1348,7 +1348,7 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
         'Default subject identifier',
         'hco-bundle-registry-container-{tag}',
       ],
-      ['greenwave_default_product_version', 'Default product version', 'cnv-{release}'],
+      ['greenwave_default_product_version', 'Default product version', 'cnv-{ver}'],
     ] as const) {
       const term = screen.getByTitle(key)
       const def = screen.getByTitle(value)
@@ -1370,7 +1370,7 @@ describe('ServerSettingsPage Import defaults from Greenwave', () => {
         settings: {
           greenwave_subject_type: 'brew-build',
           greenwave_default_subject_identifier: 'hco-bundle-registry-container-{tag}',
-          greenwave_default_product_version: 'cnv-{release}',
+          greenwave_default_product_version: 'cnv-{ver}',
         },
       }),
     )

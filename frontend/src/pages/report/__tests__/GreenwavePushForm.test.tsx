@@ -150,29 +150,24 @@ describe('GreenwavePushForm', () => {
     expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
   })
 
-  it('renders Testcase and Product version as stacked 2-row scrollable textareas and strips CR/LF line breaks', async () => {
-    const user = userEvent.setup()
+  it('renders Subject identifier, Testcase, and Product version as uniform single-line inputs', () => {
     renderForm()
 
-    for (const label of ['Testcase (required)', 'Product version (required)']) {
+    for (const label of [
+      'Subject identifier (required)',
+      'Testcase (required)',
+      'Product version (required)',
+    ]) {
       const field = screen.getByLabelText(label)
-      expect(field.tagName).toBe('TEXTAREA')
-      expect(field).toHaveAttribute('rows', '2')
-      expect(field).toHaveClass('overflow-y-auto')
+      expect(field.tagName).toBe('INPUT')
+      expect(field).toHaveClass('h-9')
       expect(field.closest('[class*="grid-cols"]')).toBeNull()
-
-      await user.click(field)
-      await user.type(field, 'alpha{Enter}beta')
-      expect(field).toHaveValue('alphabeta')
-
-      await user.clear(field)
-      await user.paste('line1\r\nline2\nline3\r')
-      expect(field).toHaveValue('line1line2line3')
     }
+
+    expect(screen.getByLabelText('Waiver comment (optional)').tagName).toBe('TEXTAREA')
   })
 
-  it('leaves untouched pre-filled textareas unlocked for late resolvedDefaults updates on Enter or no-op newline paste', async () => {
-    const user = userEvent.setup()
+  it('keeps untouched pre-filled inputs unlocked for late resolvedDefaults updates', () => {
     const initial = makeReportState({
       result: makeResult(),
       metadata: {
@@ -202,27 +197,9 @@ describe('GreenwavePushForm', () => {
     expect(screen.queryByRole('checkbox')).toBeNull()
     expect(pushButton).toHaveProperty('disabled', false)
 
-    for (const [label, initialValue] of [
-      ['Testcase (required)', 'cnv-qe.tier-2.cnv-e2e-tier2'],
-      ['Product version (required)', 'ocp-4.18'],
-    ] as const) {
-      const field = screen.getByLabelText(label) as HTMLTextAreaElement
-      expect(field).toHaveValue(initialValue)
-
-      await user.click(field)
-      await user.keyboard('{Enter}')
-      expect(field).toHaveValue(initialValue)
-      expect(pushButton).toHaveProperty('disabled', false)
-
-      await user.paste('\r\n')
-      expect(field).toHaveValue(initialValue)
-      expect(pushButton).toHaveProperty('disabled', false)
-
-      field.setSelectionRange(0, field.value.length)
-      await user.paste(`${initialValue}\r\n`)
-      expect(field).toHaveValue(initialValue)
-      expect(pushButton).toHaveProperty('disabled', false)
-    }
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('hco-4.18-42')
+    expect(screen.getByLabelText('Testcase (required)')).toHaveValue('cnv-qe.tier-2.cnv-e2e-tier2')
+    expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.18')
 
     const updated = makeReportState({
       result: makeResult(),
@@ -249,8 +226,74 @@ describe('GreenwavePushForm', () => {
       </StateCtx.Provider>,
     )
 
+    expect(screen.getByLabelText('Subject identifier (required)')).toHaveValue('hco-4.19-42')
     expect(screen.getByLabelText('Testcase (required)')).toHaveValue('updated.tier-2.cnv-e2e-tier2')
     expect(screen.getByLabelText('Product version (required)')).toHaveValue('ocp-4.19')
+  })
+
+  it('shows a concise missing-placeholder hint under empty inputs with unresolved templates and hides it once the user types', async () => {
+    const user = userEvent.setup()
+    const state = makeReportState({
+      result: makeResult(),
+      metadata: {
+        job_name: 'cnv-e2e-tier2',
+        team: null,
+        tier: null,
+        version: 'v4.19',
+        labels: [],
+      },
+      greenwaveTagVars: undefined,
+      capabilities: makeCapabilities({
+        greenwave_defaults: {
+          subject_identifier: 'hco-bundle-registry-container-{tag}',
+          testcase: '{team}.{tier}.{job_name}',
+          product_version: 'foo-v{ver}',
+          waiver_comment: '',
+        },
+      }),
+    })
+
+    render(
+      <StateCtx.Provider value={state}>
+        <GreenwavePushForm jobId="job-1" />
+      </StateCtx.Provider>,
+    )
+
+    const subjectInput = screen.getByLabelText('Subject identifier (required)')
+    const testcaseInput = screen.getByLabelText('Testcase (required)')
+    const productVersionInput = screen.getByLabelText('Product version (required)')
+
+    // {ver} fell back to metadata.version (stripping leading v), so Product version resolves with no hint
+    expect(productVersionInput).toHaveValue('foo-v4.19')
+    expect(productVersionInput.getAttribute('aria-describedby')).toBeNull()
+
+    // Subject identifier failed to resolve {tag} -> muted hint rendered & wired via aria-describedby
+    expect(subjectInput).toHaveValue('')
+    const subjectHintId = subjectInput.getAttribute('aria-describedby')
+    expect(subjectHintId).toBeTruthy()
+    const subjectHint = document.getElementById(subjectHintId!)
+    expect(subjectHint).not.toBeNull()
+    expect(subjectHint).toHaveClass('text-xs', 'text-text-tertiary')
+    expect(subjectHint?.textContent).toBe(
+      'Template hco-bundle-registry-container-{tag} needs {tag} — add a build tag or enter a value.',
+    )
+    expect(subjectHint?.querySelectorAll('code').length).toBe(2)
+
+    // Testcase failed to resolve {team} and {tier} -> generic hint rendered & wired via aria-describedby
+    expect(testcaseInput).toHaveValue('')
+    const testcaseHintId = testcaseInput.getAttribute('aria-describedby')
+    expect(testcaseHintId).toBeTruthy()
+    const testcaseHint = document.getElementById(testcaseHintId!)
+    expect(testcaseHint?.textContent).toBe(
+      'Template {team}.{tier}.{job_name} needs {team} and {tier} — enter a value.',
+    )
+
+    // Typing a custom value into Subject identifier hides its hint while keeping Testcase's hint visible
+    await user.type(subjectInput, 'custom-nvr-1.0')
+    expect(subjectInput).toHaveValue('custom-nvr-1.0')
+    expect(subjectInput.getAttribute('aria-describedby')).toBeNull()
+    expect(document.getElementById(subjectHintId!)).toBeNull()
+    expect(document.getElementById(testcaseHintId!)).not.toBeNull()
   })
 
   it('renders live multi-line WaiverDB comment preview with username, classifications, reviewers, and appends multi-line optional note live', () => {

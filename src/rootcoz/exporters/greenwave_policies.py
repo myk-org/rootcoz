@@ -104,6 +104,8 @@ _FILLER_TOKENS: frozenset[str] = frozenset(
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _GLOB_SPLIT_RE = re.compile(r"[*?\[]")
 _TRAILING_VERSION_TOKEN_RE = re.compile(r"[-_]v?\d[^-_]*$")
+_V_VERSION_SUFFIX_RE = re.compile(r"^v(?:\d|\*)")
+_MINOR_VERSION_END_RE = re.compile(r"(?:^|[-_vV])\d+\.\d+$")
 
 _PolicyCacheKey = tuple[str, bool, str]
 
@@ -303,23 +305,46 @@ def _policy_matches_query(policy: dict[str, Any], query_lower: str) -> bool:
     return False
 
 
-def _derive_product_version_prefix(patterns: Sequence[str]) -> str:
-    """Derive a common prefix ending in ``-`` or ``_`` before ``v?\\d+``."""
+def _derive_product_version_prefixes(patterns: Sequence[str]) -> tuple[str, str]:
+    """Derive ``(subject_prefix, pv_prefix)`` from policy ``product_versions`` globs.
+
+    ``subject_prefix`` ends in ``-`` or ``_`` before ``v?\\d+`` so
+    ``{subject_prefix}{tag}`` avoids doubling a leading ``v`` already present
+    on build tags. When every non-wildcard pattern places ``v`` immediately
+    after that separator before digits (or ``*``), ``pv_prefix`` preserves that
+    ``v`` so ``{pv_prefix}{ver}`` pairs cleanly with bare numeric ``{ver}``.
+    """
     candidates = [p for p in patterns if p and p != "*" and not p.startswith("*")]
     if not candidates:
-        return ""
-    prefix = os.path.commonprefix(candidates)
-    prefix = _GLOB_SPLIT_RE.split(prefix, maxsplit=1)[0]
-    if not prefix:
-        return ""
-    if len(prefix) >= 2 and prefix[-1] == "v" and prefix[-2] in ("-", "_"):
-        prefix = prefix[:-1]
-    elif match := _TRAILING_VERSION_TOKEN_RE.search(prefix):
-        prefix = prefix[: match.start() + 1]
-    elif not prefix.endswith(("-", "_")):
-        sep_idx = max(prefix.rfind("-"), prefix.rfind("_"))
-        prefix = prefix[: sep_idx + 1] if sep_idx >= 0 else ""
-    return sanitize_gating_identifier(prefix) or ""
+        return "", ""
+    raw_prefix = os.path.commonprefix(candidates)
+    raw_prefix = _GLOB_SPLIT_RE.split(raw_prefix, maxsplit=1)[0]
+    if not raw_prefix:
+        return "", ""
+    if len(raw_prefix) >= 2 and raw_prefix[-1] == "v" and raw_prefix[-2] in ("-", "_"):
+        base_prefix = raw_prefix[:-1]
+    elif match := _TRAILING_VERSION_TOKEN_RE.search(raw_prefix):
+        base_prefix = raw_prefix[: match.start() + 1]
+    elif not raw_prefix.endswith(("-", "_")):
+        sep_idx = max(raw_prefix.rfind("-"), raw_prefix.rfind("_"))
+        base_prefix = raw_prefix[: sep_idx + 1] if sep_idx >= 0 else ""
+    else:
+        base_prefix = raw_prefix
+    if not base_prefix:
+        return "", ""
+    subject_prefix = sanitize_gating_identifier(base_prefix) or ""
+    if not subject_prefix:
+        return "", ""
+    uses_v_prefix = all(
+        _V_VERSION_SUFFIX_RE.match(candidate[len(base_prefix) :]) is not None
+        for candidate in candidates
+    )
+    pv_prefix = (
+        sanitize_gating_identifier(f"{base_prefix}v") or ""
+        if uses_v_prefix
+        else subject_prefix
+    )
+    return subject_prefix, pv_prefix
 
 
 async def inspect_greenwave_policies(
@@ -392,11 +417,17 @@ async def inspect_greenwave_policies(
     product_version_patterns = sorted(pv_set)
     testcases = sorted(testcase_set)
 
-    prefix = _derive_product_version_prefix(product_version_patterns)
+    subject_prefix, pv_prefix = _derive_product_version_prefixes(
+        product_version_patterns
+    )
     suggested_defaults = {
         "greenwave_subject_type": dominant_subject_type,
-        "greenwave_default_subject_identifier": f"{prefix}{{tag}}" if prefix else "",
-        "greenwave_default_product_version": f"{prefix}{{ver}}" if prefix else "",
+        "greenwave_default_subject_identifier": (
+            f"{subject_prefix}{{tag}}" if subject_prefix else ""
+        ),
+        "greenwave_default_product_version": (
+            f"{pv_prefix}{{ver}}" if pv_prefix else ""
+        ),
         "greenwave_default_testcase": "",
     }
 
@@ -797,6 +828,22 @@ async def _query_decision_contexts(
     return decision_checked, statuses, job_result_matches
 
 
+def _product_version_matches_pattern(pv: str, pattern: str) -> bool:
+    """Return True when *pv* matches a Greenwave ``product_versions`` glob.
+
+    Checks exact ``fnmatchcase`` first, then allows a ``major.minor`` *pv*
+    (e.g. ``foo-v4.19`` or ``foo-4.19``) to match a patch-wildcard pattern
+    (e.g. ``foo-v4.19.*``) via ``f"{pv}.0"``.
+    """
+    if not pv or not pattern:
+        return False
+    if fnmatch.fnmatchcase(pv, pattern):
+        return True
+    if pattern.endswith(".*") and _MINOR_VERSION_END_RE.search(pv):
+        return fnmatch.fnmatchcase(f"{pv}.0", pattern)
+    return False
+
+
 async def suggest_greenwave_testcases(
     settings: Settings,
     *,
@@ -872,7 +919,8 @@ async def suggest_greenwave_testcases(
                 else []
             )
             if any(
-                clean_pv != "*" and fnmatch.fnmatchcase(clean_product_version, clean_pv)
+                clean_pv != "*"
+                and _product_version_matches_pattern(clean_product_version, clean_pv)
                 for clean_pv in clean_pvs
             ):
                 specific_matches.append(policy)

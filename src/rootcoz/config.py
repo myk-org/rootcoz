@@ -108,7 +108,7 @@ DB_ONLY_SETTINGS = frozenset({"jira_auth_mode", "greenwave_auth_mode"})
 
 #: Built-in ReDoS-safe build-tag regex used when ``GREENWAVE_TAG_PATTERN`` is unset.
 DEFAULT_GREENWAVE_TAG_PATTERN = (
-    r"^(?P<ver>v?\d+\.\d+\.\d+)(?:\.[A-Za-z0-9]+)?-\d+(?:\.[A-Za-z0-9_]+)?$"
+    r"^v?(?P<ver>\d+\.\d+(?:\.\d+)?)(?:\.[A-Za-z0-9]+)?-\d+(?:\.[A-Za-z0-9_]+)?$"
 )
 
 #: Shared discovery hint for Greenwave/WaiverDB policy and permission endpoints.

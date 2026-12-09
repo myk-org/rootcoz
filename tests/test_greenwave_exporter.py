@@ -4274,15 +4274,19 @@ class TestGreenwaveTemplateAndDefaults:
         [
             (
                 ["v5.0.1.rhel9-32"],
-                {"tag": "v5.0.1.rhel9-32", "ver": "v5.0.1"},
+                {"tag": "v5.0.1.rhel9-32", "ver": "5.0.1"},
             ),
             (
                 ["v4.12.40-21"],
-                {"tag": "v4.12.40-21", "ver": "v4.12.40"},
+                {"tag": "v4.12.40-21", "ver": "4.12.40"},
             ),
             (
                 ["1.2.3-4.el9"],
                 {"tag": "1.2.3-4.el9", "ver": "1.2.3"},
+            ),
+            (
+                ["9.4-12"],
+                {"tag": "9.4-12", "ver": "9.4"},
             ),
             (
                 [
@@ -4293,7 +4297,7 @@ class TestGreenwaveTemplateAndDefaults:
                     "4.22",
                     "v5.0.1.rhel9-32",
                 ],
-                {"tag": "v5.0.1.rhel9-32", "ver": "v5.0.1"},
+                {"tag": "v5.0.1.rhel9-32", "ver": "5.0.1"},
             ),
             (
                 [
@@ -4310,7 +4314,7 @@ class TestGreenwaveTemplateAndDefaults:
     def test_extract_greenwave_tag_vars_builtin_default_pattern(
         self, pattern: str | None, tags: list[str], expected: dict[str, str]
     ):
-        """Built-in build-tag pattern extracts {tag} and {ver} when GREENWAVE_TAG_PATTERN is unset/blank."""
+        """Built-in build-tag pattern extracts {tag} and bare numeric {ver} when GREENWAVE_TAG_PATTERN is unset/blank."""
         assert extract_greenwave_tag_vars(tags, pattern) == expected
 
     def test_extract_greenwave_tag_vars_custom_pattern_wins_without_builtin_fallback(
@@ -4329,7 +4333,7 @@ class TestGreenwaveTemplateAndDefaults:
         """Templates referencing {tag} and {ver} resolve automatically without GREENWAVE_TAG_PATTERN."""
         settings = _make_settings(
             GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER="hco-bundle-registry-container-{tag}",
-            GREENWAVE_DEFAULT_PRODUCT_VERSION="hco-bundle-registry-container-{ver}",
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="hco-bundle-registry-container-v{ver}",
         )
         assert settings.greenwave_tag_pattern == ""
         ctx = _make_context(
@@ -4346,6 +4350,120 @@ class TestGreenwaveTemplateAndDefaults:
             == "hco-bundle-registry-container-v5.0.1.rhel9-32"
         )
         assert defaults["product_version"] == "hco-bundle-registry-container-v5.0.1"
+
+    def test_resolve_defaults_ver_falls_back_to_metadata_version_without_doubling_v(
+        self,
+    ):
+        """{ver} falls back to metadata.version (stripping leading v/V), while tag capture wins."""
+        v_settings = _make_settings(
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="foo-v{ver}",
+        )
+        # 1. With matching build tag -> tag capture wins over metadata.version
+        with_tag = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            tags=["v5.0.1.rhel9-32"],
+            job_metadata={"version": "4.19"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        assert (
+            resolve_greenwave_defaults(with_tag, settings=v_settings)["product_version"]
+            == "foo-v5.0.1"
+        )
+
+        # 2. Without matching tag -> metadata.version populates {ver}, stripping leading v/V
+        for raw_version in ("4.19", "v4.19", "V4.19"):
+            no_tag = _make_context(
+                [_failure("test_a", "INFRASTRUCTURE")],
+                tags=["nightly"],
+                job_metadata={"version": raw_version},
+                subject_identifier=None,
+                testcase=None,
+                product_version=None,
+                waiver_comment=None,
+            )
+            assert (
+                resolve_greenwave_defaults(no_tag, settings=v_settings)[
+                    "product_version"
+                ]
+                == "foo-v4.19"
+            )
+
+        # 3. Without tag and without usable metadata.version -> fails closed (None)
+        for empty_version in ("", "v", "V"):
+            no_ver = _make_context(
+                [_failure("test_a", "INFRASTRUCTURE")],
+                tags=["nightly"],
+                job_metadata={"version": empty_version},
+                subject_identifier=None,
+                testcase=None,
+                product_version=None,
+                waiver_comment=None,
+            )
+            assert (
+                resolve_greenwave_defaults(no_ver, settings=v_settings)[
+                    "product_version"
+                ]
+                is None
+            )
+
+        # 4. Non-v product template resolves identically with or without a tag
+        rhel_settings = _make_settings(
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="rhel-{ver}",
+        )
+        rhel_with_tag = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            tags=["9.4-12"],
+            job_metadata={"version": "9.3"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        rhel_no_tag = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            tags=[],
+            job_metadata={"version": "9.4"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        assert (
+            resolve_greenwave_defaults(rhel_with_tag, settings=rhel_settings)[
+                "product_version"
+            ]
+            == "rhel-9.4"
+        )
+        assert (
+            resolve_greenwave_defaults(rhel_no_tag, settings=rhel_settings)[
+                "product_version"
+            ]
+            == "rhel-9.4"
+        )
+
+        # 5. Custom GREENWAVE_TAG_PATTERN explicitly capturing (?P<ver>...) wins over metadata.version
+        custom_settings = _make_settings(
+            GREENWAVE_TAG_PATTERN=r"^custom-(?P<ver>v\d+\.\d+)$",
+            GREENWAVE_DEFAULT_PRODUCT_VERSION="pkg-{ver}",
+        )
+        custom_ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            tags=["custom-v8.2"],
+            job_metadata={"version": "7.0"},
+            subject_identifier=None,
+            testcase=None,
+            product_version=None,
+            waiver_comment=None,
+        )
+        assert (
+            resolve_greenwave_defaults(custom_ctx, settings=custom_settings)[
+                "product_version"
+            ]
+            == "pkg-v8.2"
+        )
 
     def test_get_result_exposes_builtin_greenwave_tag_vars_when_pattern_unset(
         self, tmp_path
@@ -4386,7 +4504,7 @@ class TestGreenwaveTemplateAndDefaults:
                 assert resp.status_code == 200
                 assert resp.json()["greenwave_tag_vars"] == {
                     "tag": "v5.0.1.rhel9-32",
-                    "ver": "v5.0.1",
+                    "ver": "5.0.1",
                 }
 
     def test_extract_greenwave_tag_vars_strips_url_userinfo_before_capture(self):

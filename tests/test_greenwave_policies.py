@@ -420,10 +420,87 @@ class TestInspectGreenwavePolicies:
                 "hco-bundle-registry-container-{tag}"
             ),
             "greenwave_default_product_version": (
-                "hco-bundle-registry-container-{ver}"
+                "hco-bundle-registry-container-v{ver}"
             ),
             "greenwave_default_testcase": "",
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("patterns", "expected_subject", "expected_pv"),
+        [
+            (
+                ["foo-v4.19.*", "foo-v5.0.*"],
+                "foo-{tag}",
+                "foo-v{ver}",
+            ),
+            (
+                ["foo-v4.19.*", "foo-v4.20.*"],
+                "foo-{tag}",
+                "foo-v{ver}",
+            ),
+            (
+                ["foo-v4.19.*"],
+                "foo-{tag}",
+                "foo-v{ver}",
+            ),
+            (
+                ["foo_v4.19.*"],
+                "foo_{tag}",
+                "foo_v{ver}",
+            ),
+            (
+                ["rhel-9.*", "rhel-10.*"],
+                "rhel-{tag}",
+                "rhel-{ver}",
+            ),
+            (
+                ["rhel-9.*"],
+                "rhel-{tag}",
+                "rhel-{ver}",
+            ),
+            (
+                ["foo-value-1", "foo-version-2"],
+                "foo-{tag}",
+                "foo-{ver}",
+            ),
+            (
+                ["foo-v4.19.*", "foo-5.0.*"],
+                "foo-{tag}",
+                "foo-{ver}",
+            ),
+        ],
+    )
+    async def test_inspect_derives_subject_and_pv_prefixes_generically(
+        self,
+        patterns: list[str],
+        expected_subject: str,
+        expected_pv: str,
+    ):
+        policies = [
+            {
+                "id": f"pol-{idx}",
+                "decision_context": "ctx_release",
+                "subject_type": "product-build",
+                "product_versions": [pat],
+                "rules": [{"test_case_name": f"gate.tc.{idx}"}],
+            }
+            for idx, pat in enumerate(patterns)
+        ]
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"policies": policies})
+
+        settings = _make_settings(greenwave_policy_url=POLICY_API)
+        with _mock_async_http(handler):
+            res = await inspect_greenwave_policies(settings)
+
+        assert res["suggested_defaults"]["greenwave_default_subject_identifier"] == (
+            expected_subject
+        )
+        assert res["suggested_defaults"]["greenwave_default_product_version"] == (
+            expected_pv
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -776,6 +853,112 @@ class TestSuggestGreenwaveTestcases:
         assert fallback["candidates"][0]["policy_id"] == "wildcard-pb"
         assert fallback["recommended_testcase"] == ""
         assert fallback["recommendation_reason"] == "ambiguous"
+
+    @pytest.mark.asyncio
+    async def test_minor_version_product_version_matches_patch_glob_narrowly(self):
+        """Minor-version product_version (e.g. foo-v4.19) matches foo-v4.19.* and foo-v4.*, not siblings."""
+        policies = [
+            {
+                "id": "major-4",
+                "decision_context": "ctx_4",
+                "subject_type": "product-build",
+                "product_versions": ["foo-v4.*"],
+                "rules": [{"test_case_name": "foo.major.gate"}],
+            },
+            {
+                "id": "minor-4-19",
+                "decision_context": "ctx_419",
+                "subject_type": "product-build",
+                "product_versions": ["foo-v4.19.*"],
+                "rules": [{"test_case_name": "foo.419.gate"}],
+            },
+            {
+                "id": "minor-4-20",
+                "decision_context": "ctx_420",
+                "subject_type": "product-build",
+                "product_versions": ["foo-v4.20.*"],
+                "rules": [{"test_case_name": "foo.420.gate"}],
+            },
+            {
+                "id": "minor-4-190",
+                "decision_context": "ctx_4190",
+                "subject_type": "product-build",
+                "product_versions": ["foo-v4.190.*"],
+                "rules": [{"test_case_name": "foo.4190.gate"}],
+            },
+            {
+                "id": "minor-5-0",
+                "decision_context": "ctx_50",
+                "subject_type": "product-build",
+                "product_versions": ["foo-v5.0.*"],
+                "rules": [{"test_case_name": "foo.50.gate"}],
+            },
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/policies"):
+                return httpx.Response(200, json={"policies": policies})
+            return httpx.Response(200, json={"unsatisfied_requirements": []})
+
+        settings = _make_settings(greenwave_policy_url=POLICY_BASE)
+        with _mock_async_http(handler):
+            minor_res = await suggest_greenwave_testcases(
+                settings,
+                job_name="foo-job",
+                subject_type="product-build",
+                product_version="foo-v4.19",
+            )
+            patch_res = await suggest_greenwave_testcases(
+                settings,
+                job_name="foo-job",
+                subject_type="product-build",
+                product_version="foo-v4.19.1",
+            )
+            prefix_only_res = await suggest_greenwave_testcases(
+                settings,
+                job_name="foo-job",
+                subject_type="product-build",
+                product_version="foo-v4.1",
+            )
+
+        assert {c["testcase"] for c in minor_res["candidates"]} == {
+            "foo.419.gate",
+            "foo.major.gate",
+        }
+        assert {c["testcase"] for c in patch_res["candidates"]} == {
+            "foo.419.gate",
+            "foo.major.gate",
+        }
+        # foo-v4.1 matches foo-v4.* only — never foo-v4.19.* or foo-v4.190.*
+        assert {c["testcase"] for c in prefix_only_res["candidates"]} == {
+            "foo.major.gate",
+        }
+
+    @pytest.mark.parametrize(
+        ("product_version", "pattern", "expected"),
+        [
+            ("foo-v4.19", "foo-v4.19.*", True),
+            ("foo-4.19", "foo-4.19.*", True),
+            ("foo_4.19", "foo_4.19.*", True),
+            ("4.19", "4.19.*", True),
+            ("foo", "foo.*", False),
+            ("foo-v4", "foo-v4.*", False),
+            ("foo-4", "foo-4.*", False),
+            ("foo-v4.19.1", "foo-v4.19.*", True),
+            ("foo-v4.19.1", "foo-v4.19.1.*", False),
+        ],
+    )
+    def test_product_version_matches_pattern_patch_fallback_requires_minor_version(
+        self,
+        product_version: str,
+        pattern: str,
+        expected: bool,
+    ):
+        """Patch ``.0`` fallback applies only when pv ends in a major.minor version."""
+        assert (
+            gw_policies._product_version_matches_pattern(product_version, pattern)
+            is expected
+        )
 
     @pytest.mark.asyncio
     async def test_greenwave_product_scopes_subject_policies_and_decision_probes(self):
@@ -2859,7 +3042,7 @@ class TestGreenwavePolicyApiEndpoints:
                 "hco-bundle-registry-container-{tag}"
             ),
             "GREENWAVE_DEFAULT_PRODUCT_VERSION": (
-                "hco-bundle-registry-container-{ver}"
+                "hco-bundle-registry-container-v{ver}"
             ),
         }
 
@@ -3067,7 +3250,7 @@ class TestGreenwavePolicyApiEndpoints:
         env = {
             "GREENWAVE_POLICY_URL": POLICY_BASE,
             "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER": "acme-{tag}",
-            "GREENWAVE_DEFAULT_PRODUCT_VERSION": "acme-{ver}",
+            "GREENWAVE_DEFAULT_PRODUCT_VERSION": "acme-v{ver}",
         }
 
         async def _seed() -> None:

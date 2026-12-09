@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest'
 import {
   composeGreenwaveCommentPreview,
+  findUnresolvedTemplatePlaceholders,
   renderGreenwaveTemplate,
   resolveGreenwaveDefaults,
+  resolveGreenwaveUnresolvedTemplates,
 } from '../greenwaveDefaults'
 import { reviewKey } from '../reviewKey'
 import type { AnalysisResult, Capabilities, FailureAnalysis, JobMetadata, ReviewState } from '@/types'
@@ -97,6 +99,33 @@ describe('renderGreenwaveTemplate', () => {
     expect(renderGreenwaveTemplate(undefined, {})).toBe('')
     expect(renderGreenwaveTemplate('   ', {})).toBe('')
     expect(renderGreenwaveTemplate('  static-product-1.0  ', {})).toBe('static-product-1.0')
+  })
+})
+
+describe('findUnresolvedTemplatePlaceholders', () => {
+  it('returns deduplicated missing or blank placeholders in order of appearance', () => {
+    expect(
+      findUnresolvedTemplatePlaceholders('{team}.{tier}.{job_name}-{team}-{release}', {
+        job_name: 'e2e',
+        tier: '   ',
+      }),
+    ).toEqual(['team', 'tier', 'release'])
+  })
+
+  it('returns empty array when template is empty, static, or all placeholders resolve', () => {
+    expect(findUnresolvedTemplatePlaceholders(undefined, {})).toEqual([])
+    expect(findUnresolvedTemplatePlaceholders(null, {})).toEqual([])
+    expect(findUnresolvedTemplatePlaceholders('   ', {})).toEqual([])
+    expect(findUnresolvedTemplatePlaceholders('static-value-{OTHER}', {})).toEqual([])
+    expect(
+      findUnresolvedTemplatePlaceholders('foo-v{ver}-{tag}', { ver: '4.19', tag: 'v4.19.0' }),
+    ).toEqual([])
+  })
+
+  it('ignores prototype property names like constructor and treats them as missing', () => {
+    expect(findUnresolvedTemplatePlaceholders('{job_name}-{constructor}', { job_name: 'e2e' })).toEqual([
+      'constructor',
+    ])
   })
 })
 
@@ -812,6 +841,140 @@ describe('resolveGreenwaveDefaults', () => {
         }),
       }).waiverComment,
     ).toBe('See https://host/cnv-e2e-tier2')
+  })
+
+  it('populates {ver} from metadata.version (stripping leading v/V) when greenwaveTagVars has no ver, while tag ver wins when present', () => {
+    const capabilities = makeCapabilities({
+      greenwave_defaults: {
+        subject_identifier: 'hco-bundle-registry-container-{tag}',
+        testcase: 'cnv-qe.test',
+        product_version: 'foo-v{ver}',
+        waiver_comment: '',
+      },
+    })
+
+    // No build tag: metadata.version populates {ver}
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata: { job_name: 'cnv-e2e-tier2', team: null, tier: null, version: '4.19', labels: [] },
+        greenwaveTagVars: null,
+        capabilities,
+      }),
+    ).toEqual({
+      subjectIdentifier: '',
+      testcase: 'cnv-qe.test',
+      productVersion: 'foo-v4.19',
+      waiverComment: '',
+    })
+
+    // Leading v/V stripped from metadata.version so foo-v{ver} never doubles the v
+    for (const rawVersion of ['v4.19', 'V4.19', 'vv4.19']) {
+      expect(
+        resolveGreenwaveDefaults({
+          result: makeResult(),
+          metadata: {
+            job_name: 'cnv-e2e-tier2',
+            team: null,
+            tier: null,
+            version: rawVersion,
+            labels: [],
+          },
+          greenwaveTagVars: { tag: 'v4.19.0.rhel9-12' },
+          capabilities,
+        }).productVersion,
+      ).toBe('foo-v4.19')
+    }
+
+    // Version consisting solely of leading v/V fails closed
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata: { job_name: 'cnv-e2e-tier2', team: null, tier: null, version: 'v', labels: [] },
+        greenwaveTagVars: null,
+        capabilities,
+      }).productVersion,
+    ).toBe('')
+
+    // Tag-captured ver takes precedence over metadata.version
+    expect(
+      resolveGreenwaveDefaults({
+        result: makeResult(),
+        metadata: { job_name: 'cnv-e2e-tier2', team: null, tier: null, version: '4.19', labels: [] },
+        greenwaveTagVars: { tag: 'v4.23.0.rhel9-146', ver: '4.23' },
+        capabilities,
+      }),
+    ).toEqual({
+      subjectIdentifier: 'hco-bundle-registry-container-v4.23.0.rhel9-146',
+      testcase: 'cnv-qe.test',
+      productVersion: 'foo-v4.23',
+      waiverComment: '',
+    })
+  })
+})
+
+describe('resolveGreenwaveUnresolvedTemplates', () => {
+  it('reports configured templates with missing placeholders and returns null when resolved or unset', () => {
+    const capabilities = makeCapabilities({
+      greenwave_defaults: {
+        subject_identifier: 'hco-bundle-registry-container-{tag}',
+        testcase: '{team}.{tier}.{job_name}',
+        product_version: 'foo-v{ver}',
+        waiver_comment: '',
+      },
+    })
+
+    // metadata.version resolves {ver}, while {tag}, {team}, {tier} remain missing
+    expect(
+      resolveGreenwaveUnresolvedTemplates({
+        result: makeResult(),
+        metadata: { job_name: 'cnv-e2e-tier2', team: null, tier: null, version: '4.19', labels: [] },
+        greenwaveTagVars: null,
+        capabilities,
+      }),
+    ).toEqual({
+      subjectIdentifier: {
+        template: 'hco-bundle-registry-container-{tag}',
+        missingPlaceholders: ['tag'],
+      },
+      testcase: {
+        template: '{team}.{tier}.{job_name}',
+        missingPlaceholders: ['team', 'tier'],
+      },
+      productVersion: null,
+    })
+
+    // When metadata.version and tag ver are both absent, {ver} is reported missing
+    expect(
+      resolveGreenwaveUnresolvedTemplates({
+        result: makeResult(),
+        metadata: null,
+        greenwaveTagVars: null,
+        capabilities,
+      }).productVersion,
+    ).toEqual({
+      template: 'foo-v{ver}',
+      missingPlaceholders: ['ver'],
+    })
+
+    // Blank / unset / invisible-only templates report null
+    expect(
+      resolveGreenwaveUnresolvedTemplates({
+        result: makeResult(),
+        capabilities: makeCapabilities({
+          greenwave_defaults: {
+            subject_identifier: '   ',
+            testcase: '',
+            product_version: '\x1b[31m\x1b[0m',
+            waiver_comment: '',
+          },
+        }),
+      }),
+    ).toEqual({
+      subjectIdentifier: null,
+      testcase: null,
+      productVersion: null,
+    })
   })
 })
 

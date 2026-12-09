@@ -220,6 +220,10 @@ def resolve_greenwave_defaults(
         "tier": tier,
         "version": version,
     }
+    if not (variables.get("ver") or "").strip() and version:
+        fallback_ver = version.lstrip("vV").strip()
+        if fallback_ver:
+            variables["ver"] = fallback_ver
 
     subject_template = (
         settings.greenwave_default_subject_identifier if settings is not None else None

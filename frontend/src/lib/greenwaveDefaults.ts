@@ -11,6 +11,17 @@ export interface GreenwaveDefaults {
   waiverComment: string
 }
 
+export interface UnresolvedGreenwaveTemplate {
+  template: string
+  missingPlaceholders: string[]
+}
+
+export interface GreenwaveUnresolvedTemplates {
+  subjectIdentifier: UnresolvedGreenwaveTemplate | null
+  testcase: UnresolvedGreenwaveTemplate | null
+  productVersion: UnresolvedGreenwaveTemplate | null
+}
+
 export interface ResolveGreenwaveDefaultsParams {
   result?: AnalysisResult | null
   metadata?: JobMetadata | null
@@ -135,6 +146,37 @@ function hasMetadataDimension(meta: JobMetadata | null | undefined): meta is Job
   )
 }
 
+const GREENWAVE_TEMPLATE_PLACEHOLDER_RE = /\{([a-z][a-z0-9_]*)\}/g
+
+function placeholderValue(vars: Record<string, string>, name: string): string {
+  return Object.hasOwn(vars, name) ? (vars[name] ?? '').trim() : ''
+}
+
+/**
+ * Return the deduplicated list of `{name}` placeholders in `template` that are
+ * missing from `vars` or resolve to an empty/whitespace string, in order of
+ * appearance. Returns `[]` when the template is empty or all placeholders resolve.
+ */
+export function findUnresolvedTemplatePlaceholders(
+  template: string | null | undefined,
+  vars: Record<string, string>,
+): string[] {
+  const trimmed = (template ?? '').trim()
+  if (!trimmed) return []
+
+  const missing: string[] = []
+  const seen = new Set<string>()
+  for (const match of trimmed.matchAll(GREENWAVE_TEMPLATE_PLACEHOLDER_RE)) {
+    const name = match[1]
+    if (!name || seen.has(name)) continue
+    if (!placeholderValue(vars, name)) {
+      seen.add(name)
+      missing.push(name)
+    }
+  }
+  return missing
+}
+
 /**
  * Render a Greenwave default template against scope + tag variables.
  * Fails closed: if ANY `{name}` placeholder (`[a-z][a-z0-9_]*`) is missing from
@@ -149,8 +191,8 @@ export function renderGreenwaveTemplate(
   if (!trimmed) return ''
 
   let missing = false
-  const rendered = trimmed.replace(/\{([a-z][a-z0-9_]*)\}/g, (_match, name: string) => {
-    const value = Object.hasOwn(vars, name) ? (vars[name] ?? '').trim() : ''
+  const rendered = trimmed.replace(GREENWAVE_TEMPLATE_PLACEHOLDER_RE, (_match, name: string) => {
+    const value = placeholderValue(vars, name)
     if (!value) {
       missing = true
       return ''
@@ -270,20 +312,22 @@ function resolveTemplateOrFallback(
   return sanitizeGatingIdentifier(fallback)
 }
 
-/**
- * Resolve editable defaults for the Greenwave WaiverDB fields (3 required gating
- * identifiers + optional waiver comment), mirroring backend
- * `resolve_greenwave_defaults` precedence 1:1.
- */
-export function resolveGreenwaveDefaults({
+interface GreenwaveTemplateContext {
+  job_name: string
+  build_number: string
+  version: string
+  tag: string
+  vars: Record<string, string>
+}
+
+function buildGreenwaveTemplateContext({
   result,
   metadata,
   childMetadata,
   greenwaveTagVars,
-  capabilities,
   childJobName,
   childBuildNumber,
-}: ResolveGreenwaveDefaultsParams): GreenwaveDefaults {
+}: ResolveGreenwaveDefaultsParams): GreenwaveTemplateContext {
   const { scopedChildJob, job_name, build_number } = resolveScopeIdentity(
     result,
     childJobName,
@@ -310,6 +354,9 @@ export function resolveGreenwaveDefaults({
     }
   }
   const tag = Object.hasOwn(sanitizedTagVars, 'tag') ? sanitizedTagVars.tag : ''
+  const effectiveVer =
+    (Object.hasOwn(sanitizedTagVars, 'ver') ? sanitizedTagVars.ver : '') ||
+    version.replace(/^[vV]+/, '').trim()
 
   const vars: Record<string, string> = {
     ...sanitizedTagVars,
@@ -318,8 +365,50 @@ export function resolveGreenwaveDefaults({
     team,
     tier,
     version,
+    ver: effectiveVer,
   }
-  const templates = capabilities?.greenwave_defaults
+
+  return { job_name, build_number, version, tag, vars }
+}
+
+function inspectUnresolvedTemplate(
+  template: string | undefined,
+  vars: Record<string, string>,
+): UnresolvedGreenwaveTemplate | null {
+  const cleanedTemplate = sanitizeGatingIdentifier(template)
+  if (!cleanedTemplate) return null
+  const missingPlaceholders = findUnresolvedTemplatePlaceholders(cleanedTemplate, vars)
+  if (missingPlaceholders.length === 0) return null
+  return { template: cleanedTemplate, missingPlaceholders }
+}
+
+/**
+ * Inspect explicitly configured Server Settings templates for each required
+ * Greenwave field and report any that failed to resolve due to missing
+ * placeholder values.
+ */
+export function resolveGreenwaveUnresolvedTemplates(
+  params: ResolveGreenwaveDefaultsParams,
+): GreenwaveUnresolvedTemplates {
+  const { vars } = buildGreenwaveTemplateContext(params)
+  const templates = params.capabilities?.greenwave_defaults
+  return {
+    subjectIdentifier: inspectUnresolvedTemplate(templates?.subject_identifier, vars),
+    testcase: inspectUnresolvedTemplate(templates?.testcase, vars),
+    productVersion: inspectUnresolvedTemplate(templates?.product_version, vars),
+  }
+}
+
+/**
+ * Resolve editable defaults for the Greenwave WaiverDB fields (3 required gating
+ * identifiers + optional waiver comment), mirroring backend
+ * `resolve_greenwave_defaults` precedence 1:1.
+ */
+export function resolveGreenwaveDefaults(
+  params: ResolveGreenwaveDefaultsParams,
+): GreenwaveDefaults {
+  const { job_name, build_number, version, tag, vars } = buildGreenwaveTemplateContext(params)
+  const templates = params.capabilities?.greenwave_defaults
 
   const fallbackSubject =
     tag || (job_name && build_number ? `${job_name}-${build_number}` : job_name)

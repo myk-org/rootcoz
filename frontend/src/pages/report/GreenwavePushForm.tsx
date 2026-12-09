@@ -1,11 +1,17 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronDown, ChevronRight, Loader2, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { api, extractApiDetail } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
-import { composeGreenwaveCommentPreview, resolveGreenwaveDefaults, type GreenwaveDefaults } from '@/lib/greenwaveDefaults'
+import {
+  composeGreenwaveCommentPreview,
+  resolveGreenwaveDefaults,
+  resolveGreenwaveUnresolvedTemplates,
+  type GreenwaveDefaults,
+  type UnresolvedGreenwaveTemplate,
+} from '@/lib/greenwaveDefaults'
 import { useReportState } from './reportState'
 import { useExporterPush } from './useExporterPush'
 import { GreenwavePushResultView } from './GreenwavePushResultView'
@@ -32,10 +38,6 @@ function formatMissingFields(fields: string[]): string {
   if (fields.length <= 1) return fields[0] ?? ''
   if (fields.length === 2) return `${fields[0]} and ${fields[1]}`
   return `${fields.slice(0, -1).join(', ')}, and ${fields[fields.length - 1]}`
-}
-
-function stripLineBreaks(value: string): string {
-  return value.replace(/[\r\n]+/g, '')
 }
 
 const SUGGESTION_BADGE_BASE =
@@ -121,40 +123,70 @@ function getRecommendationBanner(
   }
 }
 
-interface SingleLineTextareaFieldProps {
+const BUILTIN_METADATA_VARS = new Set(['job_name', 'build_number', 'team', 'tier', 'version'])
+
+function UnresolvedTemplateHint({
+  id,
+  info,
+}: {
+  id: string
+  info: UnresolvedGreenwaveTemplate
+}) {
+  const needsTag = info.missingPlaceholders.some((name) => !BUILTIN_METADATA_VARS.has(name))
+  const action = needsTag ? 'add a build tag or enter a value.' : 'enter a value.'
+  return (
+    <p id={id} className="text-xs text-text-tertiary break-words">
+      Template <code className="font-mono break-all">{info.template}</code> needs{' '}
+      {info.missingPlaceholders.map((name, idx) => (
+        <Fragment key={name}>
+          {idx > 0 &&
+            (info.missingPlaceholders.length === 2
+              ? ' and '
+              : idx === info.missingPlaceholders.length - 1
+                ? ', and '
+                : ', ')}
+          <code className="font-mono">{`{${name}}`}</code>
+        </Fragment>
+      ))}{' '}
+      — {action}
+    </p>
+  )
+}
+
+interface GreenwaveRequiredFieldProps {
   id: string
   label: string
   value: string
   placeholder: string
   onChange: (value: string) => void
+  unresolvedTemplate: UnresolvedGreenwaveTemplate | null
+  children?: ReactNode
 }
 
-function SingleLineTextareaField({
+function GreenwaveRequiredField({
   id,
   label,
   value,
   placeholder,
   onChange,
-}: SingleLineTextareaFieldProps) {
+  unresolvedTemplate,
+  children,
+}: GreenwaveRequiredFieldProps) {
+  const hintId = `${id}-hint`
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
         {label}
       </label>
-      <Textarea
+      <Input
         id={id}
-        rows={2}
-        className="min-h-0 max-h-20 overflow-y-auto resize-none"
         value={value}
+        onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        onKeyDown={(e) => {
-          if (!e.nativeEvent.isComposing && e.key === 'Enter') e.preventDefault()
-        }}
-        onChange={(e) => {
-          const next = stripLineBreaks(e.target.value)
-          if (next !== value) onChange(next)
-        }}
+        aria-describedby={unresolvedTemplate ? hintId : undefined}
       />
+      {unresolvedTemplate && <UnresolvedTemplateHint id={hintId} info={unresolvedTemplate} />}
+      {children}
     </div>
   )
 }
@@ -187,6 +219,19 @@ export function GreenwavePushForm({
   const resolvedDefaults = useMemo(
     () =>
       resolveGreenwaveDefaults({
+        result: reportResult,
+        metadata,
+        childMetadata,
+        greenwaveTagVars,
+        capabilities,
+        childJobName,
+        childBuildNumber,
+      }),
+    [reportResult, metadata, childMetadata, greenwaveTagVars, capabilities, childJobName, childBuildNumber],
+  )
+  const unresolvedTemplates = useMemo(
+    () =>
+      resolveGreenwaveUnresolvedTemplates({
         result: reportResult,
         metadata,
         childMetadata,
@@ -377,6 +422,19 @@ export function GreenwavePushForm({
 
   const trimmedTestcase = testcase.trim()
 
+  const subjectUnresolved =
+    edits.subjectIdentifier === undefined && !trimmedSubject
+      ? unresolvedTemplates.subjectIdentifier
+      : null
+  const testcaseUnresolved =
+    edits.testcase === undefined && !trimmedTestcase
+      ? unresolvedTemplates.testcase
+      : null
+  const productVersionUnresolved =
+    edits.productVersion === undefined && !trimmedProductVersion
+      ? unresolvedTemplates.productVersion
+      : null
+
   const missingFields = [
     !trimmedSubject && 'subject identifier',
     !trimmedTestcase && 'testcase',
@@ -401,30 +459,27 @@ export function GreenwavePushForm({
   return (
     <div className={scrollable ? 'flex flex-col min-h-0 flex-1 gap-3' : 'space-y-4'}>
       <div className={scrollable ? 'min-h-0 flex-1 overflow-y-auto space-y-3 pr-1' : 'space-y-3'}>
-        <div className="space-y-1.5">
-          <label htmlFor={`${uid}-subject`} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
-            Subject identifier (required)
-          </label>
-          <Input
-            id={`${uid}-subject`}
-            value={subjectIdentifier}
-            onChange={(e) => setField('subjectIdentifier', e.target.value)}
-            placeholder="e.g. my-package-1.2.3-1.el9"
-          />
-        </div>
+        <GreenwaveRequiredField
+          id={`${uid}-subject`}
+          label="Subject identifier (required)"
+          value={subjectIdentifier}
+          placeholder="e.g. my-package-1.2.3-1.el9"
+          onChange={(value) => setField('subjectIdentifier', value)}
+          unresolvedTemplate={subjectUnresolved}
+        />
 
-        <div className="space-y-1.5">
-          <SingleLineTextareaField
-            id={`${uid}-testcase`}
-            label="Testcase (required)"
-            value={testcase}
-            placeholder="e.g. ci.gating.e2e"
-            onChange={(next) => setField('testcase', next)}
-          />
+        <GreenwaveRequiredField
+          id={`${uid}-testcase`}
+          label="Testcase (required)"
+          value={testcase}
+          placeholder="e.g. ci.gating.e2e"
+          onChange={(value) => setField('testcase', value)}
+          unresolvedTemplate={testcaseUnresolved}
+        >
           {recommendationBanner && (
             <p className={recommendationBanner.className}>{recommendationBanner.text}</p>
           )}
-        </div>
+        </GreenwaveRequiredField>
 
         {policyConfigured && (suggestionsLoading || suggestionsError || suggestionCandidates.length > 0) && (
           <div className="space-y-1.5">
@@ -526,12 +581,13 @@ export function GreenwavePushForm({
           </div>
         )}
 
-        <SingleLineTextareaField
+        <GreenwaveRequiredField
           id={`${uid}-product-version`}
           label="Product version (required)"
           value={productVersion}
           placeholder="e.g. product-1.0"
-          onChange={(next) => setField('productVersion', next)}
+          onChange={(value) => setField('productVersion', value)}
+          unresolvedTemplate={productVersionUnresolved}
         />
 
         <div className="space-y-1.5">
