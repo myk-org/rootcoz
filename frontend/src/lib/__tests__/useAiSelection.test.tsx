@@ -47,8 +47,12 @@ const NO_CLAUDE_CATALOG = {
 let catalog: unknown = USER_CATALOG
 
 /** Fallbacks default to a pair this catalog serves; a test overrides them for the rest. */
-function Harness({ provider = 'openai', model = 'gpt-4o' }: { provider?: string; model?: string }) {
-  const { aiProvider, aiModel, aiPending, setAiPair } = useAiSelection(provider, model)
+function Harness({
+  provider = 'openai',
+  model = 'gpt-4o',
+  remember = true,
+}: { provider?: string; model?: string; remember?: boolean }) {
+  const { aiProvider, aiModel, aiPending, setAiPair, resetAiPair } = useAiSelection(provider, model, { remember })
   return (
     <>
       <span data-testid="pair">{`${aiProvider}/${aiModel}`}</span>
@@ -57,6 +61,7 @@ function Harness({ provider = 'openai', model = 'gpt-4o' }: { provider?: string;
       <button onClick={() => setAiPair('claude', '')}>pick provider</button>
       <button onClick={() => setAiPair('', '')}>pick server default</button>
       <button onClick={() => setAiPair('claude', 'sonn', { commit: false })}>type model</button>
+      <button onClick={resetAiPair}>reset</button>
     </>
   )
 }
@@ -72,7 +77,7 @@ function PickerHarness({ provider = '', model = '' }: { provider?: string; model
 }
 
 /** Renders the harness and waits for the provider catalog to land. */
-async function mount(props: { provider?: string; model?: string } = {}) {
+async function mount(props: { provider?: string; model?: string; remember?: boolean } = {}) {
   const view = render(<Harness {...props} />)
   await waitFor(() => expect(get).toHaveBeenCalledWith('/api/ai-models'))
   return view
@@ -329,6 +334,35 @@ describe('useAiSelection', () => {
 
     auth.username = 'bob'
     view.rerender(<Harness />)
+    await waitFor(() => expect(pair()).toBe('openai/gpt-4o'))
+  })
+
+  it('defaults to local-only scoping: ignores remembered pairs, never persists picks, resets cleanly, and clears on account switch', async () => {
+    writeLastAiPair('alice', { provider: 'claude', model: 'sonnet' })
+    const view = await mount({ remember: false })
+
+    // Starts on its fallback, ignoring the chat-remembered pair.
+    await waitFor(() => expect(pair()).toBe('openai/gpt-4o'))
+
+    // Local override updates state without touching lastAiPair.
+    await click('pick complete')
+    await waitFor(() => expect(pair()).toBe('claude/sonnet'))
+    expect(readLastAiPair('alice')?.pair).toEqual({ provider: 'claude', model: 'sonnet' })
+
+    // Explicit clear stays local and does not overwrite lastAiPair either.
+    await click('pick server default')
+    await waitFor(() => expect(pair()).toBe('/'))
+    expect(readLastAiPair('alice')?.pair).toEqual({ provider: 'claude', model: 'sonnet' })
+
+    // Reset reverts to the fallback.
+    await click('reset')
+    await waitFor(() => expect(pair()).toBe('openai/gpt-4o'))
+
+    // An in-tab user switch drops the previous user's local pick.
+    await click('pick complete')
+    await waitFor(() => expect(pair()).toBe('claude/sonnet'))
+    auth.username = 'bob'
+    view.rerender(<Harness remember={false} />)
     await waitFor(() => expect(pair()).toBe('openai/gpt-4o'))
   })
 })

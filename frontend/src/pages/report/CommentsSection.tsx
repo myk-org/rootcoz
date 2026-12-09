@@ -75,17 +75,19 @@ export function CommentsSection({ jobId, testNames, childJobName, childBuildNumb
   const scopedChildJobName = childJobName ?? ''
   const scopedChildBuildNumber = childBuildNumber ?? 0
 
+  const { aiProvider, aiModel, setAiPair } = useAiSelection()
   const { showSuggestion, loading: reviewLoading, error: reviewError, maybeSuggest, dismissSuggestion, confirmSuggestion } = useReviewSuggestion({
     jobId,
     testName: testNames[0],
     childJobName,
     childBuildNumber,
+    aiProvider,
+    aiModel,
   })
 
   const { comments, enrichments } = useReportState()
   const dispatch = useReportDispatch()
   const refreshEnrichments = useRefreshEnrichments()
-  const { aiProvider, aiModel, setAiPair } = useAiSelection()
   const { role } = useAuth()
   const isViewer = role === 'viewer'
   const [text, setText] = useState('')
@@ -273,7 +275,7 @@ export function CommentsSection({ jobId, testNames, childJobName, childBuildNumb
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <span className="text-[10px] font-bold uppercase tracking-wider text-text-tertiary">AI for comment intent</span>
             <div className="w-[160px]">
-              <AnalysisProviderSelect value={aiProvider} onChange={(v) => setAiPair(v, '')} forceServer={false} label="AI Provider for comment intent" />
+              <AnalysisProviderSelect value={aiProvider} onChange={(v) => setAiPair(v, '')} forceServer={false} label="AI Provider for comment intent" allowDefault />
             </div>
             <div className="w-[240px]">
               <AnalysisModelSelect provider={aiProvider} value={aiModel} onChange={(model) => setAiPair(aiProvider, model, { commit: false })} onCommit={(model) => setAiPair(aiProvider, model)} forceServer={false} label="AI Model for comment intent" hideNotice />

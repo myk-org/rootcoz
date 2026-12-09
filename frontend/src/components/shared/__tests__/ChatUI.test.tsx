@@ -157,11 +157,29 @@ it('opens on the remembered pair and offers no server-default reset', async () =
 
 it('ignores a cleared remembered pair so chat starts on the analysed pair', async () => {
   setup()
-  // "Server default" picked in the issue or feedback dialog cannot start a chat.
   localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: '', model: '' }))
   render(page('openai', 'gpt'))
   await waitFor(() => expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt'))
   expect(await screen.findByRole('button', { name: 'Start Chat' })).toBeEnabled()
+})
+
+it('persists an explicit chat pick to localStorage so chat remembers its last pair', async () => {
+  setup()
+  const user = userEvent.setup()
+  render(page('openai', 'gpt'))
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('gpt'))
+
+  await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
+  await user.click(await screen.findByRole('option', { name: /claude.*Server/i }))
+  await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
+  await user.click(await screen.findByRole('option', { name: /sonnet/i }))
+
+  await waitFor(() =>
+    expect(JSON.parse(localStorage.getItem('rootcoz_last_ai_pair:alice') ?? '{}')).toEqual({
+      provider: 'claude',
+      model: 'sonnet',
+    }),
+  )
 })
 
 it('does not POST init after a history load failure', async () => {
