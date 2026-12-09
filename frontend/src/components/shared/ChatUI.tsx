@@ -1462,7 +1462,11 @@ export function ChatUI({
               }}
               onKeyDown={handleKeyDown}
               disabled={inputDisabled}
-              placeholder="Ask a question... (Enter to send, Shift+Enter for newline)"
+              placeholder={
+                isDrawer
+                  ? 'Ask a question... (Enter to send)'
+                  : 'Ask a question... (Enter to send, Shift+Enter for newline)'
+              }
               className="flex-1 min-h-[44px] max-h-[300px] resize-y overflow-y-auto"
               rows={1}
             />

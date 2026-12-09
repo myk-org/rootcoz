@@ -115,7 +115,8 @@ describe('ChatUI drawer & serverManagedModel mode', () => {
     )
 
     // Send a message with { message_id, assistant_message_id, status } response
-    const textarea = screen.getByPlaceholderText(/Ask a question/)
+    // Drawer uses a concise single-line placeholder so text never clips at 440px width
+    const textarea = screen.getByPlaceholderText('Ask a question... (Enter to send)')
     await user.type(textarea, 'Where is Jira configured?')
     await user.click(screen.getByRole('button', { name: 'Send message' }))
 

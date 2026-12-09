@@ -2353,15 +2353,15 @@ export function ServerSettingsPage() {
     <TooltipProvider delayDuration={200}>
       <div className="space-y-6">
         {/* Header */}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
             <h1 className="font-display text-xl font-bold text-text-primary">Server Settings</h1>
             <p className="mt-0.5 text-sm text-text-tertiary">
               {state.settings.length} settings across {groups.length} {groups.length === 1 ? 'category' : 'categories'}
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="relative w-full sm:w-72">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+            <div className="relative w-full min-w-[180px] flex-1 sm:w-64 sm:flex-initial">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-tertiary" />
               <Input
                 value={searchInput}
