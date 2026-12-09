@@ -1848,13 +1848,6 @@ _UNAUTHORIZED_ERROR_RE = re.compile(
     r"|\bunauthorized\s+(?:access|request|client|key|token|credentials?)\b"
     r")"
 )
-# An explicit non-401 HTTP status in the same diagnostic clause (e.g. "HTTP 429"
-# or "Client error '400 ...'") means incidental "401" / "unauthorized" words in
-# that clause are not an HTTP 401 auth failure. Separate diagnostics joined by
-# `;` or `\n` are evaluated independently so one error never hides another.
-_OTHER_HTTP_STATUS_RE = re.compile(
-    r"(?:http(?:/\d(?:\.\d)?)?\s+|client error\s+')(?!401\b)[1-5]\d{2}\b"
-)
 
 
 def _is_provider_auth_clause(clause: str) -> bool:
@@ -1862,11 +1855,11 @@ def _is_provider_auth_clause(clause: str) -> bool:
     cleaned = clause.strip()
     if not cleaned:
         return False
-    if any(marker in cleaned for marker in _PROVIDER_AUTH_ERROR_MARKERS):
-        return True
-    if _OTHER_HTTP_STATUS_RE.search(cleaned):
-        return False
-    return bool(_HTTP_401_RE.search(cleaned) or _UNAUTHORIZED_ERROR_RE.search(cleaned))
+    return (
+        any(marker in cleaned for marker in _PROVIDER_AUTH_ERROR_MARKERS)
+        or bool(_HTTP_401_RE.search(cleaned))
+        or bool(_UNAUTHORIZED_ERROR_RE.search(cleaned))
+    )
 
 
 def _is_provider_auth_error(lower_detail: str) -> bool:
@@ -1936,17 +1929,16 @@ def format_chat_ai_user_error(
 
 def _collapse_failed_turn_signal(result: AIResult) -> AIResult:
     """Collapse a failed turn to fixed retry/auth signals without echoing raw text."""
-    detail = f"{result.text or ''} {result.error or ''}".lower()
-    is_auth_failure = any(
-        _is_provider_auth_error(part.strip().lower())
-        for part in (result.error, result.text)
-        if part
-    )
+    # Prefer the explicit diagnostic error when supplied: partial assistant text
+    # emitted before a transient failure can quote example errors (such as
+    # `{"statusCode":401}`) that are not the failure cause.
+    diagnostic = (result.error or "").strip() or (result.text or "").strip()
+    lower = diagnostic.lower()
     text = (
         "session not found"
-        if _is_lost_session_error(detail)
+        if _is_lost_session_error(lower)
         else "authentication required"
-        if is_auth_failure
+        if _is_provider_auth_error(lower)
         else "AI call failed"
     )
     return replace_ai_result(result, text=text, error=text if result.error else None)

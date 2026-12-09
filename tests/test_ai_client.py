@@ -994,6 +994,8 @@ def test_format_chat_ai_user_error_generic_auth_non_admin() -> None:
         '{"code":"401","message":"Access denied due to invalid subscription key or wrong API endpoint."}',
         "403 Your API key was reported as leaked",
         "HTTP 429 Too Many Requests; 401 Unauthorized",
+        "HTTP 429 Too Many Requests\n401 Unauthorized",
+        "HTTP 429 Too Many Requests 401 Unauthorized",
         "Unauthorized",
         "Error: Unauthorized",
     ],
@@ -1493,6 +1495,64 @@ async def test_fail_closed_on_rotation_preserves_401_auth_signal() -> None:
     assert collapsed.text == "authentication required"
     assert collapsed.error == "authentication required"
     assert collapsed.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_collapse_failed_turn_ignores_quoted_401_in_partial_assistant_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial assistant output quoting {"statusCode":401} must not mask a 429 error."""
+    monkeypatch.setattr(
+        ai_catalog,
+        "resolve_ai_selection",
+        AsyncMock(
+            return_value=ai_catalog.ResolvedAiSelection("openai", "model", "user")
+        ),
+    )
+    monkeypatch.setattr(ai_client, "session_key", AsyncMock(return_value="user-key-1"))
+    monkeypatch.setattr(
+        ai_client,
+        "_call_user_session",
+        AsyncMock(
+            return_value=AIResult(
+                success=False,
+                text='Example error payload: {"statusCode":401}',
+                error="HTTP 429 Too Many Requests",
+                session_id="s-user",
+            )
+        ),
+    )
+    result = await real_call_ai_once("prompt", ai_provider="openai", ai_model="model")
+    assert result.text == "AI call failed"
+    assert result.error == "AI call failed"
+
+    client = AsyncMock()
+    client.delete_session = AsyncMock()
+    rotated = await ai_client._fail_closed_on_rotation(
+        AIResult(
+            success=False,
+            text='Example error payload: {"statusCode":401}',
+            error="HTTP 429 Too Many Requests",
+            session_id="s-rot",
+        ),
+        client,
+    )
+    assert rotated.text == "AI call failed"
+    assert rotated.error == "AI call failed"
+
+
+def test_sanitized_multiline_429_and_401_still_maps_to_auth_error() -> None:
+    """Flattened server diagnostics ("HTTP 429 ... 401 Unauthorized") still map to auth."""
+    flattened = ai_client._sanitize_diagnostic(
+        "HTTP 429 Too Many Requests\n401 Unauthorized", ()
+    )
+    assert (
+        ai_client.format_chat_ai_user_error(
+            flattened, is_admin=True, ai_provider="EnMaaS"
+        )
+        == "EnMaaS authentication failed. Check provider credentials in "
+        "Server Settings → Analysis."
+    )
 
 
 @pytest.mark.asyncio
