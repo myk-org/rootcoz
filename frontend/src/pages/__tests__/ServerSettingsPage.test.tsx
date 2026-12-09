@@ -4390,13 +4390,14 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     await user.hover(screen.getByRole('button', { name: 'Test connection (Prow)' }).parentElement!)
     expect(await screen.findByRole('tooltip')).toHaveTextContent('Save changes before testing')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    // Collapsing Prow mid-edit cancels the hidden edit and immediately re-enables Prow's test button
     fireEvent.click(prowToggle)
     expect(prowToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('prow_url')).toBe(false)
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
   })
 
-  it('auto-expands matching collapsible CI Sources sections when searching by section_label even if description omits the section name', async () => {
+  it('auto-expands matching collapsible CI Sources sections when searching by section_label, allows collapsing during search without leaking post-search state', async () => {
     get.mockResolvedValue([
       mk('wait_for_completion', 'CI Sources', 'true', {
         type: 'boolean',
@@ -4426,8 +4427,21 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(shown('wait_for_completion')).toBe(true)
     expect(shown('gcs_bucket')).toBe(false)
 
+    // Clicking an auto-opened section during search collapses it and must not leave it open after search clears
+    const jenkinsSearchToggle = within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })
+    expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(jenkinsSearchToggle)
+    expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('wait_for_completion')).toBe(false)
+
     fireEvent.change(search, { target: { value: 'prow' } })
     await waitFor(() => expect(shown('gcs_bucket')).toBe(true))
+    expect(shown('wait_for_completion')).toBe(false)
+
+    // Clearing search returns Jenkins to its collapsed default (not flipped open by the search-time click)
+    fireEvent.change(search, { target: { value: '' } })
+    await waitForSection('jenkins')
+    expect(within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })).toHaveAttribute('aria-expanded', 'false')
     expect(shown('wait_for_completion')).toBe(false)
   })
 
@@ -4454,15 +4468,21 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
   })
 
   it.each([
-    { key: 'jenkins_url', openSection: 'jenkins', closedKey: 'prow_url' },
-    { key: 'prow_url', openSection: 'prow', closedKey: 'jenkins_url' },
-  ])('?highlight=$key activates CI Sources and auto-expands only the $openSection section', async ({ key, closedKey }) => {
+    { key: 'jenkins_url', openSection: 'jenkins', openLabel: 'Jenkins', closedKey: 'prow_url' },
+    { key: 'prow_url', openSection: 'prow', openLabel: 'Prow', closedKey: 'jenkins_url' },
+  ])('?highlight=$key activates CI Sources, auto-expands only $openSection, and allows collapsing during the highlight window', async ({ key, openSection, openLabel, closedKey }) => {
     renderRouted(`/admin/settings?highlight=${key}`)
     await waitForRow(key)
 
     expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
     expect(shown(key)).toBe(true)
     expect(shown(closedKey)).toBe(false)
+
+    // Clicking the header while the highlight is still active collapses it and stays collapsed
+    const toggle = within(section(openSection)!).getByRole('button', { name: new RegExp(`^${openLabel}\\b`, 'i') })
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown(key)).toBe(false)
   })
 
   it('gates Support Chat settings by enable_support_chat, pairs support_chat_model with ModelCombobox, and syncs SETTINGS_CHANGED_EVENT', async () => {

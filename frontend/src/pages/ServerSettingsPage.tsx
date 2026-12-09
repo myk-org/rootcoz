@@ -864,8 +864,14 @@ export function ServerSettingsPage() {
   const [settingsIoError, setSettingsIoError] = useState<string | null>(null)
   const importFileRef = useRef<HTMLInputElement>(null)
 
-  // Collapsible SSO provider sections — collapsed by default.
+  // Collapsible sections (CI Sources, SSO providers) — collapsed by default.
   const [expandedSections, setExpandedSections] = useState<Set<string>>(() => new Set())
+  // Sections manually collapsed while a search query is active; scoped by query
+  // so search-time toggles never leak into tab-view `expandedSections`.
+  const [searchCollapseState, setSearchCollapseState] = useState<{
+    query: string
+    collapsed: Set<string>
+  }>(() => ({ query: '', collapsed: new Set() }))
 
   // Debounced URL-persisted search
   const {
@@ -886,10 +892,12 @@ export function ServerSettingsPage() {
     setHighlightTab('')
   }
   const [highlighted, setHighlighted] = useState('')
-  // Track which highlight key has already cleared search or jumped tabs once so
-  // the admin's own typing or manual tab switch during the 2.5s window survives.
+  // Track which highlight key has already cleared search, jumped tabs, or
+  // expanded its collapsible section once so the admin's own typing, manual
+  // tab switch, or manual section collapse during the 2.5s window survives.
   const clearedHighlightRef = useRef('')
   const appliedHighlightTabRef = useRef('')
+  const appliedHighlightSectionRef = useRef('')
   useEffect(() => {
     if (!highlightKey) {
       setHighlighted('')
@@ -1579,6 +1587,7 @@ export function ServerSettingsPage() {
     if (!highlighted) {
       clearedHighlightRef.current = ''
       appliedHighlightTabRef.current = ''
+      appliedHighlightSectionRef.current = ''
       return
     }
     // A filtered-out row is never rendered, so there would be nothing to mark.
@@ -1604,10 +1613,14 @@ export function ServerSettingsPage() {
         }
       }
     }
-    // Auto-expand a collapsible section that contains the highlighted setting.
-    if (setting?.section && setting.section_collapsible && !expandedSections.has(setting.section)) {
-      setExpandedSections((prev) => new Set(prev).add(setting.section!))
-      return
+    // Auto-expand a collapsible section that contains the highlighted setting
+    // once per highlight so manually collapsing it during the 2.5s window sticks.
+    if (setting && appliedHighlightSectionRef.current !== highlighted) {
+      appliedHighlightSectionRef.current = highlighted
+      if (setting.section && setting.section_collapsible && !expandedSections.has(setting.section)) {
+        setExpandedSections((prev) => new Set(prev).add(setting.section!))
+        return
+      }
     }
     document
       .querySelector(`[data-setting-key="${CSS.escape(highlighted)}"]`)
@@ -2133,11 +2146,9 @@ export function ServerSettingsPage() {
         target.set(s.section, entry)
       }
 
-      // Auto-expand collapsible sections that contain the highlighted or
-      // searched setting so the row is visible.
-      const autoExpand = (rows: ServerSetting[]) =>
-        Boolean(committedSearch) ||
-        (!!highlighted && rows.some((r) => r.key === highlighted))
+      const isSearching = Boolean(committedSearch)
+      const activeSearchCollapsed =
+        searchCollapseState.query === committedSearch ? searchCollapseState.collapsed : null
 
       const renderSectionTestButton = (id: string, sectionLabel: string) => {
         const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
@@ -2190,7 +2201,9 @@ export function ServerSettingsPage() {
             )
           })}
           {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
-            const isOpen = expandedSections.has(id) || autoExpand(rows)
+            const isOpen = isSearching
+              ? !(activeSearchCollapsed?.has(id) ?? false)
+              : expandedSections.has(id)
             const setCount = rows.filter((r) => r.is_set ?? Boolean(r.value)).length
             const badgeClass =
               setCount === rows.length && rows.length > 0
@@ -2222,14 +2235,27 @@ export function ServerSettingsPage() {
                     type="button"
                     aria-expanded={isOpen}
                     className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-surface-hover"
-                    onClick={() =>
-                      setExpandedSections((prev) => {
-                        const next = new Set(prev)
-                        if (next.has(id)) next.delete(id)
-                        else next.add(id)
-                        return next
-                      })
-                    }
+                    onClick={() => {
+                      if (isOpen && editedSetting?.category === category && editedSetting?.section === id) {
+                        dispatch({ type: 'CANCEL_EDIT', keys: rows.map((r) => r.key) })
+                      }
+                      if (isSearching) {
+                        setSearchCollapseState((prev) => {
+                          const base = prev.query === committedSearch ? prev.collapsed : new Set<string>()
+                          const next = new Set(base)
+                          if (next.has(id)) next.delete(id)
+                          else next.add(id)
+                          return { query: committedSearch, collapsed: next }
+                        })
+                      } else {
+                        setExpandedSections((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(id)) next.delete(id)
+                          else next.add(id)
+                          return next
+                        })
+                      }
+                    }}
                   >
                     {isOpen ? (
                       <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
