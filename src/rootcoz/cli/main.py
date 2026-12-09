@@ -3957,22 +3957,24 @@ def push_cmd(
             "explicitly blank)."
         ),
     ),
-    testcase: str | None = typer.Option(
-        None,
-        "--testcase",
-        help=(
-            "Existing failed gating testcase name to waive in WaiverDB. For "
-            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_TESTCASE when "
-            "set (supporting {job_name}, {build_number}, {team}, {tier}, "
-            "{version}, {tag}, {ver} from built-in build-tag extraction when "
-            "GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 if a "
-            "placeholder is unresolved); only when that template is unset "
-            "falls back to the scoped job_name (HTTP 422 if empty or "
-            "explicitly blank)."
+    testcase: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--testcase",
+            help=(
+                "Existing failed gating testcase name(s) to waive in WaiverDB "
+                "(repeatable). For Greenwave pushes, resolves from "
+                "GREENWAVE_DEFAULT_TESTCASE when set (supporting {job_name}, "
+                "{build_number}, {team}, {tier}, {version}, {tag}, {ver} from "
+                "built-in build-tag extraction when GREENWAVE_TAG_PATTERN is unset "
+                "or from a custom GREENWAVE_TAG_PATTERN match, plus named capture "
+                "groups from GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 "
+                "if a placeholder is unresolved); only when that template is unset "
+                "falls back to the scoped job_name (HTTP 422 if empty or "
+                "explicitly blank)."
+            ),
         ),
-    ),
+    ] = None,
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Push analysis results to an exporter plugin."""
@@ -4000,7 +4002,7 @@ def push_cmd(
             subject_identifier=subject_identifier,
             waiver_comment=effective_waiver_comment,
             product_version=product_version,
-            testcase=testcase,
+            testcase=list(testcase) if testcase else None,
         ),
         emit_output=False,
     )

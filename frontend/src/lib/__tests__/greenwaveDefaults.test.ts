@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   composeGreenwaveCommentPreview,
+  dedupeStrings,
   findLiteralPlaceholders,
   findUnresolvedTemplatePlaceholders,
   placeholdersNeedBuildTag,
@@ -1743,5 +1744,16 @@ describe('composeGreenwaveCommentPreview', () => {
       'Reviewed in RootCoz (cnv e2e #42).',
       'Classification: PRODUCT BUG.',
     ])
+  })
+})
+
+describe('dedupeStrings', () => {
+  it('trims entries, skips blanks, and preserves first-occurrence order', () => {
+    expect(dedupeStrings([' tc.a ', '', '   ', 'tc.b', 'tc.a', ' tc.b ', 'tc.c'])).toEqual([
+      'tc.a',
+      'tc.b',
+      'tc.c',
+    ])
+    expect(dedupeStrings([])).toEqual([])
   })
 })

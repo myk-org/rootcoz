@@ -11,9 +11,9 @@ function extractWaiverIds(details?: Record<string, unknown>): string[] {
 }
 
 /**
- * The one Greenwave WaiverDB push result display: failure (red), no-op (amber),
- * and success (green) with waived count, optional waiver IDs, message, and errors.
- * Rendered inside GreenwavePushForm wherever a push was attempted.
+ * The one Greenwave WaiverDB push result display: failure (red), partial/no-op
+ * (amber), and success (green) with waived count, optional waiver IDs, message,
+ * and errors. Rendered inside GreenwavePushForm wherever a push was attempted.
  */
 export function GreenwavePushResultView({ result, error }: {
   result: ExporterPushResult | null

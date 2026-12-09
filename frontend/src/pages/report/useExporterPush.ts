@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
 import { api, extractApiDetail } from '@/lib/api'
+import { dedupeStrings } from '@/lib/greenwaveDefaults'
 import { pushScopeQuery, type PushScope } from '@/lib/pushScopes'
 import type { ExporterPushResult } from '@/types'
 
@@ -17,7 +18,7 @@ export interface ExporterPushExtras {
   subject_identifier?: string
   waiver_comment?: string
   product_version?: string
-  testcase?: string
+  testcase?: string | string[]
 }
 
 /**
@@ -50,8 +51,14 @@ export function pushToExporter<T = ExporterPushResult>(
   }
   const productVersion = extra?.product_version?.trim()
   if (productVersion) params.set('product_version', productVersion)
-  const testcase = extra?.testcase?.trim()
-  if (testcase) params.set('testcase', testcase)
+  const rawTestcases = Array.isArray(extra?.testcase)
+    ? extra.testcase
+    : extra?.testcase !== undefined
+      ? [extra.testcase]
+      : []
+  for (const tc of dedupeStrings(rawTestcases)) {
+    params.append('testcase', tc)
+  }
   const qs = params.toString()
   return api.post<T>(`/results/${jobId}/push/${plugin}${qs ? `?${qs}` : ''}`)
 }

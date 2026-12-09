@@ -19,10 +19,35 @@ describe('greenwavePushState', () => {
     })
   })
 
-  it('returns success when result.success=true and waived > 0', () => {
+  it('returns success with singular or plural title when result.success=true, waived > 0, and no errors', () => {
     expect(greenwavePushState({ success: true, message: 'ok', waived: 1 }, null)).toEqual({
       outcome: 'success',
       title: 'Submitted waiver to Greenwave.',
+    })
+    expect(greenwavePushState({ success: true, message: 'ok', waived: 2 }, null)).toEqual({
+      outcome: 'success',
+      title: 'Submitted waivers to Greenwave.',
+    })
+  })
+
+  it('returns partial when some waivers succeeded alongside failure or errors', () => {
+    expect(
+      greenwavePushState(
+        { success: false, message: 'Submitted 2 of 3 waivers', waived: 2, errors: ['c: 500'] },
+        null,
+      ),
+    ).toEqual({
+      outcome: 'partial',
+      title: 'Some waivers failed to submit to Greenwave.',
+    })
+    expect(
+      greenwavePushState(
+        { success: true, message: 'Partial waiver', waived: 1, errors: ['b: 500'] },
+        null,
+      ),
+    ).toEqual({
+      outcome: 'partial',
+      title: 'Some waivers failed to submit to Greenwave.',
     })
   })
 
@@ -77,6 +102,45 @@ describe('GreenwavePushResultView', () => {
 
     expect(screen.getByText('Failed to submit waiver to Greenwave.')).toBeDefined()
     expect(screen.getByRole('alert')).toHaveTextContent('invalid subject_identifier')
+  })
+
+  it('renders plural title on multi-waiver success', () => {
+    render(
+      <GreenwavePushResultView
+        result={{
+          success: true,
+          message: 'Submitted 2 waivers to Greenwave',
+          waived: 2,
+          details: { waiver_ids: [555, 556] },
+        }}
+        error={null}
+      />,
+    )
+
+    expect(screen.getByText('Submitted waivers to Greenwave.')).toBeDefined()
+    expect(screen.getByText('Waived: 2')).toBeDefined()
+    expect(screen.getByText('Waiver IDs: 555, 556')).toBeDefined()
+  })
+
+  it('renders partial title with amber icon and errors on partial failure', () => {
+    const { container } = render(
+      <GreenwavePushResultView
+        result={{
+          success: false,
+          message: 'Submitted 1 of 2 waivers to Greenwave',
+          waived: 1,
+          errors: ['tc.b: 500'],
+          details: { waiver_ids: [555] },
+        }}
+        error={null}
+      />,
+    )
+
+    expect(screen.getByText('Some waivers failed to submit to Greenwave.')).toBeDefined()
+    expect(screen.getByText('Waived: 1')).toBeDefined()
+    expect(screen.getByText('Waiver IDs: 555')).toBeDefined()
+    expect(screen.getByRole('alert')).toHaveTextContent('tc.b: 500')
+    expect(container.querySelector('svg.text-signal-orange')).not.toBeNull()
   })
 
   it('renders network/HTTP error alert', () => {

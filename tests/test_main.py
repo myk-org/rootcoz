@@ -26431,6 +26431,364 @@ class TestGreenwaveSsoModePush:
             assert rows[0]["details"]["sso_token_refreshed"] is True
             assert "refreshed-access" not in json.dumps(rows[0])
 
+    def test_multi_testcase_query_params_submits_all_and_audits(
+        self, temp_db_path: Path
+    ) -> None:
+        """Repeated ?testcase= params submit 3 waivers over 1 client and audit all 3."""
+        real_client = httpx.AsyncClient
+        client_creations = 0
+        seen_payloads: list[dict[str, Any]] = []
+        ids = iter([101, 102, 103])
+
+        def waiverdb_handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode())
+            seen_payloads.append(payload)
+            return httpx.Response(201, json={"id": next(ids)})
+
+        def client_factory(**kwargs: Any) -> httpx.AsyncClient:
+            nonlocal client_creations
+            client_creations += 1
+            kwargs["transport"] = httpx.MockTransport(waiverdb_handler)
+            return real_client(**kwargs)
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            async def _build_ctx(**kwargs: Any):
+                from rootcoz.exporters.base import ExportContext
+
+                return ExportContext(
+                    job_id="job-1",
+                    job_name="cnv-tier2",
+                    build_number="42",
+                    jenkins_url="https://jenkins.example.com/job/cnv-tier2/42",
+                    failures=[
+                        {
+                            "test_name": "test_a",
+                            "error": "boom",
+                            "analysis": {
+                                "classification": "INFRASTRUCTURE",
+                                "details": "flake",
+                            },
+                        }
+                    ],
+                    report_url="https://rootcoz.example.com/results/job-1",
+                    pushed_by="operator",
+                    reviewed_by={"test_a": "operator"},
+                    subject_identifier=kwargs.get("subject_identifier")
+                    or "pkg-1.0-1.el10",
+                    product_version=kwargs.get("product_version") or "prod-1.0",
+                    waiver_comment=kwargs.get("waiver_comment"),
+                    testcase=kwargs.get("testcase"),
+                    testcases=kwargs.get("testcases"),
+                )
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch("rootcoz.main._build_export_context", side_effect=_build_ctx),
+                patch(
+                    "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient",
+                    client_factory,
+                ),
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params=[
+                        ("subject_identifier", "pkg-1.0-1.el10"),
+                        ("product_version", "prod-1.0"),
+                        ("testcase", "suite.tc-1"),
+                        ("testcase", "suite.tc-2"),
+                        ("testcase", "suite.tc-3"),
+                        ("waiver_comment", "known flake"),
+                    ],
+                )
+
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["success"] is True
+            assert body["waived"] == 3
+            assert body["pushed"] == 3
+            assert body["details"]["waiver_ids"] == [101, 102, 103]
+            assert body["details"]["waived_testcases"] == [
+                "suite.tc-1",
+                "suite.tc-2",
+                "suite.tc-3",
+            ]
+            assert body["details"]["failed_testcases"] == []
+            assert client_creations == 1
+            assert [p["testcase"] for p in seen_payloads] == [
+                "suite.tc-1",
+                "suite.tc-2",
+                "suite.tc-3",
+            ]
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows
+            details = rows[0]["details"]
+            assert details["testcases"] == ["suite.tc-1", "suite.tc-2", "suite.tc-3"]
+            assert details["waived_testcases"] == [
+                "suite.tc-1",
+                "suite.tc-2",
+                "suite.tc-3",
+            ]
+            assert "failed_testcases" not in details
+            assert details["waiver_ids"] == [101, 102, 103]
+            assert details["waived"] == 3
+            assert "waiver_comment" not in details
+
+    def test_multi_testcase_partial_failure_audits_waived_and_failed_testcases(
+        self, temp_db_path: Path
+    ) -> None:
+        """Partial multi-testcase push records waived_testcases and failed_testcases in audit."""
+        real_client = httpx.AsyncClient
+
+        def waiverdb_handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode())
+            if payload["testcase"] == "suite.tc-2":
+                return httpx.Response(500, json={"message": "waiverdb error"})
+            return httpx.Response(201, json={"id": 201})
+
+        def client_factory(**kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(waiverdb_handler)
+            return real_client(**kwargs)
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            async def _build_ctx(**kwargs: Any):
+                from rootcoz.exporters.base import ExportContext
+
+                return ExportContext(
+                    job_id="job-1",
+                    job_name="cnv-tier2",
+                    build_number="42",
+                    jenkins_url="https://jenkins.example.com/job/cnv-tier2/42",
+                    failures=[
+                        {
+                            "test_name": "test_a",
+                            "error": "boom",
+                            "analysis": {
+                                "classification": "INFRASTRUCTURE",
+                                "details": "flake",
+                            },
+                        }
+                    ],
+                    report_url="https://rootcoz.example.com/results/job-1",
+                    pushed_by="operator",
+                    reviewed_by={"test_a": "operator"},
+                    subject_identifier=kwargs.get("subject_identifier")
+                    or "pkg-1.0-1.el10",
+                    product_version=kwargs.get("product_version") or "prod-1.0",
+                    waiver_comment=kwargs.get("waiver_comment"),
+                    testcase=kwargs.get("testcase"),
+                    testcases=kwargs.get("testcases"),
+                )
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch("rootcoz.main._build_export_context", side_effect=_build_ctx),
+                patch(
+                    "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient",
+                    client_factory,
+                ),
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params=[
+                        ("subject_identifier", "pkg-1.0-1.el10"),
+                        ("product_version", "prod-1.0"),
+                        ("testcase", "suite.tc-1"),
+                        ("testcase", "suite.tc-2"),
+                    ],
+                )
+
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["success"] is False
+            assert body["waived"] == 1
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows
+            assert rows[0]["outcome"] == "failure"
+            details = rows[0]["details"]
+            assert details["testcases"] == ["suite.tc-1", "suite.tc-2"]
+            assert details["waived_testcases"] == ["suite.tc-1"]
+            assert details["failed_testcases"] == ["suite.tc-2"]
+            assert details["waiver_ids"] == [201]
+
+    @pytest.mark.parametrize(
+        ("testcase_params", "expected_snippet", "expected_audited_testcases"),
+        [
+            (["suite.tc-1", ""], "testcase", ["suite.tc-1"]),
+            (
+                ["suite.tc-1", "suite-{tag}"],
+                "{tag}",
+                ["suite.tc-1", "suite-{tag}"],
+            ),
+            (
+                [f"suite.tc-{i}" for i in range(51)],
+                "50",
+                [f"suite.tc-{i}" for i in range(50)],
+            ),
+            (["same"] * 51, "50", ["same"]),
+        ],
+    )
+    def test_multi_testcase_invalid_query_returns_422_before_sso(
+        self,
+        temp_db_path: Path,
+        testcase_params: list[str],
+        expected_snippet: str,
+        expected_audited_testcases: list[str],
+    ) -> None:
+        """Blank entry, placeholder, or >50 raw/duplicate testcases fail 422 before SSO with bounded audit."""
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            async def _build_ctx(**kwargs: Any):
+                from rootcoz.exporters.base import ExportContext
+
+                return ExportContext(
+                    job_id="job-1",
+                    job_name="cnv-tier2",
+                    build_number="42",
+                    jenkins_url="https://jenkins.example.com/job/cnv-tier2/42",
+                    failures=[{"test_name": "test_a", "error": "boom"}],
+                    report_url="https://rootcoz.example.com/results/job-1",
+                    pushed_by="operator",
+                    reviewed_by={"test_a": "operator"},
+                    subject_identifier=kwargs.get("subject_identifier"),
+                    product_version=kwargs.get("product_version"),
+                    testcase=kwargs.get("testcase"),
+                    testcases=kwargs.get("testcases"),
+                )
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch("rootcoz.main._build_export_context", side_effect=_build_ctx),
+                patch(
+                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
+                    new_callable=AsyncMock,
+                ) as mock_resolve,
+                patch("rootcoz.main._create_exporter") as mock_create,
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params=[
+                        ("subject_identifier", "pkg-1.0-1.el10"),
+                        ("product_version", "prod-1.0"),
+                        *(("testcase", tc) for tc in testcase_params),
+                    ],
+                )
+
+            assert response.status_code == 422, response.text
+            assert expected_snippet in response.json()["detail"]
+            mock_resolve.assert_not_awaited()
+            mock_create.assert_not_called()
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows
+            assert rows[0]["details"]["testcases"] == expected_audited_testcases
+            assert len(rows[0]["details"]["testcases"]) <= 50
+
+    def test_single_testcase_query_param_backward_compatible(
+        self, temp_db_path: Path
+    ) -> None:
+        """Single ?testcase=foo preserves testcase and testcases in response and audit."""
+        real_client = httpx.AsyncClient
+
+        def waiverdb_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(201, json={"id": 202})
+
+        def client_factory(**kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(waiverdb_handler)
+            return real_client(**kwargs)
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            async def _build_ctx(**kwargs: Any):
+                from rootcoz.exporters.base import ExportContext
+
+                return ExportContext(
+                    job_id="job-1",
+                    job_name="job",
+                    build_number="1",
+                    jenkins_url="https://jenkins.example.com/job/1",
+                    failures=[
+                        {
+                            "test_name": "test_a",
+                            "error": "boom",
+                            "analysis": {
+                                "classification": "INFRASTRUCTURE",
+                                "details": "flake",
+                            },
+                        }
+                    ],
+                    report_url="https://rootcoz.example.com/results/job-1",
+                    pushed_by="operator",
+                    reviewed_by={"test_a": "operator"},
+                    subject_identifier=kwargs.get("subject_identifier"),
+                    product_version=kwargs.get("product_version"),
+                    testcase=kwargs.get("testcase"),
+                    testcases=kwargs.get("testcases"),
+                )
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch("rootcoz.main._build_export_context", side_effect=_build_ctx),
+                patch(
+                    "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient",
+                    client_factory,
+                ),
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params={
+                        "subject_identifier": "pkg-1.0-1.el10",
+                        "product_version": "prod-1.0",
+                        "testcase": "foo",
+                    },
+                )
+
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["success"] is True
+            assert body["waived"] == 1
+            assert body["details"]["testcase"] == "foo"
+            assert body["details"]["testcases"] == ["foo"]
+            rows = [row for row in self._audit_rows() if row["action"] == "export.push"]
+            assert rows[0]["details"]["testcase"] == "foo"
+            assert rows[0]["details"]["testcases"] == ["foo"]
+
 
 class TestGreenwaveSsoModeConnectionTest:
     """The admin test button probes as the calling admin in sso mode."""

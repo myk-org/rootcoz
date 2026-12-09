@@ -301,10 +301,54 @@ describe('GreenwaveButton', () => {
     expect(screen.queryAllByRole('button', { name: 'Push to Greenwave' })).toHaveLength(0)
 
     const doneButton = screen.getByRole('button', { name: 'Done' })
+    expect(doneButton).toHaveFocus()
     fireEvent.click(doneButton)
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull()
     })
+  })
+
+  it('supports multi-waiver push from the dialog with Push N waivers label and auto-focused Done button', async () => {
+    postSpy.mockResolvedValueOnce({
+      success: true,
+      message: 'Waivers created',
+      waived: 3,
+      details: {
+        waiver_ids: [101, 102, 103],
+        testcases: ['tc.one', 'tc.two', 'tc.three'],
+        waived_testcases: ['tc.one', 'tc.two', 'tc.three'],
+      },
+    } as never)
+    renderButton()
+    await openConfirmDialog()
+
+    fireEvent.change(screen.getByLabelText(/subject identifier/i), {
+      target: { value: 'pkg-1.0' },
+    })
+    fireEvent.change(screen.getByLabelText(/product version/i), {
+      target: { value: 'prod-1.0' },
+    })
+    const tcInput = screen.getByLabelText(/testcase/i)
+    fireEvent.change(tcInput, { target: { value: 'tc.one' } })
+    fireEvent.keyDown(tcInput, { key: 'Enter' })
+    fireEvent.change(tcInput, { target: { value: 'tc.two' } })
+    fireEvent.keyDown(tcInput, { key: 'Enter' })
+    fireEvent.change(tcInput, { target: { value: 'tc.three' } })
+
+    const pushButton = screen.getByRole('button', { name: 'Push 3 waivers to Greenwave' })
+    fireEvent.click(pushButton)
+
+    await waitFor(() =>
+      expect(postSpy).toHaveBeenCalledWith(
+        '/results/job-1/push/greenwave?subject_identifier=pkg-1.0&waiver_comment=&product_version=prod-1.0&testcase=tc.one&testcase=tc.two&testcase=tc.three',
+      ),
+    )
+    await waitFor(() => {
+      expect(screen.getByText('Waived: 3')).toBeDefined()
+    })
+    expect(screen.getByText('Waiver IDs: 101, 102, 103')).toBeDefined()
+    const doneButton = screen.getByRole('button', { name: 'Done' })
+    expect(doneButton).toHaveFocus()
   })
 
   it('renders a no-op amber result when success=true and waived=0 and keeps Push and Cancel for retry', async () => {
@@ -337,8 +381,9 @@ describe('GreenwaveButton', () => {
     fireEvent.click(formPushButton())
 
     await waitFor(() => {
-      expect(screen.getByText('second waiver rejected')).toBeDefined()
+      expect(screen.getByText('Some waivers failed to submit to Greenwave.')).toBeDefined()
     })
+    expect(screen.getByText('second waiver rejected')).toBeDefined()
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDefined()
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeDefined()
     expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()

@@ -2135,6 +2135,47 @@ class TestRootCozClientExporters:
         )
         assert result["pushed"] == 1
 
+    def test_push_to_exporter_multiple_testcases(self):
+        """Passing a sequence of testcases sends repeated testcase= query params."""
+        response_data = {"pushed": 2, "waived": 2, "errors": []}
+
+        def handler(request):
+            assert request.method == "POST"
+            assert "/results/job-123/push/greenwave" in str(request.url)
+            assert request.url.params.get_list("testcase") == ["tc-a", "tc-b"]
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        result = client.push_to_exporter(
+            "job-123",
+            "greenwave",
+            testcase=[" tc-a ", "tc-b"],
+        )
+        assert result["waived"] == 2
+
+    def test_push_to_exporter_multiple_testcases_preserves_blank_entry(self):
+        """Blank entry inside a testcase sequence is preserved so server fails 422."""
+        response_data = {"pushed": 0, "errors": []}
+
+        def handler(request):
+            assert request.url.params.get_list("testcase") == ["tc-a", ""]
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        client.push_to_exporter("job-123", "greenwave", testcase=["tc-a", "   "])
+
+    def test_push_to_exporter_empty_testcase_list_sends_blank_param(self):
+        """Empty testcase sequence sends ?testcase= so server fails closed with 422."""
+        response_data = {"pushed": 0, "errors": []}
+
+        def handler(request):
+            assert request.url.params.get_list("testcase") == [""]
+            assert "testcase=" in str(request.url)
+            return httpx.Response(200, json=response_data)
+
+        client = _make_client(handler)
+        client.push_to_exporter("job-123", "greenwave", testcase=[])
+
     def test_list_exporters(self):
         response_data = [
             {

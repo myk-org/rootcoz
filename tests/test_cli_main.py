@@ -5648,7 +5648,41 @@ class TestPushCommand:
             subject_identifier=subject_id,
             waiver_comment="known flake",
             product_version=override_pv,
-            testcase=override_tc,
+            testcase=[override_tc],
+        )
+
+    def test_push_greenwave_repeatable_testcase_flags(self, mock_client):
+        mock_client.push_to_exporter.return_value = {
+            "pushed": 2,
+            "skipped": 0,
+            "waived": 2,
+            "errors": [],
+            "message": "Submitted 2 waivers to Greenwave",
+        }
+        result = runner.invoke(
+            app,
+            [
+                "push",
+                "job-123",
+                "--plugin",
+                "greenwave",
+                "--testcase",
+                "suite.tc-a",
+                "--testcase",
+                "suite.tc-b",
+            ],
+        )
+        assert result.exit_code == 0
+        assert "Submitted 2 waivers to Greenwave" in result.output
+        mock_client.push_to_exporter.assert_called_once_with(
+            "job-123",
+            "greenwave",
+            child_job_name=None,
+            child_build_number=None,
+            subject_identifier=None,
+            waiver_comment=None,
+            product_version=None,
+            testcase=["suite.tc-a", "suite.tc-b"],
         )
 
     @staticmethod

@@ -154,6 +154,20 @@ const METADATA_ONLY_TEMPLATE_VARS = new Set([
   'version',
 ])
 
+/** Trim each entry, skip empty strings, and preserve first-occurrence order. */
+export function dedupeStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of values) {
+    const trimmed = raw.trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      result.push(trimmed)
+    }
+  }
+  return result
+}
+
 function placeholderValue(vars: Record<string, string>, name: string): string {
   return Object.hasOwn(vars, name) ? (vars[name] ?? '').trim() : ''
 }

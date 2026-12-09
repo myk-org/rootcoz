@@ -101,6 +101,10 @@ class ExportContext:
             placeholders), and only when that template is unset falls back to
             the scoped ``job_name`` (HTTP 422 if empty); explicit ``""`` fails
             validation (HTTP 422).
+        testcases: Optional ordered list of gating testcase names to waive in
+            WaiverDB (multi-select). When provided, takes precedence over
+            ``testcase``; empty lists or blank entries fail validation
+            (HTTP 422).
         effective_classifications: Human classification overrides keyed by
             ``(test_name, child_job_name, child_build_number)`` — the scope
             keys ``storage.get_all_effective_classifications`` returns
@@ -128,6 +132,7 @@ class ExportContext:
     waiver_comment: str | None = None
     product_version: str | None = None
     testcase: str | None = None
+    testcases: list[str] | None = None
     effective_classifications: dict[tuple[str, str, int], str] = field(
         default_factory=dict
     )

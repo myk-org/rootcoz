@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronDown, ChevronRight, Loader2, Upload } from 'lucide-react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEventHandler, type ReactNode } from 'react'
+import { CheckSquare, ChevronDown, ChevronRight, Loader2, Square, Upload, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -8,6 +8,7 @@ import { useAuth } from '@/lib/auth'
 import { useSubmitGuard } from '@/lib/useSubmitGuard'
 import {
   composeGreenwaveCommentPreview,
+  dedupeStrings,
   findLiteralPlaceholders,
   placeholdersNeedBuildTag,
   resolveGreenwaveDefaults,
@@ -47,6 +48,14 @@ function listSeparator(index: number, total: number): string {
 
 function joinList(items: readonly string[]): string {
   return items.map((item, idx) => `${listSeparator(idx, items.length)}${item}`).join('')
+}
+
+const EMPTY_EDITS: Partial<GreenwaveDefaults> = {}
+const EMPTY_TESTCASES: string[] = []
+
+function extractStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return dedupeStrings(raw.filter((v): v is string => typeof v === 'string'))
 }
 
 const SUGGESTION_BADGE_BASE =
@@ -161,9 +170,11 @@ function PlaceholderHint({
 interface GreenwaveRequiredFieldProps {
   id: string
   label: string
+  labelExtra?: ReactNode
   value: string
   placeholder: string
   onChange: (value: string) => void
+  onKeyDown?: KeyboardEventHandler<HTMLInputElement>
   placeholders: readonly string[]
   children?: ReactNode
 }
@@ -171,9 +182,11 @@ interface GreenwaveRequiredFieldProps {
 function GreenwaveRequiredField({
   id,
   label,
+  labelExtra,
   value,
   placeholder,
   onChange,
+  onKeyDown,
   placeholders,
   children,
 }: GreenwaveRequiredFieldProps) {
@@ -181,13 +194,17 @@ function GreenwaveRequiredField({
   const hasPlaceholders = placeholders.length > 0
   return (
     <div className="space-y-1.5">
-      <label htmlFor={id} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
-        {label}
-      </label>
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={id} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
+          {label}
+        </label>
+        {labelExtra}
+      </div>
       <Input
         id={id}
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={onKeyDown}
         placeholder={placeholder}
         aria-describedby={hasPlaceholders ? hintId : undefined}
       />
@@ -252,10 +269,22 @@ export function GreenwavePushForm({
 
   const { push, pushing, result, error } = useExporterPush({ jobId, plugin: 'greenwave', childJobName, childBuildNumber })
   const guardSubmit = useSubmitGuard()
+  const scopeKey = `${jobId}:${childJobName ?? ''}:${childBuildNumber ?? ''}`
   // Only store user-edited fields (including intentionally cleared ''); untouched
   // fields read directly from resolvedDefaults (or an editable unresolved template
   // draft) so late-arriving context updates populate them without overwriting user input.
-  const [edits, setEdits] = useState<Partial<GreenwaveDefaults>>({})
+  // Both edits and selectedTestcases are keyed by scopeKey so switching scopes starts clean.
+  const [editsState, setEditsState] = useState<{
+    scopeKey: string
+    values: Partial<GreenwaveDefaults>
+  }>({ scopeKey, values: EMPTY_EDITS })
+  const [selectedTestcasesState, setSelectedTestcasesState] = useState<{
+    scopeKey: string
+    values: string[]
+  }>({ scopeKey, values: EMPTY_TESTCASES })
+  const edits = editsState.scopeKey === scopeKey ? editsState.values : EMPTY_EDITS
+  const selectedTestcases =
+    selectedTestcasesState.scopeKey === scopeKey ? selectedTestcasesState.values : EMPTY_TESTCASES
   const defaultSubject =
     resolvedDefaults.subjectIdentifier || unresolvedTemplates.subjectIdentifier || ''
   const defaultProductVersion =
@@ -412,7 +441,8 @@ export function GreenwavePushForm({
     !suggestionsLoading &&
     activeSuggestions &&
     !hasExplicitTestcaseTemplate &&
-    edits.testcase === undefined
+    edits.testcase === undefined &&
+    selectedTestcases.length === 0
       ? getRecommendationBanner(activeSuggestions.recommendation_reason, recommendedCandidate)
       : null
 
@@ -434,15 +464,108 @@ export function GreenwavePushForm({
   const uid = useId()
 
   const setField = (field: keyof GreenwaveDefaults, value: string) => {
-    setEdits((prev) => ({ ...prev, [field]: value }))
+    setEditsState((prev) => ({
+      scopeKey,
+      values: prev.scopeKey === scopeKey ? { ...prev.values, [field]: value } : { [field]: value },
+    }))
+  }
+
+  const setSelectedTestcases = (updater: string[] | ((prev: string[]) => string[])) => {
+    setSelectedTestcasesState((prev) => {
+      const current = prev.scopeKey === scopeKey ? prev.values : EMPTY_TESTCASES
+      const next = typeof updater === 'function' ? updater(current) : updater
+      return { scopeKey, values: next }
+    })
   }
 
   const trimmedTestcase = testcase.trim()
-  const testcasePlaceholders = findLiteralPlaceholders(trimmedTestcase)
+  const effectiveTestcases = useMemo(
+    () => dedupeStrings([...selectedTestcases, trimmedTestcase]),
+    [selectedTestcases, trimmedTestcase],
+  )
+  const effectiveTestcaseSet = useMemo(
+    () => new Set(effectiveTestcases),
+    [effectiveTestcases],
+  )
+  const inputTestcasePlaceholders = useMemo(
+    () => findLiteralPlaceholders(trimmedTestcase),
+    [trimmedTestcase],
+  )
+  const testcasePlaceholders = useMemo(
+    () =>
+      dedupeStrings([
+        ...inputTestcasePlaceholders,
+        ...selectedTestcases.flatMap((tc) => findLiteralPlaceholders(tc)),
+      ]),
+    [inputTestcasePlaceholders, selectedTestcases],
+  )
+
+  const failedMatchedJobTestcases = useMemo(
+    () =>
+      dedupeStrings(
+        suggestionCandidates
+          .filter((c) => c.matched_job && c.status === 'failed')
+          .map((c) => c.testcase),
+      ),
+    [suggestionCandidates],
+  )
+  const allFailedMatchedSelected =
+    failedMatchedJobTestcases.length >= 2 &&
+    failedMatchedJobTestcases.every((tc) => effectiveTestcaseSet.has(tc))
+
+  const handleTestcaseKeyDown: KeyboardEventHandler<HTMLInputElement> = (e) => {
+    if (e.nativeEvent.isComposing || e.key !== 'Enter') return
+    e.preventDefault()
+    if (!trimmedTestcase || inputTestcasePlaceholders.length > 0) return
+    setSelectedTestcases((prev) => dedupeStrings([...prev, trimmedTestcase]))
+    setField('testcase', '')
+  }
+
+  const removeSelectedTestcase = (tc: string) => {
+    setSelectedTestcases((prev) => prev.filter((item) => item !== tc))
+    if (trimmedTestcase === tc) {
+      setField('testcase', '')
+    }
+  }
+
+  const toggleCandidate = (candidateTestcase: string) => {
+    const trimmed = candidateTestcase.trim()
+    if (!trimmed) return
+    if (effectiveTestcaseSet.has(trimmed)) {
+      removeSelectedTestcase(trimmed)
+      return
+    }
+    if (trimmedTestcase && inputTestcasePlaceholders.length === 0) {
+      setSelectedTestcases((prev) => dedupeStrings([...prev, trimmedTestcase, trimmed]))
+      setField('testcase', '')
+      return
+    }
+    setSelectedTestcases((prev) => dedupeStrings([...prev, trimmed]))
+    if (inputTestcasePlaceholders.length > 0) {
+      setField('testcase', '')
+    }
+  }
+
+  const handleSelectAllFailed = () => {
+    setSelectedTestcases((prev) => dedupeStrings([...prev, ...failedMatchedJobTestcases]))
+    if (
+      inputTestcasePlaceholders.length > 0 ||
+      (trimmedTestcase && failedMatchedJobTestcases.includes(trimmedTestcase))
+    ) {
+      setField('testcase', '')
+    }
+  }
+
+  const handleClearSelected = () => {
+    setSelectedTestcases([])
+    if (trimmedTestcase) {
+      setField('testcase', '')
+    }
+  }
 
   const missingFields = [
     !trimmedSubject && 'subject identifier',
-    !trimmedTestcase && 'testcase',
+    effectiveTestcases.length === 0 && 'testcase',
     !trimmedProductVersion && 'product version',
   ].filter(Boolean) as string[]
 
@@ -471,13 +594,25 @@ export function GreenwavePushForm({
     await guardSubmit(async () => {
       const res = await push({
         subject_identifier: subjectIdentifier,
-        testcase,
+        testcase: effectiveTestcases,
         product_version: productVersion,
         waiver_comment: comment,
       })
+      const waivedTestcases = extractStringList(res?.details?.waived_testcases)
+      const failedTestcases = extractStringList(res?.details?.failed_testcases)
+      if (waivedTestcases.length > 0 && failedTestcases.length > 0) {
+        setSelectedTestcases(failedTestcases)
+        setField('testcase', '')
+      }
       onPushed?.(res)
     })
   }
+
+  const pushButtonLabel = pushing
+    ? 'Pushing...'
+    : effectiveTestcases.length > 1
+      ? `Push ${effectiveTestcases.length} waivers to Greenwave`
+      : 'Push to Greenwave'
 
   const pushSucceeded =
     pushFullySucceeded(result) && greenwavePushState(result, error)?.outcome === 'success'
@@ -496,7 +631,7 @@ export function GreenwavePushForm({
                 : 'flex justify-end'
             }
           >
-            <Button onClick={onDone}>Done</Button>
+            <Button onClick={onDone} autoFocus>Done</Button>
           </div>
         )}
       </div>
@@ -518,11 +653,43 @@ export function GreenwavePushForm({
         <GreenwaveRequiredField
           id={`${uid}-testcase`}
           label="Testcase (required)"
+          labelExtra={
+            selectedTestcases.length > 0 ? (
+              <span className="font-mono text-[11px] text-text-secondary">
+                ({effectiveTestcases.length} selected)
+              </span>
+            ) : undefined
+          }
           value={testcase}
-          placeholder="e.g. ci.gating.e2e"
+          placeholder={
+            selectedTestcases.length > 0
+              ? 'Add another testcase (press Enter)...'
+              : 'e.g. ci.gating.e2e'
+          }
           onChange={(value) => setField('testcase', value)}
+          onKeyDown={handleTestcaseKeyDown}
           placeholders={testcasePlaceholders}
         >
+          {selectedTestcases.length > 0 && (
+            <div className="flex flex-wrap gap-1.5" data-testid="selected-testcases">
+              {selectedTestcases.map((tc) => (
+                <span
+                  key={tc}
+                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-border-accent bg-glow-blue px-2 py-0.5 font-mono text-xs text-text-primary"
+                >
+                  <span className="break-all">{tc}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${tc}`}
+                    onClick={() => removeSelectedTestcase(tc)}
+                    className="shrink-0 rounded p-0.5 text-text-secondary hover:bg-surface-hover hover:text-text-primary"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           {recommendationBanner && (
             <p className={recommendationBanner.className}>{recommendationBanner.text}</p>
           )}
@@ -541,23 +708,48 @@ export function GreenwavePushForm({
             )}
             {suggestionCandidates.length > 0 && (
               <div className="rounded-md border border-border-default bg-surface-elevated p-2 space-y-1.5">
-                <button
-                  type="button"
-                  aria-expanded={suggestionsOpen}
-                  onClick={() =>
-                    setSuggestionsOpenOverride({ url: suggestionsUrl, open: !suggestionsOpen })
-                  }
-                  className="flex w-full items-center justify-between gap-2 text-left text-xs text-text-secondary hover:text-text-primary"
-                >
-                  <span className="flex items-center gap-1 font-display uppercase tracking-wider text-[10px] text-text-tertiary">
-                    {suggestionsOpen ? (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                    )}
-                    Policy testcases ({suggestionCandidates.length})
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-expanded={suggestionsOpen}
+                    onClick={() =>
+                      setSuggestionsOpenOverride({ url: suggestionsUrl, open: !suggestionsOpen })
+                    }
+                    className="flex items-center gap-1 text-left text-xs text-text-secondary hover:text-text-primary"
+                  >
+                    <span className="flex items-center gap-1 font-display uppercase tracking-wider text-[10px] text-text-tertiary">
+                      {suggestionsOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      Policy testcases ({suggestionCandidates.length})
+                    </span>
+                  </button>
+                  {(failedMatchedJobTestcases.length >= 2 && !allFailedMatchedSelected ||
+                    selectedTestcases.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {failedMatchedJobTestcases.length >= 2 && !allFailedMatchedSelected && (
+                        <button
+                          type="button"
+                          onClick={handleSelectAllFailed}
+                          className="rounded border border-border-accent bg-glow-blue px-2 py-0.5 text-[11px] font-medium text-signal-blue hover:bg-surface-hover transition-colors"
+                        >
+                          Select all failed for this job ({failedMatchedJobTestcases.length})
+                        </button>
+                      )}
+                      {selectedTestcases.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleClearSelected}
+                          className="rounded border border-border-default px-2 py-0.5 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
                 {suggestionsOpen && (
                   <div className="space-y-1.5">
                     <Input
@@ -574,14 +766,15 @@ export function GreenwavePushForm({
                         </p>
                       ) : (
                         filteredCandidates.map((candidate) => {
-                          const isSelected = candidate.testcase === trimmedTestcase
+                          const isSelected = effectiveTestcaseSet.has(candidate.testcase.trim())
                           const statusBadge = getCandidateStatusBadge(candidate)
                           const subtitle = getCandidateSubtitle(candidate)
                           return (
                             <button
                               key={`${candidate.decision_context ?? ''}:${candidate.policy_id ?? ''}:${candidate.testcase}`}
                               type="button"
-                              onClick={() => setField('testcase', candidate.testcase)}
+                              aria-pressed={isSelected}
+                              onClick={() => toggleCandidate(candidate.testcase)}
                               className={`flex w-full flex-col gap-0.5 rounded border px-2 py-1.5 text-left transition-colors ${
                                 isSelected
                                   ? 'border-border-accent bg-glow-blue'
@@ -589,8 +782,21 @@ export function GreenwavePushForm({
                               }`}
                             >
                               <div className="flex w-full items-start justify-between gap-2">
-                                <span className="min-w-0 flex-1 break-all font-mono text-xs text-text-primary">
-                                  {candidate.testcase}
+                                <span className="flex min-w-0 flex-1 items-start gap-1.5">
+                                  {isSelected ? (
+                                    <CheckSquare
+                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-signal-blue"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Square
+                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-text-tertiary"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span className="min-w-0 flex-1 break-all font-mono text-xs text-text-primary">
+                                    {candidate.testcase}
+                                  </span>
                                 </span>
                                 {(candidate.matched_job || statusBadge) && (
                                   <span className="flex flex-wrap items-center justify-end gap-1 shrink-0">
@@ -612,7 +818,7 @@ export function GreenwavePushForm({
                                 )}
                               </div>
                               {subtitle && (
-                                <span className="w-full break-all text-[11px] text-text-tertiary">
+                                <span className="w-full break-all pl-5 text-[11px] text-text-tertiary">
                                   {subtitle}
                                 </span>
                               )}
@@ -673,7 +879,7 @@ export function GreenwavePushForm({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Button onClick={handlePush} disabled={!canPush || pushing}>
               {pushing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-              {pushing ? 'Pushing...' : 'Push to Greenwave'}
+              {pushButtonLabel}
             </Button>
             {footerActions}
           </div>

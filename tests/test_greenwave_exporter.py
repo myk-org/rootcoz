@@ -99,6 +99,7 @@ def _make_context(
     waiver_comment: str | None = DEFAULT_COMMENT,
     product_version: str | None = DEFAULT_PRODUCT_VERSION,
     testcase: str | None = DEFAULT_TESTCASE,
+    testcases: list[str] | None = None,
     reviewed_by: dict[str, str] | None = None,
     reviews_unavailable: bool = False,
     pushed_by: str = "operator",
@@ -120,6 +121,7 @@ def _make_context(
         waiver_comment=waiver_comment,
         product_version=product_version,
         testcase=testcase,
+        testcases=testcases,
         reviewed_by=reviewed_by if reviewed_by is not None else {},
         reviews_unavailable=reviews_unavailable,
         pushed_by=pushed_by,
@@ -1272,9 +1274,9 @@ class TestGreenwaveExporterPush:
                 ),
             )
         assert result.success is True
-        assert result.message == "Submitted waiver to Greenwave (id=4242)"
+        assert result.message == "Submitted waiver to Greenwave"
         assert result.details == {
-            "pushed": 0,
+            "pushed": 1,
             "skipped": 0,
             "waived": 1,
             "errors": [],
@@ -1283,6 +1285,9 @@ class TestGreenwaveExporterPush:
                 "subject_identifier": DEFAULT_SUBJECT,
                 "product_version": DEFAULT_PRODUCT_VERSION,
                 "testcase": DEFAULT_TESTCASE,
+                "testcases": [DEFAULT_TESTCASE],
+                "waived_testcases": [DEFAULT_TESTCASE],
+                "failed_testcases": [],
                 "waiver_attempted": True,
             },
         }
@@ -1683,7 +1688,7 @@ class TestGreenwaveExporterPush:
         )
         assert GreenwaveExporter.validate_push_fields(ctx, settings=settings) == (
             "hco-bundle-registry-container-v4.19.48.rhel9-3",
-            "cnv-qe.product-build.tier-2.gating",
+            ["cnv-qe.product-build.tier-2.gating"],
             "cnv-4.19",
             DEFAULT_COMMENT,
         )
@@ -1845,7 +1850,7 @@ class TestGreenwaveExporterPush:
         with _mock_waiver_http(status_code=200, response_json={"id": 99}):
             ok = _run_push(exporter, ctx)
         assert ok.success is True
-        assert ok.message == "Submitted waiver to Greenwave (id=99)"
+        assert ok.message == "Submitted waiver to Greenwave"
         assert ok.details["waived"] == 1
         assert ok.details["details"]["waiver_ids"] == [99]
 
@@ -4960,12 +4965,12 @@ class TestGreenwaveTemplateAndDefaults:
             product_version="explicit-pv",
             waiver_comment=None,
         )
-        subject, testcase, pv, comment = GreenwaveExporter.validate_push_fields(
+        subject, testcases, pv, comment = GreenwaveExporter.validate_push_fields(
             ctx, settings=settings
         )
-        assert (subject, testcase, pv, comment) == (
+        assert (subject, testcases, pv, comment) == (
             "explicit-subject",
-            "tpl-testcase",
+            ["tpl-testcase"],
             "explicit-pv",
             "tpl-comment",
         )
@@ -5216,7 +5221,7 @@ class TestGreenwaveTemplateAndDefaults:
         )
         assert GreenwaveExporter.validate_push_fields(explicit_ctx) == (
             "https://subj.example/1",
-            "https://tc.example/1",
+            ["https://tc.example/1"],
             "https://pv.example/1",
             "See https://tracker.example/1",
         )
@@ -5253,3 +5258,238 @@ class TestGreenwaveTemplateAndDefaults:
                 }
                 assert "user:secret" not in json.dumps(gw_defaults)
                 assert "secret" not in json.dumps(gw_defaults)
+
+
+class TestGreenwaveMultiTestcasePush:
+    """Multi-select testcase waiving: sequential POSTs, dedup, partial failures, 422 guards."""
+
+    @staticmethod
+    def _make_exporter(**env_overrides: str) -> GreenwaveExporter:
+        return GreenwaveExporter(_make_settings(**env_overrides))
+
+    def test_multi_testcase_happy_path_uses_single_client(self):
+        """3 testcases submit 3 sequential POSTs over ONE AsyncClient with shared metadata."""
+        exporter = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            pushed_by="alice",
+            testcase=None,
+            testcases=["suite.tc-1", "suite.tc-2", "suite.tc-3"],
+        )
+        next_id = iter([101, 102, 103])
+        client_creations = 0
+        recorded: list[tuple[httpx.Request, dict[str, Any]]] = []
+        real_client = httpx.AsyncClient
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode())
+            recorded.append((request, body))
+            return httpx.Response(201, json={"id": next(next_id)})
+
+        def _counting_factory(**kwargs: Any) -> httpx.AsyncClient:
+            nonlocal client_creations
+            client_creations += 1
+            kwargs["transport"] = httpx.MockTransport(_handler)
+            return real_client(**kwargs)
+
+        with patch(
+            "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient",
+            _counting_factory,
+        ):
+            result = _run_push(exporter, ctx)
+
+        assert client_creations == 1
+        assert len(recorded) == 3
+        assert result.success is True
+        assert result.message == "Submitted 3 waivers to Greenwave"
+        assert result.details == {
+            "pushed": 3,
+            "skipped": 0,
+            "waived": 3,
+            "errors": [],
+            "details": {
+                "waiver_ids": [101, 102, 103],
+                "subject_identifier": DEFAULT_SUBJECT,
+                "product_version": DEFAULT_PRODUCT_VERSION,
+                "testcases": ["suite.tc-1", "suite.tc-2", "suite.tc-3"],
+                "waived_testcases": ["suite.tc-1", "suite.tc-2", "suite.tc-3"],
+                "failed_testcases": [],
+                "waiver_attempted": True,
+            },
+        }
+        assert "testcase" not in result.details["details"]
+        assert [body["testcase"] for _, body in recorded] == [
+            "suite.tc-1",
+            "suite.tc-2",
+            "suite.tc-3",
+        ]
+        # Identical shared WaiverDB payload fields across every testcase.
+        shared_keys = (
+            "subject_type",
+            "subject_identifier",
+            "product_version",
+            "comment",
+            "waived",
+        )
+        first_shared = {k: recorded[0][1][k] for k in shared_keys}
+        for _, body in recorded[1:]:
+            assert {k: body[k] for k in shared_keys} == first_shared
+
+    def test_multi_testcase_deduplicates_preserving_order(self):
+        """Duplicate testcase names are collapsed in appearance order before POSTing."""
+        exporter = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            testcase=None,
+            testcases=["suite.tc-a", "suite.tc-b", "suite.tc-a"],
+        )
+        ids = iter([11, 12])
+
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(201, json={"id": next(ids)})
+
+        with _mock_waiver_http(_handler) as calls:
+            result = _run_push(exporter, ctx)
+
+        assert result.success is True
+        assert result.message == "Submitted 2 waivers to Greenwave"
+        assert result.details["waived"] == 2
+        assert result.details["pushed"] == 2
+        assert result.details["details"]["waiver_ids"] == [11, 12]
+        assert result.details["details"]["testcases"] == ["suite.tc-a", "suite.tc-b"]
+        assert [body["testcase"] for _, body in calls] == ["suite.tc-a", "suite.tc-b"]
+
+    def test_multi_testcase_partial_failure(self):
+        """2 succeed + 1 HTTP 500 -> success=False, waived=2, prefixed error."""
+        exporter = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            testcase=None,
+            testcases=["suite.tc-a", "suite.tc-b", "suite.tc-c"],
+        )
+        ids = iter([1, 2])
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode())
+            if body["testcase"] == "suite.tc-c":
+                return httpx.Response(500, text="internal failure", request=request)
+            return httpx.Response(201, json={"id": next(ids)})
+
+        with _mock_waiver_http(_handler) as calls:
+            result = _run_push(exporter, ctx)
+
+        assert len(calls) == 3
+        assert result.success is False
+        assert result.message == "Submitted 2 of 3 waivers to Greenwave"
+        assert result.details["waived"] == 2
+        assert result.details["pushed"] == 2
+        assert result.details["details"]["waiver_ids"] == [1, 2]
+        assert result.details["details"]["waived_testcases"] == [
+            "suite.tc-a",
+            "suite.tc-b",
+        ]
+        assert result.details["details"]["failed_testcases"] == ["suite.tc-c"]
+        assert len(result.details["errors"]) == 1
+        assert result.details["errors"][0].startswith("suite.tc-c: ")
+
+    def test_multi_testcase_all_failed(self):
+        """All testcases fail -> success=False, waived=0, plural message, prefixed errors."""
+        exporter = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            testcase=None,
+            testcases=["suite.tc-a", "suite.tc-b"],
+        )
+
+        with _mock_waiver_http(status_code=500) as calls:
+            result = _run_push(exporter, ctx)
+
+        assert len(calls) == 2
+        assert result.success is False
+        assert result.message == "Failed to submit waivers to Greenwave"
+        assert result.details["waived"] == 0
+        assert result.details["pushed"] == 0
+        assert result.details["details"]["waiver_ids"] == []
+        assert result.details["details"]["waived_testcases"] == []
+        assert result.details["details"]["failed_testcases"] == [
+            "suite.tc-a",
+            "suite.tc-b",
+        ]
+        assert len(result.details["errors"]) == 2
+        assert result.details["errors"][0].startswith("suite.tc-a: ")
+        assert result.details["errors"][1].startswith("suite.tc-b: ")
+
+    @pytest.mark.parametrize(
+        ("bad_testcases", "expected_snippet"),
+        [
+            ([], "testcase"),
+            ([""], "testcase"),
+            (["suite.tc-a", ""], "testcase"),
+            (["suite.tc-a", "   "], "testcase"),
+            (["suite.tc-a", "suite-{tag}"], "{tag}"),
+            ([f"suite.tc-{i}" for i in range(51)], "50"),
+            (["suite.same"] * 51, "50"),
+        ],
+    )
+    def test_multi_testcase_validation_fails_closed_before_http(
+        self, bad_testcases: list[str], expected_snippet: str
+    ):
+        """Empty list, blank entries, placeholders, and >50 cap raise 422 before HTTP."""
+        exporter = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            testcase=None,
+            testcases=bad_testcases,
+        )
+        with (
+            _mock_waiver_http() as calls,
+            pytest.raises(ExporterPrerequisiteError) as exc_info,
+        ):
+            _run_push(exporter, ctx)
+        assert expected_snippet in str(exc_info.value)
+        assert calls == []
+
+    def test_max_50_testcases_is_allowed(self):
+        """Exactly 50 distinct testcases pass validate_push_fields."""
+        fifty = [f"suite.tc-{i}" for i in range(50)]
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            testcase=None,
+            testcases=fifty,
+        )
+        _, resolved_testcases, _, _ = GreenwaveExporter.validate_push_fields(
+            ctx, settings=_make_settings()
+        )
+        assert resolved_testcases == fifty
+
+    def test_single_testcase_list_preserves_backward_compatible_shape(self):
+        """testcases=['suite.only'] keeps testcase, singular message, and unprefixed error."""
+        exporter = self._make_exporter()
+        ctx = _make_context(
+            [_failure("test_a", "INFRASTRUCTURE")],
+            reviewed_by={"test_a": "alice"},
+            testcase=None,
+            testcases=["suite.only"],
+        )
+        with _mock_waiver_http(status_code=201, response_json={"id": 77}) as calls:
+            ok = _run_push(exporter, ctx)
+        assert len(calls) == 1
+        assert ok.success is True
+        assert ok.message == "Submitted waiver to Greenwave"
+        assert ok.details["waived"] == 1
+        assert ok.details["pushed"] == 1
+        assert ok.details["details"]["testcase"] == "suite.only"
+        assert ok.details["details"]["testcases"] == ["suite.only"]
+        assert ok.details["details"]["waived_testcases"] == ["suite.only"]
+        assert ok.details["details"]["failed_testcases"] == []
+
+        with _mock_waiver_http(status_code=500):
+            err = _run_push(exporter, ctx)
+        assert err.success is False
+        assert err.message == "Failed to submit waiver to Greenwave"
+        assert not err.details["errors"][0].startswith("suite.only: ")

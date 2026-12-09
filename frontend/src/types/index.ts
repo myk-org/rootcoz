@@ -621,7 +621,13 @@ export interface ExporterPushResult {
   unmatched?: string[]
   errors?: string[]
   launch_id?: number | null
-  details?: Record<string, unknown>
+  details?: {
+    waiver_ids?: number[]
+    testcases?: string[]
+    waived_testcases?: string[]
+    failed_testcases?: string[]
+    [key: string]: unknown
+  }
 }
 
 // -- Greenwave policies & suggestions -------------------------------

@@ -221,6 +221,7 @@ from rootcoz.exporters.greenwave_auth import (
     scrub_greenwave_paths,
 )
 from rootcoz.exporters.greenwave_exporter import (
+    _MAX_GREENWAVE_TESTCASES,
     GreenwaveExporter,
     extract_greenwave_tag_vars,
     normalize_waiverdb_api_base,
@@ -15106,22 +15107,24 @@ async def push_to_exporter(
             "values fail with HTTP 422."
         ),
     ),
-    testcase: str | None = Query(
-        default=None,
-        description=(
-            "Existing failed gating testcase name to waive in WaiverDB. For "
-            "Greenwave WaiverDB pushes, when omitted resolves from "
-            "GREENWAVE_DEFAULT_TESTCASE when configured (supporting "
-            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
-            "{ver} from built-in build-tag extraction when "
-            "GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
-            "placeholder is unresolved). Only when that template is unset "
-            "falls back to the scoped job_name; explicit blank or empty "
-            "values fail with HTTP 422."
+    testcase: Annotated[
+        list[str] | None,
+        Query(
+            description=(
+                "Existing failed gating testcase name(s) to waive in WaiverDB "
+                "(repeatable: ?testcase=a&testcase=b). For Greenwave WaiverDB "
+                "pushes, when omitted resolves from GREENWAVE_DEFAULT_TESTCASE "
+                "when configured (supporting {job_name}, {build_number}, {team}, "
+                "{tier}, {version}, {tag}, {ver} from built-in build-tag "
+                "extraction when GREENWAVE_TAG_PATTERN is unset or from a custom "
+                "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
+                "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
+                "placeholder is unresolved). Only when that template is unset "
+                "falls back to the scoped job_name; explicit blank or empty "
+                "values fail with HTTP 422."
+            ),
         ),
-    ),
+    ] = None,
     settings: Settings = _SETTINGS_DEP,
     _job: None = Depends(_bind_job_id),
 ) -> dict[str, Any]:
@@ -15134,14 +15137,12 @@ async def push_to_exporter(
     _check_allow_list(request)
     username = auth_principal.get_principal(request).username
     safe_username = strip_gating_text(username)
+    is_greenwave = _EXPORTER_CLASSES.get(plugin_name) is GreenwaveExporter
     # Preserve explicit blank query params ("") separately from omitted (None):
     # blank required gating-identity fields fail 422 instead of falling back to
     # defaults, while blank waiver_comment suppresses any server template.
     effective_subject_identifier = _normalize_preserving_blank(
         subject_identifier, sanitize_gating_identifier
-    )
-    effective_testcase = _normalize_preserving_blank(
-        testcase, sanitize_gating_identifier
     )
     effective_product_version = _normalize_preserving_blank(
         product_version, sanitize_gating_identifier
@@ -15149,12 +15150,32 @@ async def push_to_exporter(
     effective_waiver_comment = _normalize_preserving_blank(
         waiver_comment, sanitize_gating_free_text
     )
-    is_greenwave = _EXPORTER_CLASSES.get(plugin_name) is GreenwaveExporter
+    effective_testcases: list[str] | None = None
+    effective_testcase: str | None = None
     user_sso_tokens: UserSSOGreenwaveTokens | None = None
     resolved_subject: str | None = None
-    resolved_testcase: str | None = None
+    resolved_testcases: list[str] | None = None
     resolved_product_version: str | None = None
     try:
+        if (
+            is_greenwave
+            and testcase is not None
+            and len(testcase) > _MAX_GREENWAVE_TESTCASES
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Greenwave waiver supports at most {_MAX_GREENWAVE_TESTCASES} "
+                    f"testcases per push (got {len(testcase)})"
+                ),
+            )
+        if testcase is not None:
+            effective_testcases = [
+                _normalize_preserving_blank(tc, sanitize_gating_identifier) or ""
+                for tc in testcase
+            ]
+            if len(effective_testcases) == 1:
+                effective_testcase = effective_testcases[0]
         logger.info(
             "Exporter push requested by '%s' for job %s, plugin=%s",
             safe_username,
@@ -15189,6 +15210,7 @@ async def push_to_exporter(
                 waiver_comment=effective_waiver_comment,
                 product_version=effective_product_version,
                 testcase=effective_testcase,
+                testcases=effective_testcases,
                 fetch_history=_exporter_needs_history_classifications([plugin_name]),
                 fetch_tracked_in_links=_exporter_needs_tracked_in_links(
                     [plugin_name], settings
@@ -15213,7 +15235,7 @@ async def push_to_exporter(
             if is_greenwave and settings.greenwave_enabled:
                 (
                     resolved_subject,
-                    resolved_testcase,
+                    resolved_testcases,
                     resolved_product_version,
                     _,
                 ) = GreenwaveExporter.validate_push_fields(context, settings=settings)
@@ -15293,8 +15315,28 @@ async def push_to_exporter(
             if is_greenwave and context is not None
             else ""
         )
+        audited_testcases: list[str] | None = None
+        if is_greenwave and context is not None:
+            raw_audited_testcases = exporter_details.get("testcases")
+            if isinstance(raw_audited_testcases, list) and raw_audited_testcases:
+                audited_testcases = list(raw_audited_testcases)
+            elif resolved_testcases:
+                audited_testcases = list(resolved_testcases)
+            elif context.testcases:
+                audited_testcases = [tc for tc in context.testcases if tc]
+            elif exporter_details.get("testcase"):
+                audited_testcases = [exporter_details["testcase"]]
+            elif context.testcase:
+                audited_testcases = [context.testcase]
         audited_testcase = (
-            (exporter_details.get("testcase") or context.testcase)
+            (
+                exporter_details.get("testcase")
+                or (
+                    audited_testcases[0]
+                    if audited_testcases and len(audited_testcases) == 1
+                    else context.testcase
+                )
+            )
             if is_greenwave and context is not None
             else None
         )
@@ -15302,6 +15344,12 @@ async def push_to_exporter(
             (exporter_details.get("product_version") or context.product_version)
             if is_greenwave and context is not None
             else None
+        )
+        audited_waived_testcases = (
+            list(exporter_details.get("waived_testcases") or []) if is_greenwave else []
+        )
+        audited_failed_testcases = (
+            list(exporter_details.get("failed_testcases") or []) if is_greenwave else []
         )
         await record_audit(
             action="export.push",
@@ -15327,6 +15375,21 @@ async def push_to_exporter(
                         "waived": int(result.details.get("waived") or 0),
                         "waiver_ids": list(exporter_details.get("waiver_ids") or []),
                         **({"testcase": audited_testcase} if audited_testcase else {}),
+                        **(
+                            {"testcases": audited_testcases}
+                            if audited_testcases
+                            else {}
+                        ),
+                        **(
+                            {"waived_testcases": audited_waived_testcases}
+                            if audited_waived_testcases
+                            else {}
+                        ),
+                        **(
+                            {"failed_testcases": audited_failed_testcases}
+                            if audited_failed_testcases
+                            else {}
+                        ),
                         **(
                             {"product_version": audited_product_version}
                             if audited_product_version
@@ -15355,7 +15418,33 @@ async def push_to_exporter(
         refused_details: dict[str, Any] = {"plugin": plugin_name}
         if is_greenwave:
             refused_subject = resolved_subject or effective_subject_identifier
-            refused_testcase = resolved_testcase or effective_testcase
+            raw_refused_testcases: list[str] | None = None
+            if resolved_testcases:
+                raw_refused_testcases = resolved_testcases
+            elif effective_testcases:
+                raw_refused_testcases = [tc for tc in effective_testcases if tc]
+            elif testcase:
+                # Bound raw input work and audit_log size when a 422 rejected
+                # an oversized testcase list before full normalization.
+                raw_refused_testcases = [
+                    cleaned
+                    for tc in testcase[:_MAX_GREENWAVE_TESTCASES]
+                    if (
+                        cleaned := _normalize_preserving_blank(
+                            tc, sanitize_gating_identifier
+                        )
+                    )
+                ]
+            refused_testcases = (
+                list(dict.fromkeys(raw_refused_testcases))[:_MAX_GREENWAVE_TESTCASES]
+                if raw_refused_testcases
+                else None
+            )
+            refused_testcase = (
+                refused_testcases[0]
+                if refused_testcases and len(refused_testcases) == 1
+                else effective_testcase
+            )
             refused_product_version = (
                 resolved_product_version or effective_product_version
             )
@@ -15363,6 +15452,8 @@ async def push_to_exporter(
                 refused_details["subject_identifier"] = refused_subject
             if refused_testcase:
                 refused_details["testcase"] = refused_testcase
+            if refused_testcases:
+                refused_details["testcases"] = refused_testcases
             if refused_product_version:
                 refused_details["product_version"] = refused_product_version
             if user_sso_tokens is not None and user_sso_tokens.token_refreshed:
@@ -15496,6 +15587,7 @@ async def _build_export_context(
     waiver_comment: str | None = None,
     product_version: str | None = None,
     testcase: str | None = None,
+    testcases: list[str] | None = None,
     fetch_history: bool = True,
     fetch_tracked_in_links: bool = True,
     analysis_timestamp: int | None = None,
@@ -15748,6 +15840,14 @@ async def _build_export_context(
             product_version, sanitize_gating_identifier
         ),
         testcase=_normalize_preserving_blank(testcase, sanitize_gating_identifier),
+        testcases=(
+            [
+                _normalize_preserving_blank(tc, sanitize_gating_identifier) or ""
+                for tc in testcases
+            ]
+            if testcases is not None
+            else None
+        ),
         effective_classifications=effective_classifications,
     )
 

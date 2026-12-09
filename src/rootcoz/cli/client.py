@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote
 
@@ -2088,7 +2089,7 @@ class RootCozClient:
         subject_identifier: str | None = None,
         waiver_comment: str | None = None,
         product_version: str | None = None,
-        testcase: str | None = None,
+        testcase: str | Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Push results to an exporter plugin. POST /results/{job_id}/push/{plugin_name}
 
@@ -2127,7 +2128,7 @@ class RootCozClient:
                 ``job_name`` (HTTP 422 if empty). Explicit blank (``""``)
                 returns HTTP 422.
         """
-        params: dict[str, str | int] = {}
+        params: dict[str, str | int | list[str]] = {}
         if child_job_name is not None:
             params["child_job_name"] = child_job_name
         if child_build_number is not None:
@@ -2139,7 +2140,11 @@ class RootCozClient:
         if product_version is not None:
             params["product_version"] = product_version.strip()
         if testcase is not None:
-            params["testcase"] = testcase.strip()
+            if isinstance(testcase, str):
+                params["testcase"] = testcase.strip()
+            else:
+                stripped = [tc.strip() for tc in testcase]
+                params["testcase"] = stripped if stripped else ""
         return self._request(
             "POST",
             f"/results/{job_id}/push/{plugin_name}",

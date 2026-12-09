@@ -77,6 +77,9 @@ _DEFAULT_TIMEOUT = 30.0
 #: WaiverDB REST API version suffix.
 _WAIVERDB_API_SUFFIX = "/api/v1.0"
 
+#: Maximum number of testcase entries allowed in a single Greenwave push.
+_MAX_GREENWAVE_TESTCASES = 50
+
 _GREENWAVE_TEMPLATE_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 _LITERAL_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_]*)\}")
 
@@ -369,6 +372,9 @@ def _build_result_details(
     subject_identifier: str | None = None,
     product_version: str | None = None,
     testcase: str | None = None,
+    testcases: Sequence[str] | None = None,
+    waived_testcases: Sequence[str] | None = None,
+    failed_testcases: Sequence[str] | None = None,
     waiver_attempted: bool | None = None,
 ) -> dict[str, Any]:
     """Build the ``ExporterResult.details`` payload shared by every return."""
@@ -377,8 +383,19 @@ def _build_result_details(
         inner["subject_identifier"] = subject_identifier
     if product_version is not None:
         inner["product_version"] = product_version
-    if testcase is not None:
-        inner["testcase"] = testcase
+    effective_testcase = (
+        testcase
+        if testcase is not None
+        else (testcases[0] if testcases is not None and len(testcases) == 1 else None)
+    )
+    if effective_testcase is not None:
+        inner["testcase"] = effective_testcase
+    if testcases is not None:
+        inner["testcases"] = list(testcases)
+    if waived_testcases is not None:
+        inner["waived_testcases"] = list(waived_testcases)
+    if failed_testcases is not None:
+        inner["failed_testcases"] = list(failed_testcases)
     if waiver_attempted is not None:
         inner["waiver_attempted"] = waiver_attempted
     return {
@@ -522,7 +539,7 @@ class GreenwaveExporter(Exporter):
         cls,
         context: ExportContext,
         settings: Settings | None = None,
-    ) -> tuple[str, str, str, str]:
+    ) -> tuple[str, list[str], str, str]:
         """Validate and resolve per-push WaiverDB fields.
 
         When *settings* is provided, also validates that
@@ -532,10 +549,11 @@ class GreenwaveExporter(Exporter):
 
         Omitted (``None``) fields resolve via :func:`resolve_greenwave_defaults`.
         Explicitly supplied gating-identity fields (``subject_identifier``,
-        ``testcase``, ``product_version``) are normalized directly without
-        falling back, so an explicit blank/invisible value or a literal
-        unresolved ``{placeholder}`` token still raises
-        :class:`ExporterPrerequisiteError` (HTTP 422).
+        ``testcase`` / ``testcases``, ``product_version``) are normalized
+        directly without falling back, so an explicit blank/invisible value,
+        empty list, excess testcase count, or a literal unresolved
+        ``{placeholder}`` token raises :class:`ExporterPrerequisiteError`
+        (HTTP 422).
 
         ``waiver_comment`` is optional: omitted resolves from
         ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` (or ``""``); an explicit blank or
@@ -543,28 +561,21 @@ class GreenwaveExporter(Exporter):
         """
         if settings is not None:
             cls.require_subject_type(settings.greenwave_subject_type)
+        needs_defaults = (
+            context.subject_identifier is None
+            or (context.testcases is None and context.testcase is None)
+            or context.product_version is None
+            or context.waiver_comment is None
+        )
         defaults = (
             resolve_greenwave_defaults(context, settings=settings)
-            if any(
-                getattr(context, field) is None
-                for field in (
-                    "subject_identifier",
-                    "testcase",
-                    "product_version",
-                    "waiver_comment",
-                )
-            )
+            if needs_defaults
             else {}
         )
         subject_identifier = (
             defaults.get("subject_identifier")
             if context.subject_identifier is None
             else sanitize_gating_identifier(context.subject_identifier)
-        )
-        testcase = (
-            defaults.get("testcase")
-            if context.testcase is None
-            else sanitize_gating_identifier(context.testcase)
         )
         product_version = (
             defaults.get("product_version")
@@ -576,10 +587,49 @@ class GreenwaveExporter(Exporter):
             if context.waiver_comment is None
             else (sanitize_gating_free_text(context.waiver_comment) or "")
         )
+
+        # Resolve testcases: explicit context.testcases > context.testcase > defaults.
+        raw_testcases: list[str] = []
+        blank_entry_in_multi = False
+        if context.testcases is not None:
+            if len(context.testcases) > _MAX_GREENWAVE_TESTCASES:
+                raise ExporterPrerequisiteError(
+                    f"Greenwave waiver supports at most {_MAX_GREENWAVE_TESTCASES} "
+                    f"testcases per push (got {len(context.testcases)})"
+                )
+            for entry in context.testcases:
+                cleaned = (
+                    sanitize_gating_identifier(entry)
+                    if isinstance(entry, str)
+                    else None
+                )
+                if not cleaned:
+                    if len(context.testcases) > 1:
+                        blank_entry_in_multi = True
+                    else:
+                        raw_testcases = []
+                    break
+                raw_testcases.append(cleaned)
+        elif context.testcase is not None:
+            cleaned_tc = sanitize_gating_identifier(context.testcase)
+            if cleaned_tc:
+                raw_testcases.append(cleaned_tc)
+        else:
+            default_tc = defaults.get("testcase")
+            if default_tc:
+                raw_testcases.append(default_tc)
+
+        if blank_entry_in_multi:
+            raise ExporterPrerequisiteError(
+                "Greenwave waiver requires non-empty testcase values"
+            )
+
+        testcases = list(dict.fromkeys(raw_testcases))
+
         missing: list[str] = []
         if not subject_identifier:
             missing.append("subject_identifier")
-        if not testcase:
+        if not testcases:
             missing.append("testcase")
         if not product_version:
             missing.append("product_version")
@@ -587,14 +637,10 @@ class GreenwaveExporter(Exporter):
             raise ExporterPrerequisiteError(
                 f"Greenwave waiver requires {', '.join(missing)}"
             )
-        assert (
-            subject_identifier is not None
-            and testcase is not None
-            and product_version is not None
-        )
+        assert subject_identifier is not None and product_version is not None
         for field_name, value in (
             ("subject_identifier", subject_identifier),
-            ("testcase", testcase),
+            *(("testcase", tc) for tc in testcases),
             ("product_version", product_version),
         ):
             placeholders = find_literal_placeholders(value)
@@ -608,17 +654,17 @@ class GreenwaveExporter(Exporter):
                     f"Greenwave {field_name} contains unresolved placeholders "
                     f"{', '.join(placeholders)}. Replace them with the actual values before pushing."
                 )
-        return subject_identifier, testcase, product_version, waiver_comment
+        return subject_identifier, testcases, product_version, waiver_comment
 
     async def push(self, context: ExportContext) -> ExporterResult:
-        """Validate scope eligibility and submit one WaiverDB waiver."""
+        """Validate scope eligibility and submit one WaiverDB waiver per testcase."""
         subject_type = self.require_subject_type(self._subject_type)
 
         # 1. Validate required gating-identity fields and resolve optional
         # waiver_comment before any HTTP call.
         (
             subject_identifier,
-            testcase,
+            testcases,
             product_version,
             comment,
         ) = self.validate_push_fields(context, settings=self._settings)
@@ -632,7 +678,7 @@ class GreenwaveExporter(Exporter):
                     errors=["No failures in this scope to waive."],
                     subject_identifier=subject_identifier,
                     product_version=product_version,
-                    testcase=testcase,
+                    testcases=testcases,
                 ),
             )
 
@@ -695,7 +741,7 @@ class GreenwaveExporter(Exporter):
                     errors=block_reasons,
                     subject_identifier=subject_identifier,
                     product_version=product_version,
-                    testcase=testcase,
+                    testcases=testcases,
                 ),
             )
 
@@ -707,26 +753,29 @@ class GreenwaveExporter(Exporter):
             extra_comment=comment,
         )
 
-        # 6. Submit 1 POST <waiver_api_base>/waivers/ request.
+        # 6. Submit one POST <waiver_api_base>/waivers/ request per testcase
+        # sequentially over a single HTTP client.
         waiver_url = f"{self._waiver_api_base}/waivers/"
-        waiver_payload: dict[str, Any] = {
-            "subject_type": subject_type,
-            "subject_identifier": subject_identifier,
-            "testcase": testcase,
-            "waived": True,
-            "product_version": product_version,
-            "comment": waiver_comment,
-        }
+        multi = len(testcases) > 1
+        auth = (
+            self._auth.auth if self._auth.auth is not None else httpx.USE_CLIENT_DEFAULT
+        )
 
-        def _waiver_failure(error: str) -> ExporterResult:
+        def _all_failed(error: str) -> ExporterResult:
             return ExporterResult(
                 success=False,
-                message="Failed to submit waiver to Greenwave",
+                message=(
+                    "Failed to submit waivers to Greenwave"
+                    if multi
+                    else "Failed to submit waiver to Greenwave"
+                ),
                 details=_build_result_details(
                     errors=[error],
                     subject_identifier=subject_identifier,
                     product_version=product_version,
-                    testcase=testcase,
+                    testcases=testcases,
+                    waived_testcases=[],
+                    failed_testcases=testcases,
                     waiver_attempted=True,
                 ),
             )
@@ -740,59 +789,75 @@ class GreenwaveExporter(Exporter):
                 context.job_id,
                 safe_error,
             )
-            return _waiver_failure(safe_error)
+            return _all_failed(safe_error)
 
-        # Track __aenter__ completion and POST failure separately so partial
+        # Track __aenter__ completion and loop completion separately so partial
         # __aenter__ errors/cancellations still clean up `client` and scrub
-        # paths, while __aexit__ teardown errors after POST are logged with
-        # scrubbed paths without masking an accepted 200/201 waiver or a
-        # captured POST error.
+        # paths, while __aexit__ teardown errors after the POST loop are logged
+        # with scrubbed paths without masking recorded waiver outcomes.
+        waived_testcases: list[str] = []
+        failed_testcases: list[str] = []
+        waiver_ids: list[int] = []
+        errors: list[str] = []
         entered = False
-        response: httpx.Response | None = None
-        failure_result: ExporterResult | None = None
+        loop_completed = False
         try:
             async with client as active_client:
                 entered = True
-                try:
-                    raw_response = await active_client.post(
-                        waiver_url,
-                        json=waiver_payload,
-                        auth=(
-                            self._auth.auth
-                            if self._auth.auth is not None
-                            else httpx.USE_CLIENT_DEFAULT
-                        ),
-                    )
-                    logger.debug(
-                        "Greenwave waiver %s: POST %s -> HTTP %s",
-                        testcase,
-                        waiver_url,
-                        raw_response.status_code,
-                    )
-                    if raw_response.status_code not in (200, 201):
-                        raw_response.raise_for_status()
-                        raise ValueError(
-                            f"WaiverDB returned unexpected HTTP {raw_response.status_code}"
+                for tc in testcases:
+                    waiver_payload: dict[str, Any] = {
+                        "subject_type": subject_type,
+                        "subject_identifier": subject_identifier,
+                        "testcase": tc,
+                        "waived": True,
+                        "product_version": product_version,
+                        "comment": waiver_comment,
+                    }
+                    try:
+                        raw_response = await active_client.post(
+                            waiver_url,
+                            json=waiver_payload,
+                            auth=auth,
                         )
-                    response = raw_response
-                except Exception as exc:  # noqa: BLE001
-                    safe_error = self._safe_error(exc)
-                    logger.warning(
-                        "WaiverDB waiver submission failed for job_id=%s testcase=%s: %s",
-                        context.job_id,
-                        testcase,
-                        safe_error,
-                    )
-                    failure_result = _waiver_failure(safe_error)
+                        logger.debug(
+                            "Greenwave waiver %s: POST %s -> HTTP %s",
+                            tc,
+                            waiver_url,
+                            raw_response.status_code,
+                        )
+                        if raw_response.status_code not in (200, 201):
+                            raw_response.raise_for_status()
+                            raise ValueError(
+                                f"WaiverDB returned unexpected HTTP {raw_response.status_code}"
+                            )
+                        waiver_id = _positive_integer_response_id(raw_response)
+                        if waiver_id is None:
+                            raise ValueError(
+                                f"WaiverDB returned HTTP {raw_response.status_code} "
+                                "without a usable waiver 'id'"
+                            )
+                        waived_testcases.append(tc)
+                        waiver_ids.append(waiver_id)
+                    except Exception as exc:  # noqa: BLE001
+                        safe_error = self._safe_error(exc)
+                        logger.warning(
+                            "WaiverDB waiver submission failed for job_id=%s testcase=%s: %s",
+                            context.job_id,
+                            tc,
+                            safe_error,
+                        )
+                        failed_testcases.append(tc)
+                        errors.append(f"{tc}: {safe_error}" if multi else safe_error)
+                loop_completed = True
         except BaseException as exc:
             if not entered:
                 try:
                     await client.aclose()
                 except Exception as close_exc:  # noqa: BLE001
                     logger.warning(
-                        "Greenwave HTTP client teardown failed for job_id=%s testcase=%s: %s",
+                        "Greenwave HTTP client teardown failed for job_id=%s testcases=%s: %s",
                         context.job_id,
-                        testcase,
+                        testcases,
                         self._safe_error(close_exc),
                     )
                 if isinstance(exc, Exception):
@@ -802,40 +867,74 @@ class GreenwaveExporter(Exporter):
                         context.job_id,
                         safe_error,
                     )
-                    return _waiver_failure(safe_error)
+                    return _all_failed(safe_error)
                 raise
             if isinstance(exc, Exception):
                 logger.warning(
-                    "Greenwave HTTP client teardown failed for job_id=%s testcase=%s: %s",
+                    "Greenwave HTTP client teardown failed for job_id=%s testcases=%s: %s",
                     context.job_id,
-                    testcase,
+                    testcases,
                     self._safe_error(exc),
                 )
-                if response is None and failure_result is None:
+                if not loop_completed:
                     raise
             else:
                 raise
 
-        if failure_result is not None:
-            return failure_result
-        assert response is not None
-
-        # 7. Extract waiver id and return structured result.
-        waiver_id = _positive_integer_response_id(response)
-        if waiver_id is None:
-            return _waiver_failure(
-                f"WaiverDB returned HTTP {response.status_code} without a "
-                "usable waiver 'id'"
+        # 7. Return structured result covering full, partial, or zero waivers.
+        waived_count = len(waived_testcases)
+        if not failed_testcases:
+            message = (
+                "Submitted waiver to Greenwave"
+                if waived_count == 1
+                else f"Submitted {waived_count} waivers to Greenwave"
+            )
+            return ExporterResult(
+                success=True,
+                message=message,
+                details=_build_result_details(
+                    pushed=waived_count,
+                    waived=waived_count,
+                    waiver_ids=waiver_ids,
+                    subject_identifier=subject_identifier,
+                    product_version=product_version,
+                    testcases=testcases,
+                    waived_testcases=waived_testcases,
+                    failed_testcases=failed_testcases,
+                    waiver_attempted=True,
+                ),
+            )
+        if waived_testcases:
+            return ExporterResult(
+                success=False,
+                message=f"Submitted {waived_count} of {len(testcases)} waivers to Greenwave",
+                details=_build_result_details(
+                    pushed=waived_count,
+                    waived=waived_count,
+                    errors=errors,
+                    waiver_ids=waiver_ids,
+                    subject_identifier=subject_identifier,
+                    product_version=product_version,
+                    testcases=testcases,
+                    waived_testcases=waived_testcases,
+                    failed_testcases=failed_testcases,
+                    waiver_attempted=True,
+                ),
             )
         return ExporterResult(
-            success=True,
-            message=f"Submitted waiver to Greenwave (id={waiver_id})",
+            success=False,
+            message=(
+                "Failed to submit waivers to Greenwave"
+                if multi
+                else "Failed to submit waiver to Greenwave"
+            ),
             details=_build_result_details(
-                waived=1,
-                waiver_ids=[waiver_id],
+                errors=errors,
                 subject_identifier=subject_identifier,
                 product_version=product_version,
-                testcase=testcase,
+                testcases=testcases,
+                waived_testcases=waived_testcases,
+                failed_testcases=failed_testcases,
                 waiver_attempted=True,
             ),
         )
