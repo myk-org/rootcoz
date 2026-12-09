@@ -781,7 +781,12 @@ export function ServerSettingsPage() {
     try {
       await refreshAdminProviderCatalog()
     } catch (err) {
-      console.error('Failed to refresh AI models:', err)
+      if (mountedRef.current && catalogRefreshSeqRef.current === seq) {
+        const msg = err instanceof ApiError
+          ? extractApiDetail(err) ?? `Model refresh failed (${err.status})`
+          : 'Failed to refresh AI models'
+        dispatch({ type: 'SAVE_ERROR', error: msg })
+      }
     } finally {
       if (mountedRef.current && catalogRefreshSeqRef.current === seq) {
         setRefreshingCatalogModels(false)
@@ -1965,13 +1970,14 @@ export function ServerSettingsPage() {
           ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
           : undefined
         const isSupportChatProvider = setting.key === 'support_chat_provider'
-        const providerChoices = isSupportChatProvider
-          ? [...(dynamic?.options ?? []), ...(setting.value ? [setting.value] : [])]
-          : []
+        const catalogProviderOptions = isSupportChatProvider ? (dynamic?.options ?? []) : []
         const caseCollidingProviders = new Set<string>()
+        const collidingDisabledOptions: Record<string, string> = Object.create(null) as Record<string, string>
         if (isSupportChatProvider) {
+          // Detect case collisions ONLY among live catalog options (never comparing
+          // against setting.value, which the backend stores lowercased).
           const spellingsByFold = new Map<string, Set<string>>()
-          for (const rawId of providerChoices) {
+          for (const rawId of catalogProviderOptions) {
             const fold = rawId.toLowerCase()
             let bucket = spellingsByFold.get(fold)
             if (!bucket) {
@@ -1981,23 +1987,36 @@ export function ServerSettingsPage() {
             bucket.add(rawId)
           }
           for (const [fold, spellings] of spellingsByFold) {
-            if (spellings.size > 1) caseCollidingProviders.add(fold)
+            if (spellings.size > 1) {
+              caseCollidingProviders.add(fold)
+              for (const rawId of spellings) {
+                collidingDisabledOptions[rawId] = 'Ambiguous case-distinct provider ID'
+              }
+            }
           }
         }
         const supportProviderLabels = isSupportChatProvider
-          ? disambiguateProviderLabels(providerChoices, aiOriginalIds)
+          ? disambiguateProviderLabels(
+              [...catalogProviderOptions, ...(setting.value ? [setting.value] : [])],
+              aiOriginalIds,
+            )
           : undefined
+        const effectiveDynamic =
+          isSupportChatProvider && dynamic && Object.keys(collidingDisabledOptions).length > 0
+            ? { ...dynamic, disabled: { ...dynamic.disabled, ...collidingDisabledOptions } }
+            : dynamic
         return (
           <EnumSettingRow
             key={setting.key}
             setting={nonReasoningThinking ? { ...setting, value: 'off' } : setting}
             saveToDbNode={saveToDbNode(setting)}
-            dynamic={dynamic}
+            dynamic={effectiveDynamic}
             formatOptionLabel={
               isSupportChatProvider
                 ? (value) =>
-                    // Keep exact spelling when case-distinct variants coexist
-                    // (e.g. both "Foo" and "foo") so admins can tell them apart.
+                    // Keep exact spelling ONLY for disabled case-colliding catalog
+                    // entries (e.g. both "Foo" and "foo"); all non-colliding
+                    // providers resolve through the shared canonical formatter.
                     caseCollidingProviders.has(value.toLowerCase())
                       ? value
                       : formatProviderLabel(value, aiOriginalIds, supportProviderLabels)
@@ -2830,6 +2849,7 @@ function EnumSettingRow({
         <SingleValuePicker
           setting={setting}
           options={options}
+          disabledOptions={dynamic?.disabled}
           formatOptionLabel={formatOptionLabel}
           caseInsensitiveValueMatch={caseInsensitiveValueMatch}
           disabled={disabled}
@@ -2855,15 +2875,25 @@ function EnumSettingRow({
   )
 }
 
+function ownDisabledHint(
+  disabledOptions: Record<string, string> | undefined,
+  value: string,
+): string | undefined {
+  return disabledOptions && Object.hasOwn(disabledOptions, value)
+    ? disabledOptions[value]
+    : undefined
+}
+
 function SingleValuePicker({
   setting,
   options,
+  disabledOptions,
   formatOptionLabel,
   caseInsensitiveValueMatch = false,
   disabled = false,
   saving,
   onSave,
-}: EnumPickerProps) {
+}: EnumPickerProps & { disabledOptions?: Record<string, string> }) {
   // When enabled, match a lowercased stored value to an unambiguous catalog
   // spelling (e.g. stored "mygateway" vs option "MyGateway") so no duplicate row appears.
   const matchedOption = (() => {
@@ -2885,10 +2915,15 @@ function SingleValuePicker({
       label={setting.env_var}
       multiple={false}
       values={selectedValue ? [selectedValue] : []}
-      options={choices.map(value => ({
-        value,
-        label: formatOptionLabel ? formatOptionLabel(value) : undefined,
-      }))}
+      options={choices.map(value => {
+        const disabledHint = ownDisabledHint(disabledOptions, value)
+        return {
+          value,
+          label: formatOptionLabel ? formatOptionLabel(value) : undefined,
+          disabled: Boolean(disabledHint),
+          hint: disabledHint,
+        }
+      })}
       // Enumerated values the server lets an admin extend (a newly published
       // Datadog region) must be typable here too, not only pickable.
       allowCustom={setting.allow_custom}
@@ -2917,11 +2952,14 @@ function MultiValuePicker({
     <SearchableMultiSelect
       label={setting.env_var}
       values={parseSettingList(setting.value)}
-      options={options.map(value => ({
-        value,
-        disabled: Boolean(disabledOptions[value]),
-        hint: disabledOptions[value],
-      }))}
+      options={options.map(value => {
+        const disabledHint = ownDisabledHint(disabledOptions, value)
+        return {
+          value,
+          disabled: Boolean(disabledHint),
+          hint: disabledHint,
+        }
+      })}
       loading={loading}
       allowCustom={setting.allow_custom}
       disabled={saving || disabled}

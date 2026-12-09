@@ -64,6 +64,7 @@ function matchScore(text: string, query: string): number | null {
     if (at < 0) return null
     from = at + 1
   }
+  if (haystack === needle) return -2
   return haystack.startsWith(needle) ? -1 : haystack.indexOf(needle[0])
 }
 

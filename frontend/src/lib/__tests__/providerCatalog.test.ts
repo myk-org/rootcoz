@@ -486,6 +486,36 @@ describe('providerCatalog unified module', () => {
       expect(settled).toBe(true)
       expect(getMock).toHaveBeenCalledTimes(2)
       await waitFor(() => expect(result.current.providers.openai?.map((m) => m.id)).toEqual(['m1', 'm2']))
+
+      // A mid-flight reset (e.g. key-scoped refresh) forces refreshAdminProviderCatalog to
+      // wait for the replacement reload too; a failed final reload rejects instead of swallowing.
+      let resolveSuperseded!: (v: AiModelsResponse) => void
+      let rejectReplacement!: (e: Error) => void
+      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((r) => { resolveSuperseded = r }))
+      getMock.mockImplementationOnce(() => new Promise<AiModelsResponse>((_r, rej) => { rejectReplacement = rej }))
+
+      let secondOutcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+      const secondRefresh = refreshAdminProviderCatalog()
+        .then(() => { secondOutcome = 'resolved' })
+        .catch(() => { secondOutcome = 'rejected' })
+
+      await waitFor(() => expect(getMock).toHaveBeenCalledTimes(3))
+      act(() => {
+        resetProviderCatalogCache()
+      })
+      await waitFor(() => expect(getMock).toHaveBeenCalledTimes(4))
+      // Settling the superseded GET must NOT complete the refresh while the replacement GET is pending
+      await act(async () => {
+        resolveSuperseded({ providers: {}, provider_status: {} })
+        await Promise.resolve()
+      })
+      expect(secondOutcome).toBe('pending')
+
+      await act(async () => {
+        rejectReplacement(new Error('sidecar unavailable'))
+        await secondRefresh
+      })
+      expect(secondOutcome).toBe('rejected')
     })
   })
 })

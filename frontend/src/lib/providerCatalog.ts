@@ -671,15 +671,35 @@ export async function refreshAdminProviderCatalog(): Promise<void> {
   catalogGeneration++
   catalogInflight.clear()
   catalogCache.clear()
+  let expectedGeneration = catalogGeneration
   const activeKeys = new Set(catalogSubscribers.values())
   // Pre-start the deduped catalog GETs before waking subscribers so hooks reuse
   // the same in-flight promise and this call resolves only once data lands.
-  const reloads = [...activeKeys].map((key) => loadProviderCatalog(key))
+  const initialReloads = [...activeKeys].map((key) => loadProviderCatalog(key))
   for (const notify of [...catalogSubscribers.keys()]) {
     notify()
   }
-  if (reloads.length > 0) {
-    await Promise.allSettled(reloads)
+  if (initialReloads.length > 0) {
+    try {
+      await Promise.all(initialReloads)
+    } catch (err) {
+      // Ignore errors from a reload already superseded by a newer cache reset.
+      if (catalogGeneration === expectedGeneration) throw err
+    }
+  }
+  // If another reset (e.g. key-scoped provider refresh) invalidated our
+  // generation mid-flight, wait for the replacement catalog fetch too so
+  // callers do not clear loading state before the latest models arrive.
+  while (catalogGeneration !== expectedGeneration) {
+    expectedGeneration = catalogGeneration
+    const replacementKeys = new Set(catalogSubscribers.values())
+    if (replacementKeys.size === 0) break
+    const pending = [...replacementKeys].map((key) => loadProviderCatalog(key))
+    try {
+      await Promise.all(pending)
+    } catch (err) {
+      if (catalogGeneration === expectedGeneration) throw err
+    }
   }
 }
 

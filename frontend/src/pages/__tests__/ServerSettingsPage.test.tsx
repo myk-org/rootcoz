@@ -4589,9 +4589,13 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
           visible_when: { key: 'enable_support_chat', in: ['true'] },
         }),
       ]
+      const extraProviders =
+        catalogKey === 'amazon-bedrock'
+          ? { 'amazon-bedrock-proxy': providerModels, [catalogKey]: providerModels }
+          : { [catalogKey]: providerModels }
       get.mockImplementation(async (path: string) => {
         if (path === '/api/admin/settings') return settings as never
-        if (path === '/api/ai-models') return { providers: { [catalogKey]: providerModels } } as never
+        if (path === '/api/ai-models') return { providers: extraProviders } as never
         return [] as never
       })
 
@@ -4599,13 +4603,12 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       await waitForRow('support_chat_provider')
 
       // Canonical provider label shown in trigger and dropdown with no duplicate lowercased row,
-      // and searchable by the exact machine ID (e.g. "amazon-bedrock" -> "Amazon Bedrock").
+      // and typing the exact machine ID ranks the exact match first above longer prefix matches.
       const providerTrigger = screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })
       await waitFor(() => expect(providerTrigger).toHaveTextContent(expectedProviderLabel))
       await user.click(providerTrigger)
-      expect(optionNames()).toEqual([expectedProviderLabel])
       fireEvent.change(searchBox('SUPPORT_CHAT_PROVIDER'), { target: { value: searchQuery } })
-      expect(optionNames()).toEqual([expectedProviderLabel])
+      expect(optionNames()[0]).toBe(expectedProviderLabel)
       fireEvent.keyDown(searchBox('SUPPORT_CHAT_PROVIDER'), { key: 'Escape' })
 
       // Real ModelCombobox shows supported model enabled, session-unsupported model disabled with
@@ -4669,6 +4672,13 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
 
     const providerTrigger = screen.getByRole('combobox', { name: 'Select SUPPORT_CHAT_PROVIDER' })
     await user.click(providerTrigger)
-    expect(optionNames()).toEqual(['Foo', 'foo', 'constructor'])
+    const fooUpper = screen.getByRole('option', { name: /^Foo/ })
+    const fooLower = screen.getByRole('option', { name: /^foo/ })
+    expect(fooUpper).toHaveAttribute('aria-disabled', 'true')
+    expect(fooLower).toHaveAttribute('aria-disabled', 'true')
+    // Clicking a disabled colliding provider must not submit a save
+    fireEvent.click(fooUpper)
+    expect(put).not.toHaveBeenCalled()
+    expect(screen.getByRole('option', { name: 'constructor' })).not.toHaveAttribute('aria-disabled', 'true')
   })
 })
