@@ -2786,21 +2786,14 @@ async def init_db() -> None:
         )
 
         # Migration: add is_tool_session column to sessions table
-        if await _migrate_add_column(
+        migrated_is_tool_session = await _migrate_add_column(
             db, "sessions", "is_tool_session", "INTEGER NOT NULL DEFAULT 0"
-        ):
-            # Pre-upgrade admin chat tool sessions had is_admin = 1, is_ai_session = 0
-            # and cannot be distinguished from human admin sessions; revoke them once
-            # on upgrade so no old chat token retains backup or admin-management access.
-            await db.execute(
-                "UPDATE sessions SET is_tool_session = 1 WHERE is_ai_session = 1"
-            )
-            await db.execute(
-                "DELETE FROM sessions WHERE is_admin = 1 OR role = 'admin' "
-                "OR username = ? "
-                "OR username IN (SELECT username FROM users WHERE role = 'admin')",
-                (_BOOTSTRAP_ADMIN_USERNAME,),
-            )
+        )
+        if migrated_is_tool_session:
+            # Pre-upgrade admin and non-admin chat tool sessions are indistinguishable
+            # from human sessions (both had is_ai_session = 0); revoke all pre-upgrade
+            # sessions once on upgrade so no legacy chat/tool token survives.
+            await db.execute("DELETE FROM sessions")
 
         # Migration: backfill session roles from users table so existing
         # operator/admin sessions are not downgraded to reviewer.
@@ -3294,6 +3287,26 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_ai_session_sources_user "
             "ON ai_session_sources (username, credential_source, provider, session_id)"
         )
+        if migrated_is_tool_session:
+            # Pre-upgrade pi-sidecar sessions cache a Bearer tool header minted before
+            # is_tool_session existed. Tombstone every tracked/untracked session for
+            # sidecar cleanup and clear persisted chat_messages.session_id (job, admin,
+            # and support chat) so the next turn starts a fresh session with a newly
+            # minted is_tool_session=1 token.
+            await db.execute(
+                "INSERT OR IGNORE INTO ai_session_sources "
+                "(session_id, username, provider, credential_source) "
+                "SELECT DISTINCT session_id, username, ai_provider, 'revoked' "
+                "FROM chat_messages WHERE session_id != ''"
+            )
+            await db.execute(
+                "UPDATE ai_session_sources SET credential_source = 'revoked' "
+                "WHERE credential_source NOT IN ('revoked', 'deleting', 'deleted')"
+            )
+            await db.execute(
+                "UPDATE chat_messages SET session_id = '', session_revoked = 1 "
+                "WHERE session_id != ''"
+            )
 
         # Admin-only Support Chat setting-change proposals (#752)
         await db.execute("""

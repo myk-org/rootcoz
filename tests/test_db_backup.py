@@ -20,7 +20,7 @@ from compression import zstd
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import httpx
@@ -737,7 +737,9 @@ class TestCreateCompressedDbBackup:
 
             db_size = real_db.stat().st_size
             wal_size = real_wal.stat().st_size
-            assert db_backup._source_footprint_bytes(link_path) == db_size + wal_size
+            assert (
+                db_backup._source_footprint_and_id(link_path)[0] == db_size + wal_size
+            )
 
             db_only_required = db_backup._required_free_bytes(db_size)
             full_required = db_backup._required_free_bytes(db_size + wal_size)
@@ -857,8 +859,12 @@ class TestCreateCompressedDbBackup:
 
         assert _leaked_backup_dirs(staging, db_path.parent) == []
 
+    @pytest.mark.parametrize(
+        "stage",
+        ["before_start", "during_backup", "during_compress_flush"],
+    )
     def test_cancel_event_before_and_during_backup_raises_and_cleans_up(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
     ) -> None:
         db_path = tmp_path / "source" / "results.db"
         db_path.parent.mkdir(parents=True)
@@ -871,47 +877,60 @@ class TestCreateCompressedDbBackup:
             conn.commit()
 
         staging = tmp_path / "staging"
+        cancel_event = threading.Event()
+        stage_triggered = False
 
-        # Case 1: cancel_event already set before starting.
-        pre_cancelled = threading.Event()
-        pre_cancelled.set()
+        if stage == "before_start":
+            cancel_event.set()
+            stage_triggered = True
+        elif stage == "during_backup":
+            real_connect = sqlite3.connect
+
+            class _CancellingSourceConnection(sqlite3.Connection):
+                def backup(
+                    self, target: sqlite3.Connection, *args: Any, **kwargs: Any
+                ) -> None:
+                    nonlocal stage_triggered
+                    progress = kwargs.get("progress")
+                    assert progress is not None
+                    stage_triggered = bool(_leaked_backup_dirs(staging))
+                    cancel_event.set()
+                    progress(0, 1, 2)
+
+            def fake_connect(
+                database: str, *args: Any, **kwargs: Any
+            ) -> sqlite3.Connection:
+                if kwargs.get("uri"):
+                    kwargs["factory"] = _CancellingSourceConnection
+                return real_connect(database, *args, **kwargs)
+
+            monkeypatch.setattr(db_backup.sqlite3, "connect", fake_connect)
+        else:
+            real_compressor_cls = db_backup.zstd.ZstdCompressor
+
+            class _CancellingFlushCompressor:
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    self._inner = real_compressor_cls(*args, **kwargs)
+
+                def compress(self, data: bytes) -> bytes:
+                    return self._inner.compress(data)
+
+                def flush(self) -> bytes:
+                    nonlocal stage_triggered
+                    stage_triggered = True
+                    cancel_event.set()
+                    return self._inner.flush()
+
+            monkeypatch.setattr(
+                db_backup.zstd, "ZstdCompressor", _CancellingFlushCompressor
+            )
+
         with pytest.raises(db_backup.BackupCancelledError):
             db_backup.create_compressed_db_backup(
-                db_path, temp_root=staging, cancel_event=pre_cancelled
-            )
-        assert _leaked_backup_dirs(staging, db_path.parent) == []
-
-        # Case 2: cancel_event set mid-backup after work_dir has been created.
-        mid_cancelled = threading.Event()
-        saw_work_dir = False
-        real_connect = sqlite3.connect
-
-        class _CancellingSourceConnection(sqlite3.Connection):
-            def backup(
-                self, target: sqlite3.Connection, *args: Any, **kwargs: Any
-            ) -> None:
-                nonlocal saw_work_dir
-                progress = kwargs.get("progress")
-                assert progress is not None
-                saw_work_dir = bool(_leaked_backup_dirs(staging))
-                mid_cancelled.set()
-                progress(0, 1, 2)
-
-        def fake_connect(
-            database: str, *args: Any, **kwargs: Any
-        ) -> sqlite3.Connection:
-            if kwargs.get("uri"):
-                kwargs["factory"] = _CancellingSourceConnection
-            return real_connect(database, *args, **kwargs)
-
-        monkeypatch.setattr(db_backup.sqlite3, "connect", fake_connect)
-
-        with pytest.raises(db_backup.BackupCancelledError):
-            db_backup.create_compressed_db_backup(
-                db_path, temp_root=staging, cancel_event=mid_cancelled
+                db_path, temp_root=staging, cancel_event=cancel_event
             )
 
-        assert saw_work_dir is True
+        assert stage_triggered is True
         assert _leaked_backup_dirs(staging, db_path.parent) == []
 
     def test_reclaim_abandoned_backups_respects_age_and_ignores_symlinks_and_unrelated(
@@ -1982,6 +2001,49 @@ class TestCreateCompressedDbBackup:
             if attacker_dir is not None:
                 shutil.rmtree(attacker_dir, ignore_errors=True)
 
+    def test_source_db_replaced_between_preflight_and_connect_raises_staging_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source_dir = tmp_path / "source"
+        source_dir.mkdir(mode=0o700)
+        db_path = source_dir / "results.db"
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE items (label TEXT)")
+            conn.execute("INSERT INTO items (label) VALUES ('original')")
+            conn.commit()
+
+        replacement_db = source_dir / "replacement.db"
+        with sqlite3.connect(str(replacement_db)) as conn:
+            conn.execute("CREATE TABLE items (label TEXT)")
+            conn.execute("INSERT INTO items (label) VALUES ('swapped')")
+            conn.commit()
+
+        orig_st = db_path.stat()
+        repl_st = replacement_db.stat()
+        assert (orig_st.st_dev, orig_st.st_ino) != (repl_st.st_dev, repl_st.st_ino)
+
+        staging = tmp_path / "staging"
+        staging.mkdir(mode=0o700)
+        real_connect = sqlite3.connect
+        swapped = False
+
+        def _swap_before_src_connect(
+            database: str, *args: Any, **kwargs: Any
+        ) -> sqlite3.Connection:
+            nonlocal swapped
+            if not swapped and db_path.name in str(database):
+                replacement_db.replace(db_path)
+                swapped = True
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.sqlite3, "connect", _swap_before_src_connect)
+
+        with pytest.raises(db_backup.BackupStagingError):
+            db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+
+        assert swapped is True
+        assert _leaked_backup_dirs(staging, source_dir) == []
+
     def test_create_backup_aborts_before_backup_when_dst_fails_inode_canary(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2387,6 +2449,58 @@ class TestCreateCompressedDbBackup:
             assert container.is_dir()
             assert stat.S_IMODE(container.stat().st_mode) == 0o770
         assert sentinel.read_bytes() == b"untouched"
+
+    def test_substituted_group_writable_staging_container_refused_without_stripping_mode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source_dir = tmp_path / "source"
+        source_dir.mkdir()
+        os.chmod(source_dir, 0o700)
+        db_path = source_dir / "results.db"
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
+
+        temp_root = tmp_path / "group-temp"
+        temp_root.mkdir()
+        os.chmod(temp_root, 0o770)
+
+        substituted_dir = tmp_path / "shared-service-dir"
+        substituted_dir.mkdir()
+        os.chmod(substituted_dir, 0o770)
+        sentinel = substituted_dir / "keep.txt"
+        sentinel.write_bytes(b"untouched")
+        substituted_st = substituted_dir.stat()
+        substituted_id = (substituted_st.st_dev, substituted_st.st_ino)
+
+        container_name = db_backup._staging_parent_name(os.geteuid())
+        container = temp_root / container_name
+        moved_created = tmp_path / "moved-created-container"
+        real_mkdir = os.mkdir
+        substituted = False
+
+        def _swap_after_mkdir(
+            path: Any, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> None:
+            nonlocal substituted
+            real_mkdir(path, mode, dir_fd=dir_fd)
+            if not substituted and os.fspath(path) == container_name:
+                container.rename(moved_created)
+                substituted_dir.rename(container)
+                substituted = True
+
+        monkeypatch.setattr(os, "mkdir", _swap_after_mkdir)
+
+        with pytest.raises(db_backup.BackupStagingError):
+            db_backup.create_compressed_db_backup(db_path, temp_root=temp_root)
+
+        assert substituted is True
+        assert container.is_dir()
+        cur_st = container.stat()
+        assert (cur_st.st_dev, cur_st.st_ino) == substituted_id
+        assert stat.S_IMODE(cur_st.st_mode) == 0o770
+        assert (container / "keep.txt").read_bytes() == b"untouched"
+        assert _leaked_backup_dirs(temp_root, source_dir) == []
 
     @pytest.mark.parametrize("fail_op", ["fchmod", "fstat"])
     def test_staging_container_fstat_or_fchmod_oserror_falls_back_to_db_parent(
@@ -3167,7 +3281,7 @@ class TestAdminDbBackupEndpoint:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         legacy_db = tmp_path / "legacy-sessions.db"
-        seeded_rows = [
+        seeded_sessions = [
             (
                 storage._hash_session_token("legacy-admin-token"),
                 "admin",
@@ -3196,6 +3310,31 @@ class TestAdminDbBackupEndpoint:
                 0,
                 "reviewer",
             ),
+        ]
+        seeded_chat_messages = [
+            ("job-1", "assistant", "job reply", "bob", "claude", "legacy-job-sid"),
+            (
+                "__admin_chat__",
+                "assistant",
+                "admin reply",
+                "admin",
+                "claude",
+                "legacy-admin-chat-sid",
+            ),
+            (
+                "__support_chat__",
+                "assistant",
+                "support reply",
+                "alice-admin",
+                "gemini",
+                "legacy-support-chat-sid",
+            ),
+        ]
+        # Intentionally omit legacy-support-chat-sid to verify untracked chat
+        # session IDs are also inserted as 'revoked'.
+        seeded_sources = [
+            ("legacy-job-sid", "bob", "claude", "user"),
+            ("legacy-admin-chat-sid", "admin", "claude", "server"),
         ]
         with sqlite3.connect(str(legacy_db)) as conn:
             conn.execute(
@@ -3230,29 +3369,99 @@ class TestAdminDbBackupEndpoint:
             conn.executemany(
                 "INSERT INTO sessions (token, username, is_admin, is_ai_session, role, expires_at)"
                 " VALUES (?, ?, ?, ?, ?, datetime('now', '+1 hour'))",
-                seeded_rows,
+                seeded_sessions,
+            )
+            conn.execute(
+                """
+                CREATE TABLE ai_session_sources (
+                    session_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    credential_source TEXT NOT NULL,
+                    credential_generation INTEGER
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO ai_session_sources"
+                " (session_id, username, provider, credential_source)"
+                " VALUES (?, ?, ?, ?)",
+                seeded_sources,
+            )
+            conn.execute(
+                """
+                CREATE TABLE chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    ai_provider TEXT NOT NULL DEFAULT '',
+                    ai_model TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO chat_messages"
+                " (job_id, role, content, username, ai_provider, session_id)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                seeded_chat_messages,
             )
             conn.commit()
 
         monkeypatch.setattr(storage, "DB_PATH", legacy_db)
         await storage.init_db()
 
-        assert await storage.get_session("legacy-admin-token") is None
-        assert await storage.get_session("legacy-admin-job-chat-token") is None
+        for legacy_token in (
+            "legacy-admin-token",
+            "legacy-admin-job-chat-token",
+            "legacy-ai-token",
+            "legacy-user-token",
+        ):
+            assert await storage.get_session(legacy_token) is None
 
-        ai_session = await storage.get_session("legacy-ai-token")
-        assert ai_session is not None
-        assert ai_session["is_tool_session"] is True
-        assert ai_session["is_ai_session"] is True
-
-        user_session = await storage.get_session("legacy-user-token")
-        assert user_session is not None
-        assert user_session["is_tool_session"] is False
-        assert user_session["is_ai_session"] is False
+        with sqlite3.connect(str(legacy_db)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+            chat_rows = conn.execute(
+                "SELECT job_id, session_id, session_revoked FROM chat_messages ORDER BY id"
+            ).fetchall()
+            assert chat_rows == [
+                ("job-1", "", 1),
+                ("__admin_chat__", "", 1),
+                ("__support_chat__", "", 1),
+            ]
+            source_rows = dict(
+                conn.execute(
+                    "SELECT session_id, credential_source FROM ai_session_sources"
+                ).fetchall()
+            )
+            assert source_rows == {
+                "legacy-job-sid": "revoked",
+                "legacy-admin-chat-sid": "revoked",
+                "legacy-support-chat-sid": "revoked",
+            }
 
         post_migration_admin_token = await storage.create_session(
             "admin", is_admin=True, role="admin"
         )
+        post_migration_user_token = await storage.create_session(
+            "bob", is_admin=False, role="reviewer"
+        )
+        with sqlite3.connect(str(legacy_db)) as conn:
+            conn.execute(
+                "INSERT INTO chat_messages"
+                " (job_id, role, content, username, ai_provider, session_id, session_revoked)"
+                " VALUES ('job-2', 'assistant', 'fresh', 'bob', 'claude', 'post-mig-sid', 0)"
+            )
+            conn.execute(
+                "INSERT INTO ai_session_sources"
+                " (session_id, username, provider, credential_source)"
+                " VALUES ('post-mig-sid', 'bob', 'claude', 'server')"
+            )
+            conn.commit()
+
         await storage.init_db()
 
         post_migration_admin = await storage.get_session(post_migration_admin_token)
@@ -3260,6 +3469,23 @@ class TestAdminDbBackupEndpoint:
         assert bool(post_migration_admin["is_admin"]) is True
         assert post_migration_admin["is_tool_session"] is False
         assert post_migration_admin["is_ai_session"] is False
+
+        post_migration_user = await storage.get_session(post_migration_user_token)
+        assert post_migration_user is not None
+        assert bool(post_migration_user["is_admin"]) is False
+        assert post_migration_user["is_tool_session"] is False
+        assert post_migration_user["is_ai_session"] is False
+
+        with sqlite3.connect(str(legacy_db)) as conn:
+            fresh_chat = conn.execute(
+                "SELECT session_id, session_revoked FROM chat_messages WHERE job_id = 'job-2'"
+            ).fetchone()
+            assert fresh_chat == ("post-mig-sid", 0)
+            fresh_source = conn.execute(
+                "SELECT credential_source FROM ai_session_sources"
+                " WHERE session_id = 'post-mig-sid'"
+            ).fetchone()
+            assert fresh_source == ("server",)
 
     def test_concurrent_backup_with_missing_db_returns_409_without_creating_file(
         self,
@@ -3959,14 +4185,29 @@ class TestAdminDbBackupEndpoint:
         assert events[0]["target_id"] == temp_db_path.name
         assert events[0]["details"]["reason"] == "client_disconnected"
 
-    def test_pre_stream_abort_audit_checks_db_is_file_off_loop_via_tracked_thread(
+    @pytest.mark.parametrize(
+        ("stat_mode", "expect_insert_called", "expect_write_failures"),
+        [
+            (None, True, 0),
+            (PermissionError(errno.EACCES, "permission denied"), True, 1),
+            (OSError(errno.EIO, "i/o error"), True, 1),
+            ("unlink", False, 0),
+        ],
+        ids=["existing-db", "stat-eacces", "stat-eio", "missing-db-enoent"],
+    )
+    def test_pre_stream_abort_audit_checks_db_missing_off_loop_and_preserves_io_errors(
         self,
         api_client,
         temp_db_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        stat_mode: OSError | Literal["unlink"] | None,
+        expect_insert_called: bool,
+        expect_write_failures: int,
     ) -> None:
         from rootcoz import main as app_main
 
+        monkeypatch.setattr(monitoring, "_audit_write_failures", 0)
         worker_entered = threading.Event()
         abort_started = threading.Event()
 
@@ -3982,27 +4223,64 @@ class TestAdminDbBackupEndpoint:
             raise db_backup.BackupCancelledError("cancelled")
 
         real_start_tracked = app_main._start_tracked_backup_thread
-        tracked_fns: list[Callable[[], Any]] = []
+        active_tracked_tids: set[int] = set()
+        tracked_lock = threading.Lock()
 
         def _spy_start_tracked(
             fn: Callable[[], Any], *, cancel_event: threading.Event | None = None
         ) -> asyncio.Future[Any]:
-            tracked_fns.append(fn)
-            return real_start_tracked(fn, cancel_event=cancel_event)
+            def _wrapped() -> Any:
+                tid = threading.get_ident()
+                with tracked_lock:
+                    active_tracked_tids.add(tid)
+                try:
+                    return fn()
+                finally:
+                    with tracked_lock:
+                        active_tracked_tids.discard(tid)
 
-        real_is_file = Path.is_file
-        is_file_tids: list[int] = []
+            return real_start_tracked(_wrapped, cancel_event=cancel_event)
 
-        def _spy_is_file(self: Path, *args: Any, **kwargs: Any) -> bool:
-            if abort_started.is_set() and self == temp_db_path:
-                is_file_tids.append(threading.get_ident())
-            return real_is_file(self, *args, **kwargs)
+        real_is_missing = db_backup.is_source_db_missing
+        missing_check_calls: list[tuple[int, bool, bool]] = []
+
+        def _spy_is_missing(path: Path, *, reraise_io_errors: bool) -> bool:
+            if abort_started.is_set() and path == temp_db_path:
+                tid = threading.get_ident()
+                with tracked_lock:
+                    in_tracked = tid in active_tracked_tids
+                missing_check_calls.append((tid, reraise_io_errors, in_tracked))
+            return real_is_missing(path, reraise_io_errors=reraise_io_errors)
+
+        real_insert = storage.insert_audit_event
+        insert_called = False
+
+        async def _spy_insert(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+            nonlocal insert_called
+            if abort_started.is_set():
+                insert_called = True
+                if isinstance(stat_mode, OSError):
+                    raise sqlite3.OperationalError("unable to open database file")
+            return await real_insert(*args, **kwargs)
+
+        if isinstance(stat_mode, OSError):
+            real_stat = os.stat
+
+            def _fail_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                if abort_started.is_set() and os.fspath(path) == os.fspath(
+                    temp_db_path
+                ):
+                    raise stat_mode
+                return real_stat(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "stat", _fail_stat)
 
         monkeypatch.setattr(db_backup, "create_compressed_db_backup", _waiting_backup)
         monkeypatch.setattr(
             app_main, "_start_tracked_backup_thread", _spy_start_tracked
         )
-        monkeypatch.setattr(Path, "is_file", _spy_is_file)
+        monkeypatch.setattr(db_backup, "is_source_db_missing", _spy_is_missing)
+        monkeypatch.setattr(storage, "insert_audit_event", _spy_insert)
 
         sent_statuses: list[int] = []
         loop_tid: int | None = None
@@ -4026,27 +4304,42 @@ class TestAdminDbBackupEndpoint:
             req_task = asyncio.create_task(app_main.app(scope, receive, send))
             assert await asyncio.to_thread(worker_entered.wait, 5.0)
 
+            if stat_mode == "unlink":
+                for suffix in ("", "-wal", "-shm"):
+                    with contextlib.suppress(FileNotFoundError):
+                        Path(f"{temp_db_path}{suffix}").unlink()
             abort_started.set()
             disconnect_event.set()
             await req_task
             await app_main._wait_for_backup_threads()
 
-        asyncio.run(_drive())
+        with capture_main_logs(caplog, level=logging.INFO):
+            asyncio.run(_drive())
 
         assert sent_statuses == [499]
         assert loop_tid is not None
-        assert len(is_file_tids) >= 1
-        assert all(tid != loop_tid for tid in is_file_tids)
+        assert len(missing_check_calls) >= 1
+        assert all(tid != loop_tid for tid, _, _ in missing_check_calls)
         assert any(
-            getattr(fn, "__self__", None) == temp_db_path
-            and getattr(fn, "__func__", None) is _spy_is_file
-            for fn in tracked_fns
+            in_tracked and reraise is False
+            for _, reraise, in_tracked in missing_check_calls
+        )
+        assert insert_called is expect_insert_called
+        assert (
+            monitoring.audit_health_check()["write_failures"] == expect_write_failures
         )
 
-        events = _db_backup_audit_events()
-        assert len(events) == 1
-        assert events[0]["outcome"] == "failure"
-        assert events[0]["details"]["reason"] == "client_disconnected"
+        if stat_mode is None:
+            events = _db_backup_audit_events()
+            assert len(events) == 1
+            assert events[0]["outcome"] == "failure"
+            assert events[0]["details"]["reason"] == "client_disconnected"
+        elif stat_mode == "unlink":
+            assert not temp_db_path.exists()
+            assert any(
+                record.levelno == logging.INFO and "[AUDIT]" in record.getMessage()
+                for record in caplog.records
+            )
 
     def test_pre_header_disconnect_watcher_exception_aborts_worker_and_returns_499(
         self,

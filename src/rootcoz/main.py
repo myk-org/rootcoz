@@ -17971,7 +17971,11 @@ async def download_database_backup(request: Request) -> Response:
     ) -> None:
         with anyio.CancelScope(shield=True):
             try:
-                if not await _start_tracked_backup_thread(db_path.is_file):
+                if await _start_tracked_backup_thread(
+                    lambda: db_backup.is_source_db_missing(
+                        db_path, reraise_io_errors=False
+                    )
+                ):
                     logger.info("[AUDIT] %s", message, extra={"dedup_exempt": True})
                     return
                 await _audit(
@@ -18045,7 +18049,7 @@ async def download_database_backup(request: Request) -> Response:
             db_backup.release_backup_slot()
             raise
         with handoff_lock:
-            if cancelled_before_handoff:
+            if cancelled_before_handoff or cancel_event.is_set():
                 abandoned = created
             else:
                 worker_artifact = created

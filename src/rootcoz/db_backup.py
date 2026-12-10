@@ -186,15 +186,16 @@ def _required_free_bytes(source_bytes: int) -> int:
     )
 
 
-def _source_footprint_bytes(db_path: Path) -> int:
-    """Total on-disk footprint of the SQLite file plus any active WAL file."""
+def _source_footprint_and_id(db_path: Path) -> tuple[int, tuple[int, int]]:
+    """Return total on-disk footprint (main DB + active WAL) and ``(st_dev, st_ino)``."""
     resolved = db_path.resolve()
-    total = resolved.stat().st_size
+    st = resolved.stat()
+    total = st.st_size
     wal_path = Path(f"{resolved}-wal")
     with contextlib.suppress(OSError):
         if wal_path.is_file():
             total += wal_path.stat().st_size
-    return total
+    return (total, (st.st_dev, st.st_ino))
 
 
 def _is_disk_full_error(exc: BaseException) -> bool:
@@ -471,13 +472,26 @@ def _open_trusted_staging_parent(base_dir: Path, *, euid: int) -> tuple[int, Pat
             )
         try:
             sub_st = os.fstat(sub_fd)
-            if created and stat.S_ISDIR(sub_st.st_mode) and sub_st.st_uid == euid:
-                os.fchmod(sub_fd, 0o700)
-                sub_st = os.fstat(sub_fd)
         except OSError as exc:
             _raise_staging_oserror(
                 exc, f"securing backup staging container {container_path}"
             )
+        if not _is_private_owned_dir(sub_st, euid):
+            if created:
+                raise _FatalBackupStagingError(
+                    f"Staging container {container_path} failed privacy/owner check"
+                )
+            raise BackupStagingError(
+                f"Staging container {container_path} failed privacy/owner check"
+            )
+        if created:
+            try:
+                os.fchmod(sub_fd, 0o700)
+                sub_st = os.fstat(sub_fd)
+            except OSError as exc:
+                _raise_staging_oserror(
+                    exc, f"securing backup staging container {container_path}"
+                )
         if not (
             _is_private_owned_dir(sub_st, euid) and (sub_st.st_mode & 0o700) == 0o700
         ):
@@ -697,46 +711,81 @@ def _snapshot_connect_target(
     return str(work_dir / "snapshot.db")
 
 
+def _verify_open_sqlite_inode(
+    *,
+    expected_id: tuple[int, int],
+    expected_path: Path,
+    error_message: str,
+    exclude_fds: Iterable[int] = (),
+    expected_dir: tuple[Path, tuple[int, int]] | None = None,
+    verify_path_stat: bool = False,
+) -> None:
+    """Verify an open SQLite connection is bound to *expected_id*.
+
+    On Linux, inspects ``/proc/self/fd`` for an open regular-file descriptor
+    matching *expected_id* (excluding *exclude_fds*). When *verify_path_stat*
+    is ``True``, also verifies *expected_path* (and *expected_dir*, if
+    provided) still resolves to *expected_id*. When ``/proc/self/fd`` is
+    unavailable, only those pathname/directory identity checks are performed —
+    the open-connection binding itself cannot be confirmed.
+    """
+
+    def _check_path_identity() -> None:
+        try:
+            if expected_dir is not None:
+                dir_path, dir_id = expected_dir
+                if not _matches_dir_identity(os.lstat(dir_path), dir_id):
+                    raise BackupStagingError(error_message)
+            path_st = (
+                os.lstat(expected_path)
+                if expected_dir is not None
+                else os.stat(expected_path)
+            )
+        except OSError as exc:
+            raise BackupStagingError(error_message) from exc
+        if not (
+            stat.S_ISREG(path_st.st_mode)
+            and (path_st.st_dev, path_st.st_ino) == expected_id
+        ):
+            raise BackupStagingError(error_message)
+
+    if verify_path_stat:
+        _check_path_identity()
+
+    try:
+        fd_names = os.listdir("/proc/self/fd")
+    except OSError:
+        if not verify_path_stat:
+            _check_path_identity()
+        return
+
+    excluded = {str(fd) for fd in exclude_fds}
+    for name in fd_names:
+        if name in excluded:
+            continue
+        try:
+            fd_st = os.stat(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+        if stat.S_ISREG(fd_st.st_mode) and (fd_st.st_dev, fd_st.st_ino) == expected_id:
+            return
+    raise BackupStagingError(error_message)
+
+
 def _verify_open_snapshot_inode(
     work_dir: Path,
     work_dir_id: tuple[int, int],
     snap_init_fd: int,
     snap_init_id: tuple[int, int],
 ) -> None:
-    """Verify the open ``quick_check`` SQLite connection is bound to ``snap_init_id``.
-
-    Without /proc/self/fd, falls back to verifying the snapshot pathname still
-    resolves to the expected directory and inode identities.
-    """
-    try:
-        fd_names = os.listdir("/proc/self/fd")
-    except OSError:
-        try:
-            work_st = os.lstat(work_dir)
-            snap_st = os.lstat(work_dir / "snapshot.db")
-        except OSError as exc:
-            raise BackupStagingError(
-                "Backup snapshot verification failed inode check"
-            ) from exc
-        if not (
-            _matches_dir_identity(work_st, work_dir_id)
-            and stat.S_ISREG(snap_st.st_mode)
-            and (snap_st.st_dev, snap_st.st_ino) == snap_init_id
-        ):
-            raise BackupStagingError("Backup snapshot verification failed inode check")
-        return
-
-    snap_fd_name = str(snap_init_fd)
-    for name in fd_names:
-        if name == snap_fd_name:
-            continue
-        try:
-            fd_st = os.stat(f"/proc/self/fd/{name}")
-        except OSError:
-            continue
-        if stat.S_ISREG(fd_st.st_mode) and (fd_st.st_dev, fd_st.st_ino) == snap_init_id:
-            return
-    raise BackupStagingError("Backup snapshot verification failed inode check")
+    """Verify the open ``quick_check`` SQLite connection is bound to ``snap_init_id``."""
+    _verify_open_sqlite_inode(
+        expected_id=snap_init_id,
+        expected_path=work_dir / "snapshot.db",
+        error_message="Backup snapshot verification failed inode check",
+        exclude_fds=(snap_init_fd,),
+        expected_dir=(work_dir, work_dir_id),
+    )
 
 
 def _restore_staging_lock_marker(dir_fd: int, work_dir: Path) -> None:
@@ -1307,7 +1356,7 @@ def create_compressed_db_backup(
 
     try:
         resolved_db_path = db_path.resolve()
-        footprint = _source_footprint_bytes(resolved_db_path)
+        footprint, source_id = _source_footprint_and_id(resolved_db_path)
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise BackupSourceMissingError(
             f"Database file not found: {db_path.name}"
@@ -1463,6 +1512,13 @@ def create_compressed_db_backup(
                                 time.sleep(sleep_for)
                             _check_cancelled()
 
+                    _verify_open_sqlite_inode(
+                        expected_id=source_id,
+                        expected_path=resolved_db_path,
+                        error_message="Source database file was replaced before backup opened it",
+                        verify_path_stat=True,
+                    )
+
                     src.backup(
                         dst,
                         pages=_BACKUP_PAGES_PER_STEP,
@@ -1611,6 +1667,7 @@ def create_compressed_db_backup(
                             compressed_bytes += len(compressed)
                     _check_cancelled()
                     tail = compressor.flush()
+                    _check_cancelled()
                     if tail:
                         dst_fh.write(tail)
                         hasher.update(tail)
@@ -1636,6 +1693,7 @@ def create_compressed_db_backup(
                         )
 
         _unlink_sqlite_files("snapshot.db", dir_fd=work_dir_fd)
+        _check_cancelled()
         duration_seconds = time.monotonic() - started
 
         logger.info(
