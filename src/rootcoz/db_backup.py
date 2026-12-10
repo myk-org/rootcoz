@@ -54,6 +54,15 @@ _LOCK_OPEN_FLAGS = (
     | getattr(os, "O_NONBLOCK", 0)
     | getattr(os, "O_CLOEXEC", 0)
 )
+_FALLBACK_STAGING_ERRNOS = frozenset(
+    {
+        errno.ENOSPC,
+        errno.EDQUOT,
+        errno.EROFS,
+        errno.EACCES,
+        errno.EPERM,
+    }
+)
 
 _backup_lock = threading.Lock()
 
@@ -68,6 +77,10 @@ class BackupStorageError(OSError):
 
 class BackupStagingError(RuntimeError):
     """Raised when backup staging cannot be safely prepared or verified."""
+
+
+class _FatalBackupStagingError(BackupStagingError):
+    """Non-recoverable staging tampering error that must abort without fallback."""
 
 
 class BackupIntegrityError(RuntimeError):
@@ -175,8 +188,9 @@ def _required_free_bytes(source_bytes: int) -> int:
 
 def _source_footprint_bytes(db_path: Path) -> int:
     """Total on-disk footprint of the SQLite file plus any active WAL file."""
-    total = db_path.stat().st_size
-    wal_path = Path(f"{db_path}-wal")
+    resolved = db_path.resolve()
+    total = resolved.stat().st_size
+    wal_path = Path(f"{resolved}-wal")
     with contextlib.suppress(OSError):
         if wal_path.is_file():
             total += wal_path.stat().st_size
@@ -243,7 +257,8 @@ def _select_work_root[T](
     """Select the first safe, writable work root with enough space accepted by *accept*.
 
     *accept* may raise ``BackupStorageError`` or ``BackupStagingError`` to reject a
-    candidate and fall through to the next root.
+    candidate and fall through to the next root, or ``_FatalBackupStagingError`` to
+    abort immediately as ``BackupStagingError`` without trying further roots.
     """
     primary = temp_root if temp_root is not None else rootcoz_temp_base()
     candidates = [(primary, True), (db_path.parent, False)]
@@ -321,6 +336,8 @@ def _select_work_root[T](
         staging_attempted = True
         try:
             return accept(candidate)
+        except _FatalBackupStagingError as exc:
+            raise BackupStagingError(str(exc)) from exc
         except BackupStorageError as exc:
             if storage_exc is None:
                 storage_exc = exc
@@ -396,8 +413,16 @@ def _staging_parent_name(euid: int) -> str:
     return f"{_STAGING_PARENT_PREFIX}-{euid}"
 
 
-def _raise_staging_oserror(exc: OSError, action: str) -> NoReturn:
-    """Re-raise a staging OSError as BackupStorageError (disk full) or BackupStagingError."""
+def _raise_staging_oserror(
+    exc: OSError, action: str, *, fallback_only: bool = False
+) -> NoReturn:
+    """Re-raise a staging OSError as BackupStorageError (disk full) or BackupStagingError.
+
+    When *fallback_only* is ``True``, errnos outside ``_FALLBACK_STAGING_ERRNOS``
+    are re-raised unchanged instead of wrapped for work-root fallback.
+    """
+    if fallback_only and exc.errno not in _FALLBACK_STAGING_ERRNOS:
+        raise exc
     if _is_disk_full_error(exc):
         raise BackupStorageError(f"Disk space exhausted {action}: {exc}") from exc
     raise BackupStagingError(f"Failed {action}: {exc}") from exc
@@ -471,20 +496,138 @@ def _open_trusted_staging_parent(base_dir: Path, *, euid: int) -> tuple[int, Pat
                 os.close(base_fd)
 
 
-def _open_work_staging_parent(
-    db_path: Path,
-    *,
-    temp_root: Path | None,
-    required_bytes: int,
-    euid: int,
-) -> tuple[int, Path]:
-    """Select the first usable work root and open a rename-safe staging parent FD."""
-    return _select_work_root(
-        db_path,
-        temp_root=temp_root,
-        required_bytes=required_bytes,
-        accept=lambda candidate: _open_trusted_staging_parent(candidate, euid=euid),
-    )
+def _create_staging_work_dir(
+    base_dir: Path, *, euid: int
+) -> tuple[Path, int, tuple[int, int], Callable[[], None]]:
+    """Open a trusted staging parent under *base_dir* and create a locked work dir.
+
+    Returns ``(work_dir, work_dir_fd, work_dir_id, release_lock)``. On failure,
+    closes owned file descriptors and removes any staging directory it created;
+    recoverable errors raise ``BackupStorageError`` or ``BackupStagingError``,
+    detected tampering raises ``_FatalBackupStagingError``, and unexpected
+    ``OSError``s propagate directly.
+    """
+    parent_fd, staging_parent = _open_trusted_staging_parent(base_dir, euid=euid)
+    work_dir: Path | None = None
+    entry_name: str | None = None
+    work_dir_fd: int | None = None
+    work_dir_id: tuple[int, int] | None = None
+    release_lock: Callable[[], None] | None = None
+    try:
+        for _ in range(32):
+            candidate_name = f"db-backup-{secrets.token_hex(8)}"
+            try:
+                os.mkdir(candidate_name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                _raise_staging_oserror(
+                    exc,
+                    f"creating backup staging directory {staging_parent / candidate_name}",
+                )
+            entry_name = candidate_name
+            break
+        if entry_name is None:
+            raise BackupStagingError(
+                "Failed to allocate unique backup staging directory"
+            )
+        work_dir = staging_parent / entry_name
+        try:
+            work_dir_fd = os.open(entry_name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        except OSError as exc:
+            _raise_staging_oserror(exc, f"opening backup staging directory {work_dir}")
+
+        try:
+            work_dir_st = os.fstat(work_dir_fd)
+        except OSError as exc:
+            _raise_staging_oserror(
+                exc,
+                f"inspecting backup staging directory {work_dir}",
+                fallback_only=True,
+            )
+        if not _is_private_owned_dir(work_dir_st, euid) or work_dir_st.st_nlink not in (
+            1,
+            2,
+        ):
+            raise _FatalBackupStagingError(
+                f"Backup staging directory {work_dir} failed privacy/owner/link check"
+            )
+        try:
+            with os.scandir(work_dir_fd) as it:
+                if any(True for _ in it):
+                    raise _FatalBackupStagingError(
+                        f"Backup staging directory {work_dir} is not empty after creation"
+                    )
+        except OSError as exc:
+            _raise_staging_oserror(
+                exc,
+                f"verifying backup staging directory {work_dir}",
+                fallback_only=True,
+            )
+
+        work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
+        try:
+            os.fchmod(work_dir_fd, 0o700)
+            # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
+            lock_fd = os.open(
+                _STAGING_LOCK_INIT_FILENAME,
+                os.O_RDWR
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=work_dir_fd,
+            )
+            release_lock = _make_fd_closer(lock_fd)
+            os.fchmod(lock_fd, 0o600)
+            _flock_ex_nb(lock_fd)
+            os.rename(
+                _STAGING_LOCK_INIT_FILENAME,
+                _STAGING_LOCK_FILENAME,
+                src_dir_fd=work_dir_fd,
+                dst_dir_fd=work_dir_fd,
+            )
+        except OSError as exc:
+            _raise_staging_oserror(
+                exc,
+                f"locking backup staging directory {work_dir}",
+                fallback_only=True,
+            )
+
+        fd = work_dir_fd
+        work_dir_fd = None
+        return (work_dir, fd, work_dir_id, release_lock)
+    except BaseException:
+        if (
+            work_dir_id is not None
+            and work_dir is not None
+            and entry_name is not None
+            and work_dir_fd is not None
+        ):
+            _cleanup_opened_staging_dir(
+                work_dir,
+                release_lock,
+                dir_fd=work_dir_fd,
+                parent_fd=parent_fd,
+                entry_name=entry_name,
+                expected_dir_id=work_dir_id,
+            )
+            release_lock = None
+        else:
+            if entry_name is not None and work_dir_id is None:
+                with contextlib.suppress(OSError):
+                    os.rmdir(entry_name, dir_fd=parent_fd)
+            if release_lock is not None:
+                release_lock()
+                release_lock = None
+        raise
+    finally:
+        if work_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(work_dir_fd)
+        with contextlib.suppress(OSError):
+            os.close(parent_fd)
 
 
 def _is_private_owned_lock_file(st_info: os.stat_result, euid: int) -> bool:
@@ -1163,8 +1306,9 @@ def create_compressed_db_backup(
         raise BackupSourceMissingError(f"Database file not found: {db_path.name}")
 
     try:
-        footprint = _source_footprint_bytes(db_path)
-    except FileNotFoundError as exc:
+        resolved_db_path = db_path.resolve()
+        footprint = _source_footprint_bytes(resolved_db_path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
         raise BackupSourceMissingError(
             f"Database file not found: {db_path.name}"
         ) from exc
@@ -1176,77 +1320,15 @@ def create_compressed_db_backup(
     work_dir_id: tuple[int, int] | None = None
     work_dir_fd: int | None = None
     archive_read_fd: int | None = None
-    parent_fd, staging_parent = _open_work_staging_parent(
-        db_path, temp_root=temp_root, required_bytes=required_bytes, euid=euid
+    work_dir, work_dir_fd, work_dir_id, release_lock = _select_work_root(
+        db_path,
+        temp_root=temp_root,
+        required_bytes=required_bytes,
+        accept=lambda candidate: _create_staging_work_dir(candidate, euid=euid),
     )
     try:
-        try:
-            entry_name: str | None = None
-            for _ in range(32):
-                candidate_name = f"db-backup-{secrets.token_hex(8)}"
-                try:
-                    os.mkdir(candidate_name, 0o700, dir_fd=parent_fd)
-                except FileExistsError:
-                    continue
-                except OSError as exc:
-                    _raise_staging_oserror(
-                        exc,
-                        f"creating backup staging directory {staging_parent / candidate_name}",
-                    )
-                entry_name = candidate_name
-                break
-            if entry_name is None:
-                raise BackupStagingError(
-                    "Failed to allocate unique backup staging directory"
-                )
-            work_dir = staging_parent / entry_name
-            try:
-                work_dir_fd = os.open(entry_name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
-            except OSError as exc:
-                _raise_staging_oserror(
-                    exc, f"opening backup staging directory {work_dir}"
-                )
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(parent_fd)
-
-        work_dir_st = os.fstat(work_dir_fd)
-        if not _is_private_owned_dir(work_dir_st, euid) or work_dir_st.st_nlink not in (
-            1,
-            2,
-        ):
-            raise BackupStagingError(
-                f"Backup staging directory {work_dir} failed privacy/owner/link check"
-            )
-        with os.scandir(work_dir_fd) as it:
-            if any(True for _ in it):
-                raise BackupStagingError(
-                    f"Backup staging directory {work_dir} is not empty after creation"
-                )
-        work_dir_id = (work_dir_st.st_dev, work_dir_st.st_ino)
-        os.fchmod(work_dir_fd, 0o700)
-        # Lock under a private init name before atomic rename so reclaim_abandoned_backups() never sees an unlocked staging dir.
-        lock_fd = os.open(
-            _STAGING_LOCK_INIT_FILENAME,
-            os.O_RDWR
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-            dir_fd=work_dir_fd,
-        )
-        release_lock = _make_fd_closer(lock_fd)
-        os.fchmod(lock_fd, 0o600)
-        _flock_ex_nb(lock_fd)
-        os.rename(
-            _STAGING_LOCK_INIT_FILENAME,
-            _STAGING_LOCK_FILENAME,
-            src_dir_fd=work_dir_fd,
-            dst_dir_fd=work_dir_fd,
-        )
         started = time.monotonic()
-        src_uri = f"{db_path.resolve().as_uri()}?mode=rw"
+        src_uri = f"{resolved_db_path.as_uri()}?mode=rw"
 
         busy_since: float | None = None
 

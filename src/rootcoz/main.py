@@ -4192,143 +4192,166 @@ class AuthMiddleware(BaseHTTPMiddleware):
             await _record_proxy_provision_outcome(proxy_ctx.side_effects, request)
             return redirect if redirect is not None else await call_next(request)
 
-        outcome = await auth_principal.authenticate_request(request, settings)
-        principal = outcome.principal
-        username = principal.username
-        has_valid_session = principal.authenticated
-        is_admin = principal.is_admin
-        is_ai_session = principal.is_ai_session
-        is_tool_session = principal.is_tool_session
-
-        # Attribute log lines only for authenticated identities (never display cookie).
-        user_token = (
-            user_var.set(username)
-            if (has_valid_session or outcome.disabled_block_reason) and username
-            else None
+        app_path = _request_app_path(request.scope)
+        app_path_key = app_path if app_path == "/" else app_path.rstrip("/")
+        is_db_backup_request = (
+            request.method == "GET" and app_path_key == "/api/admin/db-backup"
         )
-        try:
-            await _record_proxy_provision_outcome(outcome.side_effects, request)
 
-            if outcome.disabled_block_reason == "disabled":
-                logger.debug("Refused disabled account '%s' on %s", username, path)
-                await _record_account_blocked(
-                    username=username,
-                    reason=outcome.disabled_block_reason,
-                    role=principal.role,
-                    request=request,
-                )
-                await _audit_refused_issue_call(request, username, "account_disabled")
-                return _unauthenticated_response(request, path)
+        with (
+            storage.disallow_db_creation()
+            if is_db_backup_request
+            else contextlib.nullcontext()
+        ):
+            try:
+                outcome = await auth_principal.authenticate_request(request, settings)
+            except sqlite3.OperationalError:
+                if is_db_backup_request and await asyncio.to_thread(
+                    db_backup.is_source_db_missing,
+                    storage.current_db_path(),
+                    reraise_io_errors=False,
+                ):
+                    logger.warning(
+                        "Database backup authentication failed: source database %s not found",
+                        storage.current_db_path().name,
+                    )
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Admin access required"},
+                    )
+                raise
 
-            auth_principal.attach_principal(request, principal)
+            principal = outcome.principal
+            username = principal.username
+            has_valid_session = principal.authenticated
+            is_admin = principal.is_admin
+            is_ai_session = principal.is_ai_session
+            is_tool_session = principal.is_tool_session
 
-            if has_valid_session and username:
-                _spawn_background(_safe_track_user(username))
+            # Attribute log lines only for authenticated identities (never display cookie).
+            user_token = (
+                user_var.set(username)
+                if (has_valid_session or outcome.disabled_block_reason) and username
+                else None
+            )
+            try:
+                await _record_proxy_provision_outcome(outcome.side_effects, request)
 
-            app_path = _request_app_path(request.scope)
-            app_path_key = app_path if app_path == "/" else app_path.rstrip("/")
-            if app_path.startswith("/api/admin/") and not is_admin:
+                if outcome.disabled_block_reason == "disabled":
+                    logger.debug("Refused disabled account '%s' on %s", username, path)
+                    await _record_account_blocked(
+                        username=username,
+                        reason=outcome.disabled_block_reason,
+                        role=principal.role,
+                        request=request,
+                    )
+                    await _audit_refused_issue_call(
+                        request, username, "account_disabled"
+                    )
+                    return _unauthenticated_response(request, path)
+
+                auth_principal.attach_principal(request, principal)
+
+                if has_valid_session and username:
+                    _spawn_background(_safe_track_user(username))
+
+                if app_path.startswith("/api/admin/") and not is_admin:
+                    if is_db_backup_request and has_valid_session and username:
+                        await record_audit(
+                            action="admin.db_backup",
+                            actor=username,
+                            message=(
+                                f"User '{username}' denied database backup "
+                                "(admin access required)"
+                            ),
+                            target_type="database",
+                            target_id=storage.current_db_path().name,
+                            outcome="denied",
+                            details={"reason": "admin_required"},
+                            request=request,
+                            throttle_actions=("admin.db_backup",),
+                            throttle_outcome="denied",
+                            throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
+                            create_db=False,
+                        )
+                    return JSONResponse(
+                        status_code=403, content={"detail": "Admin access required"}
+                    )
+
                 if (
-                    request.method == "GET"
-                    and app_path_key == "/api/admin/db-backup"
-                    and has_valid_session
-                    and username
+                    has_valid_session
+                    and (is_tool_session or is_ai_session)
+                    and not self._is_public_path(path)
+                    and _is_tool_session_blocked_path(app_path_key)
                 ):
                     await record_audit(
-                        action="admin.db_backup",
+                        action="auth.tool_session_denied",
                         actor=username,
                         message=(
-                            f"User '{username}' denied database backup "
-                            "(admin access required)"
+                            f"Internal AI tool session for '{username}' denied "
+                            f"{request.method} {app_path_key}"
                         ),
-                        target_type="database",
-                        target_id=storage.current_db_path().name,
+                        target_type="endpoint",
+                        target_id=app_path_key,
                         outcome="denied",
-                        details={"reason": "admin_required"},
+                        details={
+                            "reason": "tool_session_forbidden",
+                            "method": request.method,
+                        },
                         request=request,
-                        throttle_actions=("admin.db_backup",),
+                        throttle_actions=("auth.tool_session_denied",),
                         throttle_outcome="denied",
-                        throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
+                        throttle_reasons=("tool_session_forbidden",),
                         create_db=False,
                     )
-                return JSONResponse(
-                    status_code=403, content={"detail": "Admin access required"}
-                )
-
-            if (
-                has_valid_session
-                and (is_tool_session or is_ai_session)
-                and not self._is_public_path(path)
-                and _is_tool_session_blocked_path(app_path_key)
-            ):
-                await record_audit(
-                    action="auth.tool_session_denied",
-                    actor=username,
-                    message=(
-                        f"Internal AI tool session for '{username}' denied "
-                        f"{request.method} {app_path_key}"
-                    ),
-                    target_type="endpoint",
-                    target_id=app_path_key,
-                    outcome="denied",
-                    details={
-                        "reason": "tool_session_forbidden",
-                        "method": request.method,
-                    },
-                    request=request,
-                    throttle_actions=("auth.tool_session_denied",),
-                    throttle_outcome="denied",
-                    throttle_reasons=("tool_session_forbidden",),
-                    create_db=False,
-                )
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "detail": (
-                            "Internal AI tool sessions cannot manage users, "
-                            "server providers, or credentials."
-                        )
-                    },
-                )
-
-            if not has_valid_session and not self._is_public_path(path):
-                await _audit_refused_issue_call(request, "", "unauthenticated")
-                return _unauthenticated_response(request, path)
-
-            if (
-                has_valid_session
-                and username
-                and not self._is_public_path(path)
-                and auth_approval.approval_gate_applies(
-                    is_admin=is_admin, settings=settings
-                )
-            ):
-                user_status = await storage.get_user_status(username)
-                blocked = auth_approval.blocked_user_status_response(
-                    user_status, settings
-                )
-                if blocked is not None:
-                    await _audit_refused_issue_call(
-                        request, username, f"account_{user_status}"
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": (
+                                "Internal AI tool sessions cannot manage users, "
+                                "server providers, or credentials."
+                            )
+                        },
                     )
-                    return blocked
 
-            resolved_uid = await _resolve_user_id_safe(username)
-            username_token = ai_username.set(username)
-            user_id_token = ai_user_id.set(resolved_uid)
-            try:
-                response = await call_next(request)
+                if not has_valid_session and not self._is_public_path(path):
+                    await _audit_refused_issue_call(request, "", "unauthenticated")
+                    return _unauthenticated_response(request, path)
+
+                if (
+                    has_valid_session
+                    and username
+                    and not self._is_public_path(path)
+                    and auth_approval.approval_gate_applies(
+                        is_admin=is_admin, settings=settings
+                    )
+                ):
+                    user_status = await storage.get_user_status(username)
+                    blocked = auth_approval.blocked_user_status_response(
+                        user_status, settings
+                    )
+                    if blocked is not None:
+                        await _audit_refused_issue_call(
+                            request, username, f"account_{user_status}"
+                        )
+                        return blocked
+
+                resolved_uid = await _resolve_user_id_safe(username)
+                username_token = ai_username.set(username)
+                user_id_token = ai_user_id.set(resolved_uid)
+                try:
+                    response = await call_next(request)
+                finally:
+                    ai_user_id.reset(user_id_token)
+                    ai_username.reset(username_token)
+
+                auth_principal.apply_auth_response_cookies(
+                    request, response, outcome.side_effects, settings
+                )
+                return response
             finally:
-                ai_user_id.reset(user_id_token)
-                ai_username.reset(username_token)
-
-            auth_principal.apply_auth_response_cookies(
-                request, response, outcome.side_effects, settings
-            )
-            return response
-        finally:
-            if user_token is not None:
-                user_var.reset(user_token)
+                if user_token is not None:
+                    user_var.reset(user_token)
 
 
 _REPORT_CREATE_ISSUE_PATH_RE = re.compile(

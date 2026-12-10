@@ -26,6 +26,7 @@ from compression import zstd
 from contextlib import (
     AbstractAsyncContextManager,
     asynccontextmanager,
+    contextmanager,
     nullcontext,
     suppress,
 )
@@ -129,6 +130,19 @@ def pin_db_path(path: Path | None = None) -> None:
 def current_db_path() -> Path:
     """The database this context writes to: the pinned path, else ``DB_PATH``."""
     return _PINNED_DB_PATH.get() or DB_PATH
+
+
+_NO_CREATE_DB: ContextVar[bool] = ContextVar("_NO_CREATE_DB", default=False)
+
+
+@contextmanager
+def disallow_db_creation() -> Iterator[None]:
+    """Prevent ``_connect_db`` in this context from creating a missing SQLite file."""
+    token = _NO_CREATE_DB.set(True)
+    try:
+        yield
+    finally:
+        _NO_CREATE_DB.reset(token)
 
 
 # --- Failure signatures: anchor + v2 ----------------------------------------
@@ -258,13 +272,15 @@ async def _connect_db(
             default. A caller opening several connections resolves
             ``current_db_path()`` once and passes it, so one pass cannot be
             split across two files.
-        create: When ``True`` (default), SQLite creates a missing database
+        create: When ``True`` (default) and not inside
+            :func:`disallow_db_creation`, SQLite creates a missing database
             file. When ``False``, connects with SQLite ``?mode=rw`` URI mode
             so a missing file raises ``sqlite3.OperationalError`` instead of
             creating an empty database.
     """
     path = Path(db_path) if db_path is not None else current_db_path()
-    if create:
+    effective_create = create and not _NO_CREATE_DB.get()
+    if effective_create:
         conn_cm = aiosqlite.connect(path)
     else:
         conn_cm = aiosqlite.connect(_db_uri(path), uri=True)
@@ -2770,9 +2786,21 @@ async def init_db() -> None:
         )
 
         # Migration: add is_tool_session column to sessions table
-        await _migrate_add_column(
+        if await _migrate_add_column(
             db, "sessions", "is_tool_session", "INTEGER NOT NULL DEFAULT 0"
-        )
+        ):
+            # Pre-upgrade admin chat tool sessions had is_admin = 1, is_ai_session = 0
+            # and cannot be distinguished from human admin sessions; revoke them once
+            # on upgrade so no old chat token retains backup or admin-management access.
+            await db.execute(
+                "UPDATE sessions SET is_tool_session = 1 WHERE is_ai_session = 1"
+            )
+            await db.execute(
+                "DELETE FROM sessions WHERE is_admin = 1 OR role = 'admin' "
+                "OR username = ? "
+                "OR username IN (SELECT username FROM users WHERE role = 'admin')",
+                (_BOOTSTRAP_ADMIN_USERNAME,),
+            )
 
         # Migration: backfill session roles from users table so existing
         # operator/admin sessions are not downgraded to reviewer.

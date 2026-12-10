@@ -613,6 +613,176 @@ class TestCreateCompressedDbBackup:
                 required_bytes=required,
             )
 
+    @pytest.mark.parametrize(
+        ("fail_all_candidates", "fail_errno"),
+        [
+            (False, errno.ENOSPC),
+            (False, errno.EROFS),
+            (True, errno.ENOSPC),
+        ],
+        ids=[
+            "primary-enospc-fallback",
+            "primary-erofs-fallback",
+            "all-candidates-enospc-raises",
+        ],
+    )
+    def test_staging_mkdir_oserror_falls_back_or_raises_storage_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fail_all_candidates: bool,
+        fail_errno: int,
+    ) -> None:
+        db_dir = tmp_path / "source"
+        db_dir.mkdir(mode=0o700)
+        db_path = db_dir / "results.db"
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            conn.execute("INSERT INTO items (id, label) VALUES (1, 'fallback-ok')")
+            conn.commit()
+
+        primary = tmp_path / "primary"
+        primary.mkdir(mode=0o700)
+
+        ample_free = 1024 * 1024 * 1024
+        monkeypatch.setattr(
+            os,
+            "statvfs",
+            lambda _path: SimpleNamespace(
+                f_bavail=ample_free // 4096, f_frsize=4096, f_flag=0
+            ),
+        )
+
+        primary_st = os.stat(primary)
+        db_dir_st = os.stat(db_dir)
+        primary_id = (primary_st.st_dev, primary_st.st_ino)
+        db_dir_id = (db_dir_st.st_dev, db_dir_st.st_ino)
+        failing_ids = {primary_id, db_dir_id} if fail_all_candidates else {primary_id}
+
+        real_mkdir = os.mkdir
+        mkdir_failures = 0
+
+        def _failing_mkdir(
+            path: Any, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> None:
+            nonlocal mkdir_failures
+            if dir_fd is not None:
+                st = os.fstat(dir_fd)
+                if (st.st_dev, st.st_ino) in failing_ids:
+                    mkdir_failures += 1
+                    raise OSError(fail_errno, os.strerror(fail_errno))
+            real_mkdir(path, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "mkdir", _failing_mkdir)
+
+        if fail_all_candidates:
+            with pytest.raises(db_backup.BackupStorageError):
+                db_backup.create_compressed_db_backup(db_path, temp_root=primary)
+            assert mkdir_failures == 2
+            assert _leaked_backup_dirs(primary, db_dir) == []
+            assert list(primary.iterdir()) == []
+            return
+
+        artifact = db_backup.create_compressed_db_backup(db_path, temp_root=primary)
+        try:
+            assert mkdir_failures == 1
+            assert artifact.work_dir.parent == db_dir
+            assert list(primary.iterdir()) == []
+
+            restored = tmp_path / "restored-fallback.db"
+            restored.write_bytes(zstd.decompress(artifact.archive_path.read_bytes()))
+            with sqlite3.connect(str(restored)) as conn:
+                assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                assert conn.execute("SELECT id, label FROM items").fetchall() == [
+                    (1, "fallback-ok")
+                ]
+        finally:
+            artifact.cleanup()
+
+        assert _leaked_backup_dirs(primary, db_dir) == []
+        assert list(primary.iterdir()) == []
+
+    def test_symlinked_db_includes_target_wal_in_preflight_footprint_and_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        target_dir = tmp_path / "target"
+        target_dir.mkdir(mode=0o700)
+        real_db = target_dir / "real.db"
+
+        link_dir = tmp_path / "link"
+        link_dir.mkdir(mode=0o700)
+        link_path = link_dir / "results.db"
+
+        primary = tmp_path / "primary"
+        primary.mkdir(mode=0o700)
+
+        conn = sqlite3.connect(str(real_db))
+        try:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchall() == [("wal",)]
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT)")
+            conn.executemany(
+                "INSERT INTO items (id, payload) VALUES (?, ?)",
+                [(i, "w" * 1024) for i in range(1, 201)],
+            )
+            conn.commit()
+
+            link_path.symlink_to(real_db)
+
+            real_wal = Path(f"{real_db}-wal")
+            assert real_wal.is_file() and real_wal.stat().st_size > 0
+            assert not Path(f"{link_path}-wal").exists()
+
+            db_size = real_db.stat().st_size
+            wal_size = real_wal.stat().st_size
+            assert db_backup._source_footprint_bytes(link_path) == db_size + wal_size
+
+            db_only_required = db_backup._required_free_bytes(db_size)
+            full_required = db_backup._required_free_bytes(db_size + wal_size)
+            primary_free = ((db_only_required + 4095) // 4096) * 4096
+            assert db_only_required <= primary_free < full_required
+
+            free_by_dir: dict[Path, int] = {
+                primary.resolve(): primary_free,
+                link_dir.resolve(): full_required * 4,
+                target_dir.resolve(): full_required * 4,
+            }
+
+            def _fake_statvfs(path: os.PathLike[str] | str) -> Any:
+                free_bytes = free_by_dir[Path(path).resolve()]
+                return SimpleNamespace(
+                    f_bavail=free_bytes // 4096, f_frsize=4096, f_flag=0
+                )
+
+            monkeypatch.setattr(os, "statvfs", _fake_statvfs)
+
+            artifact = db_backup.create_compressed_db_backup(
+                link_path, temp_root=primary
+            )
+            try:
+                assert artifact.work_dir.parent == link_dir
+                assert _leaked_backup_dirs(primary) == []
+
+                restored = tmp_path / "restored-symlink.db"
+                restored.write_bytes(
+                    zstd.decompress(artifact.archive_path.read_bytes())
+                )
+                with sqlite3.connect(str(restored)) as check_conn:
+                    assert check_conn.execute("PRAGMA integrity_check").fetchall() == [
+                        ("ok",)
+                    ]
+                    assert check_conn.execute(
+                        "SELECT COUNT(*) FROM items"
+                    ).fetchall() == [(200,)]
+            finally:
+                artifact.cleanup()
+
+            assert _leaked_backup_dirs(primary, link_dir, target_dir) == []
+        finally:
+            conn.close()
+
     def test_default_backup_filename_normalizes_non_utc_timezone_to_utc(self) -> None:
         neg_offset = datetime(
             2026, 4, 15, 23, 30, 45, tzinfo=timezone(timedelta(hours=-5))
@@ -2795,25 +2965,54 @@ class TestAdminDbBackupEndpoint:
         assert events[0]["target_id"] == temp_db_path.name
         assert events[0]["details"]["reason"] == "backup_in_progress"
 
-    def test_missing_db_returns_404_without_creating_empty_db(
+    @pytest.mark.parametrize(
+        ("credential_kind", "expected_status"),
+        [
+            ("bootstrap_admin_key", 404),
+            ("session_cookie", 403),
+            ("stored_api_key", 403),
+        ],
+        ids=["bootstrap-admin-key", "session-cookie", "stored-api-key"],
+    )
+    def test_missing_db_backup_request_never_creates_db_files(
         self,
         api_client,
         tmp_path: Path,
         _isolate_backup_state: Path,
         monkeypatch: pytest.MonkeyPatch,
+        credential_kind: str,
+        expected_status: int,
     ) -> None:
-        missing_db = tmp_path / "missing.db"
-        assert not missing_db.exists()
+        headers: dict[str, str] = {}
+        cookies: dict[str, str] = {}
+        if credential_kind == "bootstrap_admin_key":
+            headers = {"Authorization": f"Bearer {_ADMIN_KEY}"}
+        elif credential_kind == "session_cookie":
+            token = asyncio.run(
+                storage.create_session("admin", is_admin=True, role="admin")
+            )
+            cookies = {"rootcoz_session": token}
+            headers = dict(_SAME_ORIGIN_HEADERS)
+        elif credential_kind == "stored_api_key":
+            _, user_api_key = asyncio.run(
+                storage.create_user("admin-backup", role="admin")
+            )
+            headers = {"Authorization": f"Bearer {user_api_key}"}
+
+        missing_db = tmp_path / f"missing-{credential_kind}.db"
+        for suffix in ("", "-wal", "-shm"):
+            assert not Path(f"{missing_db}{suffix}").exists()
         monkeypatch.setattr(storage, "DB_PATH", missing_db)
 
         resp = api_client.get(
             "/api/admin/db-backup",
-            headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
+            headers=headers,
+            cookies=cookies,
         )
-        assert resp.status_code == 404
+        assert resp.status_code == expected_status
         assert resp.json().get("detail")
-        # _audit() must NOT open SQLite on a missing DB and create an empty file.
-        assert not missing_db.exists()
+        for suffix in ("", "-wal", "-shm"):
+            assert not Path(f"{missing_db}{suffix}").exists()
         assert db_backup.try_acquire_backup_slot() is True
         db_backup.release_backup_slot()
         assert _leaked_backup_dirs(_isolate_backup_state, missing_db.parent) == []
@@ -2962,14 +3161,59 @@ class TestAdminDbBackupEndpoint:
         assert resp.headers["content-type"] == "application/zstd"
         assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
 
-    def test_init_db_migrates_legacy_sessions_missing_is_tool_session_idempotently(
+    async def test_init_db_migrates_legacy_sessions_missing_is_tool_session_idempotently(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         legacy_db = tmp_path / "legacy-sessions.db"
-        legacy_hash = storage._hash_session_token("legacy-admin-token")
+        seeded_rows = [
+            (
+                storage._hash_session_token("legacy-admin-token"),
+                "admin",
+                1,
+                0,
+                "admin",
+            ),
+            (
+                storage._hash_session_token("legacy-admin-job-chat-token"),
+                "alice-admin",
+                0,
+                0,
+                "reviewer",
+            ),
+            (
+                storage._hash_session_token("legacy-ai-token"),
+                "alice",
+                0,
+                1,
+                "reviewer",
+            ),
+            (
+                storage._hash_session_token("legacy-user-token"),
+                "bob",
+                0,
+                0,
+                "reviewer",
+            ),
+        ]
         with sqlite3.connect(str(legacy_db)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL,
+                    api_key_hash TEXT UNIQUE,
+                    role TEXT NOT NULL DEFAULT 'reviewer',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO users (username, role) VALUES (?, ?)",
+                ("alice-admin", "admin"),
+            )
             conn.execute(
                 """
                 CREATE TABLE sessions (
@@ -2977,26 +3221,45 @@ class TestAdminDbBackupEndpoint:
                     username TEXT NOT NULL,
                     is_admin INTEGER NOT NULL DEFAULT 0,
                     is_ai_session INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL DEFAULT 'reviewer',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     expires_at TIMESTAMP NOT NULL
                 )
                 """
             )
-            conn.execute(
-                "INSERT INTO sessions (token, username, is_admin, expires_at)"
-                " VALUES (?, ?, ?, datetime('now', '+1 hour'))",
-                (legacy_hash, "admin", 1),
+            conn.executemany(
+                "INSERT INTO sessions (token, username, is_admin, is_ai_session, role, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, datetime('now', '+1 hour'))",
+                seeded_rows,
             )
             conn.commit()
 
         monkeypatch.setattr(storage, "DB_PATH", legacy_db)
-        asyncio.run(storage.init_db())
-        asyncio.run(storage.init_db())
+        await storage.init_db()
 
-        session = asyncio.run(storage.get_session("legacy-admin-token"))
-        assert session is not None
-        assert session["is_tool_session"] is False
-        assert session["is_ai_session"] is False
+        assert await storage.get_session("legacy-admin-token") is None
+        assert await storage.get_session("legacy-admin-job-chat-token") is None
+
+        ai_session = await storage.get_session("legacy-ai-token")
+        assert ai_session is not None
+        assert ai_session["is_tool_session"] is True
+        assert ai_session["is_ai_session"] is True
+
+        user_session = await storage.get_session("legacy-user-token")
+        assert user_session is not None
+        assert user_session["is_tool_session"] is False
+        assert user_session["is_ai_session"] is False
+
+        post_migration_admin_token = await storage.create_session(
+            "admin", is_admin=True, role="admin"
+        )
+        await storage.init_db()
+
+        post_migration_admin = await storage.get_session(post_migration_admin_token)
+        assert post_migration_admin is not None
+        assert bool(post_migration_admin["is_admin"]) is True
+        assert post_migration_admin["is_tool_session"] is False
+        assert post_migration_admin["is_ai_session"] is False
 
     def test_concurrent_backup_with_missing_db_returns_409_without_creating_file(
         self,
