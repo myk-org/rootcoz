@@ -963,7 +963,7 @@ class RootCozClient:
         )
 
     def admin_download_db_backup(self, path: str) -> int:
-        """Stream a verified, zstd-compressed SQLite backup to *path* (``-`` = stdout). Admin only."""
+        """Stream a verified, gzip-compressed SQLite backup to *path* (``-`` = stdout). Admin only."""
         io_timeout = max(self.timeout, _DB_BACKUP_IO_TIMEOUT)
         backup_timeout = httpx.Timeout(
             connect=io_timeout,

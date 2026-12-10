@@ -1142,7 +1142,7 @@ _AUDIT_DIGEST_DETAIL_KEYS: frozenset[str] = frozenset({"sql_hash", "backup_sha25
 # A detail that names a destination the create call used (the tracker's link,
 # repository, site or project) or a server-generated artifact filename. Those
 # are identifiers, and a repository named ``OpenShiftVirtualization2024`` or an
-# ISO-8601 timestamped filename like ``rootcoz-results-20261207T093503Z.db.zst``
+# ISO-8601 timestamped filename like ``rootcoz-results-20261207T093503Z.db.gz``
 # is credential-shaped to the bare-run heuristic below — which would leave the
 # row's own destination unreadable. A known credential prefix is still scrubbed.
 # The exemption covers a destination this process RESOLVED or validated, never
@@ -4281,7 +4281,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 if (
                     has_valid_session
                     and (is_tool_session or is_ai_session)
-                    and not self._is_public_path(path)
                     and _is_tool_session_blocked_path(app_path_key)
                 ):
                     await record_audit(
@@ -17911,15 +17910,15 @@ class _CleanupStreamingResponse(StreamingResponse):
     response_class=StreamingResponse,
     responses={
         200: {
-            "description": "Zstandard-compressed SQLite database backup.",
+            "description": "Gzip-compressed SQLite database backup.",
             "content": {
-                "application/zstd": {"schema": {"type": "string", "format": "binary"}}
+                "application/gzip": {"schema": {"type": "string", "format": "binary"}}
             },
         }
     },
 )
 async def download_database_backup(request: Request) -> Response:
-    """Create and stream a verified, zstd-compressed online SQLite backup (admin only)."""
+    """Create and stream a verified, gzip-compressed online SQLite backup (admin only)."""
     db_path = storage.current_db_path()
     target_id = db_path.name
     principal = auth_principal.get_principal(request)
@@ -18332,7 +18331,7 @@ async def download_database_backup(request: Request) -> Response:
 
         response = _CleanupStreamingResponse(
             stream_and_cleanup(),
-            media_type="application/zstd",
+            media_type="application/gzip",
             headers={
                 "Content-Disposition": f'attachment; filename="{staged.filename}"',
                 "Content-Length": str(staged.compressed_bytes),

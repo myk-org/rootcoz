@@ -1,4 +1,4 @@
-"""Consistent, zstd-compressed SQLite database backup creation and single-flight guard."""
+"""Consistent, gzip-compressed SQLite database backup creation and single-flight guard."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ import sqlite3
 import stat
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterable
-from compression import zstd
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, NoReturn
@@ -37,6 +37,8 @@ from rootcoz.utils import (
 logger = get_child_logger(__name__)
 
 _COMPRESS_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+_GZIP_COMPRESS_LEVEL = 6
+_GZIP_WBITS = 16 + zlib.MAX_WBITS  # RFC 1952 gzip header/trailer without mtime/filename
 _MIN_FREE_HEADROOM_BYTES = 16 * 1024 * 1024  # 16 MiB safety floor
 _BACKUP_PAGES_PER_STEP = 1000
 _BACKUP_SLEEP_SECONDS = 0.05
@@ -763,8 +765,8 @@ def _verify_open_sqlite_inode(
     differs from *expected_id* (skipping *expected_path* sidecars and anything
     under *ignore_dir*) and unconditionally rejects the connection if any such
     descriptor is a decoy database file — either its link target matches
-    *expected_path* (or its `` (deleted)`` form), or it is an empty or
-    SQLite-header regular file — even if a concurrent open also created a
+    *expected_path* (or its `` (deleted)`` form), or it is a SQLite-header
+    regular file — even if a concurrent open also created a
     fresh *expected_id* descriptor.
     Otherwise, accepts either a newly opened or pre-existing *expected_id*
     descriptor (supporting SQLite POSIX VFS ``pUnused`` fd reuse). When
@@ -847,7 +849,7 @@ def _verify_open_sqlite_inode(
                 header: bytes | None = os.pread(fd_num, 16, 0)
             except OSError:
                 header = None
-            if header in (b"", b"SQLite format 3\x00"):
+            if header == b"SQLite format 3\x00":
                 raise BackupStagingError(error_message)
     if matched_new or matched_existing:
         return
@@ -1421,7 +1423,7 @@ def create_compressed_db_backup(
     temp_root: Path | None = None,
     cancel_event: threading.Event | None = None,
 ) -> DatabaseBackupArtifact:
-    """Create a verified, zstd-compressed online SQLite backup.
+    """Create a verified, gzip-compressed online SQLite backup.
 
     Intended to be invoked off the event loop (``asyncio.to_thread``).
     Caller owns the returned :class:`DatabaseBackupArtifact` and must call
@@ -1590,6 +1592,17 @@ def create_compressed_db_backup(
                                 src.execute(
                                     "SELECT 1 FROM sqlite_master LIMIT 1"
                                 ).fetchone()
+                            # A valid SQLite DB reports page_count >= 1 (only a 0-byte
+                            # file reports 0); after a preflight footprint > 0, (0,)
+                            # means src opened a swapped 0-byte decoy.
+                            if footprint > 0:
+                                page_count_row = src.execute(
+                                    "PRAGMA page_count"
+                                ).fetchone()
+                                if page_count_row == (0,):
+                                    raise BackupStagingError(
+                                        "Source database file was replaced before backup opened it"
+                                    )
                             break
                         except sqlite3.OperationalError as exc:
                             if not _is_sqlite_lock_error(exc):
@@ -1700,7 +1713,7 @@ def create_compressed_db_backup(
             filename = default_backup_filename()
             archive_path = work_dir / filename
 
-            compressor = zstd.ZstdCompressor()
+            compressor = zlib.compressobj(level=_GZIP_COMPRESS_LEVEL, wbits=_GZIP_WBITS)
             hasher = hashlib.sha256()
             compressed_bytes = 0
 

@@ -2356,7 +2356,7 @@ class TestRootCozClientDbBackup:
     def test_download_db_backup_atomic_and_verifies_sha256(
         self, tmp_path, uppercase_hex: bool
     ):
-        payload = b"\x28\xb5\x2f\xfd" + b"compressed-db-bytes" * 64
+        payload = b"\x1f\x8b\x08\x00" + b"compressed-db-bytes" * 64
         digest = hashlib.sha256(payload).hexdigest()
         header_digest = digest.upper() if uppercase_hex else digest
 
@@ -2367,12 +2367,12 @@ class TestRootCozClientDbBackup:
                 200,
                 content=payload,
                 headers={
-                    "Content-Type": "application/zstd",
+                    "Content-Type": "application/gzip",
                     "X-Backup-SHA256": header_digest,
                 },
             )
 
-        target = tmp_path / "backup.db.zst"
+        target = tmp_path / "backup.db.gz"
         written = _make_client(handler).admin_download_db_backup(str(target))
         assert written == len(payload)
         assert target.read_bytes() == payload
@@ -2391,7 +2391,7 @@ class TestRootCozClientDbBackup:
             )
 
         # New destination must not be created and .part must be removed.
-        fresh_target = tmp_path / "fresh.db.zst"
+        fresh_target = tmp_path / "fresh.db.gz"
         with pytest.raises(RootCozError) as exc_info:
             _make_client(handler).admin_download_db_backup(str(fresh_target))
         assert exc_info.value.status_code == 0
@@ -2400,7 +2400,7 @@ class TestRootCozClientDbBackup:
         assert list(tmp_path.glob("*.part")) == []
 
         # Existing destination must not be overwritten on mismatch.
-        existing_target = tmp_path / "existing.db.zst"
+        existing_target = tmp_path / "existing.db.gz"
         existing_target.write_bytes(b"original-good-backup")
         with pytest.raises(RootCozError) as exc_info:
             _make_client(handler).admin_download_db_backup(str(existing_target))
@@ -2418,13 +2418,13 @@ class TestRootCozClientDbBackup:
         payload = b"unverified-backup-bytes"
 
         def handler(request: httpx.Request) -> httpx.Response:
-            headers = {"Content-Type": "application/zstd"}
+            headers = {"Content-Type": "application/gzip"}
             if header_value is not None:
                 headers["X-Backup-SHA256"] = header_value
             return httpx.Response(200, content=payload, headers=headers)
 
         # Fresh file target must not be created and no .part file may be staged.
-        fresh_target = tmp_path / "fresh.db.zst"
+        fresh_target = tmp_path / "fresh.db.gz"
         with pytest.raises(RootCozError) as exc_info:
             _make_client(handler).admin_download_db_backup(str(fresh_target))
         assert exc_info.value.status_code == 0
@@ -2433,7 +2433,7 @@ class TestRootCozClientDbBackup:
         assert list(tmp_path.glob("*.part")) == []
 
         # Existing destination must not be overwritten.
-        existing_target = tmp_path / "existing.db.zst"
+        existing_target = tmp_path / "existing.db.gz"
         existing_target.write_bytes(b"original-good-backup")
         with pytest.raises(RootCozError) as exc_info:
             _make_client(handler).admin_download_db_backup(str(existing_target))
@@ -2451,7 +2451,7 @@ class TestRootCozClientDbBackup:
         assert captured.out == b""
 
     def test_download_db_backup_stdout_verifies_sha256(self, capsys):
-        payload = b"streamed-zstd-payload\n"
+        payload = b"streamed-gzip-payload\n"
         digest = hashlib.sha256(payload).hexdigest()
 
         def ok_handler(request: httpx.Request) -> httpx.Response:
@@ -2491,7 +2491,7 @@ class TestRootCozClientDbBackup:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(status_code, json={"detail": detail})
 
-        target = tmp_path / "denied.db.zst"
+        target = tmp_path / "denied.db.gz"
         with pytest.raises(RootCozError) as exc_info:
             _make_client(handler).admin_download_db_backup(str(target))
         assert exc_info.value.status_code == status_code
@@ -2500,7 +2500,7 @@ class TestRootCozClientDbBackup:
         assert list(tmp_path.glob("*.part")) == []
 
     def test_download_db_backup_long_250_byte_basename_succeeds(self, tmp_path):
-        payload = b"\x28\xb5\x2f\xfd" + b"long-filename-backup" * 16
+        payload = b"\x1f\x8b\x08\x00" + b"long-filename-backup" * 16
         digest = hashlib.sha256(payload).hexdigest()
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -2510,12 +2510,12 @@ class TestRootCozClientDbBackup:
                 200,
                 content=payload,
                 headers={
-                    "Content-Type": "application/zstd",
+                    "Content-Type": "application/gzip",
                     "X-Backup-SHA256": digest,
                 },
             )
 
-        long_name = "a" * 243 + ".db.zst"
+        long_name = "a" * 244 + ".db.gz"
         assert len(long_name.encode()) == 250
         target = tmp_path / long_name
         written = _make_client(handler).admin_download_db_backup(str(target))
@@ -2544,7 +2544,7 @@ class TestRootCozClientDbBackup:
         if not client_mod._supports_dir_fd_staging():
             pytest.skip("POSIX dir_fd staging operations unavailable")
 
-        real_payload = b"\x28\xb5\x2f\xfd" + b"verified-backup-payload" * 32
+        real_payload = b"\x1f\x8b\x08\x00" + b"verified-backup-payload" * 32
         digest = hashlib.sha256(real_payload).hexdigest()
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -2553,7 +2553,7 @@ class TestRootCozClientDbBackup:
                 200,
                 content=real_payload,
                 headers={
-                    "Content-Type": "application/zstd",
+                    "Content-Type": "application/gzip",
                     "X-Backup-SHA256": digest,
                 },
             )
@@ -2577,7 +2577,7 @@ class TestRootCozClientDbBackup:
             client_mod, "_verify_stream_sha256", _verify_then_swap_stage
         )
 
-        dest = tmp_path / "backup.db.zst"
+        dest = tmp_path / "backup.db.gz"
         client = _make_client(handler)
         written = client.admin_download_db_backup(str(dest))
 
@@ -2599,7 +2599,7 @@ class TestRootCozClientDbBackup:
         link_dir = tmp_path / "link"
         link_dir.symlink_to(real_dir)
 
-        payload = b"\x28\xb5\x2f\xfd" + b"symlink-parent-backup" * 16
+        payload = b"\x1f\x8b\x08\x00" + b"symlink-parent-backup" * 16
         digest = hashlib.sha256(payload).hexdigest()
 
         def ok_handler(request: httpx.Request) -> httpx.Response:
@@ -2607,16 +2607,16 @@ class TestRootCozClientDbBackup:
                 200,
                 content=payload,
                 headers={
-                    "Content-Type": "application/zstd",
+                    "Content-Type": "application/gzip",
                     "X-Backup-SHA256": digest,
                 },
             )
 
         written = _make_client(ok_handler).admin_download_db_backup(
-            str(link_dir / "ok.db.zst")
+            str(link_dir / "ok.db.gz")
         )
         assert written == len(payload)
-        assert (real_dir / "ok.db.zst").read_bytes() == payload
+        assert (real_dir / "ok.db.gz").read_bytes() == payload
         assert list(real_dir.glob(".rootcoz-dl-*")) == []
 
         def bad_handler(request: httpx.Request) -> httpx.Response:
@@ -2624,18 +2624,18 @@ class TestRootCozClientDbBackup:
                 200,
                 content=payload,
                 headers={
-                    "Content-Type": "application/zstd",
+                    "Content-Type": "application/gzip",
                     "X-Backup-SHA256": "0" * 64,
                 },
             )
 
         with pytest.raises(RootCozError) as exc_info:
             _make_client(bad_handler).admin_download_db_backup(
-                str(link_dir / "bad.db.zst")
+                str(link_dir / "bad.db.gz")
             )
         assert exc_info.value.status_code == 0
         assert "checksum mismatch" in exc_info.value.detail.lower()
-        assert not (real_dir / "bad.db.zst").exists()
+        assert not (real_dir / "bad.db.gz").exists()
         assert list(real_dir.glob(".rootcoz-dl-*")) == []
 
     def test_download_db_backup_rejects_stage_dir_owner_mismatch(
@@ -2644,7 +2644,7 @@ class TestRootCozClientDbBackup:
         if not client_mod._supports_dir_fd_staging():
             pytest.skip("POSIX dir_fd staging operations unavailable")
 
-        payload = b"\x28\xb5\x2f\xfd" + b"owner-mismatch-backup" * 16
+        payload = b"\x1f\x8b\x08\x00" + b"owner-mismatch-backup" * 16
         digest = hashlib.sha256(payload).hexdigest()
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -2652,7 +2652,7 @@ class TestRootCozClientDbBackup:
                 200,
                 content=payload,
                 headers={
-                    "Content-Type": "application/zstd",
+                    "Content-Type": "application/gzip",
                     "X-Backup-SHA256": digest,
                 },
             )
@@ -2660,7 +2660,7 @@ class TestRootCozClientDbBackup:
         fake_uid = os.geteuid() + 1
         monkeypatch.setattr(os, "geteuid", lambda: fake_uid)
 
-        dest = tmp_path / "backup.db.zst"
+        dest = tmp_path / "backup.db.gz"
         with pytest.raises(RootCozError) as exc_info:
             _make_client(handler).admin_download_db_backup(str(dest))
 
@@ -2676,7 +2676,7 @@ class TestRootCozClientDbBackup:
         if not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")) or os.geteuid() == 0:
             pytest.skip("Requires O_PATH or O_SEARCH and non-root effective UID")
 
-        payload = b"\x28\xb5\x2f\xfd" + b"dropoff-backup-payload" * 16
+        payload = b"\x1f\x8b\x08\x00" + b"dropoff-backup-payload" * 16
         digest = hashlib.sha256(payload).hexdigest()
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -2685,7 +2685,7 @@ class TestRootCozClientDbBackup:
                 200,
                 content=payload,
                 headers={
-                    "Content-Type": "application/zstd",
+                    "Content-Type": "application/gzip",
                     "X-Backup-SHA256": digest,
                 },
             )
@@ -2698,11 +2698,11 @@ class TestRootCozClientDbBackup:
                 os.listdir(dropoff)
 
             client = _make_client(handler)
-            written = client.admin_download_db_backup(str(dropoff / "backup.db.zst"))
+            written = client.admin_download_db_backup(str(dropoff / "backup.db.gz"))
             os.chmod(dropoff, 0o700)
 
             assert written == len(payload)
-            assert (dropoff / "backup.db.zst").read_bytes() == payload
+            assert (dropoff / "backup.db.gz").read_bytes() == payload
             assert list(dropoff.glob(".rootcoz-dl-*")) == []
         finally:
             os.chmod(dropoff, 0o700)
@@ -2772,7 +2772,7 @@ class TestRootCozClientDbBackup:
         with pytest.raises(OSError) as exc_info:
             client_mod._write_stream_atomic_dir_fd(
                 response,
-                str(parent / "backup.db.zst"),
+                str(parent / "backup.db.gz"),
                 hasher=None,
                 expected_sha256="",
             )
@@ -2805,7 +2805,7 @@ class TestRootCozClientDbBackup:
         sentinel = container / "keep.txt"
         sentinel.write_bytes(b"preserve-this-sentinel")
 
-        dest = shared / "backup.db.zst"
+        dest = shared / "backup.db.gz"
         response = httpx.Response(200, content=b"backup-payload")
         with pytest.raises(PermissionError) as exc_info:
             client_mod._write_stream_atomic_dir_fd(
@@ -2874,7 +2874,7 @@ class TestRootCozClientDbBackup:
         with pytest.raises(OSError) as exc_info:
             client_mod._write_stream_atomic_dir_fd(
                 response,
-                str(parent / "backup.db.zst"),
+                str(parent / "backup.db.gz"),
                 hasher=None,
                 expected_sha256="",
             )
@@ -2914,7 +2914,7 @@ class TestRootCozClientDbBackup:
         with pytest.raises(OSError) as exc_info:
             client_mod._write_stream_atomic_dir_fd(
                 response,
-                str(parent / "backup.db.zst"),
+                str(parent / "backup.db.gz"),
                 hasher=None,
                 expected_sha256="",
             )

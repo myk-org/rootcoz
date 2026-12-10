@@ -757,10 +757,10 @@ def admin_db_backup_cmd(
         "",
         "--output",
         "-o",
-        help="Destination file path (default: ./rootcoz-results-<UTC>.db.zst), or - for stdout.",
+        help="Destination file path (default: ./rootcoz-results-<UTC>.db.gz), or - for stdout.",
     ),
 ) -> None:
-    """Download a compressed SQLite database backup (.db.zst). Admin only."""
+    """Download a gzip-compressed SQLite database backup (.db.gz). Admin only."""
     output_path = output or default_backup_filename()
     try:
         client = _get_client()

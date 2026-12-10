@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import gzip
 import hashlib
 import json
 import logging
@@ -16,7 +17,6 @@ import stat
 import threading
 import time
 from collections.abc import Awaitable, Callable, Generator
-from compression import zstd
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,9 +37,9 @@ from tests.conftest import (
     make_app_client,
 )
 
-_FILENAME_RE = re.compile(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.zst$")
+_FILENAME_RE = re.compile(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.gz$")
 _DISPOSITION_RE = re.compile(
-    r'^attachment; filename="rootcoz-results-\d{8}T\d{6}Z\.db\.zst"$'
+    r'^attachment; filename="rootcoz-results-\d{8}T\d{6}Z\.db\.gz"$'
 )
 _ADMIN_KEY = "test-admin-key-16chars"  # pragma: allowlist secret
 _SAME_ORIGIN_HEADERS = {"Sec-Fetch-Site": "same-origin"}
@@ -236,7 +236,7 @@ class TestCreateCompressedDbBackup:
                 assert len(compressed) == artifact.compressed_bytes
                 assert hashlib.sha256(compressed).hexdigest() == artifact.sha256
 
-                decompressed = zstd.decompress(compressed)
+                decompressed = gzip.decompress(compressed)
                 assert len(decompressed) == artifact.uncompressed_bytes
 
                 restored = tmp_path / "restored.db"
@@ -474,7 +474,7 @@ class TestCreateCompressedDbBackup:
 
                 restored = tmp_path / "restored-wal.db"
                 restored.write_bytes(
-                    zstd.decompress(artifact.archive_path.read_bytes())
+                    gzip.decompress(artifact.archive_path.read_bytes())
                 )
                 with sqlite3.connect(str(restored)) as check_conn:
                     assert check_conn.execute("PRAGMA integrity_check").fetchall() == [
@@ -690,7 +690,7 @@ class TestCreateCompressedDbBackup:
             assert list(primary.iterdir()) == []
 
             restored = tmp_path / "restored-fallback.db"
-            restored.write_bytes(zstd.decompress(artifact.archive_path.read_bytes()))
+            restored.write_bytes(gzip.decompress(artifact.archive_path.read_bytes()))
             with sqlite3.connect(str(restored)) as conn:
                 assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
                 assert conn.execute("SELECT id, label FROM items").fetchall() == [
@@ -769,7 +769,7 @@ class TestCreateCompressedDbBackup:
 
                 restored = tmp_path / "restored-symlink.db"
                 restored.write_bytes(
-                    zstd.decompress(artifact.archive_path.read_bytes())
+                    gzip.decompress(artifact.archive_path.read_bytes())
                 )
                 with sqlite3.connect(str(restored)) as check_conn:
                     assert check_conn.execute("PRAGMA integrity_check").fetchall() == [
@@ -791,7 +791,7 @@ class TestCreateCompressedDbBackup:
         )
         assert (
             db_backup.default_backup_filename(now=neg_offset)
-            == "rootcoz-results-20260416T043045Z.db.zst"
+            == "rootcoz-results-20260416T043045Z.db.gz"
         )
 
         pos_offset = datetime(
@@ -799,7 +799,7 @@ class TestCreateCompressedDbBackup:
         )
         assert (
             db_backup.default_backup_filename(now=pos_offset)
-            == "rootcoz-results-20260415T063000Z.db.zst"
+            == "rootcoz-results-20260415T063000Z.db.gz"
         )
 
     def test_enospc_during_compression_maps_to_storage_error_without_leak(
@@ -820,7 +820,11 @@ class TestCreateCompressedDbBackup:
             def flush(self) -> bytes:
                 return b""
 
-        monkeypatch.setattr(db_backup.zstd, "ZstdCompressor", _EnospcCompressor)
+        monkeypatch.setattr(
+            db_backup.zlib,
+            "compressobj",
+            lambda *_args, **_kwargs: _EnospcCompressor(),
+        )
 
         with pytest.raises(db_backup.BackupStorageError):
             db_backup.create_compressed_db_backup(db_path, temp_root=staging)
@@ -906,11 +910,11 @@ class TestCreateCompressedDbBackup:
 
             monkeypatch.setattr(db_backup.sqlite3, "connect", fake_connect)
         else:
-            real_compressor_cls = db_backup.zstd.ZstdCompressor
+            real_compressobj = db_backup.zlib.compressobj
 
             class _CancellingFlushCompressor:
                 def __init__(self, *args: Any, **kwargs: Any) -> None:
-                    self._inner = real_compressor_cls(*args, **kwargs)
+                    self._inner = real_compressobj(*args, **kwargs)
 
                 def compress(self, data: bytes) -> bytes:
                     return self._inner.compress(data)
@@ -922,7 +926,7 @@ class TestCreateCompressedDbBackup:
                     return self._inner.flush()
 
             monkeypatch.setattr(
-                db_backup.zstd, "ZstdCompressor", _CancellingFlushCompressor
+                db_backup.zlib, "compressobj", _CancellingFlushCompressor
             )
 
         with pytest.raises(db_backup.BackupCancelledError):
@@ -1104,7 +1108,7 @@ class TestCreateCompressedDbBackup:
         work_dir = real_parent / "db-backup-pinned"
         work_dir.mkdir(mode=0o700)
         os.chmod(work_dir, 0o700)
-        (work_dir / "backup.db.zst").write_bytes(b"payload")
+        (work_dir / "backup.db.gz").write_bytes(b"payload")
         lock_file = work_dir / db_backup._STAGING_LOCK_FILENAME
         lock_file.write_bytes(b"")
         os.chmod(lock_file, 0o600)
@@ -1133,7 +1137,7 @@ class TestCreateCompressedDbBackup:
                 os.close(dir_fd)
 
         assert result.failed == 1
-        assert not (work_dir / "backup.db.zst").exists()
+        assert not (work_dir / "backup.db.gz").exists()
         assert list(work_dir.iterdir()) == [lock_file]
         assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
         assert any(
@@ -1248,7 +1252,7 @@ class TestCreateCompressedDbBackup:
             compressed = artifact.archive_path.read_bytes()
             assert len(compressed) == artifact.compressed_bytes
             assert hashlib.sha256(compressed).hexdigest() == artifact.sha256
-            assert len(zstd.decompress(compressed)) == artifact.uncompressed_bytes
+            assert len(gzip.decompress(compressed)) == artifact.uncompressed_bytes
 
             assert db_backup.reclaim_abandoned_backups(
                 [temp_root], older_than=time.time() + 60
@@ -1650,7 +1654,7 @@ class TestCreateCompressedDbBackup:
             assert hashlib.sha256(compressed).hexdigest() == artifact.sha256
 
             restored_db = tmp_path / "restored.db"
-            restored_db.write_bytes(zstd.decompress(compressed))
+            restored_db.write_bytes(gzip.decompress(compressed))
             with sqlite3.connect(str(restored_db)) as conn:
                 rows = conn.execute("SELECT id, label FROM items").fetchall()
             assert rows == [(1, "pinned-row")]
@@ -1988,7 +1992,7 @@ class TestCreateCompressedDbBackup:
             assert hashlib.sha256(compressed).hexdigest() == artifact.sha256
 
             restored_db = tmp_path / "restored.db"
-            restored_db.write_bytes(zstd.decompress(compressed))
+            restored_db.write_bytes(gzip.decompress(compressed))
             with sqlite3.connect(str(restored_db)) as conn:
                 rows = conn.execute(
                     "SELECT id, label FROM items ORDER BY id"
@@ -2051,7 +2055,9 @@ class TestCreateCompressedDbBackup:
             "unlink_decoy",
             "rename_decoy_away_with_concurrent_open",
             "unlink_decoy_with_concurrent_open",
+            "rename_empty_decoy_away",
             "unrelated_file_open_during_punused_reuse",
+            "empty_lock_file_open_during_punused_reuse",
         ],
     )
     def test_source_db_swap_and_swap_back_with_preexisting_connection_rejected(
@@ -2067,11 +2073,15 @@ class TestCreateCompressedDbBackup:
         source_dir.mkdir(mode=0o700)
         db_path = source_dir / "results.db"
         decoy_db = source_dir / "decoy.db"
+        empty_decoy_db = source_dir / "empty_decoy.db"
         stashed_db = source_dir / "stashed.db"
         unrelated_file = source_dir / "unrelated.tmp"
         unrelated_file.write_bytes(b"unrelated non-sqlite temp content\n")
+        empty_lock_file = source_dir / "concurrent.lock"
+        empty_lock_file.write_bytes(b"")
+        empty_decoy_db.write_bytes(b"")
         for target, label in ((db_path, "original"), (decoy_db, "decoy")):
-            with sqlite3.connect(str(target)) as conn:
+            with contextlib.closing(sqlite3.connect(str(target))) as conn:
                 conn.execute("CREATE TABLE items (label TEXT)")
                 conn.execute("INSERT INTO items (label) VALUES (?)", (label,))
                 conn.commit()
@@ -2080,6 +2090,10 @@ class TestCreateCompressedDbBackup:
         source_id = (orig_st.st_dev, orig_st.st_ino)
         decoy_st = decoy_db.stat()
         assert source_id != (decoy_st.st_dev, decoy_st.st_ino)
+        is_punused_reuse = scenario in {
+            "unrelated_file_open_during_punused_reuse",
+            "empty_lock_file_open_during_punused_reuse",
+        }
 
         staging = tmp_path / "staging"
         staging.mkdir(mode=0o700)
@@ -2094,7 +2108,7 @@ class TestCreateCompressedDbBackup:
                 nonlocal intercepted
                 if not intercepted and db_path.name in str(database):
                     intercepted = True
-                    if scenario == "unrelated_file_open_during_punused_reuse":
+                    if is_punused_reuse:
                         before = db_backup._snapshot_open_fd_inodes()
                         assert before is not None
                         conn = real_connect(database, *args, **kwargs)
@@ -2106,14 +2120,26 @@ class TestCreateCompressedDbBackup:
                             if fd_id == source_id and before.get(fd) != source_id
                         ]
                         assert new_source_fds == []
-                        open_handles.enter_context(unrelated_file.open("r+b"))
+                        extra_file = (
+                            empty_lock_file
+                            if scenario == "empty_lock_file_open_during_punused_reuse"
+                            else unrelated_file
+                        )
+                        open_handles.enter_context(extra_file.open("r+b"))
                         return conn
+                    swap_target = (
+                        empty_decoy_db
+                        if scenario == "rename_empty_decoy_away"
+                        else decoy_db
+                    )
                     db_path.replace(stashed_db)
-                    decoy_db.replace(db_path)
+                    swap_target.replace(db_path)
                     conn = real_connect(database, *args, **kwargs)
-                    if scenario.startswith("rename_decoy_away"):
-                        db_path.replace(decoy_db)
+                    if scenario.startswith(("rename_decoy_away", "rename_empty_decoy")):
+                        db_path.replace(swap_target)
                     stashed_db.replace(db_path)
+                    if scenario == "rename_empty_decoy_away":
+                        assert conn.execute("PRAGMA page_count").fetchone() == (0,)
                     if scenario.endswith("_with_concurrent_open"):
                         before = db_backup._snapshot_open_fd_inodes()
                         assert before is not None
@@ -2137,7 +2163,7 @@ class TestCreateCompressedDbBackup:
             preexisting = open_handles.enter_context(
                 contextlib.closing(real_connect(str(db_path)))
             )
-            if scenario == "unrelated_file_open_during_punused_reuse":
+            if is_punused_reuse:
                 # Hold a SHARED lock and close a second connection so SQLite's POSIX
                 # VFS parks its fd in pUnused for src to reuse without opening a new fd.
                 preexisting.execute("BEGIN DEFERRED")
@@ -2164,6 +2190,71 @@ class TestCreateCompressedDbBackup:
         restored_st = db_path.stat()
         assert (restored_st.st_dev, restored_st.st_ino) == source_id
         assert _leaked_backup_dirs(staging, source_dir) == []
+
+    @pytest.mark.parametrize(
+        ("extra_name", "extra_bytes", "expect_error"),
+        [
+            pytest.param("concurrent.lock", b"", False, id="empty-unrelated-lock-file"),
+            pytest.param(
+                "decoy.db",
+                b"SQLite format 3\x00" + b"\x00" * 84,
+                True,
+                id="sqlite-header-decoy",
+            ),
+        ],
+    )
+    def test_verify_open_sqlite_inode_handles_newly_opened_unrelated_fds(
+        self,
+        tmp_path: Path,
+        extra_name: str,
+        extra_bytes: bytes,
+        expect_error: bool,
+    ) -> None:
+        if not Path("/proc/self/fd").is_dir():
+            pytest.skip("/proc/self/fd unavailable on this platform")
+
+        source_dir = tmp_path / "source"
+        source_dir.mkdir(mode=0o700)
+        ignore_dir = tmp_path / "staging"
+        ignore_dir.mkdir(mode=0o700)
+        db_path = source_dir / "results.db"
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            conn.execute("CREATE TABLE items (label TEXT)")
+            conn.execute("INSERT INTO items (label) VALUES ('ok')")
+            conn.commit()
+        db_st = db_path.stat()
+        expected_id = (db_st.st_dev, db_st.st_ino)
+
+        extra_path = source_dir / extra_name
+        extra_path.write_bytes(extra_bytes)
+
+        before_fds = db_backup._snapshot_open_fd_inodes()
+        assert before_fds is not None
+
+        with (
+            contextlib.closing(sqlite3.connect(str(db_path))) as open_db,
+            extra_path.open("r+b"),
+        ):
+            assert open_db.execute("SELECT label FROM items").fetchall() == [("ok",)]
+            if expect_error:
+                with pytest.raises(db_backup.BackupStagingError, match="replaced"):
+                    db_backup._verify_open_sqlite_inode(
+                        expected_id=expected_id,
+                        expected_path=db_path,
+                        error_message="Source database file was replaced before backup opened it",
+                        before_fds=before_fds,
+                        ignore_dir=ignore_dir,
+                        verify_path_stat=True,
+                    )
+            else:
+                db_backup._verify_open_sqlite_inode(
+                    expected_id=expected_id,
+                    expected_path=db_path,
+                    error_message="Source database file was replaced before backup opened it",
+                    before_fds=before_fds,
+                    ignore_dir=ignore_dir,
+                    verify_path_stat=True,
+                )
 
     def test_create_backup_aborts_before_backup_when_dst_fails_inode_canary(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2274,7 +2365,7 @@ class TestCreateCompressedDbBackup:
                 ), f"unexpected SQLite sidecars: {names}"
 
             with artifact.open_archive_stream() as fh:
-                raw_db = zstd.decompress(fh.read())
+                raw_db = gzip.decompress(fh.read())
             restored = tmp_path / "restored.db"
             restored.write_bytes(raw_db)
             with contextlib.closing(sqlite3.connect(str(restored))) as rconn:
@@ -2651,7 +2742,7 @@ class TestCreateCompressedDbBackup:
         try:
             assert artifact.work_dir.parent == db_path.parent
             assert artifact.archive_path.is_file()
-            raw = zstd.decompress(artifact.archive_path.read_bytes())
+            raw = gzip.decompress(artifact.archive_path.read_bytes())
             assert len(raw) == artifact.uncompressed_bytes
         finally:
             artifact.cleanup()
@@ -2782,7 +2873,7 @@ class TestCreateCompressedDbBackup:
             assert isinstance(primary_errors[0], db_backup.BackupStagingError)
             assert artifact.work_dir.parent == db_path.parent
             assert artifact.archive_path.is_file()
-            raw = zstd.decompress(artifact.archive_path.read_bytes())
+            raw = gzip.decompress(artifact.archive_path.read_bytes())
             assert len(raw) == artifact.uncompressed_bytes
         finally:
             artifact.cleanup()
@@ -2966,7 +3057,7 @@ class TestCreateCompressedDbBackup:
         root.mkdir()
         os.chmod(root, 0o700)
         work_dir = _make_abandoned_staging_dir(root, "db-backup-ebusy")
-        (work_dir / "backup.db.zst").write_bytes(b"payload")
+        (work_dir / "backup.db.gz").write_bytes(b"payload")
 
         real_rmdir = os.rmdir
         failed_once = False
@@ -2987,7 +3078,7 @@ class TestCreateCompressedDbBackup:
         assert failed_once is True
         assert result.failed > 0
         assert work_dir.is_dir()
-        assert not (work_dir / "backup.db.zst").exists()
+        assert not (work_dir / "backup.db.gz").exists()
         lock_path = work_dir / db_backup._STAGING_LOCK_FILENAME
         assert list(work_dir.iterdir()) == [lock_path]
         assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
@@ -3148,13 +3239,13 @@ class TestAdminDbBackupEndpoint:
         assert events[0]["outcome"] == "denied"
         assert events[0]["target_id"] == temp_db_path.name
 
-    def test_openapi_declares_binary_zstd_response_schema(self) -> None:
+    def test_openapi_declares_binary_gzip_response_schema(self) -> None:
         from rootcoz.main import app
 
         content = app.openapi()["paths"]["/api/admin/db-backup"]["get"]["responses"][
             "200"
         ]["content"]
-        assert content["application/zstd"] == {
+        assert content["application/gzip"] == {
             "schema": {"type": "string", "format": "binary"}
         }
         assert "application/json" not in content
@@ -3214,12 +3305,12 @@ class TestAdminDbBackupEndpoint:
             headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
         )
         assert resp.status_code == 200
-        assert resp.headers["content-type"] == "application/zstd"
+        assert resp.headers["content-type"] == "application/gzip"
         assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
         assert db_backup.try_acquire_backup_slot() is True
         db_backup.release_backup_slot()
 
-    def test_admin_backup_streams_valid_zstd_without_gzip_and_audits(
+    def test_admin_backup_streams_valid_gzip_without_double_encoding_and_audits(
         self,
         api_client,
         tmp_path: Path,
@@ -3234,18 +3325,19 @@ class TestAdminDbBackupEndpoint:
             headers={**_SAME_ORIGIN_HEADERS, "Accept-Encoding": "gzip"},
         )
         assert resp.status_code == 200
-        assert resp.headers["content-type"] == "application/zstd"
+        assert resp.headers["content-type"] == "application/gzip"
         assert resp.headers["cache-control"] == "no-store"
         assert "content-encoding" not in resp.headers
         assert _DISPOSITION_RE.match(resp.headers["content-disposition"])
 
         body = resp.content
         assert len(body) > 0
+        assert body[:2] == b"\x1f\x8b"
         assert int(resp.headers["content-length"]) == len(body)
         expected_sha = hashlib.sha256(body).hexdigest()
         assert resp.headers["x-backup-sha256"] == expected_sha
 
-        decompressed = zstd.decompress(body)
+        decompressed = gzip.decompress(body)
         assert int(resp.headers["x-backup-uncompressed-bytes"]) == len(decompressed)
 
         restored = tmp_path / "downloaded.db"
@@ -3469,6 +3561,140 @@ class TestAdminDbBackupEndpoint:
         assert events[0]["details"]["reason"] == "tool_session_forbidden"
         assert events[0]["details"]["method"] == method
 
+    @pytest.mark.parametrize(
+        ("is_ai_session", "is_tool_session", "allowed"),
+        [
+            pytest.param(False, True, False, id="chat-tool-session"),
+            pytest.param(True, True, False, id="analysis-ai-session"),
+            pytest.param(False, False, True, id="human-browser-session"),
+        ],
+    )
+    async def test_sso_link_flow_rejects_tool_and_ai_sessions_in_cookie(
+        self,
+        temp_db_path: Path,
+        is_ai_session: bool,
+        is_tool_session: bool,
+        allowed: bool,
+    ) -> None:
+        from rootcoz import main
+        from rootcoz.auth.sso import ClaimSet
+        from rootcoz.auth.sso import state as sso_state
+        from rootcoz.auth.sso.google import GoogleProvider
+
+        sso_env = {
+            "SSO_GOOGLE_CLIENT_ID": "test-client-id",
+            "SSO_GOOGLE_CLIENT_SECRET": "test-client-secret",  # pragma: allowlist secret
+            "PUBLIC_BASE_URL": "https://rootcoz.example",
+        }
+        claims = ClaimSet(
+            subject="sub-alice-admin",
+            username_hint="alice-admin",
+            email="alice-admin@example.com",
+            claims={
+                "sub": "sub-alice-admin",
+                "email": "alice-admin@example.com",
+                "email_verified": True,
+            },
+            asserts_email_verified=True,
+        )
+
+        for client in make_app_client(temp_db_path, sso_env):
+            await storage.create_user("alice-admin", role="admin")
+            if is_tool_session:
+                auth_header = await main._create_ai_auth_header(
+                    "alice-admin", is_admin=True, is_ai_session=is_ai_session
+                )
+                assert auth_header.startswith("Bearer ")
+                token = auth_header.removeprefix("Bearer ").strip()
+            else:
+                token = await storage.create_session(
+                    "alice-admin", is_admin=True, role="admin"
+                )
+            session = await storage.get_session(token)
+            assert session is not None
+            assert session["is_tool_session"] is is_tool_session
+            assert session["is_ai_session"] is is_ai_session
+            client.cookies.set("rootcoz_session", token)
+
+            with patch.object(
+                GoogleProvider,
+                "authorization_url",
+                return_value="https://accounts.google.com/o/oauth2/v2/auth?state=xyz",
+                autospec=True,
+            ) as mock_auth_url:
+                start_resp = client.post(
+                    "/api/auth/sso/google/login?mode=link&next=/settings",
+                    headers=_SAME_ORIGIN_HEADERS,
+                    follow_redirects=False,
+                )
+
+            if allowed:
+                assert start_resp.status_code == 303
+                assert start_resp.headers["location"].startswith(
+                    "https://accounts.google.com/"
+                )
+                mock_auth_url.assert_called_once()
+            else:
+                assert start_resp.status_code == 303
+                assert (
+                    start_resp.headers["location"]
+                    == "/login?sso_error=link_requires_session"
+                )
+                mock_auth_url.assert_not_called()
+                start_refusals = (
+                    await storage.list_audit_events(action="auth.sso_login_failed")
+                )["events"]
+                assert len(start_refusals) == 1
+                assert start_refusals[0]["outcome"] == "denied"
+                assert start_refusals[0]["target_id"] == "google"
+                assert start_refusals[0]["details"]["reason"] == "link_requires_session"
+
+            if allowed:
+                attempt = sso_state.open_attempt(
+                    start_resp.cookies.get(sso_state.STATE_COOKIE), provider="google"
+                )
+            else:
+                attempt, sealed, _ = sso_state.new_attempt(
+                    provider="google",
+                    next_path="/settings",
+                    ttl_seconds=600,
+                    mode=sso_state.MODE_LINK,
+                    link_to="alice-admin",
+                )
+                client.cookies.set(sso_state.STATE_COOKIE, sealed)
+            with patch.object(
+                GoogleProvider, "exchange", return_value=claims, autospec=True
+            ):
+                cb_resp = client.get(
+                    f"/api/auth/sso/google/callback?code=abc&state={attempt.state}",
+                    follow_redirects=False,
+                )
+
+            if allowed:
+                assert cb_resp.status_code == 303
+                assert cb_resp.headers["location"] == "/settings?sso_linked=google"
+                assert [
+                    i["provider"]
+                    for i in await storage.list_user_identities("alice-admin")
+                ] == ["google"]
+            else:
+                assert cb_resp.status_code == 303
+                assert (
+                    cb_resp.headers["location"]
+                    == "/login?sso_error=link_requires_session"
+                )
+                assert await storage.list_user_identities("alice-admin") == []
+                refusals = (
+                    await storage.list_audit_events(action="auth.sso_login_failed")
+                )["events"]
+                assert len(refusals) == 2
+                assert all(
+                    e["outcome"] == "denied"
+                    and e["target_id"] == "google"
+                    and e["details"]["reason"] == "link_requires_session"
+                    for e in refusals
+                )
+
     def test_regular_admin_session_token_succeeds(
         self,
         api_client,
@@ -3487,7 +3713,7 @@ class TestAdminDbBackupEndpoint:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 200
-        assert resp.headers["content-type"] == "application/zstd"
+        assert resp.headers["content-type"] == "application/gzip"
         assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
 
     async def test_init_db_migrates_legacy_sessions_missing_is_tool_session_idempotently(
@@ -4031,7 +4257,7 @@ class TestAdminDbBackupEndpoint:
         temp_db_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # Populate enough incompressible data so the zstd archive spans > 1
+        # Populate enough incompressible data so the gzip archive spans > 1
         # streaming chunk (65536 bytes) and genuinely aborts before EOF.
         with sqlite3.connect(str(temp_db_path)) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS _blob_pad (data BLOB)")
@@ -4839,7 +5065,7 @@ class TestAdminDbBackupEndpoint:
         body = b"".join(body_chunks)
         assert status_code == 200
         assert b"content-encoding" not in response_headers
-        assert response_headers[b"content-type"] == b"application/zstd"
+        assert response_headers[b"content-type"] == b"application/gzip"
         assert len(body) > 0
         assert int(response_headers[b"content-length"]) == len(body)
         assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
@@ -5735,7 +5961,7 @@ class TestAdminDbBackupEndpoint:
             )
 
             restored = tmp_path / "restored-from-pinned-fd.db"
-            restored.write_bytes(zstd.decompress(resp.content))
+            restored.write_bytes(gzip.decompress(resp.content))
             with sqlite3.connect(str(restored)) as conn:
                 assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
 

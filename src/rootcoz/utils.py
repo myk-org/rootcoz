@@ -106,6 +106,6 @@ def is_sensitive_key(key: str) -> bool:
 
 
 def default_backup_filename(now: datetime | None = None) -> str:
-    """Build the canonical UTC timestamped archive filename."""
+    """Build the canonical UTC timestamped gzip archive filename."""
     ts = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-    return f"rootcoz-results-{ts}.db.zst"
+    return f"rootcoz-results-{ts}.db.gz"

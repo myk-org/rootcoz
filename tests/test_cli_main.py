@@ -5850,7 +5850,7 @@ class TestAdminDbBackupCommand:
     """Tests for `rootcoz admin db-backup`."""
 
     def test_db_backup_explicit_output_path(self, mock_client, tmp_path):
-        target = tmp_path / "backup.db.zst"
+        target = tmp_path / "backup.db.gz"
         mock_client.admin_download_db_backup.return_value = 4096
 
         res = runner.invoke(app, ["admin", "db-backup", "-o", str(target)])
@@ -5865,7 +5865,7 @@ class TestAdminDbBackupCommand:
         assert res.exit_code == 0, res.output
         mock_client.admin_download_db_backup.assert_called_once()
         chosen_path = mock_client.admin_download_db_backup.call_args[0][0]
-        assert re.match(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.zst$", chosen_path)
+        assert re.match(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.gz$", chosen_path)
         assert f"Saved database backup to {chosen_path} (1024 bytes)" in res.output
 
     def test_db_backup_stdout_prints_no_status_noise(self, mock_client):
@@ -5883,7 +5883,7 @@ class TestAdminDbBackupCommand:
         )
 
         res = runner.invoke(
-            app, ["admin", "db-backup", "-o", str(tmp_path / "out.db.zst")]
+            app, ["admin", "db-backup", "-o", str(tmp_path / "out.db.gz")]
         )
         assert res.exit_code == 1
         assert "already in progress" in res.output
@@ -5899,7 +5899,7 @@ class TestAdminDbBackupCommand:
             "import rootcoz.db_backup as db_backup\n"
             "from typer.testing import CliRunner\n"
             "name = cli_main.default_backup_filename()\n"
-            "assert re.match(r'^rootcoz-results-\\d{8}T\\d{6}Z\\.db\\.zst$', name), name\n"
+            "assert re.match(r'^rootcoz-results-\\d{8}T\\d{6}Z\\.db\\.gz$', name), name\n"
             "res = CliRunner().invoke(cli_main.app, ['--help'])\n"
             "assert res.exit_code == 0, res.output\n"
             "assert db_backup.default_backup_filename().startswith('rootcoz-results-')\n"

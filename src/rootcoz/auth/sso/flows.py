@@ -285,6 +285,21 @@ async def _audit_device_approve_refusal(
 # ---------------------------------------------------------------------------
 
 
+async def _get_human_session(request: Request) -> dict[str, Any] | None:
+    """Return the caller's interactive browser session, ignoring internal AI/tool sessions."""
+    session_token = read_cookie(request, SESSION_COOKIE)
+    if not session_token:
+        return None
+    session = await storage.get_session(session_token)
+    if (
+        session is None
+        or session.get("is_tool_session")
+        or session.get("is_ai_session")
+    ):
+        return None
+    return session
+
+
 async def sso_start_flow(
     request: Request, provider: str, mode: str, *, hooks: SSOFlowHooks
 ) -> RedirectResponse:
@@ -298,8 +313,7 @@ async def sso_start_flow(
         await _audit_sso_refusal(hooks, request, provider, "unknown_mode")
         return sso_error_redirect("unknown_mode")
 
-    session_token = read_cookie(request, SESSION_COOKIE)
-    session = await storage.get_session(session_token) if session_token else None
+    session = await _get_human_session(request)
     caller = session["username"] if session else ""
 
     if mode == auth_sso_state.MODE_LINK:
@@ -391,8 +405,7 @@ async def sso_finish_link_flow(
     hooks: SSOFlowHooks,
 ) -> RedirectResponse:
     """Attach a just-authenticated provider identity to the signed-in account."""
-    session_token = read_cookie(request, SESSION_COOKIE)
-    session = await storage.get_session(session_token) if session_token else None
+    session = await _get_human_session(request)
     username = session["username"] if session else ""
     destination = auth_sso_state.safe_next(attempt.next_path)
 
@@ -585,12 +598,14 @@ async def sso_callback_flow(
     async def refuse(reason: str, username: str = "") -> RedirectResponse:
         logger.debug("SSO callback refused for %s: %s", provider, reason)
         await _audit_sso_refusal(hooks, request, provider, reason, subject=username)
-        if attempt is not None and attempt.mode == auth_sso_state.MODE_LINK:
-            token = read_cookie(request, SESSION_COOKIE)
-            if token and await storage.get_session(token) is not None:
-                return link_error_redirect(
-                    auth_sso_state.safe_next(attempt.next_path), reason
-                )
+        if (
+            attempt is not None
+            and attempt.mode == auth_sso_state.MODE_LINK
+            and await _get_human_session(request) is not None
+        ):
+            return link_error_redirect(
+                auth_sso_state.safe_next(attempt.next_path), reason
+            )
         return sso_error_redirect(reason)
 
     if not state:
