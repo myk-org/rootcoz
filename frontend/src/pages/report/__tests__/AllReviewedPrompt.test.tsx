@@ -5,22 +5,24 @@ import { AllReviewedPrompt } from '../AllReviewedPrompt'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
 import { ApiError } from '@/lib/api'
-import type { AnalysisResult, ChildJobAnalysis, ReviewState } from '@/types'
+import type { AnalysisResult, ChildJobAnalysis, ReviewState, WaiverConfig } from '@/types'
 
 /* ------------------------------------------------------------------ */
 /*  Mocks                                                              */
 /* ------------------------------------------------------------------ */
 
+const mockGet = vi.fn()
 const mockPost = vi.fn()
 
 // Keep the real module (ApiError, extractApiDetail) so rejection-reason
-// extraction is exercised exactly as in production; only api.post is mocked.
+// extraction is exercised exactly as in production; only api.get / api.post are mocked.
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return {
     ...actual,
     api: {
       ...actual.api,
+      get: (...args: unknown[]) => mockGet(...args),
       post: (...args: unknown[]) => mockPost(...args),
     },
   }
@@ -130,6 +132,7 @@ function Injector({
   reportportalAvailable,
   datadogAvailable,
   additionalReviews,
+  waiver,
 }: {
   jobId?: string
   result: AnalysisResult
@@ -137,12 +140,13 @@ function Injector({
   reportportalAvailable: boolean
   datadogAvailable?: boolean
   additionalReviews?: Record<string, ReviewState>
+  waiver?: WaiverConfig | null
 }) {
   const dispatch = useReportDispatch()
   useEffect(() => {
     dispatch({
       type: 'SET_RESULT',
-      payload: { result, createdAt: '', completedAt: '', analysisStartedAt: '' },
+      payload: { result, waiver: waiver ?? null, createdAt: '', completedAt: '', analysisStartedAt: '' },
     })
     dispatch({ type: 'SET_REPORTPORTAL_AVAILABLE', payload: reportportalAvailable })
     dispatch({ type: 'SET_DATADOG_AVAILABLE', payload: datadogAvailable ?? false })
@@ -227,6 +231,13 @@ const DynamicInjector = forwardRef<DynamicInjectorHandle, {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockGet.mockResolvedValue({
+    job_id: 'job-1',
+    subject_type: 'product-build',
+    subject_identifier: 'my-package-1.0.0-1',
+    product_version: 'product-1.0',
+    testcases: [],
+  })
   mockPost.mockResolvedValue({})
   mockAuth.isOperator = true
 })
@@ -1180,6 +1191,12 @@ describe('AllReviewedPrompt session reset', () => {
           result={makeResult()}
           reviews={{}}
           reportportalAvailable={true}
+          waiver={{
+            subject_type: 'product-build',
+            subject_identifier: 'my-package-1.0.0-1',
+            product_version: 'product-1.0',
+            testcases: ['suite.tc'],
+          }}
           additionalReviews={{
             'test-a': makeReview(true),
             'test-b': makeReview(true),
@@ -1214,8 +1231,18 @@ describe('AllReviewedPrompt session reset', () => {
 
 describe('AllReviewedPrompt greenwave section', () => {
   const GREENWAVE_ONLY = [{ name: 'greenwave', display_name: 'Greenwave', enabled: true }]
+  const SAMPLE_WAIVER: WaiverConfig = {
+    subject_type: 'product-build',
+    subject_identifier: 'my-package-1.0.0-1',
+    product_version: 'product-1.0',
+    testcases: ['suite.tc'],
+  }
 
-  function renderWithExporters(exporters: { name: string; display_name: string; enabled: boolean }[]) {
+  function renderWithExporters(
+    exporters: { name: string; display_name: string; enabled: boolean }[],
+    waiver: WaiverConfig | null = SAMPLE_WAIVER,
+    reportportalAvailable = false,
+  ) {
     function Seed() {
       const dispatch = useReportDispatch()
       useEffect(() => {
@@ -1230,7 +1257,8 @@ describe('AllReviewedPrompt greenwave section', () => {
           jobId="job-1"
           result={makeResult()}
           reviews={{}}
-          reportportalAvailable={false}
+          reportportalAvailable={reportportalAvailable}
+          waiver={waiver}
           additionalReviews={{
             'test-a': makeReview(true),
             'test-b': makeReview(true),
@@ -1240,7 +1268,7 @@ describe('AllReviewedPrompt greenwave section', () => {
     )
   }
 
-  it('offers the greenwave form without an approval checkbox, shows review copy, and allows pushing directly with empty comment', async () => {
+  it('offers the greenwave form when greenwaveEnabled, hasRootFailures, and hasWaiver are all true', async () => {
     mockPost.mockResolvedValueOnce({
       success: true,
       message: 'Waiver submitted',
@@ -1251,38 +1279,38 @@ describe('AllReviewedPrompt greenwave section', () => {
     await waitFor(() => {
       expect(screen.getByText('Push the reviewed failures to Greenwave')).toBeDefined()
       expect(screen.getByText('Review the WaiverDB details below before pushing.')).toBeDefined()
-      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled()
     })
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
-    // No event exporter to answer — the Close action is the only exit.
     expect(screen.queryByRole('button', { name: 'Yes' })).toBeNull()
 
-    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
-    expect(
-      screen.getByText(
-        'Optional — see the WaiverDB comment preview below; any text you enter is appended to it.',
-      ),
-    ).toBeDefined()
+    const adminComment = screen.getByTestId('greenwave-admin-comment')
+    expect(adminComment.textContent).toBe(
+      'Reviewed by: user.\nWaived by: testuser.\nGenerated by RootCoz (AI).',
+    )
+    expect(screen.getByLabelText(/additional comment/i)).toHaveValue('')
 
-    // Generic defaults pre-fill subject_identifier (test-job-1) and testcase (test-job);
-    // push is disabled until product_version is filled, then enables directly with empty comment.
     const pushBtn = screen.getByRole('button', { name: /push to greenwave/i })
-    expect(pushBtn).toHaveProperty('disabled', true)
-    expect(screen.getByText('Fill in product version to push.')).toBeDefined()
-
-    fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: 'rhel-9' } })
     expect(pushBtn).toHaveProperty('disabled', false)
     fireEvent.click(pushBtn)
 
     await waitFor(() => {
       expect(mockPost).toHaveBeenCalledWith(
-        '/results/job-1/push/greenwave?subject_identifier=test-job-1&waiver_comment=&product_version=rhel-9&testcase=test-job',
+        '/results/job-1/push/greenwave?testcase=suite.tc',
       )
     })
   })
 
-  it('says so instead of offering a push when the root has no failures', async () => {
+  it('does not offer the greenwave section when no waiver metadata is attached', async () => {
+    renderWithExporters(GREENWAVE_ONLY, null, true)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Yes' })).toBeDefined()
+    })
+    expect(screen.queryByText('Push the reviewed failures to Greenwave')).toBeNull()
+    expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
+  })
+
+  it('does not offer a push when the root has no failures', async () => {
     function Seed() {
       const dispatch = useReportDispatch()
       useEffect(() => {
@@ -1299,14 +1327,61 @@ describe('AllReviewedPrompt greenwave section', () => {
           result={childOnly}
           reviews={{}}
           reportportalAvailable={false}
+          waiver={SAMPLE_WAIVER}
           additionalReviews={{}}
         />
       </ReportProvider>,
     )
-    // Nothing to offer: no approval checkbox, no push form.
     expect(screen.queryByRole('checkbox')).toBeNull()
     expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
     expect(screen.queryByText('Review the WaiverDB details below before pushing.')).toBeNull()
+  })
+
+  it('shows the root-no-failures hint and Close footer when dialog opens on a child-only pipeline with Greenwave waiver', async () => {
+    function Seed() {
+      const dispatch = useReportDispatch()
+      useEffect(() => {
+        dispatch({ type: 'SET_EXPORTERS', payload: GREENWAVE_ONLY })
+      }, []) // eslint-disable-line react-hooks/exhaustive-deps
+      return null
+    }
+    const childOnly = makeResult({
+      failures: [],
+      child_job_analyses: [makeChildJob()],
+    })
+    render(
+      <ReportProvider>
+        <Seed />
+        <Injector
+          jobId="job-1"
+          result={childOnly}
+          reviews={{}}
+          reportportalAvailable={true}
+          waiver={SAMPLE_WAIVER}
+          additionalReviews={{
+            'child-job#42::child-test': makeReview(true),
+          }}
+        />
+      </ReportProvider>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "The root result has no failures of its own. Push child job waivers from each child's own row.",
+        ),
+      ).toBeInTheDocument()
+    })
+    expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
+    const footerCloseBtn = screen
+      .getAllByRole('button', { name: 'Close' })
+      .find((btn) => !btn.querySelector('.sr-only'))
+    expect(footerCloseBtn).toBeDefined()
+
+    fireEvent.click(footerCloseBtn!)
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
   })
 })
 
@@ -1320,6 +1395,12 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     { name: 'reportportal', display_name: 'Report Portal', enabled: true },
     { name: 'greenwave', display_name: 'Greenwave', enabled: true },
   ]
+  const SAMPLE_WAIVER: WaiverConfig = {
+    subject_type: 'product-build',
+    subject_identifier: 'my-package-1.0.0-1',
+    product_version: 'product-1.0',
+    testcases: ['suite.test'],
+  }
 
   function Seed() {
     const dispatch = useReportDispatch()
@@ -1338,6 +1419,7 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
           result={makeResult()}
           reviews={{}}
           reportportalAvailable={true}
+          waiver={SAMPLE_WAIVER}
           additionalReviews={{
             'test-a': makeReview(true),
             'test-b': makeReview(true),
@@ -1347,18 +1429,8 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     )
   }
 
-  /** Fill the required WaiverDB fields (plus optional comment) and push. */
   function pushToGreenwave() {
-    fireEvent.change(screen.getByLabelText(/subject identifier/i), {
-      target: { value: 'my-nvr-1.0' },
-    })
-    fireEvent.change(screen.getByLabelText(/testcase/i), {
-      target: { value: 'cnv-qe.test' },
-    })
-    fireEvent.change(screen.getByLabelText(/product version/i), {
-      target: { value: 'v4.23.0' },
-    })
-    fireEvent.change(screen.getByLabelText(/waiver comment/i), {
+    fireEvent.change(screen.getByLabelText(/additional comment/i), {
       target: { value: 'known flake' },
     })
     fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
@@ -1374,7 +1446,7 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
 
     const { rerender } = render(prompt('job-1'))
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined(),
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled(),
     )
     pushToGreenwave()
 
@@ -1410,7 +1482,7 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
 
     render(prompt('job-1'))
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined(),
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled(),
     )
     pushToGreenwave()
 
@@ -1443,6 +1515,12 @@ describe('AllReviewedPrompt keeps the greenwave offer after an event push', () =
       { name: 'reportportal', display_name: 'Report Portal', enabled: true },
       { name: 'greenwave', display_name: 'Greenwave', enabled: true },
     ]
+    const SAMPLE_WAIVER: WaiverConfig = {
+      subject_type: 'product-build',
+      subject_identifier: 'my-package-1.0.0-1',
+      product_version: 'product-1.0',
+      testcases: ['suite.test'],
+    }
     function Seed() {
       const dispatch = useReportDispatch()
       useEffect(() => {
@@ -1458,6 +1536,7 @@ describe('AllReviewedPrompt keeps the greenwave offer after an event push', () =
           result={makeResult()}
           reviews={{}}
           reportportalAvailable={true}
+          waiver={SAMPLE_WAIVER}
           additionalReviews={{
             'test-a': makeReview(true),
             'test-b': makeReview(true),

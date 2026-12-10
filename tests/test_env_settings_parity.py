@@ -212,37 +212,6 @@ def test_empty_sidecar_host_rejected(client, bridge):
     assert "cannot be empty" in response.json()["detail"]
 
 
-@pytest.mark.parametrize("blank", ["", "   "])
-def test_empty_greenwave_subject_type_clears_setting(client, monkeypatch, blank: str):
-    """PUT and import accept clearing greenwave_subject_type to empty string."""
-    monkeypatch.setenv("GREENWAVE_SUBJECT_TYPE", "koji_build")
-    clear_settings_cache()
-    assert get_settings().greenwave_subject_type == "koji_build"
-
-    put_resp = client.put(
-        "/api/admin/settings",
-        headers=_admin_headers(),
-        json={"settings": {"greenwave_subject_type": blank}},
-    )
-    assert put_resp.status_code == 200
-    assert get_settings().greenwave_subject_type == ""
-
-    reset_resp = client.delete(
-        "/api/admin/settings/greenwave_subject_type",
-        headers=_admin_headers(),
-    )
-    assert reset_resp.status_code == 200
-    assert get_settings().greenwave_subject_type == "koji_build"
-
-    import_resp = client.post(
-        "/api/admin/settings/import",
-        headers=_admin_headers(),
-        json={"version": 1, "settings": {"greenwave_subject_type": blank}},
-    )
-    assert import_resp.status_code == 200
-    assert get_settings().greenwave_subject_type == ""
-
-
 def test_reset_sidecar_setting_clears_bridge_assignment(client, bridge):
     saved = client.put(
         "/api/admin/settings",
@@ -1035,6 +1004,7 @@ def test_inactive_http_urls_do_not_disable_or_block_greenwave(client, monkeypatc
             headers=_admin_headers(),
             json={
                 "settings": {
+                    "enable_greenwave": "true",
                     "greenwave_auth_mode": "bearer",
                     "greenwave_api_token": "fake-placeholder-token-1",  # notsecret  # pragma: allowlist secret
                 }
@@ -2105,13 +2075,6 @@ _EXPECTED_CATEGORIES: dict[str, set[str]] = {
         "greenwave_basic_user",
         "greenwave_basic_password",
         "greenwave_sso_audience",
-        "greenwave_policy_url",
-        "greenwave_product",
-        "greenwave_subject_type",
-        "greenwave_tag_pattern",
-        "greenwave_default_subject_identifier",
-        "greenwave_default_testcase",
-        "greenwave_default_product_version",
         "greenwave_default_waiver_comment",
         "greenwave_verify_ssl",
         "enable_greenwave",
@@ -2257,13 +2220,6 @@ _GREENWAVE_ALWAYS_VISIBLE = {
     "enable_greenwave",
     "greenwave_auth_mode",
     "greenwave_url",
-    "greenwave_policy_url",
-    "greenwave_product",
-    "greenwave_subject_type",
-    "greenwave_tag_pattern",
-    "greenwave_default_subject_identifier",
-    "greenwave_default_testcase",
-    "greenwave_default_product_version",
     "greenwave_default_waiver_comment",
     "greenwave_verify_ssl",
     # A private CA is deployment trust config for EVERY mode, not just mtls
@@ -2274,7 +2230,7 @@ _GREENWAVE_ALWAYS_VISIBLE = {
 
 
 def test_settings_categories_match_the_agreed_tabs():
-    """Every one of the 165 settings sits in its agreed tab (#585, #622)."""
+    """Every one of the 158 settings sits in its agreed tab (#585, #622)."""
     actual = {
         cat: set(fields)
         for cat, fields in settings_registry.SETTINGS_CATEGORIES.items()
@@ -2292,7 +2248,7 @@ def test_settings_categories_match_the_agreed_tabs():
     placed = [key for fields in _EXPECTED_CATEGORIES.values() for key in fields]
     assert len(placed) == len(set(placed)), "a setting sits in two tabs"
     assert set(placed) == set(Settings.model_fields)
-    assert len(placed) == 165
+    assert len(placed) == 158
 
 
 def test_graft_build_settings_are_server_only_repos_settings(client, monkeypatch):
@@ -2389,10 +2345,10 @@ def test_greenwave_visible_when_shape():
         if spec.section == "greenwave"
     }
     assert greenwave_fields - _GREENWAVE_ALWAYS_VISIBLE == set(_GREENWAVE_VISIBLE_WHEN)
-    # 13 mode-gated rows + 13 always-visible ones, and the CA bundle is one of
+    # 13 mode-gated rows + 6 always-visible ones, and the CA bundle is one of
     # the latter (Qodo #46).
     assert len(_GREENWAVE_VISIBLE_WHEN) == 13
-    assert len(_GREENWAVE_ALWAYS_VISIBLE) == 13
+    assert len(_GREENWAVE_ALWAYS_VISIBLE) == 6
     assert "greenwave_ca_bundle" not in settings_registry.SETTING_VISIBLE_WHEN
     # The shared rows never hide: no visible_when to render (or to lose).
     assert not _GREENWAVE_ALWAYS_VISIBLE & set(settings_registry.SETTING_VISIBLE_WHEN)
@@ -2408,7 +2364,7 @@ def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
     """
     expected_sections = [
         ("datadog", "Datadog", 10),
-        ("greenwave", "Greenwave", 26),
+        ("greenwave", "Greenwave", 19),
         ("reportportal", "Report Portal", 9),
     ]
     category_order = list(settings_registry.CATEGORY_ORDER)
@@ -2424,7 +2380,7 @@ def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
         for spec in settings_registry.SETTINGS_SPECS
         if spec.category == "Results exporters"
     ]
-    assert len(exporter_specs) == 45
+    assert len(exporter_specs) == 38
     # Declaration order is render order: alphabetical by section label.
     ordered: list[tuple[str, str]] = []
     for spec in exporter_specs:
@@ -2532,8 +2488,8 @@ def test_every_required_greenwave_mode_setting_is_reachable_in_the_ui():
                 )
 
 
-def test_setting_choices_and_greenwave_policy_url_setting(client):
-    """The pickers' source of truth is pinned and greenwave_policy_url replaces waivable_classifications."""
+def test_setting_choices_and_minimal_greenwave_settings(client):
+    """The pickers' source of truth is pinned and deleted Greenwave settings are absent."""
     assert set(settings_registry.SETTING_CHOICES) == {
         "default_user_role",
         "jira_auth_mode",
@@ -2545,22 +2501,31 @@ def test_setting_choices_and_greenwave_policy_url_setting(client):
         "allowed_users",
     }
     assert "greenwave_waivable_classifications" not in settings_registry.SETTING_CHOICES
-    by_key = {
-        item["key"]: item
-        for item in client.get("/api/admin/settings", headers=_admin_headers()).json()
-    }
-    assert "greenwave_waivable_classifications" not in by_key
-    entry = by_key["greenwave_policy_url"]
-    assert entry["section"] == "greenwave"
-    assert entry["sensitive"] is False
-    assert entry["restart_required"] is False
-    assert entry.get("visible_when") is None
+    items = client.get("/api/admin/settings", headers=_admin_headers()).json()
+    by_key = {item["key"]: item for item in items}
+    for removed in (
+        "greenwave_waivable_classifications",
+        "greenwave_policy_url",
+        "greenwave_product",
+        "greenwave_subject_type",
+        "greenwave_tag_pattern",
+        "greenwave_default_subject_identifier",
+        "greenwave_default_testcase",
+        "greenwave_default_product_version",
+    ):
+        assert removed not in by_key
 
-    product_entry = by_key["greenwave_product"]
-    assert product_entry["section"] == "greenwave"
-    assert product_entry["sensitive"] is False
-    assert product_entry["restart_required"] is False
-    assert product_entry.get("visible_when") is None
+    greenwave_order = [
+        item["key"] for item in items if item.get("section") == "greenwave"
+    ]
+    assert greenwave_order[0] == "enable_greenwave"
+    assert greenwave_order[-1] == "greenwave_default_waiver_comment"
+
+    comment_entry = by_key["greenwave_default_waiver_comment"]
+    assert comment_entry["section"] == "greenwave"
+    assert comment_entry["sensitive"] is False
+    assert comment_entry["restart_required"] is False
+    assert comment_entry.get("visible_when") is None
 
 
 def test_switching_jira_auth_mode_keeps_the_other_modes_secret(client):

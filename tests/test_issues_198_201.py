@@ -118,7 +118,8 @@ class TestResultFieldsHelper:
         assert "result.passed_count" in RESULT_FIELD_PATHS
         assert "result.skipped_count" in RESULT_FIELD_PATHS
         assert "result.failed_count" in RESULT_FIELD_PATHS
-        assert "greenwave_tag_vars" in RESULT_FIELD_PATHS
+        assert "waiver" in RESULT_FIELD_PATHS
+        assert "greenwave_tag_vars" not in RESULT_FIELD_PATHS
         data = {
             "result": {
                 "passed_count": 10,

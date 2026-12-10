@@ -2003,22 +2003,22 @@ class TestRootCozClientExporters:
             "skipped": 0,
             "waived": 1,
             "errors": [],
-            "message": "Pushed 1 result(s) to ResultsDB",
+            "message": "Submitted waiver to Greenwave",
         }
 
         def handler(request):
             assert request.method == "POST"
             assert "/results/job-123/push/greenwave" in str(request.url)
-            assert request.url.params.get("subject_identifier") == "pkg-1.0-1.el10"
             assert request.url.params.get("waiver_comment") == "known flake"
+            assert request.url.params.get("testcase") == "suite.tc-1"
             return httpx.Response(200, json=response_data)
 
         client = _make_client(handler)
         result = client.push_to_exporter(
             "job-123",
             "greenwave",
-            subject_identifier="pkg-1.0-1.el10",
             waiver_comment="known flake",
+            testcase="suite.tc-1",
         )
         assert result["pushed"] == 1
         assert result["waived"] == 1
@@ -2030,9 +2030,7 @@ class TestRootCozClientExporters:
             assert request.method == "POST"
             assert "/results/job-123/push/greenwave" in str(request.url)
             assert "child_job_name" not in request.url.params
-            assert "subject_identifier" not in str(request.url)
             assert "waiver_comment" not in str(request.url)
-            assert "product_version" not in str(request.url)
             assert "testcase" not in str(request.url)
             return httpx.Response(200, json=response_data)
 
@@ -2056,47 +2054,40 @@ class TestRootCozClientExporters:
         assert result["pushed"] == 0
 
     def test_push_to_exporter_greenwave_override_params(self):
-        override_pv = "hco-bundle-registry-container-v4.23.0"
         override_tc = (
-            "cnv-qe.product-build.fresh-install.tier-2."
-            "test-pytest-cnv-423-network-gating"
+            "ci-team.product-build.fresh-install.tier-2.test-pytest-net-gating"
         )
         response_data = {"pushed": 1, "waived": 1, "errors": []}
 
         def handler(request):
             assert request.method == "POST"
             assert "/results/job-123/push/greenwave" in str(request.url)
-            assert request.url.params.get("product_version") == override_pv
             assert request.url.params.get("testcase") == override_tc
+            assert request.url.params.get("waiver_comment") == "override comment"
             return httpx.Response(200, json=response_data)
 
         client = _make_client(handler)
         result = client.push_to_exporter(
             "job-123",
             "greenwave",
-            subject_identifier="hco-bundle-registry-container-v4.23.0.rhel9-146",
-            product_version=override_pv,
             testcase=override_tc,
+            waiver_comment="override comment",
         )
         assert result["pushed"] == 1
 
     @pytest.mark.parametrize(
-        ("subject_identifier", "product_version", "testcase", "waiver_comment"),
-        [("", "", "", ""), ("   ", "   ", "   ", "   ")],
+        ("testcase", "waiver_comment"),
+        [("", ""), ("   ", "   ")],
     )
     def test_push_to_exporter_preserves_explicit_blank_override_params(
         self,
-        subject_identifier: str,
-        product_version: str,
         testcase: str,
         waiver_comment: str,
     ):
-        """Explicit blank strings are sent as '' (422 for required ids; suppresses template for comment)."""
+        """Explicit blank strings are sent as '' (422 for testcase; default template for comment)."""
         response_data = {"pushed": 1, "errors": []}
 
         def handler(request):
-            assert request.url.params.get("subject_identifier") == ""
-            assert request.url.params.get("product_version") == ""
             assert request.url.params.get("testcase") == ""
             assert request.url.params.get("waiver_comment") == ""
             return httpx.Response(200, json=response_data)
@@ -2105,33 +2096,28 @@ class TestRootCozClientExporters:
         result = client.push_to_exporter(
             "job-123",
             "greenwave",
-            subject_identifier=subject_identifier,
-            product_version=product_version,
             testcase=testcase,
             waiver_comment=waiver_comment,
         )
         assert result["pushed"] == 1
 
     def test_push_to_exporter_trims_override_params(self):
-        override_pv = "hco-bundle-registry-container-v4.23.0"
         override_tc = (
-            "cnv-qe.product-build.fresh-install.tier-2."
-            "test-pytest-cnv-423-network-gating"
+            "ci-team.product-build.fresh-install.tier-2.test-pytest-net-gating"
         )
         response_data = {"pushed": 1, "errors": []}
 
         def handler(request):
-            assert request.url.params.get("product_version") == override_pv
             assert request.url.params.get("testcase") == override_tc
+            assert request.url.params.get("waiver_comment") == "trimmed comment"
             return httpx.Response(200, json=response_data)
 
         client = _make_client(handler)
         result = client.push_to_exporter(
             "job-123",
             "greenwave",
-            subject_identifier="pkg-1.0-1.el10",
-            product_version=f"  {override_pv}\t ",
             testcase=f"\n {override_tc}  ",
+            waiver_comment="  trimmed comment\t ",
         )
         assert result["pushed"] == 1
 
@@ -4918,107 +4904,74 @@ class TestRootCozClientTagFacets:
         assert calls[1][1] == "/api/admin/settings/tag_facets"
 
 
-class TestRootCozClientGreenwavePolicies:
-    def test_get_greenwave_policies_with_and_without_params(self):
-        requests: list[tuple[str, str, dict[str, str]]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            requests.append(
-                (request.method, request.url.path, dict(request.url.params))
-            )
-            return httpx.Response(
-                200,
-                json={
-                    "policy_url": "https://greenwave.example.com/api/v1.0",
-                    "matched_policies": 2,
-                    "total_policies": 3,
-                    "subject_types": ["product-build"],
-                    "product_version_patterns": [
-                        "hco-bundle-registry-container-v5.0.*"
-                    ],
-                    "testcases": ["cnv-qe.tier-2.network-gating"],
-                    "suggested_defaults": {
-                        "greenwave_subject_type": "product-build",
-                        "greenwave_default_subject_identifier": (
-                            "hco-bundle-registry-container-{tag}"
-                        ),
-                        "greenwave_default_product_version": (
-                            "hco-bundle-registry-container-{ver}"
-                        ),
-                        "greenwave_default_testcase": "",
-                    },
-                },
-            )
-
-        client = _make_client(handler)
-        default_data = client.get_greenwave_policies()
-        explicit_none_data = client.get_greenwave_policies(query=None)
-        empty_query_data = client.get_greenwave_policies(query="")
-        filtered_data = client.get_greenwave_policies(
-            query="hco-bundle", policy_url="https://gw.example.com"
-        )
-        assert default_data["matched_policies"] == 2
-        assert explicit_none_data["matched_policies"] == 2
-        assert empty_query_data["matched_policies"] == 2
-        assert filtered_data["matched_policies"] == 2
-        assert requests == [
-            ("GET", "/api/admin/greenwave/policies", {}),
-            ("GET", "/api/admin/greenwave/policies", {}),
-            ("GET", "/api/admin/greenwave/policies", {"query": ""}),
-            (
-                "GET",
-                "/api/admin/greenwave/policies",
-                {"query": "hco-bundle", "policy_url": "https://gw.example.com"},
-            ),
-        ]
-
-    def test_get_greenwave_suggestions_with_scope_overrides_and_encoding(self):
-        requests: list[tuple[str, str, dict[str, str]]] = []
+class TestRootCozClientGreenwaveStatus:
+    def test_get_greenwave_status_with_encoding(self):
+        requests: list[tuple[str, str]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             raw_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
-            requests.append((request.method, raw_path, dict(request.url.params)))
+            requests.append((request.method, raw_path))
             return httpx.Response(
                 200,
                 json={
-                    "configured": True,
-                    "subject_type": "product-build",
-                    "subject_identifier": "hco-bundle-registry-container-v5.0.1.rhel9-32",
-                    "product_version": "hco-bundle-registry-container-v5.0.1",
-                    "recommended_testcase": "cnv-qe.tier-2.network-gating",
-                    "decision_checked": True,
-                    "candidates": [
+                    "job_id": "job-123",
+                    "subject_type": "koji_build",
+                    "subject_identifier": "pkg-2.0-1.el9",
+                    "product_version": "rhel-9",
+                    "testcases": [
                         {
-                            "testcase": "cnv-qe.tier-2.network-gating",
-                            "status": "failed",
-                            "score": 3,
-                            "decision_context": "cvp_release",
-                        }
+                            "testcase": "suite.tc-1",
+                            "waived": True,
+                            "waiver_id": 42,
+                            "username": "alice",
+                            "timestamp": "2026-04-10T12:00:00",
+                            "comment": "Known flake",
+                        },
+                        {
+                            "testcase": "suite.tc-2",
+                            "waived": False,
+                            "waiver_id": None,
+                            "username": None,
+                            "timestamp": None,
+                            "comment": None,
+                        },
                     ],
                 },
             )
 
         client = _make_client(handler)
-        minimal = client.get_greenwave_suggestions("job/with space")
-        scoped = client.get_greenwave_suggestions(
-            "job-123",
-            child_job_name="child-net",
-            child_build_number=42,
-            subject_identifier="subj-1",
-            product_version="pv-1",
-        )
-        assert minimal["recommended_testcase"] == "cnv-qe.tier-2.network-gating"
-        assert scoped["decision_checked"] is True
+        encoded = client.get_greenwave_status("job/with space")
+        normal = client.get_greenwave_status("job-123")
+        assert encoded["subject_type"] == "koji_build"
+        assert normal["testcases"][0]["waived"] is True
+        assert normal["testcases"][1]["waived"] is False
         assert requests == [
-            ("GET", "/api/results/job%2Fwith%20space/greenwave-suggestions", {}),
-            (
-                "GET",
-                "/api/results/job-123/greenwave-suggestions",
-                {
-                    "child_job_name": "child-net",
-                    "child_build_number": "42",
-                    "subject_identifier": "subj-1",
-                    "product_version": "pv-1",
-                },
-            ),
+            ("GET", "/api/results/job%2Fwith%20space/greenwave-status"),
+            ("GET", "/api/results/job-123/greenwave-status"),
         ]
+
+    def test_analyze_and_submit_include_waiver_when_provided(self):
+        sent: list[tuple[str, dict[str, object]]] = []
+        waiver = {
+            "subject_type": "koji_build",
+            "subject_identifier": "pkg-2.0-1.el9",
+            "product_version": "rhel-9",
+            "testcases": ["suite.tc-1", "suite.tc-2"],
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append((request.url.path, json.loads(request.content.decode())))
+            return httpx.Response(202, json={"job_id": "job-1", "status": "queued"})
+
+        client = _make_client(handler)
+        client.analyze("my-job", 10, waiver=waiver)
+        client.submit("my-job", 11, waiver=waiver)
+        client.analyze_file("<testsuite/>", waiver=waiver)
+        client.submit_file("<testsuite/>", waiver=waiver)
+        client.analyze("my-job", 12)
+
+        assert sent[0][0] == "/analyze" and sent[0][1]["waiver"] == waiver
+        assert sent[1][0] == "/submit" and sent[1][1]["waiver"] == waiver
+        assert sent[2][0] == "/analyze" and sent[2][1]["waiver"] == waiver
+        assert sent[3][0] == "/submit" and sent[3][1]["waiver"] == waiver
+        assert sent[4][0] == "/analyze" and "waiver" not in sent[4][1]

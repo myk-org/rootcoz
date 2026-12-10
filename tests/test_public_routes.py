@@ -89,6 +89,7 @@ def test_the_device_approval_surfaces_stay_authenticated() -> None:
         "/api/auth/sso/device/approve/lookup",
         "/api/user/identities",
         "/api/user/token-usage",
+        "/api/results/job-1/greenwave-status",
     ):
         assert not _public(path), f"{path} must require a session"
 

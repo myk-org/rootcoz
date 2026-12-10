@@ -276,6 +276,8 @@ export interface AnalysisResult {
   tracker_search?: { jira: TrackerSearch; github: TrackerSearch }
   /** Per-job user and system tags (e.g. 're-analyze', submitter, custom tags). */
   tags?: string[]
+  /** Optional WaiverDB waiver metadata attached to this job. */
+  waiver?: WaiverConfig | null
 }
 
 // -- Dashboard ------------------------------------------------------
@@ -570,8 +572,8 @@ export interface ResultResponse {
   metadata?: JobMetadata | null
   /** Child job metadata keyed by child job_name. */
   child_metadata?: Record<string, JobMetadata>
-  /** Extracted tag variables for Greenwave default templates (e.g. tag, release). */
-  greenwave_tag_vars?: Record<string, string>
+  /** Optional WaiverDB waiver metadata attached to this job. */
+  waiver?: WaiverConfig | null
   capabilities?: {
     github_issues_enabled: boolean
     jira_issues_enabled: boolean
@@ -586,13 +588,7 @@ export interface ResultResponse {
     /** Available exporter plugins (`GET /api/exporters` entries, job-scoped). */
     exporters?: ExporterInfo[]
     feedback_enabled?: boolean
-    greenwave_defaults?: {
-      subject_identifier: string
-      testcase: string
-      product_version: string
-      waiver_comment: string
-    }
-    greenwave_policy_configured?: boolean
+    greenwave_default_waiver_comment?: string
     public_base_url?: string
   }
 }
@@ -630,54 +626,30 @@ export interface ExporterPushResult {
   }
 }
 
-// -- Greenwave policies & suggestions -------------------------------
+// -- WaiverDB metadata ----------------------------------------------
 
-/** Response of `GET /api/admin/greenwave/policies`. */
-export interface GreenwavePoliciesResponse {
-  policy_url: string
-  query: string
-  matched_policies: number
-  total_policies: number
-  subject_types: string[]
-  product_version_patterns: string[]
+export interface WaiverConfig {
+  subject_type: string
+  subject_identifier: string
+  product_version: string
   testcases: string[]
-  suggested_defaults: {
-    greenwave_subject_type: string
-    greenwave_default_subject_identifier: string
-    greenwave_default_product_version: string
-    greenwave_default_testcase: string
-  }
 }
 
-export interface GreenwaveSuggestionCandidate {
+export interface GreenwaveTestcaseStatus {
   testcase: string
-  status: 'failed' | 'missing' | 'waived' | 'passed' | 'policy'
-  score: number
-  decision_context?: string
-  policy_id?: string
-  in_policy?: boolean
-  matched_job?: boolean
+  waived: boolean
+  waiver_id: number | null
+  username: string | null
+  timestamp: string | null
+  comment: string | null
 }
 
-export type GreenwaveRecommendationReason =
-  | 'matched_job_blocking'
-  | 'failed_gate_match'
-  | 'matched_job_passed'
-  | 'matched_job_non_policy'
-  | 'ambiguous'
-  | ''
-
-/** Response of `GET /api/results/{jobId}/greenwave-suggestions`. */
-export interface GreenwaveSuggestionsResponse {
-  configured: boolean
-  subject_type?: string
-  product_version?: string
-  subject_identifier?: string
-  recommended_testcase: string
-  recommendation_reason?: GreenwaveRecommendationReason
-  decision_checked: boolean
-  candidates: GreenwaveSuggestionCandidate[]
-  error?: string
+export interface GreenwaveStatusResponse {
+  job_id: string
+  subject_type: string
+  subject_identifier: string
+  product_version: string
+  testcases: GreenwaveTestcaseStatus[]
 }
 
 // -- Report Portal --------------------------------------------------
@@ -884,6 +856,69 @@ export interface FeedbackCreateResponse {
   issue_number: number
   title: string
   attachments?: IssueAttachmentSummary | null
+}
+
+/** Dynamic option source keys accepted by GET /api/admin/settings rows. */
+export type ServerSettingOptionSource = 'exporters' | 'providers' | 'users'
+
+/** Admin setting row returned by GET /api/admin/settings. */
+export interface ServerSetting {
+  key: string
+  /** Human name for the row title (E2E-F27) — the machine key is secondary. */
+  label: string
+  env_var: string
+  value: string
+  default: string
+  description: string
+  type: 'string' | 'boolean' | 'integer'
+  min?: number
+  max?: number
+  category: string
+  sensitive: boolean
+  /** Whether a value is stored at all (#379 E2E-F31). Older servers omit it. */
+  is_set?: boolean
+  restart_required: boolean
+  source: 'default' | 'env' | 'db'
+  updated_by: string
+  updated_at: string
+  has_env_var?: boolean
+  env_var_value?: string
+  // Enumerated-setting contract (#379): a fixed set of choices, or the name
+  // of the set only another endpoint knows.
+  options?: string[] | null
+  options_source?: ServerSettingOptionSource | null
+  multiple?: boolean
+  allow_custom?: boolean
+  /** True when the string setting edits as a multiline textarea (backend SettingSpec(multiline=True)). */
+  multiline?: boolean
+  jira_verified_method?: string
+  server_only?: boolean
+  derived?: boolean
+  persistable?: boolean
+  /** Canonical tab order index from the backend settings registry (#663). */
+  category_order?: number
+  /** Logical setting group from the backend registry (e.g. 'transcripts'). */
+  group?: string
+  /** Optional inline hint text from the backend registry. */
+  hint?: string
+  /** Value -> warning text map for non-obvious values (e.g. '0' waits forever). */
+  value_traps?: Record<string, string>
+  /**
+   * Render only while the controlling setting holds one of these values
+   * (#585, e.g. the Jira fields by `jira_auth_mode`). Older servers omit it,
+   * so a missing field means "always visible".
+   */
+  visible_when?: { key: string; in: string[] }
+  /**
+   * Which SSO provider owns this row, when one does. Sent by the server from the
+   * provider registry (`settings_fields`), so a provider this UI has never heard
+   * of still reaches its own section — the frontend must not enumerate providers.
+   */
+  section?: string
+  /** Display name for that section (the provider's own label). */
+  section_label?: string
+  /** True when this section should render as a collapsible block (provider rows). */
+  section_collapsible?: boolean
 }
 
 /** Non-sensitive server settings returned by GET /api/default-server-settings. */

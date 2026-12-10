@@ -377,15 +377,6 @@ class TestDefaultServerSettingsUserinfoStripping:
 
         update_db_settings_cache(
             {
-                "greenwave_default_subject_identifier": (
-                    "ht\u200btps://u1:p1@subj.example/1"  # pragma: allowlist secret
-                ),
-                "greenwave_default_testcase": (
-                    "https:\u200b//u2:p2@tc.example/1"  # pragma: allowlist secret
-                ),
-                "greenwave_default_product_version": (
-                    "ht\x00tps://u3:p3@pv.example/1"  # pragma: allowlist secret
-                ),
                 "greenwave_default_waiver_comment": (
                     "See ht\x00tps://u4:p4@tracker.example/1"  # pragma: allowlist secret
                 ),
@@ -396,12 +387,9 @@ class TestDefaultServerSettingsUserinfoStripping:
         resp = client.get("/api/default-server-settings", cookies=cookies)
         assert resp.status_code == 200
         data = resp.json()
-        assert data["greenwave_default_subject_identifier"] == "https://subj.example/1"
-        assert data["greenwave_default_testcase"] == "https://tc.example/1"
-        assert data["greenwave_default_product_version"] == "https://pv.example/1"
         assert (
             data["greenwave_default_waiver_comment"] == "See https://tracker.example/1"
         )
         raw_body = resp.text
-        for secret in ("u1", "p1", "u2", "p2", "u3", "p3", "u4", "p4"):
+        for secret in ("u4", "p4"):
             assert secret not in raw_body

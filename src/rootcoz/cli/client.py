@@ -1159,6 +1159,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
     ) -> None:
         """Attach optional display/metadata fields to an analyze/submit payload."""
         if name:
@@ -1173,6 +1174,8 @@ class RootCozClient:
             body["tier"] = tier
         if version:
             body["version"] = version
+        if waiver is not None:
+            body["waiver"] = waiver
 
     def analyze(
         self,
@@ -1185,6 +1188,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         endpoint: str = "/analyze",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1204,6 +1208,9 @@ class RootCozClient:
             team: Optional owning team for ``job_metadata.team``.
             tier: Optional service tier for ``job_metadata.tier``.
             version: Optional version label for ``job_metadata.version``.
+            waiver: Optional WaiverDB gating metadata dict
+                (``subject_type``, ``subject_identifier``, ``product_version``,
+                ``testcases``).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields (type, prow_job_name, build_id, etc.).
 
@@ -1228,6 +1235,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
         )
         return self._request(
             "POST",
@@ -1247,6 +1255,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue CI ingest without AI. POST /submit"""
@@ -1259,6 +1268,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
             endpoint="/submit",
             **kwargs,
         )
@@ -1274,6 +1284,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         endpoint: str = "/analyze",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1289,6 +1300,9 @@ class RootCozClient:
             team: Optional owning team for ``job_metadata.team``.
             tier: Optional service tier for ``job_metadata.tier``.
             version: Optional version label for ``job_metadata.version``.
+            waiver: Optional WaiverDB gating metadata dict
+                (``subject_type``, ``subject_identifier``, ``product_version``,
+                ``testcases``).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields for the UnifiedAnalyzeRequest body.
 
@@ -1308,6 +1322,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
         )
         return self._request(
             "POST",
@@ -1327,6 +1342,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue JUnit XML ingest without AI. POST /submit with type=file"""
@@ -1339,6 +1355,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
             endpoint="/submit",
             **kwargs,
         )
@@ -1531,53 +1548,15 @@ class RootCozClient:
             params["child_build_number"] = str(child_build_number)
         return self._request("GET", f"/api/results/{job_id}/tests", params=params)
 
-    def get_greenwave_suggestions(
-        self,
-        job_id: str,
-        child_job_name: str | None = None,
-        child_build_number: int | None = None,
-        subject_identifier: str | None = None,
-        product_version: str | None = None,
-    ) -> dict[str, Any]:
-        """Get Greenwave testcase suggestions for a job.
+    def get_greenwave_status(self, job_id: str) -> dict[str, Any]:
+        """Get WaiverDB waiver status for a job's configured testcases.
 
-        GET /api/results/{job_id}/greenwave-suggestions
+        GET /api/results/{job_id}/greenwave-status
         """
-        params: dict[str, Any] = {}
-        if child_job_name is not None:
-            params["child_job_name"] = child_job_name
-        if child_build_number is not None:
-            params["child_build_number"] = str(child_build_number)
-        if subject_identifier is not None:
-            params["subject_identifier"] = subject_identifier
-        if product_version is not None:
-            params["product_version"] = product_version
+        encoded_job_id = quote(job_id, safe="")
         return self._request(
             "GET",
-            f"/api/results/{quote(job_id, safe='')}/greenwave-suggestions",
-            params=params or None,
-        )
-
-    def get_greenwave_policies(
-        self,
-        *,
-        query: str | None = None,
-        policy_url: str | None = None,
-    ) -> dict[str, Any]:
-        """Inspect Greenwave gating policies and suggested defaults (admin).
-
-        GET /api/admin/greenwave/policies
-        """
-        params: dict[str, Any] = {}
-        if query is not None:
-            params["query"] = query
-        if policy_url is not None:
-            params["policy_url"] = policy_url
-        return self._request(
-            "GET",
-            "/api/admin/greenwave/policies",
-            params=params or None,
-            preserve_empty_params=True,
+            f"/api/results/{encoded_job_id}/greenwave-status",
         )
 
     def get_full_result(
@@ -2086,9 +2065,7 @@ class RootCozClient:
         *,
         child_job_name: str | None = None,
         child_build_number: int | None = None,
-        subject_identifier: str | None = None,
         waiver_comment: str | None = None,
-        product_version: str | None = None,
         testcase: str | Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Push results to an exporter plugin. POST /results/{job_id}/push/{plugin_name}
@@ -2098,47 +2075,22 @@ class RootCozClient:
             plugin_name: Exporter plugin name (e.g. 'reportportal', 'greenwave').
             child_job_name: Optional child job name for scoped push.
             child_build_number: Optional child build number for scoped push.
-            subject_identifier: Artifact/build identifier (e.g. build NVR);
-                for Greenwave WaiverDB pushes, when omitted (``None``), resolves
-                from ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` when configured
-                (failing closed with HTTP 422 on unresolved placeholders), and
-                only when that template is unset falls back to a matched
-                ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``,
-                or ``<job_name>`` (HTTP 422 if empty). Explicit blank (``""``)
-                returns HTTP 422.
-            waiver_comment: Optional extra note appended on a new line below
-                the 3-line base RootCoz WaiverDB comment (preserves intentional
-                ``\\n`` line breaks); when omitted (``None``), uses
-                ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` if configured and resolved
-                (otherwise sends only the base comment), while explicit blank
-                (``""``) suppresses the template and sends only the base
-                comment. Neither returns HTTP 422.
-            product_version: Product version (e.g. product-1.0) for WaiverDB
-                waivers; for Greenwave pushes, when omitted (``None``), resolves
-                from ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` when configured
-                (failing closed with HTTP 422 on unresolved placeholders), and
-                only when that template is unset falls back to
-                ``job_metadata.version`` (HTTP 422 if unavailable). Explicit
-                blank (``""``) returns HTTP 422.
-            testcase: Existing failed gating testcase name to waive in
-                WaiverDB; for Greenwave pushes, when omitted (``None``),
-                resolves from ``GREENWAVE_DEFAULT_TESTCASE`` when configured
-                (failing closed with HTTP 422 on unresolved placeholders), and
-                only when that template is unset falls back to the scoped
-                ``job_name`` (HTTP 422 if empty). Explicit blank (``""``)
-                returns HTTP 422.
+            waiver_comment: Optional additional WaiverDB comment. When
+                non-empty, appended on a new line after the admin-generated
+                waiver comment rendered from ``GREENWAVE_DEFAULT_WAIVER_COMMENT``;
+                when omitted (``None``) or blank (``""``), sends only the
+                admin-generated waiver comment.
+            testcase: Optional subset of gating testcase name(s) from the job's
+                waiver metadata to waive in WaiverDB (repeatable). Omit to waive
+                all testcases configured on the job.
         """
         params: dict[str, str | int | list[str]] = {}
         if child_job_name is not None:
             params["child_job_name"] = child_job_name
         if child_build_number is not None:
             params["child_build_number"] = child_build_number
-        if subject_identifier is not None:
-            params["subject_identifier"] = subject_identifier.strip()
         if waiver_comment is not None:
             params["waiver_comment"] = waiver_comment.strip()
-        if product_version is not None:
-            params["product_version"] = product_version.strip()
         if testcase is not None:
             if isinstance(testcase, str):
                 params["testcase"] = testcase.strip()

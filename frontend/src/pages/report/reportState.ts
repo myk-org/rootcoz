@@ -3,13 +3,13 @@ import { reviewKey } from '@/lib/reviewKey'
 import { collectProviderIds, extractOriginalProviderIds, useProviderLabels } from '@/lib/providerCatalog'
 import type { SelectedGroup } from './failureUpdates'
 import { reconcileSelection, scopeKey } from './failureUpdates'
-import type { AnalysisResult, Capabilities, ChildJobAnalysis, ExporterInfo, FailureAnalysis, Comment, ReviewState, CommentsAndReviews, CommentEnrichment, AiModel, TrackedInEntry, PreviousAnalysis, JobMetadata } from '@/types'
+import type { AnalysisResult, Capabilities, ChildJobAnalysis, ExporterInfo, FailureAnalysis, Comment, ReviewState, CommentsAndReviews, CommentEnrichment, AiModel, TrackedInEntry, PreviousAnalysis, JobMetadata, WaiverConfig } from '@/types'
 
 export interface ReportState {
   result: AnalysisResult | null
   metadata: JobMetadata | null
   childMetadata: Record<string, JobMetadata>
-  greenwaveTagVars: Record<string, string>
+  waiver: WaiverConfig | null
   graftEstimatedTokensSaved: number
   createdAt: string
   completedAt: string
@@ -55,7 +55,7 @@ export interface ReportState {
 }
 
 export type ReportAction =
-  | { type: 'SET_RESULT'; payload: { result: AnalysisResult; metadata?: JobMetadata | null; childMetadata?: Record<string, JobMetadata>; greenwaveTagVars?: Record<string, string>; createdAt: string; completedAt: string; analysisStartedAt: string; graftEstimatedTokensSaved?: number; reanalyzedFromJobId?: string; originJobName?: string; reanalyzedToJobIds?: string[] } }
+  | { type: 'SET_RESULT'; payload: { result: AnalysisResult; metadata?: JobMetadata | null; childMetadata?: Record<string, JobMetadata>; waiver?: WaiverConfig | null; createdAt: string; completedAt: string; analysisStartedAt: string; graftEstimatedTokensSaved?: number; reanalyzedFromJobId?: string; originJobName?: string; reanalyzedToJobIds?: string[] } }
   | { type: 'SET_COMMENTS_AND_REVIEWS'; payload: CommentsAndReviews }
   | { type: 'ADD_COMMENT'; payload: Comment }
   | { type: 'REMOVE_COMMENT'; payload: number }
@@ -108,7 +108,7 @@ export const initialState: ReportState = {
   result: null,
   metadata: null,
   childMetadata: {},
-  greenwaveTagVars: {},
+  waiver: null,
   graftEstimatedTokensSaved: 0,
   createdAt: '',
   completedAt: '',
@@ -177,7 +177,7 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       // The selection survives background SSE refreshes (progress, usage, abort),
       // reconciled against the refreshed result so removed or regrouped failures
       // cannot linger in the bulk bar or feed dead test names to a mutation.
-      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, childMetadata: action.payload.childMetadata ?? {}, greenwaveTagVars: action.payload.greenwaveTagVars ?? {}, selection: reconcileSelection(action.payload.result, state.selection), graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
+      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, childMetadata: action.payload.childMetadata ?? {}, waiver: action.payload.waiver ?? action.payload.result.waiver ?? null, selection: reconcileSelection(action.payload.result, state.selection), graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
     case 'SET_COMMENTS_AND_REVIEWS':
       return { ...state, comments: action.payload.comments, reviews: action.payload.reviews }
     case 'ADD_COMMENT':

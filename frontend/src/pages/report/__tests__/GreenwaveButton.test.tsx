@@ -8,12 +8,16 @@ import { GREENWAVE_ROOT_ONLY_SCOPE_NOTE } from '../greenwavePushState'
 import { reviewKey } from '@/lib/reviewKey'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
-import type { AnalysisResult, ChildJobAnalysis, ExporterInfo, FailureAnalysis, ReviewState } from '@/types'
+import type {
+  AnalysisResult,
+  ChildJobAnalysis,
+  ExporterInfo,
+  FailureAnalysis,
+  ReviewState,
+  WaiverConfig,
+} from '@/types'
 
-/* ------------------------------------------------------------------ */
-/*  Mocks / helpers                                                    */
-/* ------------------------------------------------------------------ */
-
+const getSpy = vi.spyOn(api, 'get')
 const postSpy = vi.spyOn(api, 'post')
 
 vi.mock('@/lib/auth', () => ({
@@ -38,6 +42,24 @@ const EXPORTERS: ExporterInfo[] = [
   { name: 'greenwave', display_name: 'Greenwave', enabled: true },
 ]
 
+const DISABLED_EXPORTERS: ExporterInfo[] = [
+  { name: 'greenwave', display_name: 'Greenwave', enabled: false },
+]
+
+const SAMPLE_WAIVER: WaiverConfig = {
+  subject_type: 'product-build',
+  subject_identifier: 'my-package-1.0.0-1',
+  product_version: 'product-1.0',
+  testcases: ['suite.tc.1'],
+}
+
+const MULTI_WAIVER: WaiverConfig = {
+  subject_type: 'product-build',
+  subject_identifier: 'my-package-1.0.0-1',
+  product_version: 'product-1.0',
+  testcases: ['tc.one', 'tc.two', 'tc.three'],
+}
+
 function makeFailure(classification: string, testName: string): FailureAnalysis {
   return {
     id: `f-${testName}`,
@@ -56,8 +78,13 @@ function makeFailure(classification: string, testName: string): FailureAnalysis 
 
 const FAILURES = [makeFailure('PRODUCT BUG', 'test-a'), makeFailure('CODE ISSUE', 'test-b')]
 
-const REVIEWED: ReviewState = { reviewed: true, username: 'user', updated_at: '2025-01-01T00:00:00Z' }
+const REVIEWED: ReviewState = { reviewed: true, username: 'bob', updated_at: '2025-01-01T00:00:00Z' }
 const UNREVIEWED: ReviewState = { ...REVIEWED, reviewed: false }
+
+const ALL_REVIEWED = {
+  [reviewKey('test-a')]: REVIEWED,
+  [reviewKey('test-b')]: REVIEWED,
+}
 
 const CHILD_JOB: ChildJobAnalysis = {
   id: 'child-1',
@@ -70,10 +97,19 @@ const CHILD_JOB: ChildJobAnalysis = {
   note: null,
 }
 
-function Injector({ exporters, failures, reviews, childJobName, childBuildNumber, childJobAnalyses }: {
+function Injector({
+  exporters,
+  failures,
+  reviews,
+  waiver,
+  childJobName,
+  childBuildNumber,
+  childJobAnalyses,
+}: {
   exporters: ExporterInfo[]
   failures?: FailureAnalysis[]
   reviews?: Record<string, ReviewState>
+  waiver?: WaiverConfig | null
   childJobName?: string
   childBuildNumber?: number
   childJobAnalyses?: ChildJobAnalysis[]
@@ -81,24 +117,22 @@ function Injector({ exporters, failures, reviews, childJobName, childBuildNumber
   const dispatch = useReportDispatch()
   useEffect(() => {
     dispatch({ type: 'SET_EXPORTERS', payload: exporters })
-    if (reviews || childJobAnalyses) {
-      // The gate counts reviews over the report result, so it needs both.
-      dispatch({
-        type: 'SET_RESULT',
-        payload: {
-          result: {
-            job_id: 'job-1',
-            job_name: 'my-job',
-            build_number: 42,
-            failures: failures ?? FAILURES,
-            child_job_analyses: childJobAnalyses,
-          } as AnalysisResult,
-          createdAt: '',
-          completedAt: '',
-          analysisStartedAt: '',
-        },
-      })
-    }
+    dispatch({
+      type: 'SET_RESULT',
+      payload: {
+        result: {
+          job_id: 'job-1',
+          job_name: 'my-job',
+          build_number: 42,
+          failures: failures ?? FAILURES,
+          child_job_analyses: childJobAnalyses ?? [],
+        } as AnalysisResult,
+        waiver: waiver ?? null,
+        createdAt: '',
+        completedAt: '',
+        analysisStartedAt: '',
+      },
+    })
     if (reviews) {
       dispatch({ type: 'SET_COMMENTS_AND_REVIEWS', payload: { comments: [], reviews } })
     }
@@ -113,18 +147,24 @@ function Injector({ exporters, failures, reviews, childJobName, childBuildNumber
   )
 }
 
-function renderButton(opts: {
-  exporters?: ExporterInfo[]
-  reviews?: Record<string, ReviewState>
-  childJobName?: string
-  childBuildNumber?: number
-  childJobAnalyses?: ChildJobAnalysis[]
-} = {}) {
+function renderButton(
+  opts: {
+    exporters?: ExporterInfo[]
+    failures?: FailureAnalysis[]
+    reviews?: Record<string, ReviewState>
+    waiver?: WaiverConfig | null
+    childJobName?: string
+    childBuildNumber?: number
+    childJobAnalyses?: ChildJobAnalysis[]
+  } = {},
+) {
   return render(
     <ReportProvider>
       <Injector
         exporters={opts.exporters ?? EXPORTERS}
-        reviews={opts.reviews}
+        failures={opts.failures}
+        reviews={opts.reviews ?? ALL_REVIEWED}
+        waiver={opts.waiver === undefined ? SAMPLE_WAIVER : opts.waiver}
         childJobName={opts.childJobName}
         childBuildNumber={opts.childBuildNumber}
         childJobAnalyses={opts.childJobAnalyses}
@@ -133,175 +173,125 @@ function renderButton(opts: {
   )
 }
 
-async function openConfirmDialog() {
+async function openDialog() {
   fireEvent.click(screen.getByRole('button', { name: 'Push to Greenwave' }))
   await waitFor(() => {
-    expect(screen.getByLabelText(/waiver comment/i)).toBeDefined()
+    expect(screen.getByTestId('greenwave-admin-comment')).toBeDefined()
+    expect(screen.queryByText('Checking existing waivers...')).toBeNull()
   })
 }
 
-/** Two buttons carry the label while the dialog is open (the page-level ghost
- *  button behind the overlay and the form's submit) — the form's is last. */
 function formPushButton(): HTMLButtonElement {
-  return screen.getAllByRole('button', { name: 'Push to Greenwave' }).at(-1) as HTMLButtonElement
-}
-
-function fillForm({
-  subject = 'my-nvr-1.0',
-  testcase = 'cnv-qe.test',
-  productVersion = 'v4.23.0',
-  comment = 'known flake',
-} = {}) {
-  fireEvent.change(screen.getByLabelText(/subject identifier/i), { target: { value: subject } })
-  fireEvent.change(screen.getByLabelText(/testcase/i), { target: { value: testcase } })
-  fireEvent.change(screen.getByLabelText(/product version/i), { target: { value: productVersion } })
-  fireEvent.change(screen.getByLabelText(/waiver comment/i), { target: { value: comment } })
+  return screen.getAllByRole('button', { name: /push.*to greenwave/i }).at(-1) as HTMLButtonElement
 }
 
 beforeEach(() => {
+  getSpy.mockReset()
   postSpy.mockReset()
-  postSpy.mockResolvedValue({
-    success: true,
-    message: 'Waiver created',
-    waived: 1,
-    details: { waiver_ids: [101] },
+  getSpy.mockResolvedValue({
+    job_id: 'job-1',
+    subject_type: SAMPLE_WAIVER.subject_type,
+    subject_identifier: SAMPLE_WAIVER.subject_identifier,
+    product_version: SAMPLE_WAIVER.product_version,
+    testcases: [],
   } as never)
 })
 
 describe('GreenwaveButton', () => {
-  it('is not rendered when the greenwave exporter is not enabled', () => {
-    renderButton({
-      exporters: [{ name: 'reportportal', display_name: 'Report Portal', enabled: true }],
-    })
+  it('is hidden when Greenwave is not enabled and no waiver metadata is attached', () => {
+    renderButton({ exporters: [], waiver: null })
     expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
   })
 
-  it('is not rendered when the exporter is present but disabled', () => {
-    renderButton({
-      exporters: [{ name: 'greenwave', display_name: 'Greenwave', enabled: false }],
-    })
+  it('is hidden when Greenwave is disabled and no waiver metadata is attached', () => {
+    renderButton({ exporters: DISABLED_EXPORTERS, waiver: null })
     expect(screen.queryByRole('button', { name: /push to greenwave/i })).toBeNull()
   })
 
-  it('is rendered when the greenwave exporter is enabled', () => {
-    renderButton()
-    expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+  it('is hidden when Greenwave is disabled even if waiver metadata is attached', () => {
+    renderButton({ exporters: DISABLED_EXPORTERS, waiver: SAMPLE_WAIVER })
+    expect(screen.queryByRole('button', { name: /push to greenwave/i })).not.toBeInTheDocument()
   })
 
-  it('is disabled with a hint when there are no failures to push', () => {
-    render(
-      <ReportProvider>
-        <Injector exporters={EXPORTERS} failures={[]} />
-      </ReportProvider>,
-    )
-    expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toHaveProperty('disabled', true)
-  })
-
-  it('is enabled when every failure is reviewed', () => {
-    renderButton({ reviews: { 'test-a': REVIEWED, 'test-b': REVIEWED } })
-    expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toHaveProperty('disabled', false)
-  })
-
-  it('disables the button and names the unreviewed gate — with no escape hatch to offer', async () => {
-    renderButton({ reviews: { 'test-a': REVIEWED, 'test-b': UNREVIEWED } })
-
+  it('renders disabled with missing waiver tooltip when Greenwave is enabled but no waiver metadata is attached', async () => {
+    const user = userEvent.setup()
+    renderButton({ exporters: EXPORTERS, waiver: null })
     const button = screen.getByRole('button', { name: 'Push to Greenwave' })
     expect(button).toHaveProperty('disabled', true)
 
-    // Radix hangs the trigger on the wrapper span, as with the other exporters.
-    await userEvent.hover(button.closest('span')!)
+    await user.hover(button.parentElement!)
+    const tooltips = await screen.findAllByText('No waiver metadata attached to this job')
+    expect(tooltips.length).toBeGreaterThan(0)
+  })
+
+  it('is disabled with a hint when serverEnabled && hasWaiver but there are no failures to push', async () => {
+    const user = userEvent.setup()
+    renderButton({ exporters: EXPORTERS, waiver: SAMPLE_WAIVER, failures: [], reviews: {} })
+    const button = screen.getByRole('button', { name: 'Push to Greenwave' })
+    expect(button).toHaveProperty('disabled', true)
+
+    await user.hover(button.parentElement!)
+    const tooltips = await screen.findAllByText('No failures to push')
+    expect(tooltips.length).toBeGreaterThan(0)
+  })
+
+  it('is enabled when serverEnabled, hasWaiver, hasFailures, and every failure is reviewed', () => {
+    renderButton()
+    expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toHaveProperty('disabled', false)
+  })
+
+  it('disables the button and names the unreviewed gate when any failure is unreviewed', async () => {
+    const user = userEvent.setup()
+    renderButton({
+      reviews: { [reviewKey('test-a')]: REVIEWED, [reviewKey('test-b')]: UNREVIEWED },
+    })
+    const button = screen.getByRole('button', { name: 'Push to Greenwave' })
+    expect(button).toHaveProperty('disabled', true)
+
+    await user.hover(button.parentElement!)
     const hint = await screen.findByTestId('greenwave-push-gate-hint')
     expect(hint.textContent).toBe('1 failure(s) not yet reviewed — review them before pushing')
-    // Greenwave has no ALLOW_UNREVIEWED_PUSH setting to point admins at.
     expect(hint.textContent).not.toMatch(/admin|enable/i)
     expect(postSpy).not.toHaveBeenCalled()
   })
 
-  it('blocks submit without rendering an approval checkbox and shows an inline reason when required fields are blank', async () => {
-    renderButton()
-    await openConfirmDialog()
-    expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
-    expect(screen.getByLabelText('Waiver comment (optional)')).toHaveValue('')
-    expect(
-      screen.getByText(
-        'Optional — see the WaiverDB comment preview below; any text you enter is appended to it.',
-      ),
-    ).toBeDefined()
-
-    expect(formPushButton()).toHaveProperty('disabled', true)
-    expect(
-      screen.getByText('Fill in subject identifier, testcase, and product version to push.'),
-    ).toBeDefined()
-    expect(postSpy).not.toHaveBeenCalled()
-  })
-
-  it('enables push directly once required fields are filled even when optional waiver comment is empty and sends waiver_comment=', async () => {
-    renderButton()
-    await openConfirmDialog()
-    expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.queryByText('I approve the waiver details above.')).toBeNull()
-    fillForm({
-      subject: 'my-package-1.0',
-      testcase: 'cnv.tc.1',
-      productVersion: 'rhel-9',
-      comment: '',
-    })
-    expect(formPushButton()).toHaveProperty('disabled', false)
-    fireEvent.click(formPushButton())
-
-    await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledWith(
-        '/results/job-1/push/greenwave?subject_identifier=my-package-1.0&waiver_comment=&product_version=rhel-9&testcase=cnv.tc.1',
-      )
-    })
-  })
-
-  it('posts all 4 WaiverDB parameters when filled', async () => {
-    renderButton()
-    await openConfirmDialog()
-    fillForm({
-      subject: 'my-package-1.0',
-      testcase: 'cnv.tc.1',
-      productVersion: 'rhel-9',
-      comment: 'known flake',
-    })
-    fireEvent.click(formPushButton())
-
-    await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledWith(
-        '/results/job-1/push/greenwave?subject_identifier=my-package-1.0&waiver_comment=known+flake&product_version=rhel-9&testcase=cnv.tc.1',
-      )
-    })
-  })
-
-  it('renders waived count and waiver IDs on a successful push, replaces Push/Cancel with Done, and closes on Done', async () => {
+  it('pushes selected testcase with read-only admin comment preview directly from the dialog', async () => {
     postSpy.mockResolvedValueOnce({
       success: true,
-      message: 'Waiver created',
+      message: 'Waiver submitted',
       waived: 1,
       details: { waiver_ids: [313835] },
     } as never)
+
     renderButton()
-    await openConfirmDialog()
-    fillForm()
+    await openDialog()
+
+    const adminComment = screen.getByTestId('greenwave-admin-comment')
+    expect(adminComment.textContent).toBe(
+      'Reviewed by: bob.\nWaived by: alice.\nGenerated by RootCoz (AI).',
+    )
+    expect(screen.getByLabelText(/additional comment/i)).toHaveValue('')
+    expect(formPushButton()).toHaveProperty('disabled', false)
+
     fireEvent.click(formPushButton())
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/results/job-1/push/greenwave?testcase=suite.tc.1',
+      )
+    })
 
     await waitFor(() => {
       expect(screen.getByText('Submitted waiver to Greenwave.')).toBeDefined()
     })
     expect(screen.getByText('Waived: 1')).toBeDefined()
     expect(screen.getByText('Waiver IDs: 313835')).toBeDefined()
-    expect(screen.queryByText(/Pushed:/i)).toBeNull()
-
-    const dialog = screen.getByRole('dialog')
-    expect(dialog.querySelector('input')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
-    // Only the page-level trigger remains; the dialog's Push to Greenwave button is gone.
     expect(screen.queryAllByRole('button', { name: 'Push to Greenwave' })).toHaveLength(0)
 
     const doneButton = screen.getByRole('button', { name: 'Done' })
     expect(doneButton).toHaveFocus()
+
     fireEvent.click(doneButton)
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull()
@@ -311,58 +301,45 @@ describe('GreenwaveButton', () => {
   it('supports multi-waiver push from the dialog with Push N waivers label and auto-focused Done button', async () => {
     postSpy.mockResolvedValueOnce({
       success: true,
-      message: 'Waivers created',
+      message: 'Submitted 3 waivers',
       waived: 3,
-      details: {
-        waiver_ids: [101, 102, 103],
-        testcases: ['tc.one', 'tc.two', 'tc.three'],
-        waived_testcases: ['tc.one', 'tc.two', 'tc.three'],
-      },
+      details: { waiver_ids: [101, 102, 103] },
     } as never)
-    renderButton()
-    await openConfirmDialog()
 
-    fireEvent.change(screen.getByLabelText(/subject identifier/i), {
-      target: { value: 'pkg-1.0' },
-    })
-    fireEvent.change(screen.getByLabelText(/product version/i), {
-      target: { value: 'prod-1.0' },
-    })
-    const tcInput = screen.getByLabelText(/testcase/i)
-    fireEvent.change(tcInput, { target: { value: 'tc.one' } })
-    fireEvent.keyDown(tcInput, { key: 'Enter' })
-    fireEvent.change(tcInput, { target: { value: 'tc.two' } })
-    fireEvent.keyDown(tcInput, { key: 'Enter' })
-    fireEvent.change(tcInput, { target: { value: 'tc.three' } })
+    renderButton({ waiver: MULTI_WAIVER })
+    await openDialog()
 
     const pushButton = screen.getByRole('button', { name: 'Push 3 waivers to Greenwave' })
+    expect(pushButton).toHaveProperty('disabled', false)
     fireEvent.click(pushButton)
 
-    await waitFor(() =>
+    await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(
-        '/results/job-1/push/greenwave?subject_identifier=pkg-1.0&waiver_comment=&product_version=prod-1.0&testcase=tc.one&testcase=tc.two&testcase=tc.three',
-      ),
-    )
+        '/results/job-1/push/greenwave?testcase=tc.one&testcase=tc.two&testcase=tc.three',
+      )
+    })
     await waitFor(() => {
       expect(screen.getByText('Waived: 3')).toBeDefined()
     })
     expect(screen.getByText('Waiver IDs: 101, 102, 103')).toBeDefined()
-    const doneButton = screen.getByRole('button', { name: 'Done' })
-    expect(doneButton).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'Done' })).toHaveFocus()
   })
 
   it('renders a no-op amber result when success=true and waived=0 and keeps Push and Cancel for retry', async () => {
-    postSpy.mockResolvedValue({ success: true, message: 'No waivable failures', waived: 0 } as never)
+    postSpy.mockResolvedValueOnce({
+      success: true,
+      message: 'No waivable failures',
+      waived: 0,
+    } as never)
+
     renderButton()
-    await openConfirmDialog()
-    fillForm()
+    await openDialog()
     fireEvent.click(formPushButton())
 
     await waitFor(() => {
       expect(screen.getByText('No waiver was submitted to Greenwave.')).toBeDefined()
     })
     expect(screen.getByText('No waivable failures')).toBeDefined()
-    expect(screen.queryByText(/Failed to submit waiver/)).toBeNull()
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDefined()
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeDefined()
     expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
@@ -374,10 +351,11 @@ describe('GreenwaveButton', () => {
       message: 'Partial waiver',
       waived: 1,
       errors: ['second waiver rejected'],
+      details: { waiver_ids: [101], waived_testcases: ['tc.one'], failed_testcases: ['tc.two'] },
     } as never)
-    renderButton()
-    await openConfirmDialog()
-    fillForm()
+
+    renderButton({ waiver: { ...MULTI_WAIVER, testcases: ['tc.one', 'tc.two'] } })
+    await openDialog()
     fireEvent.click(formPushButton())
 
     await waitFor(() => {
@@ -393,9 +371,9 @@ describe('GreenwaveButton', () => {
     postSpy.mockRejectedValueOnce(
       new ApiError(422, 'Unprocessable Entity', { detail: 'testcase is required' }),
     )
+
     renderButton()
-    await openConfirmDialog()
-    fillForm()
+    await openDialog()
     fireEvent.click(formPushButton())
 
     await waitFor(() => {
@@ -409,7 +387,7 @@ describe('GreenwaveButton', () => {
 
   it('renders Cancel beside Push to Greenwave in the pinned footer and closes on Cancel', async () => {
     renderButton()
-    await openConfirmDialog()
+    await openDialog()
 
     const pushBtn = formPushButton()
     const cancelBtn = screen.getByRole('button', { name: 'Cancel' })
@@ -422,42 +400,25 @@ describe('GreenwaveButton', () => {
   })
 
   it.each([
-    {
-      label: 'shows root-only scope note for root button on a mixed pipeline',
-      childJobName: undefined,
-      childBuildNumber: undefined,
-      childJobAnalyses: [CHILD_JOB],
-      expected: true,
-    },
-    {
-      label: 'omits root-only scope note for a child-scoped button on a pipeline',
-      childJobName: 'child-job',
-      childBuildNumber: 7,
-      childJobAnalyses: [CHILD_JOB],
-      expected: false,
-    },
-    {
-      label: 'omits root-only scope note when child_job_analyses is empty',
-      childJobName: undefined,
-      childBuildNumber: undefined,
-      childJobAnalyses: [],
-      expected: false,
-    },
-  ])('$label', async ({ childJobName, childBuildNumber, childJobAnalyses, expected }) => {
+    { label: 'root of a mixed pipeline', childJobName: undefined, childBuildNumber: undefined, expectNote: true },
+    { label: 'non-pipeline job', childJobName: undefined, childBuildNumber: undefined, expectNote: false },
+    { label: 'child job row', childJobName: 'child-job', childBuildNumber: 7, expectNote: false },
+  ])('root-only scope note for $label', async ({ childJobName, childBuildNumber, expectNote }) => {
+    const childJobAnalyses = expectNote || childJobName ? [CHILD_JOB] : []
+    const reviews = childJobName
+      ? { [reviewKey('child-test', 'child-job', 7)]: REVIEWED }
+      : { ...ALL_REVIEWED, [reviewKey('child-test', 'child-job', 7)]: REVIEWED }
     renderButton({
       childJobName,
       childBuildNumber,
       childJobAnalyses,
-      reviews: {
-        'test-a': REVIEWED,
-        'test-b': REVIEWED,
-        [reviewKey('child-test', 'child-job', 7)]: REVIEWED,
-      },
+      failures: childJobName ? CHILD_JOB.failures : FAILURES,
+      reviews,
     })
-    await openConfirmDialog()
+    await openDialog()
 
     const note = screen.queryByText(GREENWAVE_ROOT_ONLY_SCOPE_NOTE)
-    if (expected) {
+    if (expectNote) {
       expect(note).toBeInTheDocument()
     } else {
       expect(note).toBeNull()

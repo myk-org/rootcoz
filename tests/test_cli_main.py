@@ -5398,65 +5398,30 @@ class TestPushRpCommand:
 
 class TestPushCommand:
     def test_push_help_documents_greenwave_defaults_and_optional_comment(self):
-        """CLI help and client docstring document Greenwave fallbacks and optional comment.
-
-        The option help is read from the click command: the rendered panel is
-        wrapped and clipped to the terminal width, so asserting on it would
-        test Rich's layout instead of the wording.
-        """
+        """CLI help and client docstring document push waiver options cleanly."""
         command = get_command(app).commands["push"]
         help_by_option = {param.name: param.help or "" for param in command.params}
 
-        subject_help = " ".join(help_by_option["subject_identifier"].split())
-        assert "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER" in subject_help
-        assert "{tag}, {ver} from built-in build-tag extraction" in subject_help
-        assert "failing closed with HTTP 422" in subject_help
-        assert "only when that template is unset" in subject_help
-        assert "matched build tag (built-in or GREENWAVE_TAG_PATTERN)" in subject_help
-        assert "GREENWAVE_TAG_PATTERN" in subject_help
-        assert "<job_name>-<build_number>" in subject_help
-        assert "Greenwave pushes" in subject_help
-
-        pv_help = " ".join(help_by_option["product_version"].split())
-        assert "resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION" in pv_help
-        assert "{tag}, {ver} from built-in build-tag extraction" in pv_help
-        assert "failing closed with HTTP 422" in pv_help
-        assert "only when that template is unset" in pv_help
-        assert "job_metadata.version" in pv_help
-        assert "Greenwave pushes" in pv_help
+        assert "subject_identifier" not in help_by_option
+        assert "product_version" not in help_by_option
 
         tc_help = " ".join(help_by_option["testcase"].split())
-        assert "resolves from GREENWAVE_DEFAULT_TESTCASE" in tc_help
-        assert "{tag}, {ver} from built-in build-tag extraction" in tc_help
-        assert "failing closed with HTTP 422" in tc_help
-        assert "only when that template is unset" in tc_help
-        assert "scoped job_name" in tc_help
-        assert "Greenwave pushes" in tc_help
+        assert "repeatable" in tc_help
+        assert "waiver metadata" in tc_help
 
         comment_help = " ".join(help_by_option["waiver_comment"].split())
-        assert (
-            "Optional extra note appended on a new line below the 3-line base "
-            "RootCoz WaiverDB comment" in comment_help
-        )
-        assert "multi-line" in comment_help
-        assert "\\n preserved" in comment_help
+        assert "additional WaiverDB comment" in comment_help
+        assert "appended on a new line" in comment_help
         assert "greenwave_waiver_comment from config.toml" in comment_help
         assert "GREENWAVE_DEFAULT_WAIVER_COMMENT" in comment_help
-        assert "{tag}, {ver} from built-in build-tag extraction" in comment_help
-        assert "suppress defaults and send only the base comment" in comment_help
 
         plugin_help = help_by_option["plugin"]
         for plugin in ("reportportal", "datadog", "greenwave"):
             assert plugin in plugin_help
 
         client_doc = " ".join((RootCozClient.push_to_exporter.__doc__ or "").split())
-        assert "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER" in client_doc
-        assert "GREENWAVE_TAG_PATTERN" in client_doc
-        assert "job_metadata.version" in client_doc
-        assert (
-            "Optional extra note appended on a new line below the 3-line base "
-            "RootCoz WaiverDB comment" in client_doc
-        )
+        assert "GREENWAVE_DEFAULT_WAIVER_COMMENT" in client_doc
+        assert "repeatable" in client_doc
 
     def test_push(self, mock_client):
         mock_client.push_to_exporter.return_value = {
@@ -5472,9 +5437,7 @@ class TestPushCommand:
             "reportportal",
             child_job_name=None,
             child_build_number=None,
-            subject_identifier=None,
             waiver_comment=None,
-            product_version=None,
             testcase=None,
         )
 
@@ -5539,9 +5502,7 @@ class TestPushCommand:
             "reportportal",
             child_job_name="my-child",
             child_build_number=42,
-            subject_identifier=None,
             waiver_comment=None,
-            product_version=None,
             testcase=None,
         )
 
@@ -5568,9 +5529,7 @@ class TestPushCommand:
             "greenwave",
             child_job_name="",
             child_build_number=None,
-            subject_identifier=None,
             waiver_comment=None,
-            product_version=None,
             testcase=None,
         )
 
@@ -5580,7 +5539,7 @@ class TestPushCommand:
             "skipped": 0,
             "waived": 1,
             "errors": [],
-            "message": "Pushed 1 result(s) to ResultsDB, 1 waiver(s)",
+            "message": "Submitted waiver to Greenwave",
         }
         result = runner.invoke(
             app,
@@ -5589,66 +5548,19 @@ class TestPushCommand:
                 "job-123",
                 "--plugin",
                 "greenwave",
-                "--subject-identifier",
-                "pkg-1.0-1.el10",
                 "--waiver-comment",
                 "known flake",
             ],
         )
         assert result.exit_code == 0
-        assert "Pushed 1 result(s) to ResultsDB" in result.output
+        assert "Submitted waiver to Greenwave" in result.output
         mock_client.push_to_exporter.assert_called_once_with(
             "job-123",
             "greenwave",
             child_job_name=None,
             child_build_number=None,
-            subject_identifier="pkg-1.0-1.el10",
             waiver_comment="known flake",
-            product_version=None,
             testcase=None,
-        )
-
-    def test_push_greenwave_override_flags(self, mock_client):
-        override_pv = "hco-bundle-registry-container-v4.23.0"
-        override_tc = (
-            "cnv-qe.product-build.fresh-install.tier-2."
-            "test-pytest-cnv-423-network-gating"
-        )
-        subject_id = "hco-bundle-registry-container-v4.23.0.rhel9-146"
-        mock_client.push_to_exporter.return_value = {
-            "pushed": 1,
-            "skipped": 0,
-            "waived": 1,
-            "errors": [],
-            "message": "Pushed 1 result(s) to ResultsDB, 1 waiver(s)",
-        }
-        result = runner.invoke(
-            app,
-            [
-                "push",
-                "job-123",
-                "--plugin",
-                "greenwave",
-                "--subject-identifier",
-                subject_id,
-                "--product-version",
-                override_pv,
-                "--testcase",
-                override_tc,
-                "--waiver-comment",
-                "known flake",
-            ],
-        )
-        assert result.exit_code == 0
-        mock_client.push_to_exporter.assert_called_once_with(
-            "job-123",
-            "greenwave",
-            child_job_name=None,
-            child_build_number=None,
-            subject_identifier=subject_id,
-            waiver_comment="known flake",
-            product_version=override_pv,
-            testcase=[override_tc],
         )
 
     def test_push_greenwave_repeatable_testcase_flags(self, mock_client):
@@ -5670,6 +5582,8 @@ class TestPushCommand:
                 "suite.tc-a",
                 "--testcase",
                 "suite.tc-b",
+                "--waiver-comment",
+                "known flake",
             ],
         )
         assert result.exit_code == 0
@@ -5679,9 +5593,7 @@ class TestPushCommand:
             "greenwave",
             child_job_name=None,
             child_build_number=None,
-            subject_identifier=None,
-            waiver_comment=None,
-            product_version=None,
+            waiver_comment="known flake",
             testcase=["suite.tc-a", "suite.tc-b"],
         )
 
@@ -5689,18 +5601,15 @@ class TestPushCommand:
     def _invoke_push_with_saved_waiver_comment(
         mock_client: MagicMock,
         plugin: str = "greenwave",
-        subject_identifier: str | None = "flag-nvr-3.0",
         extra_args: list[str] | None = None,
         saved_comment: str = "cfg comment",
     ):
         mock_client.push_to_exporter.return_value = {
             "pushed": 1,
             "errors": [],
-            "message": "Pushed 1 result(s) to ResultsDB",
+            "message": "Submitted waiver to Greenwave",
         }
         args = ["--server", "mygw", "push", "job-123", "-p", plugin]
-        if subject_identifier is not None:
-            args.extend(["--subject-identifier", subject_identifier])
         if extra_args:
             args.extend(extra_args)
         with patch(
@@ -5714,8 +5623,7 @@ class TestPushCommand:
             return runner.invoke(app, args)
 
     def test_push_greenwave_config_fallback(self, mock_client):
-        """Only the waiver comment falls back to ServerConfig — the subject
-        identifier is per-build and must come from the CLI flag."""
+        """Omitted --waiver-comment falls back to greenwave_waiver_comment from ServerConfig."""
         result = self._invoke_push_with_saved_waiver_comment(mock_client)
         assert result.exit_code == 0
         mock_client.push_to_exporter.assert_called_once_with(
@@ -5723,30 +5631,7 @@ class TestPushCommand:
             "greenwave",
             child_job_name=None,
             child_build_number=None,
-            subject_identifier="flag-nvr-3.0",
             waiver_comment="cfg comment",
-            product_version=None,
-            testcase=None,
-        )
-
-    def test_push_greenwave_no_subject_config_fallback(self, mock_client):
-        """No --subject-identifier and no config fallback: nothing is sent.
-
-        A stored default NVR would silently waive the wrong build, so the
-        config file cannot supply the subject identifier.
-        """
-        result = self._invoke_push_with_saved_waiver_comment(
-            mock_client, subject_identifier=None
-        )
-        assert result.exit_code == 0
-        mock_client.push_to_exporter.assert_called_once_with(
-            "job-123",
-            "greenwave",
-            child_job_name=None,
-            child_build_number=None,
-            subject_identifier=None,
-            waiver_comment="cfg comment",
-            product_version=None,
             testcase=None,
         )
 
@@ -5761,7 +5646,7 @@ class TestPushCommand:
     def test_push_greenwave_waiver_comment_flag_overrides_profile(
         self, mock_client, raw_comment, expected
     ):
-        """Explicit --waiver-comment trims or forwards '' to suppress server/profile templates."""
+        """Explicit --waiver-comment trims or forwards '' to suppress profile defaults."""
         result = self._invoke_push_with_saved_waiver_comment(
             mock_client,
             extra_args=["--waiver-comment", raw_comment],
@@ -5772,9 +5657,7 @@ class TestPushCommand:
             "greenwave",
             child_job_name=None,
             child_build_number=None,
-            subject_identifier="flag-nvr-3.0",
             waiver_comment=expected,
-            product_version=None,
             testcase=None,
         )
 
@@ -5785,7 +5668,6 @@ class TestPushCommand:
         result = self._invoke_push_with_saved_waiver_comment(
             mock_client,
             plugin="reportportal",
-            subject_identifier=None,
         )
         assert result.exit_code == 0
         mock_client.push_to_exporter.assert_called_once_with(
@@ -5793,9 +5675,7 @@ class TestPushCommand:
             "reportportal",
             child_job_name=None,
             child_build_number=None,
-            subject_identifier=None,
             waiver_comment=None,
-            product_version=None,
             testcase=None,
         )
 
@@ -12059,218 +11939,197 @@ class TestTagFacetsCLI:
         mock_client.admin_reset_tag_facets.assert_called_once()
 
 
-class TestGreenwavePolicyCommands:
-    def test_admin_greenwave_policies_text_and_json(self, mock_client):
+class TestGreenwaveWaiverCommands:
+    def test_removed_policy_and_suggestion_commands_absent(self):
+        root_cmd = get_command(app)
+        assert "greenwave" not in root_cmd.commands["admin"].commands
+        assert "greenwave-suggestions" not in root_cmd.commands["results"].commands
+        assert "greenwave-status" in root_cmd.commands["results"].commands
+
+    def test_results_greenwave_status_text_and_json(self, mock_client):
         payload = {
-            "policy_url": "https://greenwave.example.com/api/v1.0",
-            "query": "hco-bundle",
-            "matched_policies": 2,
-            "total_policies": 5,
-            "subject_types": ["product-build"],
-            "product_version_patterns": ["hco-bundle-registry-container-v5.0.*"],
-            "testcases": ["cnv-qe.tier-2.network-gating"],
-            "suggested_defaults": {
-                "greenwave_subject_type": "product-build",
-                "greenwave_default_subject_identifier": (
-                    "hco-bundle-registry-container-{tag}"
-                ),
-                "greenwave_default_product_version": (
-                    "hco-bundle-registry-container-{ver}"
-                ),
-                "greenwave_default_testcase": "",
-            },
-        }
-        mock_client.get_greenwave_policies.return_value = payload
-
-        res = runner.invoke(
-            app,
-            [
-                "admin",
-                "greenwave",
-                "policies",
-                "--query",
-                "hco-bundle",
-                "--policy-url",
-                "https://greenwave.example.com",
+            "job_id": "job-123",
+            "subject_type": "koji_build",
+            "subject_identifier": "pkg-2.0-1.el9",
+            "product_version": "rhel-9",
+            "testcases": [
+                {
+                    "testcase": "suite.tc-1",
+                    "waived": True,
+                    "waiver_id": 42,
+                    "username": "alice",
+                    "timestamp": "2026-04-10T12:00:00",
+                    "comment": "Known flake",
+                },
+                {
+                    "testcase": "suite.tc-2",
+                    "waived": False,
+                    "waiver_id": None,
+                    "username": None,
+                    "timestamp": None,
+                    "comment": None,
+                },
             ],
-        )
+        }
+        mock_client.get_greenwave_status.return_value = payload
+
+        res = runner.invoke(app, ["results", "greenwave-status", "job-123"])
         assert res.exit_code == 0, res.output
-        mock_client.get_greenwave_policies.assert_called_once_with(
-            query="hco-bundle", policy_url="https://greenwave.example.com"
-        )
-        assert "Policy URL: https://greenwave.example.com/api/v1.0" in res.output
-        assert "Matched policies: 2 / 5" in res.output
-        assert "cnv-qe.tier-2.network-gating" in res.output
-        assert "greenwave_default_testcase: (blank)" in res.output
-
-        mock_client.get_greenwave_policies.reset_mock()
-        res_json = runner.invoke(app, ["admin", "greenwave", "policies", "--json"])
-        assert res_json.exit_code == 0, res_json.output
-        assert json.loads(res_json.output) == payload
-        mock_client.get_greenwave_policies.assert_called_once_with(
-            query=None, policy_url=None
-        )
-
-    def test_admin_greenwave_policies_query_omitted_vs_explicit_empty(
-        self, mock_client
-    ):
-        mock_client.get_greenwave_policies.return_value = {
-            "policy_url": "https://greenwave.example.com/api/v1.0",
-            "query": "",
-            "matched_policies": 3,
-            "total_policies": 3,
-            "subject_types": [],
-            "product_version_patterns": [],
-            "testcases": [],
-            "suggested_defaults": {},
-        }
-
-        res_omitted = runner.invoke(app, ["admin", "greenwave", "policies"])
-        assert res_omitted.exit_code == 0, res_omitted.output
-        mock_client.get_greenwave_policies.assert_called_once_with(
-            query=None, policy_url=None
-        )
-
-        mock_client.get_greenwave_policies.reset_mock()
-        res_empty = runner.invoke(
-            app, ["admin", "greenwave", "policies", "--query", ""]
-        )
-        assert res_empty.exit_code == 0, res_empty.output
-        mock_client.get_greenwave_policies.assert_called_once_with(
-            query="", policy_url=None
-        )
-
-    def test_admin_greenwave_policies_error(self, mock_client):
-        mock_client.get_greenwave_policies.side_effect = RootCozError(
-            "Invalid GREENWAVE_POLICY_URL"
-        )
-        res = runner.invoke(app, ["admin", "greenwave", "policies"])
-        assert res.exit_code == 1
-        assert "Invalid GREENWAVE_POLICY_URL" in res.output
-
-    def test_results_greenwave_suggestions_configured_unconfigured_and_json(
-        self, mock_client
-    ):
-        configured_payload = {
-            "configured": True,
-            "subject_type": "product-build",
-            "subject_identifier": "hco-bundle-registry-container-v5.0.1.rhel9-32",
-            "product_version": "hco-bundle-registry-container-v5.0.1",
-            "recommended_testcase": "cnv-qe.tier-2.network-gating",
-            "recommendation_reason": "matched_job_blocking",
-            "decision_checked": True,
-            "candidates": [
-                {
-                    "testcase": "cnv-qe.tier-2.network-gating",
-                    "status": "failed",
-                    "score": 3,
-                    "decision_context": "cvp_release",
-                    "policy_id": "cnv-50",
-                    "in_policy": True,
-                    "matched_job": True,
-                },
-                {
-                    "testcase": "cnv-qe.non-policy.extra",
-                    "status": "passed",
-                    "score": 1,
-                    "decision_context": "",
-                    "policy_id": "",
-                    "in_policy": False,
-                    "matched_job": True,
-                },
-                {
-                    "testcase": "cnv-qe.tier-1.waived-gate",
-                    "status": "waived",
-                    "score": 0,
-                    "decision_context": "cvp_release",
-                    "policy_id": "cnv-50",
-                    "in_policy": True,
-                    "matched_job": False,
-                },
-            ],
-        }
-        mock_client.get_greenwave_suggestions.return_value = configured_payload
-
-        res = runner.invoke(
-            app,
-            [
-                "results",
-                "greenwave-suggestions",
-                "job-123",
-                "--child-job",
-                "child-net",
-                "--child-build",
-                "42",
-                "--subject-identifier",
-                "subj-override",
-                "--product-version",
-                "pv-override",
-            ],
-        )
-        assert res.exit_code == 0, res.output
-        mock_client.get_greenwave_suggestions.assert_called_once_with(
-            "job-123",
-            child_job_name="child-net",
-            child_build_number=42,
-            subject_identifier="subj-override",
-            product_version="pv-override",
-        )
-        assert "Decision checked: yes" in res.output
-        assert "Recommended testcase: cnv-qe.tier-2.network-gating" in res.output
-        assert "Recommendation reason: matched_job_blocking" in res.output
+        mock_client.get_greenwave_status.assert_called_once_with("job-123")
+        assert "Job ID: job-123" in res.output
+        assert "Subject type: koji_build" in res.output
+        assert "Subject identifier: pkg-2.0-1.el9" in res.output
+        assert "Product version: rhel-9" in res.output
         assert (
-            "[failed] cnv-qe.tier-2.network-gating "
-            "(score=3, this job, policy=cnv-50, context=cvp_release)" in res.output
-        )
-        assert (
-            "[passed] cnv-qe.non-policy.extra (score=1, this job, not in policy)"
+            "[waived] suite.tc-1 (waiver #42, by alice, 2026-04-10T12:00:00)"
             in res.output
         )
-        assert (
-            "[waived] cnv-qe.tier-1.waived-gate "
-            "(score=0, policy=cnv-50, context=cvp_release)" in res.output
-        )
+        assert "[unwaived] suite.tc-2" in res.output
 
-        # JSON output
+        mock_client.get_greenwave_status.reset_mock()
         res_json = runner.invoke(
-            app, ["results", "greenwave-suggestions", "job-123", "--json"]
+            app, ["results", "greenwave-status", "job-123", "--json"]
         )
         assert res_json.exit_code == 0, res_json.output
-        assert json.loads(res_json.output) == configured_payload
+        assert json.loads(res_json.output) == payload
+        mock_client.get_greenwave_status.assert_called_once_with("job-123")
 
-        # Unconfigured server message
-        mock_client.get_greenwave_suggestions.return_value = {
-            "configured": False,
-            "recommended_testcase": "",
-            "candidates": [],
-            "decision_checked": False,
-        }
-        res_unconf = runner.invoke(app, ["results", "greenwave-suggestions", "job-123"])
-        assert res_unconf.exit_code == 0, res_unconf.output
-        assert "not configured" in res_unconf.output
-
-        # Fail-soft warning message when server returned an upstream error
-        mock_client.get_greenwave_suggestions.return_value = {
-            "configured": True,
-            "subject_type": "product-build",
-            "subject_identifier": "",
-            "product_version": "",
-            "recommended_testcase": "",
-            "decision_checked": False,
-            "candidates": [],
-            "error": "Greenwave policies endpoint returned HTTP 503",
-        }
-        res_warn = runner.invoke(app, ["results", "greenwave-suggestions", "job-123"])
-        assert res_warn.exit_code == 0, res_warn.output
-        assert (
-            "Warning: Greenwave policies endpoint returned HTTP 503" in res_warn.output
+    def test_results_greenwave_status_error(self, mock_client):
+        mock_client.get_greenwave_status.side_effect = RootCozError(
+            "This job has no waiver metadata."
         )
-        assert "No candidate testcases matched." in res_warn.output
-
-    def test_results_greenwave_suggestions_error(self, mock_client):
-        mock_client.get_greenwave_suggestions.side_effect = RootCozError(
-            "Job not found"
-        )
-        res = runner.invoke(app, ["results", "greenwave-suggestions", "missing-job"])
+        res = runner.invoke(app, ["results", "greenwave-status", "job-no-waiver"])
         assert res.exit_code == 1
-        assert "Job not found" in res.output
+        assert "This job has no waiver metadata." in res.output
+
+    @pytest.mark.parametrize("subcmd", ["analyze", "submit"])
+    def test_analyze_and_submit_with_waiver_flags(self, mock_client, subcmd):
+        target = mock_client.submit if subcmd == "submit" else mock_client.analyze
+        target.return_value = {
+            "job_id": "job-waiver-1",
+            "status": "queued",
+            "result_url": "/results/job-waiver-1",
+        }
+        res = runner.invoke(
+            app,
+            [
+                subcmd,
+                "--job-name",
+                "gating-job",
+                "--build-number",
+                "42",
+                "--waiver-subject-type",
+                " koji_build ",
+                "--waiver-subject-identifier",
+                " pkg-2.0-1.el9 ",
+                "--waiver-product-version",
+                " rhel-9 ",
+                "--waiver-testcase",
+                " suite.tc-1 ",
+                "--waiver-testcase",
+                "suite.tc-2",
+                "--waiver-testcase",
+                "suite.tc-1",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        target.assert_called_once()
+        _, kwargs = target.call_args
+        assert kwargs["waiver"] == {
+            "subject_type": "koji_build",
+            "subject_identifier": "pkg-2.0-1.el9",
+            "product_version": "rhel-9",
+            "testcases": ["suite.tc-1", "suite.tc-2"],
+        }
+
+    @pytest.mark.parametrize("subcmd", ["analyze", "submit"])
+    def test_analyze_and_submit_partial_waiver_flags_error(self, mock_client, subcmd):
+        res = runner.invoke(
+            app,
+            [
+                subcmd,
+                "--job-name",
+                "gating-job",
+                "--build-number",
+                "42",
+                "--waiver-subject-type",
+                "koji_build",
+                "--waiver-testcase",
+                "suite.tc-1",
+            ],
+        )
+        assert res.exit_code == 2
+        assert "All 4 waiver options" in res.output
+        assert "--waiver-subject-identifier" in res.output
+        assert "--waiver-product-version" in res.output
+        mock_client.analyze.assert_not_called()
+        mock_client.submit.assert_not_called()
+
+    def test_analyze_waiver_blank_and_excess_testcases_rejected(self, mock_client):
+        blank_res = runner.invoke(
+            app,
+            [
+                "analyze",
+                "--job-name",
+                "gating-job",
+                "--build-number",
+                "42",
+                "--waiver-subject-type",
+                "koji_build",
+                "--waiver-subject-identifier",
+                "pkg-1",
+                "--waiver-product-version",
+                "rhel-9",
+                "--waiver-testcase",
+                "   ",
+            ],
+        )
+        assert blank_res.exit_code == 2
+        assert "blank" in blank_res.output.lower()
+
+        many_args = [
+            "analyze",
+            "--job-name",
+            "gating-job",
+            "--build-number",
+            "42",
+            "--waiver-subject-type",
+            "koji_build",
+            "--waiver-subject-identifier",
+            "pkg-1",
+            "--waiver-product-version",
+            "rhel-9",
+        ]
+        for idx in range(51):
+            many_args.extend(["--waiver-testcase", f"suite.tc-{idx}"])
+        many_res = runner.invoke(app, many_args)
+        assert many_res.exit_code == 2
+        assert "at most 50" in many_res.output
+
+        long_res = runner.invoke(
+            app,
+            [
+                "analyze",
+                "--job-name",
+                "gating-job",
+                "--build-number",
+                "42",
+                "--waiver-subject-type",
+                "koji_build",
+                "--waiver-subject-identifier",
+                "pkg-1",
+                "--waiver-product-version",
+                "rhel-9",
+                "--waiver-testcase",
+                "t" * 513,
+            ],
+        )
+        assert long_res.exit_code == 2
+        assert "512" in long_res.output
+
+        help_res = runner.invoke(app, ["analyze", "--help"])
+        assert help_res.exit_code == 0
+        assert "my-product-4.2" in help_res.output
+        assert "cnv-4.18" not in help_res.output
+
+        mock_client.analyze.assert_not_called()

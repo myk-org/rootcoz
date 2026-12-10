@@ -20114,12 +20114,9 @@ class TestIntegrationConnectionEndpoints:
         data = response.json()
         assert data["ok"] is True
         assert "waiverdb.example.com" in data["message"]
-        assert (
-            "(subject_type not set — configure GREENWAVE_SUBJECT_TYPE or use "
-            "Import defaults from Greenwave before pushing waivers)" in data["message"]
-        )
+        assert "subject_type" not in data["message"]
         assert data["details"]["auth_mode"] == "bearer"
-        assert data["details"]["subject_type"] == ""
+        assert "subject_type" not in data["details"]
         assert seen == [
             (
                 "https://waiverdb.example.com/api/v1.0/waivers/?limit=1",
@@ -20127,31 +20124,6 @@ class TestIntegrationConnectionEndpoints:
             ),
         ]
         assert "not-a-real-token" not in json.dumps(data)
-
-    def test_greenwave_success_includes_configured_subject_type(
-        self, test_client
-    ) -> None:
-        """When greenwave_subject_type is configured, test_greenwave_connection reports it."""
-        settings = Settings(
-            greenwave_url="https://waiverdb.example.com",
-            greenwave_api_token=SecretStr("not-a-real-token"),
-            greenwave_auth_mode="bearer",
-            greenwave_subject_type="koji_build",
-        )
-
-        def handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"data": []})
-
-        with (
-            patch("rootcoz.main.get_settings", return_value=settings),
-            self._greenwave_transport_client(handler),
-        ):
-            response = test_client.post("/api/admin/settings/test/greenwave")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] is True
-        assert "(subject_type: koji_build)" in data["message"]
-        assert data["details"]["subject_type"] == "koji_build"
 
     def test_greenwave_basic_mode_authenticated_request(self, test_client) -> None:
         """A non-bearer mode: the basic strategy authenticates the probe."""
@@ -25897,16 +25869,17 @@ async def test_link_start_refuses_an_http_page_on_the_same_host(
 # ---------------------------------------------------------------------------
 
 _SSO_GREENWAVE_ENV = {
+    "ENABLE_GREENWAVE": "true",
     "SSO_REDHAT_ISSUER": "https://sso.redhat.com/auth/realms/redhat-external",
     "SSO_REDHAT_CLIENT_ID": "redhat-client",
     "SSO_REDHAT_CLIENT_SECRET": "redhat-secret",  # pragma: allowlist secret
     "GREENWAVE_URL": "https://waiverdb.example.com",
-    "GREENWAVE_SUBJECT_TYPE": "product-build",
 }
 
 
 def _greenwave_sso_settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = {
+        "enable_greenwave": True,
         "greenwave_url": "https://waiverdb.example.com",
         "greenwave_auth_mode": "sso",
         "sso_redhat_issuer": _SSO_GREENWAVE_ENV["SSO_REDHAT_ISSUER"],
@@ -25998,10 +25971,13 @@ class TestGreenwaveSsoModePush:
             ],
             report_url="https://rootcoz.example.com/results/job-1",
             pushed_by="operator",
-            subject_identifier="pkg-1.0-1.el10",
-            testcase="cnv-qe.product-build.tier-2.gating",
-            product_version="cnv-4.18",
-            waiver_comment="Known flake tracked in CNV-12345",
+            waiver={
+                "subject_type": "product-build",
+                "subject_identifier": "pkg-1.0-1.el10",
+                "product_version": "my-product-4.18",
+                "testcases": ["ci-team.product-build.tier-2.gating"],
+            },
+            waiver_comment="Known flake tracked in PROJ-12345",
             reviewed_by={"t": "alice"},
         )
 
@@ -26021,8 +25997,8 @@ class TestGreenwaveSsoModePush:
                     "errors": [],
                     "details": {
                         "waiver_ids": [101],
-                        "product_version": "cnv-4.18",
-                        "testcase": "cnv-qe.product-build.tier-2.gating",
+                        "product_version": "my-product-4.18",
+                        "testcase": "ci-team.product-build.tier-2.gating",
                         "waiver_attempted": True,
                     },
                 },
@@ -26136,12 +26112,12 @@ class TestGreenwaveSsoModePush:
             assert rows[0]["outcome"] == "success"
             details = rows[0]["details"]
             assert details["subject_identifier"] == "pkg-1.0-1.el10"
-            assert details["testcase"] == "cnv-qe.product-build.tier-2.gating"
-            assert details["product_version"] == "cnv-4.18"
+            assert details["testcase"] == "ci-team.product-build.tier-2.gating"
+            assert details["product_version"] == "my-product-4.18"
             assert details["waived"] == 1
             assert details["waiver_ids"] == [101]
             assert "waiver_comment" not in details
-            assert "CNV-12345" not in json.dumps(rows[0])
+            assert "PROJ-12345" not in json.dumps(rows[0])
 
     @pytest.mark.parametrize("caller", ["admin_key", "user_api_key"])
     def test_an_api_key_caller_is_refused_with_no_server_fallback(
@@ -26178,7 +26154,8 @@ class TestGreenwaveSsoModePush:
         With the integration disabled the push must not touch the caller's
         Red Hat SSO session at all: an expired session used to answer 401 (or
         a wrong "sign in via SSO" 400) for a deployment that simply turned
-        Greenwave off.
+        Greenwave off. The job has unreviewed failures, so this also pins
+        the ordering: disabled beats the unreviewed gate (400, not 409).
         """
         for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
             response = client.put(
@@ -26202,7 +26179,7 @@ class TestGreenwaveSsoModePush:
                 patch(
                     "rootcoz.main._unreviewed_failure_count",
                     new_callable=AsyncMock,
-                    return_value=0,
+                    return_value=2,
                 ),
                 patch(
                     "rootcoz.main._build_export_context",
@@ -26221,123 +26198,15 @@ class TestGreenwaveSsoModePush:
             assert "Greenwave integration is disabled" in response.json()["detail"]
             resolve.assert_not_awaited()
 
-    @pytest.mark.parametrize(
-        "missing_field",
-        ["subject_identifier", "testcase", "product_version"],
-    )
-    def test_missing_required_field_returns_422_before_resolving_sso(
-        self, temp_db_path: Path, missing_field: str
-    ) -> None:
-        """Explicitly blank required gating fields return 422 without resolving SSO tokens."""
-        from dataclasses import replace
-
-        params = {
-            "subject_identifier": "pkg-1.0-1.el10",
-            "testcase": "cnv-qe.product-build.tier-2.gating",
-            "product_version": "cnv-4.18",
-            "waiver_comment": "Known flake tracked in CNV-12345",
-        }
-        params[missing_field] = ""
-        ctx = replace(self._export_context(), **{missing_field: ""})
-
-        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
-            self._set_sso_mode(client)
-            session = self._operator_session(_session_token_bundle())
-            client.cookies.set("rootcoz_session", session)
-
-            with (
-                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
-                patch(
-                    "rootcoz.main._unreviewed_failure_count",
-                    new_callable=AsyncMock,
-                    return_value=0,
-                ),
-                patch(
-                    "rootcoz.main._build_export_context",
-                    new_callable=AsyncMock,
-                    return_value=ctx,
-                ),
-                patch(
-                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
-                    new_callable=AsyncMock,
-                ) as mock_resolve,
-            ):
-                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
-                response = client.post(
-                    "/results/job-1/push/greenwave",
-                    params=params,
-                )
-
-            assert response.status_code == 422, response.text
-            assert missing_field in response.json()["detail"]
-            mock_resolve.assert_not_awaited()
-
-    @pytest.mark.parametrize(
-        ("field_name", "value", "token"),
-        [
-            ("subject_identifier", "pkg-{tag}", "{tag}"),
-            ("product_version", "pkg-v{ver}", "{ver}"),
-            ("testcase", "ci.{team}.gate", "{team}"),
-        ],
-    )
-    def test_unresolved_placeholder_returns_422_before_resolving_sso(
-        self, temp_db_path: Path, field_name: str, value: str, token: str
-    ) -> None:
-        """Unresolved {placeholder} gating fields return HTTP 422 before SSO token exchange."""
-        from dataclasses import replace
-
-        params = {
-            "subject_identifier": "pkg-1.0-1.el10",
-            "testcase": "cnv-qe.product-build.tier-2.gating",
-            "product_version": "cnv-4.18",
-            "waiver_comment": "Known flake tracked in CNV-12345",
-            field_name: value,
-        }
-        ctx = replace(self._export_context(), **{field_name: value})
-
-        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
-            self._set_sso_mode(client)
-            session = self._operator_session(_session_token_bundle())
-            client.cookies.set("rootcoz_session", session)
-
-            with (
-                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
-                patch(
-                    "rootcoz.main._unreviewed_failure_count",
-                    new_callable=AsyncMock,
-                    return_value=0,
-                ),
-                patch(
-                    "rootcoz.main._build_export_context",
-                    new_callable=AsyncMock,
-                    return_value=ctx,
-                ),
-                patch(
-                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
-                    new_callable=AsyncMock,
-                ) as mock_resolve,
-                patch("rootcoz.main._create_exporter") as mock_create,
-            ):
-                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
-                response = client.post(
-                    "/results/job-1/push/greenwave",
-                    params=params,
-                )
-
-            assert response.status_code == 422, response.text
-            detail = response.json()["detail"]
-            assert field_name in detail
-            assert token in detail
-            mock_resolve.assert_not_awaited()
-            mock_create.assert_not_called()
-
-    def test_empty_subject_type_returns_422_before_resolving_sso(
+    def test_missing_waiver_metadata_returns_422_before_resolving_sso(
         self, temp_db_path: Path
     ) -> None:
-        """Empty greenwave_subject_type returns HTTP 422 before SSO token exchange."""
-        env = {**_SSO_GREENWAVE_ENV, "GREENWAVE_SUBJECT_TYPE": ""}
+        """Missing job waiver metadata returns HTTP 422 before SSO token exchange."""
+        from dataclasses import replace
 
-        for client in make_app_client(temp_db_path, env):
+        ctx = replace(self._export_context(), waiver=None)
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
             self._set_sso_mode(client)
             session = self._operator_session(_session_token_bundle())
             client.cookies.set("rootcoz_session", session)
@@ -26352,7 +26221,7 @@ class TestGreenwaveSsoModePush:
                 patch(
                     "rootcoz.main._build_export_context",
                     new_callable=AsyncMock,
-                    return_value=self._export_context(),
+                    return_value=ctx,
                 ),
                 patch(
                     "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
@@ -26364,7 +26233,53 @@ class TestGreenwaveSsoModePush:
                 response = client.post("/results/job-1/push/greenwave")
 
             assert response.status_code == 422, response.text
-            assert "GREENWAVE_SUBJECT_TYPE" in response.json()["detail"]
+            assert "This job has no waiver metadata" in response.json()["detail"]
+            mock_resolve.assert_not_awaited()
+            mock_create.assert_not_called()
+
+    def test_unknown_testcase_returns_422_before_resolving_sso(
+        self, temp_db_path: Path
+    ) -> None:
+        """Unknown push testcase not in job.waiver.testcases returns HTTP 422 before SSO."""
+        from dataclasses import replace
+
+        ctx = replace(
+            self._export_context(),
+            testcase="suite.not-allowed",
+            testcases=["suite.not-allowed"],
+        )
+
+        for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
+            self._set_sso_mode(client)
+            session = self._operator_session(_session_token_bundle())
+            client.cookies.set("rootcoz_session", session)
+
+            with (
+                patch("rootcoz.main.get_result", new_callable=AsyncMock) as mock_get,
+                patch(
+                    "rootcoz.main._unreviewed_failure_count",
+                    new_callable=AsyncMock,
+                    return_value=0,
+                ),
+                patch(
+                    "rootcoz.main._build_export_context",
+                    new_callable=AsyncMock,
+                    return_value=ctx,
+                ),
+                patch(
+                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
+                    new_callable=AsyncMock,
+                ) as mock_resolve,
+                patch("rootcoz.main._create_exporter") as mock_create,
+            ):
+                mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
+                response = client.post(
+                    "/results/job-1/push/greenwave",
+                    params={"testcase": "suite.not-allowed"},
+                )
+
+            assert response.status_code == 422, response.text
+            assert "suite.not-allowed" in response.json()["detail"]
             mock_resolve.assert_not_awaited()
             mock_create.assert_not_called()
 
@@ -26461,9 +26376,9 @@ class TestGreenwaveSsoModePush:
 
                 return ExportContext(
                     job_id="job-1",
-                    job_name="cnv-tier2",
+                    job_name="ci-tier2",
                     build_number="42",
-                    jenkins_url="https://jenkins.example.com/job/cnv-tier2/42",
+                    jenkins_url="https://jenkins.example.com/job/ci-tier2/42",
                     failures=[
                         {
                             "test_name": "test_a",
@@ -26477,9 +26392,12 @@ class TestGreenwaveSsoModePush:
                     report_url="https://rootcoz.example.com/results/job-1",
                     pushed_by="operator",
                     reviewed_by={"test_a": "operator"},
-                    subject_identifier=kwargs.get("subject_identifier")
-                    or "pkg-1.0-1.el10",
-                    product_version=kwargs.get("product_version") or "prod-1.0",
+                    waiver={
+                        "subject_type": "product-build",
+                        "subject_identifier": "pkg-1.0-1.el10",
+                        "product_version": "prod-1.0",
+                        "testcases": ["suite.tc-1", "suite.tc-2", "suite.tc-3"],
+                    },
                     waiver_comment=kwargs.get("waiver_comment"),
                     testcase=kwargs.get("testcase"),
                     testcases=kwargs.get("testcases"),
@@ -26502,8 +26420,6 @@ class TestGreenwaveSsoModePush:
                 response = client.post(
                     "/results/job-1/push/greenwave",
                     params=[
-                        ("subject_identifier", "pkg-1.0-1.el10"),
-                        ("product_version", "prod-1.0"),
                         ("testcase", "suite.tc-1"),
                         ("testcase", "suite.tc-2"),
                         ("testcase", "suite.tc-3"),
@@ -26569,9 +26485,9 @@ class TestGreenwaveSsoModePush:
 
                 return ExportContext(
                     job_id="job-1",
-                    job_name="cnv-tier2",
+                    job_name="ci-tier2",
                     build_number="42",
-                    jenkins_url="https://jenkins.example.com/job/cnv-tier2/42",
+                    jenkins_url="https://jenkins.example.com/job/ci-tier2/42",
                     failures=[
                         {
                             "test_name": "test_a",
@@ -26585,9 +26501,12 @@ class TestGreenwaveSsoModePush:
                     report_url="https://rootcoz.example.com/results/job-1",
                     pushed_by="operator",
                     reviewed_by={"test_a": "operator"},
-                    subject_identifier=kwargs.get("subject_identifier")
-                    or "pkg-1.0-1.el10",
-                    product_version=kwargs.get("product_version") or "prod-1.0",
+                    waiver={
+                        "subject_type": "product-build",
+                        "subject_identifier": "pkg-1.0-1.el10",
+                        "product_version": "prod-1.0",
+                        "testcases": ["suite.tc-1", "suite.tc-2"],
+                    },
                     waiver_comment=kwargs.get("waiver_comment"),
                     testcase=kwargs.get("testcase"),
                     testcases=kwargs.get("testcases"),
@@ -26610,8 +26529,6 @@ class TestGreenwaveSsoModePush:
                 response = client.post(
                     "/results/job-1/push/greenwave",
                     params=[
-                        ("subject_identifier", "pkg-1.0-1.el10"),
-                        ("product_version", "prod-1.0"),
                         ("testcase", "suite.tc-1"),
                         ("testcase", "suite.tc-2"),
                     ],
@@ -26635,9 +26552,9 @@ class TestGreenwaveSsoModePush:
         [
             (["suite.tc-1", ""], "testcase", ["suite.tc-1"]),
             (
-                ["suite.tc-1", "suite-{tag}"],
-                "{tag}",
-                ["suite.tc-1", "suite-{tag}"],
+                ["suite.tc-1", "suite.unknown"],
+                "suite.unknown",
+                ["suite.tc-1", "suite.unknown"],
             ),
             (
                 [f"suite.tc-{i}" for i in range(51)],
@@ -26654,7 +26571,7 @@ class TestGreenwaveSsoModePush:
         expected_snippet: str,
         expected_audited_testcases: list[str],
     ) -> None:
-        """Blank entry, placeholder, or >50 raw/duplicate testcases fail 422 before SSO with bounded audit."""
+        """Blank entry, unknown testcase, or >50 raw/duplicate testcases fail 422 before SSO with bounded audit."""
         for client in make_app_client(temp_db_path, _SSO_GREENWAVE_ENV):
             self._set_sso_mode(client)
             session = self._operator_session(_session_token_bundle())
@@ -26665,15 +26582,19 @@ class TestGreenwaveSsoModePush:
 
                 return ExportContext(
                     job_id="job-1",
-                    job_name="cnv-tier2",
+                    job_name="ci-tier2",
                     build_number="42",
-                    jenkins_url="https://jenkins.example.com/job/cnv-tier2/42",
+                    jenkins_url="https://jenkins.example.com/job/ci-tier2/42",
                     failures=[{"test_name": "test_a", "error": "boom"}],
                     report_url="https://rootcoz.example.com/results/job-1",
                     pushed_by="operator",
                     reviewed_by={"test_a": "operator"},
-                    subject_identifier=kwargs.get("subject_identifier"),
-                    product_version=kwargs.get("product_version"),
+                    waiver={
+                        "subject_type": "product-build",
+                        "subject_identifier": "pkg-1.0-1.el10",
+                        "product_version": "prod-1.0",
+                        "testcases": ["suite.tc-1"],
+                    },
                     testcase=kwargs.get("testcase"),
                     testcases=kwargs.get("testcases"),
                 )
@@ -26695,11 +26616,7 @@ class TestGreenwaveSsoModePush:
                 mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
                 response = client.post(
                     "/results/job-1/push/greenwave",
-                    params=[
-                        ("subject_identifier", "pkg-1.0-1.el10"),
-                        ("product_version", "prod-1.0"),
-                        *(("testcase", tc) for tc in testcase_params),
-                    ],
+                    params=[("testcase", tc) for tc in testcase_params],
                 )
 
             assert response.status_code == 422, response.text
@@ -26750,8 +26667,12 @@ class TestGreenwaveSsoModePush:
                     report_url="https://rootcoz.example.com/results/job-1",
                     pushed_by="operator",
                     reviewed_by={"test_a": "operator"},
-                    subject_identifier=kwargs.get("subject_identifier"),
-                    product_version=kwargs.get("product_version"),
+                    waiver={
+                        "subject_type": "product-build",
+                        "subject_identifier": "pkg-1.0-1.el10",
+                        "product_version": "prod-1.0",
+                        "testcases": ["foo"],
+                    },
                     testcase=kwargs.get("testcase"),
                     testcases=kwargs.get("testcases"),
                 )
@@ -26772,11 +26693,7 @@ class TestGreenwaveSsoModePush:
                 mock_get.return_value = {"result": {"failures": [{"test_name": "t"}]}}
                 response = client.post(
                     "/results/job-1/push/greenwave",
-                    params={
-                        "subject_identifier": "pkg-1.0-1.el10",
-                        "product_version": "prod-1.0",
-                        "testcase": "foo",
-                    },
+                    params={"testcase": "foo"},
                 )
 
             assert response.status_code == 200, response.text
@@ -27114,61 +27031,58 @@ class TestGetResultChildMetadata:
         assert names[depth - 1] == f"child-{depth - 1}"
         assert names[-1] == "sibling-child"
 
-    def test_get_result_greenwave_tag_vars_and_sparse_fields(
-        self, temp_db_path: Path
-    ) -> None:
-        """GET /results/{job_id} returns greenwave_tag_vars and skips when excluded by ?fields=."""
+    def test_get_result_waiver_and_sparse_fields(self, temp_db_path: Path) -> None:
+        """GET /results/{job_id} returns persisted waiver metadata and supports ?fields=waiver."""
+        waiver_data = {
+            "subject_type": "koji_build",
+            "subject_identifier": "pkg-1.2.3-1.el9",
+            "product_version": "rhel-9",
+            "testcases": ["suite.tc-a", "suite.tc-b"],
+        }
 
         async def _seed() -> None:
             await storage.save_result(
-                job_id="job-tag-vars",
-                jenkins_url="https://jenkins.example.com/job/cnv-pipe/1/",
+                job_id="job-with-waiver",
+                jenkins_url="https://jenkins.example.com/job/ci-pipe/1/",
                 status="completed",
                 result={
-                    "job_name": "cnv-pipe",
+                    "job_name": "ci-pipe",
                     "build_number": 1,
-                    "tags": ["maya", "v4.22.14.rhel9-1"],
                     "failures": [],
                 },
+                waiver=waiver_data,
             )
 
-        env = {
-            "GREENWAVE_TAG_PATTERN": r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$",
-        }
-        for client in make_app_client(temp_db_path, env):
+        for client in make_app_client(temp_db_path):
             admin_login(client)
             asyncio.run(_seed())
 
-            resp = client.get("/results/job-tag-vars")
+            resp = client.get("/results/job-with-waiver")
             assert resp.status_code == 200
-            assert resp.json()["greenwave_tag_vars"] == {
-                "tag": "v4.22.14.rhel9-1",
-                "release": "4.22.14",
-            }
+            body = resp.json()
+            assert body["waiver"] == waiver_data
+            assert "greenwave_tag_vars" not in body
 
             sparse_inc = client.get(
-                "/results/job-tag-vars",
-                params={"fields": "status,greenwave_tag_vars"},
+                "/results/job-with-waiver",
+                params={"fields": "status,waiver"},
             )
             assert sparse_inc.status_code == 200
             assert sparse_inc.json() == {
                 "status": "completed",
-                "greenwave_tag_vars": {
-                    "tag": "v4.22.14.rhel9-1",
-                    "release": "4.22.14",
-                },
+                "waiver": waiver_data,
             }
 
-            # Sparse request excluding greenwave_tag_vars skips extractor entirely.
-            with patch(
-                "rootcoz.main.extract_greenwave_tag_vars",
-            ) as spy_extract:
-                sparse_exc = client.get(
-                    "/results/job-tag-vars", params={"fields": "status"}
-                )
+            sparse_exc = client.get(
+                "/results/job-with-waiver", params={"fields": "status"}
+            )
             assert sparse_exc.status_code == 200
             assert sparse_exc.json() == {"status": "completed"}
-            spy_extract.assert_not_called()
+
+            bad_field = client.get(
+                "/results/job-with-waiver", params={"fields": "greenwave_tag_vars"}
+            )
+            assert bad_field.status_code == 400
 
     def test_child_metadata_falls_back_to_metadata_rules_in_get_result_and_export_context(
         self, temp_db_path: Path, tmp_path: Path
@@ -27192,7 +27106,7 @@ class TestGetResultChildMetadata:
             encoding="utf-8",
         )
         result_payload: dict[str, Any] = {
-            "job_name": "parent-cnv-pipeline",
+            "job_name": "parent-ci-pipeline",
             "build_number": 42,
             "tags": ["maya", "v4.22.14.rhel9-1"],
             "failures": [],
@@ -27217,14 +27131,14 @@ class TestGetResultChildMetadata:
 
         async def _seed() -> None:
             await storage.set_job_metadata(
-                "parent-cnv-pipeline", team="core-parent", tier="0", version="4.22"
+                "parent-ci-pipeline", team="core-parent", tier="0", version="4.22"
             )
             await storage.set_job_metadata(
                 "child-db-override", team="db-team", tier="2", version="4.23"
             )
             await storage.save_result(
                 job_id="job-rules-child",
-                jenkins_url="https://jenkins.example.com/job/parent-cnv-pipeline/42/",
+                jenkins_url="https://jenkins.example.com/job/parent-ci-pipeline/42/",
                 status="completed",
                 result=result_payload,
             )
@@ -27400,40 +27314,735 @@ class TestGetResultChildMetadata:
             assert child_ctx.job_metadata["team"] == "storage-platform"
             assert child_ctx.job_metadata["tier"] == "1"
 
-    def test_put_settings_validates_greenwave_tag_pattern(
+    def test_waiver_config_end_to_end_analyze_submit_capabilities_and_push(
         self, temp_db_path: Path
     ) -> None:
-        """PUT /api/admin/settings enforces GREENWAVE_TAG_PATTERN regex/ReDoS/group rules."""
-        for client in make_app_client(temp_db_path):
+        """End-to-end WaiverConfig persistence on /analyze & /submit, capabilities, and WaiverDB push."""
+        from rootcoz.config import DEFAULT_GREENWAVE_WAIVER_COMMENT
+
+        waiver_input = {
+            "subject_type": "  koji_build  ",
+            "subject_identifier": "  pkg-2.0-1.el9 ",
+            "product_version": "rhel-9",
+            "testcases": ["suite.tc-1", "suite.tc-2", "suite.tc-1"],
+        }
+        expected_waiver = {
+            "subject_type": "koji_build",
+            "subject_identifier": "pkg-2.0-1.el9",
+            "product_version": "rhel-9",
+            "testcases": ["suite.tc-1", "suite.tc-2"],
+        }
+        env = {
+            "AI_PROVIDER": "claude",
+            "AI_MODEL": "claude-sonnet-4-6",
+            "GREENWAVE_URL": "https://waiverdb.example.com",
+            "GREENWAVE_API_TOKEN": "gw-tok",  # pragma: allowlist secret
+        }
+
+        for client in make_app_client(temp_db_path, env):
             admin_login(client)
-            valid = client.put(
-                "/api/admin/settings",
+
+            # 1. Capabilities exposes greenwave_default_waiver_comment and omits removed fields
+            caps = client.get("/api/capabilities").json()
+            assert (
+                caps["greenwave_default_waiver_comment"]
+                == DEFAULT_GREENWAVE_WAIVER_COMMENT
+            )
+            assert "greenwave_policy_configured" not in caps
+            assert "greenwave_defaults" not in caps
+
+            # Removed policy & suggestion endpoints are gone (404)
+            assert client.get("/api/admin/greenwave/policies").status_code == 404
+            assert (
+                client.get("/api/results/any-job/greenwave-suggestions").status_code
+                == 404
+            )
+
+            # 2. Invalid / incomplete waiver payloads rejected with HTTP 422
+            raw_failures = [{"test_name": "test_a", "error": "boom"}]
+            for bad_waiver in (
+                {
+                    "subject_type": "",
+                    "subject_identifier": "s",
+                    "product_version": "p",
+                    "testcases": ["t"],
+                },
+                {
+                    "subject_type": "koji",
+                    "subject_identifier": "s",
+                    "product_version": "p",
+                    "testcases": [],
+                },
+                {
+                    "subject_type": "koji",
+                    "subject_identifier": "s",
+                    "product_version": "p",
+                    "testcases": ["ok", "  "],
+                },
+                {
+                    "subject_type": "koji",
+                    "subject_identifier": "s",
+                    "product_version": "p",
+                    "testcases": [f"t-{i}" for i in range(51)],
+                },
+                {
+                    "subject_type": "koji",
+                    "subject_identifier": "s",
+                    "product_version": "p",
+                    "testcases": ["x" * 513],
+                },
+                {
+                    "subject_type": "a" * 257,
+                    "subject_identifier": "s",
+                    "product_version": "p",
+                    "testcases": ["t"],
+                },
+                {
+                    "subject_type": "koji",
+                    "subject_identifier": "a" * 513,
+                    "product_version": "p",
+                    "testcases": ["t"],
+                },
+                {
+                    "subject_type": "koji",
+                    "subject_identifier": "s",
+                    "product_version": "a" * 257,
+                    "testcases": ["t"],
+                },
+            ):
+                bad_resp = client.post(
+                    "/analyze",
+                    json={
+                        "type": "raw",
+                        "failures": raw_failures,
+                        "waiver": bad_waiver,
+                    },
+                )
+                assert bad_resp.status_code == 422, bad_waiver
+
+            # 3. POST /analyze and POST /submit accept waiver, persist in SQLite, return on GET /results/{job_id}
+            with (
+                patch(
+                    "rootcoz.main._resolve_ai_config_allow_defer",
+                    new_callable=AsyncMock,
+                    return_value=("claude", "claude-sonnet-4-6"),
+                ),
+                patch(
+                    "rootcoz.main._spawn_background",
+                    side_effect=lambda coro: (coro.close(), MagicMock())[1],
+                ),
+            ):
+                analyze_resp = client.post(
+                    "/analyze",
+                    json={
+                        "type": "raw",
+                        "failures": raw_failures,
+                        "waiver": waiver_input,
+                    },
+                )
+                assert analyze_resp.status_code == 202, analyze_resp.text
+                analyze_job_id = analyze_resp.json()["job_id"]
+
+                submit_resp = client.post(
+                    "/submit",
+                    json={
+                        "type": "raw",
+                        "failures": raw_failures,
+                        "waiver": waiver_input,
+                    },
+                )
+                assert submit_resp.status_code == 202, submit_resp.text
+                submit_job_id = submit_resp.json()["job_id"]
+
+            assert (
+                client.get(f"/results/{analyze_job_id}").json()["waiver"]
+                == expected_waiver
+            )
+            assert (
+                client.get(f"/results/{submit_job_id}").json()["waiver"]
+                == expected_waiver
+            )
+
+            # 4. In-place analyze of submitted job preserves waiver
+            async def _finish_submit(
+                submit_job_id=submit_job_id, raw_failures=raw_failures
+            ) -> None:
+                await storage.save_result(
+                    submit_job_id,
+                    "",
+                    "completed",
+                    {
+                        "job_name": "raw-job",
+                        "analysis_state": "submitted",
+                        "request_params": {
+                            "analysis_type": "raw",
+                            "failures": raw_failures,
+                        },
+                        "failures": [],
+                    },
+                )
+
+            asyncio.run(_finish_submit())
+            with (
+                patch(
+                    "rootcoz.main._resolve_ai_config_allow_defer",
+                    new_callable=AsyncMock,
+                    return_value=("claude", "claude-sonnet-4-6"),
+                ),
+                patch(
+                    "rootcoz.main._spawn_background",
+                    side_effect=lambda coro: (coro.close(), MagicMock())[1],
+                ),
+            ):
+                inplace_resp = client.post(f"/results/{submit_job_id}/analyze")
+            assert inplace_resp.status_code == 202, inplace_resp.text
+            assert (
+                client.get(f"/results/{submit_job_id}").json()["waiver"]
+                == expected_waiver
+            )
+
+            # 4b. Background save_result omitting waiver preserves stored waiver_json,
+            # while explicit waiver=None clears it; explicit waiver: null on in-place
+            # analyze and /re-analyze clears waiver_json while omitting preserves it.
+            async def _test_storage_waiver_sentinel(
+                submit_job_id=submit_job_id, raw_failures=raw_failures
+            ) -> None:
+                await storage.save_result(
+                    submit_job_id,
+                    "",
+                    "completed",
+                    {
+                        "job_name": "raw-job",
+                        "analysis_state": "submitted",
+                        "request_params": {
+                            "analysis_type": "raw",
+                            "failures": raw_failures,
+                        },
+                        "failures": [],
+                    },
+                )
+                kept = await storage.get_result(submit_job_id)
+                assert kept is not None and kept["waiver"] == expected_waiver
+
+                await storage.save_result(
+                    submit_job_id,
+                    "",
+                    "completed",
+                    {
+                        "job_name": "raw-job",
+                        "analysis_state": "submitted",
+                        "request_params": {
+                            "analysis_type": "raw",
+                            "failures": raw_failures,
+                        },
+                        "failures": [],
+                    },
+                    waiver=None,
+                )
+                cleared = await storage.get_result(submit_job_id)
+                assert cleared is not None and cleared["waiver"] is None
+
+                # Restore waiver so we can test explicit waiver: null via API
+                await storage.save_result(
+                    submit_job_id,
+                    "",
+                    "completed",
+                    {
+                        "job_name": "raw-job",
+                        "analysis_state": "submitted",
+                        "request_params": {
+                            "analysis_type": "raw",
+                            "failures": raw_failures,
+                        },
+                        "failures": [],
+                    },
+                    waiver=expected_waiver,
+                )
+
+            asyncio.run(_test_storage_waiver_sentinel())
+            with (
+                patch(
+                    "rootcoz.main._resolve_ai_config_allow_defer",
+                    new_callable=AsyncMock,
+                    return_value=("claude", "claude-sonnet-4-6"),
+                ),
+                patch(
+                    "rootcoz.main._spawn_background",
+                    side_effect=lambda coro: (coro.close(), MagicMock())[1],
+                ),
+            ):
+                clear_resp = client.post(
+                    f"/results/{submit_job_id}/analyze",
+                    json={"waiver": None},
+                )
+                reanalyze_keep = client.post(f"/re-analyze/{analyze_job_id}", json={})
+                reanalyze_clear = client.post(
+                    f"/re-analyze/{analyze_job_id}", json={"waiver": None}
+                )
+            assert clear_resp.status_code == 202, clear_resp.text
+            assert client.get(f"/results/{submit_job_id}").json().get("waiver") is None
+            assert reanalyze_keep.status_code == 202, reanalyze_keep.text
+            assert (
+                client.get(f"/results/{reanalyze_keep.json()['job_id']}").json()[
+                    "waiver"
+                ]
+                == expected_waiver
+            )
+            assert reanalyze_clear.status_code == 202, reanalyze_clear.text
+            assert (
+                client.get(f"/results/{reanalyze_clear.json()['job_id']}")
+                .json()
+                .get("waiver")
+                is None
+            )
+
+            # 5. Seed a reviewed completed job WITH waiver and one WITHOUT waiver for live push tests
+            async def _seed_push_jobs() -> None:
+                result_payload = {
+                    "job_name": "gating-job",
+                    "build_number": 9,
+                    "failures": [
+                        {
+                            "test_name": "test_x",
+                            "error": "boom",
+                            "analysis": {
+                                "classification": "INFRASTRUCTURE",
+                                "details": "flake",
+                            },
+                        }
+                    ],
+                }
+                await storage.save_result(
+                    "job-push-waiver",
+                    "https://jenkins.example.com/job/gating-job/9/",
+                    "completed",
+                    result_payload,
+                    waiver=expected_waiver,
+                )
+                await storage.set_reviewed(
+                    "job-push-waiver", "test_x", True, username="alice"
+                )
+                await storage.save_result(
+                    "job-push-no-waiver",
+                    "https://jenkins.example.com/job/gating-job/10/",
+                    "completed",
+                    result_payload,
+                )
+                await storage.set_reviewed(
+                    "job-push-no-waiver", "test_x", True, username="alice"
+                )
+
+            asyncio.run(_seed_push_jobs())
+
+            # Configure auth_mode=bearer WITHOUT enabling enable_greenwave -> 400!
+            assert (
+                client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"greenwave_auth_mode": "bearer"}},
+                ).status_code
+                == 200
+            )
+            disabled_push = client.post("/results/job-push-waiver/push/greenwave")
+            assert disabled_push.status_code == 400
+            assert "disabled" in disabled_push.json()["detail"].lower()
+
+            # Enable enable_greenwave=true
+            assert (
+                client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"enable_greenwave": True}},
+                ).status_code
+                == 200
+            )
+
+            # Job with no waiver -> 422
+            no_waiver_push = client.post("/results/job-push-no-waiver/push/greenwave")
+            assert no_waiver_push.status_code == 422
+            assert "This job has no waiver metadata" in no_waiver_push.json()["detail"]
+
+            # Unknown testcase -> 422
+            bad_tc_push = client.post(
+                "/results/job-push-waiver/push/greenwave",
+                params={"testcase": "suite.nonexistent"},
+            )
+            assert bad_tc_push.status_code == 422
+            assert "suite.nonexistent" in bad_tc_push.json()["detail"]
+
+            # Default comment + all waiver testcases submitted when params omitted
+            seen_payloads: list[dict[str, Any]] = []
+            next_id = iter([501, 502, 503, 504, 505])
+            real_client = httpx.AsyncClient
+
+            def _handler(
+                request: httpx.Request,
+                seen_payloads=seen_payloads,
+                next_id=next_id,
+            ) -> httpx.Response:
+                body = json.loads(request.content.decode())
+                seen_payloads.append(body)
+                if body["testcase"] == "suite.tc-2" and body["comment"].endswith(
+                    "\npartial-fail"
+                ):
+                    return httpx.Response(500, text="boom", request=request)
+                return httpx.Response(201, json={"id": next(next_id)})
+
+            def _factory(
+                *, real_client=real_client, **kwargs: Any
+            ) -> httpx.AsyncClient:
+                kwargs["transport"] = httpx.MockTransport(_handler)
+                return real_client(**kwargs)
+
+            with patch(
+                "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient", _factory
+            ):
+                ok_default = client.post("/results/job-push-waiver/push/greenwave")
+                assert ok_default.status_code == 200, ok_default.text
+                assert ok_default.json()["success"] is True
+                assert ok_default.json()["waived"] == 2
+                assert [p["testcase"] for p in seen_payloads] == [
+                    "suite.tc-1",
+                    "suite.tc-2",
+                ]
+                assert (
+                    seen_payloads[0]["comment"]
+                    == "Reviewed by: alice.\nWaived by: admin.\nGenerated by RootCoz (AI)."
+                )
+                assert seen_payloads[0]["subject_type"] == "koji_build"
+                assert seen_payloads[0]["subject_identifier"] == "pkg-2.0-1.el9"
+                assert seen_payloads[0]["product_version"] == "rhel-9"
+
+                # User waiver_comment is appended on a new line after the admin comment
+                seen_payloads.clear()
+                ok_custom = client.post(
+                    "/results/job-push-waiver/push/greenwave",
+                    params={
+                        "testcase": "suite.tc-1",
+                        "waiver_comment": "Tracked in PROJ-123",
+                    },
+                )
+                assert ok_custom.status_code == 200
+                assert len(seen_payloads) == 1
+                assert seen_payloads[0]["testcase"] == "suite.tc-1"
+                assert seen_payloads[0]["comment"] == (
+                    "Reviewed by: alice.\nWaived by: admin.\n"
+                    "Generated by RootCoz (AI).\nTracked in PROJ-123"
+                )
+
+                # Custom admin template + user waiver_comment renders template and appends note
+                assert (
+                    client.put(
+                        "/api/admin/settings",
+                        json={
+                            "settings": {
+                                "greenwave_default_waiver_comment": (
+                                    "Admin reviewed by {reviewed_by}; waived by {waived_by}."
+                                )
+                            }
+                        },
+                    ).status_code
+                    == 200
+                )
+                seen_payloads.clear()
+                ok_custom_tpl = client.post(
+                    "/results/job-push-waiver/push/greenwave",
+                    params={
+                        "testcase": "suite.tc-1",
+                        "waiver_comment": "Tracked in PROJ-123",
+                    },
+                )
+                assert ok_custom_tpl.status_code == 200
+                assert len(seen_payloads) == 1
+                assert seen_payloads[0]["comment"] == (
+                    "Admin reviewed by alice; waived by admin.\nTracked in PROJ-123"
+                )
+
+                # Multi-testcase partial failure
+                seen_payloads.clear()
+                partial = client.post(
+                    "/results/job-push-waiver/push/greenwave",
+                    params={"waiver_comment": "partial-fail"},
+                )
+                assert partial.status_code == 200
+                p_body = partial.json()
+                assert p_body["success"] is False
+                assert p_body["waived"] == 1
+                assert p_body["details"]["waived_testcases"] == ["suite.tc-1"]
+                assert p_body["details"]["failed_testcases"] == ["suite.tc-2"]
+
+
+class TestGreenwaveStatusEndpoint:
+    """Tests for GET /api/results/{job_id}/greenwave-status."""
+
+    def test_greenwave_status_full_lifecycle(self, temp_db_path) -> None:
+        from rootcoz import storage
+
+        waiver = {
+            "subject_type": "koji_build",
+            "subject_identifier": "pkg-2.0-1.el9",
+            "product_version": "rhel-9",
+            "testcases": [
+                "suite.tc-waived",
+                "suite.tc-unwaived",
+                "suite.tc-un_waived",
+                "suite.tc-page2",
+            ],
+        }
+        env = {
+            "GREENWAVE_URL": "https://waiverdb.example.com",
+            "GREENWAVE_API_TOKEN": "gw-status-tok",  # pragma: allowlist secret
+            "SSO_REDHAT_ISSUER": "https://sso.redhat.example.com/auth/realms/redhat",
+            "SSO_REDHAT_CLIENT_ID": "rootcoz-sso",
+            "SSO_REDHAT_CLIENT_SECRET": "sso-secret",  # pragma: allowlist secret
+        }
+        seen_urls: list[str] = []
+        sso_auth_headers: list[str] = []
+        real_client = httpx.AsyncClient
+        leaked_pw = "gw-secret-pass"
+        bad_url = "https://" + "u:" + leaked_pw + "@waiverdb.example.com/api"
+
+        def _paginated_handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            if len(seen_urls) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": 101,
+                                "testcase": "suite.tc-waived",
+                                "subject_type": "koji_build",
+                                "subject_identifier": "pkg-2.0-1.el9",
+                                "product_version": "rhel-9",
+                                "waived": True,
+                                "username": "alice",
+                                "timestamp": "2026-04-10T10:00:00",
+                                "comment": "Approved flake",
+                            },
+                            {
+                                "id": 201,
+                                "testcase": "suite.tc-un_waived",
+                                "subject_type": "koji_build",
+                                "subject_identifier": "pkg-2.0-1.el9",
+                                "product_version": "rhel-9",
+                                "waived": True,
+                                "username": "alice",
+                                "timestamp": "2026-04-10T10:00:00",
+                                "comment": "Initial waive",
+                            },
+                            {
+                                "id": 202,
+                                "testcase": "suite.tc-un_waived",
+                                "subject_type": "koji_build",
+                                "subject_identifier": "pkg-2.0-1.el9",
+                                "product_version": "rhel-9",
+                                "waived": False,
+                                "username": "bob",
+                                "timestamp": "2026-04-10T11:00:00",
+                                "comment": "Un-waived",
+                            },
+                        ],
+                        "next": "https://waiverdb.example.com/api/v1.0/waivers/?page=2&limit=100",
+                    },
+                )
+            return httpx.Response(
+                200,
                 json={
-                    "settings": {
-                        "greenwave_tag_pattern": (
-                            r"^v(?P<release>\d+\.\d+\.\d+)(?:\.rhel\d+)?-\d+$"
-                        )
-                    }
+                    "data": [
+                        {
+                            "id": 301,
+                            "testcase": "suite.tc-page2",
+                            "subject_type": "koji_build",
+                            "subject_identifier": "pkg-2.0-1.el9",
+                            "product_version": "rhel-9",
+                            "waived": True,
+                            "username": "carol",
+                            "timestamp": "2026-04-10T12:00:00",
+                            "comment": "Page 2 waiver",
+                        }
+                    ],
+                    # Cross-origin next must be ignored
+                    "next": "https://attacker.invalid/api/v1.0/waivers/?page=3",
                 },
             )
-            assert valid.status_code == 200
-            assert "greenwave_tag_pattern" in valid.json()["updated"]
 
-            # Clearing to empty string is valid
-            cleared = client.put(
-                "/api/admin/settings",
-                json={"settings": {"greenwave_tag_pattern": ""}},
+        def _factory(**kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(_paginated_handler)
+            return real_client(**kwargs)
+
+        def _fail_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError(
+                f"connect error {bad_url}",
+                request=request,
             )
-            assert cleared.status_code == 200
 
-            for bad_pattern, expected in (
-                ("[unclosed", "not a valid regex"),
-                ("(a+)+", "nested quantifiers"),
-                ("(?P<tag>.*)", "reserved built-in"),
-            ):
-                bad = client.put(
-                    "/api/admin/settings",
-                    json={"settings": {"greenwave_tag_pattern": bad_pattern}},
+        def _fail_factory(**kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(_fail_handler)
+            return real_client(**kwargs)
+
+        def _sso_handler(request: httpx.Request) -> httpx.Response:
+            sso_auth_headers.append(request.headers.get("Authorization", ""))
+            return httpx.Response(200, json={"data": [], "next": None})
+
+        def _sso_factory(**kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(_sso_handler)
+            return real_client(**kwargs)
+
+        for client in make_app_client(temp_db_path, env):
+            # Anonymous caller is rejected
+            assert client.get("/api/results/job-w/greenwave-status").status_code == 401
+
+            admin_login(client)
+
+            async def _seed() -> None:
+                await storage.save_result(
+                    "job-w",
+                    "https://jenkins.example.com/job/gating/1/",
+                    "completed",
+                    {"job_name": "gating", "failures": []},
+                    waiver=waiver,
                 )
-                assert bad.status_code == 400
-                assert expected in bad.json()["detail"]
+                await storage.save_result(
+                    "job-no-w",
+                    "https://jenkins.example.com/job/gating/2/",
+                    "completed",
+                    {"job_name": "gating", "failures": []},
+                )
+
+            asyncio.run(_seed())
+
+            # 404 when job does not exist
+            assert (
+                client.get("/api/results/does-not-exist/greenwave-status").status_code
+                == 404
+            )
+
+            # 400 when Greenwave integration is disabled
+            assert (
+                client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"greenwave_auth_mode": "bearer"}},
+                ).status_code
+                == 200
+            )
+            disabled = client.get("/api/results/job-w/greenwave-status")
+            assert disabled.status_code == 400
+            assert "disabled" in disabled.json()["detail"].lower()
+
+            # Enable Greenwave
+            assert (
+                client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"enable_greenwave": True}},
+                ).status_code
+                == 200
+            )
+
+            # 422 when job has no waiver metadata
+            no_w = client.get("/api/results/job-no-w/greenwave-status")
+            assert no_w.status_code == 422
+            assert "This job has no waiver metadata" in no_w.json()["detail"]
+
+            # 200 with waived, unwaived, un-waived (waived:false newer), same-origin pagination,
+            # and cross-origin `next` ignored
+            seen_urls.clear()
+            with patch(
+                "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient", _factory
+            ):
+                resp = client.get("/api/results/job-w/greenwave-status")
+
+            assert resp.status_code == 200, resp.text
+            assert len(seen_urls) == 2
+            assert resp.json() == {
+                "job_id": "job-w",
+                "subject_type": "koji_build",
+                "subject_identifier": "pkg-2.0-1.el9",
+                "product_version": "rhel-9",
+                "testcases": [
+                    {
+                        "testcase": "suite.tc-waived",
+                        "waived": True,
+                        "waiver_id": 101,
+                        "username": "alice",
+                        "timestamp": "2026-04-10T10:00:00",
+                        "comment": "Approved flake",
+                    },
+                    {
+                        "testcase": "suite.tc-unwaived",
+                        "waived": False,
+                        "waiver_id": None,
+                        "username": None,
+                        "timestamp": None,
+                        "comment": None,
+                    },
+                    {
+                        "testcase": "suite.tc-un_waived",
+                        "waived": False,
+                        "waiver_id": None,
+                        "username": None,
+                        "timestamp": None,
+                        "comment": None,
+                    },
+                    {
+                        "testcase": "suite.tc-page2",
+                        "waived": True,
+                        "waiver_id": 301,
+                        "username": "carol",
+                        "timestamp": "2026-04-10T12:00:00",
+                        "comment": "Page 2 waiver",
+                    },
+                ],
+            }
+
+            # 502 on WaiverDB failure with sanitized message (never leaks credentials)
+            with patch(
+                "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient", _fail_factory
+            ):
+                err = client.get("/api/results/job-w/greenwave-status")
+
+            assert err.status_code == 502
+            assert leaked_pw not in err.text
+
+            # Viewer role (non-operator) is allowed to read greenwave-status
+            _, viewer_key = asyncio.run(storage.create_user("viewer1", role="viewer"))
+            seen_urls.clear()
+            client.cookies.clear()
+            with patch(
+                "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient", _factory
+            ):
+                viewer_resp = client.get(
+                    "/api/results/job-w/greenwave-status",
+                    headers={"Authorization": f"Bearer {viewer_key}"},
+                )
+            assert viewer_resp.status_code == 200, viewer_resp.text
+            assert viewer_resp.json()["job_id"] == "job-w"
+
+            # SSO mode delegates via resolve_redhat_sso_tokens
+            admin_login(client)
+            assert (
+                client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"greenwave_auth_mode": "sso"}},
+                ).status_code
+                == 200
+            )
+            sso_auth_headers.clear()
+            sso_tok = "user-sso-delegated-tok"
+            delegated_tokens = SimpleNamespace(
+                access_token=sso_tok,
+                token_refreshed=False,
+            )
+            with (
+                patch(
+                    "rootcoz.main.auth_sso_tokens.resolve_redhat_sso_tokens",
+                    new_callable=AsyncMock,
+                    return_value=delegated_tokens,
+                ) as mock_resolve,
+                patch(
+                    "rootcoz.exporters.greenwave_exporter.httpx.AsyncClient",
+                    _sso_factory,
+                ),
+            ):
+                sso_resp = client.get("/api/results/job-w/greenwave-status")
+            assert sso_resp.status_code == 200, sso_resp.text
+            mock_resolve.assert_awaited_once()
+            assert sso_auth_headers == [f"Bearer {sso_tok}"]

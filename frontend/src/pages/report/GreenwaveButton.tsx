@@ -3,6 +3,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Button } from '@/components/ui/button'
 import { Upload } from 'lucide-react'
 import { ExporterPushButton } from '@/components/shared/ExporterPushButton'
+import { hasValidWaiverConfig } from '@/lib/greenwaveDefaults'
 import { exporterEnabled, useReportState } from '@/pages/report/reportState'
 import { unreviewedPushTooltip } from '@/lib/pushGate'
 import { useUnreviewedPushGate } from './pushGate'
@@ -18,18 +19,29 @@ interface GreenwaveButtonProps {
 }
 
 export function GreenwaveButton({ jobId, childJobName, childBuildNumber, failures }: GreenwaveButtonProps) {
-  const { exporters, result } = useReportState()
+  const { exporters, result, waiver } = useReportState()
   const { unreviewedCount } = useUnreviewedPushGate(
     'greenwave',
     childJobName ? { childJobName, childBuildNumber } : undefined,
   )
   const [confirmOpen, setConfirmOpen] = useState(false)
 
-  if (!exporterEnabled(exporters, 'greenwave')) return null
+  const serverEnabled = exporterEnabled(exporters, 'greenwave')
+  const hasWaiver = hasValidWaiverConfig(waiver)
+
+  if (!serverEnabled) return null
 
   const hasFailures = failures.length > 0
   // Greenwave has no escape hatch, so any unreviewed failure blocks the push.
-  const gateBlocked = hasFailures && unreviewedCount > 0
+  const gateBlocked = hasWaiver && hasFailures && unreviewedCount > 0
+  const disabled = !hasWaiver || !hasFailures || gateBlocked
+  const disabledHint = !hasWaiver
+    ? 'No waiver metadata attached to this job'
+    : !hasFailures
+      ? 'No failures to push'
+      : gateBlocked
+        ? unreviewedPushTooltip(unreviewedCount, 'greenwave')
+        : undefined
   const isMixedPipelineRoot = !childJobName && (result?.child_job_analyses ?? []).length > 0
 
   return (
@@ -37,14 +49,8 @@ export function GreenwaveButton({ jobId, childJobName, childBuildNumber, failure
       <ExporterPushButton
         label="Push to Greenwave"
         pushingLabel="Pushing..."
-        disabled={!hasFailures || gateBlocked}
-        disabledHint={
-          !hasFailures
-            ? 'No failures to push'
-            : gateBlocked
-              ? unreviewedPushTooltip(unreviewedCount, 'greenwave')
-              : undefined
-        }
+        disabled={disabled}
+        disabledHint={disabledHint}
         tooltipTestId={gateBlocked ? 'greenwave-push-gate-hint' : undefined}
         onClick={() => setConfirmOpen(true)}
       />

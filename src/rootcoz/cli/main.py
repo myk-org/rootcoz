@@ -10,7 +10,7 @@ import socket
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
@@ -31,6 +31,8 @@ from rootcoz.cli.config import (
 )
 from rootcoz.cli.output import print_output
 from rootcoz.config import (
+    MAX_GREENWAVE_TESTCASES,
+    MAX_WAIVER_TESTCASE_LEN,
     RESULTS_RETENTION_DAYS_MAX,
     SQLITE_INT_MAX,
     parse_additional_repos,
@@ -95,9 +97,6 @@ admin_models_app = typer.Typer(help="Manage AI models.", no_args_is_help=True)
 admin_server_providers_app = typer.Typer(
     help="Manage server AI provider keys.", no_args_is_help=True
 )
-admin_greenwave_app = typer.Typer(
-    help="Inspect Greenwave gating policies.", no_args_is_help=True
-)
 
 metadata_app = typer.Typer(help="Manage job metadata.", no_args_is_help=True)
 failure_app = typer.Typer(
@@ -130,7 +129,6 @@ admin_app.add_typer(admin_settings_app, name="settings")
 admin_app.add_typer(admin_tag_facets_app, name="tag-facets")
 admin_app.add_typer(admin_models_app, name="models")
 admin_app.add_typer(admin_server_providers_app, name="server-providers")
-admin_app.add_typer(admin_greenwave_app, name="greenwave")
 
 # -- Global state managed via app callback ------------------------------------
 
@@ -167,6 +165,14 @@ _ANALYZE_LABEL_OPTION = typer.Option(
     "--label",
     "-l",
     help="Job metadata label to merge on analyze (repeatable). Distinct from --tag.",
+)
+_WAIVER_TESTCASE_OPTION = typer.Option(
+    [],
+    "--waiver-testcase",
+    help=(
+        "WaiverDB gating testcase name to attach to this job (repeatable; "
+        "requires all 4 --waiver-* options)."
+    ),
 )
 
 # ---------------------------------------------------------------------------
@@ -1501,75 +1507,43 @@ def results_tests(
         typer.echo(f"\n  ... {remaining} more (use --offset {offset + limit})")
 
 
-@results_app.command("greenwave-suggestions")
-def results_greenwave_suggestions(
-    job_id: str = typer.Argument(help="Job ID to get Greenwave suggestions for."),
-    child_job_name: str | None = typer.Option(
-        None, "--child-job", help="Optional child job name."
-    ),
-    child_build_number: int | None = typer.Option(
-        None, "--child-build", help="Optional child build number."
-    ),
-    subject_identifier: str | None = typer.Option(
-        None, "--subject-identifier", help="Optional subject_identifier override."
-    ),
-    product_version: str | None = typer.Option(
-        None, "--product-version", help="Optional product_version override."
-    ),
+@results_app.command("greenwave-status")
+def results_greenwave_status(
+    job_id: str = typer.Argument(help="Job ID to check WaiverDB waiver status for."),
     json_output: bool = _JSON_OPTION,
 ) -> None:
-    """Suggest matching Greenwave gating testcases for a job."""
-    _set_json(json_output)
-    try:
-        client = _get_client()
-        data = client.get_greenwave_suggestions(
-            job_id,
-            child_job_name=child_job_name,
-            child_build_number=child_build_number,
-            subject_identifier=subject_identifier,
-            product_version=product_version,
-        )
-    except RootCozError as err:
-        _handle_error(err)
-
-    if _state.get("json"):
-        print_output(data, columns=[], as_json=True)
-        return
-
-    if not data.get("configured"):
-        typer.echo("Greenwave policy discovery is not configured on the server.")
-        return
-
-    if data.get("error"):
-        typer.echo(f"Warning: {data['error']}")
-    typer.echo(f"Subject type: {data.get('subject_type', '')}")
-    typer.echo(f"Subject identifier: {data.get('subject_identifier', '') or '(none)'}")
-    typer.echo(f"Product version: {data.get('product_version', '') or '(none)'}")
-    typer.echo(f"Decision checked: {'yes' if data.get('decision_checked') else 'no'}")
-    typer.echo(
-        f"Recommended testcase: {data.get('recommended_testcase', '') or '(none)'}"
+    """Show WaiverDB waiver status for a job's configured testcases."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_greenwave_status(job_id),
+        emit_output=False,
     )
-    if reason := data.get("recommendation_reason"):
-        typer.echo(f"Recommendation reason: {reason}")
-    candidates = data.get("candidates") or []
-    if candidates:
-        typer.echo(f"Candidates ({len(candidates)}):")
-        for cand in candidates:
-            details = [f"score={cand.get('score', 0)}"]
-            if cand.get("matched_job"):
-                details.append("this job")
-            if not cand.get("in_policy", True):
-                details.append("not in policy")
-            if policy_id := cand.get("policy_id"):
-                details.append(f"policy={policy_id}")
-            if decision_context := cand.get("decision_context"):
-                details.append(f"context={decision_context}")
-            typer.echo(
-                f"  [{cand.get('status', 'policy')}] {cand.get('testcase', '')} "
-                f"({', '.join(details)})"
-            )
-    else:
-        typer.echo("No candidate testcases matched.")
+    if _state.get("json", False):
+        return
+
+    typer.echo(f"Job ID: {data.get('job_id', job_id)}")
+    typer.echo(f"Subject type: {data.get('subject_type', '')}")
+    typer.echo(f"Subject identifier: {data.get('subject_identifier', '')}")
+    typer.echo(f"Product version: {data.get('product_version', '')}")
+    testcases = data.get("testcases") or []
+    if not testcases:
+        typer.echo("No testcases.")
+        return
+    typer.echo(f"Testcases ({len(testcases)}):")
+    for entry in testcases:
+        tc = sanitize_terminal_text(str(entry.get("testcase", "")))
+        if entry.get("waived"):
+            waiver_id = entry.get("waiver_id")
+            username = sanitize_terminal_text(str(entry.get("username") or "unknown"))
+            details = [
+                f"waiver #{waiver_id}" if waiver_id is not None else "waived",
+                f"by {username}",
+            ]
+            if timestamp := entry.get("timestamp"):
+                details.append(sanitize_terminal_text(str(timestamp)))
+            typer.echo(f"  [waived] {tc} ({', '.join(details)})")
+        else:
+            typer.echo(f"  [unwaived] {tc}")
 
 
 @results_app.command("full")
@@ -1957,6 +1931,64 @@ def _emit_queued_output(data: dict[str, Any]) -> None:
         _echo_queued_job(data)
 
 
+def _build_waiver_payload(
+    *,
+    subject_type: str = "",
+    subject_identifier: str = "",
+    product_version: str = "",
+    testcases: Sequence[str] | None = None,
+) -> dict[str, Any] | None:
+    """Validate and build the optional ``waiver`` dict for analyze/submit."""
+    raw_testcases = list(testcases) if testcases is not None else []
+    if not (subject_type or subject_identifier or product_version or raw_testcases):
+        return None
+
+    st = subject_type.strip()
+    si = subject_identifier.strip()
+    pv = product_version.strip()
+
+    missing: list[str] = []
+    if not st:
+        missing.append("--waiver-subject-type")
+    if not si:
+        missing.append("--waiver-subject-identifier")
+    if not pv:
+        missing.append("--waiver-product-version")
+    if not raw_testcases:
+        missing.append("--waiver-testcase")
+    if missing:
+        raise click.UsageError(
+            "All 4 waiver options (--waiver-subject-type, "
+            "--waiver-subject-identifier, --waiver-product-version, "
+            f"--waiver-testcase) are required together; missing: {', '.join(missing)}."
+        )
+
+    if len(raw_testcases) > MAX_GREENWAVE_TESTCASES:
+        raise click.UsageError(
+            f"--waiver-testcase supports at most {MAX_GREENWAVE_TESTCASES} entries "
+            f"(got {len(raw_testcases)})."
+        )
+
+    cleaned_testcases: list[str] = []
+    for entry in raw_testcases:
+        cleaned = entry.strip()
+        if not cleaned:
+            raise click.UsageError("--waiver-testcase must not contain blank entries.")
+        if len(cleaned) > MAX_WAIVER_TESTCASE_LEN:
+            raise click.UsageError(
+                f"--waiver-testcase entries must be at most "
+                f"{MAX_WAIVER_TESTCASE_LEN} characters."
+            )
+        cleaned_testcases.append(cleaned)
+
+    return {
+        "subject_type": st,
+        "subject_identifier": si,
+        "product_version": pv,
+        "testcases": list(dict.fromkeys(cleaned_testcases)),
+    }
+
+
 @app.command()
 def analyze(
     ctx: typer.Context,
@@ -2112,6 +2144,31 @@ def analyze(
             "metadata-rules.yaml when unset)."
         ),
     ),
+    waiver_subject_type: str = typer.Option(
+        "",
+        "--waiver-subject-type",
+        help=(
+            "WaiverDB subject_type (e.g. 'koji_build', 'product-build'); "
+            "requires all 4 --waiver-* options."
+        ),
+    ),
+    waiver_subject_identifier: str = typer.Option(
+        "",
+        "--waiver-subject-identifier",
+        help=(
+            "WaiverDB subject_identifier (e.g. build NVR); "
+            "requires all 4 --waiver-* options."
+        ),
+    ),
+    waiver_product_version: str = typer.Option(
+        "",
+        "--waiver-product-version",
+        help=(
+            "WaiverDB product_version (e.g. 'rhel-9', 'my-product-4.2'); "
+            "requires all 4 --waiver-* options."
+        ),
+    ),
+    waiver_testcase: list[str] = _WAIVER_TESTCASE_OPTION,
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Submit an analysis job (Jenkins, JUnit XML file, Prow CI, or raw failures)."""
@@ -2263,6 +2320,15 @@ def analyze(
 
     if tags:
         extras["tags"] = tags
+
+    waiver_payload = _build_waiver_payload(
+        subject_type=waiver_subject_type,
+        subject_identifier=waiver_subject_identifier,
+        product_version=waiver_product_version,
+        testcases=waiver_testcase,
+    )
+    if waiver_payload is not None:
+        extras["waiver"] = waiver_payload
 
     # Raw test lists (type=raw only — API validates and rejects for other types)
     for raw_field, raw_json in (
@@ -3908,53 +3974,16 @@ def push_cmd(
         "--child-build-number",
         help="Child build number (for pipeline child push).",
     ),
-    subject_identifier: str | None = typer.Option(
-        None,
-        "--subject-identifier",
-        help=(
-            "Artifact/build identifier (e.g. build NVR). For Greenwave pushes, "
-            "resolves from GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER when set "
-            "(supporting {job_name}, {build_number}, {team}, {tier}, {version}, "
-            "{tag}, {ver} from built-in build-tag extraction when "
-            "GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 if a "
-            "placeholder is unresolved); only when that template is unset "
-            "falls back to a matched build tag (built-in or "
-            "GREENWAVE_TAG_PATTERN), <job_name>-<build_number>, or <job_name> "
-            "(HTTP 422 if blank or empty)."
-        ),
-    ),
     waiver_comment: str | None = typer.Option(
         None,
         "--waiver-comment",
         help=(
-            "Optional extra note appended on a new line below the 3-line base "
-            "RootCoz WaiverDB comment (supports multi-line text with \\n "
-            "preserved). When omitted, uses greenwave_waiver_comment from "
-            "config.toml, then server GREENWAVE_DEFAULT_WAIVER_COMMENT if "
-            "configured (supporting {job_name}, {build_number}, {team}, "
-            "{tier}, {version}, {tag}, {ver} from built-in build-tag "
-            "extraction when GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            'GREENWAVE_TAG_PATTERN); pass blank ("") to suppress defaults and '
-            "send only the base comment."
-        ),
-    ),
-    product_version: str | None = typer.Option(
-        None,
-        "--product-version",
-        help=(
-            "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
-            "Greenwave pushes, resolves from GREENWAVE_DEFAULT_PRODUCT_VERSION "
-            "when set (supporting {job_name}, {build_number}, {team}, {tier}, "
-            "{version}, {tag}, {ver} from built-in build-tag extraction when "
-            "GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 if a "
-            "placeholder is unresolved); only when that template is unset "
-            "falls back to job_metadata.version (HTTP 422 if unavailable or "
-            "explicitly blank)."
+            "Optional additional WaiverDB comment. When non-empty, appended on "
+            "a new line after the admin-generated waiver comment rendered from "
+            "server GREENWAVE_DEFAULT_WAIVER_COMMENT. When omitted, uses "
+            "greenwave_waiver_comment from config.toml if configured; pass "
+            'blank ("") to suppress config.toml and send only the '
+            "admin-generated waiver comment."
         ),
     ),
     testcase: Annotated[
@@ -3962,27 +3991,15 @@ def push_cmd(
         typer.Option(
             "--testcase",
             help=(
-                "Existing failed gating testcase name(s) to waive in WaiverDB "
-                "(repeatable). For Greenwave pushes, resolves from "
-                "GREENWAVE_DEFAULT_TESTCASE when set (supporting {job_name}, "
-                "{build_number}, {team}, {tier}, {version}, {tag}, {ver} from "
-                "built-in build-tag extraction when GREENWAVE_TAG_PATTERN is unset "
-                "or from a custom GREENWAVE_TAG_PATTERN match, plus named capture "
-                "groups from GREENWAVE_TAG_PATTERN; failing closed with HTTP 422 "
-                "if a placeholder is unresolved); only when that template is unset "
-                "falls back to the scoped job_name (HTTP 422 if empty or "
-                "explicitly blank)."
+                "Optional subset of gating testcase name(s) from the job's "
+                "waiver metadata to waive in WaiverDB (repeatable). Omit to "
+                "waive all testcases configured on the job."
             ),
         ),
     ] = None,
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Push analysis results to an exporter plugin."""
-    # Config-file fallback for the optional Greenwave extra comment (CLI flag
-    # wins). Explicit blank (--waiver-comment "") stays "" instead of None so
-    # it suppresses any server GREENWAVE_DEFAULT_WAIVER_COMMENT template and
-    # sends only the base RootCoz comment; omitting the flag (None) lets the
-    # server apply its template if configured.
     cfg = _state.get("server_config")
     if waiver_comment is not None:
         effective_waiver_comment: str | None = waiver_comment.strip()
@@ -3999,9 +4016,7 @@ def push_cmd(
             plugin,
             child_job_name=child_job_name,
             child_build_number=child_build_number,
-            subject_identifier=subject_identifier,
             waiver_comment=effective_waiver_comment,
-            product_version=product_version,
             testcase=list(testcase) if testcase else None,
         ),
         emit_output=False,
@@ -5674,55 +5689,6 @@ def admin_server_providers_remove(
             f" (selected: {', '.join(warnings.get('selected_models', [])) or 'none'};"
             f" free: {', '.join(warnings.get('free_models', [])) or 'none'})"
         )
-
-
-@admin_greenwave_app.command("policies")
-def admin_greenwave_policies(
-    query: str | None = typer.Option(
-        None,
-        "--query",
-        help='Case-insensitive substring filter across Greenwave policies. Defaults to configured GREENWAVE_PRODUCT when omitted; pass "" for unscoped.',
-    ),
-    policy_url: str | None = typer.Option(
-        None,
-        "--policy-url",
-        help="Optional Greenwave API base URL override to inspect before saving.",
-    ),
-    json_output: bool = _JSON_OPTION,
-) -> None:
-    """Inspect Greenwave gating policies and synthesize suggested defaults."""
-    _set_json(json_output)
-    try:
-        client = _get_client()
-        data = client.get_greenwave_policies(query=query, policy_url=policy_url)
-    except RootCozError as err:
-        _handle_error(err)
-
-    if _state.get("json"):
-        print_output(data, columns=[], as_json=True)
-        return
-
-    typer.echo(f"Policy URL: {data.get('policy_url', '')}")
-    typer.echo(
-        f"Matched policies: {data.get('matched_policies', 0)} / "
-        f"{data.get('total_policies', 0)}"
-    )
-    subject_types = data.get("subject_types") or []
-    typer.echo(f"Subject types: {', '.join(subject_types) or '(none)'}")
-    pv_patterns = data.get("product_version_patterns") or []
-    typer.echo(
-        f"Product version patterns ({len(pv_patterns)}): "
-        f"{', '.join(pv_patterns) or '(none)'}"
-    )
-    testcases = data.get("testcases") or []
-    typer.echo(f"Testcases ({len(testcases)}):")
-    for tc in testcases:
-        typer.echo(f"  - {tc}")
-    suggested = data.get("suggested_defaults") or {}
-    if suggested:
-        typer.echo("Suggested defaults:")
-        for key, val in suggested.items():
-            typer.echo(f"  {key}: {val or '(blank)'}")
 
 
 # -- Token Usage (Admin) ------------------------------------------------------

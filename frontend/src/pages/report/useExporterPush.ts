@@ -15,9 +15,7 @@ export function pushFullySucceeded(result: ExporterPushResult | null): boolean {
 
 /** Extra push inputs the generic exporter endpoint accepts beyond the scope. */
 export interface ExporterPushExtras {
-  subject_identifier?: string
   waiver_comment?: string
-  product_version?: string
   testcase?: string | string[]
 }
 
@@ -25,13 +23,9 @@ export interface ExporterPushExtras {
  * POST /results/{job_id}/push/{plugin} — the ONLY place that builds this
  * request, for every exporter (reportportal, datadog, greenwave, …).
  * Scope params come from `pushScopeQuery`, so every caller gets an
- * identical URL. Extras are only sent when non-empty, except `waiver_comment`,
- * which is serialized whenever defined (including `''`) so clearing the field
- * explicitly suppresses any server-side default template. Greenwave WaiverDB
- * requires `subject_identifier`, `testcase`, and `product_version`, with an
- * optional `waiver_comment`, while non-gating exporters (reportportal, datadog)
- * omit them. Any non-empty `waiver_comment` is appended by the server to the
- * composed WaiverDB comment (pusher name, reviewers, source link, classification).
+ * identical URL. Greenwave WaiverDB accepts repeatable `testcase` query params
+ * (deduplicated) and an optional `waiver_comment`, while non-gating exporters
+ * (reportportal, datadog) omit them.
  *
  * The response is exporter-specific: pass the plugin's result type
  * (`ReportPortalPushResult`, `DatadogPushResult`, …); `ExporterPushResult`
@@ -44,13 +38,6 @@ export function pushToExporter<T = ExporterPushResult>(
   extra?: ExporterPushExtras,
 ): Promise<T> {
   const params = new URLSearchParams(pushScopeQuery(scope).slice(1))
-  const subject = extra?.subject_identifier?.trim()
-  if (subject) params.set('subject_identifier', subject)
-  if (extra?.waiver_comment !== undefined) {
-    params.set('waiver_comment', extra.waiver_comment.trim())
-  }
-  const productVersion = extra?.product_version?.trim()
-  if (productVersion) params.set('product_version', productVersion)
   const rawTestcases = Array.isArray(extra?.testcase)
     ? extra.testcase
     : extra?.testcase !== undefined
@@ -58,6 +45,9 @@ export function pushToExporter<T = ExporterPushResult>(
       : []
   for (const tc of dedupeStrings(rawTestcases)) {
     params.append('testcase', tc)
+  }
+  if (extra?.waiver_comment !== undefined) {
+    params.set('waiver_comment', extra.waiver_comment.trim())
   }
   const qs = params.toString()
   return api.post<T>(`/results/${jobId}/push/${plugin}${qs ? `?${qs}` : ''}`)

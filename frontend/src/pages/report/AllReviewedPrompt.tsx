@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/lib/auth'
+import { hasValidWaiverConfig } from '@/lib/greenwaveDefaults'
 import { exporterEnabled, useReportState } from '@/pages/report/reportState'
 import { pushRejectionDetail } from '@/lib/pushGate'
 import { defaultedNotice, unmatchedFailure } from '@/lib/pushResult'
@@ -64,7 +65,7 @@ function pushDefaultedItems(res: unknown): string[] {
 }
 
 export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
-  const { result, reviews, reportportalAvailable, datadogAvailable, exporters } =
+  const { result, reviews, reportportalAvailable, datadogAvailable, exporters, waiver } =
     useReportState()
   const { isOperator } = useAuth()
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -108,10 +109,10 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
   }, [])
 
   const greenwaveEnabled = exporterEnabled(exporters, 'greenwave')
-  // The Greenwave section pushes the root result only, so it is not offered
-  // for a pipeline whose failures all live in child jobs.
+  // The Greenwave section pushes the root result only, and requires waiver metadata.
   const hasRootFailures = (result?.failures ?? []).length > 0
-  const greenwaveOffered = greenwaveEnabled && hasRootFailures
+  const hasWaiver = hasValidWaiverConfig(waiver)
+  const greenwaveOffered = greenwaveEnabled && hasRootFailures && hasWaiver
   const eventExportersOffered = reportportalAvailable || datadogAvailable
   // The Greenwave session the form rendered below belongs to, captured during
   // render so a callback arriving after a reset can tell it is stale.
@@ -373,7 +374,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
             </div>
           )}
 
-          {greenwaveEnabled && result && (
+          {greenwaveOffered && result && (
             <div className="space-y-3">
               <p className="text-sm text-text-primary">
                 Push the reviewed failures to Greenwave
@@ -383,7 +384,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
                   Greenwave push completed. Answer the remaining exporter question, or
                   close this prompt.
                 </p>
-              ) : greenwaveOffered ? (
+              ) : (
                 <>
                   <p className="text-xs text-text-tertiary">
                     Review the WaiverDB details below before pushing.
@@ -415,23 +416,22 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
                     }}
                   />
                 </>
-              ) : (
-                <p className="text-xs text-text-tertiary">
-                  The root result has no failures of its own. Failures of child jobs are
-                  pushed from each child's own row, with their own text.
-                </p>
               )}
             </div>
           )}
+          {greenwaveEnabled && hasWaiver && !hasRootFailures && (
+            <p className="text-xs text-text-tertiary">
+              The root result has no failures of its own. Push child job waivers from each
+              child&apos;s own row.
+            </p>
+          )}
         </div>
 
-        {(greenwaveEnabled || eventExportersOffered) && (
-          <DialogFooter>
-            <Button variant="outline" onClick={() => handleOpenChange(false)}>
-              Close
-            </Button>
-          </DialogFooter>
-        )}
+        <DialogFooter>
+          <Button variant="outline" onClick={() => handleOpenChange(false)}>
+            Close
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )

@@ -1,7 +1,6 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEventHandler, type ReactNode } from 'react'
-import { CheckSquare, ChevronDown, ChevronRight, Loader2, Square, Upload, X } from 'lucide-react'
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
+import { AlertTriangle, CheckCircle2, CheckSquare, Loader2, Square, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { api, extractApiDetail } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
@@ -9,11 +8,8 @@ import { useSubmitGuard } from '@/lib/useSubmitGuard'
 import {
   composeGreenwaveCommentPreview,
   dedupeStrings,
-  findLiteralPlaceholders,
-  placeholdersNeedBuildTag,
-  resolveGreenwaveDefaults,
-  resolveGreenwaveUnresolvedTemplates,
-  type GreenwaveDefaults,
+  hasValidWaiverConfig,
+  sanitizeGatingFreeText,
 } from '@/lib/greenwaveDefaults'
 import { useReportState } from './reportState'
 import { pushFullySucceeded, useExporterPush } from './useExporterPush'
@@ -21,9 +17,8 @@ import { greenwavePushState } from './greenwavePushState'
 import { GreenwavePushResultView } from './GreenwavePushResultView'
 import type {
   ExporterPushResult,
-  GreenwaveRecommendationReason,
-  GreenwaveSuggestionCandidate,
-  GreenwaveSuggestionsResponse,
+  GreenwaveStatusResponse,
+  GreenwaveTestcaseStatus,
 } from '@/types'
 
 interface GreenwavePushFormProps {
@@ -40,186 +35,16 @@ interface GreenwavePushFormProps {
   scrollable?: boolean
 }
 
-function listSeparator(index: number, total: number): string {
-  if (index === 0) return ''
-  if (total === 2) return ' and '
-  return index === total - 1 ? ', and ' : ', '
-}
-
-function joinList(items: readonly string[]): string {
-  return items.map((item, idx) => `${listSeparator(idx, items.length)}${item}`).join('')
-}
-
-const EMPTY_EDITS: Partial<GreenwaveDefaults> = {}
-const EMPTY_TESTCASES: string[] = []
-
 function extractStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
   return dedupeStrings(raw.filter((v): v is string => typeof v === 'string'))
 }
 
-const SUGGESTION_BADGE_BASE =
-  'shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium'
-const THIS_JOB_BADGE_LABEL = 'This job'
-
-function getCandidateStatusBadge(
-  candidate: GreenwaveSuggestionCandidate,
-): { label: string; className: string } | null {
-  switch (candidate.status) {
-    case 'failed':
-      return {
-        label: candidate.in_policy === false ? 'Failed' : 'Failed gate',
-        className: 'border-signal-red/30 bg-signal-red/10 text-signal-red',
-      }
-    case 'missing':
-      return {
-        label: 'Missing gate',
-        className: 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber',
-      }
-    case 'waived':
-      return {
-        label: 'Waived',
-        className: 'border-signal-blue/30 bg-signal-blue/10 text-signal-blue',
-      }
-    case 'passed':
-      return {
-        label: 'Passed',
-        className: 'border-signal-green/30 bg-signal-green/10 text-signal-green',
-      }
-    default:
-      return null
-  }
-}
-
-function getCandidateSubtitle(candidate: GreenwaveSuggestionCandidate): string | null {
-  if (candidate.in_policy === false) return 'ResultsDB · not in gating policy'
-  const parts = [candidate.policy_id, candidate.decision_context].filter(Boolean)
-  return parts.length > 0 ? parts.join(' · ') : null
-}
-
-function getRecommendationBanner(
-  reason: GreenwaveRecommendationReason | undefined,
-  recommendedCandidate: GreenwaveSuggestionCandidate | undefined,
-): { text: string; className: string } | null {
-  switch (reason) {
-    case 'matched_job_blocking': {
-      const gateState = recommendedCandidate?.status === 'failed' ? 'Failed gate' : 'Missing gate'
-      const policySuffix = recommendedCandidate?.policy_id
-        ? ` · ${recommendedCandidate.policy_id}`
-        : ''
-      return {
-        text: `Auto-selected: matched this job (${gateState}${policySuffix}).`,
-        className: 'text-xs text-signal-blue',
-      }
-    }
-    case 'failed_gate_match': {
-      const policySuffix = recommendedCandidate?.policy_id
-        ? ` (${recommendedCandidate.policy_id})`
-        : ''
-      return {
-        text: `Auto-selected: matched failing gate${policySuffix}.`,
-        className: 'text-xs text-signal-blue',
-      }
-    }
-    case 'matched_job_passed':
-      return {
-        text: "This job's gating rule already passed or was waived in Greenwave — no waiver needed unless choosing another gate below.",
-        className: 'text-xs text-signal-green',
-      }
-    case 'matched_job_non_policy':
-      return {
-        text: 'This job reported testcases in ResultsDB that are not required gating rules — pick one below or choose a gating rule.',
-        className: 'text-xs text-signal-amber',
-      }
-    case 'ambiguous':
-      return {
-        text: 'No blocking gate matched this job automatically — pick a testcase below or enter one.',
-        className: 'text-xs text-text-secondary',
-      }
-    default:
-      return null
-  }
-}
-
-function PlaceholderHint({
-  id,
-  placeholders,
-}: {
-  id: string
-  placeholders: readonly string[]
-}) {
-  const needsTag = placeholdersNeedBuildTag(placeholders)
-  const target = placeholders.length === 1 ? 'the actual value' : 'actual values'
-  const suffix = needsTag
-    ? ` with ${target} — or add a build tag to this job.`
-    : ` with ${target}.`
-  return (
-    <p id={id} className="text-xs text-text-tertiary break-words">
-      Replace{' '}
-      {placeholders.map((name, idx) => (
-        <Fragment key={name}>
-          {listSeparator(idx, placeholders.length)}
-          <code className="font-mono">{`{${name}}`}</code>
-        </Fragment>
-      ))}
-      {suffix}
-    </p>
-  )
-}
-
-interface GreenwaveRequiredFieldProps {
-  id: string
-  label: string
-  labelExtra?: ReactNode
-  value: string
-  placeholder: string
-  onChange: (value: string) => void
-  onKeyDown?: KeyboardEventHandler<HTMLInputElement>
-  placeholders: readonly string[]
-  children?: ReactNode
-}
-
-function GreenwaveRequiredField({
-  id,
-  label,
-  labelExtra,
-  value,
-  placeholder,
-  onChange,
-  onKeyDown,
-  placeholders,
-  children,
-}: GreenwaveRequiredFieldProps) {
-  const hintId = `${id}-hint`
-  const hasPlaceholders = placeholders.length > 0
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <label htmlFor={id} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
-          {label}
-        </label>
-        {labelExtra}
-      </div>
-      <Input
-        id={id}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={onKeyDown}
-        placeholder={placeholder}
-        aria-describedby={hasPlaceholders ? hintId : undefined}
-      />
-      {hasPlaceholders && <PlaceholderHint id={hintId} placeholders={placeholders} />}
-      {children}
-    </div>
-  )
-}
-
 /**
- * The one Greenwave WaiverDB submit surface — rendered by both GreenwaveButton's
- * dialog and the all-reviewed prompt. Fields are pre-filled with editable defaults
- * from `resolveGreenwaveDefaults`: the three gating identifiers
- * (`subjectIdentifier`, `testcase`, `productVersion`) are required while
- * `waiverComment` is an optional note appended to the composed WaiverDB comment.
+ * Shared Greenwave WaiverDB push form used by both `GreenwaveButton` and
+ * `AllReviewedPrompt`. Displays the job's read-only waiver metadata, a
+ * multi-select testcase checklist (all selected by default), an optional
+ * `Additional comment` input, and a read-only live-updating `Waiver comment` preview.
  */
 export function GreenwavePushForm({
   jobId,
@@ -230,227 +55,94 @@ export function GreenwavePushForm({
   footerActions,
   scrollable = false,
 }: GreenwavePushFormProps) {
+  const uid = useId()
   const { username } = useAuth()
   const {
     result: reportResult,
-    metadata,
-    childMetadata,
-    greenwaveTagVars,
     capabilities,
     classifications,
     reviews,
+    waiver,
   } = useReportState()
-  const resolvedDefaults = useMemo(
-    () =>
-      resolveGreenwaveDefaults({
-        result: reportResult,
-        metadata,
-        childMetadata,
-        greenwaveTagVars,
-        capabilities,
-        childJobName,
-        childBuildNumber,
-      }),
-    [reportResult, metadata, childMetadata, greenwaveTagVars, capabilities, childJobName, childBuildNumber],
-  )
-  const unresolvedTemplates = useMemo(
-    () =>
-      resolveGreenwaveUnresolvedTemplates({
-        result: reportResult,
-        metadata,
-        childMetadata,
-        greenwaveTagVars,
-        capabilities,
-        childJobName,
-        childBuildNumber,
-      }),
-    [reportResult, metadata, childMetadata, greenwaveTagVars, capabilities, childJobName, childBuildNumber],
-  )
-
-  const { push, pushing, result, error } = useExporterPush({ jobId, plugin: 'greenwave', childJobName, childBuildNumber })
-  const guardSubmit = useSubmitGuard()
-  const scopeKey = `${jobId}:${childJobName ?? ''}:${childBuildNumber ?? ''}`
-  // Only store user-edited fields (including intentionally cleared ''); untouched
-  // fields read directly from resolvedDefaults (or an editable unresolved template
-  // draft) so late-arriving context updates populate them without overwriting user input.
-  // Both edits and selectedTestcases are keyed by scopeKey so switching scopes starts clean.
-  const [editsState, setEditsState] = useState<{
-    scopeKey: string
-    values: Partial<GreenwaveDefaults>
-  }>({ scopeKey, values: EMPTY_EDITS })
-  const [selectedTestcasesState, setSelectedTestcasesState] = useState<{
-    scopeKey: string
-    values: string[]
-  }>({ scopeKey, values: EMPTY_TESTCASES })
-  const edits = editsState.scopeKey === scopeKey ? editsState.values : EMPTY_EDITS
-  const selectedTestcases =
-    selectedTestcasesState.scopeKey === scopeKey ? selectedTestcasesState.values : EMPTY_TESTCASES
-  const defaultSubject =
-    resolvedDefaults.subjectIdentifier || unresolvedTemplates.subjectIdentifier || ''
-  const defaultProductVersion =
-    resolvedDefaults.productVersion || unresolvedTemplates.productVersion || ''
-  const subjectIdentifier = edits.subjectIdentifier ?? defaultSubject
-  const productVersion = edits.productVersion ?? defaultProductVersion
-  const comment = edits.waiverComment ?? resolvedDefaults.waiverComment
-
-  const trimmedSubject = subjectIdentifier.trim()
-  const trimmedProductVersion = productVersion.trim()
-  const subjectPlaceholders = findLiteralPlaceholders(trimmedSubject)
-  const productVersionPlaceholders = findLiteralPlaceholders(trimmedProductVersion)
-  const suggestionsSubject = subjectPlaceholders.length > 0 ? '' : trimmedSubject
-  const suggestionsProductVersion =
-    productVersionPlaceholders.length > 0 ? '' : trimmedProductVersion
-
-  const policyConfigured = Boolean(capabilities?.greenwave_policy_configured)
-  const suggestionsUrl = useMemo(() => {
-    if (!policyConfigured || !jobId) return ''
-    const params = new URLSearchParams()
-    if (childJobName) params.set('child_job_name', childJobName)
-    if (childBuildNumber != null && childBuildNumber > 0) {
-      params.set('child_build_number', String(childBuildNumber))
-    }
-    if (suggestionsSubject || edits.subjectIdentifier !== undefined) {
-      params.set('subject_identifier', suggestionsSubject)
-    }
-    if (suggestionsProductVersion || edits.productVersion !== undefined) {
-      params.set('product_version', suggestionsProductVersion)
-    }
-    const qs = params.toString()
-    return `/api/results/${encodeURIComponent(jobId)}/greenwave-suggestions${qs ? `?${qs}` : ''}`
-  }, [
-    policyConfigured,
+  const { push, pushing, result, error, reset } = useExporterPush({
     jobId,
+    plugin: 'greenwave',
     childJobName,
     childBuildNumber,
-    suggestionsSubject,
-    suggestionsProductVersion,
-    edits.subjectIdentifier,
-    edits.productVersion,
-  ])
+  })
+  const guardSubmit = useSubmitGuard()
 
-  const [suggestionsState, setSuggestionsState] = useState<{
-    url: string
-    data: GreenwaveSuggestionsResponse | null
-    error: string | null
-  }>({ url: '', data: null, error: null })
-  const [suggestionFilter, setSuggestionFilter] = useState('')
-  const [suggestionsOpenOverride, setSuggestionsOpenOverride] = useState<{
-    url: string
-    open: boolean
-  } | null>(null)
-  const hasFetchedSuggestionsRef = useRef(false)
+  const scopeKey = `${jobId}:${childJobName ?? ''}:${childBuildNumber ?? ''}`
 
   useEffect(() => {
-    if (!suggestionsUrl) {
-      hasFetchedSuggestionsRef.current = false
-      return
-    }
+    reset()
+  }, [scopeKey, reset])
+
+  const hasWaiver = hasValidWaiverConfig(waiver)
+  const availableTestcases = useMemo(
+    () => (hasWaiver ? dedupeStrings(waiver.testcases) : []),
+    [hasWaiver, waiver],
+  )
+
+  const [statusRetryCount, setStatusRetryCount] = useState(0)
+  const [statusResult, setStatusResult] = useState<{
+    scopeKey: string
+    retry: number
+    data: GreenwaveStatusResponse | null
+    error: string | null
+  } | null>(null)
+
+  useEffect(() => {
+    if (!hasWaiver) return
     let cancelled = false
-    const controller = new AbortController()
-    const delay = hasFetchedSuggestionsRef.current ? 250 : 0
-    hasFetchedSuggestionsRef.current = true
+    const currentScope = scopeKey
+    const currentRetry = statusRetryCount
 
-    const fetchSuggestions = async () => {
-      try {
-        const data = await api.get<GreenwaveSuggestionsResponse>(suggestionsUrl, {
-          signal: controller.signal,
-        })
-        if (!cancelled) {
-          setSuggestionsState({ url: suggestionsUrl, data, error: null })
-        }
-      } catch (err) {
-        if (
-          cancelled ||
-          controller.signal.aborted ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
-          return
-        }
-        const detail = extractApiDetail(err)
-        const message = detail ?? (err instanceof Error ? err.message : 'Could not load Greenwave policy testcases.')
-        setSuggestionsState({ url: suggestionsUrl, data: null, error: message })
-      }
-    }
-
-    const timer = delay > 0 ? window.setTimeout(() => { void fetchSuggestions() }, delay) : null
-    if (delay === 0) void fetchSuggestions()
+    api
+      .get<GreenwaveStatusResponse>(`/api/results/${encodeURIComponent(jobId)}/greenwave-status`)
+      .then((data) => {
+        if (cancelled) return
+        setStatusResult({ scopeKey: currentScope, retry: currentRetry, data, error: null })
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        const message =
+          extractApiDetail(err) ??
+          (err instanceof Error ? err.message : 'Failed to check existing waivers.')
+        setStatusResult({ scopeKey: currentScope, retry: currentRetry, data: null, error: message })
+      })
 
     return () => {
       cancelled = true
-      if (timer !== null) window.clearTimeout(timer)
-      controller.abort()
     }
-  }, [suggestionsUrl])
+  }, [hasWaiver, jobId, scopeKey, statusRetryCount])
 
-  const activeSuggestions =
-    policyConfigured && suggestionsState.url === suggestionsUrl ? suggestionsState.data : null
-  const suggestionsLoading = Boolean(suggestionsUrl) && suggestionsState.url !== suggestionsUrl
-  const suggestionsError =
-    policyConfigured && suggestionsState.url === suggestionsUrl
-      ? (suggestionsState.error || activeSuggestions?.error || null)
+  const currentStatus =
+    statusResult &&
+    statusResult.scopeKey === scopeKey &&
+    statusResult.retry === statusRetryCount
+      ? statusResult
       : null
-  const suggestionCandidates = useMemo(
-    () => activeSuggestions?.candidates ?? [],
-    [activeSuggestions],
+  const statusLoading = hasWaiver && currentStatus === null
+  const statusError = currentStatus?.error ?? null
+
+  const statusByTestcase = useMemo(() => {
+    const map = new Map<string, GreenwaveTestcaseStatus>()
+    for (const entry of currentStatus?.data?.testcases ?? []) {
+      map.set(entry.testcase, entry)
+    }
+    return map
+  }, [currentStatus])
+
+  const unwaivedTestcases = useMemo(
+    () => availableTestcases.filter((tc) => statusByTestcase.get(tc)?.waived !== true),
+    [availableTestcases, statusByTestcase],
   )
-  const filteredCandidates = useMemo(() => {
-    const query = suggestionFilter.trim().toLowerCase()
-    if (!query) return suggestionCandidates
-    return suggestionCandidates.filter((c) => {
-      const statusLabel = getCandidateStatusBadge(c)?.label ?? ''
-      const subtitle = getCandidateSubtitle(c) ?? ''
-      return [
-        c.testcase,
-        c.policy_id ?? '',
-        c.decision_context ?? '',
-        c.status,
-        statusLabel,
-        subtitle,
-        c.matched_job ? THIS_JOB_BADGE_LABEL : '',
-      ].some((field) => field.toLowerCase().includes(query))
-    })
-  }, [suggestionCandidates, suggestionFilter])
 
-  // Auto-fill top policy match when the user has not manually edited testcase
-  // and no explicit GREENWAVE_DEFAULT_TESTCASE template is configured.
-  const hasExplicitTestcaseTemplate = Boolean(capabilities?.greenwave_defaults?.testcase?.trim())
-  const autoSuggestedTestcase = !hasExplicitTestcaseTemplate
-    ? (activeSuggestions?.recommended_testcase?.trim() ?? '')
-    : ''
-  const defaultTestcase = hasExplicitTestcaseTemplate
-    ? resolvedDefaults.testcase || unresolvedTemplates.testcase || ''
-    : autoSuggestedTestcase
-      ? autoSuggestedTestcase
-      : policyConfigured &&
-          (suggestionsLoading || (activeSuggestions && suggestionCandidates.length > 0))
-        ? ''
-        : resolvedDefaults.testcase
-  const testcase = edits.testcase ?? defaultTestcase
-
-  const defaultSuggestionsOpen =
-    !hasExplicitTestcaseTemplate && !autoSuggestedTestcase && suggestionCandidates.length > 0
-  const suggestionsOpen =
-    suggestionsOpenOverride?.url === suggestionsUrl
-      ? suggestionsOpenOverride.open
-      : defaultSuggestionsOpen
-
-  const recommendedCandidate = autoSuggestedTestcase
-    ? suggestionCandidates.find((c) => c.testcase === autoSuggestedTestcase)
-    : undefined
-  const recommendationBanner =
-    !suggestionsLoading &&
-    activeSuggestions &&
-    !hasExplicitTestcaseTemplate &&
-    edits.testcase === undefined &&
-    selectedTestcases.length === 0
-      ? getRecommendationBanner(activeSuggestions.recommendation_reason, recommendedCandidate)
-      : null
-
-  const composedCommentPreview = useMemo(
+  const defaultComment = useMemo(
     () =>
       composeGreenwaveCommentPreview({
         username,
-        comment,
         result: reportResult,
         capabilities,
         classifications,
@@ -458,151 +150,114 @@ export function GreenwavePushForm({
         childJobName,
         childBuildNumber,
       }),
-    [username, comment, reportResult, capabilities, classifications, reviews, childJobName, childBuildNumber],
+    [username, reportResult, capabilities, classifications, reviews, childJobName, childBuildNumber],
   )
 
-  const uid = useId()
+  // Scope-keyed selection and additional comment edits reset cleanly whenever the user switches jobs.
+  const [selectedByScope, setSelectedByScope] = useState<Record<string, string[]>>({})
+  const [extraCommentByScope, setExtraCommentByScope] = useState<Record<string, string>>({})
 
-  const setField = (field: keyof GreenwaveDefaults, value: string) => {
-    setEditsState((prev) => ({
-      scopeKey,
-      values: prev.scopeKey === scopeKey ? { ...prev.values, [field]: value } : { [field]: value },
-    }))
+  const selectedTestcases = useMemo(() => {
+    if (!Object.hasOwn(selectedByScope, scopeKey)) {
+      return unwaivedTestcases
+    }
+    const chosen = new Set(selectedByScope[scopeKey])
+    return unwaivedTestcases.filter((tc) => chosen.has(tc))
+  }, [selectedByScope, scopeKey, unwaivedTestcases])
+
+  const selectedSet = useMemo(() => new Set(selectedTestcases), [selectedTestcases])
+  const extraComment = extraCommentByScope[scopeKey] ?? ''
+  const cleanedExtra = sanitizeGatingFreeText(extraComment)
+  const liveWaiverComment = cleanedExtra
+    ? defaultComment
+      ? `${defaultComment}\n${cleanedExtra}`
+      : cleanedExtra
+    : defaultComment
+
+  const setSelectedForScope = (next: string[]) => {
+    setSelectedByScope((prev) => ({ ...prev, [scopeKey]: next }))
   }
 
-  const setSelectedTestcases = (updater: string[] | ((prev: string[]) => string[])) => {
-    setSelectedTestcasesState((prev) => {
-      const current = prev.scopeKey === scopeKey ? prev.values : EMPTY_TESTCASES
-      const next = typeof updater === 'function' ? updater(current) : updater
-      return { scopeKey, values: next }
-    })
+  const toggleTestcase = (testcase: string) => {
+    const next = selectedSet.has(testcase)
+      ? selectedTestcases.filter((tc) => tc !== testcase)
+      : unwaivedTestcases.filter((tc) => tc === testcase || selectedSet.has(tc))
+    setSelectedForScope(next)
   }
 
-  const trimmedTestcase = testcase.trim()
-  const effectiveTestcases = useMemo(
-    () => dedupeStrings([...selectedTestcases, trimmedTestcase]),
-    [selectedTestcases, trimmedTestcase],
-  )
-  const effectiveTestcaseSet = useMemo(
-    () => new Set(effectiveTestcases),
-    [effectiveTestcases],
-  )
-  const inputTestcasePlaceholders = useMemo(
-    () => findLiteralPlaceholders(trimmedTestcase),
-    [trimmedTestcase],
-  )
-  const testcasePlaceholders = useMemo(
-    () =>
-      dedupeStrings([
-        ...inputTestcasePlaceholders,
-        ...selectedTestcases.flatMap((tc) => findLiteralPlaceholders(tc)),
-      ]),
-    [inputTestcasePlaceholders, selectedTestcases],
-  )
+  const allWaived = !statusLoading && availableTestcases.length > 0 && unwaivedTestcases.length === 0
+  const allSelected =
+    unwaivedTestcases.length > 0 && selectedTestcases.length === unwaivedTestcases.length
 
-  const failedMatchedJobTestcases = useMemo(
-    () =>
-      dedupeStrings(
-        suggestionCandidates
-          .filter((c) => c.matched_job && c.status === 'failed')
-          .map((c) => c.testcase),
-      ),
-    [suggestionCandidates],
-  )
-  const allFailedMatchedSelected =
-    failedMatchedJobTestcases.length >= 2 &&
-    failedMatchedJobTestcases.every((tc) => effectiveTestcaseSet.has(tc))
-
-  const handleTestcaseKeyDown: KeyboardEventHandler<HTMLInputElement> = (e) => {
-    if (e.nativeEvent.isComposing || e.key !== 'Enter') return
-    e.preventDefault()
-    if (!trimmedTestcase || inputTestcasePlaceholders.length > 0) return
-    setSelectedTestcases((prev) => dedupeStrings([...prev, trimmedTestcase]))
-    setField('testcase', '')
-  }
-
-  const removeSelectedTestcase = (tc: string) => {
-    setSelectedTestcases((prev) => prev.filter((item) => item !== tc))
-    if (trimmedTestcase === tc) {
-      setField('testcase', '')
-    }
-  }
-
-  const toggleCandidate = (candidateTestcase: string) => {
-    const trimmed = candidateTestcase.trim()
-    if (!trimmed) return
-    if (effectiveTestcaseSet.has(trimmed)) {
-      removeSelectedTestcase(trimmed)
-      return
-    }
-    if (trimmedTestcase && inputTestcasePlaceholders.length === 0) {
-      setSelectedTestcases((prev) => dedupeStrings([...prev, trimmedTestcase, trimmed]))
-      setField('testcase', '')
-      return
-    }
-    setSelectedTestcases((prev) => dedupeStrings([...prev, trimmed]))
-    if (inputTestcasePlaceholders.length > 0) {
-      setField('testcase', '')
-    }
-  }
-
-  const handleSelectAllFailed = () => {
-    setSelectedTestcases((prev) => dedupeStrings([...prev, ...failedMatchedJobTestcases]))
-    if (
-      inputTestcasePlaceholders.length > 0 ||
-      (trimmedTestcase && failedMatchedJobTestcases.includes(trimmedTestcase))
-    ) {
-      setField('testcase', '')
-    }
-  }
-
-  const handleClearSelected = () => {
-    setSelectedTestcases([])
-    if (trimmedTestcase) {
-      setField('testcase', '')
-    }
-  }
-
-  const missingFields = [
-    !trimmedSubject && 'subject identifier',
-    effectiveTestcases.length === 0 && 'testcase',
-    !trimmedProductVersion && 'product version',
-  ].filter(Boolean) as string[]
-
-  const placeholderFields = [
-    subjectPlaceholders.length > 0 && 'subject identifier',
-    testcasePlaceholders.length > 0 && 'testcase',
-    productVersionPlaceholders.length > 0 && 'product version',
-  ].filter(Boolean) as string[]
-
-  const canPush = missingFields.length === 0 && placeholderFields.length === 0
-  const disabledReason = (() => {
-    const reasons: string[] = []
-    if (missingFields.length > 0) {
-      reasons.push(`Fill in ${joinList(missingFields)}`)
-    }
-    if (placeholderFields.length > 0) {
-      reasons.push(`replace placeholders in ${joinList(placeholderFields)}`)
-    }
-    if (reasons.length === 0) return null
-    const combined = reasons.join(' and ')
-    return `${combined[0].toUpperCase()}${combined.slice(1)} to push.`
-  })()
+  const canPush = hasWaiver && !statusLoading && selectedTestcases.length > 0
+  const disabledReason = !hasWaiver
+    ? 'No waiver metadata attached to this job.'
+    : statusLoading || allWaived
+      ? null
+      : selectedTestcases.length === 0
+        ? 'Select at least one testcase to waive.'
+        : null
 
   const handlePush = async () => {
     if (!canPush || pushing) return
+    const pushScopeKey = scopeKey
+    const pushRetry = statusRetryCount
     await guardSubmit(async () => {
       const res = await push({
-        subject_identifier: subjectIdentifier,
-        testcase: effectiveTestcases,
-        product_version: productVersion,
-        waiver_comment: comment,
+        testcase: selectedTestcases,
+        waiver_comment: cleanedExtra || undefined,
       })
       const waivedTestcases = extractStringList(res?.details?.waived_testcases)
       const failedTestcases = extractStringList(res?.details?.failed_testcases)
       if (waivedTestcases.length > 0 && failedTestcases.length > 0) {
-        setSelectedTestcases(failedTestcases)
-        setField('testcase', '')
+        const rawWaiverIds = res?.details?.waiver_ids
+        const waiverIds =
+          Array.isArray(rawWaiverIds) &&
+          rawWaiverIds.length === waivedTestcases.length &&
+          rawWaiverIds.every((id): id is number => typeof id === 'number')
+            ? rawWaiverIds
+            : null
+        const waivedIdByTc = new Map<string, number | null>()
+        waivedTestcases.forEach((tc, idx) => {
+          waivedIdByTc.set(tc, waiverIds ? waiverIds[idx] : null)
+        })
+        setStatusResult((prev) => {
+          const sameScope =
+            prev !== null && prev.scopeKey === pushScopeKey && prev.retry === pushRetry
+          const baseData: GreenwaveStatusResponse =
+            sameScope && prev.data
+              ? prev.data
+              : {
+                  job_id: jobId,
+                  subject_type: waiver?.subject_type ?? '',
+                  subject_identifier: waiver?.subject_identifier ?? '',
+                  product_version: waiver?.product_version ?? '',
+                  testcases: [],
+                }
+          const byTc = new Map(baseData.testcases.map((entry) => [entry.testcase, entry]))
+          for (const [tc, waiverId] of waivedIdByTc) {
+            const existing = byTc.get(tc)
+            byTc.set(tc, {
+              testcase: tc,
+              waived: true,
+              waiver_id: waiverId ?? existing?.waiver_id ?? null,
+              username: username || existing?.username || null,
+              timestamp: existing?.timestamp ?? null,
+              comment: liveWaiverComment || existing?.comment || null,
+            })
+          }
+          return {
+            scopeKey: pushScopeKey,
+            retry: pushRetry,
+            data: { ...baseData, testcases: Array.from(byTc.values()) },
+            error: sameScope ? prev.error : null,
+          }
+        })
+        const failedSet = new Set(failedTestcases)
+        const remaining = unwaivedTestcases.filter(
+          (tc) => failedSet.has(tc) && !waivedIdByTc.has(tc),
+        )
+        setSelectedByScope((prev) => ({ ...prev, [pushScopeKey]: remaining }))
       }
       onPushed?.(res)
     })
@@ -610,8 +265,8 @@ export function GreenwavePushForm({
 
   const pushButtonLabel = pushing
     ? 'Pushing...'
-    : effectiveTestcases.length > 1
-      ? `Push ${effectiveTestcases.length} waivers to Greenwave`
+    : !statusLoading && selectedTestcases.length > 1
+      ? `Push ${selectedTestcases.length} waivers to Greenwave`
       : 'Push to Greenwave'
 
   const pushSucceeded =
@@ -641,236 +296,200 @@ export function GreenwavePushForm({
   return (
     <div className={scrollable ? 'flex flex-col min-h-0 flex-1 gap-3' : 'space-y-4'}>
       <div className={scrollable ? 'min-h-0 flex-1 overflow-y-auto space-y-3 pr-1' : 'space-y-3'}>
-        <GreenwaveRequiredField
-          id={`${uid}-subject`}
-          label="Subject identifier (required)"
-          value={subjectIdentifier}
-          placeholder="e.g. my-package-1.2.3-1.el9"
-          onChange={(value) => setField('subjectIdentifier', value)}
-          placeholders={subjectPlaceholders}
-        />
+        {hasWaiver ? (
+          <>
+            <dl
+              data-testid="greenwave-waiver-summary"
+              className="grid grid-cols-1 gap-2 rounded-md border border-border-default bg-surface-elevated p-3 text-xs sm:grid-cols-3"
+            >
+              <div className="min-w-0">
+                <dt className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
+                  Subject type
+                </dt>
+                <dd className="mt-0.5 font-mono text-text-primary break-all">
+                  {waiver.subject_type}
+                </dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
+                  Subject identifier
+                </dt>
+                <dd className="mt-0.5 font-mono text-text-primary break-all">
+                  {waiver.subject_identifier}
+                </dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
+                  Product version
+                </dt>
+                <dd className="mt-0.5 font-mono text-text-primary break-all">
+                  {waiver.product_version}
+                </dd>
+              </div>
+            </dl>
 
-        <GreenwaveRequiredField
-          id={`${uid}-testcase`}
-          label="Testcase (required)"
-          labelExtra={
-            selectedTestcases.length > 0 ? (
-              <span className="font-mono text-[11px] text-text-secondary">
-                ({effectiveTestcases.length} selected)
-              </span>
-            ) : undefined
-          }
-          value={testcase}
-          placeholder={
-            selectedTestcases.length > 0
-              ? 'Add another testcase (press Enter)...'
-              : 'e.g. ci.gating.e2e'
-          }
-          onChange={(value) => setField('testcase', value)}
-          onKeyDown={handleTestcaseKeyDown}
-          placeholders={testcasePlaceholders}
-        >
-          {selectedTestcases.length > 0 && (
-            <div className="flex flex-wrap gap-1.5" data-testid="selected-testcases">
-              {selectedTestcases.map((tc) => (
-                <span
-                  key={tc}
-                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-border-accent bg-glow-blue px-2 py-0.5 font-mono text-xs text-text-primary"
-                >
-                  <span className="break-all">{tc}</span>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${tc}`}
-                    onClick={() => removeSelectedTestcase(tc)}
-                    className="shrink-0 rounded p-0.5 text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-          {recommendationBanner && (
-            <p className={recommendationBanner.className}>{recommendationBanner.text}</p>
-          )}
-        </GreenwaveRequiredField>
-
-        {policyConfigured && (suggestionsLoading || suggestionsError || suggestionCandidates.length > 0) && (
-          <div className="space-y-1.5">
-            {suggestionsLoading && (
-              <p className="flex items-center gap-1.5 text-xs text-text-tertiary">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                Loading Greenwave policy testcases...
-              </p>
-            )}
-            {!suggestionsLoading && suggestionsError && (
-              <p className="text-xs text-signal-amber">{suggestionsError}</p>
-            )}
-            {suggestionCandidates.length > 0 && (
-              <div className="rounded-md border border-border-default bg-surface-elevated p-2 space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    aria-expanded={suggestionsOpen}
-                    onClick={() =>
-                      setSuggestionsOpenOverride({ url: suggestionsUrl, open: !suggestionsOpen })
-                    }
-                    className="flex items-center gap-1 text-left text-xs text-text-secondary hover:text-text-primary"
-                  >
-                    <span className="flex items-center gap-1 font-display uppercase tracking-wider text-[10px] text-text-tertiary">
-                      {suggestionsOpen ? (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                      )}
-                      Policy testcases ({suggestionCandidates.length})
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-text-secondary">
+                  Testcases{' '}
+                  {!statusLoading && unwaivedTestcases.length >= 2 && (
+                    <span className="font-mono text-[11px] font-normal text-text-tertiary">
+                      ({selectedTestcases.length} of {unwaivedTestcases.length} selected)
                     </span>
-                  </button>
-                  {(failedMatchedJobTestcases.length >= 2 && !allFailedMatchedSelected ||
-                    selectedTestcases.length > 0) && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {failedMatchedJobTestcases.length >= 2 && !allFailedMatchedSelected && (
-                        <button
-                          type="button"
-                          onClick={handleSelectAllFailed}
-                          className="rounded border border-border-accent bg-glow-blue px-2 py-0.5 text-[11px] font-medium text-signal-blue hover:bg-surface-hover transition-colors"
-                        >
-                          Select all failed for this job ({failedMatchedJobTestcases.length})
-                        </button>
-                      )}
-                      {selectedTestcases.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={handleClearSelected}
-                          className="rounded border border-border-default px-2 py-0.5 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
-                        >
-                          Clear
-                        </button>
-                      )}
-                    </div>
                   )}
-                </div>
-                {suggestionsOpen && (
-                  <div className="space-y-1.5">
-                    <Input
-                      value={suggestionFilter}
-                      onChange={(e) => setSuggestionFilter(e.target.value)}
-                      placeholder="Filter suggestions..."
-                      aria-label="Filter Greenwave suggestions"
-                      className="h-7 px-2.5 text-xs"
-                    />
-                    <div className="max-h-44 overflow-y-auto space-y-1">
-                      {filteredCandidates.length === 0 ? (
-                        <p className="px-1.5 py-1 text-xs text-text-tertiary">
-                          No matching policy testcases.
-                        </p>
-                      ) : (
-                        filteredCandidates.map((candidate) => {
-                          const isSelected = effectiveTestcaseSet.has(candidate.testcase.trim())
-                          const statusBadge = getCandidateStatusBadge(candidate)
-                          const subtitle = getCandidateSubtitle(candidate)
-                          return (
-                            <button
-                              key={`${candidate.decision_context ?? ''}:${candidate.policy_id ?? ''}:${candidate.testcase}`}
-                              type="button"
-                              aria-pressed={isSelected}
-                              onClick={() => toggleCandidate(candidate.testcase)}
-                              className={`flex w-full flex-col gap-0.5 rounded border px-2 py-1.5 text-left transition-colors ${
-                                isSelected
-                                  ? 'border-border-accent bg-glow-blue'
-                                  : 'border-transparent hover:bg-surface-hover'
-                              }`}
-                            >
-                              <div className="flex w-full items-start justify-between gap-2">
-                                <span className="flex min-w-0 flex-1 items-start gap-1.5">
-                                  {isSelected ? (
-                                    <CheckSquare
-                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-signal-blue"
-                                      aria-hidden="true"
-                                    />
-                                  ) : (
-                                    <Square
-                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-text-tertiary"
-                                      aria-hidden="true"
-                                    />
-                                  )}
-                                  <span className="min-w-0 flex-1 break-all font-mono text-xs text-text-primary">
-                                    {candidate.testcase}
-                                  </span>
-                                </span>
-                                {(candidate.matched_job || statusBadge) && (
-                                  <span className="flex flex-wrap items-center justify-end gap-1 shrink-0">
-                                    {candidate.matched_job && (
-                                      <span
-                                        className={`${SUGGESTION_BADGE_BASE} border-signal-blue/30 bg-signal-blue/10 text-signal-blue`}
-                                      >
-                                        {THIS_JOB_BADGE_LABEL}
-                                      </span>
-                                    )}
-                                    {statusBadge && (
-                                      <span
-                                        className={`${SUGGESTION_BADGE_BASE} ${statusBadge.className}`}
-                                      >
-                                        {statusBadge.label}
-                                      </span>
-                                    )}
-                                  </span>
-                                )}
-                              </div>
-                              {subtitle && (
-                                <span className="w-full break-all pl-5 text-[11px] text-text-tertiary">
-                                  {subtitle}
-                                </span>
-                              )}
-                            </button>
-                          )
-                        })
-                      )}
-                    </div>
-                  </div>
+                </span>
+                {!statusLoading && unwaivedTestcases.length >= 2 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-xs text-text-secondary"
+                    onClick={() => setSelectedForScope(allSelected ? [] : unwaivedTestcases)}
+                  >
+                    {allSelected ? 'Clear' : 'Select all'}
+                  </Button>
                 )}
               </div>
-            )}
-          </div>
+
+              {statusLoading ? (
+                <div
+                  aria-live="polite"
+                  className="flex items-center gap-2 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5 text-xs text-text-secondary"
+                >
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-text-tertiary" aria-hidden="true" />
+                  <span>Checking existing waivers...</span>
+                </div>
+              ) : (
+                <>
+                  {statusError && (
+                    <div
+                      role="alert"
+                      className="flex items-center justify-between gap-2 rounded-md border border-signal-amber/30 bg-signal-amber/10 px-2.5 py-1.5 text-xs text-signal-amber"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="min-w-0 break-words">{statusError}</span>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 shrink-0 px-2 text-xs text-signal-amber hover:bg-signal-amber/15 hover:text-signal-amber"
+                        onClick={() => setStatusRetryCount((c) => c + 1)}
+                      >
+                        Retry
+                      </Button>
+                    </div>
+                  )}
+
+                  <div
+                    role="group"
+                    aria-label="Testcases"
+                    className="space-y-1 rounded-md border border-border-default bg-surface-elevated p-1.5"
+                  >
+                    {availableTestcases.map((tc) => {
+                      const tcStatus = statusByTestcase.get(tc)
+                      if (tcStatus?.waived === true) {
+                        const waivedMeta = [
+                          tcStatus.waiver_id != null ? `#${tcStatus.waiver_id}` : null,
+                          tcStatus.username ? `by ${tcStatus.username}` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' ')
+                        return (
+                          <div
+                            key={tc}
+                            className="flex w-full items-center justify-between gap-2 rounded-md border border-border-muted bg-surface-card/50 px-2.5 py-1.5 text-xs text-text-tertiary"
+                          >
+                            <span className="min-w-0 break-all font-mono">{tc}</span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {waivedMeta && (
+                                <span className="font-mono text-[11px] text-text-tertiary">
+                                  {waivedMeta}
+                                </span>
+                              )}
+                              <span className="inline-flex items-center gap-1 rounded-full border border-signal-green/30 bg-signal-green/10 px-2 py-0.5 text-[11px] font-medium text-signal-green">
+                                <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                Waived
+                              </span>
+                            </div>
+                          </div>
+                        )
+                      }
+
+                      const checked = selectedSet.has(tc)
+                      return (
+                        <button
+                          key={tc}
+                          type="button"
+                          aria-pressed={checked}
+                          onClick={() => toggleTestcase(tc)}
+                          className={`flex w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-left font-mono text-xs transition-colors ${
+                            checked
+                              ? 'border-border-accent bg-glow-blue text-text-primary'
+                              : 'border-transparent text-text-secondary hover:bg-surface-hover'
+                          }`}
+                        >
+                          {checked ? (
+                            <CheckSquare className="h-4 w-4 shrink-0 text-signal-blue" aria-hidden="true" />
+                          ) : (
+                            <Square className="h-4 w-4 shrink-0 text-text-tertiary" aria-hidden="true" />
+                          )}
+                          <span className="min-w-0 break-all">{tc}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  {allWaived && (
+                    <p className="flex items-center gap-1.5 rounded-md border border-signal-green/30 bg-signal-green/10 px-2.5 py-1.5 text-xs text-signal-green">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      All testcases for this job are already waived.
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        ) : (
+          <p className="rounded-md border border-border-default bg-surface-elevated px-3 py-2 text-xs text-text-tertiary">
+            No waiver metadata attached to this job.
+          </p>
         )}
 
-        <GreenwaveRequiredField
-          id={`${uid}-product-version`}
-          label="Product version (required)"
-          value={productVersion}
-          placeholder="e.g. product-1.0"
-          onChange={(value) => setField('productVersion', value)}
-          placeholders={productVersionPlaceholders}
-        />
-
-        <div className="space-y-1.5">
-          <label htmlFor={`${uid}-comment`} className="text-xs font-display uppercase tracking-widest text-text-tertiary">
-            Waiver comment (optional)
+        <div className="space-y-1">
+          <label
+            htmlFor={`${uid}-extra-comment`}
+            className="block text-xs font-medium text-text-secondary"
+          >
+            Additional comment{' '}
+            <span className="font-normal text-text-tertiary">(optional)</span>
           </label>
           <Textarea
-            id={`${uid}-comment`}
-            rows={3}
-            className="max-h-32 overflow-y-auto"
-            value={comment}
-            onChange={(e) => setField('waiverComment', e.target.value)}
-            placeholder="Add an optional note to append to the preview below..."
-            aria-describedby={`${uid}-comment-hint`}
+            id={`${uid}-extra-comment`}
+            value={extraComment}
+            onChange={(e) =>
+              setExtraCommentByScope((prev) => ({ ...prev, [scopeKey]: e.target.value }))
+            }
+            rows={2}
+            className="rounded-md font-mono text-xs"
+            placeholder="Optional comment appended on a new line..."
           />
-          <p id={`${uid}-comment-hint`} className="text-xs text-text-tertiary">
-            Optional — see the WaiverDB comment preview below; any text you enter is appended to it.
-          </p>
         </div>
 
-        <div className="rounded-md border border-border-default bg-surface-elevated p-2.5">
-          <div className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
-            WaiverDB comment preview
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-text-secondary">
+              Waiver comment
+            </span>
+            <span className="text-[11px] text-text-tertiary">Read-only</span>
           </div>
-          <p
-            data-testid="greenwave-comment-preview"
-            className="mt-1 font-mono text-xs text-text-secondary whitespace-pre-wrap break-words"
+          <div
+            data-testid="greenwave-admin-comment"
+            className="rounded-md border border-border-default bg-surface-elevated px-3 py-2 text-xs text-text-secondary whitespace-pre-line font-mono"
           >
-            {composedCommentPreview}
-          </p>
+            {liveWaiverComment}
+          </div>
         </div>
       </div>
 

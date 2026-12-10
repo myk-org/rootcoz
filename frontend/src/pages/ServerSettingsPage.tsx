@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, ApiError, extractApiDetail, type TestIntegrationResult } from '@/lib/api'
 import { patchSearchParams, readStringParam, useUrlTextParam } from '@/lib/urlState'
@@ -10,6 +10,7 @@ import { formatTimestamp } from '@/lib/utils'
 import { Card, CardContent } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
@@ -65,68 +66,17 @@ import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
 import { parseTagFacetsJson, serializeTagFacets } from '@/lib/tagFacets'
-import type { AiModelsResponse, GreenwavePoliciesResponse, ServerStatusDisk, TagFacet } from '@/types'
+import type {
+  AiModelsResponse,
+  ServerSetting,
+  ServerSettingOptionSource as OptionSource,
+  ServerStatusDisk,
+  TagFacet,
+} from '@/types'
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
-
-interface ServerSetting {
-  key: string
-  /** Human name for the row title (E2E-F27) — the machine key is secondary. */
-  label: string
-  env_var: string
-  value: string
-  default: string
-  description: string
-  type: 'string' | 'boolean' | 'integer'
-  min?: number
-  max?: number
-  category: string
-  sensitive: boolean
-  /** Whether a value is stored at all (#379 E2E-F31). Older servers omit it. */
-  is_set?: boolean
-  restart_required: boolean
-  source: 'default' | 'env' | 'db'
-  updated_by: string
-  updated_at: string
-  has_env_var?: boolean
-  env_var_value?: string
-  // Enumerated-setting contract (#379): a fixed set of choices, or the name
-  // of the set only another endpoint knows.
-  options?: string[] | null
-  options_source?: OptionSource | null
-  multiple?: boolean
-  allow_custom?: boolean
-  jira_verified_method?: string
-  server_only?: boolean
-  derived?: boolean
-  persistable?: boolean
-  /** Canonical tab order index from the backend settings registry (#663). */
-  category_order?: number
-  /** Logical setting group from the backend registry (e.g. 'transcripts'). */
-  group?: string
-  /** Optional inline hint text from the backend registry. */
-  hint?: string
-  /** Value -> warning text map for non-obvious values (e.g. '0' waits forever). */
-  value_traps?: Record<string, string>
-  /**
-   * Render only while the controlling setting holds one of these values
-   * (#585, e.g. the Jira fields by `jira_auth_mode`). Older servers omit it,
-   * so a missing field means "always visible".
-   */
-  visible_when?: { key: string; in: string[] }
-  /**
-   * Which SSO provider owns this row, when one does. Sent by the server from the
-   * provider registry (`settings_fields`), so a provider this UI has never heard
-   * of still reaches its own section — the frontend must not enumerate providers.
-   */
-  section?: string
-  /** Display name for that section (the provider's own label). */
-  section_label?: string
-  /** True when this section should render as a collapsible block (provider rows). */
-  section_collapsible?: boolean
-}
 
 interface CategoryGroup {
   category: string
@@ -156,10 +106,6 @@ const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
   greenwave: 'greenwave',
   reportportal: 'reportportal',
 }
-
-// Sets of choices the server only knows at runtime, fetched from the endpoint
-// that owns them (exporters, the AI provider catalog, the user table).
-type OptionSource = 'exporters' | 'providers' | 'users'
 
 // Jira auth methods (exactly one is selected in Server Settings; none = Jira disabled)
 type JiraMethod = 'oauth' | 'basic' | 'pat' | 'atst'
@@ -835,13 +781,6 @@ export function ServerSettingsPage() {
   const [jiraModeError, setJiraModeError] = useState<string | null>(null)
   const [greenwaveModeError, setGreenwaveModeError] = useState<string | null>(null)
 
-  // Greenwave policy defaults import
-  const [greenwavePoliciesLoading, setGreenwavePoliciesLoading] = useState(false)
-  const [greenwavePoliciesError, setGreenwavePoliciesError] = useState<string | null>(null)
-  const [greenwavePolicies, setGreenwavePolicies] = useState<GreenwavePoliciesResponse | null>(null)
-  const [greenwavePoliciesApplied, setGreenwavePoliciesApplied] = useState<string | null>(null)
-  const greenwavePolicyGenRef = useRef(0)
-
   // Test connection state
   const [testingCategory, setTestingCategory] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<{ category: string; result: TestIntegrationResult } | null>(null)
@@ -1385,76 +1324,6 @@ export function ServerSettingsPage() {
   // unset or 'none' disables the exporter, so no credential field renders then.
   const greenwaveAuthSetting = state.settings.find(s => s.key === 'greenwave_auth_mode')
   const persistedGreenwaveMethod = parseGreenwaveMethod(greenwaveAuthSetting?.value)
-  const editingGreenwavePolicyUrl = state.editingKey === 'greenwave_policy_url'
-  const effectiveGreenwavePolicyUrl = (
-    editingGreenwavePolicyUrl ? state.editValue : settingValue('greenwave_policy_url')
-  ).trim()
-  const editingGreenwaveProduct = state.editingKey === 'greenwave_product'
-  const effectiveGreenwaveProduct = (
-    editingGreenwaveProduct ? state.editValue : settingValue('greenwave_product')
-  ).trim()
-
-  const suggestedGreenwaveEntries = useMemo(() => {
-    if (!greenwavePolicies) return [] as [string, string][]
-    const sd = greenwavePolicies.suggested_defaults
-    return (
-      [
-        ['greenwave_subject_type', sd.greenwave_subject_type],
-        ['greenwave_default_subject_identifier', sd.greenwave_default_subject_identifier],
-        ['greenwave_default_product_version', sd.greenwave_default_product_version],
-        ['greenwave_default_testcase', sd.greenwave_default_testcase],
-      ] as [string, string][]
-    ).filter(([, value]) => Boolean(value?.trim()))
-  }, [greenwavePolicies])
-
-  async function handleFetchGreenwavePolicies() {
-    if (!effectiveGreenwavePolicyUrl || greenwavePoliciesLoading) return
-    const generation = ++greenwavePolicyGenRef.current
-    setGreenwavePoliciesLoading(true)
-    setGreenwavePoliciesError(null)
-    setGreenwavePoliciesApplied(null)
-    try {
-      const params = new URLSearchParams()
-      params.set('query', effectiveGreenwaveProduct)
-      params.set('policy_url', effectiveGreenwavePolicyUrl)
-      const data = await api.get<GreenwavePoliciesResponse>(
-        `/api/admin/greenwave/policies?${params.toString()}`,
-      )
-      if (generation !== greenwavePolicyGenRef.current) return
-      setGreenwavePolicies(data)
-    } catch (err) {
-      if (generation !== greenwavePolicyGenRef.current) return
-      const msg = err instanceof ApiError
-        ? extractApiDetail(err) ?? `Failed to fetch Greenwave policies (${err.status})`
-        : err instanceof Error
-          ? err.message
-          : 'Failed to fetch Greenwave policies'
-      setGreenwavePoliciesError(msg)
-      setGreenwavePolicies(null)
-    } finally {
-      if (generation === greenwavePolicyGenRef.current) {
-        setGreenwavePoliciesLoading(false)
-      }
-    }
-  }
-
-  async function handleApplyGreenwaveDefaults() {
-    if (suggestedGreenwaveEntries.length === 0 || state.saving) return
-    setGreenwavePoliciesError(null)
-    setGreenwavePoliciesApplied(null)
-    const updates = Object.fromEntries(
-      suggestedGreenwaveEntries.map(([key, value]) => [key, value.trim()]),
-    )
-    const errMsg = await saveSettings(updates, {
-      keepEditor: editingGreenwavePolicyUrl || editingGreenwaveProduct,
-    })
-    if (errMsg) {
-      setGreenwavePoliciesError(errMsg)
-      return
-    }
-    const count = suggestedGreenwaveEntries.length
-    setGreenwavePoliciesApplied(`Applied ${count} suggested ${count === 1 ? 'default' : 'defaults'}.`)
-  }
 
   async function handleGreenwaveMethodChange(method: GreenwaveMethod) {
     // 'none' never tests (no credentials to test), and neither does an
@@ -2188,6 +2057,11 @@ export function ServerSettingsPage() {
             // The auth mode owns no row of its own, so it must only render and
             // count toward the section's at-a-glance state when in view.
             const showGreenwaveAuthCard = id === 'greenwave' && Boolean(greenwaveAuthInView)
+            const enableGreenwaveRow =
+              id === 'greenwave' ? rows.find((r) => r.key === 'enable_greenwave') : undefined
+            const remainingRows = enableGreenwaveRow
+              ? rows.filter((r) => r.key !== 'enable_greenwave')
+              : rows
             const stateRows =
               showGreenwaveAuthCard && greenwaveAuthInView ? [...rows, greenwaveAuthInView] : rows
             const setCount = stateRows.filter((r) => r.is_set ?? Boolean(r.value)).length
@@ -2203,15 +2077,6 @@ export function ServerSettingsPage() {
                 : setCount > 0
                   ? `Partial (${setCount}/${stateRows.length})`
                   : 'Not configured'
-
-            const greenwaveImportAnchorKey =
-              id === 'greenwave'
-                ? rows.some((r) => r.key === 'greenwave_product')
-                  ? 'greenwave_product'
-                  : rows.some((r) => r.key === 'greenwave_policy_url')
-                    ? 'greenwave_policy_url'
-                    : null
-                : null
 
             return (
               <div
@@ -2258,6 +2123,11 @@ export function ServerSettingsPage() {
                 {testResult?.category === id && <TestResultBanner result={testResult.result} />}
                 {isOpen && (
                   <>
+                    {enableGreenwaveRow && (
+                      <div className="divide-y divide-border-default">
+                        {renderSettingRowInRow(enableGreenwaveRow)}
+                      </div>
+                    )}
                     {showGreenwaveAuthCard && (
                       <AuthMethodSelectCard
                         settingKey="greenwave_auth_mode"
@@ -2274,125 +2144,9 @@ export function ServerSettingsPage() {
                         onSelect={(value) => void handleGreenwaveMethodChange(value as GreenwaveMethod)}
                       />
                     )}
-                    {rows.length > 0 && (
+                    {remainingRows.length > 0 && (
                       <div className="divide-y divide-border-default">
-                        {rows.map((row) => (
-                          <Fragment key={row.key}>
-                            {renderSettingRowInRow(row)}
-                            {row.key === greenwaveImportAnchorKey && (
-                              <div className="py-3">
-                                <div className="space-y-2 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-xs font-semibold text-text-secondary">
-                                      Import defaults from Greenwave
-                                    </span>
-                                    <Button
-                                      size="sm"
-                                      variant="outline"
-                                      className="h-7 text-xs"
-                                      disabled={!effectiveGreenwavePolicyUrl || greenwavePoliciesLoading || state.saving}
-                                      onClick={() => void handleFetchGreenwavePolicies()}
-                                    >
-                                      {greenwavePoliciesLoading ? (
-                                        <>
-                                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                                          Fetching...
-                                        </>
-                                      ) : (
-                                        'Fetch defaults'
-                                      )}
-                                    </Button>
-                                  </div>
-                                  <p className="text-xs text-text-tertiary">
-                                    {!effectiveGreenwavePolicyUrl ? (
-                                      'Set Greenwave policy URL above to fetch suggested defaults.'
-                                    ) : effectiveGreenwaveProduct ? (
-                                      <>
-                                        Filtering policies by Greenwave product:{' '}
-                                        <code className="font-mono text-text-primary">{effectiveGreenwaveProduct}</code>
-                                      </>
-                                    ) : (
-                                      'Tip: set Greenwave product above to scope defaults to a single product on multi-product Greenwave servers.'
-                                    )}
-                                  </p>
-                                  {greenwavePoliciesError && (
-                                    <p role="alert" className="flex items-center gap-1.5 text-xs text-signal-red">
-                                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                                      {greenwavePoliciesError}
-                                    </p>
-                                  )}
-                                  {greenwavePolicies && (
-                                    <div className="min-w-0 space-y-2 rounded border border-border-muted bg-surface-card px-2.5 py-2">
-                                      <div className="flex flex-wrap items-center gap-3">
-                                        <span className="text-xs text-text-secondary">
-                                          Matched {greenwavePolicies.matched_policies}{' '}
-                                          {greenwavePolicies.matched_policies === 1 ? 'policy' : 'policies'} ·{' '}
-                                          {greenwavePolicies.testcases.length}{' '}
-                                          {greenwavePolicies.testcases.length === 1 ? 'testcase' : 'testcases'}
-                                        </span>
-                                        {suggestedGreenwaveEntries.length > 0 && (
-                                          <Button
-                                            size="sm"
-                                            className="h-7 text-xs"
-                                            disabled={state.saving || greenwavePoliciesLoading}
-                                            onClick={() => void handleApplyGreenwaveDefaults()}
-                                          >
-                                            {state.saving ? (
-                                              <>
-                                                <Loader2 className="mr-1.5 h-3 w-3 animate-spin" />
-                                                Applying...
-                                              </>
-                                            ) : (
-                                              'Apply suggested defaults'
-                                            )}
-                                          </Button>
-                                        )}
-                                      </div>
-                                      {greenwavePolicies.matched_policies === 0 && (
-                                        <p className="text-xs text-text-tertiary">
-                                          No Greenwave policies matched
-                                          {greenwavePolicies.query ? (
-                                            <>
-                                              {' '}
-                                              <code className="font-mono text-text-primary">
-                                                {greenwavePolicies.query}
-                                              </code>
-                                            </>
-                                          ) : null}
-                                          . Check Greenwave product or policy URL above.
-                                        </p>
-                                      )}
-                                      {!greenwavePolicies.query &&
-                                        suggestedGreenwaveEntries.length <= 1 &&
-                                        greenwavePolicies.matched_policies > 1 && (
-                                          <p className="text-xs text-text-tertiary">
-                                            Multiple policies matched with no common prefix — set Greenwave product above to derive subject identifier and product version templates.
-                                          </p>
-                                        )}
-                                      {suggestedGreenwaveEntries.length > 0 && (
-                                        <dl className="space-y-1 text-xs">
-                                          {suggestedGreenwaveEntries.map(([key, val]) => (
-                                            <div key={key} className="flex flex-wrap items-baseline gap-x-1.5">
-                                              <dt className="text-text-secondary" title={key}>
-                                                {state.settings.find(s => s.key === key)?.label ?? key}:
-                                              </dt>
-                                              <dd className="break-all font-mono text-text-primary" title={val}>
-                                                {val}
-                                              </dd>
-                                            </div>
-                                          ))}
-                                        </dl>
-                                      )}
-                                    </div>
-                                  )}
-                                  {greenwavePoliciesApplied && (
-                                    <p className="text-xs text-signal-green">{greenwavePoliciesApplied}</p>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                          </Fragment>
-                        ))}
+                        {remainingRows.map(renderSettingRowInRow)}
                       </div>
                     )}
                   </>
@@ -3048,15 +2802,17 @@ function SettingRow({
   onBooleanToggle,
 }: SettingRowProps) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const isMultiline = setting.type === 'string' && !setting.sensitive && setting.multiline === true
   // The trap follows the value on screen, so typing 0 shows it before saving.
   const trap = valueTrap(setting, isEditing ? editValue : setting.value)
 
   // Focus input when editing starts
   useEffect(() => {
-    if (isEditing && inputRef.current) {
-      inputRef.current.focus()
+    if (isEditing) {
+      ;(isMultiline ? textareaRef.current : inputRef.current)?.focus()
     }
-  }, [isEditing])
+  }, [isEditing, isMultiline])
 
   // De-emphasis without a layout change: the row keeps its height and value.
   const disabledClass = disabled ? ' cursor-not-allowed opacity-50' : ''
@@ -3088,25 +2844,40 @@ function SettingRow({
     return (
       <div className="py-3 space-y-2">
         <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
-        <Input
-          ref={inputRef}
-          type={setting.type === 'integer' ? 'number' : setting.sensitive ? 'password' : 'text'}
-          min={safeMin}
-          max={safeMax}
-          step={setting.type === 'integer' ? 1 : undefined}
-          autoComplete={setting.sensitive ? 'new-password' : 'off'}
-          value={editValue}
-          placeholder={isUnrevealedSecret ? 'Enter new value to replace' : undefined}
-          disabled={disabled}
-          onChange={(e) => onSetEditValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !saveBlocked) onSave()
-            if (e.key === 'Escape') onCancelEdit()
-          }}
-          className="h-9 font-mono text-sm"
-          aria-label={`Edit ${setting.env_var}`}
-          aria-invalid={numericError ? true : undefined}
-        />
+        {isMultiline ? (
+          <Textarea
+            ref={textareaRef}
+            rows={3}
+            value={editValue}
+            disabled={disabled}
+            onChange={(e) => onSetEditValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') onCancelEdit()
+            }}
+            className="font-mono text-sm"
+            aria-label={`Edit ${setting.env_var}`}
+          />
+        ) : (
+          <Input
+            ref={inputRef}
+            type={setting.type === 'integer' ? 'number' : setting.sensitive ? 'password' : 'text'}
+            min={safeMin}
+            max={safeMax}
+            step={setting.type === 'integer' ? 1 : undefined}
+            autoComplete={setting.sensitive ? 'new-password' : 'off'}
+            value={editValue}
+            placeholder={isUnrevealedSecret ? 'Enter new value to replace' : undefined}
+            disabled={disabled}
+            onChange={(e) => onSetEditValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !saveBlocked) onSave()
+              if (e.key === 'Escape') onCancelEdit()
+            }}
+            className="h-9 font-mono text-sm"
+            aria-label={`Edit ${setting.env_var}`}
+            aria-invalid={numericError ? true : undefined}
+          />
+        )}
         {numericError && <p role="alert" className="text-xs text-signal-red">{numericError}</p>}
         {trap && <ValueTrap text={trap} />}
         {hint && <p className="text-xs text-text-quaternary">{hint}</p>}
@@ -3177,7 +2948,7 @@ function SettingRow({
               type="button"
               onClick={onStartEdit}
               disabled={disabled}
-              className={`block max-w-full cursor-pointer truncate rounded px-1 py-0.5 text-left font-mono text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary${disabledClass}`}
+              className={`block max-w-full cursor-pointer ${isMultiline ? 'whitespace-pre-line break-words' : 'truncate'} rounded px-1 py-0.5 text-left font-mono text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary${disabledClass}`}
               aria-label={`Edit ${setting.env_var}`}
             >
               {displayValue || <span className="italic text-text-tertiary">(empty)</span>}

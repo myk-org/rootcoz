@@ -74,37 +74,17 @@ class ExportContext:
             the pushed job; empty when the job has no metadata row. Exporters
             never touch storage, so this is resolved by the push pipeline.
         tags: Job-level tags from the root analysis result (preserved for child
-            pushes) used by exporters such as Greenwave for tag-regex
-            extraction.
-        subject_identifier: Artifact identifier (e.g. build NVR) for gating
-            waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER``
-            when configured (failing closed with HTTP 422 on unresolved
-            placeholders), and only when that template is unset falls back to a
-            matched ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``,
-            or ``<job_name>`` (HTTP 422 if empty); explicit ``""`` fails
-            validation (HTTP 422).
-        waiver_comment: Optional extra human note appended on a new line below
-            the 3-line base RootCoz WaiverDB comment (preserves intentional
-            ``\\n`` line breaks). ``None`` resolves from
-            ``GREENWAVE_DEFAULT_WAIVER_COMMENT`` if configured and resolved
-            (otherwise omitted); explicit ``""`` suppresses the template and
-            sends only the base comment (never raises HTTP 422).
-        product_version: Product version (e.g. ``product-1.0``) for WaiverDB
-            waivers. ``None`` resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION``
-            when configured (failing closed with HTTP 422 on unresolved
-            placeholders), and only when that template is unset falls back to
-            ``job_metadata.version`` (HTTP 422 if unavailable); explicit ``""``
-            fails validation (HTTP 422).
-        testcase: Existing failed gating testcase name to waive in WaiverDB.
-            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` when
-            configured (failing closed with HTTP 422 on unresolved
-            placeholders), and only when that template is unset falls back to
-            the scoped ``job_name`` (HTTP 422 if empty); explicit ``""`` fails
-            validation (HTTP 422).
+            pushes).
+        waiver: Optional WaiverDB gating metadata dict stored with the job
+            (``subject_type``, ``subject_identifier``, ``product_version``,
+            ``testcases``).
+        waiver_comment: Optional additional WaiverDB comment. When non-empty,
+            appended on a new line after the admin-generated waiver comment
+            rendered from ``greenwave_default_waiver_comment``.
+        testcase: Optional single gating testcase name to waive in WaiverDB.
         testcases: Optional ordered list of gating testcase names to waive in
-            WaiverDB (multi-select). When provided, takes precedence over
-            ``testcase``; empty lists or blank entries fail validation
-            (HTTP 422).
+            WaiverDB (multi-select). Must be a subset of ``waiver["testcases"]``;
+            omitting selects all testcases from ``waiver["testcases"]``.
         effective_classifications: Human classification overrides keyed by
             ``(test_name, child_job_name, child_build_number)`` — the scope
             keys ``storage.get_all_effective_classifications`` returns
@@ -128,9 +108,8 @@ class ExportContext:
     analysis_timestamp: int | None = None
     job_metadata: dict[str, Any] = field(default_factory=dict)
     tags: list[str] = field(default_factory=list)
-    subject_identifier: str | None = None
+    waiver: dict[str, Any] | None = None
     waiver_comment: str | None = None
-    product_version: str | None = None
     testcase: str | None = None
     testcases: list[str] | None = None
     effective_classifications: dict[tuple[str, str, int], str] = field(
@@ -203,13 +182,10 @@ class Exporter(ABC):
     #: Greenwave) must set this to ``True`` so the overrides are fetched.
     needs_effective_classifications: bool = False
 
-    #: Whether this exporter writes gating-relevant records whose subject
-    #: must identify a build/artifact (e.g. WaiverDB waivers under
-    #: ``subject_type=product-build``).  When ``True``, the exporter must not
-    #: be pushed from a context lacking an explicit
-    #: :attr:`ExportContext.subject_identifier`: the automatic push path
-    #: supplies none, and letting the exporter fall back to the CI
-    #: ``job_name`` would write a job name as the gating subject.
+    #: Whether this exporter writes gating-relevant records (e.g. WaiverDB
+    #: waivers via :attr:`ExportContext.waiver`) that require explicit human
+    #: review/confirmation and must never be triggered by the automatic push
+    #: path.
     requires_subject_identifier: bool = False
 
     @property

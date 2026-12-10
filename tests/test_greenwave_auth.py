@@ -61,6 +61,7 @@ def _settings(**kwargs: Any) -> Settings:
 
 def _bearer_settings() -> Settings:
     return _settings(
+        enable_greenwave=True,
         greenwave_url=WAIVERDB_URL,
         greenwave_auth_mode="bearer",
         greenwave_api_token=SecretStr("wdb-token"),  # pragma: allowlist secret
@@ -1132,7 +1133,7 @@ class TestKerberosMode:
         self, overrides: dict[str, Any]
     ):
         """Valid Kerberos SPN components pass greenwave_krb5_component_error and enable exporter."""
-        settings = _kerberos_settings(**overrides)
+        settings = _kerberos_settings(**{"enable_greenwave": True, **overrides})
         assert greenwave_krb5_component_error(settings, "kerberos") is None
         assert settings.greenwave_enabled is True
 

@@ -1,8 +1,17 @@
-import { useState, useCallback, useRef, useEffect } from 'react'
+import { useState, useCallback, useMemo, useRef, useEffect } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { api, ApiError, apiDetailMessages, extractApiDetail } from '@/lib/api'
+import {
+  dedupeStrings,
+  MAX_GREENWAVE_TESTCASES,
+  MAX_WAIVER_PRODUCT_VERSION_LEN,
+  MAX_WAIVER_SUBJECT_IDENTIFIER_LEN,
+  MAX_WAIVER_SUBJECT_TYPE_LEN,
+  MAX_WAIVER_TESTCASE_LEN,
+} from '@/lib/greenwaveDefaults'
 import { patchSearchParams, readEnumParam } from '@/lib/urlState'
 import { toIntInRange, PROW_JOB_NAME_RE, PROW_BUILD_ID_RE } from '@/lib/utils'
 import { extractSuiteNameFromXml, validateFileJobName } from '@/lib/junitXml'
@@ -19,7 +28,7 @@ import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { Send, Upload, Loader2, Link2, X } from 'lucide-react'
-import type { DefaultServerSettings } from '@/types'
+import type { DefaultServerSettings, WaiverConfig } from '@/types'
 import { useAuth } from '@/lib/auth'
 
 const DUPLICATE_PREFIX = 'Duplicate additional repo names: '
@@ -134,6 +143,12 @@ export function NewAnalysisPage() {
   // Tags
   const [tags, setTags] = useState<string[]>([])
   const [tagInput, setTagInput] = useState('')
+
+  // Greenwave / Waiver (optional)
+  const [waiverSubjectType, setWaiverSubjectType] = useState('')
+  const [waiverSubjectIdentifier, setWaiverSubjectIdentifier] = useState('')
+  const [waiverProductVersion, setWaiverProductVersion] = useState('')
+  const [waiverTestcasesText, setWaiverTestcasesText] = useState('')
 
   // Advanced
   const [getArtifacts, setGetArtifacts] = useState(true)
@@ -298,14 +313,81 @@ export function NewAnalysisPage() {
 
   const xmlJobNameError = inputMode === 'paste' ? validateFileJobName(xmlJobName) : null
 
+  const { waiverPayload, waiverValidationError } = useMemo(() => {
+    const subjectType = waiverSubjectType.trim()
+    const subjectIdentifier = waiverSubjectIdentifier.trim()
+    const productVersion = waiverProductVersion.trim()
+    const rawLines = waiverTestcasesText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const anyFilled = Boolean(
+      subjectType || subjectIdentifier || productVersion || rawLines.length > 0,
+    )
+    if (!anyFilled) {
+      return { waiverPayload: undefined as WaiverConfig | undefined, waiverValidationError: null as string | null }
+    }
+    const allFilled = Boolean(
+      subjectType && subjectIdentifier && productVersion && rawLines.length > 0,
+    )
+    if (!allFilled) {
+      return {
+        waiverPayload: undefined as WaiverConfig | undefined,
+        waiverValidationError:
+          'Fill in all four waiver fields (subject type, subject identifier, product version, and at least one testcase) or leave all blank.',
+      }
+    }
+    if (subjectType.length > MAX_WAIVER_SUBJECT_TYPE_LEN) {
+      return {
+        waiverPayload: undefined as WaiverConfig | undefined,
+        waiverValidationError: `Subject type must be at most ${MAX_WAIVER_SUBJECT_TYPE_LEN} characters.`,
+      }
+    }
+    if (subjectIdentifier.length > MAX_WAIVER_SUBJECT_IDENTIFIER_LEN) {
+      return {
+        waiverPayload: undefined as WaiverConfig | undefined,
+        waiverValidationError: `Subject identifier must be at most ${MAX_WAIVER_SUBJECT_IDENTIFIER_LEN} characters.`,
+      }
+    }
+    if (productVersion.length > MAX_WAIVER_PRODUCT_VERSION_LEN) {
+      return {
+        waiverPayload: undefined as WaiverConfig | undefined,
+        waiverValidationError: `Product version must be at most ${MAX_WAIVER_PRODUCT_VERSION_LEN} characters.`,
+      }
+    }
+    if (rawLines.length > MAX_GREENWAVE_TESTCASES) {
+      return {
+        waiverPayload: undefined as WaiverConfig | undefined,
+        waiverValidationError: `At most ${MAX_GREENWAVE_TESTCASES} testcases are allowed (currently ${rawLines.length}).`,
+      }
+    }
+    if (rawLines.some((tc) => tc.length > MAX_WAIVER_TESTCASE_LEN)) {
+      return {
+        waiverPayload: undefined as WaiverConfig | undefined,
+        waiverValidationError: `Each testcase must be at most ${MAX_WAIVER_TESTCASE_LEN} characters.`,
+      }
+    }
+    const testcases = dedupeStrings(rawLines)
+    return {
+      waiverPayload: {
+        subject_type: subjectType,
+        subject_identifier: subjectIdentifier,
+        product_version: productVersion,
+        testcases,
+      } satisfies WaiverConfig,
+      waiverValidationError: null as string | null,
+    }
+  }, [waiverSubjectType, waiverSubjectIdentifier, waiverProductVersion, waiverTestcasesText])
+
   const canSubmit =
-    inputMode === 'jenkins'
+    !waiverValidationError &&
+    (inputMode === 'jenkins'
       ? jobName.trim() !== '' && buildNumber !== '' && buildNumber > 0
       : inputMode === 'prow'
       ? PROW_JOB_NAME_RE.test(prowJobName.trim()) && PROW_BUILD_ID_RE.test(prowBuildId.trim())
       : inputMode === 'paste'
       ? rawXml.trim() !== '' && xmlJobNameError === null
-      : rawXml.trim() !== ''
+      : rawXml.trim() !== '')
 
   const deferAiToTestsRepo = !!testsRepoUrl.trim() && !aiProvider && !aiModel
   const aiUnavailable = isAnalysisFormAiUnavailable(providers, providerStatus, { ai_provider: aiProvider, ai_model: aiModel }, peerConfigs, enablePeers, false, canUseServerProviders, canUseFreeProviders, deferAiToTestsRepo)
@@ -385,6 +467,7 @@ export function NewAnalysisPage() {
           return { additional_repos: validRepos }
         })(),
         peer_analysis_max_rounds: maxRounds,
+        ...(waiverPayload && { waiver: waiverPayload }),
       }
 
       if (inputMode === 'jenkins') {
@@ -485,6 +568,7 @@ export function NewAnalysisPage() {
     jiraProjectKey,
     getArtifacts,
     maxArtifactsSize,
+    waiverPayload,
     navigate,
   ])
 
@@ -978,6 +1062,70 @@ export function NewAnalysisPage() {
               )}
               <p className="text-xs text-text-tertiary">Categorize this analysis (e.g. regression, flaky, nightly).</p>
             </div>
+          </Section>
+
+          <hr className="border-border-muted" />
+
+          {/* Greenwave / Waiver */}
+          <Section title="Greenwave / Waiver" dotColor="bg-signal-green">
+            <p className="text-xs text-text-tertiary">
+              Optional WaiverDB metadata attached to this job so reviewed failures can be waived directly from the report.
+            </p>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <FieldLabel htmlFor="waiver-subject-type">Subject type</FieldLabel>
+                <Input
+                  id="waiver-subject-type"
+                  value={waiverSubjectType}
+                  onChange={(e) => setWaiverSubjectType(e.target.value)}
+                  placeholder="e.g. product-build"
+                  className="font-mono"
+                  aria-describedby={waiverValidationError ? 'waiver-validation-error' : undefined}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <FieldLabel htmlFor="waiver-product-version">Product version</FieldLabel>
+                <Input
+                  id="waiver-product-version"
+                  value={waiverProductVersion}
+                  onChange={(e) => setWaiverProductVersion(e.target.value)}
+                  placeholder="e.g. product-1.0"
+                  className="font-mono"
+                  aria-describedby={waiverValidationError ? 'waiver-validation-error' : undefined}
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <FieldLabel htmlFor="waiver-subject-identifier">Subject identifier</FieldLabel>
+              <Input
+                id="waiver-subject-identifier"
+                value={waiverSubjectIdentifier}
+                onChange={(e) => setWaiverSubjectIdentifier(e.target.value)}
+                placeholder="e.g. my-package-1.0.0-1"
+                className="font-mono"
+                aria-describedby={waiverValidationError ? 'waiver-validation-error' : undefined}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <FieldLabel htmlFor="waiver-testcases">Testcases</FieldLabel>
+              <Textarea
+                id="waiver-testcases"
+                rows={3}
+                value={waiverTestcasesText}
+                onChange={(e) => setWaiverTestcasesText(e.target.value)}
+                placeholder="One testcase per line"
+                className="rounded-md font-mono text-xs"
+                aria-describedby={waiverValidationError ? 'waiver-validation-error' : 'waiver-testcases-hint'}
+              />
+              <p id="waiver-testcases-hint" className="text-xs text-text-tertiary">
+                One testcase per line (duplicate lines are removed; max {MAX_GREENWAVE_TESTCASES}).
+              </p>
+            </div>
+            {waiverValidationError && (
+              <p id="waiver-validation-error" role="alert" className="text-xs text-signal-red">
+                {waiverValidationError}
+              </p>
+            )}
           </Section>
 
           {inputMode === 'jenkins' && (

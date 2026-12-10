@@ -41,46 +41,38 @@ describe('pushToExporter', () => {
     expect(postSpy.mock.calls.some((c) => String(c[0]).includes('push-reportportal'))).toBe(false)
   })
 
-  it('encodes non-empty product_version and testcase and omits blank/whitespace values', async () => {
+  it('encodes non-empty testcase and omits blank/whitespace values', async () => {
     postSpy.mockResolvedValue({ success: true, message: 'ok' } as never)
     await pushToExporter('job-9', 'greenwave', {}, {
-      subject_identifier: 'my-nvr-1.0',
-      product_version: ' rhel-9.4 ',
-      testcase: ' cvp.redhat.test/suite a ',
+      testcase: ' product.test/suite a ',
     })
     expect(postSpy).toHaveBeenCalledWith(
-      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0&product_version=rhel-9.4&testcase=cvp.redhat.test%2Fsuite+a',
+      '/results/job-9/push/greenwave?testcase=product.test%2Fsuite+a',
     )
 
     postSpy.mockClear()
     await pushToExporter('job-9', 'greenwave', {}, {
-      subject_identifier: 'my-nvr-1.0',
-      product_version: '   ',
-      testcase: '',
+      testcase: '   ',
     })
-    expect(postSpy).toHaveBeenCalledWith(
-      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0',
-    )
+    expect(postSpy).toHaveBeenCalledWith('/results/job-9/push/greenwave')
   })
 
   it('serializes multiple testcases as repeated testcase query params, trimming blanks and deduplicating', async () => {
     postSpy.mockResolvedValue({ success: true, message: 'ok' } as never)
     await pushToExporter('job-9', 'greenwave', {}, {
-      subject_identifier: 'my-nvr-1.0',
-      product_version: 'rhel-9.4',
       testcase: [' tc.a ', 'tc.b', '', 'tc.a', 'tc.c'],
+      waiver_comment: 'Reviewed by bob',
     })
     expect(postSpy).toHaveBeenCalledWith(
-      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0&product_version=rhel-9.4&testcase=tc.a&testcase=tc.b&testcase=tc.c',
+      '/results/job-9/push/greenwave?testcase=tc.a&testcase=tc.b&testcase=tc.c&waiver_comment=Reviewed+by+bob',
     )
 
     postSpy.mockClear()
     await pushToExporter('job-9', 'greenwave', {}, {
-      subject_identifier: 'my-nvr-1.0',
       testcase: ['tc.only'],
     })
     expect(postSpy).toHaveBeenCalledWith(
-      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0&testcase=tc.only',
+      '/results/job-9/push/greenwave?testcase=tc.only',
     )
   })
 
@@ -88,37 +80,34 @@ describe('pushToExporter', () => {
     postSpy.mockResolvedValue({ success: true, message: 'ok' } as never)
 
     await pushToExporter('job-9', 'greenwave', {}, {
-      subject_identifier: 'my-nvr-1.0',
       waiver_comment: '',
-      product_version: 'rhel-9',
-      testcase: 'cnv.tc',
+      testcase: 'suite.tc',
     })
     expect(postSpy).toHaveBeenCalledWith(
-      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0&waiver_comment=&product_version=rhel-9&testcase=cnv.tc',
+      '/results/job-9/push/greenwave?testcase=suite.tc&waiver_comment=',
     )
 
     postSpy.mockClear()
     await pushToExporter('job-9', 'greenwave', {}, {
-      subject_identifier: 'my-nvr-1.0',
       waiver_comment: '   ',
     })
     expect(postSpy).toHaveBeenCalledWith(
-      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0&waiver_comment=',
+      '/results/job-9/push/greenwave?waiver_comment=',
     )
 
     postSpy.mockClear()
     await pushToExporter('job-9', 'greenwave', {}, {
-      subject_identifier: 'my-nvr-1.0',
+      testcase: 'suite.tc',
       waiver_comment: undefined,
     })
     expect(postSpy).toHaveBeenCalledWith(
-      '/results/job-9/push/greenwave?subject_identifier=my-nvr-1.0',
+      '/results/job-9/push/greenwave?testcase=suite.tc',
     )
   })
 })
 
 describe('useExporterPush', () => {
-  it('builds the generic plugin URL with only the non-empty params', async () => {
+  it('builds the generic plugin URL with scope and waiver params', async () => {
     postSpy.mockResolvedValue({ success: true, message: 'ok' } as never)
     render(
       <HookHarness
@@ -126,14 +115,14 @@ describe('useExporterPush', () => {
         plugin="greenwave"
         childJobName="child-a"
         childBuildNumber={7}
-        extra={{ subject_identifier: '   ', waiver_comment: 'known flake' }}
+        extra={{ testcase: ['tc.1'], waiver_comment: 'known flake' }}
       />,
     )
     fireEvent.click(screen.getByTestId('push'))
 
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(
-        '/results/job-1/push/greenwave?child_job_name=child-a&child_build_number=7&waiver_comment=known+flake',
+        '/results/job-1/push/greenwave?child_job_name=child-a&child_build_number=7&testcase=tc.1&waiver_comment=known+flake',
       )
     })
   })
@@ -163,13 +152,13 @@ describe('useExporterPush', () => {
 
   it('surfaces the server detail message on error', async () => {
     postSpy.mockRejectedValueOnce(
-      new ApiError(422, 'Unprocessable Entity', { detail: 'subject_identifier is required for waivers' }),
+      new ApiError(422, 'Unprocessable Entity', { detail: 'No waiver metadata attached to this job' }),
     )
     render(<HookHarness jobId="job-1" plugin="greenwave" />)
     fireEvent.click(screen.getByTestId('push'))
 
     await waitFor(() => {
-      expect(screen.getByTestId('error').textContent).toBe('subject_identifier is required for waivers')
+      expect(screen.getByTestId('error').textContent).toBe('No waiver metadata attached to this job')
     })
     expect(screen.getByTestId('result').textContent).toBe('')
   })

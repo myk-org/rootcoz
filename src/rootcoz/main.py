@@ -136,6 +136,7 @@ from rootcoz.comment_enrichment import (
     fetch_jira_ticket_status,
 )
 from rootcoz.config import (
+    DEFAULT_GREENWAVE_WAIVER_COMMENT,
     RESULTS_RETENTION_DAYS_MAX,
     SQLITE_INT_MAX,
     Settings,
@@ -145,7 +146,6 @@ from rootcoz.config import (
     jira_availability,
     jira_unavailable_reason,
     normalize_greenwave_auth_mode,
-    normalize_greenwave_subject_type,
     normalize_jira_auth_mode,
     parse_peer_configs,
     parse_repo_ref,
@@ -221,16 +221,9 @@ from rootcoz.exporters.greenwave_auth import (
     scrub_greenwave_paths,
 )
 from rootcoz.exporters.greenwave_exporter import (
-    _MAX_GREENWAVE_TESTCASES,
+    MAX_GREENWAVE_TESTCASES,
     GreenwaveExporter,
-    extract_greenwave_tag_vars,
     normalize_waiverdb_api_base,
-    resolve_greenwave_defaults,
-)
-from rootcoz.exporters.greenwave_policies import (
-    GreenwavePolicyFetchError,
-    inspect_greenwave_policies,
-    suggest_greenwave_testcases,
 )
 from rootcoz.exporters.reportportal import (
     INVALID_STORED_FAILURES,
@@ -6361,7 +6354,10 @@ async def _enqueue_ci_source_analysis(
             initial_result["request_params"]["reanalyzed_to_job_ids"] = list(
                 prior_links
             )
-    await save_result(job_id, initial_build_url, initial_status, initial_result)
+    waiver_dict = body.waiver.model_dump() if body.waiver else None
+    await save_result(
+        job_id, initial_build_url, initial_status, initial_result, waiver=waiver_dict
+    )
     notify_active_count_changed()
     notify_dashboard_changed()
 
@@ -8055,6 +8051,8 @@ async def analyze_submitted_job(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    if stored.get("waiver") is not None:
+        unified_fields["waiver"] = stored["waiver"]
     if body is not None:
         for field_name in body.model_fields_set:
             unified_fields[field_name] = getattr(body, field_name)
@@ -8216,6 +8214,8 @@ async def re_analyze(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    if stored.get("waiver") is not None:
+        unified_fields["waiver"] = stored["waiver"]
     source_cls = CI_SOURCE_REGISTRY.get(analysis_type)
     if source_cls is None:
         raise HTTPException(
@@ -8623,16 +8623,6 @@ async def get_job_result(
                 is not None
             }
     result["child_metadata"] = child_metadata
-    if field_list is None or "greenwave_tag_vars" in field_list:
-        raw_root_tags = (
-            result["result"].get("tags")
-            if isinstance(result.get("result"), dict)
-            else None
-        )
-        result["greenwave_tag_vars"] = extract_greenwave_tag_vars(
-            raw_root_tags if isinstance(raw_root_tags, list) else None,
-            settings.greenwave_tag_pattern,
-        )
     result["capabilities"] = _build_capabilities(settings)
     _attach_slot_queue(result, job_id)
     if result.get("status") in IN_PROGRESS_STATUSES:
@@ -8726,121 +8716,6 @@ async def get_job_tests(
         limit=limit,
     )
     return data
-
-
-@app.get(
-    "/api/results/{job_id}/greenwave-suggestions",
-    operation_id="getGreenwaveSuggestions",
-)
-async def get_greenwave_suggestions(
-    job_id: str,
-    _job_bound: None = Depends(_bind_job_id),
-    child_job_name: str | None = Query(
-        default=None,
-        description="Optional child job name for scoped Greenwave suggestions.",
-    ),
-    child_build_number: int | None = Query(
-        default=None,
-        description="Optional child build number for scoped Greenwave suggestions.",
-    ),
-    subject_identifier: str | None = Query(
-        default=None,
-        description="Optional override for Greenwave subject_identifier.",
-    ),
-    product_version: str | None = Query(
-        default=None,
-        description="Optional override for Greenwave product_version.",
-    ),
-    settings: Settings = _SETTINGS_DEP,
-) -> dict[str, Any]:
-    """Suggest Greenwave gating testcases for a job (viewer+, fail-soft)."""
-    stored = await get_result(job_id)
-    if not stored or not stored.get("result"):
-        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
-
-    result_data = stored["result"]
-    parent_job_name = str(result_data.get("job_name") or "")
-    raw_root_tags = result_data.get("tags")
-    root_tags = (
-        [t for t in raw_root_tags if isinstance(t, str)]
-        if isinstance(raw_root_tags, list)
-        else []
-    )
-    try:
-        scoped_result, scoped_job_name, scoped_build = _resolve_push_scope(
-            result_data, child_job_name, child_build_number
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    job_metadata = await _resolve_effective_job_metadata(
-        child_job_name, parent_job_name, settings=settings
-    )
-    context = ExportContext(
-        job_id=job_id,
-        job_name=str(scoped_result.get("job_name") or ""),
-        build_number=str(resolve_display_build_id(scoped_result)),
-        jenkins_url="",
-        failures=[],
-        report_url="",
-        child_job_name=child_job_name,
-        child_build_number=child_build_number,
-        job_metadata=job_metadata,
-        tags=root_tags,
-    )
-    defaults = resolve_greenwave_defaults(context, settings=settings)
-
-    effective_subject_identifier = (
-        (sanitize_gating_identifier(subject_identifier) or "")
-        if subject_identifier is not None
-        else (defaults.get("subject_identifier") or "")
-    )
-    effective_product_version = (
-        (sanitize_gating_identifier(product_version) or "")
-        if product_version is not None
-        else (defaults.get("product_version") or "")
-    )
-    effective_subject_type = normalize_greenwave_subject_type(
-        settings.greenwave_subject_type
-    )
-    effective_job_name = (
-        strip_gating_text(scoped_job_name or "").strip()
-        or strip_gating_text(str(scoped_result.get("job_name") or "")).strip()
-    )
-    raw_build = scoped_build or resolve_display_build_id(scoped_result)
-    effective_build_number: int | None = None
-    if isinstance(raw_build, int) and not isinstance(raw_build, bool) and raw_build > 0:
-        effective_build_number = raw_build
-    elif isinstance(raw_build, str):
-        cleaned_build = raw_build.strip()
-        if cleaned_build.isascii() and cleaned_build.isdigit():
-            parsed_build = int(cleaned_build)
-            if parsed_build > 0:
-                effective_build_number = parsed_build
-
-    try:
-        return await suggest_greenwave_testcases(
-            settings,
-            job_name=effective_job_name,
-            build_number=effective_build_number,
-            tier=str(job_metadata.get("tier") or ""),
-            team=str(job_metadata.get("team") or ""),
-            subject_type=effective_subject_type,
-            product_version=effective_product_version,
-            subject_identifier=effective_subject_identifier,
-        )
-    except (GreenwavePolicyFetchError, ExporterPrerequisiteError) as exc:
-        return {
-            "configured": bool(settings.greenwave_policy_url),
-            "subject_type": effective_subject_type,
-            "product_version": effective_product_version,
-            "subject_identifier": effective_subject_identifier,
-            "recommended_testcase": "",
-            "recommendation_reason": "",
-            "decision_checked": False,
-            "candidates": [],
-            "error": str(exc),
-        }
 
 
 @app.get("/api/results/{job_id}/full", operation_id="getJobResultFull")
@@ -11565,23 +11440,10 @@ def _build_capabilities(settings: Settings) -> dict[str, Any]:
         "exporters": _available_exporters(settings),
         "reportportal_project": settings.reportportal_project or "",
         "public_base_url": public_base_url or "",
-        "greenwave_policy_configured": bool(settings.greenwave_policy_url),
-        "greenwave_defaults": {
-            "subject_identifier": sanitize_gating_identifier(
-                settings.greenwave_default_subject_identifier
-            )
-            or "",
-            "testcase": sanitize_gating_identifier(settings.greenwave_default_testcase)
-            or "",
-            "product_version": sanitize_gating_identifier(
-                settings.greenwave_default_product_version
-            )
-            or "",
-            "waiver_comment": sanitize_gating_free_text(
-                settings.greenwave_default_waiver_comment
-            )
-            or "",
-        },
+        "greenwave_default_waiver_comment": (
+            sanitize_gating_free_text(settings.greenwave_default_waiver_comment)
+            or DEFAULT_GREENWAVE_WAIVER_COMMENT
+        ),
         "feedback_enabled": settings.feedback_enabled
         and bool(settings.ai_provider)
         and bool(settings.ai_model),
@@ -15041,6 +14903,91 @@ def _normalize_preserving_blank(
     return normalizer(value) or ""
 
 
+@app.get(
+    "/api/results/{job_id}/greenwave-status",
+    operation_id="getGreenwaveStatus",
+)
+async def get_greenwave_status(
+    job_id: str,
+    request: Request,
+    settings: Settings = _SETTINGS_DEP,
+    _job: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Query WaiverDB for the current waiver status of a job's testcases (viewer+)."""
+    _require_authenticated(request)
+
+    stored = await get_result(job_id)
+    if not stored:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    if not settings.greenwave_enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="Greenwave integration is disabled or not configured",
+        )
+
+    stored_waiver = stored.get("waiver")
+    if not isinstance(stored_waiver, dict) or not stored_waiver:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "This job has no waiver metadata. "
+                "Send a waiver object when submitting the analysis."
+            ),
+        )
+
+    def _safe_waiverdb_error(exc: Exception) -> str:
+        raw = str(exc) or exc.__class__.__name__
+        return scrub_greenwave_paths(
+            redact_urls_in_text(strip_control_chars(raw)),
+            settings,
+        )
+
+    try:
+        subject_type, subject_identifier, product_version, _ = (
+            GreenwaveExporter.validate_waiver_metadata(stored_waiver)
+        )
+        user_sso_tokens: UserSSOGreenwaveTokens | None = None
+        if normalize_greenwave_auth_mode(settings.greenwave_auth_mode) == "sso":
+            principal = auth_principal.get_principal(request)
+            delegated = await auth_sso_tokens.resolve_redhat_sso_tokens(
+                settings,
+                session_token=principal.auth_session_token,
+                auth_strategy=principal.auth_strategy,
+                auth_provider=principal.auth_provider,
+            )
+            user_sso_tokens = UserSSOGreenwaveTokens.from_delegated(delegated)
+        exporter = GreenwaveExporter(settings, user_sso_tokens=user_sso_tokens)
+    except auth_sso_tokens.DelegatedTokenError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except ExporterPrerequisiteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (TimeoutError, OSError, TypeError, RuntimeError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=_safe_waiverdb_error(exc)) from exc
+
+    try:
+        with exporter:
+            testcases_status = await exporter.fetch_waiver_status(stored_waiver)
+    except ExporterPrerequisiteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError, TimeoutError, OSError) as exc:
+        safe_detail = _safe_waiverdb_error(exc)
+        logger.warning(
+            "WaiverDB status check failed for job %s: %s",
+            job_id,
+            safe_detail,
+        )
+        raise HTTPException(status_code=502, detail=safe_detail) from exc
+
+    return {
+        "job_id": job_id,
+        "subject_type": subject_type,
+        "subject_identifier": subject_identifier,
+        "product_version": product_version,
+        "testcases": testcases_status,
+    }
+
+
 @app.post(
     "/results/{job_id}/push/{plugin_name}",
     operation_id="pushToExporter",
@@ -15055,73 +15002,21 @@ async def push_to_exporter(
     child_build_number: int | None = Query(
         default=None, description="Child build number for pipeline child push"
     ),
-    subject_identifier: str | None = Query(
-        default=None,
-        description=(
-            "Artifact/build identifier (e.g. build NVR). For Greenwave "
-            "WaiverDB pushes, when omitted resolves from "
-            "GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER when configured (supporting "
-            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
-            "{ver} from built-in build-tag extraction when "
-            "GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
-            "placeholder is unresolved). Only when that template is unset "
-            "falls back to a matched build tag (built-in or "
-            "GREENWAVE_TAG_PATTERN), <job_name>-<build_number>, or "
-            "<job_name>; explicit blank or unresolved values fail with HTTP "
-            "422."
-        ),
-    ),
     waiver_comment: str | None = Query(
         default=None,
         description=(
-            "Optional extra note appended on a new line below the 3-line base "
-            "RootCoz WaiverDB comment (which always records pusher, reviewers, "
-            "report/job reference, and classifications). Supports multi-line "
-            "text (\\n preserved). When omitted, uses "
-            "GREENWAVE_DEFAULT_WAIVER_COMMENT if configured (supporting "
-            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
-            "{ver} from built-in build-tag extraction when "
-            "GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN; sending only the base comment when unset "
-            'or unresolved); pass an explicit blank ("") to suppress '
-            "GREENWAVE_DEFAULT_WAIVER_COMMENT and send only the base comment. "
-            "Neither omitted nor blank returns HTTP 422."
-        ),
-    ),
-    product_version: str | None = Query(
-        default=None,
-        description=(
-            "Product version (e.g. product-1.0) for the WaiverDB waiver. For "
-            "Greenwave WaiverDB pushes, when omitted resolves from "
-            "GREENWAVE_DEFAULT_PRODUCT_VERSION when configured (supporting "
-            "{job_name}, {build_number}, {team}, {tier}, {version}, {tag}, "
-            "{ver} from built-in build-tag extraction when "
-            "GREENWAVE_TAG_PATTERN is unset or from a custom "
-            "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-            "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
-            "placeholder is unresolved). Only when that template is unset "
-            "falls back to job_metadata.version; explicit blank or missing "
-            "values fail with HTTP 422."
+            "Optional additional WaiverDB comment. When non-empty, appended on "
+            "a new line after the admin-generated waiver comment rendered from "
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT."
         ),
     ),
     testcase: Annotated[
         list[str] | None,
         Query(
             description=(
-                "Existing failed gating testcase name(s) to waive in WaiverDB "
-                "(repeatable: ?testcase=a&testcase=b). For Greenwave WaiverDB "
-                "pushes, when omitted resolves from GREENWAVE_DEFAULT_TESTCASE "
-                "when configured (supporting {job_name}, {build_number}, {team}, "
-                "{tier}, {version}, {tag}, {ver} from built-in build-tag "
-                "extraction when GREENWAVE_TAG_PATTERN is unset or from a custom "
-                "GREENWAVE_TAG_PATTERN match, plus named capture groups from "
-                "GREENWAVE_TAG_PATTERN; fails closed with HTTP 422 if any "
-                "placeholder is unresolved). Only when that template is unset "
-                "falls back to the scoped job_name; explicit blank or empty "
-                "values fail with HTTP 422."
+                "Optional subset of gating testcase name(s) from the job's "
+                "waiver metadata to waive in WaiverDB (repeatable: "
+                "?testcase=a&testcase=b). Omit to waive all testcases on the job."
             ),
         ),
     ] = None,
@@ -15138,21 +15033,14 @@ async def push_to_exporter(
     username = auth_principal.get_principal(request).username
     safe_username = strip_gating_text(username)
     is_greenwave = _EXPORTER_CLASSES.get(plugin_name) is GreenwaveExporter
-    # Preserve explicit blank query params ("") separately from omitted (None):
-    # blank required gating-identity fields fail 422 instead of falling back to
-    # defaults, while blank waiver_comment suppresses any server template.
-    effective_subject_identifier = _normalize_preserving_blank(
-        subject_identifier, sanitize_gating_identifier
-    )
-    effective_product_version = _normalize_preserving_blank(
-        product_version, sanitize_gating_identifier
-    )
     effective_waiver_comment = _normalize_preserving_blank(
         waiver_comment, sanitize_gating_free_text
     )
     effective_testcases: list[str] | None = None
     effective_testcase: str | None = None
     user_sso_tokens: UserSSOGreenwaveTokens | None = None
+    stored_waiver: dict[str, Any] | None = None
+    resolved_subject_type: str | None = None
     resolved_subject: str | None = None
     resolved_testcases: list[str] | None = None
     resolved_product_version: str | None = None
@@ -15160,12 +15048,12 @@ async def push_to_exporter(
         if (
             is_greenwave
             and testcase is not None
-            and len(testcase) > _MAX_GREENWAVE_TESTCASES
+            and len(testcase) > MAX_GREENWAVE_TESTCASES
         ):
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"Greenwave waiver supports at most {_MAX_GREENWAVE_TESTCASES} "
+                    f"Greenwave waiver supports at most {MAX_GREENWAVE_TESTCASES} "
                     f"testcases per push (got {len(testcase)})"
                 ),
             )
@@ -15188,6 +15076,16 @@ async def push_to_exporter(
             raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
 
         result_data = stored["result"]
+        if isinstance(stored.get("waiver"), dict):
+            stored_waiver = stored["waiver"]
+
+        if is_greenwave and not settings.greenwave_enabled:
+            # Refuse the disabled integration before the unreviewed gate so a
+            # disabled deployment never tells the user to review failures first.
+            raise HTTPException(
+                status_code=400,
+                detail="Greenwave integration is disabled or not configured",
+            )
 
         await _gate_unreviewed_push(
             job_id,
@@ -15206,9 +15104,8 @@ async def push_to_exporter(
                 child_job_name=child_job_name,
                 child_build_number=child_build_number,
                 pushed_by=safe_username,
-                subject_identifier=effective_subject_identifier,
+                waiver=stored_waiver,
                 waiver_comment=effective_waiver_comment,
-                product_version=effective_product_version,
                 testcase=effective_testcase,
                 testcases=effective_testcases,
                 fetch_history=_exporter_needs_history_classifications([plugin_name]),
@@ -15234,6 +15131,7 @@ async def push_to_exporter(
         try:
             if is_greenwave and settings.greenwave_enabled:
                 (
+                    resolved_subject_type,
                     resolved_subject,
                     resolved_testcases,
                     resolved_product_version,
@@ -15260,8 +15158,7 @@ async def push_to_exporter(
             # them, 502 when the IdP refused a refresh or an exchange.
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except ExporterPrerequisiteError as exc:
-            # Missing server-side prerequisite (e.g. GREENWAVE_URL or auth
-            # mode fields) — the configuration, not the client input, is wrong.
+            # Missing prerequisite (waiver metadata, testcase, or config).
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -15306,17 +15203,18 @@ async def push_to_exporter(
             "success" if result.success else "failure"
         )
         exporter_details = (result.details.get("details") or {}) if is_greenwave else {}
+        audited_subject_type = (
+            (exporter_details.get("subject_type") or resolved_subject_type or "")
+            if is_greenwave
+            else ""
+        )
         audited_subject_identifier = (
-            (
-                exporter_details.get("subject_identifier")
-                or context.subject_identifier
-                or ""
-            )
-            if is_greenwave and context is not None
+            (exporter_details.get("subject_identifier") or resolved_subject or "")
+            if is_greenwave
             else ""
         )
         audited_testcases: list[str] | None = None
-        if is_greenwave and context is not None:
+        if is_greenwave:
             raw_audited_testcases = exporter_details.get("testcases")
             if isinstance(raw_audited_testcases, list) and raw_audited_testcases:
                 audited_testcases = list(raw_audited_testcases)
@@ -15337,12 +15235,12 @@ async def push_to_exporter(
                     else context.testcase
                 )
             )
-            if is_greenwave and context is not None
+            if is_greenwave
             else None
         )
         audited_product_version = (
-            (exporter_details.get("product_version") or context.product_version)
-            if is_greenwave and context is not None
+            (exporter_details.get("product_version") or resolved_product_version)
+            if is_greenwave
             else None
         )
         audited_waived_testcases = (
@@ -15371,6 +15269,11 @@ async def push_to_exporter(
                 # own result, which is not kept.
                 **(
                     {
+                        **(
+                            {"subject_type": audited_subject_type}
+                            if audited_subject_type
+                            else {}
+                        ),
                         "subject_identifier": audited_subject_identifier,
                         "waived": int(result.details.get("waived") or 0),
                         "waiver_ids": list(exporter_details.get("waiver_ids") or []),
@@ -15417,7 +15320,17 @@ async def push_to_exporter(
         # says who tried what and why it stopped (never recording waiver_comment).
         refused_details: dict[str, Any] = {"plugin": plugin_name}
         if is_greenwave:
-            refused_subject = resolved_subject or effective_subject_identifier
+            refused_subject_type = resolved_subject_type or (
+                sanitize_gating_identifier(stored_waiver.get("subject_type"))
+                if stored_waiver and isinstance(stored_waiver.get("subject_type"), str)
+                else None
+            )
+            refused_subject = resolved_subject or (
+                sanitize_gating_identifier(stored_waiver.get("subject_identifier"))
+                if stored_waiver
+                and isinstance(stored_waiver.get("subject_identifier"), str)
+                else None
+            )
             raw_refused_testcases: list[str] | None = None
             if resolved_testcases:
                 raw_refused_testcases = resolved_testcases
@@ -15428,7 +15341,7 @@ async def push_to_exporter(
                 # an oversized testcase list before full normalization.
                 raw_refused_testcases = [
                     cleaned
-                    for tc in testcase[:_MAX_GREENWAVE_TESTCASES]
+                    for tc in testcase[:MAX_GREENWAVE_TESTCASES]
                     if (
                         cleaned := _normalize_preserving_blank(
                             tc, sanitize_gating_identifier
@@ -15436,7 +15349,7 @@ async def push_to_exporter(
                     )
                 ]
             refused_testcases = (
-                list(dict.fromkeys(raw_refused_testcases))[:_MAX_GREENWAVE_TESTCASES]
+                list(dict.fromkeys(raw_refused_testcases))[:MAX_GREENWAVE_TESTCASES]
                 if raw_refused_testcases
                 else None
             )
@@ -15445,9 +15358,14 @@ async def push_to_exporter(
                 if refused_testcases and len(refused_testcases) == 1
                 else effective_testcase
             )
-            refused_product_version = (
-                resolved_product_version or effective_product_version
+            refused_product_version = resolved_product_version or (
+                sanitize_gating_identifier(stored_waiver.get("product_version"))
+                if stored_waiver
+                and isinstance(stored_waiver.get("product_version"), str)
+                else None
             )
+            if refused_subject_type:
+                refused_details["subject_type"] = refused_subject_type
             if refused_subject:
                 refused_details["subject_identifier"] = refused_subject
             if refused_testcase:
@@ -15583,9 +15501,8 @@ async def _build_export_context(
     child_job_name: str | None = None,
     child_build_number: int | None = None,
     pushed_by: str = "",
-    subject_identifier: str | None = None,
+    waiver: dict[str, Any] | None = None,
     waiver_comment: str | None = None,
-    product_version: str | None = None,
     testcase: str | None = None,
     testcases: list[str] | None = None,
     fetch_history: bool = True,
@@ -15605,32 +15522,16 @@ async def _build_export_context(
         child_job_name: Optional child job name for scoped push.
         child_build_number: Optional child build number.
         pushed_by: Username of the user who triggered the push.
-        waiver_comment: Optional extra note appended on a new line below the
-            3-line base RootCoz WaiverDB comment (multi-line text with ``\\n``
-            preserved). ``None`` uses ``GREENWAVE_DEFAULT_WAIVER_COMMENT``
-            when configured and resolved (otherwise sends only the base
-            comment); explicit ``""`` suppresses the template and sends only
-            the base comment (neither returns HTTP 422).
-        product_version: Product version for WaiverDB waivers. ``None``
-            resolves from ``GREENWAVE_DEFAULT_PRODUCT_VERSION`` when configured
-            (failing closed with HTTP 422 on unresolved placeholders), and only
-            when that template is unset falls back to ``job_metadata.version``
-            (HTTP 422 if unavailable); explicit ``""`` fails validation
-            (HTTP 422).
-        testcase: Existing failed gating testcase name to waive in WaiverDB.
-            ``None`` resolves from ``GREENWAVE_DEFAULT_TESTCASE`` when
-            configured (failing closed with HTTP 422 on unresolved
-            placeholders), and only when that template is unset falls back to
-            the scoped ``job_name`` (HTTP 422 if empty); explicit ``""`` fails
-            validation (HTTP 422).
-        subject_identifier: Artifact/build identifier (e.g. build NVR) for
-            WaiverDB waivers. ``None`` resolves from
-            ``GREENWAVE_DEFAULT_SUBJECT_IDENTIFIER`` when configured (failing
-            closed with HTTP 422 on unresolved placeholders), and only when
-            that template is unset falls back to a matched
-            ``GREENWAVE_TAG_PATTERN`` tag, ``<job_name>-<build_number>``, or
-            ``<job_name>`` (HTTP 422 if empty); explicit ``""`` fails
-            validation (HTTP 422).
+        waiver: Optional WaiverDB gating metadata dict stored with the job
+            (``subject_type``, ``subject_identifier``, ``product_version``,
+            ``testcases``).
+        waiver_comment: Optional additional WaiverDB comment. When non-empty,
+            appended on a new line after the admin-generated waiver comment
+            rendered from ``greenwave_default_waiver_comment``.
+        testcase: Optional single gating testcase name (must be in
+            ``waiver["testcases"]``) to waive in WaiverDB.
+        testcases: Optional ordered list of gating testcase names (subset of
+            ``waiver["testcases"]``) to waive in WaiverDB.
         fetch_history: When ``False``, skip the per-test history classification
             lookups (they hit the DB once per unique test name).  Set to
             ``False`` when no target exporter reads
@@ -15666,7 +15567,7 @@ async def _build_export_context(
     report_url = f"{base_url}/results/{job_id}" if base_url else ""
     # The top-level job name and tags, read before scoping replaces result_data
     # with the child subtree: child pushes inherit parent metadata fallback and
-    # root job tags (e.g. build tags used by GREENWAVE_TAG_PATTERN).
+    # root job tags.
     parent_job_name = result_data.get("job_name", "")
     raw_root_tags = result_data.get("tags")
     root_tags = (
@@ -15830,14 +15731,9 @@ async def _build_export_context(
         analysis_timestamp=analysis_timestamp,
         job_metadata=job_metadata,
         tags=root_tags,
-        subject_identifier=_normalize_preserving_blank(
-            subject_identifier, sanitize_gating_identifier
-        ),
+        waiver=waiver,
         waiver_comment=_normalize_preserving_blank(
             waiver_comment, sanitize_gating_free_text
-        ),
-        product_version=_normalize_preserving_blank(
-            product_version, sanitize_gating_identifier
         ),
         testcase=_normalize_preserving_blank(testcase, sanitize_gating_identifier),
         testcases=(
@@ -23848,18 +23744,10 @@ async def _test_greenwave_connection(
         message = (
             f"WaiverDB at {redacted_url} is reachable and authenticated via {mode}"
         )
-    if settings.greenwave_subject_type:
-        message += f" (subject_type: {settings.greenwave_subject_type})"
-    else:
-        message += (
-            " (subject_type not set — configure GREENWAVE_SUBJECT_TYPE or use "
-            "Import defaults from Greenwave before pushing waivers)"
-        )
     return _test_result(
         True,
         message,
         auth_mode=mode,
-        subject_type=settings.greenwave_subject_type,
     )
 
 
@@ -23995,39 +23883,6 @@ async def test_integration_connection(
         else tester(get_settings())
     )
     return await _finish_integration_test(key, principal.username, probe)
-
-
-@app.get("/api/admin/greenwave/policies", operation_id="getGreenwavePolicies")
-async def get_greenwave_policies(
-    request: Request,
-    query: str | None = Query(
-        default=None,
-        max_length=256,
-        description=(
-            "Optional case-insensitive substring filter across policy id, "
-            "decision_context, product_versions, and test_case_name. "
-            "Defaults to GREENWAVE_PRODUCT when omitted."
-        ),
-    ),
-    policy_url: str | None = Query(
-        default=None,
-        description=(
-            "Optional Greenwave API base URL override to inspect before "
-            "saving GREENWAVE_POLICY_URL."
-        ),
-    ),
-    settings: Settings = _SETTINGS_DEP,
-) -> dict[str, Any]:
-    """Inspect Greenwave gating policies and synthesize suggested defaults (admin)."""
-    _require_admin(request)
-    try:
-        return await inspect_greenwave_policies(
-            settings, query=query, policy_url=policy_url
-        )
-    except ExporterPrerequisiteError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except GreenwavePolicyFetchError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 #: Integrations a caller may test against their OWN saved credential row.

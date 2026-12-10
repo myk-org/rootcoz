@@ -64,8 +64,6 @@ from rootcoz.config import (
     safe_parse_repo_ref,
     update_db_settings_cache,
     validate_greenwave_krb5_component,
-    validate_greenwave_product,
-    validate_greenwave_subject_type,
     validate_greenwave_url,
 )
 from rootcoz.encryption import (
@@ -76,7 +74,6 @@ from rootcoz.encryption import (
     strip_sensitive_from_response,
 )
 from rootcoz.exporters.datadog import DATADOG_SITES, normalize_datadog_site
-from rootcoz.exporters.greenwave_policies import clear_policy_cache
 from rootcoz.logging_context import enable_log_file
 from rootcoz.prow_validation import normalize_prow_url
 from rootcoz.tag_facets import (
@@ -97,7 +94,6 @@ from rootcoz.url_utils import (
 )
 from rootcoz.utils import (
     sanitize_gating_free_text,
-    sanitize_gating_identifier,
 )
 
 logger = get_child_logger(__name__)
@@ -401,12 +397,20 @@ class SettingSpec:
     section_collapsible: bool = False
     group: str | None = None
     hint: str | None = None
+    multiline: bool = False
     value_traps: dict[str, str] | None = None
     pre_validate_model: bool = False
     sidecar_bridge: bool = False
     log_file_hook: bool = False
     jira_verified_invalidating: bool = False
     sso_browser_login: bool = False
+
+    def __post_init__(self) -> None:
+        if self.sensitive and self.multiline:
+            raise ValueError(
+                f"SettingSpec({self.key!r}) cannot set both "
+                "sensitive=True and multiline=True"
+            )
 
     @property
     def env_var(self) -> str:
@@ -691,6 +695,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 "datadog",
                 "Datadog",
                 (
+                    SettingSpec("enable_datadog", defaults_hidden=True),
                     SettingSpec("datadog_api_key", sensitive=True),
                     SettingSpec("datadog_app_key", sensitive=True),
                     SettingSpec(
@@ -700,7 +705,6 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     ),
                     SettingSpec("datadog_service"),
                     SettingSpec("datadog_env"),
-                    SettingSpec("enable_datadog", defaults_hidden=True),
                     SettingSpec("dd_push_classifications", defaults_hidden=True),
                     SettingSpec("dd_push_rootcoz_url", defaults_hidden=True),
                     SettingSpec("dd_push_tracker_links", defaults_hidden=True),
@@ -711,6 +715,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 "greenwave",
                 "Greenwave",
                 (
+                    SettingSpec("enable_greenwave"),
                     SettingSpec(
                         "greenwave_auth_mode",
                         db_only=True,
@@ -718,8 +723,6 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         pre_validate_model=True,
                     ),
                     SettingSpec("greenwave_url"),
-                    SettingSpec("greenwave_policy_url"),
-                    SettingSpec("greenwave_product"),
                     SettingSpec(
                         "greenwave_api_token",
                         sensitive=True,
@@ -781,28 +784,22 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         "greenwave_sso_audience",
                         visible_when=_mode_visible("greenwave_auth_mode", ["sso"]),
                     ),
-                    SettingSpec("greenwave_subject_type"),
-                    SettingSpec("greenwave_tag_pattern"),
-                    SettingSpec("greenwave_default_subject_identifier"),
-                    SettingSpec("greenwave_default_testcase"),
-                    SettingSpec("greenwave_default_product_version"),
-                    SettingSpec("greenwave_default_waiver_comment"),
                     SettingSpec("greenwave_verify_ssl"),
                     # Trust configuration for every mode, so it sits next to
                     # greenwave_verify_ssl instead of inside the mtls block.
                     SettingSpec("greenwave_ca_bundle"),
-                    SettingSpec("enable_greenwave"),
+                    SettingSpec("greenwave_default_waiver_comment", multiline=True),
                 ),
             ),
             *_exporter_section(
                 "reportportal",
                 "Report Portal",
                 (
+                    SettingSpec("enable_reportportal", defaults_hidden=True),
                     SettingSpec("reportportal_url"),
                     SettingSpec("reportportal_api_token", sensitive=True),
                     SettingSpec("reportportal_project"),
                     SettingSpec("reportportal_verify_ssl"),
-                    SettingSpec("enable_reportportal", defaults_hidden=True),
                     SettingSpec("rp_push_classifications", defaults_hidden=True),
                     SettingSpec("rp_push_rootcoz_url", defaults_hidden=True),
                     SettingSpec("rp_push_tracker_links", defaults_hidden=True),
@@ -1129,9 +1126,6 @@ LOG_FILE_SETTINGS: frozenset[str] = frozenset(
 )
 JIRA_VERIFIED_INVALIDATING_KEYS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.jira_verified_invalidating
-)
-GREENWAVE_POLICY_CACHE_INVALIDATING_KEYS: frozenset[str] = frozenset(
-    {"greenwave_policy_url", "greenwave_verify_ssl", "greenwave_ca_bundle"}
 )
 SIDECAR_BRIDGE_SETTINGS: tuple[str, ...] = tuple(
     key
@@ -1585,6 +1579,8 @@ def get_settings_metadata() -> list[dict[str, Any]]:
                 entry["group"] = spec.group
             if spec.hint is not None:
                 entry["hint"] = spec.hint
+            if spec.multiline and not spec.sensitive:
+                entry["multiline"] = True
             if spec.value_traps is not None:
                 entry["value_traps"] = spec.value_traps
         if field_type == "integer":
@@ -1728,14 +1724,6 @@ def get_default_server_settings_payload(
 
     result["jira_enabled"] = settings.jira_enabled
 
-    for key in (
-        "greenwave_default_subject_identifier",
-        "greenwave_default_testcase",
-        "greenwave_default_product_version",
-    ):
-        value = result.get(key)
-        if isinstance(value, str):
-            result[key] = sanitize_gating_identifier(value) or ""
     waiver_comment = result.get("greenwave_default_waiver_comment")
     if isinstance(waiver_comment, str):
         result["greenwave_default_waiver_comment"] = (
@@ -1971,9 +1959,11 @@ def empty_override_error(key: str) -> str | None:
 
 
 def normalize_setting_override(key: str, value: str) -> str:
-    """Normalize persisted setting overrides whose blank values coerce to a fixed default."""
+    """Normalize persisted setting overrides before saving or reading back."""
     if key == "feedback_repo_url":
         return normalize_feedback_repo_url(value)
+    if key == "greenwave_default_waiver_comment":
+        return sanitize_gating_free_text(value) or ""
     return value
 
 
@@ -2017,13 +2007,6 @@ _GREENWAVE_KRB5_COMPONENT_KEYS: frozenset[str] = frozenset(
     {
         "greenwave_krb5_realm",
         "greenwave_krb5_service",
-    }
-)
-
-_GREENWAVE_TEXT_VALIDATORS: Mapping[str, Callable[[Any], str]] = MappingProxyType(
-    {
-        "greenwave_product": validate_greenwave_product,
-        "greenwave_subject_type": validate_greenwave_subject_type,
     }
 )
 
@@ -2174,14 +2157,6 @@ async def validate_settings_updates(
                     "127.0.0.1, 0.0.0.0, or leave it empty"
                 )
             settings_updates[key] = host
-        if validator := _GREENWAVE_TEXT_VALIDATORS.get(key):
-            try:
-                cleaned_text = validator(value)
-            except (TypeError, ValueError) as exc:
-                errors.append(str(exc))
-                continue
-            settings_updates[key] = cleaned_text
-            value = cleaned_text
         is_int = setting_is_int(key)
         int_error = False
         if is_int:
@@ -2301,18 +2276,6 @@ async def validate_settings_updates(
         # same way). An incomplete mode simply leaves the exporter disabled —
         # `greenwave_enabled`, the exporters capability list and the Test
         # connection button all name the missing fields.
-
-    if "greenwave_policy_url" in settings_updates:
-        raw_policy_url = settings_updates.get("greenwave_policy_url")
-        if isinstance(raw_policy_url, str):
-            try:
-                validate_greenwave_url(
-                    raw_policy_url.strip() or None,
-                    "GREENWAVE_POLICY_URL",
-                    allow_http=True,
-                )
-            except ValueError as exc:
-                errors.append(str(exc))
 
     # A bearer token THIS update writes must be a header value the transport
     # can carry — in EVERY mode.
@@ -2468,9 +2431,6 @@ async def save_settings_to_db(
             logger.warning("Failed to clear jira_verified_method", exc_info=True)
 
     update_db_settings_cache(normalized_updates)
-
-    if settings_updates.keys() & GREENWAVE_POLICY_CACHE_INVALIDATING_KEYS:
-        clear_policy_cache()
 
     if settings_updates.keys() & LOG_FILE_SETTINGS:
         active_hooks.apply_log_file()
@@ -2671,8 +2631,6 @@ async def reset_setting(
                 status_code=404, detail=f"Setting '{key}' has no DB override"
             )
         remove_from_db_settings_cache([key])
-        if key in GREENWAVE_POLICY_CACHE_INVALIDATING_KEYS:
-            clear_policy_cache()
         if key in LOG_FILE_SETTINGS:
             active_hooks.apply_log_file()
         content: dict[str, Any] = {"reset": key}
