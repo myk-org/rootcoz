@@ -198,6 +198,7 @@ export function GreenwavePushForm({
     unwaivedTestcases.length > 0 && selectedTestcases.length === unwaivedTestcases.length
 
   const canPush = hasWaiver && !statusLoading && selectedTestcases.length > 0
+  const pushDisabled = !canPush || pushing
   const disabledReason = !hasWaiver
     ? 'No waiver metadata attached to this job.'
     : statusLoading || allWaived
@@ -207,7 +208,7 @@ export function GreenwavePushForm({
         : null
 
   const handlePush = async () => {
-    if (!canPush || pushing) return
+    if (pushDisabled) return
     const pushScopeKey = scopeKey
     const pushRetry = statusRetryCount
     await guardSubmit(async () => {
@@ -487,6 +488,7 @@ export function GreenwavePushForm({
             onChange={(e) =>
               setExtraCommentByScope((prev) => ({ ...prev, [scopeKey]: e.target.value }))
             }
+            disabled={pushDisabled}
             rows={2}
             className="rounded-md font-mono text-xs"
             placeholder="Optional comment appended on a new line..."
@@ -512,7 +514,7 @@ export function GreenwavePushForm({
       <div className={scrollable ? 'shrink-0 space-y-2.5 border-t border-border-default pt-3' : 'space-y-2.5'}>
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <Button onClick={handlePush} disabled={!canPush || pushing}>
+            <Button onClick={handlePush} disabled={pushDisabled}>
               {pushing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
               {pushButtonLabel}
             </Button>

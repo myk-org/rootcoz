@@ -214,6 +214,7 @@ describe('GreenwavePushForm', () => {
     expect(within(summary).getByText('product-1.0')).toBeInTheDocument()
 
     expect(screen.getByText('Checking existing waivers...')).toBeInTheDocument()
+    expect(screen.getByLabelText(/additional comment/i)).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDisabled()
     expect(screen.queryByRole('group', { name: 'Testcases to waive' })).toBeNull()
     expect(screen.queryByRole('list', { name: 'Already waived testcases' })).toBeNull()
@@ -224,6 +225,7 @@ describe('GreenwavePushForm', () => {
     await waitFor(() => {
       expect(screen.queryByText('Checking existing waivers...')).toBeNull()
     })
+    expect(screen.getByLabelText(/additional comment/i)).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Push 2 waivers to Greenwave' })).toBeEnabled()
   })
 
@@ -261,6 +263,7 @@ describe('GreenwavePushForm', () => {
     expect(row1).toHaveAttribute('aria-pressed', 'false')
     expect(row2).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByText('(0 of 2 selected)')).toBeInTheDocument()
+    expect(screen.getByLabelText(/additional comment/i)).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDisabled()
     expect(screen.getByText('Select at least one testcase to waive.')).toBeInTheDocument()
   })
@@ -313,6 +316,7 @@ describe('GreenwavePushForm', () => {
     // Only 1 unwaived testcase -> no Select all / Clear controls
     expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Select all' })).toBeNull()
+    expect(screen.getByLabelText(/additional comment/i)).toBeEnabled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Push to Greenwave' }))
 
@@ -387,6 +391,7 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByText('All testcases for this job are already waived.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Select all' })).toBeNull()
+    expect(screen.getByLabelText(/additional comment/i)).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDisabled()
   })
 
@@ -640,11 +645,13 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByText('(2 of 2 selected)')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
     expect(screen.getByText('(0 of 2 selected)')).toBeInTheDocument()
+    expect(screen.getByLabelText(/additional comment/i)).toBeDisabled()
     expect(screen.getByRole('button', { name: 'suite.tier1.network' })).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByRole('button', { name: 'suite.tier1.compute' })).toHaveAttribute('aria-pressed', 'false')
 
     fireEvent.click(screen.getByRole('button', { name: 'Select all' }))
     expect(screen.getByText('(2 of 2 selected)')).toBeInTheDocument()
+    expect(screen.getByLabelText(/additional comment/i)).toBeEnabled()
     expect(screen.getByRole('button', { name: 'suite.tier1.network' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'suite.tier1.compute' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.queryByRole('button', { name: 'suite.tier1.storage' })).toBeNull()
@@ -664,6 +671,7 @@ describe('GreenwavePushForm', () => {
     fireEvent.click(btn)
 
     expect(postSpy).toHaveBeenCalledTimes(1)
+    expect(screen.getByLabelText(/additional comment/i)).toBeDisabled()
 
     resolvePush({ success: true, message: 'ok', waived: 2, details: { waiver_ids: [1, 2] } })
     await waitFor(() => {
@@ -720,6 +728,7 @@ describe('GreenwavePushForm', () => {
   it('disables Push with a clear notice and skips status fetch when waiver metadata is missing', () => {
     renderForm({ waiver: null })
     expect(getSpy).not.toHaveBeenCalled()
+    expect(screen.getByLabelText(/additional comment/i)).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDisabled()
     expect(screen.getAllByText('No waiver metadata attached to this job.').length).toBeGreaterThan(0)
   })
