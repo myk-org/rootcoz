@@ -314,9 +314,16 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
         ? 'Report Portal'
         : 'Datadog'
 
+  const showingGreenwaveForm = Boolean(greenwaveOffered && result && !greenwaveDone)
+  const closeButton = (
+    <Button variant="outline" onClick={() => handleOpenChange(false)}>
+      Close
+    </Button>
+  )
+
   return (
     <Dialog open={dialogOpen} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-[560px] bg-surface-card border-border-default">
+      <DialogContent className="sm:max-w-[560px] max-h-[calc(100vh-2rem)] overflow-y-auto bg-surface-card border-border-default">
         <DialogHeader>
           <DialogTitle>All failures reviewed</DialogTitle>
           <DialogDescription>
@@ -396,6 +403,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
                   )}
                   <GreenwavePushForm
                     jobId={jobId}
+                    footerActions={closeButton}
                     onPushed={(res) => {
                       // A failed or partial push must stay visible in the result view.
                       if (!pushFullySucceeded(res)) return
@@ -427,11 +435,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
           )}
         </div>
 
-        <DialogFooter>
-          <Button variant="outline" onClick={() => handleOpenChange(false)}>
-            Close
-          </Button>
-        </DialogFooter>
+        {!showingGreenwaveForm && <DialogFooter>{closeButton}</DialogFooter>}
       </DialogContent>
     </Dialog>
   )

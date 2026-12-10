@@ -215,7 +215,8 @@ describe('GreenwavePushForm', () => {
 
     expect(screen.getByText('Checking existing waivers...')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDisabled()
-    expect(screen.queryByRole('group', { name: 'Testcases' })).toBeNull()
+    expect(screen.queryByRole('group', { name: 'Testcases to waive' })).toBeNull()
+    expect(screen.queryByRole('list', { name: 'Already waived testcases' })).toBeNull()
     expect(getSpy).toHaveBeenCalledWith('/api/results/job-1/greenwave-status')
 
     resolveStatus(makeStatusResponse())
@@ -229,8 +230,13 @@ describe('GreenwavePushForm', () => {
   it('checks all unwaived testcases by default, supports toggling, Clear/Select all, and disables push when none selected', async () => {
     renderForm()
 
-    const row1 = await screen.findByRole('button', { name: 'suite.tier1.storage' })
-    const row2 = screen.getByRole('button', { name: 'suite.tier1.network' })
+    const toWaiveGroup = await screen.findByRole('group', { name: 'Testcases to waive' })
+    expect(screen.getByText('To waive')).toBeInTheDocument()
+    expect(screen.queryByText('Already waived')).toBeNull()
+    expect(screen.queryByRole('list', { name: 'Already waived testcases' })).toBeNull()
+
+    const row1 = within(toWaiveGroup).getByRole('button', { name: 'suite.tier1.storage' })
+    const row2 = within(toWaiveGroup).getByRole('button', { name: 'suite.tier1.network' })
     expect(row1).toHaveAttribute('aria-pressed', 'true')
     expect(row2).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText('(2 of 2 selected)')).toBeInTheDocument()
@@ -289,14 +295,20 @@ describe('GreenwavePushForm', () => {
 
     renderForm()
 
-    const unwaivedBtn = await screen.findByRole('button', { name: 'suite.tier1.network' })
+    const toWaiveGroup = await screen.findByRole('group', { name: 'Testcases to waive' })
+    const waivedList = screen.getByRole('list', { name: 'Already waived testcases' })
+    expect(screen.getByText('Already waived')).toBeInTheDocument()
+    expect(screen.getByText('To waive')).toBeInTheDocument()
+
+    const unwaivedBtn = within(toWaiveGroup).getByRole('button', { name: 'suite.tier1.network' })
     expect(unwaivedBtn).toHaveAttribute('aria-pressed', 'true')
 
-    // Waived testcase has NO checkbox/button and shows Waived badge + metadata
+    // Waived testcase renders inside Already waived section with NO checkbox/button, plus Waived badge + metadata
+    expect(within(waivedList).queryAllByRole('button')).toHaveLength(0)
     expect(screen.queryByRole('button', { name: 'suite.tier1.storage' })).toBeNull()
-    expect(screen.getByText('suite.tier1.storage')).toBeInTheDocument()
-    expect(screen.getByText('Waived')).toBeInTheDocument()
-    expect(screen.getByText('#313835 by alice')).toBeInTheDocument()
+    expect(within(waivedList).getByText('suite.tier1.storage')).toBeInTheDocument()
+    expect(within(waivedList).getByText('Waived')).toBeInTheDocument()
+    expect(within(waivedList).getByText('#313835 by alice')).toBeInTheDocument()
 
     // Only 1 unwaived testcase -> no Select all / Clear controls
     expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull()
@@ -366,9 +378,12 @@ describe('GreenwavePushForm', () => {
 
     renderForm()
 
-    const group = await screen.findByRole('group', { name: 'Testcases' })
-    expect(within(group).queryAllByRole('button')).toHaveLength(0)
-    expect(screen.getAllByText('Waived')).toHaveLength(2)
+    const waivedList = await screen.findByRole('list', { name: 'Already waived testcases' })
+    expect(screen.getByText('Already waived')).toBeInTheDocument()
+    expect(screen.queryByText('To waive')).toBeNull()
+    expect(screen.queryByRole('group', { name: 'Testcases to waive' })).toBeNull()
+    expect(within(waivedList).queryAllByRole('button')).toHaveLength(0)
+    expect(within(waivedList).getAllByText('Waived')).toHaveLength(2)
     expect(screen.getByText('All testcases for this job are already waived.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Select all' })).toBeNull()
@@ -721,6 +736,25 @@ describe('GreenwavePushForm', () => {
       expect(screen.getByText('WaiverDB rejected request')).toBeInTheDocument()
     })
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
+  })
+
+  it('keeps footerActions rendered in confirmation view when push succeeds without onDone', async () => {
+    postSpy.mockResolvedValueOnce({
+      success: true,
+      message: 'Waived 2 testcases',
+      waived: 2,
+      details: { waiver_ids: [701, 702], waived_testcases: DEFAULT_WAIVER.testcases },
+    } as never)
+
+    renderForm({ footerActions: <button type="button">Close</button> })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Push 2 waivers to Greenwave' }))
+
+    await waitFor(() => {
+      expect(screen.getByText('Submitted waivers to Greenwave.')).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
   })
 })

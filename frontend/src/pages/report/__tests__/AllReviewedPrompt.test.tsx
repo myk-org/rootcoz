@@ -1383,6 +1383,24 @@ describe('AllReviewedPrompt greenwave section', () => {
       expect(screen.queryByRole('dialog')).toBeNull()
     })
   })
+
+  it('places a single Close button alongside Push to Greenwave and closes cleanly', async () => {
+    renderWithExporters(GREENWAVE_ONLY)
+
+    const pushBtn = await screen.findByRole('button', { name: /push to greenwave/i })
+    const visibleCloseButtons = screen
+      .getAllByRole('button', { name: 'Close' })
+      .filter((btn) => !btn.querySelector('.sr-only'))
+
+    expect(visibleCloseButtons).toHaveLength(1)
+    const [closeBtn] = visibleCloseButtons
+    expect(pushBtn.parentElement).toBe(closeBtn.parentElement)
+
+    fireEvent.click(closeBtn)
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
+  })
 })
 
 describe('AllReviewedPrompt greenwave session scoping', () => {

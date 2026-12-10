@@ -35,6 +35,9 @@ interface GreenwavePushFormProps {
   scrollable?: boolean
 }
 
+const TESTCASE_LIST_CLASS =
+  'space-y-1 rounded-md border border-border-default bg-surface-elevated p-1.5'
+
 function extractStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
   return dedupeStrings(raw.filter((v): v is string => typeof v === 'string'))
@@ -133,6 +136,11 @@ export function GreenwavePushForm({
     }
     return map
   }, [currentStatus])
+
+  const waivedTestcases = useMemo(
+    () => availableTestcases.filter((tc) => statusByTestcase.get(tc)?.waived === true),
+    [availableTestcases, statusByTestcase],
+  )
 
   const unwaivedTestcases = useMemo(
     () => availableTestcases.filter((tc) => statusByTestcase.get(tc)?.waived !== true),
@@ -278,7 +286,7 @@ export function GreenwavePushForm({
         <div className={scrollable ? 'min-h-0 flex-1 overflow-y-auto pr-1' : undefined}>
           <GreenwavePushResultView result={result} error={null} />
         </div>
-        {onDone && (
+        {(onDone || footerActions) && (
           <div
             className={
               scrollable
@@ -286,7 +294,7 @@ export function GreenwavePushForm({
                 : 'flex justify-end'
             }
           >
-            <Button onClick={onDone} autoFocus>Done</Button>
+            {onDone ? <Button onClick={onDone} autoFocus>Done</Button> : footerActions}
           </div>
         )}
       </div>
@@ -313,30 +321,9 @@ export function GreenwavePushForm({
               </div>
             </dl>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-text-secondary">
-                  Testcases{' '}
-                  {!statusLoading && unwaivedTestcases.length >= 2 && (
-                    <span className="font-mono text-[11px] font-normal text-text-tertiary">
-                      ({selectedTestcases.length} of {unwaivedTestcases.length} selected)
-                    </span>
-                  )}
-                </span>
-                {!statusLoading && unwaivedTestcases.length >= 2 && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-xs text-text-secondary"
-                    onClick={() => setSelectedForScope(allSelected ? [] : unwaivedTestcases)}
-                  >
-                    {allSelected ? 'Clear' : 'Select all'}
-                  </Button>
-                )}
-              </div>
-
-              {statusLoading ? (
+            {statusLoading ? (
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-text-secondary">Testcases</span>
                 <div
                   aria-live="polite"
                   className="flex items-center gap-2 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5 text-xs text-text-secondary"
@@ -344,97 +331,141 @@ export function GreenwavePushForm({
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-text-tertiary" aria-hidden="true" />
                   <span>Checking existing waivers...</span>
                 </div>
-              ) : (
-                <>
-                  {statusError && (
-                    <div
-                      role="alert"
-                      className="flex items-center justify-between gap-2 rounded-md border border-signal-amber/30 bg-signal-amber/10 px-2.5 py-1.5 text-xs text-signal-amber"
-                    >
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 break-words">{statusError}</span>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 shrink-0 px-2 text-xs text-signal-amber hover:bg-signal-amber/15 hover:text-signal-amber"
-                        onClick={() => setStatusRetryCount((c) => c + 1)}
-                      >
-                        Retry
-                      </Button>
-                    </div>
-                  )}
-
+              </div>
+            ) : (
+              <>
+                {statusError && (
                   <div
-                    role="group"
-                    aria-label="Testcases"
-                    className="space-y-1 rounded-md border border-border-default bg-surface-elevated p-1.5"
+                    role="alert"
+                    className="flex items-center justify-between gap-2 rounded-md border border-signal-amber/30 bg-signal-amber/10 px-2.5 py-1.5 text-xs text-signal-amber"
                   >
-                    {availableTestcases.map((tc) => {
-                      const tcStatus = statusByTestcase.get(tc)
-                      if (tcStatus?.waived === true) {
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 break-words">{statusError}</span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 shrink-0 px-2 text-xs text-signal-amber hover:bg-signal-amber/15 hover:text-signal-amber"
+                      onClick={() => setStatusRetryCount((c) => c + 1)}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                )}
+
+                {waivedTestcases.length > 0 && (
+                  <div className="space-y-1.5">
+                    <span className="block text-xs font-medium text-text-secondary">
+                      Already waived
+                    </span>
+                    <div
+                      role="list"
+                      aria-label="Already waived testcases"
+                      className={TESTCASE_LIST_CLASS}
+                    >
+                      {waivedTestcases.map((tc) => {
+                        const tcStatus = statusByTestcase.get(tc)
                         const waivedMeta = [
-                          tcStatus.waiver_id != null ? `#${tcStatus.waiver_id}` : null,
-                          tcStatus.username ? `by ${tcStatus.username}` : null,
+                          tcStatus?.waiver_id != null ? `#${tcStatus.waiver_id}` : null,
+                          tcStatus?.username ? `by ${tcStatus.username}` : null,
                         ]
                           .filter(Boolean)
                           .join(' ')
                         return (
                           <div
                             key={tc}
-                            className="flex w-full items-center justify-between gap-2 rounded-md border border-border-muted bg-surface-card/50 px-2.5 py-1.5 text-xs text-text-tertiary"
+                            role="listitem"
+                            className="space-y-0.5 rounded-md border border-border-muted bg-surface-card/50 px-2.5 py-1.5 text-xs"
                           >
-                            <span className="min-w-0 break-all font-mono">{tc}</span>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {waivedMeta && (
-                                <span className="font-mono text-[11px] text-text-tertiary">
-                                  {waivedMeta}
-                                </span>
-                              )}
-                              <span className="inline-flex items-center gap-1 rounded-full border border-signal-green/30 bg-signal-green/10 px-2 py-0.5 text-[11px] font-medium text-signal-green">
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="min-w-0 break-all font-mono text-text-secondary">
+                                {tc}
+                              </span>
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-signal-green/30 bg-signal-green/10 px-2 py-0.5 text-[11px] font-medium text-signal-green">
                                 <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
                                 Waived
                               </span>
                             </div>
+                            {waivedMeta && (
+                              <div className="font-mono text-[11px] text-text-tertiary">
+                                {waivedMeta}
+                              </div>
+                            )}
                           </div>
                         )
-                      }
-
-                      const checked = selectedSet.has(tc)
-                      return (
-                        <button
-                          key={tc}
-                          type="button"
-                          aria-pressed={checked}
-                          onClick={() => toggleTestcase(tc)}
-                          className={`flex w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-left font-mono text-xs transition-colors ${
-                            checked
-                              ? 'border-border-accent bg-glow-blue text-text-primary'
-                              : 'border-transparent text-text-secondary hover:bg-surface-hover'
-                          }`}
-                        >
-                          {checked ? (
-                            <CheckSquare className="h-4 w-4 shrink-0 text-signal-blue" aria-hidden="true" />
-                          ) : (
-                            <Square className="h-4 w-4 shrink-0 text-text-tertiary" aria-hidden="true" />
-                          )}
-                          <span className="min-w-0 break-all">{tc}</span>
-                        </button>
-                      )
-                    })}
+                      })}
+                    </div>
                   </div>
+                )}
 
-                  {allWaived && (
-                    <p className="flex items-center gap-1.5 rounded-md border border-signal-green/30 bg-signal-green/10 px-2.5 py-1.5 text-xs text-signal-green">
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      All testcases for this job are already waived.
-                    </p>
-                  )}
-                </>
-              )}
-            </div>
+                {unwaivedTestcases.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-text-secondary">
+                        To waive
+                        {unwaivedTestcases.length >= 2 && (
+                          <>
+                            {' '}
+                            <span className="font-mono text-[11px] font-normal text-text-tertiary">
+                              ({selectedTestcases.length} of {unwaivedTestcases.length} selected)
+                            </span>
+                          </>
+                        )}
+                      </span>
+                      {unwaivedTestcases.length >= 2 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-2 text-xs text-text-secondary"
+                          onClick={() => setSelectedForScope(allSelected ? [] : unwaivedTestcases)}
+                        >
+                          {allSelected ? 'Clear' : 'Select all'}
+                        </Button>
+                      )}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Testcases to waive"
+                      className={TESTCASE_LIST_CLASS}
+                    >
+                      {unwaivedTestcases.map((tc) => {
+                        const checked = selectedSet.has(tc)
+                        return (
+                          <button
+                            key={tc}
+                            type="button"
+                            aria-pressed={checked}
+                            onClick={() => toggleTestcase(tc)}
+                            className={`flex w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-left font-mono text-xs transition-colors ${
+                              checked
+                                ? 'border-border-accent bg-glow-blue text-text-primary'
+                                : 'border-transparent text-text-secondary hover:bg-surface-hover'
+                            }`}
+                          >
+                            {checked ? (
+                              <CheckSquare className="h-4 w-4 shrink-0 text-signal-blue" aria-hidden="true" />
+                            ) : (
+                              <Square className="h-4 w-4 shrink-0 text-text-tertiary" aria-hidden="true" />
+                            )}
+                            <span className="min-w-0 break-all">{tc}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {allWaived && (
+                  <p className="flex items-center gap-1.5 rounded-md border border-signal-green/30 bg-signal-green/10 px-2.5 py-1.5 text-xs text-signal-green">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    All testcases for this job are already waived.
+                  </p>
+                )}
+              </>
+            )}
           </>
         ) : (
           <p className="rounded-md border border-border-default bg-surface-elevated px-3 py-2 text-xs text-text-tertiary">
