@@ -2044,6 +2044,127 @@ class TestCreateCompressedDbBackup:
         assert swapped is True
         assert _leaked_backup_dirs(staging, source_dir) == []
 
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "rename_decoy_away",
+            "unlink_decoy",
+            "rename_decoy_away_with_concurrent_open",
+            "unlink_decoy_with_concurrent_open",
+            "unrelated_file_open_during_punused_reuse",
+        ],
+    )
+    def test_source_db_swap_and_swap_back_with_preexisting_connection_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        scenario: str,
+    ) -> None:
+        if not Path("/proc/self/fd").is_dir():
+            pytest.skip("/proc/self/fd unavailable on this platform")
+
+        source_dir = tmp_path / "source"
+        source_dir.mkdir(mode=0o700)
+        db_path = source_dir / "results.db"
+        decoy_db = source_dir / "decoy.db"
+        stashed_db = source_dir / "stashed.db"
+        unrelated_file = source_dir / "unrelated.tmp"
+        unrelated_file.write_bytes(b"unrelated non-sqlite temp content\n")
+        for target, label in ((db_path, "original"), (decoy_db, "decoy")):
+            with sqlite3.connect(str(target)) as conn:
+                conn.execute("CREATE TABLE items (label TEXT)")
+                conn.execute("INSERT INTO items (label) VALUES (?)", (label,))
+                conn.commit()
+
+        orig_st = db_path.stat()
+        source_id = (orig_st.st_dev, orig_st.st_ino)
+        decoy_st = decoy_db.stat()
+        assert source_id != (decoy_st.st_dev, decoy_st.st_ino)
+
+        staging = tmp_path / "staging"
+        staging.mkdir(mode=0o700)
+        real_connect = sqlite3.connect
+        intercepted = False
+
+        with contextlib.ExitStack() as open_handles:
+
+            def _intercept_src_connect(
+                database: str, *args: Any, **kwargs: Any
+            ) -> sqlite3.Connection:
+                nonlocal intercepted
+                if not intercepted and db_path.name in str(database):
+                    intercepted = True
+                    if scenario == "unrelated_file_open_during_punused_reuse":
+                        before = db_backup._snapshot_open_fd_inodes()
+                        assert before is not None
+                        conn = real_connect(database, *args, **kwargs)
+                        after = db_backup._snapshot_open_fd_inodes()
+                        assert after is not None
+                        new_source_fds = [
+                            fd
+                            for fd, fd_id in after.items()
+                            if fd_id == source_id and before.get(fd) != source_id
+                        ]
+                        assert new_source_fds == []
+                        open_handles.enter_context(unrelated_file.open("r+b"))
+                        return conn
+                    db_path.replace(stashed_db)
+                    decoy_db.replace(db_path)
+                    conn = real_connect(database, *args, **kwargs)
+                    if scenario.startswith("rename_decoy_away"):
+                        db_path.replace(decoy_db)
+                    stashed_db.replace(db_path)
+                    if scenario.endswith("_with_concurrent_open"):
+                        before = db_backup._snapshot_open_fd_inodes()
+                        assert before is not None
+                        concurrent = open_handles.enter_context(
+                            contextlib.closing(real_connect(str(db_path)))
+                        )
+                        assert concurrent.execute(
+                            "SELECT label FROM items"
+                        ).fetchall() == [("original",)]
+                        after = db_backup._snapshot_open_fd_inodes()
+                        assert after is not None
+                        assert any(
+                            fd_id == source_id and before.get(fd) != source_id
+                            for fd, fd_id in after.items()
+                        )
+                    return conn
+                return real_connect(database, *args, **kwargs)
+
+            monkeypatch.setattr(db_backup.sqlite3, "connect", _intercept_src_connect)
+
+            preexisting = open_handles.enter_context(
+                contextlib.closing(real_connect(str(db_path)))
+            )
+            if scenario == "unrelated_file_open_during_punused_reuse":
+                # Hold a SHARED lock and close a second connection so SQLite's POSIX
+                # VFS parks its fd in pUnused for src to reuse without opening a new fd.
+                preexisting.execute("BEGIN DEFERRED")
+                assert preexisting.execute("SELECT label FROM items").fetchall() == [
+                    ("original",)
+                ]
+                with contextlib.closing(real_connect(str(db_path))) as parked:
+                    assert parked.execute("SELECT label FROM items").fetchall() == [
+                        ("original",)
+                    ]
+                artifact = db_backup.create_compressed_db_backup(
+                    db_path, temp_root=staging
+                )
+                artifact.cleanup()
+                preexisting.execute("ROLLBACK")
+            else:
+                assert preexisting.execute("SELECT label FROM items").fetchall() == [
+                    ("original",)
+                ]
+                with pytest.raises(db_backup.BackupStagingError):
+                    db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+
+        assert intercepted is True
+        restored_st = db_path.stat()
+        assert (restored_st.st_dev, restored_st.st_ino) == source_id
+        assert _leaked_backup_dirs(staging, source_dir) == []
+
     def test_create_backup_aborts_before_backup_when_dst_fails_inode_canary(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2260,6 +2381,100 @@ class TestCreateCompressedDbBackup:
             with contextlib.suppress(sqlite3.Error):
                 blocker.execute("ROLLBACK")
             blocker.close()
+
+    @pytest.mark.parametrize(
+        "progress_steps",
+        [
+            pytest.param(
+                [
+                    (0, 10, 0.0),
+                    (0, 5, 0.0),
+                    (0, 10, 0.0),
+                    (0, 8, 0.03),
+                    (0, 5, 0.03),
+                ],
+                id="status_ok_non_decreasing_restarts",
+            ),
+            pytest.param(
+                [
+                    (0, 10, 0.0),
+                    (0, 10, 0.0),
+                    (0, 10, 0.03),
+                    (0, 4, 0.03),
+                    (0, 10, 0.0),
+                    (0, 4, 0.03),
+                    (0, 4, 0.03),
+                ],
+                id="progress_resets_timer_before_stall",
+            ),
+            pytest.param(
+                [
+                    (sqlite3.SQLITE_BUSY, 10, 0.0),
+                    (sqlite3.SQLITE_BUSY, 10, 0.03),
+                    (sqlite3.SQLITE_BUSY, 10, 0.03),
+                ],
+                id="sqlite_busy_streak",
+            ),
+            pytest.param(
+                [
+                    (sqlite3.SQLITE_LOCKED, 10, 0.0),
+                    (sqlite3.SQLITE_LOCKED, 10, 0.03),
+                    (sqlite3.SQLITE_LOCKED, 10, 0.03),
+                ],
+                id="sqlite_locked_streak",
+            ),
+        ],
+    )
+    def test_rollback_journal_backup_restarts_time_out_with_locked_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        progress_steps: list[tuple[int, int, float]],
+    ) -> None:
+        db_path = tmp_path / "source" / "results.db"
+        db_path.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            assert conn.execute("PRAGMA journal_mode = DELETE").fetchone() == (
+                "delete",
+            )
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            conn.execute("INSERT INTO items (label) VALUES ('rollback')")
+            conn.commit()
+
+        staging = tmp_path / "staging"
+        staging.mkdir(mode=0o700)
+        clock = [100.0]
+        calls = 0
+        real_connect = sqlite3.connect
+
+        class _RestartingSourceConnection(sqlite3.Connection):
+            def backup(
+                self, target: sqlite3.Connection, *args: Any, **kwargs: Any
+            ) -> None:
+                nonlocal calls
+                progress = kwargs.get("progress")
+                assert progress is not None
+                for status, remaining, delta in progress_steps:
+                    clock[0] += delta
+                    calls += 1
+                    progress(status, remaining, 10)
+
+        def _connect_with_restarts(
+            database: str, *args: Any, **kwargs: Any
+        ) -> sqlite3.Connection:
+            if kwargs.get("uri") and db_path.name in str(database):
+                kwargs["factory"] = _RestartingSourceConnection
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup, "_SQLITE_CONNECT_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(db_backup.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(db_backup.sqlite3, "connect", _connect_with_restarts)
+
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            db_backup.create_compressed_db_backup(db_path, temp_root=staging)
+
+        assert calls == len(progress_steps)
+        assert _leaked_backup_dirs(staging, db_path.parent) == []
 
     def test_group_writable_root_stages_and_reclaims_inside_private_container(
         self, tmp_path: Path
@@ -3312,7 +3527,24 @@ class TestAdminDbBackupEndpoint:
             ),
         ]
         seeded_chat_messages = [
-            ("job-1", "assistant", "job reply", "bob", "claude", "legacy-job-sid"),
+            (
+                "job-1",
+                "assistant",
+                "job reply",
+                "bob",
+                "claude",
+                "legacy-job-sid",
+                "completed",
+            ),
+            (
+                "job-1",
+                "assistant",
+                "queued job reply",
+                "bob",
+                "claude",
+                "legacy-job-sid",
+                "pending",
+            ),
             (
                 "__admin_chat__",
                 "assistant",
@@ -3320,6 +3552,7 @@ class TestAdminDbBackupEndpoint:
                 "admin",
                 "claude",
                 "legacy-admin-chat-sid",
+                "completed",
             ),
             (
                 "__support_chat__",
@@ -3328,6 +3561,7 @@ class TestAdminDbBackupEndpoint:
                 "alice-admin",
                 "gemini",
                 "legacy-support-chat-sid",
+                "completed",
             ),
         ]
         # Intentionally omit legacy-support-chat-sid to verify untracked chat
@@ -3399,14 +3633,15 @@ class TestAdminDbBackupEndpoint:
                     ai_provider TEXT NOT NULL DEFAULT '',
                     ai_model TEXT NOT NULL DEFAULT '',
                     session_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'completed',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
             conn.executemany(
                 "INSERT INTO chat_messages"
-                " (job_id, role, content, username, ai_provider, session_id)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                " (job_id, role, content, username, ai_provider, session_id, status)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 seeded_chat_messages,
             )
             conn.commit()
@@ -3428,9 +3663,10 @@ class TestAdminDbBackupEndpoint:
                 "SELECT job_id, session_id, session_revoked FROM chat_messages ORDER BY id"
             ).fetchall()
             assert chat_rows == [
-                ("job-1", "", 1),
-                ("__admin_chat__", "", 1),
-                ("__support_chat__", "", 1),
+                ("job-1", "legacy-job-sid", 1),
+                ("job-1", "legacy-job-sid", 1),
+                ("__admin_chat__", "legacy-admin-chat-sid", 1),
+                ("__support_chat__", "legacy-support-chat-sid", 1),
             ]
             source_rows = dict(
                 conn.execute(
@@ -3442,6 +3678,30 @@ class TestAdminDbBackupEndpoint:
                 "legacy-admin-chat-sid": "revoked",
                 "legacy-support-chat-sid": "revoked",
             }
+
+        migrated_chats = [
+            ("job-1", "bob", "legacy-job-sid"),
+            ("__admin_chat__", "admin", "legacy-admin-chat-sid"),
+            ("__support_chat__", "alice-admin", "legacy-support-chat-sid"),
+        ]
+        chat_context = await storage.get_chat_context_for_sessions(
+            [sid for _, _, sid in migrated_chats]
+        )
+        assert set(chat_context) == {sid for _, _, sid in migrated_chats}
+        for job_id, username, sid in migrated_chats:
+            assert chat_context[sid]["job_id"] == job_id
+            assert chat_context[sid]["username"] == username
+            assert chat_context[sid]["last_activity"]
+            assert await storage.get_latest_chat_session(job_id, username) is None
+            messages = await storage.get_chat_messages(job_id, username=username)
+            assert messages
+            assert all(msg["session_id"] == "" for msg in messages)
+
+        pending_messages = await storage.get_pending_chat_messages(
+            "job-1", username="bob"
+        )
+        assert len(pending_messages) == 1
+        assert pending_messages[0]["session_id"] == ""
 
         post_migration_admin_token = await storage.create_session(
             "admin", is_admin=True, role="admin"
@@ -3486,6 +3746,13 @@ class TestAdminDbBackupEndpoint:
                 " WHERE session_id = 'post-mig-sid'"
             ).fetchone()
             assert fresh_source == ("server",)
+
+        fresh_latest = await storage.get_latest_chat_session("job-2", "bob")
+        assert fresh_latest is not None
+        assert fresh_latest["session_id"] == "post-mig-sid"
+        fresh_messages = await storage.get_chat_messages("job-2", username="bob")
+        assert len(fresh_messages) == 1
+        assert fresh_messages[0]["session_id"] == "post-mig-sid"
 
     def test_concurrent_backup_with_missing_db_returns_409_without_creating_file(
         self,

@@ -3289,10 +3289,11 @@ async def init_db() -> None:
         )
         if migrated_is_tool_session:
             # Pre-upgrade pi-sidecar sessions cache a Bearer tool header minted before
-            # is_tool_session existed. Tombstone every tracked/untracked session for
-            # sidecar cleanup and clear persisted chat_messages.session_id (job, admin,
-            # and support chat) so the next turn starts a fresh session with a newly
-            # minted is_tool_session=1 token.
+            # is_tool_session existed. Tombstone every tracked/untracked session and
+            # mark chat_messages.session_revoked = 1 (job, admin, and support chat) to
+            # prevent resuming the old sidecar session and drive sidecar cleanup, while
+            # preserving session_id so admin transcript attribution
+            # (get_chat_context_for_sessions) continues working.
             await db.execute(
                 "INSERT OR IGNORE INTO ai_session_sources "
                 "(session_id, username, provider, credential_source) "
@@ -3304,8 +3305,7 @@ async def init_db() -> None:
                 "WHERE credential_source NOT IN ('revoked', 'deleting', 'deleted')"
             )
             await db.execute(
-                "UPDATE chat_messages SET session_id = '', session_revoked = 1 "
-                "WHERE session_id != ''"
+                "UPDATE chat_messages SET session_revoked = 1 WHERE session_id != ''"
             )
 
         # Admin-only Support Chat setting-change proposals (#752)
@@ -14682,6 +14682,13 @@ async def add_chat_message_pair(
         return user_msg_id, assistant_msg_id
 
 
+_CHAT_MESSAGE_COLUMNS = (
+    "id, job_id, role, content, username, ai_provider, ai_model, "
+    "CASE WHEN session_revoked = 1 THEN '' ELSE session_id END AS session_id, "
+    "status, created_at"
+)
+
+
 async def _chat_messages_on(
     db: aiosqlite.Connection,
     job_id: str,
@@ -14694,7 +14701,7 @@ async def _chat_messages_on(
     params: tuple[Any, ...]
     if username:
         base = (
-            "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+            f"SELECT {_CHAT_MESSAGE_COLUMNS} "
             f"FROM chat_messages WHERE job_id = ? AND username = ? ORDER BY id ASC {limit_clause}"
         )
         params = (
@@ -14704,7 +14711,7 @@ async def _chat_messages_on(
         )
     else:
         base = (
-            "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+            f"SELECT {_CHAT_MESSAGE_COLUMNS} "
             f"FROM chat_messages WHERE job_id = ? ORDER BY id ASC {limit_clause}"
         )
         params = (job_id, limit, offset) if limit is not None else (job_id,)
@@ -14776,7 +14783,8 @@ async def _latest_chat_session_on(
             "WHERE r.session_id = m.session_id "
             "AND r.requested_thinking_level != '' "
             "ORDER BY r.id DESC LIMIT 1), ''"
-            ") END AS requested_thinking_level "
+            ") END AS requested_thinking_level, "
+            "m.session_revoked "
             "FROM chat_messages m "
             "WHERE m.job_id = ? AND m.username = ? AND m.role = 'assistant' "
             "AND (m.session_id != '' OR m.session_revoked = 1) "
@@ -14784,7 +14792,15 @@ async def _latest_chat_session_on(
             (job_id, username),
         )
     ).fetchone()
-    return dict(row) if row and row["session_id"] else None
+    if not row or not row["session_id"] or row["session_revoked"]:
+        return None
+    return {
+        "ai_provider": row["ai_provider"],
+        "ai_model": row["ai_model"],
+        "session_id": row["session_id"],
+        "thinking_level": row["thinking_level"],
+        "requested_thinking_level": row["requested_thinking_level"],
+    }
 
 
 async def _count_chat_messages_on(
@@ -15224,13 +15240,13 @@ async def get_pending_chat_messages(
     async with _connect_db() as db:
         if username:
             cursor = await db.execute(
-                "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+                f"SELECT {_CHAT_MESSAGE_COLUMNS} "
                 "FROM chat_messages WHERE job_id = ? AND username = ? AND status = 'pending' ORDER BY id ASC",
                 (job_id, username),
             )
         else:
             cursor = await db.execute(
-                "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+                f"SELECT {_CHAT_MESSAGE_COLUMNS} "
                 "FROM chat_messages WHERE job_id = ? AND status = 'pending' ORDER BY id ASC",
                 (job_id,),
             )

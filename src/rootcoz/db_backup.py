@@ -711,23 +711,68 @@ def _snapshot_connect_target(
     return str(work_dir / "snapshot.db")
 
 
+def _iter_proc_regular_fds() -> list[tuple[int, os.stat_result]] | None:
+    """List open regular-file descriptors in ``/proc/self/fd`` as ``(fd, stat)`` pairs.
+
+    Returns ``None`` when ``/proc/self/fd`` is unavailable.
+    """
+    try:
+        fd_names = os.listdir("/proc/self/fd")
+    except OSError:
+        return None
+    fds: list[tuple[int, os.stat_result]] = []
+    for name in fd_names:
+        try:
+            fd_num = int(name)
+            fd_st = os.stat(f"/proc/self/fd/{name}")
+        except ValueError, OSError:
+            continue
+        if stat.S_ISREG(fd_st.st_mode):
+            fds.append((fd_num, fd_st))
+    return fds
+
+
+def _snapshot_open_fd_inodes() -> dict[int, tuple[int, int]] | None:
+    """Snapshot open regular-file descriptors in ``/proc/self/fd`` as ``fd -> (st_dev, st_ino)``.
+
+    Returns ``None`` when ``/proc/self/fd`` is unavailable, disabling
+    before/after descriptor comparison in callers.
+    """
+    fds = _iter_proc_regular_fds()
+    if fds is None:
+        return None
+    return {fd_num: (fd_st.st_dev, fd_st.st_ino) for fd_num, fd_st in fds}
+
+
 def _verify_open_sqlite_inode(
     *,
     expected_id: tuple[int, int],
     expected_path: Path,
     error_message: str,
     exclude_fds: Iterable[int] = (),
+    before_fds: dict[int, tuple[int, int]] | None = None,
+    ignore_dir: Path | None = None,
     expected_dir: tuple[Path, tuple[int, int]] | None = None,
     verify_path_stat: bool = False,
 ) -> None:
     """Verify an open SQLite connection is bound to *expected_id*.
 
     On Linux, inspects ``/proc/self/fd`` for an open regular-file descriptor
-    matching *expected_id* (excluding *exclude_fds*). When *verify_path_stat*
-    is ``True``, also verifies *expected_path* (and *expected_dir*, if
-    provided) still resolves to *expected_id*. When ``/proc/self/fd`` is
-    unavailable, only those pathname/directory identity checks are performed —
-    the open-connection binding itself cannot be confirmed.
+    matching *expected_id* (excluding *exclude_fds*). When *before_fds* is
+    provided, scans every newly opened regular-file descriptor whose inode
+    differs from *expected_id* (skipping *expected_path* sidecars and anything
+    under *ignore_dir*) and unconditionally rejects the connection if any such
+    descriptor is a decoy database file — either its link target matches
+    *expected_path* (or its `` (deleted)`` form), or it is an empty or
+    SQLite-header regular file — even if a concurrent open also created a
+    fresh *expected_id* descriptor.
+    Otherwise, accepts either a newly opened or pre-existing *expected_id*
+    descriptor (supporting SQLite POSIX VFS ``pUnused`` fd reuse). When
+    *verify_path_stat* is ``True``, also verifies *expected_path* (and
+    *expected_dir*, if provided) still resolves to *expected_id*. When
+    ``/proc/self/fd`` is unavailable, only those pathname/directory identity
+    checks are performed — the open-connection binding itself cannot be
+    confirmed.
     """
 
     def _check_path_identity() -> None:
@@ -752,23 +797,60 @@ def _verify_open_sqlite_inode(
     if verify_path_stat:
         _check_path_identity()
 
-    try:
-        fd_names = os.listdir("/proc/self/fd")
-    except OSError:
+    fds = _iter_proc_regular_fds()
+    if fds is None:
         if not verify_path_stat:
             _check_path_identity()
         return
 
-    excluded = {str(fd) for fd in exclude_fds}
-    for name in fd_names:
-        if name in excluded:
+    excluded = set(exclude_fds)
+    expected_link_targets = (str(expected_path), f"{expected_path} (deleted)")
+    sidecar_link_targets = (
+        f"{expected_path}-wal",
+        f"{expected_path}-wal (deleted)",
+        f"{expected_path}-shm",
+        f"{expected_path}-shm (deleted)",
+        f"{expected_path}-journal",
+        f"{expected_path}-journal (deleted)",
+    )
+    ignore_prefix = (
+        f"{os.fspath(ignore_dir.resolve()).rstrip(os.sep)}{os.sep}"
+        if ignore_dir is not None
+        else None
+    )
+    matched_new = False
+    matched_existing = False
+    for fd_num, fd_st in fds:
+        if fd_num in excluded:
             continue
-        try:
-            fd_st = os.stat(f"/proc/self/fd/{name}")
-        except OSError:
-            continue
-        if stat.S_ISREG(fd_st.st_mode) and (fd_st.st_dev, fd_st.st_ino) == expected_id:
-            return
+        fd_id = (fd_st.st_dev, fd_st.st_ino)
+        if fd_id == expected_id:
+            if before_fds is None:
+                return
+            if before_fds.get(fd_num) != expected_id:
+                matched_new = True
+            else:
+                matched_existing = True
+        elif before_fds is not None and before_fds.get(fd_num) != fd_id:
+            try:
+                link_target: str | None = os.readlink(f"/proc/self/fd/{fd_num}")
+            except OSError:
+                link_target = None
+            if link_target is not None:
+                if link_target in sidecar_link_targets:
+                    continue
+                if ignore_prefix is not None and link_target.startswith(ignore_prefix):
+                    continue
+                if link_target in expected_link_targets:
+                    raise BackupStagingError(error_message)
+            try:
+                header: bytes | None = os.pread(fd_num, 16, 0)
+            except OSError:
+                header = None
+            if header in (b"", b"SQLite format 3\x00"):
+                raise BackupStagingError(error_message)
+    if matched_new or matched_existing:
+        return
     raise BackupStagingError(error_message)
 
 
@@ -1380,19 +1462,23 @@ def create_compressed_db_backup(
         src_uri = f"{resolved_db_path.as_uri()}?mode=rw"
 
         busy_since: float | None = None
+        best_remaining: int | None = None
 
-        def _backup_progress(status: int, _remaining: int, _total: int) -> None:
-            nonlocal busy_since
+        def _backup_progress(status: int, remaining: int, _total: int) -> None:
+            nonlocal busy_since, best_remaining
             _check_cancelled()
-            # Bound a continuous BUSY/LOCKED streak (any progress resets the window) so a persistently locked source cannot livelock src.backup().
-            if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            # Bound continuous BUSY/LOCKED or non-advancing restart streaks so a persistently locked or busy rollback-journal source cannot livelock src.backup().
+            if status not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and (
+                remaining == 0 or best_remaining is None or remaining < best_remaining
+            ):
+                best_remaining = remaining
+                busy_since = None
+            else:
                 now = time.monotonic()
                 if busy_since is None:
                     busy_since = now
                 if now - busy_since >= _SQLITE_CONNECT_TIMEOUT_SECONDS:
                     raise sqlite3.OperationalError("database is locked")
-            else:
-                busy_since = None
 
         snap_init_fd = os.open(
             "snapshot.db",
@@ -1452,6 +1538,7 @@ def create_compressed_db_backup(
                         "Backup snapshot destination failed inode verification"
                     )
                 with contextlib.ExitStack() as src_stack:
+                    pre_src_fds = _snapshot_open_fd_inodes()
                     try:
                         src = src_stack.enter_context(
                             contextlib.closing(
@@ -1469,6 +1556,15 @@ def create_compressed_db_backup(
                                 f"Database file not found: {db_path.name}"
                             ) from exc
                         raise
+
+                    _verify_open_sqlite_inode(
+                        expected_id=source_id,
+                        expected_path=resolved_db_path,
+                        error_message="Source database file was replaced before backup opened it",
+                        before_fds=pre_src_fds,
+                        ignore_dir=work_dir,
+                        verify_path_stat=True,
+                    )
 
                     def _rollback_src() -> None:
                         if src.in_transaction:
@@ -1511,13 +1607,6 @@ def create_compressed_db_backup(
                             else:
                                 time.sleep(sleep_for)
                             _check_cancelled()
-
-                    _verify_open_sqlite_inode(
-                        expected_id=source_id,
-                        expected_path=resolved_db_path,
-                        error_message="Source database file was replaced before backup opened it",
-                        verify_path_stat=True,
-                    )
 
                     src.backup(
                         dst,
