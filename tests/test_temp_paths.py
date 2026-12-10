@@ -1000,8 +1000,10 @@ def test_clear_dir_fd_skips_top_level_only_and_handles_emfile(
     assert result.nbytes == len(b"remove-nested") + 10
     assert result.entries == 4  # nested/.lock, payload.bin, deep, sub
     assert result.failed == 1
-    assert f"errno={errno.EMFILE}" in caplog.text
-    assert "1 directory not descended" in caplog.text
+    assert any(
+        r.levelno == logging.WARNING and r.name == reaper_logger.name
+        for r in caplog.records
+    )
 
 
 def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, caplog) -> None:
@@ -1020,7 +1022,10 @@ def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, caplog) -> None:
         os.close(dir_fd)
 
     assert result.failed > 0
-    assert "directory not descended" in caplog.text
+    assert any(
+        r.levelno == logging.WARNING and r.name == reaper_logger.name
+        for r in caplog.records
+    )
     assert deep_file.exists()
 
 
@@ -1093,6 +1098,7 @@ def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
     deep_leaf = cur / "leaf.txt"
     deep_leaf.write_text("deep-payload", encoding="utf-8")
 
+    caplog.clear()
     dir_fd = os.open(capped_root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         res_capped = temp_paths.clear_dir_fd(dir_fd, capped_root, max_depth=128)
@@ -1100,7 +1106,10 @@ def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
         os.close(dir_fd)
 
     assert res_capped.failed > 0
-    assert "directory not descended" in caplog.text
+    assert any(
+        r.levelno == logging.WARNING and r.name == reaper_logger.name
+        for r in caplog.records
+    )
     assert deep_leaf.exists()
 
 

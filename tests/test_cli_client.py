@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import quote
@@ -2664,7 +2665,8 @@ class TestRootCozClientDbBackup:
             _make_client(handler).admin_download_db_backup(str(dest))
 
         assert exc_info.value.status_code == 0
-        assert "owner mismatch" in exc_info.value.detail.lower()
+        assert isinstance(exc_info.value.__cause__, PermissionError)
+        assert exc_info.value.__cause__.errno == errno.EACCES
         assert not dest.exists()
         assert list(tmp_path.rglob("payload.part")) == []
 
@@ -2706,43 +2708,89 @@ class TestRootCozClientDbBackup:
             os.chmod(dropoff, 0o700)
 
     @staticmethod
-    def _patch_stage_open_emfile(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _is_stage_dir_name(path: object) -> bool:
+        return (
+            isinstance(path, str)
+            and path.startswith(".rootcoz-dl-")
+            and not path.startswith(".rootcoz-dl-staging-")
+        )
+
+    @classmethod
+    def _patch_stage_open_emfile(
+        cls,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        on_stage_open: Any | None = None,
+    ) -> None:
         real_open = os.open
 
         def _fail_stage_open(path, flags, *args, **kwargs):
-            if (
-                kwargs.get("dir_fd") is not None
-                and isinstance(path, str)
-                and path.startswith(".rootcoz-dl-")
-            ):
+            if kwargs.get("dir_fd") is not None and cls._is_stage_dir_name(path):
+                if on_stage_open is not None:
+                    on_stage_open()
                 raise OSError(errno.EMFILE, "Too many open files")
             return real_open(path, flags, *args, **kwargs)
 
         monkeypatch.setattr(os, "open", _fail_stage_open)
 
+    @staticmethod
+    def _spy_rmdir(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        rmdir_calls: list[str] = []
+        real_rmdir = os.rmdir
+
+        def _record_rmdir(path, *args, **kwargs):
+            rmdir_calls.append(os.fspath(path))
+            return real_rmdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "rmdir", _record_rmdir)
+        return rmdir_calls
+
+    @staticmethod
+    def _make_failing_stream_response(on_chunk: Any) -> httpx.Response:
+        class _FailingStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"partial-backup"
+                on_chunk()
+                raise OSError(errno.EIO, "stream interrupted")
+
+        return httpx.Response(200, stream=_FailingStream())
+
+    @pytest.mark.parametrize("parent_mode", [0o700, 0o770])
     def test_write_stream_atomic_dir_fd_emfile_cleans_stage_dir_in_rename_safe_parent(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, parent_mode: int
     ):
         if not client_mod._supports_dir_fd_staging():
             pytest.skip("POSIX dir_fd staging operations unavailable")
 
-        os.chmod(tmp_path, 0o700)
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, parent_mode)
         self._patch_stage_open_emfile(monkeypatch)
+        rmdir_calls = self._spy_rmdir(monkeypatch)
 
         response = httpx.Response(200, content=b"backup-payload")
         with pytest.raises(OSError) as exc_info:
             client_mod._write_stream_atomic_dir_fd(
                 response,
-                str(tmp_path / "backup.db.zst"),
+                str(parent / "backup.db.zst"),
                 hasher=None,
                 expected_sha256="",
             )
 
         assert exc_info.value.errno == errno.EMFILE
-        assert list(tmp_path.glob(".rootcoz-dl-*")) == []
+        assert len(rmdir_calls) == 1
+        staging_root = (
+            parent
+            if parent_mode == 0o700
+            else parent / f".rootcoz-dl-staging-{os.geteuid()}"
+        )
+        assert staging_root.is_dir()
+        assert list(staging_root.glob(".rootcoz-dl-*")) == []
+        if parent_mode == 0o770:
+            assert stat.S_IMODE(staging_root.stat().st_mode) == 0o700
 
-    def test_write_stream_atomic_dir_fd_emfile_skips_rmdir_in_shared_parent(
-        self, tmp_path, monkeypatch
+    def test_write_stream_atomic_dir_fd_rejects_non_private_staging_container(
+        self, tmp_path
     ):
         if not client_mod._supports_dir_fd_staging():
             pytest.skip("POSIX dir_fd staging operations unavailable")
@@ -2751,27 +2799,130 @@ class TestRootCozClientDbBackup:
         shared.mkdir()
         os.chmod(shared, 0o770)
 
-        rmdir_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-        real_rmdir = os.rmdir
+        container = shared / f".rootcoz-dl-staging-{os.geteuid()}"
+        container.mkdir()
+        os.chmod(container, 0o755)
+        sentinel = container / "keep.txt"
+        sentinel.write_bytes(b"preserve-this-sentinel")
 
-        def _spy_rmdir(*args, **kwargs):
-            rmdir_calls.append((args, kwargs))
-            return real_rmdir(*args, **kwargs)
-
-        self._patch_stage_open_emfile(monkeypatch)
-        monkeypatch.setattr(os, "rmdir", _spy_rmdir)
-
+        dest = shared / "backup.db.zst"
         response = httpx.Response(200, content=b"backup-payload")
-        with pytest.raises(OSError) as exc_info:
+        with pytest.raises(PermissionError) as exc_info:
             client_mod._write_stream_atomic_dir_fd(
                 response,
-                str(shared / "backup.db.zst"),
+                str(dest),
                 hasher=None,
                 expected_sha256="",
             )
 
-        assert exc_info.value.errno == errno.EMFILE
+        assert exc_info.value.errno == errno.EACCES
+        assert not dest.exists()
+        assert stat.S_IMODE(container.stat().st_mode) == 0o755
+        assert sentinel.read_bytes() == b"preserve-this-sentinel"
+        assert list(container.iterdir()) == [sentinel]
+
+    def test_write_stream_atomic_dir_fd_cleanup_skips_rmdir_on_swapped_stage_dir(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, 0o700)
+        moved_stage = tmp_path / "moved-stage"
+
+        opened_stage: dict[str, Any] = {"name": None, "fd": None, "id": None}
+        real_open = os.open
+
+        def _capture_stage_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if kwargs.get("dir_fd") is not None and self._is_stage_dir_name(path):
+                st = os.fstat(fd)
+                opened_stage.update(name=path, fd=fd, id=(st.st_dev, st.st_ino))
+            return fd
+
+        real_lstat = os.lstat
+        lstat_checks: list[tuple[bool, bool]] = []
+
+        def _spy_lstat(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if (
+                opened_stage["name"] is not None
+                and path == opened_stage["name"]
+                and kwargs.get("dir_fd") is not None
+            ):
+                fd_st = os.fstat(opened_stage["fd"])
+                lstat_checks.append(
+                    (
+                        (fd_st.st_dev, fd_st.st_ino) == opened_stage["id"],
+                        (st.st_dev, st.st_ino) != opened_stage["id"],
+                    )
+                )
+            return st
+
+        def _swap_stage_dir() -> None:
+            orig_stage = parent / opened_stage["name"]
+            orig_stage.rename(moved_stage)
+            orig_stage.mkdir(mode=0o700)
+
+        monkeypatch.setattr(os, "open", _capture_stage_open)
+        monkeypatch.setattr(os, "lstat", _spy_lstat)
+        rmdir_calls = self._spy_rmdir(monkeypatch)
+
+        response = self._make_failing_stream_response(_swap_stage_dir)
+        with pytest.raises(OSError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(parent / "backup.db.zst"),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == errno.EIO
+        assert lstat_checks == [(True, True)]
         assert rmdir_calls == []
-        leftover = list(shared.glob(".rootcoz-dl-*"))
+        assert (parent / opened_stage["name"]).is_dir()
+        assert not (moved_stage / "payload.part").exists()
+
+    @pytest.mark.parametrize(
+        ("with_stage_id", "expected_errno"),
+        [(False, errno.EMFILE), (True, errno.EIO)],
+    )
+    def test_write_stream_atomic_dir_fd_skips_rmdir_for_non_rename_safe_staging_parent(
+        self, tmp_path, monkeypatch, with_stage_id: bool, expected_errno: int
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, 0o700)
+        rmdir_calls = self._spy_rmdir(monkeypatch)
+
+        def _make_parent_shared() -> None:
+            os.chmod(parent, 0o770)
+
+        if with_stage_id:
+            response = self._make_failing_stream_response(_make_parent_shared)
+        else:
+            self._patch_stage_open_emfile(
+                monkeypatch, on_stage_open=_make_parent_shared
+            )
+            response = httpx.Response(200, content=b"backup-payload")
+
+        with pytest.raises(OSError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(parent / "backup.db.zst"),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == expected_errno
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o770
+        assert rmdir_calls == []
+        leftover = list(parent.glob(".rootcoz-dl-*"))
         assert len(leftover) == 1
         assert leftover[0].is_dir()
+        assert list(leftover[0].iterdir()) == []

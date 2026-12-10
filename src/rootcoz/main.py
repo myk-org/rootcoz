@@ -1347,6 +1347,7 @@ async def record_audit(
     throttle_actions: tuple[str, ...] | None = None,
     throttle_outcome: str | None = None,
     throttle_reasons: tuple[str, ...] | None = None,
+    create_db: bool = True,
 ) -> dict[str, Any] | None:
     """Record one audited action: the ``[AUDIT]`` log line plus a DB row.
 
@@ -1382,6 +1383,10 @@ async def record_audit(
     that outcome. When ``throttle_reasons`` is set, counts are further scoped
     to rows whose ``details.reason`` is in that tuple. Any action without a
     default or explicit throttle family is always stored.
+
+    When ``create_db`` is ``False``, the insert opens SQLite in ``mode=rw`` and
+    skips writing (returning ``None`` without counting a write failure) if the
+    database file is missing rather than creating an empty database.
     """
     # Fully formatted on purpose: the wording is what log consumers match on.
     # ``dedup_exempt`` (see logging_context.RootcozDuplicateFilter) keeps a
@@ -1426,8 +1431,19 @@ async def record_audit(
             details=_redact_details(details),
             request_ip=_audit_request_ip(request),
             throttle=throttle,
+            create_db=create_db,
         )
-    except sqlite3.Error, OSError:
+    except (sqlite3.Error, OSError) as exc:
+        if (
+            not create_db
+            and isinstance(exc, sqlite3.OperationalError)
+            and await asyncio.to_thread(
+                db_backup.is_source_db_missing,
+                storage.current_db_path(),
+                reraise_io_errors=False,
+            )
+        ):
+            return None
         failures = record_audit_write_failure()
         logger.exception(
             "[AUDIT] Failed to persist audit event '%s' by '%s'"
@@ -1479,6 +1495,7 @@ async def _record_refused_attempt(
     exc: HTTPException,
     details: dict[str, Any] | None = None,
     denied: bool = False,
+    create_db: bool = True,
 ) -> None:
     """Audit one attempt the handler refused, so an early exit still leaves a row.
 
@@ -1505,6 +1522,7 @@ async def _record_refused_attempt(
         outcome=outcome,
         details={"reason": reason, **(details or {})},
         request=request,
+        create_db=create_db,
     )
 
 
@@ -4073,7 +4091,26 @@ async def _resolve_user_id_safe(username: str) -> int | None:
 _DB_BACKUP_DENIED_THROTTLE_REASONS: tuple[str, ...] = (
     "admin_required",
     "cross_origin",
+    "tool_session_forbidden",
 )
+
+
+def _is_tool_session_blocked_path(app_path_key: str) -> bool:
+    """Return True if *app_path_key* must be denied to internal AI/tool sessions."""
+    return app_path_key in {
+        "/api/auth/rotate-key",
+        "/api/admin/users",
+        "/api/admin/server-providers",
+        "/api/user/tokens",
+        "/api/user/ai-credentials",
+    } or app_path_key.startswith(
+        (
+            "/api/auth/sso/",
+            "/api/admin/users/",
+            "/api/admin/server-providers/",
+            "/api/user/ai-credentials/",
+        )
+    )
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -4160,6 +4197,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         username = principal.username
         has_valid_session = principal.authenticated
         is_admin = principal.is_admin
+        is_ai_session = principal.is_ai_session
+        is_tool_session = principal.is_tool_session
 
         # Attribute log lines only for authenticated identities (never display cookie).
         user_token = (
@@ -4210,9 +4249,46 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         throttle_actions=("admin.db_backup",),
                         throttle_outcome="denied",
                         throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
+                        create_db=False,
                     )
                 return JSONResponse(
                     status_code=403, content={"detail": "Admin access required"}
+                )
+
+            if (
+                has_valid_session
+                and (is_tool_session or is_ai_session)
+                and not self._is_public_path(path)
+                and _is_tool_session_blocked_path(app_path_key)
+            ):
+                await record_audit(
+                    action="auth.tool_session_denied",
+                    actor=username,
+                    message=(
+                        f"Internal AI tool session for '{username}' denied "
+                        f"{request.method} {app_path_key}"
+                    ),
+                    target_type="endpoint",
+                    target_id=app_path_key,
+                    outcome="denied",
+                    details={
+                        "reason": "tool_session_forbidden",
+                        "method": request.method,
+                    },
+                    request=request,
+                    throttle_actions=("auth.tool_session_denied",),
+                    throttle_outcome="denied",
+                    throttle_reasons=("tool_session_forbidden",),
+                    create_db=False,
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": (
+                            "Internal AI tool sessions cannot manage users, "
+                            "server providers, or credentials."
+                        )
+                    },
                 )
 
             if not has_valid_session and not self._is_public_path(path):
@@ -6046,6 +6122,7 @@ async def _create_ai_auth_header(
             is_admin=is_admin,
             ttl_hours=_AI_SESSION_TTL_HOURS,
             is_ai_session=is_ai_session,
+            is_tool_session=True,
         )
         if is_admin and not await _ai_admin_role_current(username):
             await storage.delete_session(session_token)
@@ -17835,6 +17912,7 @@ async def download_database_backup(request: Request) -> Response:
             target_type="database",
             target_id=target_id,
             exc=exc,
+            create_db=False,
         )
         raise
 
@@ -17859,6 +17937,7 @@ async def download_database_backup(request: Request) -> Response:
             throttle_actions=throttle_actions,
             throttle_outcome=throttle_outcome,
             throttle_reasons=throttle_reasons,
+            create_db=False,
         )
 
     async def _audit_best_effort(
@@ -17885,6 +17964,20 @@ async def download_database_backup(request: Request) -> Response:
                     details.get("reason", outcome),
                     exc_info=True,
                 )
+
+    if principal.is_tool_session or principal.is_ai_session:
+        await _audit(
+            outcome="denied",
+            message=f"Admin '{actor}' denied database backup (internal AI tool session)",
+            details={"reason": "tool_session_forbidden"},
+            throttle_actions=("admin.db_backup",),
+            throttle_outcome="denied",
+            throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Internal AI tool sessions cannot export the database.",
+        )
 
     if auth_principal.request_is_forgeable(request, principal):
         await _audit(

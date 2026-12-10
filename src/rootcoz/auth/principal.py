@@ -142,6 +142,7 @@ class Principal:
     role: str = "reviewer"
     is_admin: bool = False
     is_ai_session: bool = False
+    is_tool_session: bool = False
     can_view_reports: bool = False
     can_use_server_providers: bool = False
     can_use_free_providers: bool = False
@@ -216,6 +217,7 @@ async def authenticate_request(request: Request, settings: Settings) -> AuthOutc
 
     is_admin = identity.is_admin if identity else False
     is_ai_session = identity.is_ai_session if identity else False
+    is_tool_session = identity.is_tool_session if identity else False
     username = identity.username if identity else ""
     resolved_role = identity.role if identity else settings.default_user_role
     has_valid_session = identity is not None
@@ -247,6 +249,7 @@ async def authenticate_request(request: Request, settings: Settings) -> AuthOutc
             role=resolved_role,
             is_admin=is_admin,
             is_ai_session=is_ai_session,
+            is_tool_session=is_tool_session,
             authenticated=False,
             auth_session_token=auth_session_token,
             auth_strategy=auth_strategy,
@@ -284,6 +287,7 @@ async def authenticate_request(request: Request, settings: Settings) -> AuthOutc
         role=resolved_role,
         is_admin=is_admin,
         is_ai_session=is_ai_session,
+        is_tool_session=is_tool_session,
         can_view_reports=can_view_reports,
         can_use_server_providers=can_use_server_providers,
         can_use_free_providers=can_use_free_providers,

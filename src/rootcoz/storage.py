@@ -248,6 +248,8 @@ async def _configure_connection(db: aiosqlite.Connection) -> None:
 @asynccontextmanager
 async def _connect_db(
     db_path: Path | None = None,
+    *,
+    create: bool = True,
 ) -> AsyncIterator[aiosqlite.Connection]:
     """Open a database connection with WAL mode and busy_timeout.
 
@@ -256,9 +258,17 @@ async def _connect_db(
             default. A caller opening several connections resolves
             ``current_db_path()`` once and passes it, so one pass cannot be
             split across two files.
+        create: When ``True`` (default), SQLite creates a missing database
+            file. When ``False``, connects with SQLite ``?mode=rw`` URI mode
+            so a missing file raises ``sqlite3.OperationalError`` instead of
+            creating an empty database.
     """
     path = Path(db_path) if db_path is not None else current_db_path()
-    async with aiosqlite.connect(path) as db:
+    if create:
+        conn_cm = aiosqlite.connect(path)
+    else:
+        conn_cm = aiosqlite.connect(_db_uri(path), uri=True)
+    async with conn_cm as db:
         await _configure_connection(db)
         yield db
 
@@ -2743,6 +2753,7 @@ async def init_db() -> None:
                 username TEXT NOT NULL,
                 is_admin INTEGER NOT NULL DEFAULT 0,
                 is_ai_session INTEGER NOT NULL DEFAULT 0,
+                is_tool_session INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 expires_at TIMESTAMP NOT NULL
             )
@@ -2756,6 +2767,11 @@ async def init_db() -> None:
         # Migration: add is_ai_session column to sessions table
         await _migrate_add_column(
             db, "sessions", "is_ai_session", "INTEGER NOT NULL DEFAULT 0"
+        )
+
+        # Migration: add is_tool_session column to sessions table
+        await _migrate_add_column(
+            db, "sessions", "is_tool_session", "INTEGER NOT NULL DEFAULT 0"
         )
 
         # Migration: backfill session roles from users table so existing
@@ -11475,6 +11491,7 @@ async def _insert_session_in_tx(
     auth_provider: str | None,
     ttl_hours: int,
     is_ai_session: bool = False,
+    is_tool_session: bool = False,
 ) -> str:
     """Write one sessions row inside the caller's transaction.
 
@@ -11490,6 +11507,9 @@ async def _insert_session_in_tx(
         ttl_hours: Lifetime in hours.
         is_ai_session: Whether the session is minted for server-initiated AI
             work, which is what lets a caller claim ``source='ai'`` (#618).
+        is_tool_session: Whether the session is minted for an internal AI or
+            chat tool call (blocked from database export, user/SSO/credential,
+            and server-provider management endpoints).
 
     Returns:
         The raw session token; only its hash is stored.
@@ -11499,8 +11519,8 @@ async def _insert_session_in_tx(
     await db.execute(
         "INSERT INTO sessions"
         " (token, username, is_admin, expires_at, role, is_ai_session,"
-        " auth_provider)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        " is_tool_session, auth_provider)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
             _hash_session_token(token),
             username,
@@ -11508,6 +11528,7 @@ async def _insert_session_in_tx(
             expires_at.strftime(SQL_TIMESTAMP_FORMAT),
             role,
             1 if is_ai_session else 0,
+            1 if is_tool_session else 0,
             auth_provider,
         ),
     )
@@ -11521,6 +11542,7 @@ async def create_session(
     role: str = "reviewer",
     is_ai_session: bool = False,
     auth_provider: str | None = None,
+    is_tool_session: bool = False,
 ) -> str:
     """Create an opaque session token. Returns raw token.
 
@@ -11534,6 +11556,9 @@ async def create_session(
         auth_provider: Authentication provider that issued the session
             (``google`` / ``github`` / ...). ``None`` means a username and API
             key login; a provider name lets logout end the IdP session too.
+        is_tool_session: Whether the session is minted for an internal AI or
+            chat tool call (blocked from database export, user/SSO/credential,
+            and server-provider management endpoints).
     """
     if ttl_hours is None:
         ttl_hours = current_session_ttl_hours()
@@ -11548,6 +11573,7 @@ async def create_session(
                 auth_provider=auth_provider,
                 ttl_hours=ttl_hours,
                 is_ai_session=is_ai_session,
+                is_tool_session=is_tool_session,
             )
             await db.commit()
             return token
@@ -11563,8 +11589,8 @@ async def get_session(token: str) -> dict[str, Any] | None:
     token_hash = _hash_session_token(token)
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT username, is_admin, role, is_ai_session, created_at, expires_at,"
-            " auth_provider"
+            "SELECT username, is_admin, role, is_ai_session, is_tool_session,"
+            " created_at, expires_at, auth_provider"
             " FROM sessions"
             " WHERE token = ? AND expires_at > datetime('now')",
             (token_hash,),
@@ -11574,6 +11600,7 @@ async def get_session(token: str) -> dict[str, Any] | None:
             return None
         session = dict(row)
         session["is_ai_session"] = bool(row["is_ai_session"])
+        session["is_tool_session"] = bool(row["is_tool_session"])
         return session
 
 
@@ -17618,6 +17645,7 @@ async def insert_audit_event(
     details: dict[str, Any] | None = None,
     request_ip: str | None = None,
     throttle: AuditThrottle | None = None,
+    create_db: bool = True,
 ) -> dict[str, Any] | None:
     """Insert one audit event and return the stored row.
 
@@ -17637,11 +17665,15 @@ async def insert_audit_event(
     window, capped at ``limit`` rescued rows per window server-wide (see
     :func:`_audit_throttle_decision`); rescued rows carry
     ``throttle_rescue = 1``.
+
+    When ``create_db`` is ``False``, the connection opens in SQLite ``mode=rw``
+    so a missing database file raises ``sqlite3.OperationalError`` instead of
+    creating an empty database.
     """
     actor_value = actor or "anonymous"
 
     async def _attempt() -> dict[str, Any] | None:
-        async with _connect_db() as db:
+        async with _connect_db(create=create_db) as db:
             # Take the write lock before reading the tail: two concurrent inserts
             # can then never link to the same predecessor.
             await db.execute("BEGIN IMMEDIATE")

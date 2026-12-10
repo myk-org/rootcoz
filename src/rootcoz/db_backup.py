@@ -1123,7 +1123,13 @@ def reclaim_abandoned_backups(
     return (reclaimed, seen)
 
 
-def _is_source_db_missing(db_path: Path, *, reraise_io_errors: bool) -> bool:
+def is_source_db_missing(db_path: Path, *, reraise_io_errors: bool) -> bool:
+    """Return True if *db_path* does not exist as a regular file.
+
+    When *reraise_io_errors* is ``True``, unexpected ``OSError`` instances
+    propagate; when ``False``, they return ``False`` so callers can preserve
+    their original error.
+    """
     try:
         db_st = os.stat(db_path)
     except FileNotFoundError, NotADirectoryError:
@@ -1153,7 +1159,7 @@ def create_compressed_db_backup(
             raise BackupCancelledError("Database backup cancelled")
 
     _check_cancelled()
-    if _is_source_db_missing(db_path, reraise_io_errors=True):
+    if is_source_db_missing(db_path, reraise_io_errors=True):
         raise BackupSourceMissingError(f"Database file not found: {db_path.name}")
 
     try:
@@ -1327,7 +1333,7 @@ def create_compressed_db_backup(
                             )
                         )
                     except sqlite3.OperationalError as exc:
-                        if _is_source_db_missing(db_path, reraise_io_errors=False):
+                        if is_source_db_missing(db_path, reraise_io_errors=False):
                             raise BackupSourceMissingError(
                                 f"Database file not found: {db_path.name}"
                             ) from exc

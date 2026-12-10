@@ -240,9 +240,12 @@ def _write_stream_atomic_dir_fd(
     if not dest_name or dest_name in (".", ".."):
         raise IsADirectoryError(errno.EISDIR, "Destination path is a directory", path)
     parent_fd: int | None = None
+    container_fd: int | None = None
+    staging_parent_fd: int | None = None
     stage_fd: int | None = None
     stage_name: str | None = None
     stage_id: tuple[int, int] | None = None
+    euid: int | None = None
     payload_created = False
     published = False
     try:
@@ -256,10 +259,29 @@ def _write_stream_atomic_dir_fd(
             | getattr(os, "O_CLOEXEC", 0),
         )
         _validate_dest_in_parent(parent_fd, dest_name, path)
+        euid = os.geteuid()
+        parent_st = os.fstat(parent_fd)
+        if is_rename_safe_parent(parent_st, euid):
+            staging_parent_fd = parent_fd
+        else:
+            # Non-rename-safe parents let peers rename top-level dirs; stage in a
+            # private per-UID container kept across concurrent downloads.
+            container_name = f".rootcoz-dl-staging-{euid}"
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(container_name, 0o700, dir_fd=parent_fd)
+            container_fd = os.open(container_name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            container_st = os.fstat(container_fd)
+            if not is_private_owned_dir(container_st, euid):
+                raise PermissionError(
+                    errno.EACCES,
+                    "Staging container owner or permissions mismatch",
+                    container_name,
+                )
+            staging_parent_fd = container_fd
         for _ in range(32):
             candidate = f".rootcoz-dl-{secrets.token_hex(8)}"
             try:
-                os.mkdir(candidate, 0o700, dir_fd=parent_fd)
+                os.mkdir(candidate, 0o700, dir_fd=staging_parent_fd)
             except FileExistsError:
                 continue
             stage_name = candidate
@@ -270,14 +292,17 @@ def _write_stream_atomic_dir_fd(
                 "No usable temporary staging directory name found",
                 parent_dir,
             )
-        stage_fd = os.open(stage_name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        stage_fd = os.open(stage_name, DIR_OPEN_FLAGS, dir_fd=staging_parent_fd)
         stage_st = os.fstat(stage_fd)
-        if stage_st.st_uid != os.geteuid():
+        if not is_private_owned_dir(stage_st, euid):
             raise PermissionError(
-                errno.EACCES, "Staging directory owner mismatch", stage_name
+                errno.EACCES,
+                "Staging directory owner or permissions mismatch",
+                stage_name,
             )
         stage_id = (stage_st.st_dev, stage_st.st_ino)
-        os.fchmod(stage_fd, 0o700)
+        if (stage_st.st_mode & 0o700) != 0o700:
+            os.fchmod(stage_fd, 0o700)
         fd = os.open(
             "payload.part",
             os.O_WRONLY
@@ -301,30 +326,32 @@ def _write_stream_atomic_dir_fd(
         published = True
         return written
     finally:
+        if stage_fd is not None and payload_created and not published:
+            with contextlib.suppress(OSError):
+                os.unlink("payload.part", dir_fd=stage_fd)
+        # Keep stage_fd open during lstat+rmdir so the staged inode cannot be recycled.
+        if (
+            staging_parent_fd is not None
+            and stage_name is not None
+            and euid is not None
+        ):
+            with contextlib.suppress(OSError):
+                if is_rename_safe_parent(os.fstat(staging_parent_fd), euid):
+                    cur_st = os.lstat(stage_name, dir_fd=staging_parent_fd)
+                    if stage_id is not None:
+                        if (
+                            stat.S_ISDIR(cur_st.st_mode)
+                            and (cur_st.st_dev, cur_st.st_ino) == stage_id
+                        ):
+                            os.rmdir(stage_name, dir_fd=staging_parent_fd)
+                    elif is_private_owned_dir(cur_st, euid):
+                        os.rmdir(stage_name, dir_fd=staging_parent_fd)
         if stage_fd is not None:
-            if payload_created and not published:
-                with contextlib.suppress(OSError):
-                    os.unlink("payload.part", dir_fd=stage_fd)
             with contextlib.suppress(OSError):
                 os.close(stage_fd)
-        if parent_fd is not None and stage_name is not None:
-            if stage_id is not None:
-                with contextlib.suppress(OSError):
-                    cur_st = os.lstat(stage_name, dir_fd=parent_fd)
-                    if (
-                        stat.S_ISDIR(cur_st.st_mode)
-                        and (cur_st.st_dev, cur_st.st_ino) == stage_id
-                    ):
-                        os.rmdir(stage_name, dir_fd=parent_fd)
-            else:
-                with contextlib.suppress(OSError):
-                    euid = os.geteuid()
-                    parent_st = os.fstat(parent_fd)
-                    # In a shared non-sticky parent the name-to-inode identity cannot be trusted; leaking an empty dir beats removing another user's.
-                    if is_rename_safe_parent(parent_st, euid):
-                        cur_st = os.lstat(stage_name, dir_fd=parent_fd)
-                        if is_private_owned_dir(cur_st, euid):
-                            os.rmdir(stage_name, dir_fd=parent_fd)
+        if container_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(container_fd)
         if parent_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(parent_fd)

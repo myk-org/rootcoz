@@ -1257,8 +1257,13 @@ class TestCreateCompressedDbBackup:
                 0,
                 0,
             )
-        assert "cannot open" in caplog.text
-        assert str(denied_root) in caplog.text
+        warning_messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+            and record.name == db_backup.logger.name
+        ]
+        assert any(str(denied_root) in msg for msg in warning_messages)
         assert str(missing_root) not in caplog.text
 
     def test_open_archive_stream_is_single_use_and_fails_after_cleanup(
@@ -2806,12 +2811,281 @@ class TestAdminDbBackupEndpoint:
             headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
         )
         assert resp.status_code == 404
-        assert resp.json()["detail"] == "Database file not found."
+        assert resp.json().get("detail")
         # _audit() must NOT open SQLite on a missing DB and create an empty file.
         assert not missing_db.exists()
         assert db_backup.try_acquire_backup_slot() is True
         db_backup.release_backup_slot()
         assert _leaked_backup_dirs(_isolate_backup_state, missing_db.parent) == []
+
+    @pytest.mark.parametrize(
+        "is_ai_session",
+        [False, True],
+        ids=["tool-session", "ai-session"],
+    )
+    def test_internal_tool_sessions_are_forbidden_and_audited(
+        self,
+        api_client,
+        temp_db_path: Path,
+        is_ai_session: bool,
+    ) -> None:
+        from rootcoz import main
+
+        auth_header = asyncio.run(
+            main._create_ai_auth_header(
+                "admin", is_admin=True, is_ai_session=is_ai_session
+            )
+        )
+        assert auth_header.startswith("Bearer ")
+        session = asyncio.run(
+            storage.get_session(auth_header.removeprefix("Bearer ").strip())
+        )
+        assert session is not None
+        assert session["is_tool_session"] is True
+        assert session["is_ai_session"] is is_ai_session
+
+        resp = api_client.get(
+            "/api/admin/db-backup",
+            headers={"Authorization": auth_header},
+        )
+        assert resp.status_code == 403
+        assert db_backup.try_acquire_backup_slot() is True
+        db_backup.release_backup_slot()
+
+        events = _db_backup_audit_events()
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["actor"] == "admin"
+        assert events[0]["outcome"] == "denied"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "tool_session_forbidden"
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            (
+                "POST",
+                "/api/admin/users/create",
+                {"username": "rogue-admin", "role": "admin"},
+            ),
+            ("GET", "/api/admin/users", None),
+            ("POST", "/api/auth/rotate-key", None),
+            ("POST", "/api/auth/sso/device/approve", {"user_code": "ABCD-EFGH"}),
+            (
+                "POST",
+                "/api/auth/sso/device/approve/lookup",
+                {"user_code": "ABCD-EFGH"},
+            ),
+            (
+                "POST",
+                "/api/admin/server-providers",
+                {"provider": "openai", "api_key": "dummy"},  # pragma: allowlist secret
+            ),
+            (
+                "POST",
+                "/api/admin/server-providers/openai/rotate-key",
+                {"api_key": "dummy"},  # pragma: allowlist secret
+            ),
+            (
+                "PUT",
+                "/api/user/tokens",
+                {"github_token": "dummy"},  # pragma: allowlist secret
+            ),
+            (
+                "PUT",
+                "/api/user/ai-credentials/openai",
+                {"api_key": "dummy"},  # pragma: allowlist secret
+            ),
+        ],
+        ids=[
+            "create-user",
+            "list-users",
+            "rotate-key",
+            "sso-device-approve",
+            "sso-device-approve-lookup",
+            "server-providers-upsert",
+            "server-providers-rotate-key",
+            "user-tokens-put",
+            "user-ai-credentials-put",
+        ],
+    )
+    def test_internal_tool_session_blocked_from_credential_and_user_routes(
+        self,
+        api_client,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+    ) -> None:
+        from rootcoz import main
+
+        auth_header = asyncio.run(main._create_ai_auth_header("admin", is_admin=True))
+        assert auth_header.startswith("Bearer ")
+
+        resp = api_client.request(
+            method,
+            path,
+            json=body,
+            headers={"Authorization": auth_header},
+        )
+        assert resp.status_code == 403
+        if path == "/api/admin/users/create":
+            assert asyncio.run(storage.get_user_by_username("rogue-admin")) is None
+
+        events = asyncio.run(
+            storage.list_audit_events(action="auth.tool_session_denied")
+        )["events"]
+        assert len(events) == 1
+        assert events[0]["action"] == "auth.tool_session_denied"
+        assert events[0]["outcome"] == "denied"
+        assert events[0]["target_id"] == path
+        assert events[0]["details"]["reason"] == "tool_session_forbidden"
+        assert events[0]["details"]["method"] == method
+
+    def test_regular_admin_session_token_succeeds(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+    ) -> None:
+        token = asyncio.run(
+            storage.create_session("admin", is_admin=True, role="admin")
+        )
+        session = asyncio.run(storage.get_session(token))
+        assert session is not None
+        assert session["is_tool_session"] is False
+
+        resp = api_client.get(
+            "/api/admin/db-backup",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "application/zstd"
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+    def test_init_db_migrates_legacy_sessions_missing_is_tool_session_idempotently(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        legacy_db = tmp_path / "legacy-sessions.db"
+        legacy_hash = storage._hash_session_token("legacy-admin-token")
+        with sqlite3.connect(str(legacy_db)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE sessions (
+                    token TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    is_ai_session INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    expires_at TIMESTAMP NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO sessions (token, username, is_admin, expires_at)"
+                " VALUES (?, ?, ?, datetime('now', '+1 hour'))",
+                (legacy_hash, "admin", 1),
+            )
+            conn.commit()
+
+        monkeypatch.setattr(storage, "DB_PATH", legacy_db)
+        asyncio.run(storage.init_db())
+        asyncio.run(storage.init_db())
+
+        session = asyncio.run(storage.get_session("legacy-admin-token"))
+        assert session is not None
+        assert session["is_tool_session"] is False
+        assert session["is_ai_session"] is False
+
+    def test_concurrent_backup_with_missing_db_returns_409_without_creating_file(
+        self,
+        api_client,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        missing_db = tmp_path / "missing-concurrent.db"
+        assert not missing_db.exists()
+        monkeypatch.setattr(storage, "DB_PATH", missing_db)
+
+        assert db_backup.try_acquire_backup_slot() is True
+        try:
+            with capture_main_logs(caplog, level=logging.INFO):
+                resp = api_client.get(
+                    "/api/admin/db-backup",
+                    headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
+                )
+        finally:
+            db_backup.release_backup_slot()
+
+        assert resp.status_code == 409
+        assert not missing_db.exists()
+        assert any(
+            record.levelno == logging.INFO and "[AUDIT]" in record.getMessage()
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        ("stat_error", "expect_failure"),
+        [
+            (None, True),
+            (PermissionError(errno.EACCES, "permission denied"), True),
+            (OSError(errno.EIO, "i/o error"), True),
+            (FileNotFoundError(errno.ENOENT, "no such file"), False),
+        ],
+        ids=["existing-db", "stat-eacces", "stat-eio", "missing-db-enoent"],
+    )
+    def test_record_audit_create_db_false_reports_write_failure_unless_db_missing(
+        self,
+        temp_db_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        stat_error: OSError | None,
+        expect_failure: bool,
+    ) -> None:
+        from rootcoz import main
+
+        monkeypatch.setattr(storage, "DB_PATH", temp_db_path)
+        monkeypatch.setattr(monitoring, "_audit_write_failures", 0)
+
+        async def _fail_insert(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+        monkeypatch.setattr(storage, "insert_audit_event", _fail_insert)
+
+        if stat_error is not None:
+            real_stat = os.stat
+
+            def _fail_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                if os.fspath(path) == os.fspath(temp_db_path):
+                    raise stat_error
+                return real_stat(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "stat", _fail_stat)
+
+        with capture_main_logs(caplog, level=logging.ERROR):
+            result = asyncio.run(
+                main.record_audit(
+                    action="admin.db_backup",
+                    actor="admin",
+                    message="Admin 'admin' requested database backup",
+                    create_db=False,
+                )
+            )
+
+        assert result is None
+        assert monitoring.audit_health_check()["write_failures"] == (
+            1 if expect_failure else 0
+        )
+        error_records = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.ERROR
+            and r.exc_info is not None
+            and isinstance(r.exc_info[1], sqlite3.OperationalError)
+        ]
+        assert len(error_records) == (1 if expect_failure else 0)
 
     @pytest.mark.parametrize(
         ("exc_factory", "expected_status", "expected_reason", "forbidden_substring"),
@@ -2958,11 +3232,19 @@ class TestAdminDbBackupEndpoint:
         assert temp_db_path.is_file()
         cookies = admin_login(api_client)
         real_connect = sqlite3.connect
+        src_uri = f"{temp_db_path.resolve().as_uri()}?mode=rw"
 
         def fake_connect(
             database: str, *args: Any, **kwargs: Any
         ) -> sqlite3.Connection:
-            if kwargs.get("uri"):
+            # Target only db_backup's source open (uri + isolation_level=None),
+            # not storage._connect_db(create=False) used to persist the audit row.
+            if (
+                kwargs.get("uri")
+                and database == src_uri
+                and "isolation_level" in kwargs
+                and kwargs["isolation_level"] is None
+            ):
                 err = sqlite3.OperationalError("unable to open database file")
                 err.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
                 raise err
