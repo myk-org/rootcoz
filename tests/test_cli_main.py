@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -6195,9 +6196,10 @@ class TestGreenwaveWaiverCommands:
             ],
         )
         assert res.exit_code == 2
-        assert "All 4 waiver options" in res.output
-        assert "--waiver-subject-identifier" in res.output
-        assert "--waiver-product-version" in res.output
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+        assert "All 4 waiver options" in plain
+        assert "--waiver-subject-identifier" in plain
+        assert "--waiver-product-version" in plain
         mock_client.analyze.assert_not_called()
         mock_client.submit.assert_not_called()
 
