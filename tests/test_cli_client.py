@@ -1997,7 +1997,9 @@ class TestDownloadsAndStreaming:
 
         with pytest.raises(RootCozError):
             _make_client(drop_handler).download_issue_attachment("att-1", str(existing))
-        assert existing.read_bytes() == b"original" and list(tmp_path.glob("*.part")) == []
+        assert (
+            existing.read_bytes() == b"original" and list(tmp_path.glob("*.part")) == []
+        )
 
         audit_target = tmp_path / "audit-drop.csv"
         with pytest.raises(RootCozError):
