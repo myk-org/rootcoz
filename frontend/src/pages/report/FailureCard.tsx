@@ -809,8 +809,6 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
           target={bugTarget}
           childJobName={scopedChildJobName}
           childBuildNumber={scopedChildBuildNumber}
-          defaultAiProvider={result?.ai_provider ?? ''}
-          defaultAiModel={result?.ai_model ?? ''}
           defaultProjectKey={serverJiraProjectKey}
           availableRepos={repoUrls.length > 0 ? repoUrls : undefined}
           onIssueCreated={(url) => {

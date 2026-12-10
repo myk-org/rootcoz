@@ -4,6 +4,7 @@ import contextvars
 import copy
 import csv
 import hashlib
+import hmac
 import html
 import io
 import ipaddress
@@ -50,6 +51,7 @@ from fastapi import Path as ApiPath
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
+    FileResponse,
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
@@ -79,8 +81,10 @@ from rootcoz import (
 )
 from rootcoz import transcripts as sidecar_transcripts
 from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
     SESSION_REFUSAL_MARKER,
     RejectedUserKeyError,
+    _catalog_model_reasoning,
     _setup_usage_recorder,
     ai_user_id,
     ai_username,
@@ -90,11 +94,13 @@ from rootcoz.ai_client import (
     format_ai_diagnostic,
     list_models,
     normalize_provider,
+    normalize_thinking_level,
     registered_provider_ids,
     supported_key_providers,
     update_model_catalog,
 )
 from rootcoz.attribution import AiProvenance, apply_ai_attribution
+from rootcoz.auth import api_key as auth_api_key
 from rootcoz.auth import approval as auth_approval
 from rootcoz.auth import lifecycle as auth_lifecycle
 from rootcoz.auth import password as auth_password
@@ -158,6 +164,7 @@ from rootcoz.encryption import (
     strip_sensitive_from_response,
 )
 from rootcoz.engine import chat_runtime as _chat_runtime_mod
+from rootcoz.engine import support_chat as support_chat_engine
 from rootcoz.engine.chat import (
     CHAT_TOOL_REJECTED_FIELDS,
     CHAT_TOOL_REJECTED_TEMPLATE,
@@ -165,12 +172,14 @@ from rootcoz.engine.chat import (
 from rootcoz.engine.chat_runtime import (
     _UNSET_SESSION,
     ADMIN_CHAT_JOB_ID,
+    SUPPORT_CHAT_JOB_ID,
     AdminChatAdapter,
     ChatInitHandshake,
     ChatPreparation,
     ChatRuntime,
     ChatRuntimeHost,
     JobChatAdapter,
+    SupportChatAdapter,
     _PayloadBroadcast,
     _PayloadSubscription,
     chat_start_sidecar_error,
@@ -2130,6 +2139,7 @@ _ANALYSIS_SETTINGS_FIELDS = (
     "issue_prompt",
     "tests_repo_url",
     "tests_repo_token",
+    "ai_thinking_level",
     "peer_analysis_max_rounds",
     "enable_jira",
     "jira_project_key",
@@ -2210,9 +2220,10 @@ def _reconstruct_from_params(
         "type": analysis_type,
         "job_name": result_data.get("job_name") or params.get("job_name"),
         "build_number": result_data.get("build_number") or params.get("build_number"),
-        "name": params.get("name") or None,
+        "name": params.get("original_name") or params.get("name") or None,
         "ai_provider": params.get("ai_provider", ""),
         "ai_model": params.get("ai_model", ""),
+        "ai_thinking_level": params.get("ai_thinking_level") or None,
         "wait_for_completion": params.get("wait_for_completion", True),
         "poll_interval_minutes": params.get("poll_interval_minutes", 2),
         "max_wait_minutes": params.get("max_wait_minutes", 0),
@@ -2264,6 +2275,14 @@ def _reconstruct_from_params(
     ):
         if type_field in params:
             unified_fields[type_field] = params[type_field]
+    if analysis_type in ("file", "raw"):
+        stored_build_url = (
+            params.get("build_url")
+            or result_data.get("build_url")
+            or result_data.get("jenkins_url")
+        )
+        if isinstance(stored_build_url, str) and stored_build_url:
+            unified_fields["build_url"] = stored_build_url
 
     # Rule 2 of #562: a stored malformed URL must degrade, never raise here.
     body = UnifiedAnalyzeRequest.model_validate(
@@ -2441,6 +2460,8 @@ async def _preserve_request_params(job_id: str, result_data: dict[str, Any]) -> 
             "job_name",
             "build_number",
             "build_id",
+            "build_url",
+            "jenkins_url",
             "analyzed_by",
             "analyzed_at",
         ):
@@ -3744,6 +3765,95 @@ if _FRONTEND_DIR.is_dir():
     )
     logger.info("Static assets directory mounted at /assets/")
 
+# Versioned static documentation site (built into /usr/share/rootcoz/docs-site by Dockerfile)
+PUBLIC_DOCS_FALLBACK_URL = "https://myk-org.github.io/rootcoz/"
+_DEFAULT_DOCS_SITE_DIR = Path("/usr/share/rootcoz/docs-site")
+_GUIDE_DOCS_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' https://api.github.com; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'self'"
+)
+
+
+def _get_docs_site_dir() -> Path | None:
+    """Return the built documentation site directory if present on disk."""
+    env_dir = os.environ.get("ROOTCOZ_DOCS_SITE_DIR")
+    if env_dir:
+        candidate = Path(env_dir)
+        if candidate.is_dir():
+            return candidate.resolve()
+        logger.debug(
+            "ROOTCOZ_DOCS_SITE_DIR does not exist or is not a directory: %s",
+            env_dir,
+        )
+    if _DEFAULT_DOCS_SITE_DIR.is_dir():
+        return _DEFAULT_DOCS_SITE_DIR.resolve()
+    return None
+
+
+def _resolve_guide_file(docs_dir: Path, doc_path: str) -> Path | None:
+    """Resolve *doc_path* strictly within *docs_dir*, rejecting traversal and symlinks."""
+    if "\x00" in doc_path or "\\" in doc_path or doc_path.startswith("/"):
+        logger.debug("Rejected malformed guide path: %r", doc_path)
+        return None
+
+    if not doc_path:
+        rel_path = "index.html"
+    elif doc_path.endswith("/"):
+        rel_path = f"{doc_path}index.html"
+    else:
+        rel_path = doc_path
+
+    parts = rel_path.split("/")
+    if any(not part or part.startswith(".") for part in parts):
+        logger.debug("Rejected disallowed guide path segments: %r", doc_path)
+        return None
+
+    root = docs_dir.resolve()
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            logger.debug("Rejected symlink in guide path: %r", doc_path)
+            return None
+
+    try:
+        resolved = current.resolve(strict=True)
+    except OSError:
+        return None
+
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        logger.debug("Rejected non-file or out-of-root guide path: %r", doc_path)
+        return None
+
+    return resolved
+
+
+def _lookup_guide_target(doc_path: str) -> tuple[bool, Path | None]:
+    """Locate the docs root and resolve *doc_path* synchronously (for thread offload)."""
+    docs_dir = _get_docs_site_dir()
+    if docs_dir is None:
+        return (False, None)
+    return (True, _resolve_guide_file(docs_dir, doc_path))
+
+
+if (_initial_docs_dir := _get_docs_site_dir()) is not None:
+    logger.info(
+        "Built documentation site available at /guide/ from %s",
+        _initial_docs_dir,
+    )
+else:
+    logger.debug(
+        "Built documentation site not found; /guide/ will redirect to %s",
+        PUBLIC_DOCS_FALLBACK_URL,
+    )
+
 
 class ErrorTrackingMiddleware(BaseHTTPMiddleware):
     """Track request counts and error rates for monitoring."""
@@ -3990,6 +4100,28 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
         auth_principal.attach_principal(request, auth_principal.ANONYMOUS_PRINCIPAL)
+
+        # Internal Support Chat tool routes authenticate EXCLUSIVELY via the
+        # ephemeral per-turn X-Rootcoz-Support-Token header (never regular
+        # cookies/Bearer or AI-analysis session tokens, and never public).
+        if path.startswith("/api/internal/support-chat/"):
+            raw_token = request.headers.get(
+                support_chat_engine.SUPPORT_TOOL_TOKEN_HEADER, ""
+            )
+            turn_ctx = support_chat_engine.resolve_support_tool_token(raw_token)
+            if turn_ctx is None:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Invalid or expired Support Chat tool token"},
+                )
+            request.state.support_tool_ctx = turn_ctx
+            support_user_token = user_var.set(turn_ctx.username)
+            support_username_token = ai_username.set(turn_ctx.username)
+            try:
+                return await call_next(request)
+            finally:
+                ai_username.reset(support_username_token)
+                user_var.reset(support_user_token)
 
         # Public paths and static assets pass through (except /login which may
         # need a trusted-proxy redirect).
@@ -4278,6 +4410,7 @@ _BODY_LOGGING_SKIP_PATHS = frozenset(
         "/api/feedback/preview",
         "/api/feedback/create",
         "/analyze",
+        "/submit",
         # Chat text is not structurally secret, so key-based masking misses a
         # pasted credential — the same reason the chat prefix is skipped.
         "/api/chat-issue",
@@ -4376,7 +4509,11 @@ def _mask_pydantic_error(error: dict[str, Any]) -> dict[str, Any]:
     result = dict(error)
     loc = error.get("loc") or ()
     field = loc[-1] if loc else ""
-    if isinstance(field, str) and is_sensitive_key(field) and "input" in result:
+    if (
+        isinstance(field, str)
+        and (is_sensitive_key(field) or field == "build_url")
+        and "input" in result
+    ):
         result["input"] = "***"
     elif "input" in result:
         result["input"] = mask_sensitive_fields(result["input"])
@@ -4744,6 +4881,7 @@ def _merge_settings(body: BaseAnalysisRequest, settings: Settings) -> Settings:
         "jira_max_results",
         "atlassian_oauth_cloud_id",
         "jira_site_url",
+        "ai_thinking_level",
         "ai_call_timeout",
         "max_concurrent_ai_calls",
         "enable_jira",
@@ -5146,6 +5284,7 @@ async def _auto_review_matching_failures(
                         fetch_effective_classifications=(
                             _exporter_needs_effective_classifications(auto_push_names)
                         ),
+                        build_url=str((stored or {}).get("build_url") or ""),
                     )
                 except EffectiveClassificationsUnavailable:
                     # The pipeline already succeeded; an exporter that cannot
@@ -5604,7 +5743,9 @@ async def _ai_admin_role_current(username: str) -> bool:
     return await auth_principal.is_admin_role_current(username)
 
 
-_ADMIN_MULTIPLEX_TOPICS = frozenset({"token-usage", "settings", "admin-chat"})
+_ADMIN_MULTIPLEX_TOPICS = frozenset(
+    {"token-usage", "settings", "admin-chat", "support-chat"}
+)
 _ADMIN_SSE_RECHECK_INTERVAL_SECONDS = auth_principal.ADMIN_SSE_RECHECK_INTERVAL_SECONDS
 
 
@@ -5726,6 +5867,7 @@ async def _preflight_sidecar_check(
     fail_data = fail_result.model_dump(mode="json")
     fail_data["error"] = fail_result.summary
     fail_data["job_name"] = job_name or display_name
+    fail_data["display_name"] = display_name
     if build_number is not None:
         fail_data["build_number"] = build_number
     if jenkins_url:
@@ -5791,7 +5933,7 @@ def _build_base_request_params(
         "ai_provider": ai_provider,
         "ai_model": ai_model,
         "peer_ai_configs": [
-            c.model_dump() if hasattr(c, "model_dump") else c
+            c.model_dump(exclude_none=True) if hasattr(c, "model_dump") else c
             for c in (peer_ai_configs_resolved or [])
         ],
         "additional_repos": [
@@ -5857,6 +5999,11 @@ def _apply_base_analysis_overrides(
     # Only persist explicitly submitted tokens — never the server deployment
     # default. Chat sessions must not inherit GITHUB_TOKEN from job params.
     params["github_token"] = body.github_token if body.github_token is not None else ""
+    params["ai_thinking_level"] = normalize_thinking_level(
+        body.ai_thinking_level
+        if body.ai_thinking_level is not None
+        else merged.ai_thinking_level
+    )
     params["ai_call_timeout"] = (
         body.ai_call_timeout
         if body.ai_call_timeout is not None
@@ -6128,7 +6275,8 @@ async def _finish_ci_ingest(
         analysis_state=analysis_state,
     )
     result_data = analysis_result.model_dump(mode="json")
-    result_data["job_name"] = display_name
+    result_data["job_name"] = metadata_job_name
+    result_data["display_name"] = display_name
     _stamp_result_metadata(result_data, source_result)
     child_job_analyses: list[Any] = []
     child_test_scopes: list[tuple[str, int, list[dict[str, Any]]]] = []
@@ -6338,8 +6486,10 @@ async def _enqueue_ci_source_analysis(
                 resolved_enqueue_user_id
             )
     initial_status = source_cls.initial_status(body, persist_merged)
-    # Prefer a known build URL at enqueue time (e.g. Jenkins waiting jobs).
+    # Prefer a known build URL at enqueue time (e.g. Jenkins waiting jobs, file/raw build_url).
     initial_build_url = source_cls.pre_enqueue_build_url(body, persist_merged)
+    if initial_build_url:
+        stamp_build_url(initial_result, initial_build_url)
     if prior:
         merged_result = dict(prior)
         for key, value in initial_result.items():
@@ -6484,6 +6634,28 @@ def _apply_cached_test_counts(
     result_data["failed_count"] = failed
 
 
+async def _try_populate_failure_history(
+    job_id: str, result_data: dict[str, Any]
+) -> bool:
+    """Populate failure_history before update_status.
+
+    Returns True when failure_history was written, False on error so the caller
+    syncs failure_history atomically inside ``update_status`` instead of
+    deleting history and publishing a completed run without it.
+    """
+    try:
+        await populate_failure_history(job_id, result_data)
+        return True
+    except Exception:
+        logger.warning(
+            "Failed to populate failure_history for job_id=%s; "
+            "retrying atomically during update_status",
+            job_id,
+            exc_info=True,
+        )
+        return False
+
+
 async def _persist_test_entries_and_cache_counts(
     job_id: str,
     source_result: CISourceResult | None,
@@ -6530,6 +6702,7 @@ async def _run_per_group_analysis(
     auth_header: str,
     peer_ai_configs: list[Any] | None = None,
     peer_analysis_max_rounds: int = 3,
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> list[Any]:
     """Run per-group analysis with parallel execution.
 
@@ -6569,6 +6742,7 @@ async def _run_per_group_analysis(
             max_concurrent_ai_calls=max_concurrent_ai_calls,
             auth_header=auth_header,
             all_groups=groups,
+            ai_thinking_level=ai_thinking_level,
         )
 
     coroutines: list[Coroutine[Any, Any, Any]] = [
@@ -6662,6 +6836,7 @@ async def _analyze_failures_or_exit(
             max_concurrent_ai_calls=merged.max_concurrent_ai_calls,
             auth_header=auth_header,
             call_type="console",
+            ai_thinking_level=merged.ai_thinking_level,
         )
         if not success:
             logger.error("Console-only analysis failed: %s", error_text)
@@ -6677,7 +6852,8 @@ async def _analyze_failures_or_exit(
             )
             fail_data = fail_result.model_dump(mode="json")
             fail_data["error"] = fail_result.summary
-            fail_data["job_name"] = display_name
+            fail_data["job_name"] = metadata_job_name
+            fail_data["display_name"] = display_name
             _stamp_result_metadata(fail_data, source_result)
             await _preserve_request_params(job_id, fail_data)
             await _attach_token_usage(job_id, fail_data)
@@ -6707,7 +6883,8 @@ async def _analyze_failures_or_exit(
             )
             result_data = analysis_result.model_dump(mode="json")
             result_data["error"] = analysis_result.summary
-            result_data["job_name"] = display_name
+            result_data["job_name"] = metadata_job_name
+            result_data["display_name"] = display_name
             _stamp_result_metadata(result_data, source_result)
             await _preserve_request_params(job_id, result_data)
             await update_status(job_id, "failed", result_data)
@@ -6723,7 +6900,8 @@ async def _analyze_failures_or_exit(
             summary="No test failures found and no console output to analyze.",
         )
         result_data = analysis_result.model_dump(mode="json")
-        result_data["job_name"] = display_name
+        result_data["job_name"] = metadata_job_name
+        result_data["display_name"] = display_name
         _stamp_result_metadata(result_data, source_result)
         await _preserve_request_params(job_id, result_data)
         # Persist test outcomes and cache counts so /full and the dashboard
@@ -6769,6 +6947,7 @@ async def _analyze_failures_or_exit(
             max_concurrent_ai_calls=merged.max_concurrent_ai_calls,
             peer_ai_configs=peer_ai_configs,
             peer_analysis_max_rounds=merged.peer_analysis_max_rounds,
+            ai_thinking_level=merged.ai_thinking_level,
         )
     except (RuntimeError, ValueError, OSError, TypeError) as exc:
         from rootcoz.engine.chat import safe_exception_frames
@@ -6797,6 +6976,7 @@ async def _analyze_failures_or_exit(
                 additional_repos=cloned_repos or None,
                 max_concurrent_ai_calls=merged.max_concurrent_ai_calls,
                 auth_header=auth_header,
+                ai_thinking_level=merged.ai_thinking_level,
             )
         except (RuntimeError, ValueError, OSError, TypeError) as fallback_exc:
             logger.error(
@@ -6848,7 +7028,8 @@ async def _analyze_failures_or_exit(
         )
         fail_data = fail_result.model_dump(mode="json")
         fail_data["error"] = fail_result.summary
-        fail_data["job_name"] = display_name
+        fail_data["job_name"] = metadata_job_name
+        fail_data["display_name"] = display_name
         if child_job_analyses:
             fail_data["child_job_analyses"] = [
                 c.model_dump(mode="json") for c in child_job_analyses
@@ -6996,7 +7177,9 @@ async def _process_ci_source_analysis(
     repo_path: Path | None = None
     source: CISource | None = None  # set after source creation; used by cleanup
     source_result = None  # set after source.fetch(); used by _stamp_source_warnings
-    metadata_job_name = display_name  # updated from source_result.identity after fetch
+    metadata_job_name = (
+        body.job_name or body.prow_job_name or display_name
+    )  # updated from source_result.identity after fetch
     extra_labels = body.labels or None
     explicit_metadata = _extract_explicit_metadata(body)
 
@@ -7020,7 +7203,7 @@ async def _process_ci_source_analysis(
             pre_fetch_error = await source.pre_fetch(job_id)
             if pre_fetch_error:
                 fail_data = {
-                    "job_name": display_name,
+                    "job_name": metadata_job_name,
                     "display_name": display_name,
                     "error": pre_fetch_error,
                     "analysis_state": _analysis_state_for_ingest(ingest_only),
@@ -7174,6 +7357,7 @@ async def _process_ci_source_analysis(
                 merged,
                 ai_provider=ai_provider,
                 ai_model=ai_model,
+                ai_thinking_level=merged.ai_thinking_level,
                 peer_ai_configs=peer_ai_configs,
                 additional_repos=additional_repos_list,
             )
@@ -7216,7 +7400,10 @@ async def _process_ci_source_analysis(
             ai_provider,
             ai_model,
             display_name,
-            job_name=body.job_name or "",
+            job_name=metadata_job_name,
+            build_number=_preflight_build_number,
+            jenkins_url=source_result.build_url or "",
+            source_warnings=source_result.warnings or None,
         ):
             return
 
@@ -7307,7 +7494,8 @@ async def _process_ci_source_analysis(
                     )
                     result_data = fail_result.model_dump(mode="json")
                     result_data["error"] = summary
-                    result_data["job_name"] = display_name
+                    result_data["job_name"] = metadata_job_name
+                    result_data["display_name"] = display_name
                     result_data["child_job_analyses"] = [
                         c.model_dump(mode="json") for c in child_job_analyses
                     ]
@@ -7379,7 +7567,8 @@ async def _process_ci_source_analysis(
                     failures=[],
                 )
                 result_data = analysis_result.model_dump(mode="json")
-                result_data["job_name"] = display_name
+                result_data["job_name"] = metadata_job_name
+                result_data["display_name"] = display_name
                 result_data["child_job_analyses"] = [
                     c.model_dump(mode="json") for c in child_job_analyses
                 ]
@@ -7396,14 +7585,7 @@ async def _process_ci_source_analysis(
                 _stamp_result_metadata(result_data, source_result)
                 await _preserve_request_params(job_id, result_data)
                 await _attach_token_usage(job_id, result_data)
-                try:
-                    await populate_failure_history(job_id, result_data)
-                except Exception:
-                    logger.warning(
-                        "Failed to populate failure_history for job_id=%s",
-                        job_id,
-                        exc_info=True,
-                    )
+                fh_synced = await _try_populate_failure_history(job_id, result_data)
 
                 # Persist top-level + child-scoped test entries
                 await safe_update_progress(job_id, "saving")
@@ -7435,7 +7617,15 @@ async def _process_ci_source_analysis(
                     actor=username,
                     job_id=job_id,
                 )
-                await update_status(job_id, "completed", result_data)
+                if fh_synced:
+                    await update_status(job_id, "completed", result_data)
+                else:
+                    await update_status(
+                        job_id,
+                        "completed",
+                        result_data,
+                        sync_failure_history=True,
+                    )
                 notify_active_count_changed()
                 notify_dashboard_changed()
                 notify_job_status_changed(job_id)
@@ -7565,6 +7755,7 @@ async def _process_ci_source_analysis(
             summary=summary,
             ai_provider=ai_provider,
             ai_model=ai_model,
+            ai_thinking_level=merged.ai_thinking_level,
             failures=all_analyses,
             enriched_xml=enriched_xml,
             cross_failure_patterns=cross_failure_patterns,
@@ -7580,7 +7771,8 @@ async def _process_ci_source_analysis(
                 job_id,
                 result_data["failed_analysis_groups"],
             )
-        result_data["job_name"] = display_name
+        result_data["job_name"] = metadata_job_name
+        result_data["display_name"] = display_name
         if child_job_analyses:
             result_data["child_job_analyses"] = [
                 c.model_dump(mode="json") for c in child_job_analyses
@@ -7592,18 +7784,25 @@ async def _process_ci_source_analysis(
 
         # Attach token usage summary before persisting
         await _attach_token_usage(job_id, result_data)
+        # Reconcile reported ai_thinking_level with what pi-sidecar actually applied
+        # (e.g. non-reasoning models clamped to "off" or free-model caps).
+        recorded_primary_thinking = next(
+            (
+                call.get("thinking_level")
+                for call in (result_data.get("token_usage") or {}).get("calls", [])
+                if call.get("call_type") == "primary" and call.get("thinking_level")
+            ),
+            "",
+        )
+        if recorded_primary_thinking:
+            result_data["ai_thinking_level"] = recorded_primary_thinking
+        elif _catalog_model_reasoning(ai_provider, ai_model) is False:
+            result_data["ai_thinking_level"] = DEFAULT_THINKING_LEVEL
 
         # Populate failure history and auto-review BEFORE marking completed
         await safe_update_progress(job_id, "saving")
         logger.info("Saving analysis for job=%s", job_id)
-        try:
-            await populate_failure_history(job_id, result_data)
-        except Exception:
-            logger.warning(
-                "Failed to populate failure_history for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
+        fh_synced = await _try_populate_failure_history(job_id, result_data)
 
         # Save ALL test entries (passed/skipped/failed) to test_entries table
         _all_test_entries = source_result.test_entry_dicts()
@@ -7646,7 +7845,15 @@ async def _process_ci_source_analysis(
             job_id=job_id,
         )
 
-        await update_status(job_id, analysis_status, result_data)
+        if fh_synced:
+            await update_status(job_id, analysis_status, result_data)
+        else:
+            await update_status(
+                job_id,
+                analysis_status,
+                result_data,
+                sync_failure_history=True,
+            )
         notify_active_count_changed()
         notify_dashboard_changed()
         notify_job_status_changed(job_id)
@@ -7686,7 +7893,8 @@ async def _process_ci_source_analysis(
         fail_data["error"] = fail_result.summary
         _stamp_result_metadata(fail_data, source_result)
         await _preserve_request_params(job_id, fail_data)
-        fail_data.setdefault("job_name", display_name)
+        fail_data.setdefault("job_name", metadata_job_name)
+        fail_data.setdefault("display_name", display_name)
 
         # Attach token usage even on failure
         await _attach_token_usage(job_id, fail_data)
@@ -9020,6 +9228,7 @@ async def _reanalyze_failure_background(
     *,
     user_id: int | None = None,
     is_admin: bool = False,
+    ai_thinking_level: str | None = None,
 ) -> None:
     """Background task: re-analyze a single failure in-place."""
     job_id_var.set(job_id)
@@ -9127,6 +9336,8 @@ async def _reanalyze_failure_background(
             shim_data["ai_provider"] = ai_provider
         if ai_model:
             shim_data["ai_model"] = ai_model
+        if ai_thinking_level is not None:
+            shim_data["ai_thinking_level"] = ai_thinking_level
         if ai_call_timeout is not None:
             shim_data["ai_call_timeout"] = ai_call_timeout
         if peer_ai_configs is not None:
@@ -9141,18 +9352,25 @@ async def _reanalyze_failure_background(
             shim_data, context={"stored_replay": True}
         )
         try:
+            # Never pass the parent job_id (a single-failure rerun must not mutate
+            # the parent job's stored request_params) and pass a fresh copy of
+            # Settings (overlay mutates its input in place).
             effective = await resolve_repo_analysis_settings(
-                job_id,
+                None,
                 tests_cloned_path,
                 shim,
-                get_settings(),
+                get_settings().model_copy(),
                 ai_provider=ai_provider,
                 ai_model=ai_model,
+                ai_thinking_level=ai_thinking_level,
                 peer_ai_configs=peer_ai_configs,
                 additional_repos=additional_repos_list,
             )
             ai_provider = effective.ai_provider
             ai_model = effective.ai_model
+            effective_thinking_level = getattr(
+                effective, "ai_thinking_level", DEFAULT_THINKING_LEVEL
+            )
             peer_ai_configs = effective.peer_ai_configs
             additional_repos_list = effective.additional_repos
             # Request-tier values win; effective mirrors shim for these fields
@@ -9295,6 +9513,7 @@ async def _reanalyze_failure_background(
                 additional_repos=cloned_repos or None,
                 max_concurrent_ai_calls=max_concurrent_ai_calls,
                 auth_header=auth_header,
+                ai_thinking_level=effective_thinking_level,
             )
 
         if not analyses:
@@ -9523,10 +9742,13 @@ async def re_analyze_failure(
         # Resolve settings: parent defaults + overrides from request body
         ai_provider = decrypted_params.get("ai_provider", "")
         ai_model = decrypted_params.get("ai_model", "")
+        ai_thinking_level = decrypted_params.get("ai_thinking_level")
         if overrides.ai_provider is not None:
             ai_provider = overrides.ai_provider
         if overrides.ai_model is not None:
             ai_model = overrides.ai_model
+        if "ai_thinking_level" in overrides.model_fields_set:
+            ai_thinking_level = overrides.ai_thinking_level
 
         ai_call_timeout = decrypted_params.get("ai_call_timeout")
         if overrides.ai_call_timeout is not None:
@@ -9706,6 +9928,7 @@ async def re_analyze_failure(
                 child_build_number=match.get("child_build_number", 0),
                 user_id=ai_user_id.get(),
                 is_admin=bool(auth_principal.get_principal(request).is_admin),
+                ai_thinking_level=ai_thinking_level,
             )
         )
         _background_tasks.add(task)
@@ -11201,18 +11424,7 @@ async def preview_jira_bug(
                 title=content["title"],
                 settings=effective_jira_settings,
             )
-            # AI relevance filtering — only if AI is configured and candidates exist
-            request_params = result_data.get("request_params") or {}
-            ai_provider = (
-                body.ai_provider
-                or request_params.get("ai_provider", "")
-                or get_settings().ai_provider
-            )
-            ai_model = (
-                body.ai_model
-                or request_params.get("ai_model", "")
-                or get_settings().ai_model
-            )
+            # AI relevance filtering — reuse the exact AI pair resolved for the draft above
             if candidates and ai_provider and ai_model:
                 try:
                     token = ai_username.set(
@@ -15116,6 +15328,7 @@ async def push_to_exporter(
                 fetch_effective_classifications=(
                     _exporter_needs_effective_classifications([plugin_name])
                 ),
+                build_url=str(stored.get("build_url") or ""),
             )
         except EffectiveClassificationsUnavailable as exc:
             # 503, not 400: the request is fine, the server cannot read the
@@ -15493,6 +15706,33 @@ class EffectiveClassificationsUnavailable(RuntimeError):
     """
 
 
+def _extract_user_export_tags(result_data: dict[str, Any]) -> list[str]:
+    """Return user-provided tags from *result_data*, excluding system/submitter tags."""
+    raw_tags = result_data.get("tags")
+    if not isinstance(raw_tags, list):
+        return []
+    submitted_by = (
+        str((result_data.get("request_params") or {}).get("submitted_by") or "")
+        .strip()
+        .lower()
+    )
+    excluded = set(_SYSTEM_TAGS)
+    if submitted_by:
+        excluded.add(submitted_by)
+    user_tags: list[str] = []
+    seen: set[str] = set()
+    for tag in raw_tags:
+        if not isinstance(tag, str):
+            continue
+        stripped = tag.strip()
+        lowered = stripped.lower()
+        if not stripped or lowered in excluded or lowered in seen:
+            continue
+        seen.add(lowered)
+        user_tags.append(stripped)
+    return user_tags
+
+
 async def _build_export_context(
     *,
     job_id: str,
@@ -15509,6 +15749,7 @@ async def _build_export_context(
     fetch_tracked_in_links: bool = True,
     analysis_timestamp: int | None = None,
     fetch_effective_classifications: bool = True,
+    build_url: str = "",
 ) -> ExportContext:
     """Build an ExportContext from stored result data.
 
@@ -15565,16 +15806,10 @@ async def _build_export_context(
     """
     base_url = sanitize_http_href(_extract_base_url()).rstrip("/")
     report_url = f"{base_url}/results/{job_id}" if base_url else ""
-    # The top-level job name and tags, read before scoping replaces result_data
-    # with the child subtree: child pushes inherit parent metadata fallback and
-    # root job tags.
+    # The top-level job name and user tags, read before scoping replaces
+    # result_data with the child subtree.
     parent_job_name = result_data.get("job_name", "")
-    raw_root_tags = result_data.get("tags")
-    root_tags = (
-        [t for t in raw_root_tags if isinstance(t, str)]
-        if isinstance(raw_root_tags, list)
-        else []
-    )
+    user_tags = _extract_user_export_tags(result_data)
 
     # Scope to child job when requested. The same resolver serves the push
     # gate, so a push can never be reviewed against a different subtree
@@ -15717,7 +15952,12 @@ async def _build_export_context(
         job_name=result_data.get("job_name", ""),
         build_number=str(resolve_display_build_id(result_data)),
         jenkins_url=sanitize_http_href(
-            str(result_data.get("build_url") or result_data.get("jenkins_url") or "")
+            str(
+                result_data.get("build_url")
+                or result_data.get("jenkins_url")
+                or ("" if child_job_name else build_url)
+                or ""
+            )
         ),
         failures=failures_data,
         report_url=report_url,
@@ -15730,7 +15970,7 @@ async def _build_export_context(
         reviews_unavailable=reviews_unavailable,
         analysis_timestamp=analysis_timestamp,
         job_metadata=job_metadata,
-        tags=root_tags,
+        tags=user_tags,
         waiver=waiver,
         waiver_comment=_normalize_preserving_blank(
             waiver_comment, sanitize_gating_free_text
@@ -16963,6 +17203,14 @@ async def stream_multiplexed(
             registrations.append(
                 ("admin-chat", ev, None, _chat_listeners, listener_key)
             )
+        elif topic == "support-chat":
+            if not is_admin:
+                continue
+            listener_key = _chat_channel_key(SUPPORT_CHAT_JOB_ID, username)
+            ev = asyncio.Event()
+            registrations.append(
+                ("support-chat", ev, None, _chat_listeners, listener_key)
+            )
         # Unknown topics are silently ignored
 
     if not registrations and not navbar_requested:
@@ -17120,6 +17368,7 @@ async def stream_multiplexed(
                             "token-usage": "usage-changed",
                             "settings": "settings-changed",
                             "admin-chat": "chat-changed",
+                            "support-chat": "chat-changed",
                         }
                         # For results:X, comments:X, chat:X — extract the base topic
                         base = prefix.split(":")[0] if ":" in prefix else prefix
@@ -17829,9 +18078,10 @@ async def refresh_ai_models(request: Request) -> dict[str, Any]:
         update_model_catalog(models)
         catalog = build_friendly_catalog(models)
         # A forced refresh also re-reads every deployment-credential listing
-        # (#372): the admin asked for live models, and a custom provider keyed
-        # from the deployment env has no stored key to refresh.
+        # (#372) AND stored server-key provider listings so permission drift
+        # on server keys is picked up by the provider/model pickers immediately.
         deployment_counts = await capture_deployment_provider_listings(force=True)
+        await capture_stored_server_provider_listings(known_providers=catalog.keys())
         logger.info(
             "Model refresh complete: %d models available across %d provider(s)",
             len(models),
@@ -20712,6 +20962,7 @@ async def delete_user_endpoint(request: Request, username: str) -> dict[str, Any
             ),
             notify_pending_count_changed=notify_pending_count_changed,
             cleanup_revoked_ai_sessions=_cleanup_revoked_ai_sessions,
+            revoke_support_tool_tokens=support_chat_engine.revoke_support_tool_tokens_for_user,
         ),
     )
     await record_audit(
@@ -20753,6 +21004,9 @@ async def change_user_role_endpoint(request: Request, username: str) -> JSONResp
 
     # Promoting a pending user removes them from the pending list.
     notify_pending_count_changed()
+
+    if new_role != "admin":
+        support_chat_engine.revoke_support_tool_tokens_for_user(username)
 
     await record_audit(
         action="admin.user_role_change",
@@ -21474,6 +21728,134 @@ async def _clear_stale_deployment_listings(
             cleared,
         )
     return cleared
+
+
+_SERVER_KEY_REFRESH_TIMEOUT = 15.0
+_server_key_refresh_locks: dict[str, asyncio.Lock] = {}
+
+
+def _server_key_refresh_lock(provider: str) -> asyncio.Lock:
+    """Return the per-provider lock serializing key-scoped discovery & capture."""
+    key = provider.lower()
+    lock = _server_key_refresh_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _server_key_refresh_locks[key] = lock
+    return lock
+
+
+async def capture_stored_server_provider_listings(
+    *,
+    known_providers: Iterable[str] = (),
+) -> dict[str, int]:
+    """Best-effort re-capture of key-scoped model listings for stored server keys.
+
+    Runs stored providers concurrently with a per-provider timeout so one slow
+    or unresponsive provider never stalls global catalog refresh, resolves the
+    canonical spelling via ``ai_client._catalog_provider_spelling`` against all
+    known providers before checking key capability (so an exact-match provider
+    that no longer accepts keys never sends its credential to a differently
+    cased sibling), records ``unavailable`` on discovery timeout, and shares
+    ``_server_key_refresh_lock`` with ``refresh_server_provider_models``.
+    """
+    try:
+        stored_rows = await storage.list_server_ai_providers()
+    except sqlite3.Error, OSError:
+        logger.warning("Unable to list stored server providers during catalog refresh")
+        return {}
+    if not stored_rows:
+        return {}
+    try:
+        supported = await asyncio.wait_for(
+            supported_key_providers(), timeout=_SERVER_KEY_REFRESH_TIMEOUT
+        )
+    except Exception:
+        logger.warning(
+            "Unable to fetch supported key providers during catalog refresh",
+            exc_info=True,
+        )
+        return {}
+    supported_set = set(supported)
+    all_registered = set(known_providers) | supported_set
+
+    async def _refresh_one(
+        db_provider: str, sidecar_provider: str, expected_generation: int | None
+    ) -> tuple[str, int | None]:
+        lock = _server_key_refresh_lock(db_provider)
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=_SERVER_KEY_REFRESH_TIMEOUT)
+        except TimeoutError:
+            logger.warning(
+                "Skipping global server-key refresh for provider=%s: targeted refresh busy",
+                db_provider,
+            )
+            return db_provider, None
+        try:
+            (
+                key,
+                generation,
+            ) = await storage.get_server_ai_credential_with_generation(
+                db_provider, exact_case=True
+            )
+            if (
+                not key
+                or generation is None
+                or (
+                    expected_generation is not None
+                    and generation != expected_generation
+                )
+            ):
+                return db_provider, None
+            try:
+                discovery = await asyncio.wait_for(
+                    _discover_key_scoped_models(sidecar_provider, key),
+                    timeout=_SERVER_KEY_REFRESH_TIMEOUT,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "Timed out refreshing server-key models for provider=%s",
+                    db_provider,
+                )
+                discovery = None
+            models, _status = await _capture_key_scoped_models(
+                db_provider,
+                key,
+                discovery=discovery,
+                keep_on_failure=True,
+                generation=generation,
+            )
+            return db_provider, len(models)
+        except Exception:
+            logger.warning(
+                "Best-effort server-key model refresh failed for provider=%s",
+                db_provider,
+                exc_info=True,
+            )
+            return db_provider, None
+        finally:
+            lock.release()
+
+    from rootcoz.ai_client import _catalog_provider_spelling
+
+    tasks = []
+    for row in stored_rows:
+        db_provider = row.get("provider")
+        if not db_provider:
+            continue
+        resolved = _catalog_provider_spelling(all_registered, db_provider)
+        if resolved not in supported_set:
+            continue
+        tasks.append(_refresh_one(db_provider, resolved, row.get("generation")))
+    if not tasks:
+        return {}
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    counts: dict[str, int] = {}
+    for item in results:
+        if isinstance(item, tuple):
+            prov, count = item
+            if count is not None:
+                counts[prov] = count
+    return counts
 
 
 async def capture_deployment_provider_listings(
@@ -22366,13 +22748,32 @@ async def refresh_server_provider_models(
             status_code=400, detail="Provider does not support session API keys"
         )
     provider = canonical
-    try:
-        key = await storage.get_server_ai_credential(provider)
-    except storage.UnreadableAiCredentialsError:
-        raise HTTPException(
-            status_code=500, detail="Stored server AI credentials are unreadable"
-        ) from None
-    if key is None:
+    # Serialize key+generation read and discovery+capture per provider so a
+    # concurrent key rotation or overlapping global refresh cannot pair an old
+    # key with a new generation or overwrite a newer capture.
+    captured_stored: tuple[list[dict[str, Any]], str] | None = None
+    async with _server_key_refresh_lock(provider):
+        try:
+            key, generation = await storage.get_server_ai_credential_with_generation(
+                provider
+            )
+        except storage.UnreadableAiCredentialsError:
+            raise HTTPException(
+                status_code=500, detail="Stored server AI credentials are unreadable"
+            ) from None
+        if key is not None and generation is not None:
+            # Same key, so a failed discovery keeps the last captured listing
+            # (#350 r2); the generation binding still discards the refresh when
+            # a concurrent rotation moves the credential on.
+            discovery = await _discover_key_scoped_models(provider, key)
+            captured_stored = await _capture_key_scoped_models(
+                provider,
+                key,
+                discovery=discovery,
+                keep_on_failure=True,
+                generation=generation,
+            )
+    if captured_stored is None:
         # Deployment-env credential (#372): nothing is stored to read, but the
         # provider is keyed by the manifest's env reference and flagged for
         # key-scoped listing — a capture with that key is what refresh means.
@@ -22416,25 +22817,7 @@ async def refresh_server_provider_models(
             ),
             headers={"Cache-Control": "no-store"},
         )
-    # A None generation means the provider was removed between the key read
-    # and this read — never bind a capture to "no credential" (#350 r3): an
-    # unbound write would re-insert the rows the removal just deleted.
-    generation = await storage.get_server_credential_generation(provider)
-    if generation is None:
-        raise HTTPException(
-            status_code=404, detail=f"Provider '{provider}' has no stored key"
-        )
-    # Same key, so a failed discovery keeps the last captured listing
-    # (#350 r2); the generation binding still discards the refresh when a
-    # concurrent rotation moves the credential on.
-    discovery = await _discover_key_scoped_models(provider, key)
-    models, status = await _capture_key_scoped_models(
-        provider,
-        key,
-        discovery=discovery,
-        keep_on_failure=True,
-        generation=generation,
-    )
+    models, status = captured_stored
     await record_audit(
         action="provider.models_refresh",
         actor=auth_principal.get_principal(request).username,
@@ -23197,25 +23580,48 @@ async def reset_admin_setting(request: Request, key: str) -> JSONResponse:
     """Reset a server setting to its env/default value (removes DB override)."""
     _require_admin(request)
     username = auth_principal.get_principal(request).username or "admin"
-    result = await settings_registry.reset_setting(
-        key,
-        username,
-        hooks=_settings_hooks(),
-        on_tag_facet_changes=_tag_facet_audit_hook(actor=username, request=request),
-    )
+    actor_display = auth_principal.get_principal(request).username
+    # Hold settings_mutation_lock() across both the reset and its per-key audit
+    # writes so paired resets are searchable by each target_id AND no concurrent
+    # settings mutation can interleave between their audit rows.
+    async with settings_registry.settings_mutation_lock():
+        result = await settings_registry.reset_setting(
+            key,
+            username,
+            hooks=_settings_hooks(),
+            on_tag_facet_changes=_tag_facet_audit_hook(actor=username, request=request),
+            hold_lock=False,
+        )
+        deleted_keys = result.deleted_keys or [key]
+        first_key, *extra_keys = deleted_keys
+        shared_details = {"keys": deleted_keys} if extra_keys else {}
+        await record_audit(
+            action="settings.reset",
+            actor=username,
+            message=f"Admin setting reset: key={first_key}, by={actor_display}",
+            target_type="setting",
+            target_id=first_key,
+            details={
+                **_audit_setting_details(first_key),
+                **shared_details,
+                **result.audit_details,
+            },
+            request=request,
+        )
+        for extra_key in extra_keys:
+            await record_audit(
+                action="settings.reset",
+                actor=username,
+                message=f"Admin setting reset: key={extra_key}, by={actor_display}",
+                target_type="setting",
+                target_id=extra_key,
+                details={**_audit_setting_details(extra_key), **shared_details},
+                request=request,
+            )
     logger.info(
-        "Admin setting reset: key=%s, by=%s",
-        key,
-        auth_principal.get_principal(request).username,
-    )
-    await record_audit(
-        action="settings.reset",
-        actor=username,
-        message=f"Admin setting reset: key={key}, by={auth_principal.get_principal(request).username}",
-        target_type="setting",
-        target_id=key,
-        details={**_audit_setting_details(key), **result.audit_details},
-        request=request,
+        "Admin setting reset: keys=%s, by=%s",
+        deleted_keys,
+        actor_display,
     )
     return JSONResponse(content=result.content)
 
@@ -23388,7 +23794,7 @@ def _jira_settings_fingerprint(settings: Settings) -> str:
 
 
 async def _test_jira_connection(
-    settings: Settings, *, admin: bool = False
+    settings: Settings, *, admin: bool = False, record_verified: bool = True
 ) -> dict[str, Any]:
     """Current-user ping against the effective Jira connection resolution.
 
@@ -23483,7 +23889,7 @@ async def _test_jira_connection(
     auth_mode = {"sa": "oauth", "cloud": "basic", "server": "pat", "atst": "atst"}[
         connection.mode
     ]
-    if not admin:
+    if not admin or not record_verified:
         return _test_result(
             True, "Jira connection successful", auth_mode=auth_mode, user=user
         )
@@ -24235,7 +24641,12 @@ def _make_job_filters_dep(*, split_csv: bool) -> Any:
                 description=(
                     "Filter: all, reviewed (at least 1 saved review record), "
                     "not_reviewed (at least 1 failure and 0 reviewed failures; "
-                    "excludes zero-failure runs) (empty = all)"
+                    "excludes zero-failure runs), partially_reviewed (at least 1 "
+                    "failure with some, but not all, failures reviewed), "
+                    "has_unreviewed (at least 1 failure with unreviewed failures "
+                    "remaining; combines not_reviewed and partially_reviewed), "
+                    "fully_reviewed (at least 1 failure with all failures reviewed) "
+                    "(empty = all)"
                 )
             ),
         ] = "",
@@ -24677,6 +25088,7 @@ Respond with ONLY a JSON object:
             ai_model=ai_model,
             ai_call_timeout=None,
             tools=[],
+            thinking_level=DEFAULT_THINKING_LEVEL,
             # An error-bearing turn is usable only when it already is the JSON
             # object this endpoint parses.
             accept_turn=lambda text: extract_json_dict(text) is not None,
@@ -26534,6 +26946,1505 @@ async def clear_admin_chat_history(request: Request) -> dict[str, Any]:
         _admin_chat_adapter(),
         username=auth_principal.get_principal(request).username,
         if_match=lambda: request.headers.get("if-match", ""),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Admin-only Support Chat routes & internal tool endpoints (#752)
+# ---------------------------------------------------------------------------
+
+
+def _require_support_chat_same_origin(request: Request) -> None:
+    """Enforce same-origin CSRF proof on ambient-credential mutating requests."""
+    principal = auth_principal.get_principal(request)
+    if principal.auth_strategy == auth_api_key.ApiKeyStrategy.name:
+        return
+    if not auth_sso_flows.request_is_same_origin(request, get_settings()):
+        raise HTTPException(
+            status_code=403,
+            detail="Cross-origin request rejected; same-origin proof required",
+        )
+
+
+async def _require_support_tool_context(
+    request: Request, *, require_writes: bool = False
+) -> support_chat_engine.SupportToolTurnContext:
+    """Verify per-turn Support Chat tool token, live admin role, and feature flags."""
+    raw_token = request.headers.get(support_chat_engine.SUPPORT_TOOL_TOKEN_HEADER, "")
+    ctx = support_chat_engine.resolve_support_tool_token(raw_token)
+    if ctx is None:
+        raise HTTPException(
+            status_code=403, detail="Invalid or expired Support Chat tool token"
+        )
+    if not await _ai_admin_role_current(ctx.username):
+        support_chat_engine.revoke_support_tool_tokens_for_user(ctx.username)
+        raise HTTPException(status_code=403, detail="Admin access required")
+    settings = get_settings()
+    if not settings.enable_support_chat:
+        raise HTTPException(
+            status_code=403,
+            detail="Support Chat is disabled in Server Settings",
+        )
+    if require_writes and (
+        not ctx.allow_writes or not settings.support_chat_allow_writes
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Support Chat write mode is disabled in Server Settings",
+        )
+    return ctx
+
+
+def _clean_support_query_str(raw: str, param_name: str) -> str:
+    """Normalize an optional string query param, treating template placeholders as empty."""
+    cleaned = (raw or "").strip()
+    if cleaned == f"{{{param_name}}}":
+        return ""
+    return cleaned
+
+
+def _parse_optional_support_int(
+    raw: str,
+    *,
+    param_name: str,
+    default: int,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    """Parse an optional integer query param, falling back on empty/template values."""
+    cleaned = _clean_support_query_str(raw, param_name)
+    if not cleaned:
+        return default
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid integer for '{param_name}': {cleaned}"
+        ) from exc
+    if value < minimum or (maximum is not None and value > maximum):
+        bound = f"{minimum}-{maximum}" if maximum is not None else f">={minimum}"
+        raise HTTPException(
+            status_code=400,
+            detail=f"Parameter '{param_name}' out of range ({bound})",
+        )
+    return value
+
+
+def _decorate_support_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Attach the human-readable setting label and drop internal hash fields."""
+    key = str(proposal.get("setting_key") or "")
+    out = {
+        k: v
+        for k, v in proposal.items()
+        if k not in ("current_value_hash", "applying_at")
+    }
+    out["setting_label"] = settings_registry.setting_label(key) if key else ""
+    return out
+
+
+@app.get("/api/admin/support-chat/config", operation_id="getSupportChatConfig")
+async def get_support_chat_config(request: Request) -> dict[str, Any]:
+    """Return live Support Chat configuration for admins."""
+    _require_admin(request)
+    return strip_sensitive_from_response(_chat_runtime.support_chat_config_payload())
+
+
+@app.get("/api/admin/support-chat", operation_id="getSupportChatHistory")
+async def get_support_chat_history(
+    request: Request,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Get Support Chat history, pending/resolved proposals, and live config."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    payload = await _chat_runtime.read_chat_history_payload(
+        SUPPORT_CHAT_JOB_ID, username, limit=limit, offset=offset
+    )
+    proposals = [
+        _decorate_support_proposal(p)
+        for p in await storage.list_support_chat_proposals(username)
+    ]
+    payload["proposals"] = proposals
+    payload["processing"] = any(
+        m.get("status") == "pending" for m in payload["messages"]
+    )
+    payload["config"] = _chat_runtime.support_chat_config_payload()
+    return strip_sensitive_from_response(payload)
+
+
+@app.post("/api/admin/support-chat/init", operation_id="initSupportChat")
+async def init_support_chat(request: Request) -> dict[str, Any]:
+    """Initialize or reuse the Support Chat session using Server Settings."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+        result = await _chat_runtime.init_support_chat(username)
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.init",
+            actor=username,
+            message=f"Admin '{username}' Support Chat init refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    await record_audit(
+        action="support_chat.init",
+        actor=username,
+        message=f"Admin '{username}' initialized Support Chat",
+        details={
+            "ai_provider": result.get("ai_provider", ""),
+            "ai_model": result.get("ai_model", ""),
+            "allow_writes": bool(result.get("allow_writes", False)),
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(result)
+
+
+@app.post(
+    "/api/admin/support-chat",
+    status_code=202,
+    operation_id="sendSupportChatMessage",
+)
+async def send_support_chat_message(
+    body: ChatMessageRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
+    """Queue a Support Chat message for AI processing."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+        result = await _chat_runtime.enqueue_support_chat_message(
+            message=body.message,
+            username=username,
+            background_tasks=background_tasks,
+        )
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.message",
+            actor=username,
+            message=f"Admin '{username}' Support Chat message refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    await record_audit(
+        action="support_chat.message",
+        actor=username,
+        message=f"Admin '{username}' queued a Support Chat message",
+        details={"assistant_message_id": result.get("assistant_message_id")},
+        request=request,
+    )
+    return strip_sensitive_from_response(result)
+
+
+@app.post("/api/admin/support-chat/abort", operation_id="abortSupportChat")
+async def abort_support_chat(request: Request) -> dict[str, Any]:
+    """Abort the currently processing Support Chat turn for this admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.abort",
+            actor=username,
+            message=f"Admin '{username}' Support Chat abort refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    logger.info("Support chat: admin %s aborted support chat", username)
+    aborted = await _chat_runtime.abort_chat_turn(
+        SUPPORT_CHAT_JOB_ID, username, admin=True
+    )
+    await record_audit(
+        action="support_chat.abort",
+        actor=username,
+        message=f"Admin '{username}' aborted Support Chat",
+        details={"aborted": aborted},
+        request=request,
+    )
+    return {"aborted": aborted}
+
+
+@app.delete("/api/admin/support-chat", operation_id="clearSupportChatHistory")
+async def clear_support_chat_history(request: Request) -> dict[str, Any]:
+    """Clear Support Chat messages and proposals for the current admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+        result = await _chat_runtime.clear_history(
+            SupportChatAdapter(),
+            username=username,
+            if_match=lambda: request.headers.get("if-match", ""),
+        )
+    except HTTPException as exc:
+        await record_audit(
+            action="support_chat.clear",
+            actor=username,
+            message=f"Admin '{username}' Support Chat clear refused",
+            outcome="denied",
+            details={"status_code": exc.status_code, "detail": str(exc.detail)},
+            request=request,
+        )
+        raise
+    await record_audit(
+        action="support_chat.clear",
+        actor=username,
+        message=f"Admin '{username}' cleared Support Chat history",
+        details={"deleted": result.get("deleted", 0)},
+        request=request,
+    )
+    return result
+
+
+@app.get("/api/admin/support-chat/stream", operation_id="supportChatStream")
+async def support_chat_stream(request: Request) -> StreamingResponse:
+    """SSE stream for real-time Support Chat message and proposal updates."""
+    _require_admin(request)
+    _require_authenticated(request)
+    return _chat_sse_response(
+        request,
+        auth_principal.get_principal(request).username,
+        SUPPORT_CHAT_JOB_ID,
+        auth_check=_make_admin_sse_auth_check(request),
+    )
+
+
+@app.get("/api/admin/support-chat/proposals", operation_id="listSupportChatProposals")
+async def list_support_chat_proposals_endpoint(
+    request: Request,
+    session_version: str = Query(default=""),
+) -> dict[str, Any]:
+    """List Support Chat setting proposals for the current admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    proposals = [
+        _decorate_support_proposal(p)
+        for p in await storage.list_support_chat_proposals(
+            username, session_version=session_version or None
+        )
+    ]
+    return strip_sensitive_from_response({"proposals": proposals})
+
+
+@app.post(
+    "/api/admin/support-chat/proposals/{proposal_id}/apply",
+    operation_id="applySupportChatProposal",
+)
+async def apply_support_chat_proposal(
+    proposal_id: str, request: Request
+) -> dict[str, Any]:
+    """Atomically apply one pending Support Chat setting proposal after re-checks."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+    except HTTPException:
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"Admin '{username}' proposal apply refused (CSRF)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "cross_origin"},
+            request=request,
+        )
+        raise
+
+    if not await _ai_admin_role_current(username):
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"User '{username}' proposal apply refused (admin role revoked)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "not_admin"},
+            request=request,
+        )
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    settings = get_settings()
+    if not settings.enable_support_chat:
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"Admin '{username}' proposal apply refused (Support Chat disabled)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "support_chat_disabled"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403, detail="Support Chat is disabled in Server Settings"
+        )
+    if not settings.support_chat_allow_writes:
+        await record_audit(
+            action="support_chat.proposal_apply",
+            actor=username,
+            message=f"Admin '{username}' proposal apply refused (write mode disabled)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "writes_disabled"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Support Chat write mode is disabled in Server Settings",
+        )
+
+    warnings: list[str] = []
+    audit_details: dict[str, Any] = {}
+    # Lock order: chat_lock -> settings_mutation_lock (clear/init/enqueue/cancel
+    # hold chat_lock and never acquire settings_mutation_lock, so deadlock is impossible).
+    async with (
+        _chat_runtime.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"),
+        settings_registry.settings_mutation_lock(),
+    ):
+        claimed = await storage.claim_support_chat_proposal_for_apply(
+            proposal_id, username
+        )
+        if claimed is None:
+            existing = await storage.get_support_chat_proposal(proposal_id, username)
+            if existing is None:
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' attempted to apply unknown proposal {proposal_id}",
+                    target_type="setting",
+                    target_id=proposal_id,
+                    outcome="denied",
+                    details={"proposal_id": proposal_id, "reason": "not_found"},
+                    request=request,
+                )
+                raise HTTPException(status_code=404, detail="Proposal not found")
+            await record_audit(
+                action="support_chat.proposal_apply",
+                actor=username,
+                message=f"Admin '{username}' proposal apply conflict ({existing['status']})",
+                target_type="setting",
+                target_id=existing["setting_key"],
+                outcome="denied",
+                details={
+                    "proposal_id": proposal_id,
+                    "key": existing["setting_key"],
+                    "reason": f"status_{existing['status']}",
+                },
+                request=request,
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=f"Proposal cannot be applied (status: {existing['status']})",
+            )
+
+        key = str(claimed["setting_key"])
+        action = str(claimed["action"])
+        claim_held = True
+        storage.mark_proposal_apply_active(proposal_id)
+
+        async def _release_claim_once() -> None:
+            nonlocal claim_held
+            if claim_held:
+                claim_held = False
+                await storage.finalize_support_chat_proposal(
+                    proposal_id, username, "pending"
+                )
+
+        try:
+            # Re-verify session binding: ended/replaced sessions cannot apply old proposals.
+            current_session_ver = await _chat_runtime.current_chat_session_version(
+                SUPPORT_CHAT_JOB_ID, username
+            )
+            stored_session_ver = str(claimed.get("session_version") or "")
+            if not stored_session_ver or not hmac.compare_digest(
+                stored_session_ver, current_session_ver
+            ):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply conflict (ended session)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "session_mismatch",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "This proposal belongs to an ended or replaced Support Chat "
+                        "session and can no longer be applied."
+                    ),
+                )
+
+            if (
+                key not in Settings.model_fields
+                or settings_registry.is_support_chat_setting_blocked(key)
+            ):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply refused (blocked setting '{key}')",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "blocked_setting",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Setting '{key}' cannot be modified via Support Chat",
+                )
+
+            live_rows = await settings_registry.list_admin_settings()
+            live_row = next((row for row in live_rows if row.get("key") == key), None)
+            if live_row is None:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply failed (setting '{key}' missing)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="failure",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "unknown_key",
+                    },
+                    request=request,
+                )
+                raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+            live_raw_value = (
+                "" if live_row.get("value") is None else str(live_row.get("value"))
+            )
+            live_scrubbed = support_chat_engine._scrub_non_sensitive_value(
+                key, live_raw_value
+            )
+            live_source = str(live_row.get("source", "default"))
+            stored_hash = str(claimed.get("current_value_hash") or "")
+            value_drifted = (
+                support_chat_engine.snapshot_value_hash(live_raw_value) != stored_hash
+                if stored_hash
+                else live_scrubbed != (claimed.get("current_value") or "")
+            )
+            if value_drifted or live_source != str(claimed.get("current_source", "")):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply conflict (setting '{key}' drifted)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "settings_drift",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Setting '{key}' changed since this proposal was created "
+                        "(value or source drifted). Ask Support Chat to create a new proposal."
+                    ),
+                )
+
+            # Re-verify live authorization immediately before mutating settings
+            # inside the serialized lock so demotion or toggling writes off mid-flight wins.
+            if not await _ai_admin_role_current(username):
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"User '{username}' proposal apply refused (admin role revoked)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "not_admin",
+                    },
+                    request=request,
+                )
+                raise HTTPException(status_code=403, detail="Admin access required")
+            live_settings = get_settings()
+            if not live_settings.enable_support_chat:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply refused (Support Chat disabled)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "support_chat_disabled",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="Support Chat is disabled in Server Settings",
+                )
+            if not live_settings.support_chat_allow_writes:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply refused (write mode disabled)",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="denied",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "writes_disabled",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="Support Chat write mode is disabled in Server Settings",
+                )
+
+            if action == "set":
+                proposed_val = claimed.get("proposed_value")
+                if support_chat_engine.has_url_secret_components(
+                    key, live_raw_value
+                ) or support_chat_engine.has_url_secret_components(key, proposed_val):
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal apply refused (URL secret components '{key}')",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="denied",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "credentialed_url",
+                        },
+                        request=request,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"Setting '{key}' involves URL credentials, query "
+                            "parameters, or fragments and must be edited directly "
+                            "in Server Settings"
+                        ),
+                    )
+                try:
+                    update_res = await settings_registry.update_settings(
+                        {key: proposed_val},
+                        username,
+                        hooks=_settings_hooks(),
+                        on_tag_facet_changes=_tag_facet_audit_hook(
+                            actor=username, request=request
+                        ),
+                    )
+                except HTTPException as exc:
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal apply rejected for '{key}'",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="failure",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "validation_error",
+                            "status_code": exc.status_code,
+                        },
+                        request=request,
+                    )
+                    raise
+                warnings = list(update_res.warnings)
+                audit_details = dict(update_res.audit_details)
+            elif action == "reset":
+                restored_val = settings_registry.settings_env_value(
+                    key
+                ) or live_row.get("default", "")
+                if support_chat_engine.has_url_secret_components(
+                    key, live_raw_value
+                ) or support_chat_engine.has_url_secret_components(key, restored_val):
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal reset refused (URL secret components '{key}')",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="denied",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "credentialed_url",
+                        },
+                        request=request,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"Setting '{key}' involves URL credentials, query "
+                            "parameters, or fragments and must be reset directly "
+                            "in Server Settings"
+                        ),
+                    )
+                try:
+                    reset_res = await settings_registry.reset_setting(
+                        key,
+                        username,
+                        hooks=_settings_hooks(),
+                        on_tag_facet_changes=_tag_facet_audit_hook(
+                            actor=username, request=request
+                        ),
+                    )
+                except HTTPException as exc:
+                    await _release_claim_once()
+                    await record_audit(
+                        action="support_chat.proposal_apply",
+                        actor=username,
+                        message=f"Admin '{username}' proposal reset rejected for '{key}'",
+                        target_type="setting",
+                        target_id=key,
+                        outcome="failure",
+                        details={
+                            "proposal_id": proposal_id,
+                            "key": key,
+                            "reason": "reset_error",
+                            "status_code": exc.status_code,
+                        },
+                        request=request,
+                    )
+                    raise
+                warnings = list(reset_res.content.get("warnings") or [])
+                audit_details = dict(reset_res.audit_details)
+            else:
+                await _release_claim_once()
+                await record_audit(
+                    action="support_chat.proposal_apply",
+                    actor=username,
+                    message=f"Admin '{username}' proposal apply failed (invalid action '{action}')",
+                    target_type="setting",
+                    target_id=key,
+                    outcome="failure",
+                    details={
+                        "proposal_id": proposal_id,
+                        "key": key,
+                        "reason": "invalid_action",
+                    },
+                    request=request,
+                )
+                raise HTTPException(
+                    status_code=400, detail=f"Unsupported proposal action: {action}"
+                )
+
+            claim_held = False
+            finalized = await storage.finalize_support_chat_proposal(
+                proposal_id, username, "applied"
+            )
+            if not finalized:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Proposal state changed before finalization completed",
+                )
+        except HTTPException:
+            await _release_claim_once()
+            raise
+        except Exception:
+            await _release_claim_once()
+            await record_audit(
+                action="support_chat.proposal_apply",
+                actor=username,
+                message=f"Admin '{username}' proposal apply failed unexpectedly for '{key}'",
+                target_type="setting",
+                target_id=key,
+                outcome="failure",
+                details={
+                    "proposal_id": proposal_id,
+                    "key": key,
+                    "reason": "internal_error",
+                },
+                request=request,
+            )
+            raise
+        finally:
+            storage.unmark_proposal_apply_active(proposal_id)
+
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
+    updated = await storage.get_support_chat_proposal(proposal_id, username)
+    logger.info(
+        "Support chat: admin %s applied proposal %s (%s %s)",
+        username,
+        proposal_id,
+        action,
+        key,
+    )
+    await record_audit(
+        action="support_chat.proposal_apply",
+        actor=username,
+        message=f"Admin '{username}' applied Support Chat proposal ({action} {key})",
+        target_type="setting",
+        target_id=key,
+        details={
+            "proposal_id": proposal_id,
+            "key": key,
+            "action": action,
+            "restart_required": bool(claimed.get("restart_required", False)),
+            **audit_details,
+        },
+        request=request,
+    )
+    response_body: dict[str, Any] = {
+        "applied": True,
+        "proposal": _decorate_support_proposal(updated) if updated else updated,
+    }
+    if warnings:
+        response_body["warnings"] = warnings
+    return strip_sensitive_from_response(response_body)
+
+
+@app.post(
+    "/api/admin/support-chat/proposals/{proposal_id}/cancel",
+    operation_id="cancelSupportChatProposal",
+)
+async def cancel_support_chat_proposal_endpoint(
+    proposal_id: str, request: Request
+) -> dict[str, Any]:
+    """Cancel one pending Support Chat setting proposal owned by the current admin."""
+    _require_admin(request)
+    username = auth_principal.get_principal(request).username
+    try:
+        _require_support_chat_same_origin(request)
+    except HTTPException:
+        await record_audit(
+            action="support_chat.proposal_cancel",
+            actor=username,
+            message=f"Admin '{username}' proposal cancel refused (CSRF)",
+            target_type="setting",
+            target_id=proposal_id,
+            outcome="denied",
+            details={"proposal_id": proposal_id, "reason": "cross_origin"},
+            request=request,
+        )
+        raise
+
+    async with _chat_runtime.hold_chat_lock(f"{SUPPORT_CHAT_JOB_ID}:{username}"):
+        cancelled = await storage.cancel_support_chat_proposal(proposal_id, username)
+        existing = (
+            await storage.get_support_chat_proposal(proposal_id, username)
+            if cancelled is None
+            else None
+        )
+    if cancelled is None:
+        if existing is None:
+            await record_audit(
+                action="support_chat.proposal_cancel",
+                actor=username,
+                message=f"Admin '{username}' attempted to cancel unknown proposal {proposal_id}",
+                target_type="setting",
+                target_id=proposal_id,
+                outcome="denied",
+                details={"proposal_id": proposal_id, "reason": "not_found"},
+                request=request,
+            )
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        await record_audit(
+            action="support_chat.proposal_cancel",
+            actor=username,
+            message=f"Admin '{username}' proposal cancel conflict ({existing['status']})",
+            target_type="setting",
+            target_id=existing["setting_key"],
+            outcome="denied",
+            details={
+                "proposal_id": proposal_id,
+                "key": existing["setting_key"],
+                "reason": f"status_{existing['status']}",
+            },
+            request=request,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=f"Proposal cannot be cancelled (status: {existing['status']})",
+        )
+
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=username)
+    logger.info(
+        "Support chat: admin %s cancelled proposal %s (%s)",
+        username,
+        proposal_id,
+        cancelled["setting_key"],
+    )
+    await record_audit(
+        action="support_chat.proposal_cancel",
+        actor=username,
+        message=(
+            f"Admin '{username}' cancelled Support Chat proposal "
+            f"({cancelled['action']} {cancelled['setting_key']})"
+        ),
+        target_type="setting",
+        target_id=cancelled["setting_key"],
+        details={
+            "proposal_id": proposal_id,
+            "key": cancelled["setting_key"],
+            "action": cancelled["action"],
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(
+        {"proposal": _decorate_support_proposal(cancelled)}
+    )
+
+
+# -- Internal Support Chat tool routes (X-Rootcoz-Support-Token only) --------
+
+
+@app.get("/api/internal/support-chat/repo/list", include_in_schema=False)
+async def internal_support_repo_list(
+    request: Request,
+    prefix: str = Query(default=""),
+    limit: str = Query(default=""),
+) -> dict[str, Any]:
+    """List allowlisted RootCoz repository files for Support Chat tools."""
+    await _require_support_tool_context(request)
+    clean_prefix = _clean_support_query_str(prefix, "prefix")
+    parsed_limit = _parse_optional_support_int(
+        limit, param_name="limit", default=200, minimum=1, maximum=500
+    )
+    try:
+        return await asyncio.to_thread(
+            support_chat_engine.list_repo_files, clean_prefix, limit=parsed_limit
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/internal/support-chat/repo/search", include_in_schema=False)
+async def internal_support_repo_search(
+    request: Request,
+    query: str = Query(...),
+    path: str = Query(default=""),
+    max_results: str = Query(default=""),
+) -> dict[str, Any]:
+    """Literal case-insensitive substring search across allowlisted repo files."""
+    await _require_support_tool_context(request)
+    clean_path = _clean_support_query_str(path, "path")
+    parsed_max = _parse_optional_support_int(
+        max_results, param_name="max_results", default=30, minimum=1, maximum=50
+    )
+    try:
+        return await support_chat_engine.async_search_repo(
+            query, path=clean_path, max_results=parsed_max
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/internal/support-chat/repo/read", include_in_schema=False)
+async def internal_support_repo_read(
+    request: Request,
+    path: str = Query(...),
+    offset: str = Query(default=""),
+    limit: str = Query(default=""),
+) -> dict[str, Any]:
+    """Read a bounded slice of an allowlisted repository file."""
+    await _require_support_tool_context(request)
+    parsed_offset = _parse_optional_support_int(
+        offset, param_name="offset", default=1, minimum=1
+    )
+    parsed_limit = _parse_optional_support_int(
+        limit, param_name="limit", default=200, minimum=1, maximum=400
+    )
+    try:
+        return await asyncio.to_thread(
+            support_chat_engine.read_repo_file,
+            path,
+            offset=parsed_offset,
+            limit=parsed_limit,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/internal/support-chat/settings", include_in_schema=False)
+async def internal_support_list_settings(
+    request: Request,
+    category: str = Query(default=""),
+    key: str = Query(default=""),
+    search: str = Query(default=""),
+) -> dict[str, Any]:
+    """Return sanitized server settings for Support Chat tools (zero secret values)."""
+    await _require_support_tool_context(request)
+    clean_category = _clean_support_query_str(category, "category")
+    clean_key = _clean_support_query_str(key, "key")
+    clean_search = _clean_support_query_str(search, "search")
+    rows = await settings_registry.list_admin_settings()
+    sanitized = support_chat_engine.sanitize_settings_for_support_chat(rows)
+    if clean_category:
+        cat_lower = clean_category.lower()
+        sanitized = [
+            row
+            for row in sanitized
+            if str(row.get("category", "")).lower() == cat_lower
+        ]
+    if clean_key:
+        sanitized = [row for row in sanitized if row.get("key") == clean_key]
+    if clean_search:
+        tokens = [tok for tok in clean_search.lower().split() if tok]
+        if tokens:
+            sanitized = [
+                row
+                for row in sanitized
+                if all(
+                    tok
+                    in " ".join(
+                        str(row.get(field, ""))
+                        for field in (
+                            "key",
+                            "label",
+                            "env_var",
+                            "category",
+                            "section_label",
+                            "description",
+                        )
+                    ).lower()
+                    for tok in tokens
+                )
+            ]
+    return {"settings": sanitized}
+
+
+@app.get("/api/internal/support-chat/status", include_in_schema=False)
+async def internal_support_server_status(request: Request) -> dict[str, Any]:
+    """Return live server status for Support Chat diagnostics."""
+    await _require_support_tool_context(request)
+    return strip_sensitive_from_response(
+        await server_status.collect_server_status(
+            db_path=storage.DB_PATH,
+            transcripts_dir=sidecar_transcripts.resolve_transcripts_dir(),
+            log_dir=Path(_LOG_FILE).parent if _LOG_FILE else None,
+            sse_clients=_sse_client_count(),
+            chat_turns=_chat_turns_in_flight(),
+        )
+    )
+
+
+@app.get("/api/internal/support-chat/models", include_in_schema=False)
+async def internal_support_list_models(
+    request: Request,
+    provider: str = Query(default=""),
+) -> dict[str, Any]:
+    """List AI providers/models visible to the Support Chat admin."""
+    ctx = await _require_support_tool_context(request)
+    clean_provider = _clean_support_query_str(provider, "provider")
+    try:
+        catalog = await ai_catalog.load_scoped_catalog(ctx.username)
+        if clean_provider:
+            exact_provider, models, status_entry = catalog.models_for(clean_provider)
+            if not models and status_entry is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown Pi-sidecar provider: {exact_provider}",
+                )
+            payload: dict[str, Any] = {"provider": exact_provider, "models": models}
+            if status_entry is not None:
+                payload["modelListingSupported"] = status_entry["modelListingSupported"]
+                if status_entry.get("unavailable"):
+                    payload["unavailable"] = True
+            return strip_sensitive_from_response(payload)
+        return strip_sensitive_from_response(
+            {
+                "providers": catalog.providers,
+                "provider_status": dict(catalog.provider_status),
+            }
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post("/api/internal/support-chat/models/refresh", include_in_schema=False)
+async def internal_support_refresh_models(request: Request) -> dict[str, Any]:
+    """Trigger AI model catalog refresh from Support Chat."""
+    ctx = await _require_support_tool_context(request)
+    try:
+        from pi_sidecar_client import get_sidecar_client
+
+        client = get_sidecar_client()
+        models = await client.refresh_models()
+        update_model_catalog(models)
+        catalog = build_friendly_catalog(models)
+        deployment_counts = await capture_deployment_provider_listings(force=True)
+        await record_audit(
+            action="support_chat.models_refresh",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat refreshed AI models for admin '{ctx.username}'",
+            details={"scope": "all", "provider_count": len(catalog)},
+            request=request,
+        )
+        return strip_sensitive_from_response(
+            {
+                "count": len(models),
+                "provider_count": len(catalog),
+                "deployment_providers": deployment_counts,
+            }
+        )
+    except Exception as exc:
+        logger.exception("Support chat: failed to refresh AI models")
+        await record_audit(
+            action="support_chat.models_refresh",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat failed to refresh AI models for admin '{ctx.username}'",
+            outcome="failure",
+            details={"scope": "all"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=502, detail="Failed to refresh AI models from sidecar"
+        ) from exc
+
+
+@app.post("/api/internal/support-chat/test/{integration}", include_in_schema=False)
+async def internal_support_test_integration(
+    request: Request, integration: str
+) -> JSONResponse:
+    """Run an integration connectivity test from Support Chat."""
+    ctx = await _require_support_tool_context(request)
+    key = integration.lower().strip()
+    tester = _INTEGRATION_TESTERS.get(key)
+    if tester is None:
+        await record_audit(
+            action="support_chat.integration_test",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat integration test refused (unknown '{key}')",
+            outcome="denied",
+            details={"integration": key, "reason": "unknown_integration"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400, detail=f"Unknown integration: {integration}"
+        )
+    # Read-only Jira probe must never mutate jira_verified_method in Server Settings.
+    probe = (
+        _test_jira_connection(get_settings(), admin=True, record_verified=False)
+        if key == "jira"
+        else tester(get_settings())
+    )
+    response = await _finish_integration_test(key, ctx.username, probe)
+    await record_audit(
+        action="support_chat.integration_test",
+        actor=ctx.username,
+        actor_role="admin",
+        is_admin=True,
+        message=f"Support Chat tested integration '{key}' for admin '{ctx.username}'",
+        details={"integration": key},
+        request=request,
+    )
+    return response
+
+
+@app.post("/api/internal/support-chat/proposals/set", include_in_schema=False)
+async def internal_support_propose_set(request: Request) -> dict[str, Any]:
+    """Create a pending Support Chat proposal to set a non-sensitive server setting."""
+    ctx = await _require_support_tool_context(request, require_writes=True)
+    body = await _read_json_object(request)
+    key = str(body.get("key") or "").strip()
+    raw_value = body.get("value")
+    reason = str(body.get("reason") or "").strip()
+
+    if not key or key not in Settings.model_fields:
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (unknown setting '{key}')",
+            target_type="setting",
+            target_id=key or None,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "unknown_key"},
+            request=request,
+        )
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+    if settings_registry.is_support_chat_setting_blocked(key):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (blocked setting '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "blocked_setting"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=f"Setting '{key}' cannot be proposed or modified via Support Chat",
+        )
+
+    str_value = "" if raw_value is None else str(raw_value)
+    if not str_value:
+        empty_err = settings_registry.empty_override_error(key)
+        if empty_err:
+            await record_audit(
+                action="support_chat.proposal_create",
+                actor=ctx.username,
+                actor_role="admin",
+                is_admin=True,
+                message=f"Support Chat proposal refused (invalid empty value for '{key}')",
+                target_type="setting",
+                target_id=key,
+                outcome="denied",
+                details={"key": key, "action": "set", "reason": "empty_forbidden"},
+                request=request,
+            )
+            raise HTTPException(status_code=400, detail=empty_err)
+
+    updates: dict[str, Any] = {key: str_value}
+    errors = await settings_registry.validate_settings_updates(
+        updates, hooks=_settings_hooks()
+    )
+    if errors:
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (validation failed for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "validation_error"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400, detail=f"Invalid value for '{key}': {'; '.join(errors)}"
+        )
+
+    canonical_value = settings_registry.normalize_setting_override(
+        key, "" if updates[key] is None else str(updates[key])
+    )
+    if support_chat_engine.has_url_secret_components(key, canonical_value):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (URL secret components for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "embedded_credentials"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Do not include URL credentials, query parameters, or fragments in "
+                "Support Chat proposals; configure those URLs directly in Server Settings."
+            ),
+        )
+
+    live_rows = await settings_registry.list_admin_settings()
+    live_row = next((row for row in live_rows if row.get("key") == key), None)
+    if live_row is None:
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+    live_raw_value = "" if live_row.get("value") is None else str(live_row.get("value"))
+    if support_chat_engine.has_url_secret_components(key, live_raw_value):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat proposal refused (live setting '{key}' has URL secret components)",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "set", "reason": "credentialed_url"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Setting '{key}' currently contains URL credentials, query parameters, "
+                "or fragments and cannot be modified via Support Chat; edit it directly "
+                "in Server Settings."
+            ),
+        )
+
+    current_value = support_chat_engine._scrub_non_sensitive_value(key, live_raw_value)
+    current_value_hash = support_chat_engine.snapshot_value_hash(live_raw_value)
+    current_source = str(live_row.get("source", "default"))
+    restart_required = bool(live_row.get("restart_required", False))
+    value_traps = live_row.get("value_traps") or {}
+    value_trap = (
+        str(value_traps.get(canonical_value, ""))
+        if isinstance(value_traps, dict)
+        else ""
+    )
+
+    # Re-verify turn token right before insert so an aborted turn cannot post proposals.
+    rechecked_ctx = await _require_support_tool_context(request, require_writes=True)
+    if rechecked_ctx != ctx:
+        raise HTTPException(
+            status_code=403, detail="Support Chat turn ended or was aborted"
+        )
+
+    proposal = await storage.create_support_chat_proposal(
+        username=ctx.username,
+        session_version=ctx.session_version,
+        assistant_message_id=ctx.assistant_msg_id,
+        setting_key=key,
+        action="set",
+        current_value=current_value,
+        current_value_hash=current_value_hash,
+        current_source=current_source,
+        proposed_value=canonical_value,
+        restart_required=restart_required,
+        value_trap=value_trap,
+        reason=reason,
+    )
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=ctx.username)
+    await record_audit(
+        action="support_chat.proposal_create",
+        actor=ctx.username,
+        actor_role="admin",
+        is_admin=True,
+        message=f"Support Chat proposed setting change for '{key}' (admin '{ctx.username}')",
+        target_type="setting",
+        target_id=key,
+        details={
+            "proposal_id": proposal["id"],
+            "key": key,
+            "action": "set",
+            "restart_required": restart_required,
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(
+        {"proposal": _decorate_support_proposal(proposal)}
+    )
+
+
+@app.post("/api/internal/support-chat/proposals/reset", include_in_schema=False)
+async def internal_support_propose_reset(request: Request) -> dict[str, Any]:
+    """Create a pending Support Chat proposal to reset a DB-overridden server setting."""
+    ctx = await _require_support_tool_context(request, require_writes=True)
+    body = await _read_json_object(request)
+    key = str(body.get("key") or "").strip()
+    reason = str(body.get("reason") or "").strip()
+
+    if not key or key not in Settings.model_fields:
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (unknown setting '{key}')",
+            target_type="setting",
+            target_id=key or None,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "unknown_key"},
+            request=request,
+        )
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+
+    if settings_registry.is_support_chat_setting_blocked(key):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (blocked setting '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "blocked_setting"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=f"Setting '{key}' cannot be proposed or modified via Support Chat",
+        )
+
+    live_rows = await settings_registry.list_admin_settings()
+    live_row = next((row for row in live_rows if row.get("key") == key), None)
+    if live_row is None:
+        raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
+    if live_row.get("source") != "db":
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (no DB override for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "no_db_override"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=400, detail=f"Setting '{key}' has no DB override to reset"
+        )
+
+    live_raw_value = "" if live_row.get("value") is None else str(live_row.get("value"))
+    restored_value = settings_registry.settings_env_value(key) or live_row.get(
+        "default", ""
+    )
+    if support_chat_engine.has_url_secret_components(
+        key, live_raw_value
+    ) or support_chat_engine.has_url_secret_components(key, restored_value):
+        await record_audit(
+            action="support_chat.proposal_create",
+            actor=ctx.username,
+            actor_role="admin",
+            is_admin=True,
+            message=f"Support Chat reset proposal refused (URL secret components for '{key}')",
+            target_type="setting",
+            target_id=key,
+            outcome="denied",
+            details={"key": key, "action": "reset", "reason": "credentialed_url"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Setting '{key}' involves URL credentials, query parameters, or "
+                "fragments and must be reset directly in Server Settings."
+            ),
+        )
+    current_value = support_chat_engine._scrub_non_sensitive_value(key, live_raw_value)
+    current_value_hash = support_chat_engine.snapshot_value_hash(live_raw_value)
+    restart_required = bool(live_row.get("restart_required", False))
+
+    # Re-verify turn token right before insert so an aborted turn cannot post proposals.
+    rechecked_ctx = await _require_support_tool_context(request, require_writes=True)
+    if rechecked_ctx != ctx:
+        raise HTTPException(
+            status_code=403, detail="Support Chat turn ended or was aborted"
+        )
+
+    proposal = await storage.create_support_chat_proposal(
+        username=ctx.username,
+        session_version=ctx.session_version,
+        assistant_message_id=ctx.assistant_msg_id,
+        setting_key=key,
+        action="reset",
+        current_value=current_value,
+        current_value_hash=current_value_hash,
+        current_source="db",
+        proposed_value=None,
+        restart_required=restart_required,
+        value_trap="",
+        reason=reason,
+    )
+    notify_chat_changed(SUPPORT_CHAT_JOB_ID, username=ctx.username)
+    await record_audit(
+        action="support_chat.proposal_create",
+        actor=ctx.username,
+        actor_role="admin",
+        is_admin=True,
+        message=f"Support Chat proposed resetting '{key}' (admin '{ctx.username}')",
+        target_type="setting",
+        target_id=key,
+        details={
+            "proposal_id": proposal["id"],
+            "key": key,
+            "action": "reset",
+            "restart_required": restart_required,
+        },
+        request=request,
+    )
+    return strip_sensitive_from_response(
+        {"proposal": _decorate_support_proposal(proposal)}
+    )
+
+
+# Versioned static documentation routes — must be BEFORE the SPA catch-all
+@app.get("/guide", include_in_schema=False)
+async def redirect_guide_root() -> RedirectResponse:
+    """Redirect bare /guide to /guide/ so relative asset URLs resolve cleanly."""
+    return RedirectResponse(url="/guide/", status_code=307)
+
+
+@app.get("/guide/", include_in_schema=False)
+@app.get("/guide/{doc_path:path}", include_in_schema=False)
+async def serve_guide_docs(doc_path: str = "") -> Response:
+    """Serve versioned static documentation built into the image."""
+    has_site, resolved = await asyncio.to_thread(_lookup_guide_target, doc_path)
+    if not has_site:
+        if doc_path in ("", "index.html"):
+            logger.info(
+                "Built docs site not present; redirecting /guide/%s to %s",
+                doc_path,
+                PUBLIC_DOCS_FALLBACK_URL,
+            )
+            return RedirectResponse(url=PUBLIC_DOCS_FALLBACK_URL, status_code=302)
+        raise HTTPException(status_code=404, detail="Documentation not found")
+
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Documentation page not found")
+
+    return FileResponse(
+        resolved,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": _GUIDE_DOCS_CSP,
+            "Cache-Control": "no-cache",
+        },
     )
 
 

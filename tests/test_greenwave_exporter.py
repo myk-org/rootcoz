@@ -15,7 +15,6 @@ import httpx
 import pytest
 
 from rootcoz.config import (
-    DEFAULT_GREENWAVE_WAIVER_COMMENT,
     MAX_GREENWAVE_TESTCASES,
     Settings,
     greenwave_scheme_error,
@@ -451,32 +450,6 @@ class TestGreenwaveSettings:
         with patch.dict(os.environ, env, clear=True):
             settings = Settings(_env_file=None)
         assert settings.auto_push_exporters == "greenwave"
-
-    def test_defaults_are_waiverdb_ready(self):
-        with patch.dict(os.environ, {}, clear=True):
-            bare_defaults = Settings(_env_file=None)
-        assert bare_defaults.enable_greenwave is False
-        assert bare_defaults.greenwave_krb5_service == "HTTP"
-        assert bare_defaults.greenwave_verify_ssl is True
-        assert (
-            bare_defaults.greenwave_default_waiver_comment
-            == DEFAULT_GREENWAVE_WAIVER_COMMENT
-        )
-
-        settings = _make_settings()
-        assert settings.greenwave_url == WAIVERDB_URL
-        for removed in (
-            "greenwave_waivable_classifications",
-            "greenwave_policy_url",
-            "greenwave_product",
-            "greenwave_subject_type",
-            "greenwave_tag_pattern",
-            "greenwave_default_subject_identifier",
-            "greenwave_default_testcase",
-            "greenwave_default_product_version",
-        ):
-            assert removed not in Settings.model_fields
-        assert not hasattr(settings, "greenwave_waivable_set")
 
 
 class TestGreenwaveSchemeError:

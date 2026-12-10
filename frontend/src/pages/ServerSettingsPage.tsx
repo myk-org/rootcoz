@@ -50,23 +50,30 @@ import {
 } from 'lucide-react'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
+import { NON_REASONING_HINT } from '@/components/shared/ThinkingLevelPicker'
+import { parsePeerConfigString, serializePeerConfigs } from '@/lib/peerConfigs'
 import { ProviderSelect } from '@/components/shared/ProviderSelect'
 import { ModelCombobox } from '@/components/shared/ModelCombobox'
 import { TestResultBanner } from '@/components/shared/TestResultBanner'
 import {
   analysisAiUnavailablePart,
+  formatProviderLabel,
   isAnalysisAiAvailable,
-  normalizeProvider,
+  isModelReasoningSupported,
+  refreshAdminProviderCatalog,
   useProviderCatalog,
-  useProviderModels,
+  visibleModels,
   type AnalysisAiUnavailablePart,
+  type ProviderStatus,
 } from '@/lib/providerCatalog'
 import { ServerProvidersCard } from '@/components/shared/ServerProvidersCard'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
+import { emitSettingsChanged, isSupportChatSettingKey, onSettingsChanged } from '@/lib/supportChat'
 import { parseTagFacetsJson, serializeTagFacets } from '@/lib/tagFacets'
 import type {
+  AiModel,
   AiModelsResponse,
   ServerSetting,
   ServerSettingOptionSource as OptionSource,
@@ -92,19 +99,26 @@ interface SettingsImportResult {
   dry_run?: boolean
 }
 
-// Categories with a test-connection endpoint (category -> integration id).
+// Categories with a card-level test-connection endpoint (category -> integration id).
 const TEST_INTEGRATIONS: Record<string, string> = {
-  Jenkins: 'jenkins',
   Jira: 'jira',
   'GitHub issues': 'github',
-  Prow: 'prow',
 }
 
-// Collapsible sections that own a test-connection endpoint (section -> id).
+// Sections with a section-level test-connection endpoint (section id -> integration id).
 const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
+  jenkins: 'jenkins',
+  prow: 'prow',
   datadog: 'datadog',
   greenwave: 'greenwave',
   reportportal: 'reportportal',
+}
+
+// Legacy tab names redirected to their unified tab and target section so
+// existing bookmarks and saved localStorage values land on the right place (#749, #769).
+const LEGACY_TAB_ALIASES: Record<string, { tab: string; section: string }> = {
+  Jenkins: { tab: 'CI Sources', section: 'jenkins' },
+  Prow: { tab: 'CI Sources', section: 'prow' },
 }
 
 // Jira auth methods (exactly one is selected in Server Settings; none = Jira disabled)
@@ -215,7 +229,9 @@ interface PageState {
   editValue: string
   saving: boolean
   saveError: string | null
-  resettingKey: string | null
+  refreshError: string | null
+  resetError: string | null
+  resettingKeys: Set<string>
   revealedKeys: Set<string>
   revealedValues: Record<string, string>
   // Bumped by CLEAR_REVEALED: a reveal response whose captured generation no
@@ -237,8 +253,12 @@ type PageAction =
   | { type: 'SAVE_START' }
   | { type: 'SAVE_SUCCESS'; keepEditor?: boolean }
   | { type: 'SAVE_ERROR'; error: string }
+  | { type: 'REFRESH_ERROR'; error: string }
+  | { type: 'CLEAR_REFRESH_ERROR' }
   | { type: 'RESET_START'; key: string }
-  | { type: 'RESET_DONE' }
+  | { type: 'RESET_ERROR'; key: string; error: string }
+  | { type: 'CLEAR_RESET_ERROR' }
+  | { type: 'RESET_DONE'; key: string }
   | { type: 'REVEAL_VALUE'; key: string; value: string; generation: number }
   | { type: 'HIDE_VALUE'; key: string }
   | { type: 'CLEAR_REVEALED'; keys: string[] }
@@ -272,19 +292,36 @@ function reducer(state: PageState, action: PageAction): PageState {
     case 'SET_EDIT_VALUE':
       return { ...state, editValue: action.value }
     case 'SAVE_START':
-      return { ...state, saving: true, saveError: null }
+      return { ...state, saving: true, saveError: null, resetError: null }
     case 'SAVE_SUCCESS':
       // keepEditor: a Jira method switch saves auth mode without touching the
       // field being edited — an editor on a field still visible under the new
       // method keeps its draft across the switch (#346).
-      if (action.keepEditor) return { ...state, saving: false }
-      return { ...state, saving: false, editingKey: null, editValue: '' }
+      if (action.keepEditor) return { ...state, saving: false, resetError: null }
+      return { ...state, saving: false, editingKey: null, editValue: '', resetError: null }
     case 'SAVE_ERROR':
       return { ...state, saving: false, saveError: action.error }
-    case 'RESET_START':
-      return { ...state, resettingKey: action.key }
-    case 'RESET_DONE':
-      return { ...state, resettingKey: null }
+    case 'REFRESH_ERROR':
+      return { ...state, refreshError: action.error }
+    case 'CLEAR_REFRESH_ERROR':
+      return { ...state, refreshError: null }
+    case 'RESET_START': {
+      const next = new Set(state.resettingKeys)
+      next.add(action.key)
+      return { ...state, resettingKeys: next, resetError: null }
+    }
+    case 'RESET_ERROR': {
+      const next = new Set(state.resettingKeys)
+      next.delete(action.key)
+      return { ...state, resettingKeys: next, resetError: action.error }
+    }
+    case 'CLEAR_RESET_ERROR':
+      return { ...state, resetError: null }
+    case 'RESET_DONE': {
+      const next = new Set(state.resettingKeys)
+      next.delete(action.key)
+      return { ...state, resettingKeys: next }
+    }
     case 'REVEAL_VALUE': {
       // A reveal whose generation was invalidated (save/reset cleared the key
       // while the request was in flight) must not re-cache the old secret (#343).
@@ -339,7 +376,9 @@ const initialState: PageState = {
   editValue: '',
   saving: false,
   saveError: null,
-  resettingKey: null,
+  refreshError: null,
+  resetError: null,
+  resettingKeys: new Set(),
   revealedKeys: new Set(),
   revealedValues: {},
   revealGenerations: {},
@@ -351,42 +390,6 @@ const initialState: PageState = {
 // ---------------------------------------------------------------------------
 // Parse / serialize helpers
 // ---------------------------------------------------------------------------
-
-function splitOutsideBrackets(raw: string): string[] {
-  const parts: string[] = []
-  let current = ''
-  let depth = 0
-  for (const ch of raw) {
-    if (ch === '[') { depth++; current += ch }
-    else if (ch === ']') { depth--; current += ch }
-    else if (ch === ',' && depth === 0) { parts.push(current); current = '' }
-    else { current += ch }
-  }
-  if (current) parts.push(current)
-  return parts
-}
-
-function parsePeerConfigString(raw: string): PeerConfigWithId[] {
-  if (!raw || !raw.trim()) return []
-  const result: PeerConfigWithId[] = []
-  for (const entry of splitOutsideBrackets(raw)) {
-    const trimmed = entry.trim()
-    if (!trimmed.includes(':')) continue
-    const [provider, ...modelParts] = trimmed.split(':')
-    const ai_provider = provider.trim()
-    const ai_model = modelParts.join(':').trim()
-    if (!ai_provider || !ai_model) continue
-    result.push({ id: crypto.randomUUID(), ai_provider, ai_model })
-  }
-  return result
-}
-
-function serializePeerConfigs(configs: PeerConfigWithId[]): string {
-  return configs
-    .filter(c => c.ai_provider && c.ai_model)
-    .map(c => `${c.ai_provider}:${c.ai_model}`)
-    .join(',')
-}
 
 function parseAdditionalReposString(raw: string): RepoWithId[] {
   if (!raw || !raw.trim()) return []
@@ -580,6 +583,42 @@ function SaveToDbButton({ saving, onClick }: { saving: boolean; onClick: () => v
   )
 }
 
+function TestConnectionButton({
+  targetLabel,
+  testing,
+  disabledByEdit,
+  onClick,
+}: {
+  targetLabel: string
+  testing: boolean
+  disabledByEdit: boolean
+  onClick: () => void
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="inline-flex shrink-0">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            aria-label={testing ? `Testing… (${targetLabel})` : `Test connection (${targetLabel})`}
+            onClick={onClick}
+            disabled={testing || disabledByEdit}
+          >
+            {testing ? (
+              <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Testing…</>
+            ) : (
+              <><Zap className="mr-1 h-3 w-3" />Test connection</>
+            )}
+          </Button>
+        </span>
+      </TooltipTrigger>
+      {disabledByEdit && <TooltipContent>Save changes before testing</TooltipContent>}
+    </Tooltip>
+  )
+}
+
 // Every row is titled with its human label. The label's tooltip carries the
 // row's whole story: the description (every setting has one, #585) and the env
 // var, the operator's link to `.env` and the docs — discoverable, copyable,
@@ -682,6 +721,247 @@ function unservedDefaultReason(part: AnalysisAiUnavailablePart, provider: string
   return <>{id(provider)} is listed, but the provider catalog does not offer the model {id(model)}</>
 }
 
+/**
+ * Shared paired provider+model editor state machine reused by both Analysis
+ * (`ai_provider` + `ai_model`) and Support Chat (`support_chat_provider` +
+ * `support_chat_model`) so changing a provider clears the model draft, refuses
+ * half-configured saves, and persists both (plus any atomic enable flag) together.
+ */
+function usePairedAiSettingEditor({
+  providerKey,
+  modelKey,
+  savedProvider,
+  savedModel,
+  extraSaveFields,
+  requireCompletePair = false,
+  validateSelection,
+  saveSettings,
+  saveSettingValue,
+  onValidationError,
+  onSaved,
+  onCancelAll,
+}: {
+  providerKey: string
+  modelKey: string
+  savedProvider: string
+  savedModel: string
+  extraSaveFields?: Record<string, string>
+  requireCompletePair?: boolean
+  validateSelection?: (provider: string, model: string) => string | null
+  saveSettings: (updates: Record<string, string>) => Promise<string | null>
+  saveSettingValue: (key: string, value: string) => Promise<string | null>
+  onValidationError: (message: string) => void
+  onSaved?: () => void
+  onCancelAll?: () => void
+}) {
+  const [providerEditing, setProviderEditing] = useState(false)
+  const [providerValue, setProviderValue] = useState('')
+  const [modelEditing, setModelEditing] = useState(false)
+  const [modelValue, setModelValue] = useState('')
+
+  const effectiveProvider = providerEditing ? providerValue : (savedProvider || providerValue)
+  const effectiveModel = modelEditing ? modelValue : savedModel
+  const hasExtraFields = Boolean(extraSaveFields && Object.keys(extraSaveFields).length > 0)
+
+  const openBoth = useCallback((initialProvider: string, initialModel: string) => {
+    setProviderValue(initialProvider)
+    setModelValue(initialModel)
+    setProviderEditing(true)
+    setModelEditing(true)
+  }, [])
+
+  const resetDrafts = useCallback(() => {
+    setProviderEditing(false)
+    setModelEditing(false)
+    setProviderValue('')
+    setModelValue('')
+  }, [])
+
+  const startProviderEdit = useCallback((current: string) => {
+    setProviderValue(current)
+    setProviderEditing(true)
+  }, [])
+
+  const changeProvider = useCallback((nextProvider: string) => {
+    setProviderValue(nextProvider)
+    setModelValue('')
+    setModelEditing(true)
+  }, [])
+
+  const cancelProviderEdit = useCallback(() => {
+    setProviderEditing(false)
+    setProviderValue(savedProvider)
+    setModelEditing(false)
+    setModelValue(savedModel)
+    if (hasExtraFields) {
+      onCancelAll?.()
+    }
+  }, [savedProvider, savedModel, hasExtraFields, onCancelAll])
+
+  const startModelEdit = useCallback((current: string) => {
+    const providerChanged = providerEditing && providerValue.trim() !== savedProvider.trim()
+    setModelValue(providerChanged ? '' : current)
+    setModelEditing(true)
+  }, [providerEditing, providerValue, savedProvider])
+
+  const cancelModelEdit = useCallback(() => {
+    setModelEditing(false)
+    setModelValue(providerEditing && providerValue !== savedProvider ? '' : savedModel)
+    if (hasExtraFields) {
+      setProviderEditing(false)
+      setProviderValue(savedProvider)
+      onCancelAll?.()
+    }
+  }, [savedModel, savedProvider, providerEditing, providerValue, hasExtraFields, onCancelAll])
+
+  const saveProvider = useCallback(async (rawProvider: string) => {
+    const trimmedProvider = rawProvider.trim()
+    const providerChanged = trimmedProvider !== savedProvider
+    const trimmedModel = (providerChanged || modelEditing ? modelValue : savedModel).trim()
+    const needsAtomicPair =
+      hasExtraFields ||
+      providerChanged ||
+      (requireCompletePair && (
+        !trimmedProvider ||
+        !trimmedModel ||
+        !savedProvider.trim() ||
+        !savedModel.trim() ||
+        (modelEditing && trimmedModel !== savedModel.trim())
+      ))
+
+    if (needsAtomicPair) {
+      if (!trimmedProvider) {
+        setProviderEditing(true)
+        onValidationError('Select a provider before saving.')
+        return
+      }
+      if (!trimmedModel) {
+        setModelEditing(true)
+        onValidationError('Select a model for the new provider before saving.')
+        return
+      }
+      if (validateSelection) {
+        const selectionError = validateSelection(trimmedProvider, trimmedModel)
+        if (selectionError) {
+          onValidationError(selectionError)
+          return
+        }
+      }
+      const error = await saveSettings({
+        ...extraSaveFields,
+        [providerKey]: trimmedProvider,
+        [modelKey]: trimmedModel,
+      })
+      if (!error) {
+        setProviderEditing(false)
+        setModelEditing(false)
+        setProviderValue(trimmedProvider)
+        onSaved?.()
+      }
+      return
+    }
+
+    const error = await saveSettingValue(providerKey, trimmedProvider)
+    if (error) return
+    setProviderEditing(false)
+    setProviderValue(trimmedProvider)
+    onSaved?.()
+  }, [
+    modelEditing,
+    modelValue,
+    savedModel,
+    hasExtraFields,
+    savedProvider,
+    requireCompletePair,
+    validateSelection,
+    extraSaveFields,
+    providerKey,
+    modelKey,
+    saveSettings,
+    saveSettingValue,
+    onValidationError,
+    onSaved,
+  ])
+
+  const saveModel = useCallback(async (rawModel: string) => {
+    const providerDraft = (providerEditing ? providerValue : (savedProvider || providerValue)).trim()
+    const trimmedModel = rawModel.trim()
+    const needsAtomicPair =
+      hasExtraFields ||
+      (Boolean(providerDraft) && providerDraft !== savedProvider) ||
+      requireCompletePair
+
+    if (needsAtomicPair) {
+      if (!providerDraft) {
+        setProviderEditing(true)
+        onValidationError('Select a provider before saving.')
+        return
+      }
+      if (!trimmedModel) {
+        onValidationError('Select a model for the new provider before saving.')
+        return
+      }
+      if (validateSelection) {
+        const selectionError = validateSelection(providerDraft, trimmedModel)
+        if (selectionError) {
+          onValidationError(selectionError)
+          return
+        }
+      }
+      const error = await saveSettings({
+        ...extraSaveFields,
+        [providerKey]: providerDraft,
+        [modelKey]: trimmedModel,
+      })
+      if (!error) {
+        setProviderEditing(false)
+        setModelEditing(false)
+        setProviderValue(providerDraft)
+        onSaved?.()
+      }
+      return
+    }
+
+    const error = await saveSettingValue(modelKey, trimmedModel)
+    if (error) return
+    setModelEditing(false)
+    onSaved?.()
+  }, [
+    providerEditing,
+    providerValue,
+    savedProvider,
+    hasExtraFields,
+    requireCompletePair,
+    validateSelection,
+    extraSaveFields,
+    providerKey,
+    modelKey,
+    saveSettings,
+    saveSettingValue,
+    onValidationError,
+    onSaved,
+  ])
+
+  return {
+    providerEditing,
+    providerValue,
+    modelEditing,
+    modelValue,
+    setModelValue,
+    effectiveProvider,
+    effectiveModel,
+    openBoth,
+    resetDrafts,
+    startProviderEdit,
+    changeProvider,
+    cancelProviderEdit,
+    startModelEdit,
+    cancelModelEdit,
+    saveProvider,
+    saveModel,
+  }
+}
+
 export function ServerSettingsPage() {
   const { isAdmin, canUseServerProviders, canUseFreeProviders } = useAuth()
   const [state, dispatch] = useReducer(reducer, initialState)
@@ -691,30 +971,60 @@ export function ServerSettingsPage() {
   // a change the admin has not saved yet.
   const [peerDraft, setPeerDraft] = useState<PeerConfigWithId[] | null>(null)
 
-  // AI default provider/model editing
-  const [aiProviderEditing, setAiProviderEditing] = useState(false)
-  const [aiProviderValue, setAiProviderValue] = useState('')
-  const [aiModelEditing, setAiModelEditing] = useState(false)
-  const [aiModelValue, setAiModelValue] = useState('')
-  // For the model combobox, use the editing provider if editing, otherwise the saved setting value
   const savedAiProvider = state.settings.find(s => s.key === 'ai_provider')?.value || ''
   const savedAiModel = state.settings.find(s => s.key === 'ai_model')?.value || ''
-  const effectiveAiProvider = aiProviderEditing
-    ? aiProviderValue
-    : (savedAiProvider || aiProviderValue)
+  const savedSupportChatProvider = state.settings.find(s => s.key === 'support_chat_provider')?.value || ''
+  const savedSupportChatModel = state.settings.find(s => s.key === 'support_chat_model')?.value || ''
+  // Local unsaved "enabling" draft: flipping Enable Support Chat ON before both
+  // provider and model are configured reveals both pickers without writing
+  // enable_support_chat="true" until the complete pair is saved atomically.
+  const [supportChatEnabling, setSupportChatEnabling] = useState(false)
+
   // The catalog decides whether the default can be served at all (#591), and names the
   // part it cannot serve: a provider it does not have, a model it does not offer, or a
   // listed model the sidecar opens no session for. The stored value is left as it is.
   const {
-    providers: aiProviders, providerStatus: aiProviderStatus, providerKeys: aiProviderKeys, loaded: aiCatalogLoaded,
+    providers: aiProviders,
+    providerStatus: aiProviderStatus,
+    originalIds: aiOriginalIds,
+    loaded: aiCatalogLoaded,
   } = useProviderCatalog()
   // A catalog that answered with no providers is still an answer; one that failed is not.
   const aiDefaultUnserved = savedAiProvider !== '' && aiCatalogLoaded &&
     !isAnalysisAiAvailable(aiProviders, aiProviderStatus, savedAiProvider, savedAiModel, false, canUseServerProviders, canUseFreeProviders)
     ? analysisAiUnavailablePart(aiProviders, aiProviderStatus, savedAiProvider, savedAiModel, canUseServerProviders, canUseFreeProviders)
     : null
-  const modelListingProvider = aiProviderKeys.includes(normalizeProvider(effectiveAiProvider)) ? effectiveAiProvider : ''
-  const { models: aiModels, refresh: refreshModels, refreshing: refreshingModels } = useProviderModels(modelListingProvider)
+
+  // Single shared admin model-catalog refresh handler used by both ai_model and support_chat_model.
+  const [refreshingCatalogModels, setRefreshingCatalogModels] = useState(false)
+  const catalogRefreshSeqRef = useRef(0)
+  const mountedRef = useRef(false)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const refreshCatalogModels = useCallback(async () => {
+    const seq = ++catalogRefreshSeqRef.current
+    setRefreshingCatalogModels(true)
+    dispatch({ type: 'CLEAR_REFRESH_ERROR' })
+    try {
+      await refreshAdminProviderCatalog()
+    } catch (err) {
+      if (mountedRef.current && catalogRefreshSeqRef.current === seq) {
+        const msg = err instanceof ApiError
+          ? extractApiDetail(err) ?? `Model refresh failed (${err.status})`
+          : 'Failed to refresh AI models'
+        dispatch({ type: 'REFRESH_ERROR', error: msg })
+      }
+    } finally {
+      if (mountedRef.current && catalogRefreshSeqRef.current === seq) {
+        setRefreshingCatalogModels(false)
+      }
+    }
+  }, [])
+  const canUseServerModels = isAdmin || canUseServerProviders
 
   // Additional repos & tag facets structured editors — same draft contract as peers.
   const [reposDraft, setReposDraft] = useState<RepoWithId[] | null>(null)
@@ -781,9 +1091,9 @@ export function ServerSettingsPage() {
   const [jiraModeError, setJiraModeError] = useState<string | null>(null)
   const [greenwaveModeError, setGreenwaveModeError] = useState<string | null>(null)
 
-  // Test connection state
-  const [testingCategory, setTestingCategory] = useState<string | null>(null)
-  const [testResult, setTestResult] = useState<{ category: string; result: TestIntegrationResult } | null>(null)
+  // Test connection state (target is category name or `section:${id}`)
+  const [testingTargets, setTestingTargets] = useState<Set<string>>(() => new Set())
+  const [testResults, setTestResults] = useState<Record<string, TestIntegrationResult>>({})
 
   // Save-response warnings (e.g. the non-loopback sidecar_host trust warning).
   const [saveWarning, setSaveWarning] = useState<string | null>(null)
@@ -801,8 +1111,14 @@ export function ServerSettingsPage() {
   const [settingsIoError, setSettingsIoError] = useState<string | null>(null)
   const importFileRef = useRef<HTMLInputElement>(null)
 
-  // Collapsible SSO provider sections — collapsed by default.
+  // Collapsible sections (CI Sources, SSO providers) — collapsed by default.
   const [expandedSections, setExpandedSections] = useState<Set<string>>(() => new Set())
+  // Sections manually collapsed while a search query is active; scoped by query
+  // so search-time toggles never leak into tab-view `expandedSections`.
+  const [searchCollapseState, setSearchCollapseState] = useState<{
+    query: string
+    collapsed: Set<string>
+  }>(() => ({ query: '', collapsed: new Set() }))
 
   // Debounced URL-persisted search
   const {
@@ -823,10 +1139,12 @@ export function ServerSettingsPage() {
     setHighlightTab('')
   }
   const [highlighted, setHighlighted] = useState('')
-  // Track which highlight key has already cleared search or jumped tabs once so
-  // the admin's own typing or manual tab switch during the 2.5s window survives.
+  // Track which highlight key has already cleared search, jumped tabs, or
+  // expanded its collapsible section once so the admin's own typing, manual
+  // tab switch, or manual section collapse during the 2.5s window survives.
   const clearedHighlightRef = useRef('')
   const appliedHighlightTabRef = useRef('')
+  const appliedHighlightSectionRef = useRef('')
   useEffect(() => {
     if (!highlightKey) {
       setHighlighted('')
@@ -840,7 +1158,7 @@ export function ServerSettingsPage() {
   // ---- Fetch settings ----
   // silent=true skips the loading skeleton (used after save/reset: keep the
   // already-rendered content mounted so the scroll position is preserved).
-  // Generation guard (same pattern as testGenerationRef): a stale response —
+  // Generation guard (same pattern as testGenerationsRef): a stale response —
   // e.g. the Jira-test refetch resolving after a method-switch refetch —
   // must not overwrite newer settings (#346). A superseded response also
   // returns null so no caller state is fed from it — only the dispatch is
@@ -885,6 +1203,23 @@ export function ServerSettingsPage() {
 
   useSSE('settings', settingsEvents)
 
+  // Sync live with Support Chat: refresh when SupportProposalCard applies a change,
+  // and broadcast when this page saves/resets/imports Support Chat settings.
+  const selfEmittingSettingsRef = useRef(false)
+  const notifySettingsChanged = useCallback(() => {
+    selfEmittingSettingsRef.current = true
+    try {
+      emitSettingsChanged()
+    } finally {
+      selfEmittingSettingsRef.current = false
+    }
+  }, [])
+
+  useEffect(() => onSettingsChanged(() => {
+    if (selfEmittingSettingsRef.current) return
+    void fetchSettingsRef.current(true)
+  }), [fetchSettingsRef])
+
   // Choices for the enumerated settings whose list lives in another endpoint
   // (exporters, the provider catalog, the user table). Loaded once per source,
   // off the render path so a slow sidecar never blocks the page.
@@ -917,6 +1252,9 @@ export function ServerSettingsPage() {
       dispatch({ type: 'CLEAR_REVEALED', keys: Object.keys(updates) })
       dispatch({ type: 'SAVE_SUCCESS', keepEditor: opts?.keepEditor })
       if (result?.warnings?.length) setSaveWarning(result.warnings.join(' '))
+      if (Object.keys(updates).some(isSupportChatSettingKey)) {
+        notifySettingsChanged()
+      }
       return null
     } catch (err) {
       let msg = 'Failed to save'
@@ -933,13 +1271,83 @@ export function ServerSettingsPage() {
     return saveSettings({ [key]: value }, { keepEditor })
   }
 
+  const reportPairValidationError = useCallback((message: string) => {
+    dispatch({ type: 'SAVE_ERROR', error: message })
+  }, [])
+
+  const aiEditor = usePairedAiSettingEditor({
+    providerKey: 'ai_provider',
+    modelKey: 'ai_model',
+    savedProvider: savedAiProvider,
+    savedModel: savedAiModel,
+    saveSettings,
+    saveSettingValue,
+    onValidationError: reportPairValidationError,
+  })
+
+  const supportChatExtraSaveFields = useMemo(
+    () => (supportChatEnabling ? { enable_support_chat: 'true' } : undefined),
+    [supportChatEnabling],
+  )
+  const onSupportChatSaved = useCallback(() => {
+    setSupportChatEnabling(false)
+  }, [])
+  const onSupportChatCancelAll = useCallback(() => {
+    setSupportChatEnabling(false)
+  }, [])
+
+  const validateSupportChatSelection = useCallback(
+    (provider: string, model: string): string | null => {
+      if (!aiCatalogLoaded) {
+        return 'AI model catalog has not loaded yet. Refresh providers and try again.'
+      }
+      const options = visibleModels(
+        aiProviders,
+        provider,
+        true,
+        aiProviderStatus,
+        canUseServerModels,
+        canUseFreeProviders,
+      )
+      const match = options.find((opt) => opt.id === model)
+      if (!match) {
+        return 'Selected model is not available with server credentials for this provider.'
+      }
+      if (match.session_supported === false) {
+        return (
+          match.session_unsupported_reason ||
+          'Selected model is not supported for Support Chat sessions.'
+        )
+      }
+      return null
+    },
+    [aiCatalogLoaded, aiProviders, aiProviderStatus, canUseServerModels, canUseFreeProviders],
+  )
+
+  const supportChatEditor = usePairedAiSettingEditor({
+    providerKey: 'support_chat_provider',
+    modelKey: 'support_chat_model',
+    savedProvider: savedSupportChatProvider,
+    savedModel: savedSupportChatModel,
+    extraSaveFields: supportChatExtraSaveFields,
+    requireCompletePair: true,
+    validateSelection: validateSupportChatSelection,
+    saveSettings,
+    saveSettingValue,
+    onValidationError: reportPairValidationError,
+    onSaved: onSupportChatSaved,
+    onCancelAll: onSupportChatCancelAll,
+  })
+
   // ---- Save setting ----
   async function handleSave(key: string, value: string) {
     await saveSettingValue(key, value)
   }
 
   // ---- Reset setting ----
+  const isResettingAny = state.resettingKeys.size > 0
   async function handleReset(key: string) {
+    const startTabEpoch = tabEpochRef.current
     dispatch({ type: 'RESET_START', key })
     try {
       await api.delete(`/api/admin/settings/${encodeURIComponent(key)}`)
@@ -952,17 +1360,53 @@ export function ServerSettingsPage() {
       if (key === 'peer_ai_configs') clearPeerDraft()
       if (key === 'additional_repos') setReposDraft(null)
       if (key === 'tag_facets') setTagFacetsDraft(null)
-    } catch {
-      // silently fail – data will refetch anyway
+      if (key === 'enable_support_chat') {
+        setSupportChatEnabling(false)
+        supportChatEditor.resetDrafts()
+      }
+      if (key === 'support_chat_provider' || key === 'support_chat_model') {
+        supportChatEditor.resetDrafts()
+      }
+      if (key === 'ai_provider' || key === 'ai_model') {
+        aiEditor.resetDrafts()
+      }
+      if (isSupportChatSettingKey(key)) {
+        notifySettingsChanged()
+      }
+    } catch (err) {
+      if (tabEpochRef.current === startTabEpoch) {
+        const msg = err instanceof ApiError
+          ? extractApiDetail(err) ?? `Reset failed (${err.status})`
+          : 'Failed to reset setting'
+        dispatch({ type: 'RESET_ERROR', key, error: msg })
+      }
     } finally {
-      dispatch({ type: 'RESET_DONE' })
+      dispatch({ type: 'RESET_DONE', key })
     }
   }
 
-  // ---- Boolean toggle (save immediately) ----
+  const cancelSupportChatEnable = useCallback(() => {
+    if (state.saving || isResettingAny) return
+    setSupportChatEnabling(false)
+    supportChatEditor.resetDrafts()
+  }, [state.saving, isResettingAny, supportChatEditor])
+
+  // ---- Boolean toggle (save immediately, except enabling Support Chat without a pair) ----
   // keepEditor for the lockout switch: the threshold editor it is about to
   // disable must keep the number the admin already typed (E2E-F34).
   async function handleBooleanToggle(key: string, currentValue: string) {
+    if (state.saving || isResettingAny) return
+    if (key === 'enable_support_chat') {
+      if (supportChatEnabling) {
+        cancelSupportChatEnable()
+        return
+      }
+      if (currentValue !== 'true' && (!savedSupportChatProvider.trim() || !savedSupportChatModel.trim())) {
+        setSupportChatEnabling(true)
+        supportChatEditor.openBoth(savedSupportChatProvider, savedSupportChatModel)
+        return
+      }
+    }
     const newValue = currentValue === 'true' ? 'false' : 'true'
     await saveSettingValue(key, newValue, key === 'login_lockout_enabled')
   }
@@ -973,6 +1417,9 @@ export function ServerSettingsPage() {
     try {
       await api.persistSetting(key)
       await fetchSettings(true)
+      if (isSupportChatSettingKey(key)) {
+        notifySettingsChanged()
+      }
     } catch (err) {
       const msg = err instanceof ApiError
         ? extractApiDetail(err) ?? `Save to DB failed (${err.status})`
@@ -1056,6 +1503,7 @@ export function ServerSettingsPage() {
       // (masked) values show and editors never pre-fill a stale secret.
       dispatch({ type: 'CLEAR_REVEALED', keys: importedKeys })
       await fetchSettings(true)
+      notifySettingsChanged()
     } catch (err) {
       setSettingsIoError(
         err instanceof ApiError
@@ -1075,58 +1523,6 @@ export function ServerSettingsPage() {
     const error = await saveSettingValue('peer_ai_configs', serializePeerConfigs(peers))
     // Only a saved change returns the editor to its clean state.
     if (!error) clearPeerDraft()
-  }
-
-  async function handleSaveAiProvider(value: string) {
-    const previousProvider = savedAiProvider
-    if (value !== previousProvider) {
-      // Provider changed: require a model and persist both atomically so we never
-      // delete ai_model (empty → env fallback) or leave a mismatched pair.
-      const model = aiModelValue.trim()
-      if (!model) {
-        setAiModelEditing(true)
-        dispatch({
-          type: 'SAVE_ERROR',
-          error: 'Select a model for the new provider before saving.',
-        })
-        return
-      }
-      const error = await saveSettings({ ai_provider: value, ai_model: model })
-      if (!error) {
-        setAiProviderEditing(false)
-        setAiModelEditing(false)
-        setAiProviderValue(value)
-      }
-      return
-    }
-    const error = await saveSettingValue('ai_provider', value)
-    if (error) return
-    setAiProviderEditing(false)
-    setAiProviderValue(value)
-  }
-
-  async function handleSaveAiModel(value: string) {
-    const providerDraft = (aiProviderValue || savedAiProvider).trim()
-    if (providerDraft && providerDraft !== savedAiProvider) {
-      const model = value.trim()
-      if (!model) {
-        dispatch({
-          type: 'SAVE_ERROR',
-          error: 'Select a model for the new provider before saving.',
-        })
-        return
-      }
-      const error = await saveSettings({ ai_provider: providerDraft, ai_model: model })
-      if (!error) {
-        setAiProviderEditing(false)
-        setAiModelEditing(false)
-        setAiProviderValue(providerDraft)
-      }
-      return
-    }
-    const error = await saveSettingValue('ai_model', value)
-    if (error) return
-    setAiModelEditing(false)
   }
 
   // ---- Additional repos structured editor ----
@@ -1224,10 +1620,11 @@ export function ServerSettingsPage() {
     // matches AUDIT_RETENTION_DAYS even though the words are not adjacent.
     const tokens = committedSearch.trim().toLowerCase().split(/\s+/).filter(Boolean)
     if (tokens.length === 0) return allGroups
-    // The category is searchable too: "audit security" finds AUDIT_RETENTION_DAYS
-    // under "Auth & Security".
+    // The category and section label are searchable too: "audit security" finds
+    // AUDIT_RETENTION_DAYS under "Auth & Security", and "jenkins"/"prow" match
+    // every row in their CI Sources section.
     const matches = (s: ServerSetting, group: string) => {
-      const text = `${s.label} ${s.key} ${s.env_var} ${s.description} ${group}`.toLowerCase()
+      const text = `${s.label} ${s.key} ${s.env_var} ${s.description} ${group} ${s.section_label ?? ''}`.toLowerCase()
       return tokens.every(token => text.includes(token))
     }
     return allGroups
@@ -1272,13 +1669,15 @@ export function ServerSettingsPage() {
   async function switchAuthMode({
     modeKey,
     method,
-    category,
+    testTarget,
+    testIntegration,
     onError,
     shouldTest,
   }: {
     modeKey: 'jira_auth_mode' | 'greenwave_auth_mode'
     method: string | null
-    category: string
+    testTarget: string
+    testIntegration: string
     onError: (err: string | null) => void
     shouldTest: boolean
   }) {
@@ -1306,14 +1705,18 @@ export function ServerSettingsPage() {
     // The admin must land on a WORKING method: after a successful switch to a
     // real method, auto-run the existing test for it. Disabling an integration
     // never tests; the result is surfaced, the switch itself never reverts (#346).
-    if (shouldTest && !error) void handleTestConnection(category)
+    // Force so a switch supersedes any stale in-flight probe.
+    if (shouldTest && !error) {
+      void handleTestConnection(testTarget, testIntegration, { force: true })
+    }
   }
 
   async function applyJiraMode(method: JiraMethod | null) {
     await switchAuthMode({
       modeKey: 'jira_auth_mode',
       method,
-      category: 'Jira',
+      testTarget: 'Jira',
+      testIntegration: TEST_INTEGRATIONS.Jira,
       onError: setJiraModeError,
       shouldTest: Boolean(method),
     })
@@ -1335,7 +1738,8 @@ export function ServerSettingsPage() {
     await switchAuthMode({
       modeKey: 'greenwave_auth_mode',
       method,
-      category: 'greenwave',
+      testTarget: 'section:greenwave',
+      testIntegration: SECTION_TEST_INTEGRATIONS.greenwave,
       onError: setGreenwaveModeError,
       shouldTest: method !== 'none' && !greenwaveDisabled,
     })
@@ -1343,77 +1747,73 @@ export function ServerSettingsPage() {
 
   // ---- Test connection helpers ----
   const editedSetting = state.editingKey
-    ? state.settings.find(s => s.key === state.editingKey)
-    : undefined
-  const editedCategory = editedSetting?.category ?? null
-  const editedSection = editedSetting?.section ?? null
-  // Generation guard: a test resolving after a tab change must not re-show
-  // its stale banner when the admin returns to that tab.
-  const testGenerationRef = useRef(0)
+    ? state.settings.find(s => s.key === state.editingKey) ?? null
+    : null
+  // Per-target generation counter + tab epoch: concurrent tests on the same
+  // tab (e.g. Jenkins + Prow under CI Sources) run and report independently,
+  // while any tab change invalidates all in-flight probes.
+  const testGenerationsRef = useRef<Record<string, number>>({})
+  const tabEpochRef = useRef(0)
+  const testingTargetsRef = useRef<Set<string>>(new Set())
 
-  // A tab owns the endpoint when it is integrable, otherwise its section does.
-  const testIntegrationFor = (key: string): string | undefined =>
-    TEST_INTEGRATIONS[key] ?? SECTION_TEST_INTEGRATIONS[key]
+  async function handleTestConnection(
+    target: string,
+    integration: string,
+    options?: { force?: boolean },
+  ) {
+    if (!options?.force && testingTargetsRef.current.has(target)) return
+    testingTargetsRef.current.add(target)
+    const tabEpoch = tabEpochRef.current
+    const generation = (testGenerationsRef.current[target] ?? 0) + 1
+    testGenerationsRef.current[target] = generation
+    const isCurrent = () =>
+      tabEpoch === tabEpochRef.current && generation === testGenerationsRef.current[target]
 
-  async function handleTestConnection(category: string) {
-    const integration = testIntegrationFor(category)
-    if (!integration) return
-    const generation = ++testGenerationRef.current
-    setTestResult(null)
-    setTestingCategory(category)
+    setTestResults(prev => {
+      if (!(target in prev)) return prev
+      const next = { ...prev }
+      delete next[target]
+      return next
+    })
+    setTestingTargets(prev => {
+      const next = new Set(prev)
+      next.add(target)
+      return next
+    })
     try {
       const result = await api.testIntegration(integration)
-      if (generation === testGenerationRef.current) setTestResult({ category, result })
-      // A successful Jira test updates jira_verified_method server-side —
-      // refetch so the switch-confirmation gate has current metadata (#346).
-      if (result.ok && category === 'Jira') void fetchSettings(true)
+      if (isCurrent()) {
+        setTestResults(prev => ({ ...prev, [target]: result }))
+      }
+      // A successful Jira test persists jira_verified_method server-side even
+      // after a tab change or retry supersedes the banner — refresh settings
+      // for any successful Jira probe while mounted so the switch-confirmation
+      // gate never stays stale (#346).
+      if (result.ok && integration === 'jira' && mountedRef.current) {
+        void fetchSettings(true)
+      }
     } catch (err) {
-      if (generation === testGenerationRef.current) {
-        setTestResult({
-          category,
-          result: { ok: false, message: err instanceof Error ? err.message : 'Test failed' },
-        })
+      if (isCurrent()) {
+        const message = err instanceof Error ? err.message : 'Test failed'
+        setTestResults(prev => ({ ...prev, [target]: { ok: false, message } }))
       }
     } finally {
-      // A superseded test must not clear the newer button's loading state.
-      if (generation === testGenerationRef.current) setTestingCategory(null)
+      if (isCurrent()) {
+        testingTargetsRef.current.delete(target)
+        setTestingTargets(prev => {
+          if (!prev.has(target)) return prev
+          const next = new Set(prev)
+          next.delete(target)
+          return next
+        })
+      }
     }
-  }
-
-  // One Test connection button, shared by category headers and collapsible
-  // exporter section headers: the map that owns the key decides the endpoint.
-  // The button is disabled only while the edited row belongs to that target.
-  function renderTestButton(targetKey: string) {
-    const integration = testIntegrationFor(targetKey)
-    if (!integration) return null
-    const editedTarget = SECTION_TEST_INTEGRATIONS[targetKey] ? editedSection : editedCategory
-    return (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="inline-flex shrink-0">
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 text-xs"
-              onClick={() => handleTestConnection(targetKey)}
-              disabled={testingCategory === targetKey || editedTarget === targetKey}
-            >
-              {testingCategory === targetKey ? (
-                <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Testing…</>
-              ) : (
-                <><Zap className="mr-1 h-3 w-3" />Test connection</>
-              )}
-            </Button>
-          </span>
-        </TooltipTrigger>
-        {editedTarget === targetKey && <TooltipContent>Save changes before testing</TooltipContent>}
-      </Tooltip>
-    )
   }
 
   function handleTabChange(tab: string) {
     setHighlightTab('')
     setHighlighted('')
+    dispatch({ type: 'CLEAR_RESET_ERROR' })
     setStoredTab(tab)
     // Always write ?tab= explicitly (including Server) so a shared link opens
     // the chosen tab even when the recipient's localStorage remembers another.
@@ -1429,10 +1829,33 @@ export function ServerSettingsPage() {
   // first-time admin lands on (changing that is a UX decision, not a rename).
   // Precedence: transient ?highlight= tab jump > explicit ?tab= > localStorage > Server.
   const landingTab = allGroups.find(g => g.category === 'Server') ?? allGroups[0]
-  const candidateTab = highlightTab || urlTab || storedTab
+  const rawCandidateTab = highlightTab || urlTab || storedTab
+  const matchedLegacyAlias = allGroups.some(g => g.category === rawCandidateTab)
+    ? undefined
+    : LEGACY_TAB_ALIASES[rawCandidateTab]
+  const candidateTab = matchedLegacyAlias?.tab ?? rawCandidateTab
   const effectiveTab = allGroups.some(g => g.category === candidateTab)
     ? candidateTab
     : landingTab?.category ?? ''
+
+  // Auto-expand the targeted collapsible section once when landing via a legacy
+  // ?tab=Jenkins / ?tab=Prow deep link or saved tab preference (#769).
+  const appliedLegacyAliasRef = useRef('')
+  useEffect(() => {
+    if (!matchedLegacyAlias) {
+      appliedLegacyAliasRef.current = ''
+      return
+    }
+    if (highlighted || state.settings.length === 0) return
+    if (appliedLegacyAliasRef.current === rawCandidateTab) return
+    appliedLegacyAliasRef.current = rawCandidateTab
+    setExpandedSections((prev) => {
+      if (prev.has(matchedLegacyAlias.section)) return prev
+      const next = new Set(prev)
+      next.add(matchedLegacyAlias.section)
+      return next
+    })
+  }, [matchedLegacyAlias, rawCandidateTab, highlighted, state.settings.length])
 
   // Invalidate in-flight connection tests and release testing state on ANY
   // tab change — manual clicks AND Back/Forward URL navigations alike.
@@ -1440,9 +1863,11 @@ export function ServerSettingsPage() {
   useEffect(() => {
     if (prevEffectiveTabRef.current === effectiveTab) return
     prevEffectiveTabRef.current = effectiveTab
-    testGenerationRef.current++
-    setTestResult(null)
-    setTestingCategory(null)
+    tabEpochRef.current++
+    testingTargetsRef.current.clear()
+    setTestResults({})
+    setTestingTargets(new Set())
+    dispatch({ type: 'CLEAR_RESET_ERROR' })
   }, [effectiveTab])
 
   // ---- Live transcript directory usage (transcripts card) ----
@@ -1496,6 +1921,7 @@ export function ServerSettingsPage() {
     if (!highlighted) {
       clearedHighlightRef.current = ''
       appliedHighlightTabRef.current = ''
+      appliedHighlightSectionRef.current = ''
       return
     }
     // A filtered-out row is never rendered, so there would be nothing to mark.
@@ -1521,10 +1947,14 @@ export function ServerSettingsPage() {
         }
       }
     }
-    // Auto-expand a collapsible section that contains the highlighted setting.
-    if (setting?.section && setting.section_collapsible && !expandedSections.has(setting.section)) {
-      setExpandedSections((prev) => new Set(prev).add(setting.section!))
-      return
+    // Auto-expand a collapsible section that contains the highlighted setting
+    // once per highlight so manually collapsing it during the 2.5s window sticks.
+    if (setting && appliedHighlightSectionRef.current !== highlighted) {
+      appliedHighlightSectionRef.current = highlighted
+      if (setting.section && setting.section_collapsible && !expandedSections.has(setting.section)) {
+        setExpandedSections((prev) => new Set(prev).add(setting.section!))
+        return
+      }
     }
     document
       .querySelector(`[data-setting-key="${CSS.escape(highlighted)}"]`)
@@ -1551,11 +1981,11 @@ export function ServerSettingsPage() {
             size="sm"
             variant="ghost"
             onClick={() => handleReset(setting.key)}
-            disabled={state.resettingKey === setting.key}
+            disabled={state.resettingKeys.has(setting.key)}
             className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
             aria-label={`Reset ${setting.label}`}
           >
-            {state.resettingKey === setting.key ? (
+            {state.resettingKeys.has(setting.key) ? (
               <Loader2 className="h-3 w-3 animate-spin" />
             ) : (
               <RotateCcw className="h-3 w-3" />
@@ -1581,104 +2011,91 @@ export function ServerSettingsPage() {
     // comes from the server's `visible_when` metadata, for Jira and Greenwave
     // alike. Hiding is rendering only: no hidden setting is ever reset or
     // written back (#585).
+    const effectiveSettingValue = (key: string) =>
+      key === 'enable_support_chat' && supportChatEnabling ? 'true' : settingValue(key)
     const rowSettings = settings.filter(s =>
       s.key !== 'jira_auth_mode' && s.key !== 'greenwave_auth_mode' && (
-        Boolean(committedSearch) || visibleWhenMet(s, settingValue)
+        Boolean(committedSearch) || visibleWhenMet(s, effectiveSettingValue)
       )
     )
     // One setting row; the map below supplies the shared key, data attribute and
     // match mark, so no branch can render an unaddressable row.
     const renderSettingRow = (setting: ServerSetting) => {
-      if (setting.key === 'ai_provider') {
+      if (setting.key === 'ai_provider' || setting.key === 'support_chat_provider') {
+        const isSupport = setting.key === 'support_chat_provider'
+        const editor = isSupport ? supportChatEditor : aiEditor
         return (
-          <AiSettingRow
+          <AiProviderSettingRow
             key={setting.key}
             setting={setting}
-            editing={aiProviderEditing}
-            saveToDbNode={saveToDbNode(setting)}
-            onStartEdit={(v) => { setAiProviderValue(v); setAiProviderEditing(true) }}
-            onCancel={() => {
-              setAiProviderEditing(false)
-              setAiProviderValue(savedAiProvider)
-              setAiModelValue(savedAiModel)
-            }}
-            onSave={() => handleSaveAiProvider(aiProviderValue)}
-            onReset={() => handleReset(setting.key)}
-            saving={state.saving}
-            historyKey={state.historyKey}
-            history={state.history}
-            historyLoading={state.historyLoading}
-            onShowHistory={() => handleShowHistory(setting.key)}
-            configureLabel="Configure provider"
-            notConfiguredLabel="Not configured (uses AI_PROVIDER env var)"
-            notice={aiDefaultUnserved ? (
+            editing={editor.providerEditing}
+            value={editor.providerValue}
+            displayValue={isSupport ? formatProviderLabel(setting.value, aiOriginalIds) : undefined}
+            showCredentialSources={!isSupport}
+            forceServer={isSupport}
+            ariaLabel={isSupport ? 'Support Chat provider' : 'AI provider'}
+            refreshing={refreshingCatalogModels}
+            onRefresh={refreshCatalogModels}
+            refreshAriaLabel={isSupport ? 'Refresh Support Chat providers' : 'Refresh AI providers'}
+            notConfiguredLabel={
+              isSupport ? 'Not configured' : 'Not configured (uses AI_PROVIDER env var)'
+            }
+            notice={!isSupport && aiDefaultUnserved ? (
               <p role="status" className="flex items-center gap-1.5 text-xs text-signal-amber">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 Not available on this server: {unservedDefaultReason(aiDefaultUnserved, savedAiProvider, savedAiModel)}.
                 AI surfaces therefore show no provider selected. The default is left unchanged.
               </p>
             ) : undefined}
-          >
-            <ProviderSelect
-              showCredentialSources
-              value={aiProviderValue}
-              onChange={(v) => {
-                setAiProviderValue(v)
-                setAiModelValue('')
-              }}
-            />
-          </AiSettingRow>
-        )
-      }
-
-      if (setting.key === 'ai_model') {
-        return (
-          <AiSettingRow
-            key={setting.key}
-            setting={setting}
-            editing={aiModelEditing}
             saveToDbNode={saveToDbNode(setting)}
-            onStartEdit={(v) => { setAiModelValue(v); setAiModelEditing(true) }}
-            onCancel={() => setAiModelEditing(false)}
-            onSave={() => handleSaveAiModel(aiModelValue)}
+            onStartEdit={editor.startProviderEdit}
+            onChange={editor.changeProvider}
+            onCancel={editor.cancelProviderEdit}
+            onSave={() => editor.saveProvider(editor.providerValue)}
             onReset={() => handleReset(setting.key)}
-            saving={state.saving}
+            saving={state.saving || isResettingAny}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
             onShowHistory={() => handleShowHistory(setting.key)}
-            configureLabel="Configure model"
-            notConfiguredLabel="Not configured (uses AI_MODEL env var)"
-          >
-            <div className="flex items-center gap-2">
-              {/* Grows with the row so ~40-char model ids are readable;
-                  the refresh button beside it keeps its own size. */}
-              <ModelCombobox
-                value={aiModelValue}
-                onChange={setAiModelValue}
-                options={aiModels}
-                placeholder="Select model..."
-                className="min-w-0 flex-1 max-w-3xl"
-              />
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={refreshModels}
-                    disabled={refreshingModels || !effectiveAiProvider}
-                    className="h-8 w-8 shrink-0"
-                  >
-                    <RefreshCw className={`h-4 w-4 ${refreshingModels ? 'animate-spin' : ''}`} />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Refresh models from sidecar</TooltipContent>
-              </Tooltip>
-            </div>
-            {!effectiveAiProvider && (
-              <p className="text-xs text-signal-amber">Select a provider first to see available models</p>
-            )}
-          </AiSettingRow>
+          />
+        )
+      }
+
+      if (setting.key === 'ai_model' || setting.key === 'support_chat_model') {
+        const isSupportChatModel = setting.key === 'support_chat_model'
+        const editor = isSupportChatModel ? supportChatEditor : aiEditor
+        return (
+          <AiModelSettingRow
+            key={setting.key}
+            setting={setting}
+            editing={editor.modelEditing}
+            value={editor.modelValue}
+            provider={editor.effectiveProvider}
+            forceServer={isSupportChatModel}
+            disableUnsessionable
+            notConfiguredLabel={
+              isSupportChatModel ? 'Not configured' : 'Not configured (uses AI_MODEL env var)'
+            }
+            refreshAriaLabel={isSupportChatModel ? 'Refresh Support Chat models' : undefined}
+            saveToDbNode={saveToDbNode(setting)}
+            providers={aiProviders}
+            providerStatus={aiProviderStatus}
+            canUseServer={canUseServerModels}
+            canUseFree={canUseFreeProviders}
+            refreshing={refreshingCatalogModels}
+            onRefresh={refreshCatalogModels}
+            onStartEdit={editor.startModelEdit}
+            onChange={editor.setModelValue}
+            onCancel={editor.cancelModelEdit}
+            onSave={() => editor.saveModel(editor.modelValue)}
+            onReset={() => handleReset(setting.key)}
+            saving={state.saving || isResettingAny}
+            historyKey={state.historyKey}
+            history={state.history}
+            historyLoading={state.historyLoading}
+            onShowHistory={() => handleShowHistory(setting.key)}
+          />
         )
       }
 
@@ -1714,7 +2131,7 @@ export function ServerSettingsPage() {
                     The restriction above stays in effect, but none of the listed providers currently holds a credential — add one under Server providers below.
                   </p>
                   {setting.source === 'db' && (
-                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKey === setting.key} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKeys.has(setting.key)} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
                       <RotateCcw className="mr-1 h-3 w-3" /> Reset
                     </Button>
                   )}
@@ -1756,7 +2173,7 @@ export function ServerSettingsPage() {
                     </>
                   )}
                   {setting.source === 'db' && (
-                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKey === setting.key} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+                    <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} disabled={state.resettingKeys.has(setting.key)} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
                       <RotateCcw className="mr-1 h-3 w-3" /> Reset
                     </Button>
                   )}
@@ -1792,6 +2209,7 @@ export function ServerSettingsPage() {
               peerConfigs={peers}
               setPeerConfigs={setPeers}
               addLabel="Add peer configuration"
+              primaryThinkingLevel={settingValue('ai_thinking_level') || 'off'}
             />
             {(peersDirty || setting.source === 'db') && (
               <div className="flex items-center gap-2 pt-1">
@@ -1914,18 +2332,32 @@ export function ServerSettingsPage() {
 
       // ---- Enumerated settings: a picker, not a free-text box (#379) ----
       if (setting.options?.length || setting.options_source) {
+        const nonReasoningThinking =
+          (setting.key === 'ai_thinking_level' &&
+            isModelReasoningSupported(
+              aiProviders,
+              settingValue('ai_provider'),
+              settingValue('ai_model'),
+            ) === false) ||
+          (setting.key === 'support_chat_thinking_level' &&
+            isModelReasoningSupported(
+              aiProviders,
+              supportChatEditor.effectiveProvider,
+              supportChatEditor.effectiveModel,
+            ) === false)
+        const dynamic = setting.options_source
+          ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
+          : undefined
         return (
           <EnumSettingRow
             key={setting.key}
-            setting={setting}
+            setting={nonReasoningThinking ? { ...setting, value: 'off' } : setting}
             saveToDbNode={saveToDbNode(setting)}
-            dynamic={
-              setting.options_source
-                ? dynamicOptions[setting.options_source] ?? LOADING_OPTIONS
-                : undefined
-            }
+            dynamic={dynamic}
+            disabled={nonReasoningThinking}
+            hint={nonReasoningThinking ? NON_REASONING_HINT : undefined}
             saving={state.saving}
-            resetting={state.resettingKey === setting.key}
+            resetting={state.resettingKeys.has(setting.key)}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -1941,17 +2373,19 @@ export function ServerSettingsPage() {
       // switch is off the number cannot be edited, and says why.
       const lockoutOff = setting.key === 'login_lockout_threshold' &&
         state.settings.some(s => s.key === 'login_lockout_enabled' && s.value === 'false')
-      return (
+      const isEnablingSupportChatRow = setting.key === 'enable_support_chat' && supportChatEnabling
+      const displaySetting = isEnablingSupportChatRow ? { ...setting, value: 'true' } : setting
+      const rowEl = (
         <SettingRow
           key={setting.key}
-          setting={setting}
+          setting={displaySetting}
           saveToDbNode={saveToDbNode(setting)}
           hint={lockoutOff ? LOCKOUT_OFF_HINT : settingHint(category, persistedJiraMethod, setting)}
-          disabled={lockoutOff}
+          disabled={lockoutOff || (setting.type === 'boolean' && isResettingAny)}
           isEditing={state.editingKey === setting.key}
           editValue={state.editValue}
           saving={state.saving}
-          resetting={state.resettingKey === setting.key}
+          resetting={state.resettingKeys.has(setting.key)}
           revealed={state.revealedKeys.has(setting.key)}
           historyKey={state.historyKey}
           history={state.history}
@@ -1977,6 +2411,19 @@ export function ServerSettingsPage() {
           onToggleReveal={() => handleToggleReveal(setting.key)}
           onBooleanToggle={() => handleBooleanToggle(setting.key, setting.value)}
         />
+      )
+      if (!isEnablingSupportChatRow) return rowEl
+      return (
+        <div key={setting.key}>
+          {rowEl}
+          <div role="status" className="flex items-center gap-2 pb-2 text-xs text-signal-amber">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>Select a provider and model below and click Save to enable Support Chat.</span>
+            <Button size="sm" variant="ghost" disabled={state.saving || isResettingAny} onClick={cancelSupportChatEnable} className="h-6 px-2 text-xs">
+              Cancel
+            </Button>
+          </div>
+        </div>
       )
     }
 
@@ -2023,16 +2470,32 @@ export function ServerSettingsPage() {
       }
 
       const greenwaveAuthInView = settings.find((s) => s.key === 'greenwave_auth_mode')
+      const isSearching = Boolean(committedSearch)
+      const activeSearchCollapsed =
+        searchCollapseState.query === committedSearch ? searchCollapseState.collapsed : null
 
-      // Auto-expand collapsible sections that contain the highlighted or
-      // searched setting so the row is visible. The Greenwave auth mode has no
-      // row of its own (its card owns it), so its key opens that section.
-      const autoExpand = (id: string, rows: ServerSetting[]) =>
-        Boolean(committedSearch) ||
-        (!!highlighted && (
-          rows.some((r) => r.key === highlighted)
-          || (id === 'greenwave' && highlighted === 'greenwave_auth_mode')
-        ))
+      const renderSectionTestButton = (id: string, sectionLabel: string) => {
+        const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
+        if (!sectionIntegration) return null
+        const sectionTarget = `section:${id}`
+        return (
+          <TestConnectionButton
+            targetLabel={sectionLabel}
+            testing={testingTargets.has(sectionTarget)}
+            disabledByEdit={editedSetting?.category === category && editedSetting?.section === id}
+            onClick={() => handleTestConnection(sectionTarget, sectionIntegration)}
+          />
+        )
+      }
+
+      const renderSectionTestBanner = (id: string) => {
+        const result = testResults[`section:${id}`]
+        return result ? <TestResultBanner result={result} className="mx-0 mb-3" /> : null
+      }
+
+      const hasAboveCollapsible = ungrouped.length > 0 || nonCollapsible.size > 0
+      const isSsoProviderCategory = category === 'Auth & Security'
+      const showStatusBadge = isSsoProviderCategory || category === 'Results exporters'
 
       return (
         <>
@@ -2041,19 +2504,31 @@ export function ServerSettingsPage() {
               {ungrouped.map(renderSettingRowInRow)}
             </div>
           )}
-          {Array.from(nonCollapsible.entries()).map(([id, { label: sectionLabel, rows }]) => (
-            <div key={id} className="mt-5 border-t border-border-default pt-4" data-setting-section={id}>
-              <h4 className="mb-2 text-xs font-semibold tracking-wide text-text-tertiary uppercase">
-                {sectionLabel}
-              </h4>
-              <div className="divide-y divide-border-default">
-                {rows.map(renderSettingRowInRow)}
+          {Array.from(nonCollapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
+            const showDivider = ungrouped.length > 0 || index > 0
+            return (
+              <div
+                key={id}
+                className={showDivider ? 'mt-5 border-t border-border-default pt-4' : undefined}
+                data-setting-section={id}
+              >
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
+                    {sectionLabel}
+                  </h4>
+                  {renderSectionTestButton(id, sectionLabel)}
+                </div>
+                {renderSectionTestBanner(id)}
+                <div className="divide-y divide-border-default">
+                  {rows.map(renderSettingRowInRow)}
+                </div>
               </div>
-            </div>
-          ))}
-          {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }]) => {
-            const isOpen = expandedSections.has(id) || autoExpand(id, rows)
-            const testable = Boolean(testIntegrationFor(id))
+            )
+          })}
+          {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
+            const isOpen = isSearching
+              ? !(activeSearchCollapsed?.has(id) ?? false)
+              : expandedSections.has(id)
             // The auth mode owns no row of its own, so it must only render and
             // count toward the section's at-a-glance state when in view.
             const showGreenwaveAuthCard = id === 'greenwave' && Boolean(greenwaveAuthInView)
@@ -2077,27 +2552,45 @@ export function ServerSettingsPage() {
                 : setCount > 0
                   ? `Partial (${setCount}/${stateRows.length})`
                   : 'Not configured'
+            const containerClass = hasAboveCollapsible
+              ? 'mt-4'
+              : index > 0
+                ? 'mt-4 border-t border-border-default pt-4'
+                : undefined
 
             return (
               <div
                 key={id}
-                className="mt-4"
-                data-sso-provider={category === 'Auth & Security' ? id : undefined}
+                className={containerClass}
                 data-setting-section={id}
+                data-sso-provider={isSsoProviderCategory ? id : undefined}
               >
-                <div className="flex items-center justify-between gap-2 px-1">
+                <div className="flex w-full items-center justify-between gap-2">
                   <button
                     type="button"
                     aria-expanded={isOpen}
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 text-left transition-colors hover:bg-surface-hover"
-                    onClick={() =>
-                      setExpandedSections((prev) => {
-                        const next = new Set(prev)
-                        if (next.has(id)) next.delete(id)
-                        else next.add(id)
-                        return next
-                      })
-                    }
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-surface-hover"
+                    onClick={() => {
+                      if (isOpen && !state.saving && editedSetting?.category === category && editedSetting?.section === id) {
+                        dispatch({ type: 'CANCEL_EDIT' })
+                      }
+                      if (isSearching) {
+                        setSearchCollapseState((prev) => {
+                          const base = prev.query === committedSearch ? prev.collapsed : new Set<string>()
+                          const next = new Set(base)
+                          if (next.has(id)) next.delete(id)
+                          else next.add(id)
+                          return { query: committedSearch, collapsed: next }
+                        })
+                      } else {
+                        setExpandedSections((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(id)) next.delete(id)
+                          else next.add(id)
+                          return next
+                        })
+                      }
+                    }}
                   >
                     {isOpen ? (
                       <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
@@ -2107,20 +2600,22 @@ export function ServerSettingsPage() {
                     <span className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
                       {sectionLabel}
                     </span>
-                    {testable && (
+                    {!isSsoProviderCategory && (
                       <span className="text-xs text-text-tertiary">
-                        {` (${stateRows.length} ${stateRows.length === 1 ? 'setting' : 'settings'})`}
+                        ({stateRows.length} {stateRows.length === 1 ? 'setting' : 'settings'})
                       </span>
                     )}
-                    <span
-                      className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
-                    >
-                      {badgeText}
-                    </span>
+                    {showStatusBadge && (
+                      <span
+                        className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+                      >
+                        {badgeText}
+                      </span>
+                    )}
                   </button>
-                  {renderTestButton(id)}
+                  {renderSectionTestButton(id, sectionLabel)}
                 </div>
-                {testResult?.category === id && <TestResultBanner result={testResult.result} />}
+                {renderSectionTestBanner(id)}
                 {isOpen && (
                   <>
                     {enableGreenwaveRow && (
@@ -2179,9 +2674,16 @@ export function ServerSettingsPage() {
               ({settings.length} {settings.length === 1 ? 'setting' : 'settings'})
             </span>
           </button>
-          {renderTestButton(category)}
+          {TEST_INTEGRATIONS[category] && (
+            <TestConnectionButton
+              targetLabel={category}
+              testing={testingTargets.has(category)}
+              disabledByEdit={editedSetting?.category === category}
+              onClick={() => handleTestConnection(category, TEST_INTEGRATIONS[category])}
+            />
+          )}
         </div>
-        {testResult?.category === category && <TestResultBanner result={testResult.result} />}
+        {testResults[category] && <TestResultBanner result={testResults[category]} />}
         {!isCollapsed && (
           <CardContent className="px-4 pb-4 pt-0">
             {category === 'Jira' && (
@@ -2242,15 +2744,15 @@ export function ServerSettingsPage() {
     <TooltipProvider delayDuration={200}>
       <div className="space-y-6">
         {/* Header */}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
             <h1 className="font-display text-xl font-bold text-text-primary">Server Settings</h1>
             <p className="mt-0.5 text-sm text-text-tertiary">
               {state.settings.length} settings across {groups.length} {groups.length === 1 ? 'category' : 'categories'}
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="relative w-full sm:w-72">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+            <div className="relative w-full min-w-[180px] flex-1 sm:w-64 sm:flex-initial">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-tertiary" />
               <Input
                 value={searchInput}
@@ -2298,6 +2800,12 @@ export function ServerSettingsPage() {
         {/* Save error toast */}
         {state.saveError && (
           <p role="alert" className="text-center text-signal-red text-sm py-2">{state.saveError}</p>
+        )}
+        {state.refreshError && (
+          <p role="alert" className="text-center text-signal-red text-sm py-2">{state.refreshError}</p>
+        )}
+        {state.resetError && (
+          <p role="alert" className="text-center text-signal-red text-sm py-2">{state.resetError}</p>
         )}
 
         {/* Save-response warnings (e.g. sidecar_host trust warning) */}
@@ -2464,6 +2972,8 @@ export function ServerSettingsPage() {
 interface AiSettingRowProps {
   setting: ServerSetting
   editing: boolean
+  /** Formatted display text when collapsed (defaults to `setting.value`). */
+  displayValue?: string
   saveToDbNode?: React.ReactNode
   onStartEdit: (currentValue: string) => void
   onCancel: () => void
@@ -2484,6 +2994,7 @@ interface AiSettingRowProps {
 function AiSettingRow({
   setting,
   editing,
+  displayValue,
   saveToDbNode,
   onStartEdit,
   onCancel,
@@ -2499,6 +3010,7 @@ function AiSettingRow({
   configureLabel,
   notConfiguredLabel,
 }: AiSettingRowProps) {
+  const shownValue = displayValue || setting.value
   return (
     <div key={setting.key} className="py-3 space-y-2">
       <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
@@ -2509,9 +3021,9 @@ function AiSettingRow({
             <Button size="sm" onClick={onSave} disabled={saving} className="h-7 text-xs">
               {saving ? <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Saving</> : 'Save'}
             </Button>
-            <Button size="sm" variant="outline" onClick={onCancel} className="h-7 text-xs">Cancel</Button>
+            <Button size="sm" variant="outline" onClick={onCancel} disabled={saving} className="h-7 text-xs">Cancel</Button>
             {setting.source === 'db' && (
-              <Button size="sm" variant="ghost" onClick={onReset} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+              <Button size="sm" variant="ghost" onClick={onReset} disabled={saving} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
                 <RotateCcw className="mr-1 h-3 w-3" /> Reset
               </Button>
             )}
@@ -2519,9 +3031,9 @@ function AiSettingRow({
         </div>
       ) : (
         <div>
-          {setting.value ? (
+          {shownValue ? (
             <span className="inline-flex items-center rounded-md bg-surface-elevated px-2 py-0.5 text-xs font-mono border border-border-default text-text-primary truncate max-w-md">
-              {setting.value}
+              {shownValue}
             </span>
           ) : (
             <span className="text-xs text-text-tertiary italic">{notConfiguredLabel}</span>
@@ -2542,10 +3054,229 @@ function AiSettingRow({
           historyKey={historyKey}
           history={history}
           historyLoading={historyLoading}
-          onShowHistory={onShowHistory}
+          onShowHistory={() => onShowHistory()}
         />
       )}
     </div>
+  )
+}
+
+interface AiProviderSettingRowProps {
+  setting: ServerSetting
+  editing: boolean
+  value: string
+  displayValue?: string
+  showCredentialSources?: boolean
+  forceServer?: boolean
+  ariaLabel?: string
+  refreshing?: boolean
+  onRefresh?: () => void
+  refreshAriaLabel?: string
+  notConfiguredLabel: string
+  notice?: React.ReactNode
+  saveToDbNode?: React.ReactNode
+  onStartEdit: (currentValue: string) => void
+  onChange: (value: string) => void
+  onCancel: () => void
+  onSave: () => void
+  onReset: () => void
+  saving: boolean
+  historyKey: string
+  history: HistoryEntry[]
+  historyLoading: boolean
+  onShowHistory: () => void
+}
+
+function AiProviderSettingRow({
+  setting,
+  editing,
+  value,
+  displayValue,
+  showCredentialSources = false,
+  forceServer = false,
+  ariaLabel,
+  refreshing = false,
+  onRefresh,
+  refreshAriaLabel = 'Refresh providers',
+  notConfiguredLabel,
+  notice,
+  saveToDbNode,
+  onStartEdit,
+  onChange,
+  onCancel,
+  onSave,
+  onReset,
+  saving,
+  historyKey,
+  history,
+  historyLoading,
+  onShowHistory,
+}: AiProviderSettingRowProps) {
+  return (
+    <AiSettingRow
+      setting={setting}
+      editing={editing}
+      displayValue={displayValue}
+      saveToDbNode={saveToDbNode}
+      onStartEdit={onStartEdit}
+      onCancel={onCancel}
+      onSave={onSave}
+      onReset={onReset}
+      saving={saving}
+      historyKey={historyKey}
+      history={history}
+      historyLoading={historyLoading}
+      onShowHistory={onShowHistory}
+      configureLabel="Configure provider"
+      notConfiguredLabel={notConfiguredLabel}
+      notice={notice}
+    >
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1 max-w-3xl">
+          <ProviderSelect
+            showCredentialSources={showCredentialSources}
+            forceServer={forceServer}
+            ariaLabel={ariaLabel}
+            value={value}
+            onChange={onChange}
+          />
+        </div>
+        {onRefresh && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={onRefresh}
+                disabled={refreshing}
+                className="h-8 w-8 shrink-0"
+                aria-label={refreshAriaLabel}
+              >
+                <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Refresh providers from sidecar</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
+    </AiSettingRow>
+  )
+}
+
+interface AiModelSettingRowProps {
+  setting: ServerSetting
+  editing: boolean
+  value: string
+  provider: string
+  forceServer?: boolean
+  disableUnsessionable?: boolean
+  notConfiguredLabel: string
+  refreshAriaLabel?: string
+  saveToDbNode?: React.ReactNode
+  providers: Record<string, AiModel[]>
+  providerStatus: Record<string, ProviderStatus>
+  canUseServer: boolean
+  canUseFree: boolean
+  refreshing: boolean
+  onRefresh: () => void
+  onStartEdit: (currentValue: string) => void
+  onChange: (value: string) => void
+  onCancel: () => void
+  onSave: () => void
+  onReset: () => void
+  saving: boolean
+  historyKey: string
+  history: HistoryEntry[]
+  historyLoading: boolean
+  onShowHistory: () => void
+}
+
+function AiModelSettingRow({
+  setting,
+  editing,
+  value,
+  provider,
+  forceServer = false,
+  disableUnsessionable = true,
+  notConfiguredLabel,
+  refreshAriaLabel,
+  saveToDbNode,
+  providers,
+  providerStatus,
+  canUseServer,
+  canUseFree,
+  refreshing,
+  onRefresh,
+  onStartEdit,
+  onChange,
+  onCancel,
+  onSave,
+  onReset,
+  saving,
+  historyKey,
+  history,
+  historyLoading,
+  onShowHistory,
+}: AiModelSettingRowProps) {
+  const trimmedProvider = provider.trim()
+  const options = useMemo(
+    () =>
+      editing && trimmedProvider
+        ? visibleModels(providers, trimmedProvider, forceServer, providerStatus, canUseServer, canUseFree)
+        : [],
+    [editing, providers, trimmedProvider, forceServer, providerStatus, canUseServer, canUseFree],
+  )
+  return (
+    <AiSettingRow
+      setting={setting}
+      editing={editing}
+      saveToDbNode={saveToDbNode}
+      onStartEdit={onStartEdit}
+      onCancel={onCancel}
+      onSave={onSave}
+      onReset={onReset}
+      saving={saving}
+      historyKey={historyKey}
+      history={history}
+      historyLoading={historyLoading}
+      onShowHistory={onShowHistory}
+      configureLabel="Configure model"
+      notConfiguredLabel={notConfiguredLabel}
+    >
+      <div className="flex items-center gap-2">
+        {/* Grows with the row so ~40-char model ids are readable;
+            the refresh button beside it keeps its own size. */}
+        <ModelCombobox
+          value={value}
+          onChange={onChange}
+          options={options}
+          forceServer={forceServer}
+          canUseServer={canUseServer}
+          canUseFree={canUseFree}
+          disableUnsessionable={disableUnsessionable}
+          placeholder="Select model..."
+          className="min-w-0 flex-1 max-w-3xl"
+        />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onRefresh}
+              disabled={refreshing || !trimmedProvider}
+              className="h-8 w-8 shrink-0"
+              aria-label={refreshAriaLabel}
+            >
+              <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Refresh models from sidecar</TooltipContent>
+        </Tooltip>
+      </div>
+      {!trimmedProvider && (
+        <p className="text-xs text-signal-amber">Select a provider first to see available models</p>
+      )}
+    </AiSettingRow>
   )
 }
 
@@ -2559,6 +3290,8 @@ interface EnumSettingRowProps {
   saveToDbNode?: React.ReactNode
   /** Runtime choices for an options_source setting (undefined = fixed options). */
   dynamic?: DynamicOptions
+  disabled?: boolean
+  hint?: string
   saving: boolean
   resetting: boolean
   historyKey: string
@@ -2572,6 +3305,7 @@ interface EnumSettingRowProps {
 interface EnumPickerProps {
   setting: ServerSetting
   options: string[]
+  disabled?: boolean
   saving: boolean
   onSave: (value: string) => void
 }
@@ -2580,6 +3314,8 @@ function EnumSettingRow({
   setting,
   saveToDbNode,
   dynamic,
+  disabled = false,
+  hint,
   saving,
   resetting,
   historyKey,
@@ -2615,12 +3351,21 @@ function EnumSettingRow({
           options={options}
           disabledOptions={dynamic?.disabled ?? {}}
           loading={dynamic?.status === 'loading'}
+          disabled={disabled}
           saving={saving}
           onSave={onSave}
         />
       ) : (
-        <SingleValuePicker setting={setting} options={options} saving={saving} onSave={onSave} />
+        <SingleValuePicker
+          setting={setting}
+          options={options}
+          disabledOptions={dynamic?.disabled}
+          disabled={disabled}
+          saving={saving}
+          onSave={onSave}
+        />
       )}
+      {hint && <p className="text-xs text-text-tertiary">{hint}</p>}
       {setting.source === 'db' && setting.updated_by && (
         <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
       )}
@@ -2638,7 +3383,23 @@ function EnumSettingRow({
   )
 }
 
-function SingleValuePicker({ setting, options, saving, onSave }: EnumPickerProps) {
+function ownDisabledHint(
+  disabledOptions: Record<string, string> | undefined,
+  value: string,
+): string | undefined {
+  return disabledOptions && Object.hasOwn(disabledOptions, value)
+    ? disabledOptions[value]
+    : undefined
+}
+
+function SingleValuePicker({
+  setting,
+  options,
+  disabledOptions,
+  disabled = false,
+  saving,
+  onSave,
+}: EnumPickerProps & { disabledOptions?: Record<string, string> }) {
   // A stored value the server no longer offers must stay visible (and
   // selectable) rather than silently vanish from the control.
   const choices = setting.value && !options.includes(setting.value)
@@ -2649,11 +3410,18 @@ function SingleValuePicker({ setting, options, saving, onSave }: EnumPickerProps
       label={setting.env_var}
       multiple={false}
       values={setting.value ? [setting.value] : []}
-      options={choices.map(value => ({ value }))}
+      options={choices.map(value => {
+        const disabledHint = ownDisabledHint(disabledOptions, value)
+        return {
+          value,
+          disabled: Boolean(disabledHint),
+          hint: disabledHint,
+        }
+      })}
       // Enumerated values the server lets an admin extend (a newly published
       // Datadog region) must be typable here too, not only pickable.
       allowCustom={setting.allow_custom}
-      disabled={saving}
+      disabled={saving || disabled}
       placeholder="Not set"
       onChange={next => onSave(next[0])}
     />
@@ -2665,6 +3433,7 @@ function MultiValuePicker({
   options,
   disabledOptions,
   loading,
+  disabled = false,
   saving,
   onSave,
 }: EnumPickerProps & {
@@ -2677,14 +3446,17 @@ function MultiValuePicker({
     <SearchableMultiSelect
       label={setting.env_var}
       values={parseSettingList(setting.value)}
-      options={options.map(value => ({
-        value,
-        disabled: Boolean(disabledOptions[value]),
-        hint: disabledOptions[value],
-      }))}
+      options={options.map(value => {
+        const disabledHint = ownDisabledHint(disabledOptions, value)
+        return {
+          value,
+          disabled: Boolean(disabledHint),
+          hint: disabledHint,
+        }
+      })}
       loading={loading}
       allowCustom={setting.allow_custom}
-      disabled={saving}
+      disabled={saving || disabled}
       placeholder={loading ? 'Loading choices…' : 'Add…'}
       onChange={next => onSave(next.join(','))}
     />
@@ -2936,6 +3708,7 @@ function SettingRow({
             <div className="flex items-center gap-2">
               <Switch
                 checked={setting.value === 'true'}
+                disabled={disabled || saving}
                 onCheckedChange={() => onBooleanToggle()}
                 aria-label={`Toggle ${setting.env_var}`}
               />

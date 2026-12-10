@@ -29,6 +29,7 @@ from pydantic import HttpUrl
 from rootcoz import get_child_logger
 from rootcoz.ai_client import (
     ANALYSIS_BUILTIN_TOOLS,
+    DEFAULT_THINKING_LEVEL,
     RESOURCE_REPO_BROWSE_HINT,
     SESSION_REFUSAL_MARKER,
     AIResult,
@@ -38,6 +39,7 @@ from rootcoz.ai_client import (
     _sanitize_diagnostic,
     call_ai_once,
     format_ai_diagnostic,
+    normalize_thinking_level,
     replace_ai_result,
 )
 from rootcoz.config import Settings, get_settings, parse_additional_repos
@@ -2927,6 +2929,7 @@ async def _call_ai_with_retry(
     system_prompt: str = "",
     repos: dict[str, Path] | None = None,
     require_usable_analysis: bool = False,
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> AIResult:
     """Call AI with retry on recoverable/empty/unusable response and record usage.
 
@@ -2976,6 +2979,7 @@ async def _call_ai_with_retry(
         "cwd": str(workspace_dir),
         "ai_call_timeout": ai_call_timeout,
         "tools": list(ANALYSIS_BUILTIN_TOOLS),
+        "thinking_level": normalize_thinking_level(ai_thinking_level),
     }
     if repos:
         call_kwargs["extra_allowed_dirs"] = tuple(repos.values())
@@ -3029,6 +3033,7 @@ async def run_single_ai_analysis(
     auth_header: str = "",
     all_groups: dict[str, list[FailedTest]] | None = None,
     system_prompt: str = "",
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> tuple[AnalysisDetail, str]:
     """Run single-AI analysis on a failure group. Returns (parsed_analysis, error_signature).
 
@@ -3171,6 +3176,7 @@ Note: Multiple tests failed with the same error. Provide ONE analysis that appli
             call_type="primary",
             system_prompt=system_prompt,
             require_usable_analysis=True,
+            ai_thinking_level=ai_thinking_level,
         )
 
     if not result.success:
@@ -3217,6 +3223,7 @@ async def analyze_failure_group(
     auth_header: str = "",
     all_groups: dict[str, list[FailedTest]] | None = None,
     system_prompt: str | None = None,
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> list[FailureAnalysis]:
     """Analyze a group of failures with the same error signature.
 
@@ -3283,6 +3290,7 @@ async def analyze_failure_group(
             auth_header=auth_header,
             all_groups=all_groups,
             system_prompt=resolved_system_prompt,
+            ai_thinking_level=ai_thinking_level,
         )
 
     parsed, error_signature = await run_single_ai_analysis(
@@ -3300,6 +3308,7 @@ async def analyze_failure_group(
         auth_header=auth_header,
         all_groups=all_groups,
         system_prompt=resolved_system_prompt,
+        ai_thinking_level=ai_thinking_level,
     )
 
     # Apply the same analysis to all failures in the group.
@@ -3743,6 +3752,7 @@ async def run_orchestrated_analysis(
     max_concurrent_ai_calls: int = 3,
     peer_ai_configs: list[Any] | None = None,
     peer_analysis_max_rounds: int = 3,
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> tuple[list[FailureAnalysis], list[CrossFailurePattern]]:
     """Run Python-orchestrated analysis with agent prompts and cross-failure detection.
 
@@ -3817,6 +3827,7 @@ async def run_orchestrated_analysis(
             job_id=job_id,
             auth_header="",
             call_type="agent_routing",
+            ai_thinking_level=ai_thinking_level,
         )
         if routing_result.success and not _is_empty_ai_text(routing_result):
             agent_routing = parse_agent_routing_response(routing_result.text, groups)
@@ -3887,6 +3898,7 @@ async def run_orchestrated_analysis(
             auth_header=auth_header,
             all_groups=groups if len(groups) > 1 else None,
             system_prompt=system_prompt,
+            ai_thinking_level=ai_thinking_level,
         )
         return results
 
@@ -3962,6 +3974,7 @@ async def run_orchestrated_analysis(
             job_id=job_id,
             auth_header="",
             call_type="cross_failure",
+            ai_thinking_level=ai_thinking_level,
         )
         if cross_result.success and not _is_empty_ai_text(cross_result):
             cross_patterns = _parse_cross_failure_response(cross_result.text)

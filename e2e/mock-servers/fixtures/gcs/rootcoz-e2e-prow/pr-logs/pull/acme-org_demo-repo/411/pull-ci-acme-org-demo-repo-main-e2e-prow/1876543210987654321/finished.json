@@ -1,0 +1,11 @@
+{
+  "timestamp": 1769941446,
+  "passed": false,
+  "result": "FAILURE",
+  "revision": "0000000000000000000000000000000000000002",
+  "metadata": {
+    "job-version": "v1.2.3",
+    "repo": "demo-repo",
+    "repo-commit": "0000000000000000000000000000000000000002"
+  }
+}

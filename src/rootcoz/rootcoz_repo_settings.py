@@ -13,10 +13,11 @@ import json
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     TypeAdapter,
@@ -26,7 +27,12 @@ from pydantic import (
 )
 
 from rootcoz import get_child_logger
-from rootcoz.ai_client import normalize_provider
+from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
+    normalize_provider,
+    normalize_thinking_level,
+    validate_optional_thinking_level,
+)
 from rootcoz.config import (
     Settings,
     parse_additional_repos,
@@ -56,6 +62,7 @@ ROOTCOZ_SETTINGS_KEYS = frozenset(
     {
         "ai_provider",
         "ai_model",
+        "ai_thinking_level",
         "ai_call_timeout",
         "max_concurrent_ai_calls",
         "peer_ai_configs",
@@ -63,6 +70,11 @@ ROOTCOZ_SETTINGS_KEYS = frozenset(
         "additional_repos",
     }
 )
+
+RootcozThinkingLevel = Annotated[
+    Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] | None,
+    BeforeValidator(validate_optional_thinking_level),
+]
 
 # Retired keys. They are no longer part of the schema (see
 # rootcoz-settings.schema.json) but are deliberately tolerated and ignored so
@@ -80,6 +92,7 @@ class RootcozPeerConfig(BaseModel):
 
     ai_provider: NormalizedAiProvider
     ai_model: str = Field(min_length=1)
+    thinking_level: RootcozThinkingLevel = None
 
     @field_validator("ai_model")
     @classmethod
@@ -141,6 +154,7 @@ class RootcozRepoSettings(BaseModel):
 
     ai_provider: NormalizedAiProvider | None = None
     ai_model: str | None = None
+    ai_thinking_level: RootcozThinkingLevel = None
     ai_call_timeout: int | None = Field(default=None, gt=0)
     max_concurrent_ai_calls: int | None = Field(default=None, gt=0)
     peer_ai_configs: list[RootcozPeerConfig] | None = None
@@ -217,6 +231,7 @@ class EffectiveRepoAnalysisSettings:
     ai_model: str
     peer_ai_configs: list[AiConfigEntry] | None
     additional_repos: list[AdditionalRepo]
+    ai_thinking_level: str = DEFAULT_THINKING_LEVEL
 
 
 def rootcoz_settings_json_schema() -> dict[str, Any]:
@@ -339,7 +354,11 @@ def _peer_configs_from_repo(repo: RootcozRepoSettings) -> list[AiConfigEntry] | 
     if not repo.peer_ai_configs:
         return None  # empty list in file = no peers
     return [
-        AiConfigEntry(ai_provider=p.ai_provider, ai_model=p.ai_model)
+        AiConfigEntry(
+            ai_provider=p.ai_provider,
+            ai_model=p.ai_model,
+            thinking_level=p.thinking_level,
+        )
         for p in repo.peer_ai_configs
     ]
 
@@ -386,6 +405,7 @@ def apply_rootcoz_repo_settings(
     *,
     ai_provider: str = "",
     ai_model: str = "",
+    ai_thinking_level: str | None = None,
     peer_ai_configs: list[AiConfigEntry] | None = None,
     additional_repos: list[AdditionalRepo] | None = None,
 ) -> EffectiveRepoAnalysisSettings:
@@ -416,6 +436,17 @@ def apply_rootcoz_repo_settings(
         resolved_model = (ai_model or settings.ai_model or "").strip()
     else:
         resolved_model = ""
+
+    # --- thinking level: request → settings.json → server (DB/env) → "off" ---
+    if body.ai_thinking_level is not None:
+        resolved_thinking = normalize_thinking_level(body.ai_thinking_level)
+    elif repo is not None and repo.ai_thinking_level is not None:
+        resolved_thinking = normalize_thinking_level(repo.ai_thinking_level)
+    elif ai_thinking_level is not None and ai_thinking_level.strip():
+        resolved_thinking = normalize_thinking_level(ai_thinking_level)
+    else:
+        resolved_thinking = normalize_thinking_level(settings.ai_thinking_level)
+    overrides["ai_thinking_level"] = resolved_thinking
 
     # --- timeouts / concurrency / peer rounds ---
     if body.ai_call_timeout is not None:
@@ -479,12 +510,14 @@ def apply_rootcoz_repo_settings(
         ai_model=resolved_model,
         peer_ai_configs=resolved_peers,
         additional_repos=resolved_additional,
+        ai_thinking_level=resolved_thinking,
     )
 
 
 # Fields from settings.json that enrichment (and other callers) must see on the
 # same Settings instance passed into CI source analysis / process_analysis_with_id.
 _REPO_SETTINGS_OVERLAY_FIELDS: tuple[str, ...] = (
+    "ai_thinking_level",
     "ai_call_timeout",
     "max_concurrent_ai_calls",
     "peer_analysis_max_rounds",
@@ -517,8 +550,10 @@ def effective_repo_settings_request_params_patch(
     return {
         "ai_provider": effective.ai_provider,
         "ai_model": effective.ai_model,
+        "ai_thinking_level": effective.ai_thinking_level,
         "peer_ai_configs": [
-            c.model_dump() if hasattr(c, "model_dump") else c for c in peers
+            c.model_dump(exclude_none=True) if hasattr(c, "model_dump") else c
+            for c in peers
         ],
         "additional_repos": [
             ar.model_dump(mode="json") if hasattr(ar, "model_dump") else ar
@@ -604,6 +639,7 @@ async def resolve_repo_analysis_settings(
     *,
     ai_provider: str = "",
     ai_model: str = "",
+    ai_thinking_level: str | None = None,
     peer_ai_configs: list[AiConfigEntry] | None = None,
     additional_repos: list[AdditionalRepo] | None = None,
 ) -> EffectiveRepoAnalysisSettings:
@@ -632,6 +668,7 @@ async def resolve_repo_analysis_settings(
         repo,
         ai_provider=ai_provider,
         ai_model=ai_model,
+        ai_thinking_level=ai_thinking_level,
         peer_ai_configs=peer_ai_configs,
         additional_repos=additional_repos,
     )

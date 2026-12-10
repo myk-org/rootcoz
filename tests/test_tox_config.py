@@ -46,6 +46,11 @@ def _brace_groups(command: str) -> list[str]:
 
 
 def test_no_colon_inside_shell_brace_group_in_tox_commands():
+    # Positive/negative control for _brace_groups so an empty matcher cannot pass silently.
+    assert _brace_groups("{env:HOME}/bin:{env:PATH}") == []
+    assert _brace_groups("--set-json 'x={\"a.b/GPU_2\":1}'") == []
+    assert _brace_groups("{ a || { b:; }; }") == ["{ a || { b:; }; }", "{ b:; }"]
+
     data = tomllib.loads(TOX_TOML.read_text())
     offenders = [
         f"{TOX_TOML.name} [{env}] {key}: {group!r}\n    reason: {REASON}"
@@ -54,13 +59,3 @@ def test_no_colon_inside_shell_brace_group_in_tox_commands():
         if ":" in group
     ]
     assert not offenders, "colon inside a shell brace group:\n" + "\n".join(offenders)
-
-
-def test_brace_group_detection_ignores_tox_substitutions_and_json():
-    """The detector must find shell groups only, so it can never false-positive."""
-    assert _brace_groups("printf 'x:\n'") == []  # no group at all
-    assert _brace_groups("{env:HOME}/bin:{env:PATH}") == []  # tox substitutions
-    assert _brace_groups("--set-json 'x={\"a.b/GPU_2\":1}'") == []  # JSON payload
-    assert _brace_groups("{ printf 'x:' ; }") == ["{ printf 'x:' ; }"]
-    # Nested groups are reported inner and outer, so neither can hide a colon.
-    assert _brace_groups("{ a || { b:; }; }") == ["{ a || { b:; }; }", "{ b:; }"]

@@ -64,6 +64,7 @@ function matchScore(text: string, query: string): number | null {
     if (at < 0) return null
     from = at + 1
   }
+  if (haystack === needle) return -2
   return haystack.startsWith(needle) ? -1 : haystack.indexOf(needle[0])
 }
 
@@ -121,8 +122,17 @@ export function SearchableMultiSelect({
 
   const trimmed = query.trim()
   const ranked = options
-    // The label is what the admin reads, so it is what they type.
-    .map(option => ({ option, score: matchScore(option.label ?? option.value, trimmed) }))
+    // Search both the human-readable label and the exact machine value so
+    // admins can type either "Amazon Bedrock" or "amazon-bedrock".
+    .map(option => {
+      const labelScore = option.label ? matchScore(option.label, trimmed) : null
+      const valueScore = matchScore(option.value, trimmed)
+      const score =
+        labelScore === null ? valueScore
+          : valueScore === null ? labelScore
+            : Math.min(labelScore, valueScore)
+      return { option, score }
+    })
     .filter(entry => entry.score !== null)
     // Stable sort: equal scores keep the order the server sent.
     .sort((a, b) => (a.score as number) - (b.score as number))
@@ -138,8 +148,28 @@ export function SearchableMultiSelect({
 
   // The highlight is a plain index into the current rows; a shorter list (the
   // admin kept typing) clamps it instead of pointing at nothing, and a disabled
-  // row is skipped so Enter can never land on one.
-  const active = restingIndex(rows, highlight)
+  // row is skipped so Enter can never land on one. If the top row is a disabled
+  // exact match for the typed query and the user hasn't arrowed past it, keep
+  // active = -1 so Enter never jumps to a different prefix-matching option or a
+  // different-case sibling when the exact spelling itself is disabled.
+  const topIsDisabledExactCase =
+    Boolean(trimmed) &&
+    highlight === 0 &&
+    Boolean(rows[0]?.disabled) &&
+    (rows[0].value === trimmed || rows[0].label === trimmed)
+  const hasEnabledExactCaseMatch =
+    Boolean(trimmed) &&
+    rows.some(
+      (row) => !row.disabled && (row.value === trimmed || row.label === trimmed),
+    )
+  const disabledExactMatchAtTop =
+    Boolean(trimmed) &&
+    highlight === 0 &&
+    Boolean(rows[0]?.disabled) &&
+    (topIsDisabledExactCase || !hasEnabledExactCaseMatch) &&
+    (rows[0].value.toLowerCase() === trimmed.toLowerCase() ||
+      rows[0].label?.toLowerCase() === trimmed.toLowerCase())
+  const active = disabledExactMatchAtTop ? -1 : restingIndex(rows, highlight)
 
   const setOpenState = (next: boolean) => {
     // Disabled means the value is still being saved: the menu must not open.

@@ -191,82 +191,53 @@ class TestNavigationUrlMalformedPort:
 class TestMaskUrlValueEveryOccurrence:
     """A value with several URLs masks every one, not only the first (#581)."""
 
-    def test_masks_credentials_in_the_second_url(self) -> None:
-        masked = mask_url_value(
-            "see https://a/x and https://u2:p2@h2/r2"  # pragma: allowlist secret
-        )
-        assert masked == "see https://a/x and https://***@h2/r2"
-        assert "p2" not in masked
-
-    def test_masks_the_query_of_the_second_url(self) -> None:
-        masked = mask_url_value(
-            "https://a/x?token=tok1 https://u2:p2@h2/r2?token=tok2"  # pragma: allowlist secret
-        )
-        assert masked == "https://a/x?*** https://***@h2/r2?***"
-        assert "tok1" not in masked
-        assert "tok2" not in masked
-
-    def test_single_url_behaviour_is_unchanged(self) -> None:
-        assert (
-            mask_url_value("https://github.com/org/repo")
-            == "https://github.com/org/repo"
-        )
-        assert (
-            mask_url_value("https://user:pw@h/r?token=tok")  # pragma: allowlist secret
-            == "https://***@h/r?***"
-        )
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (
+                "see https://a/x and https://u2:p2@h2/r2",  # pragma: allowlist secret
+                "see https://a/x and https://***@h2/r2",
+            ),
+            (
+                "https://a/x?token=tok1 https://u2:p2@h2/r2?token=tok2",  # pragma: allowlist secret
+                "https://a/x?*** https://***@h2/r2?***",
+            ),
+            ("https://github.com/org/repo", "https://github.com/org/repo"),
+            (
+                "https://user:pw@h/r?token=tok",  # pragma: allowlist secret
+                "https://***@h/r?***",
+            ),
+        ],
+    )
+    def test_masks_every_url_occurrence(self, value: str, expected: str) -> None:
+        assert mask_url_value(value) == expected
 
 
 class TestMaskStoredUrl:
     """``mask_stored_url`` masks a stored URL value whose scheme may be missing."""
 
-    def test_schemeless_query_is_masked(self) -> None:
-        masked = mask_stored_url("github.com/org/repo?token=tok")
-        assert masked == "github.com/org/repo?***"
-        assert "tok" not in masked
-
-    def test_schemeless_at_token_is_masked(self) -> None:
-        masked = mask_stored_url("github.com/org/repo@ghp_secret")
-        assert masked == "github.com/org/repo@***"
-
     @pytest.mark.parametrize(
         ("value", "expected"),
         [
-            # Schemeless userinfo: the authority, and the same with a port.
+            ("github.com/org/repo?token=tok", "github.com/org/repo?***"),
+            ("github.com/org/repo@ghp_secret", "github.com/org/repo@***"),
             ("user:sec@git.internal/org/repo", "***@git.internal/org/repo"),
             ("user:pw@host:8443/org/repo", "***@host:8443/org/repo"),
             ("user:pw@host/org/repo?token=SECRET", "***@host/org/repo?***"),
+            ("ab\x00cd\n[AUDIT] forged", "abcd[AUDIT] forged"),
+            ("https://github.com/org/repo", "https://github.com/org/repo"),
+            ("github.com/org/repo", "github.com/org/repo"),
+            ("user@example.com", "user@example.com"),
         ],
     )
-    def test_schemeless_userinfo_is_masked(self, value: str, expected: str) -> None:
-        masked = mask_stored_url(value)
-        assert masked == expected
-        assert "sec" not in masked.removeprefix("***@")
-        assert "pw" not in masked
-        assert "SECRET" not in masked
-
-    @pytest.mark.parametrize(
-        "value",
-        [
-            # Not URL-shaped at all: a plain path, and a bare e-mail address.
-            # Neither carries userinfo, so neither is rewritten.
-            "https://github.com/org/repo",
-            "github.com/org/repo",
-            "user@example.com",
-        ],
-    )
-    def test_values_without_credentials_are_unchanged(self, value: str) -> None:
-        assert mask_stored_url(value) == value
+    def test_masks_stored_urls_and_preserves_safe_values(
+        self, value: str, expected: str
+    ) -> None:
+        assert mask_stored_url(value) == expected
 
     def test_schemed_value_masked_like_mask_url_value(self) -> None:
         credential_url = "https://user:pw@h/r?token=tok"  # pragma: allowlist secret
         assert mask_stored_url(credential_url) == mask_url_value(credential_url)
-        assert mask_stored_url("https://github.com/org/repo") == (
-            "https://github.com/org/repo"
-        )
-
-    def test_control_bytes_never_survive(self) -> None:
-        assert mask_stored_url("ab\x00cd\n[AUDIT] forged") == ("abcd[AUDIT] forged")
 
 
 class TestAtTokenNotAtTheEnd:

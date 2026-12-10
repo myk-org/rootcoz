@@ -25,10 +25,12 @@ import httpx
 from pi_sidecar_client import (
     _STREAM_TERMINAL_EVENTS,
     MAX_ERROR_DETAIL_LENGTH,
+    THINKING_LEVELS,
     AIResult,
     AITokenUsage,
     SidecarClient,
     _iter_sse_events,
+    _map_provider_model,
     _redact_api_key,
     _validate_api_key,
     get_sidecar_client,
@@ -85,6 +87,168 @@ ai_user_id: ContextVar[int | None] = ContextVar("ai_user_id", default=None)
 _selected_key_generation: ContextVar[tuple[str, str, str, int] | None] = ContextVar(
     "selected_key_generation", default=None
 )
+
+
+DEFAULT_THINKING_LEVEL: str = "off"
+_MAX_SESSION_THINKING_ENTRIES = 1024
+_session_thinking_levels: OrderedDict[str, str] = OrderedDict()
+_session_backup_locked: OrderedDict[str, bool] = OrderedDict()
+_session_thinking_lock = threading.Lock()
+
+
+def _remember_session_thinking_level(
+    session_id: str, level: str, *, backup_locked: bool = False
+) -> None:
+    """Record the effective thinking level (and backup-lock flag) for *session_id*."""
+    if not session_id:
+        return
+    with _session_thinking_lock:
+        _session_thinking_levels[session_id] = level
+        _session_thinking_levels.move_to_end(session_id)
+        _session_backup_locked[session_id] = backup_locked
+        _session_backup_locked.move_to_end(session_id)
+        while len(_session_thinking_levels) > _MAX_SESSION_THINKING_ENTRIES:
+            _session_thinking_levels.popitem(last=False)
+        while len(_session_backup_locked) > _MAX_SESSION_THINKING_ENTRIES:
+            _session_backup_locked.popitem(last=False)
+
+
+def get_session_thinking_level(session_id: str | None) -> str | None:
+    """Return the effective thinking level reported by pi-sidecar for *session_id*."""
+    if not session_id:
+        return None
+    with _session_thinking_lock:
+        return _session_thinking_levels.get(session_id)
+
+
+def _is_session_backup_locked(session_id: str | None) -> bool:
+    """Return True only when *session_id* was created with backup_models disabled."""
+    if not session_id:
+        return False
+    with _session_thinking_lock:
+        return bool(_session_backup_locked.get(session_id, False))
+
+
+def _catalog_model_reasoning(provider: str, model: str) -> bool | None:
+    """Return the cached sidecar catalog's ``reasoning`` flag for *(provider, model)*."""
+    if not _model_catalog_cache or not provider or not model:
+        return None
+    norm_provider = normalize_provider(provider)
+    for entry in _model_catalog_cache:
+        entry_provider = entry.get("provider")
+        if (
+            isinstance(entry_provider, str)
+            and normalize_provider(entry_provider) == norm_provider
+            and entry.get("id") == model
+            and isinstance(entry.get("reasoning"), bool)
+        ):
+            return entry["reasoning"]
+    return None
+
+
+def validate_optional_thinking_level(value: object) -> str | None:
+    """Validate an optional thinking level (None/blank -> None, invalid -> ValueError)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        # Pydantic v2 only turns ValueError (never TypeError) in BeforeValidator
+        # into ValidationError / HTTP 422.
+        raise ValueError(  # noqa: TRY004
+            f"Invalid thinking_level: must be one of {', '.join(THINKING_LEVELS)}"
+        )
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in THINKING_LEVELS:
+        raise ValueError(
+            f"Invalid thinking_level {value!r}: must be one of {', '.join(THINKING_LEVELS)}"
+        )
+    return cleaned
+
+
+def normalize_thinking_level(value: object) -> str:
+    """Validate and normalize a thinking level; empty/None defaults to ``"off"``."""
+    return validate_optional_thinking_level(value) or DEFAULT_THINKING_LEVEL
+
+
+def clamp_thinking_level(requested: str, ceiling: str) -> str:
+    """Clamp *requested* so it never exceeds *ceiling* in ``THINKING_LEVELS`` order."""
+    req = normalize_thinking_level(requested)
+    cap = normalize_thinking_level(ceiling)
+    if THINKING_LEVELS.index(req) > THINKING_LEVELS.index(cap):
+        return cap
+    return req
+
+
+async def free_model_thinking_ceiling(
+    username: str,
+    credential_source: str,
+    *,
+    raise_on_error: bool = False,
+) -> str | None:
+    """Return ``free_models_max_thinking_level`` when the caller lacks a full server grant.
+
+    Returns ``None`` for user-keyed calls and for callers holding full
+    ``can_use_server_providers`` (including bootstrap/role admins). Fails closed
+    when *username* is empty or the grant lookup fails so server-key calls can
+    never silently bypass the free-model ceiling. Pass ``raise_on_error=True``
+    when the caller must not mistake a transient DB glitch for an ineligible
+    session (e.g. ``available_chat_session`` before revoking a live session).
+    """
+    if credential_source != "server":
+        return None
+    from rootcoz.config import get_settings
+    from rootcoz.storage import can_user_use_server_providers
+
+    has_full_server_grant = False
+    if username:
+        try:
+            has_full_server_grant = await can_user_use_server_providers(username)
+        except sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError:
+            if raise_on_error:
+                raise
+            has_full_server_grant = False
+    if has_full_server_grant:
+        return None
+    return normalize_thinking_level(
+        getattr(
+            get_settings(),
+            "free_models_max_thinking_level",
+            DEFAULT_THINKING_LEVEL,
+        )
+    )
+
+
+async def effective_thinking_level_for_call(
+    username: str,
+    provider: str,
+    model: str,
+    credential_source: str,
+    requested_level: str | None,
+) -> str:
+    """Resolve effective thinking level and enforce the free-models cap.
+
+    Users relying on the ``free_ai_models`` grant (server credentials without
+    full ``can_use_server_providers`` access) are capped by the admin-configured
+    ``free_models_max_thinking_level`` setting (default ``"off"``) so free pairs
+    cannot burn unbounded server reasoning tokens.
+    """
+    requested = normalize_thinking_level(requested_level)
+    if requested == DEFAULT_THINKING_LEVEL:
+        return requested
+    ceiling = await free_model_thinking_ceiling(username, credential_source)
+    if ceiling is None:
+        return requested
+    clamped = clamp_thinking_level(requested, ceiling)
+    if clamped != requested:
+        logger.info(
+            "Clamping thinking_level %s -> %s for free-model access on %s/%s",
+            requested,
+            clamped,
+            provider,
+            model,
+        )
+    return clamped
 
 
 def _provider_registry_entries(payload: object) -> list[Mapping[str, Any]] | None:
@@ -887,14 +1051,15 @@ def build_friendly_catalog(
         provider, model = entry.get("provider"), entry.get("id")
         if not isinstance(provider, str) or not isinstance(model, str) or not model:
             continue
-        result.setdefault(provider, []).append(
-            {
-                "id": model,
-                "name": entry.get("name") or model,
-                "provider": provider,
-                "source": "api",
-            }
-        )
+        item: dict[str, Any] = {
+            "id": model,
+            "name": entry.get("name") or model,
+            "provider": provider,
+            "source": "api",
+        }
+        if isinstance(entry.get("reasoning"), bool):
+            item["reasoning"] = entry["reasoning"]
+        result.setdefault(provider, []).append(item)
     return result
 
 
@@ -1119,6 +1284,7 @@ async def verify_ai_key(provider: str, model: str, key: str) -> str:
                 "system_prompt": "Reply briefly.",
                 "cwd": tempfile.gettempdir(),
                 "tools": [],
+                "thinking_level": DEFAULT_THINKING_LEVEL,
             },
             timeout=30,
         )
@@ -1200,6 +1366,11 @@ async def models_for_api_key(provider: str, api_key: str) -> dict[str, Any]:
                     for field in ("inputTokenLimit", "outputTokenLimit")
                     if isinstance(m.get("capabilities"), dict)
                 },
+                **(
+                    {"reasoning": m["reasoning"]}
+                    if isinstance(m.get("reasoning"), bool)
+                    else {}
+                ),
             }
             for m in models
         ],
@@ -1277,6 +1448,19 @@ def _cached_catalog_provider_ids() -> list[str]:
             if isinstance(provider := entry.get("provider"), str) and provider
         }
     )
+
+
+def resolve_cached_provider_spelling(provider: str) -> str:
+    """Return the cached catalog's canonical spelling for *provider*, if unambiguous.
+
+    Reads only the in-memory ``_model_catalog_cache`` snapshot and never triggers
+    network discovery. Falls back to the stripped input when the cache is cold
+    or has zero/ambiguous case-insensitive matches.
+    """
+    cleaned = (provider or "").strip()
+    if not cleaned:
+        return ""
+    return _catalog_provider_spelling(_cached_catalog_provider_ids(), cleaned)
 
 
 # Pi's own models.json tolerance, mirrored: one optional leading UTF-8 BOM,
@@ -1764,12 +1948,17 @@ async def _create_with_refusal_mapping(
     raise refusal
 
 
+_CHAT_THINKING_CAP_EXCEEDED_ERROR = (
+    "Chat session thinking level exceeds current limit; Start a new chat"
+)
+
 # Status-free failures rootcoz writes itself. Each sentence *is* the recovery
 # step, so the chat mapper forwards it verbatim; anything else without a status
 # is a provider/library text and is replaced instead of echoed.
 _ROOTCOZ_ACTIONABLE_ERRORS = (
     "AI session unavailable",
     "Chat credential unavailable; Start a new chat",
+    _CHAT_THINKING_CAP_EXCEEDED_ERROR,
     "Server provider access requires an administrator grant",
 )
 # The two variable sentences, matched whole with every slot bounded: a sidecar
@@ -1797,12 +1986,72 @@ def _is_rootcoz_actionable_error(text: str) -> bool:
     )
 
 
+_PROVIDER_AUTH_ERROR_MARKERS: tuple[str, ...] = (
+    "authentication required",
+    "not authenticated",
+    "not logged in",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "api key rejected",
+    "api key not valid",
+    "api key was reported as leaked",
+    "api key has expired",
+    "api key expired",
+    "api key revoked",
+    "api key disabled",
+    "api key is disabled",
+    "invalid subscription key",
+    "invalid x-api-key",
+    "api_key_invalid",
+    "authentication_error",
+)
+# Explicit HTTP 401 status shapes only — avoids matching incidental numbers like
+# context-overflow token counts ("Requested 401.", "401 tokens"), latencies
+# ("401 ms"), URL path segments ("/sessions/401/prompt"), or IDs ("req-401"),
+# while accepting structured JSON fields like {"statusCode":401} and {"code":"401"}.
+_HTTP_401_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:[a-z]+\s+)?error\s*:\s*)?401(?=$|[\s:,{(])(?!\s*(?:ms|s|sec|seconds?|tokens?|bytes?|chars?|lines?|items?)\b)"
+    r"|(?:http(?:/\d(?:\.\d)?)?\s+|[\"']?(?:status(?:[\s_]?code)?|error[\s_]?code|code)[\"']?\s*[:=]\s*[\"']?|(?:status(?:[\s_]?code)?|error[\s_]?code)\s+|client error\s+')401(?:\b|[\"'])"
+    r"|\b401\s+(?:unauthorized|authentication|invalid|incorrect|forbidden|access denied)\b"
+    r")"
+)
+_UNAUTHORIZED_ERROR_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:[a-z]+\s+)?error\s*:\s*)?unauthorized(?=$|[\s:.,!])"
+    r"|(?:401|http|status|code|error)[\"':=\s]+unauthorized\b"
+    r"|\bunauthorized\s+(?:access|request|client|key|token|credentials?)\b"
+    r")"
+)
+
+
+def _is_provider_auth_clause(clause: str) -> bool:
+    """Evaluate a single diagnostic clause for provider auth failure."""
+    cleaned = clause.strip()
+    if not cleaned:
+        return False
+    return (
+        any(marker in cleaned for marker in _PROVIDER_AUTH_ERROR_MARKERS)
+        or bool(_HTTP_401_RE.search(cleaned))
+        or bool(_UNAUTHORIZED_ERROR_RE.search(cleaned))
+    )
+
+
+def _is_provider_auth_error(lower_detail: str) -> bool:
+    """Match upstream provider 401 / invalid API key authentication failures."""
+    return any(
+        _is_provider_auth_clause(clause) for clause in re.split(r"[;\n]+", lower_detail)
+    )
+
+
 def format_chat_ai_user_error(
     response_text: str,
     *,
     is_admin: bool = False,
     ai_provider: str = "",
     ai_model: str = "",
+    credential_source: str | None = None,
 ) -> str:
     """Map raw sidecar/AI errors to user-friendly chat messages.
 
@@ -1823,21 +2072,6 @@ def format_chat_ai_user_error(
         return text
     lower = text.lower()
 
-    friendly = normalize_provider(ai_provider)
-    generic_auth_markers = (
-        "authentication required",
-        "not authenticated",
-        "not logged in",
-    )
-    if any(s in lower for s in generic_auth_markers):
-        label = friendly or "AI"
-        if not is_admin:
-            return f"{label} authentication failed. Contact an administrator."
-        return (
-            f"{label} authentication failed. Check provider credentials in "
-            "Server Settings → AI."
-        )
-
     # True lost-session cases from sidecar ("Session <id> not found"), not URL paths
     if _is_lost_session_error(lower):
         return "AI session expired. Please try sending your message again."
@@ -1852,7 +2086,38 @@ def format_chat_ai_user_error(
     # chat, ask for a grant — so it must not be replaced by "please try again".
     if _is_rootcoz_actionable_error(text):
         return text
+
+    if _is_provider_auth_error(lower):
+        label = resolve_cached_provider_spelling(ai_provider) or "AI"
+        if credential_source == "user":
+            return (
+                f"{label} authentication failed. Check your API key in "
+                "Profile Settings."
+            )
+        if not is_admin:
+            return f"{label} authentication failed. Contact an administrator."
+        return (
+            f"{label} authentication failed. Check provider credentials in "
+            "Server Settings → Analysis."
+        )
     return "AI call failed. Please try again."
+
+
+def _collapse_failed_turn_signal(result: AIResult) -> AIResult:
+    """Collapse a failed turn to fixed retry/auth signals without echoing raw text."""
+    # Prefer the explicit diagnostic error when supplied: partial assistant text
+    # emitted before a transient failure can quote example errors (such as
+    # `{"statusCode":401}`) that are not the failure cause.
+    diagnostic = (result.error or "").strip() or (result.text or "").strip()
+    lower = diagnostic.lower()
+    text = (
+        "session not found"
+        if _is_lost_session_error(lower)
+        else "authentication required"
+        if _is_provider_auth_error(lower)
+        else "AI call failed"
+    )
+    return replace_ai_result(result, text=text, error=text if result.error else None)
 
 
 def _is_lost_session_error(lower_detail: str) -> bool:
@@ -1964,6 +2229,9 @@ _AI_RESULT_DYNAMIC_ATTRIBUTES = (
     "transcript_session_id",
     "credential_source",
     "stop_reason",
+    "thinking_level",
+    "_created_thinking_level",
+    "_created_backup_locked",
 )
 
 
@@ -2069,24 +2337,7 @@ async def _call_with_safe_error(
                 return result
             # Encoded keys (URL, JSON, base64) and rotated keys cannot be safely
             # removed by literal replacement. Keep only fixed retry/auth signals.
-            detail = f"{result.text} {result.error or ''}".lower()
-            text = (
-                "session not found"
-                if _is_lost_session_error(detail)
-                else "authentication required"
-                if any(
-                    marker in detail
-                    for marker in (
-                        "authentication required",
-                        "not authenticated",
-                        "not logged in",
-                    )
-                )
-                else "AI call failed"
-            )
-            return replace_ai_result(
-                result, text=text, error=text if result.error else None
-            )
+            return _collapse_failed_turn_signal(result)
         # Server: keep the cause, bounded, redacted and printable.
         text = _sanitize_diagnostic(result.text, all_keys) or "AI call failed"
         error = _sanitize_diagnostic(result.error, all_keys) if result.error else None
@@ -2130,12 +2381,19 @@ async def _create_sidecar_session_raw(
     custom_tools: Any = None,
     tools: Any = None,
     extra_allowed_dirs: Sequence[Path] | None = None,
+    thinking_level: str | None = None,
+    max_thinking_level: str | None = None,
+    disable_backup_models: bool = False,
 ) -> str:
     """Create one sidecar session; a keyed one never goes through the library.
 
     ``pi_sidecar_client.SidecarClient.create_session`` logs raw (and base64-keyed)
     error bodies on an HTTP failure, so every keyed session — user or server —
     POSTs ``/sessions`` itself and maps refusals in ``_create_with_refusal_mapping``.
+    Real ``SidecarClient`` instances also POST ``/sessions`` directly for unkeyed
+    sessions so the sidecar's effective clamped ``thinking_level`` is captured
+    and checked against ``max_thinking_level`` (preventing always-on reasoning
+    models from exceeding ``free_models_max_thinking_level``).
     """
     from rootcoz.engine.workspace_guard import (
         install_workspace_path_guard,
@@ -2150,12 +2408,22 @@ async def _create_sidecar_session_raw(
         install_workspace_path_guard(
             Path(cwd), extra_allowed_dirs=extra_allowed_dirs or ()
         )
+    effective_thinking_level = normalize_thinking_level(thinking_level)
+    backup_locked = bool(
+        disable_backup_models or max_thinking_level is not None or api_key is None
+    )
     session_body: dict[str, Any] = {
         "provider": provider,
         "model": model,
         "system_prompt": system_prompt,
         "cwd": cwd or tempfile.gettempdir(),
+        "thinking_level": effective_thinking_level,
     }
+    if disable_backup_models or max_thinking_level is not None:
+        # Disable sidecar backup-model failover on server/free-capped sessions so
+        # a failed primary turn cannot switch to an unchecked backup model whose
+        # minimum thinking level exceeds free_models_max_thinking_level.
+        session_body["backup_models"] = []
     for field, value in (
         ("agent_dir", agent_dir),
         ("custom_tools", custom_tools),
@@ -2163,20 +2431,68 @@ async def _create_sidecar_session_raw(
     ):
         if value is not None:
             session_body[field] = value
+
+    async def _finalize_created(sid: str, reported_level: object) -> str:
+        if isinstance(reported_level, str) and reported_level in THINKING_LEVELS:
+            applied = reported_level
+        elif _catalog_model_reasoning(provider, model) is False:
+            applied = DEFAULT_THINKING_LEVEL
+        else:
+            applied = effective_thinking_level
+        if max_thinking_level is not None:
+            cap = normalize_thinking_level(max_thinking_level)
+            if THINKING_LEVELS.index(applied) > THINKING_LEVELS.index(cap):
+                try:
+                    await delete_ai_session(client, sid)
+                except httpx.HTTPError, OSError, RuntimeError, ValueError:
+                    logger.warning("Unable to clean up over-cap AI session %s", sid)
+                raise SessionCreationRefused(
+                    f"{SESSION_REFUSAL_MARKER} model {provider}/{model} requires "
+                    f"minimum thinking_level '{applied}', which exceeds "
+                    f"free_models_max_thinking_level '{cap}'"
+                )
+        _remember_session_thinking_level(sid, applied, backup_locked=backup_locked)
+        return sid
+
     if api_key is None:
-        return await _create_with_refusal_mapping(
+        if type(client) is SidecarClient:
+            sidecar_provider, sidecar_model = _map_provider_model(provider, model, None)
+            http_body = {
+                **session_body,
+                "provider": sidecar_provider,
+                "model": sidecar_model,
+            }
+            reported_unkeyed: list[object] = []
+
+            async def create_unkeyed() -> str:
+                response = await client._client.post("/sessions", json=http_body)
+                response.raise_for_status()
+                payload = response.json()
+                reported_unkeyed.append(payload.get("thinking_level"))
+                return str(payload["session_id"])
+
+            sid = await _create_with_refusal_mapping(create_unkeyed, provider, model)
+            return await _finalize_created(
+                sid, reported_unkeyed[0] if reported_unkeyed else None
+            )
+        sid = await _create_with_refusal_mapping(
             lambda: client.create_session(**session_body), provider, model
         )
+        return await _finalize_created(sid, None)
     if error := _validate_api_key(api_key):
         raise ValueError(error)
     session_body["api_key"] = api_key
+    reported_keyed: list[object] = []
 
     async def create() -> str:
         response = await client._client.post("/sessions", json=session_body)
         response.raise_for_status()
-        return response.json()["session_id"]
+        payload = response.json()
+        reported_keyed.append(payload.get("thinking_level"))
+        return str(payload["session_id"])
 
-    return await _create_with_refusal_mapping(create, provider, model)
+    sid = await _create_with_refusal_mapping(create, provider, model)
+    return await _finalize_created(sid, reported_keyed[0] if reported_keyed else None)
 
 
 async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
@@ -2205,11 +2521,19 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
         "custom_tools": kwargs.get("custom_tools"),
         "tools": kwargs.get("tools"),
         "extra_allowed_dirs": kwargs.get("extra_allowed_dirs"),
+        "thinking_level": normalize_thinking_level(kwargs.get("thinking_level")),
+        "max_thinking_level": kwargs.get("max_thinking_level"),
     }
     from rootcoz.storage import (
         create_ai_session_with_source,
         get_server_credential_generation,
     )
+
+    def _session_meta(sid: str) -> tuple[str, bool]:
+        return (
+            get_session_thinking_level(sid) or "",
+            _is_session_backup_locked(sid),
+        )
 
     if server_key is not None:
         # Snapshot the generation BEFORE the sidecar creates the session: a
@@ -2222,25 +2546,32 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
             )
         return await create_ai_session_with_source(
             lambda: _create_sidecar_session_raw(
-                client, api_key=server_key, **create_kwargs
+                client,
+                api_key=server_key,
+                disable_backup_models=True,
+                **create_kwargs,
             ),
             ai_username.get(),
             create_kwargs["provider"],
             "server",
             client.delete_session,
             server_generation,
+            get_thinking_meta=_session_meta,
         )
     if key is None:
         server_generation = await get_server_credential_generation(
             create_kwargs["provider"]
         )
         return await create_ai_session_with_source(
-            lambda: _create_sidecar_session_raw(client, **create_kwargs),
+            lambda: _create_sidecar_session_raw(
+                client, disable_backup_models=True, **create_kwargs
+            ),
             ai_username.get(),
             create_kwargs["provider"],
             "server",
             client.delete_session,
             server_generation,
+            get_thinking_meta=_session_meta,
         )
     if error := _validate_api_key(key):
         raise ValueError(error)
@@ -2268,6 +2599,7 @@ async def create_session_safely(client: SidecarClient, **kwargs: Any) -> str:
         "user",
         client.delete_session,
         generation,
+        get_thinking_meta=_session_meta,
     )
 
 
@@ -2276,10 +2608,23 @@ async def _remember_session_source(
     provider: str,
     account_id: int | None,
     expected_generation: int | None = None,
+    *,
+    thinking_level: str | None = None,
+    backup_models_locked: bool | None = None,
 ) -> None:
     """Persist server ownership or discard a session with no valid owner."""
     from rootcoz.storage import AiSessionCollisionError, save_ai_session_source
 
+    persisted_thinking = (
+        thinking_level
+        if thinking_level is not None
+        else (get_session_thinking_level(session_id) or "")
+    )
+    persisted_locked = (
+        backup_models_locked
+        if backup_models_locked is not None
+        else _is_session_backup_locked(session_id)
+    )
     try:
         await save_ai_session_source(
             session_id,
@@ -2289,6 +2634,8 @@ async def _remember_session_source(
             account_id,
             bootstrap_admin=account_id is None,
             expected_generation=expected_generation,
+            thinking_level=persisted_thinking,
+            backup_models_locked=persisted_locked,
         )
     except AiSessionCollisionError:
         # The sidecar returned an ID already owned by another session.
@@ -2320,6 +2667,7 @@ async def _prompt_safely(
     on_delta: Callable[[str], None] | None = None,
     redact_key: str | None = None,
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> AIResult:
     """Mirror the sidecar prompt result without logging untrusted response fields.
 
@@ -2338,7 +2686,18 @@ async def _prompt_safely(
     """
     if on_delta is not None:
         return await _stream_prompt_safely(
-            client, session_id, message, timeout, on_delta, redact_key, accept_turn
+            client,
+            session_id,
+            message,
+            timeout,
+            on_delta,
+            redact_key,
+            accept_turn,
+            should_abort=should_abort,
+        )
+    if should_abort is not None and should_abort():
+        return AIResult(
+            success=False, text="Aborted by user.", error="Aborted by user."
         )
     response = await client._client.post(
         f"/sessions/{session_id}/prompt",
@@ -2359,6 +2718,8 @@ async def _prompt_safely(
         return AIResult(success=False, text=error, error=error, status_code=status_code)
     data = response.json()
     usage_data = data.get("usage", {})
+    turn_provider = data.get("provider")
+    turn_model = data.get("model")
     usage = AITokenUsage(
         input_tokens=usage_data.get("input_tokens", 0),
         output_tokens=usage_data.get("output_tokens", 0),
@@ -2369,6 +2730,8 @@ async def _prompt_safely(
         # flag here would store a lower bound as a complete cost.
         cost_partial=bool(usage_data.get("cost_partial", False)),
         duration_ms=usage_data.get("duration_ms"),
+        provider=str(turn_provider or usage_data.get("provider") or ""),
+        model=str(turn_model or usage_data.get("model") or ""),
     )
     raw_text = data.get("text")
     text = raw_text if isinstance(raw_text, str) else ""
@@ -2405,6 +2768,9 @@ async def _prompt_safely(
         )
     if stop_reason is not None:
         result.stop_reason = stop_reason
+    raw_turn_thinking = data.get("thinking_level")
+    if isinstance(raw_turn_thinking, str) and raw_turn_thinking in THINKING_LEVELS:
+        result.thinking_level = raw_turn_thinking
     return result
 
 
@@ -2441,6 +2807,7 @@ async def _stream_prompt_safely(
     on_delta: Callable[[str], None],
     redact_key: str | None,
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> AIResult:
     """Answer one turn, forwarding `text_delta` frames to ``on_delta``.
 
@@ -2455,7 +2822,16 @@ async def _stream_prompt_safely(
     if redact_key and len(redact_key) < _MIN_SAFE_REDACT_KEY:
         # Every fragment would be "[REDACTED]": do not stream this turn at all.
         return await _prompt_safely(
-            client, session_id, message, timeout, accept_turn=accept_turn
+            client,
+            session_id,
+            message,
+            timeout,
+            accept_turn=accept_turn,
+            should_abort=should_abort,
+        )
+    if should_abort is not None and should_abort():
+        return AIResult(
+            success=False, text="Aborted by user.", error="Aborted by user."
         )
     async with AsyncExitStack() as stack:
         try:
@@ -2475,11 +2851,25 @@ async def _stream_prompt_safely(
                 type(exc).__name__,
             )
             return await _prompt_safely(
-                client, session_id, message, timeout, accept_turn=accept_turn
+                client,
+                session_id,
+                message,
+                timeout,
+                accept_turn=accept_turn,
+                should_abort=should_abort,
+            )
+        if should_abort is not None and should_abort():
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
             )
         prompt_task = asyncio.ensure_future(
             _prompt_safely(
-                client, session_id, message, timeout, accept_turn=accept_turn
+                client,
+                session_id,
+                message,
+                timeout,
+                accept_turn=accept_turn,
+                should_abort=should_abort,
             )
         )
         frames = _iter_sse_events(response).__aiter__()
@@ -2610,6 +3000,7 @@ async def _run_session_prompt(
     stream_redact_key: str | None = None,
     accept_turn: Callable[[str], bool] | None = None,
     ai_call_timeout: float | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> AIResult:
     """One prompt turn on a session, created here when the caller has none.
 
@@ -2620,11 +3011,24 @@ async def _run_session_prompt(
     client = get_sidecar_client()
     created = False
     try:
+        if should_abort is not None and should_abort():
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
+            )
         if not session_id:
             session_id = await create(client)
             created = True
         if not session_id:
             raise ValueError("Missing AI session ID")
+        if should_abort is not None and should_abort():
+            if created:
+                try:
+                    await delete_ai_session(client, session_id)
+                except httpx.HTTPError, OSError, RuntimeError, ValueError:
+                    logger.warning("Unable to clean up aborted AI session")
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
+            )
         result = await _prompt_safely(
             client,
             session_id,
@@ -2633,6 +3037,7 @@ async def _run_session_prompt(
             on_delta=on_delta,
             redact_key=stream_redact_key,
             accept_turn=accept_turn,
+            should_abort=should_abort,
         )
         result.session_id = session_id
         # Correlation handle for recorded transcripts (#328): the JSONL
@@ -2698,6 +3103,7 @@ async def _call_user_session(
     on_delta: Callable[[str], None] | None = None,
     stream_redact_key: str | None = None,
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
     **kwargs: Any,
 ) -> AIResult:
     """Avoid the sidecar convenience wrapper, which logs raw resumed-session errors.
@@ -2719,6 +3125,8 @@ async def _call_user_session(
             tools=kwargs.get("tools"),
             extra_allowed_dirs=kwargs.get("extra_allowed_dirs"),
             api_key=api_key,
+            thinking_level=normalize_thinking_level(kwargs.get("thinking_level")),
+            max_thinking_level=kwargs.get("max_thinking_level"),
         )
 
     return await _run_session_prompt(
@@ -2732,6 +3140,7 @@ async def _call_user_session(
         stream_redact_key=stream_redact_key,
         accept_turn=accept_turn,
         ai_call_timeout=kwargs.get("ai_call_timeout"),
+        should_abort=should_abort,
     )
 
 
@@ -2741,6 +3150,7 @@ async def _call_ai(
     ai_provider: str = "",
     ai_model: str = "",
     accept_turn: Callable[[str], bool] | None = None,
+    should_abort: Callable[[], bool] | None = None,
     **kwargs: Any,
 ) -> AIResult:
     """Server-credential turn: the same prompt path, never the library wrapper.
@@ -2751,9 +3161,10 @@ async def _call_ai(
     persistence stays with ``call_ai``'s ``_remember_session_source``.
     """
     once = bool(kwargs.pop("once", False))
+    created_meta: list[tuple[str, bool]] = []
 
     async def create(client: SidecarClient) -> str:
-        return await _create_sidecar_session_raw(
+        sid = await _create_sidecar_session_raw(
             client,
             provider=ai_provider,
             model=ai_model,
@@ -2764,9 +3175,22 @@ async def _call_ai(
             custom_tools=kwargs.get("custom_tools"),
             tools=kwargs.get("tools"),
             extra_allowed_dirs=kwargs.get("extra_allowed_dirs"),
+            thinking_level=normalize_thinking_level(kwargs.get("thinking_level")),
+            max_thinking_level=kwargs.get("max_thinking_level"),
+            disable_backup_models=True,
         )
+        # Snapshot creation-time cap metadata immediately before the prompt runs
+        # so cache eviction during a slow prompt cannot drop backup-lock proof.
+        created_meta.append(
+            (
+                get_session_thinking_level(sid)
+                or normalize_thinking_level(kwargs.get("thinking_level")),
+                True,
+            )
+        )
+        return sid
 
-    return await _run_session_prompt(
+    result = await _run_session_prompt(
         prompt,
         ai_provider=ai_provider,
         ai_model=ai_model,
@@ -2777,7 +3201,11 @@ async def _call_ai(
         stream_redact_key=kwargs.get("stream_redact_key"),
         accept_turn=accept_turn,
         ai_call_timeout=kwargs.get("ai_call_timeout"),
+        should_abort=should_abort,
     )
+    if created_meta:
+        result._created_thinking_level, result._created_backup_locked = created_meta[-1]
+    return result
 
 
 async def _fail_closed_on_rotation(
@@ -2800,24 +3228,7 @@ async def _fail_closed_on_rotation(
             else None,
         )
     else:
-        detail = f"{result.text or ''} {result.error or ''}".lower()
-        text = (
-            "session not found"
-            if _is_lost_session_error(detail)
-            else "authentication required"
-            if any(
-                marker in detail
-                for marker in (
-                    "authentication required",
-                    "not authenticated",
-                    "not logged in",
-                )
-            )
-            else "AI call failed"
-        )
-        collapsed = replace_ai_result(
-            result, text=text, error=text if result.error else None
-        )
+        collapsed = _collapse_failed_turn_signal(result)
     session_id = getattr(result, "session_id", None)
     if session_id:
         try:
@@ -2829,17 +3240,149 @@ async def _fail_closed_on_rotation(
     return collapsed
 
 
+async def _resolve_session_cap_meta(
+    session_id: str | None,
+    *,
+    raise_on_error: bool = False,
+) -> tuple[str | None, bool]:
+    """Resolve ``(thinking_level, backup_models_locked)`` from memory or DB.
+
+    Persisting both flags on ``ai_session_sources`` lets within-cap free chats
+    and peer sessions keep working across cache evictions and restarts while
+    still failing closed on pre-upgrade or unknown sessions.
+    """
+    if not session_id:
+        return None, False
+    with _session_thinking_lock:
+        if session_id in _session_thinking_levels:
+            return (
+                _session_thinking_levels[session_id],
+                bool(_session_backup_locked.get(session_id, False)),
+            )
+    db_level: str | None = None
+    db_locked = False
+    try:
+        from rootcoz.storage import (
+            get_ai_session_thinking_meta,
+            get_chat_session_thinking_level,
+        )
+
+        db_level, db_locked = await get_ai_session_thinking_meta(session_id)
+        if not db_level:
+            db_level = await get_chat_session_thinking_level(session_id)
+    except Exception:
+        if raise_on_error:
+            raise
+        logger.debug(
+            "Unable to read persisted thinking metadata for session %s",
+            session_id,
+            exc_info=True,
+        )
+        return None, False
+    if db_level and db_level in THINKING_LEVELS:
+        _remember_session_thinking_level(session_id, db_level, backup_locked=db_locked)
+        return db_level, db_locked
+    return None, db_locked
+
+
+async def is_session_allowed_under_free_cap(
+    session_id: str | None,
+    ceiling: str,
+    *,
+    raise_on_error: bool = False,
+) -> bool:
+    """Single source of truth for whether *session_id* may resume under *ceiling*.
+
+    Shared by ``call_ai`` and ``ChatRuntime.available_chat_session`` so Start
+    and Send never disagree on legacy, over-cap, or backup-unlocked sessions.
+    """
+    active_session_thinking, backup_locked = await _resolve_session_cap_meta(
+        session_id, raise_on_error=raise_on_error
+    )
+    if active_session_thinking is None or not backup_locked:
+        return False
+    cap = normalize_thinking_level(ceiling)
+    return THINKING_LEVELS.index(active_session_thinking) <= THINKING_LEVELS.index(cap)
+
+
+async def _resolve_persisted_session_thinking(session_id: str | None) -> str | None:
+    """Resolve a session's applied thinking level from memory or DB."""
+    level, _ = await _resolve_session_cap_meta(session_id)
+    return level
+
+
+async def _resolve_result_thinking_level(
+    result: AIResult,
+    *,
+    provider: str,
+    model: str,
+    fallback_thinking: str,
+    session_id: str | None = None,
+) -> str:
+    """Derive the effective thinking_level to attach to an AIResult.
+
+    Shared by ``call_ai`` and ``call_ai_once`` so backup failover, resumed
+    sessions (even after restart), and non-reasoning models stay consistent.
+    """
+    turn_thinking = getattr(result, "thinking_level", None)
+    if isinstance(turn_thinking, str) and turn_thinking in THINKING_LEVELS:
+        return turn_thinking
+
+    usage = getattr(result, "usage", None)
+    usage_provider = getattr(usage, "provider", "") if usage is not None else ""
+    usage_model = getattr(usage, "model", "") if usage is not None else ""
+    switched_backup = bool(
+        usage_provider
+        and usage_model
+        and (
+            normalize_provider(usage_provider) != normalize_provider(provider)
+            or usage_model != model
+        )
+    )
+    if switched_backup:
+        if _catalog_model_reasoning(usage_provider, usage_model) is False:
+            return DEFAULT_THINKING_LEVEL
+        # A reasoning-capable backup ran without reporting its per-turn effort:
+        # leave unknown ("") rather than misattributing the primary's cached level.
+        return ""
+
+    applied_sid = (
+        getattr(result, "transcript_session_id", None)
+        or getattr(result, "session_id", None)
+        or session_id
+    )
+    reported = await _resolve_persisted_session_thinking(applied_sid)
+    if reported is not None:
+        return reported
+    if _catalog_model_reasoning(provider, model) is False:
+        return DEFAULT_THINKING_LEVEL
+    return fallback_thinking
+
+
 async def call_ai(
     *args: Any,
     ai_provider: str = "",
     ai_model: str = "",
     pinned_credential_source: str | None = None,
+    thinking_level: str | None = None,
+    force_credential_source: bool = False,
     **kwargs: Any,
 ) -> AIResult:
     """Call Pi-sidecar with a validated, unchanged catalog pair."""
     on_delta: Callable[[str], None] | None = kwargs.pop("on_delta", None)
     accept_turn: Callable[[str], bool] | None = kwargs.pop("accept_turn", None)
-    selection = await ai_catalog.resolve_ai_selection(ai_provider, ai_model)
+    requested_thinking = normalize_thinking_level(thinking_level)
+    should_abort: Callable[[], bool] | None = kwargs.pop("should_abort", None)
+    preferred_source: ai_catalog.CredentialSource | None = (
+        pinned_credential_source  # type: ignore[assignment]
+        if force_credential_source and pinned_credential_source in ("user", "server")
+        else None
+    )
+    selection = await ai_catalog.resolve_ai_selection(
+        ai_provider,
+        ai_model,
+        preferred_source=preferred_source,
+    )
     provider, model = selection.as_pair()
     # user key drives the credential source; a server key (#347) only
     # replaces the deployment's env/ambient credentials inside the session.
@@ -2960,6 +3503,35 @@ async def call_ai(
         kwargs["stream_redact_key"] = redact_key if source == "user" else server_key
     if accept_turn is not None:
         kwargs["accept_turn"] = accept_turn
+    if should_abort is not None:
+        if should_abort():
+            return AIResult(
+                success=False, text="Aborted by user.", error="Aborted by user."
+            )
+        kwargs["should_abort"] = should_abort
+    ceiling = await free_model_thinking_ceiling(username, source)
+    if (
+        session_id
+        and ceiling is not None
+        and not await is_session_allowed_under_free_cap(session_id, ceiling)
+    ):
+        logger.info(
+            "AI session refused under free cap=%s: session=%s",
+            ceiling,
+            session_id,
+        )
+        return AIResult(
+            success=False,
+            text=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
+            error=_CHAT_THINKING_CAP_EXCEEDED_ERROR,
+        )
+    effective_thinking = await effective_thinking_level_for_call(
+        username, provider, model, source, requested_thinking
+    )
+    if not session_id:
+        kwargs["thinking_level"] = effective_thinking
+        if ceiling is not None:
+            kwargs["max_thinking_level"] = ceiling
     result = await _call_with_safe_error(
         sidecar_call,
         *args,
@@ -3004,18 +3576,37 @@ async def call_ai(
                 error="Server provider access requires an administrator grant",
             )
     result.credential_source = source
+    result.thinking_level = await _resolve_result_thinking_level(
+        result,
+        provider=provider,
+        model=model,
+        fallback_thinking=requested_thinking if session_id else effective_thinking,
+        session_id=session_id,
+    )
     if not session_id and result.session_id and user_key is None:
+        created_level = getattr(result, "_created_thinking_level", None)
+        created_locked = getattr(result, "_created_backup_locked", None)
         await _remember_session_source(
-            result.session_id, provider, account_id, pre_server_gen
+            result.session_id,
+            provider,
+            account_id,
+            pre_server_gen,
+            thinking_level=created_level,
+            backup_models_locked=created_locked,
         )
     return result
 
 
 async def call_ai_once(
-    *args: Any, ai_provider: str = "", ai_model: str = "", **kwargs: Any
+    *args: Any,
+    ai_provider: str = "",
+    ai_model: str = "",
+    thinking_level: str | None = None,
+    **kwargs: Any,
 ) -> AIResult:
     """Call Pi-sidecar once with a validated, unchanged catalog pair."""
     accept_turn: Callable[[str], bool] | None = kwargs.pop("accept_turn", None)
+    requested_thinking = normalize_thinking_level(thinking_level)
     selection = await ai_catalog.resolve_ai_selection(ai_provider, ai_model)
     provider, model = selection.as_pair()
     user_key = None
@@ -3044,12 +3635,22 @@ async def call_ai_once(
         sidecar_call = _call_ai
     if accept_turn is not None:
         kwargs["accept_turn"] = accept_turn
+    source_label: Literal["user", "server"] = (
+        "user" if user_key is not None else "server"
+    )
+    ceiling = await free_model_thinking_ceiling(ai_username.get(), source_label)
+    effective_thinking = await effective_thinking_level_for_call(
+        ai_username.get(), provider, model, source_label, requested_thinking
+    )
+    kwargs["thinking_level"] = effective_thinking
+    if ceiling is not None:
+        kwargs["max_thinking_level"] = ceiling
     result = await _call_with_safe_error(
         sidecar_call,
         *args,
         redact_key=redact_key,
         redact_keys=server_redact_keys,
-        credential_source="user" if user_key is not None else "server",
+        credential_source=source_label,
         ai_provider=provider,
         ai_model=model,
         **kwargs,
@@ -3067,7 +3668,13 @@ async def call_ai_once(
 
         if await get_server_credential_generation(provider) != pre_server_gen:
             return await _fail_closed_on_rotation(result, get_sidecar_client())
-    result.credential_source = "user" if user_key is not None else "server"
+    result.credential_source = source_label
+    result.thinking_level = await _resolve_result_thinking_level(
+        result,
+        provider=provider,
+        model=model,
+        fallback_thinking=effective_thinking,
+    )
     return result
 
 
@@ -3106,14 +3713,23 @@ def _setup_usage_recorder() -> None:
 __all__ = [
     "ANALYSIS_BUILTIN_TOOLS",
     "CHAT_BUILTIN_TOOLS",
+    "DEFAULT_THINKING_LEVEL",
+    "THINKING_LEVELS",
     "AIResult",
     "_setup_usage_recorder",
     "ambient_api_key_var",
     "call_ai",
     "call_ai_once",
+    "clamp_thinking_level",
+    "effective_thinking_level_for_call",
     "format_chat_ai_user_error",
+    "free_model_thinking_ceiling",
+    "get_session_thinking_level",
     "list_models",
     "normalize_provider",
+    "normalize_thinking_level",
     "public_provider_name",
+    "resolve_cached_provider_spelling",
     "resolve_catalog_pair",
+    "validate_optional_thinking_level",
 ]

@@ -35,6 +35,8 @@ htmlcov
 *.db
 .env
 .env.*
+**/.env
+**/.env.*
 Dockerfile
 .dockerignore
 .dev

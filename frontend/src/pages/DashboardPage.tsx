@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useRegisterBottomBar } from '@/lib/bottomBar'
 import { useLatestRef } from '@/lib/useLatestRef'
 import { useSSE } from '@/lib/useSSE'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
@@ -32,7 +33,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { Skeleton } from '@/components/ui/skeleton'
-import { parseApiTimestamp, isAnalysisTimeout, formatDuration, formatTimestamp, resolveBuildDisplayId } from '@/lib/utils'
+import { parseApiTimestamp, isAnalysisTimeout, formatDuration, formatTimestamp, resolveBuildDisplayId, resolveJobDisplayName } from '@/lib/utils'
 import { StatusChip } from '@/components/shared/StatusChip'
 import { Pagination } from '@/components/shared/Pagination'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -133,7 +134,7 @@ function relativeTime(iso: string): string {
 }
 
 function getJobDisplayName(job: DashboardJob | null | undefined): string {
-  return job?.job_name || job?.job_id || ''
+  return resolveJobDisplayName(job)
 }
 
 /** Caps the filtered endpoint enforces on submitted_by (src/rootcoz/main.py). */
@@ -470,6 +471,8 @@ export function DashboardPage() {
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const bulkBarRef = useRef<HTMLDivElement | null>(null)
+  useRegisterBottomBar(bulkBarRef, canDelete && selectedIds.size > 0)
   const [bulkDeleting, setBulkDeleting] = useState(false)
   const [bulkDeleteConfirm, setBulkDeleteConfirm] = useState(false)
   const [bulkResultMessage, setBulkResultMessage] = useState<string | null>(null)
@@ -546,7 +549,7 @@ export function DashboardPage() {
     copy.sort((a, b) => {
       let cmp = 0
       switch (sortKey) {
-        case 'job_name': cmp = (a.job_name ?? '').localeCompare(b.job_name ?? ''); break
+        case 'job_name': cmp = getJobDisplayName(a).localeCompare(getJobDisplayName(b)); break
         case 'status': {
           const sa = isAnalysisTimeout(a.status, a.error, a.summary) ? 'timeout' : a.status
           const sb = isAnalysisTimeout(b.status, b.error, b.summary) ? 'timeout' : b.status
@@ -646,7 +649,7 @@ export function DashboardPage() {
   }
 
   const bulkDeleteDescription = useMemo(() => {
-    const names = jobs.filter((j) => selectedIds.has(j.job_id)).map((j) => j.job_name || j.job_id)
+    const names = jobs.filter((j) => selectedIds.has(j.job_id)).map((j) => getJobDisplayName(j))
     return `Permanently delete ${names.join(', ')}? This cannot be undone.`
   }, [jobs, selectedIds])
 
@@ -969,6 +972,11 @@ export function DashboardPage() {
                           <span className="ml-2 font-mono text-xs text-text-tertiary">#{buildDisplayId}</span>
                         )}
                       </div>
+                      {job.display_name && job.job_name && job.display_name !== job.job_name && (
+                        <div className="font-mono text-[11px] text-text-tertiary truncate" title={`Job: ${job.job_name}`}>
+                          {job.job_name}
+                        </div>
+                      )}
                       <MetadataBadges metadata={job.metadata} />
                       <JobTagBadges tags={job.tags} className="flex flex-wrap gap-1 mt-1" />
                       {failureHint && (
@@ -1296,7 +1304,7 @@ export function DashboardPage() {
         )}
 
         {canDelete && selectedIds.size > 0 && (
-          <div className="fixed bottom-0 left-0 right-0 z-50 border-t border-border-muted bg-surface-card/95 backdrop-blur-sm px-6 py-3 animate-slide-up">
+          <div ref={bulkBarRef} className="fixed bottom-0 left-0 right-0 z-50 border-t border-border-muted bg-surface-card/95 backdrop-blur-sm px-6 py-3 animate-slide-up">
             <div className="mx-auto flex max-w-screen-xl items-center justify-between">
               <span className="text-sm text-text-secondary">
                 {selectedIds.size} {selectedIds.size === 1 ? 'job' : 'jobs'} selected

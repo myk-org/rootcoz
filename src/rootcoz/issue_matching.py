@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from rootcoz import get_child_logger
-from rootcoz.ai_client import call_ai_once
+from rootcoz.ai_client import DEFAULT_THINKING_LEVEL, call_ai_once
 from rootcoz.models import AnalysisDetail, FailureAnalysis, ProductBugReport
 from rootcoz.url_utils import mask_stored_url, redact_urls_in_text
 
@@ -491,6 +491,7 @@ async def filter_issue_matches_with_ai(
         ai_model=ai_model,
         ai_call_timeout=ai_call_timeout,
         tools=[],
+        thinking_level=DEFAULT_THINKING_LEVEL,
         accept_turn=lambda text: _parse_issue_evaluations(text) is not None,
     )
 

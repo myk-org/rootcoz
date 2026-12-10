@@ -55,7 +55,10 @@ describe('Header', () => {
 
   it('renders the User Guide link', () => {
     renderHeader()
-    expect(screen.getByText('Guide')).toBeDefined()
+    const link = screen.getByRole('link', { name: 'Guide' })
+    expect(link).toHaveAttribute('href', '/guide/')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
   })
 
   it('renders the user badge', () => {
@@ -117,5 +120,11 @@ describe('Header', () => {
     renderHeader('/', { mobileOpen: false, onMobileToggle: onToggle })
     await userEvent.click(screen.getByTestId('mobile-menu-toggle'))
     expect(onToggle).toHaveBeenCalledOnce()
+  })
+
+  it('does not render a Support Chat button in the top bar', () => {
+    renderHeader()
+    expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+    expect(screen.queryByLabelText('Support Chat')).toBeNull()
   })
 })

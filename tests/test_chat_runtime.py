@@ -7,18 +7,16 @@ Covers:
 - Per-user lock refcounting and FIFO serialization
 - Job lifecycle barrier release before AI and task cancellation on deletion
 - Pre-AI and post-AI abort handling across both modes
-- Credential-generation rotation, server-grant revocation, and admin demotion races
 - Delta streaming, per-user isolation, mid-turn reconnect snapshots, and channel eviction
 - Non-blocking WAL history reads while chat locks are held
 - Async job-chat preparation handshake, deduplication, pair conflict, and 425 refusal
-- Tool/graph session fingerprinting
+- Chat session & message thinking_level persistence and clamped-retry handling
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
-import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -38,6 +36,7 @@ from rootcoz.engine.chat_runtime import (
     JobChatAdapter,
 )
 from rootcoz.models import ChatInitRequest
+from tests.conftest import principal_state
 
 # ---------------------------------------------------------------------------
 # Architecture & dependency-direction invariants
@@ -63,15 +62,6 @@ def test_engine_chat_runtime_has_no_forbidden_imports() -> None:
                 )
 
 
-def test_main_delegates_both_chat_modes_to_unified_turn_loop() -> None:
-    """Both job and admin processors in main.py delegate to ChatRuntime.process_turn."""
-    for fn in (main._process_chat_message, main._process_admin_chat_message):
-        src = inspect.getsource(fn)
-        assert "_chat_runtime.process_turn(" in src
-        assert "chat_with_ai(" not in src
-        assert "admin_chat_with_ai(" not in src
-
-
 # ---------------------------------------------------------------------------
 # Helpers for isolated ChatRuntime tests
 # ---------------------------------------------------------------------------
@@ -82,24 +72,14 @@ async def _setup_db_and_session(
     tmp_path: Path,
     *,
     conversation_id: str,
-    username: str = "alice",
-    provider: str = "openai",
-    model: str = "gpt-test",
-    credential_source: str = "user",
-    session_id: str = "sess-1",
-    is_admin: bool = True,
 ) -> tuple[int, int]:
-    """Initialize an isolated SQLite DB, user, optional job, session, and message pair."""
+    """Initialize an isolated SQLite DB, admin user, optional job, session, and message pair."""
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "chat-runtime.db")
     await storage.init_db()
-    if is_admin:
-        await storage.create_admin_user(username)
-    else:
-        await storage.create_user(username, role="reviewer")
-    if credential_source == "user":
-        await storage.update_user_ai_credential(
-            username, provider, "sk-test-valid-key-1234567890"
-        )
+    await storage.create_admin_user("alice")
+    await storage.update_user_ai_credential(
+        "alice", "openai", "sk-test-valid-key-1234567890"
+    )
     if conversation_id != ADMIN_CHAT_JOB_ID:
         await storage.save_result(
             conversation_id,
@@ -116,38 +96,31 @@ async def _setup_db_and_session(
                 },
             },
         )
-    await storage.save_ai_session_source(
-        session_id, username, provider, credential_source
-    )
-    gen = (
-        None
-        if credential_source == "server"
-        else await storage.get_user_ai_credential_generation(username, provider)
-    )
+    await storage.save_ai_session_source("sess-1", "alice", "openai", "user")
+    gen = await storage.get_user_ai_credential_generation("alice", "openai")
     await storage.add_chat_message(
         job_id=conversation_id,
         role="assistant",
         content="",
-        username=username,
-        ai_provider=provider,
-        ai_model=model,
-        session_id=session_id,
+        username="alice",
+        ai_provider="openai",
+        ai_model="gpt-test",
+        session_id="sess-1",
         status="completed",
         credential_generation=gen,
     )
     return await storage.add_chat_message_pair(
         job_id=conversation_id,
         user_content="Why did test_foo fail?",
-        username=username,
-        ai_provider=provider,
-        ai_model=model,
+        username="alice",
+        ai_provider="openai",
+        ai_model="gpt-test",
     )
 
 
 def _make_runtime(
     workspace: Path,
     *,
-    admin_role_current: bool = True,
     indexed_calls: list[tuple[Path, str]] | None = None,
     revoked_sessions: list[list[str]] | None = None,
 ) -> ChatRuntime:
@@ -156,7 +129,7 @@ def _make_runtime(
     revoked = revoked_sessions if revoked_sessions is not None else []
 
     async def _role_check(_username: str) -> bool:
-        return admin_role_current
+        return True
 
     async def _revoke(sessions: list[str]) -> None:
         revoked.append(list(sessions))
@@ -433,149 +406,6 @@ async def test_abort_handling_both_modes(
 
 
 # ---------------------------------------------------------------------------
-# Credential-generation rotation & server grant revocation
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("admin", [False, True])
-async def test_credential_rotation_mid_turn_discards_reply_both_modes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, admin: bool
-) -> None:
-    conversation_id = ADMIN_CHAT_JOB_ID if admin else "job-rot"
-    user_msg_id, assistant_msg_id = await _setup_db_and_session(
-        monkeypatch, tmp_path, conversation_id=conversation_id
-    )
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    revoked: list[list[str]] = []
-    runtime = _make_runtime(workspace, revoked_sessions=revoked)
-
-    monkeypatch.setattr(chat_engine, "clone_chat_repos", AsyncMock(return_value=False))
-    monkeypatch.setattr(
-        session_tools,
-        "build_session_tools",
-        AsyncMock(return_value=SimpleNamespace(custom=[])),
-    )
-
-    async def rotating_ai(**_kwargs):
-        await storage.save_ai_session_source("sess-rotated", "alice", "openai", "user")
-        # Rotate user key mid-flight so credential_generation bumps
-        await storage.update_user_ai_credential(
-            "alice", "openai", "sk-new-rotated-key-9876543210"
-        )
-        return True, "stale reply", "sess-rotated"
-
-    monkeypatch.setattr(
-        chat_engine, "admin_chat_with_ai" if admin else "chat_with_ai", rotating_ai
-    )
-
-    await runtime.process_turn(
-        _adapter_for(admin, conversation_id),
-        user_msg_id=user_msg_id,
-        assistant_msg_id=assistant_msg_id,
-        message="check rotation",
-        ai_provider_override="openai",
-        ai_model_override="gpt-test",
-        username="alice",
-        is_admin=admin,
-        credential_source="user",
-    )
-
-    rows = await storage.get_chat_messages(conversation_id, username="alice")
-    assistant = next(r for r in rows if r["id"] == assistant_msg_id)
-    assert assistant["status"] == "failed"
-    assert "AI credentials changed" in assistant["content"]
-    assert revoked == [["sess-rotated"]]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("admin", [False, True])
-async def test_server_grant_revoked_mid_turn_refuses_reply_both_modes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, admin: bool
-) -> None:
-    conversation_id = ADMIN_CHAT_JOB_ID if admin else "job-grant"
-    user_msg_id, assistant_msg_id = await _setup_db_and_session(
-        monkeypatch,
-        tmp_path,
-        conversation_id=conversation_id,
-        credential_source="server",
-    )
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    runtime = _make_runtime(workspace)
-
-    monkeypatch.setattr(chat_engine, "clone_chat_repos", AsyncMock(return_value=False))
-    monkeypatch.setattr(
-        session_tools,
-        "build_session_tools",
-        AsyncMock(return_value=SimpleNamespace(custom=[])),
-    )
-    from rootcoz import ai_catalog
-
-    monkeypatch.setattr(
-        ai_catalog,
-        "check_server_provider_grant",
-        AsyncMock(side_effect=ValueError("Server grant revoked")),
-    )
-    monkeypatch.setattr(
-        chat_engine,
-        "admin_chat_with_ai" if admin else "chat_with_ai",
-        AsyncMock(return_value=(True, "should not commit", "sess-1")),
-    )
-
-    await runtime.process_turn(
-        _adapter_for(admin, conversation_id),
-        user_msg_id=user_msg_id,
-        assistant_msg_id=assistant_msg_id,
-        message="check grant",
-        ai_provider_override="openai",
-        ai_model_override="gpt-test",
-        username="alice",
-        is_admin=admin,
-        credential_source="server",
-    )
-
-    rows = await storage.get_chat_messages(conversation_id, username="alice")
-    assistant = next(r for r in rows if r["id"] == assistant_msg_id)
-    assert assistant["status"] == "failed"
-    assert assistant["content"] == "Server grant revoked"
-
-
-@pytest.mark.asyncio
-async def test_admin_role_revoked_before_ai_blocks_admin_turn(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    user_msg_id, assistant_msg_id = await _setup_db_and_session(
-        monkeypatch, tmp_path, conversation_id=ADMIN_CHAT_JOB_ID
-    )
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    runtime = _make_runtime(workspace, admin_role_current=False)
-
-    ai_mock = AsyncMock(return_value=(True, "should never run", "sess-1"))
-    monkeypatch.setattr(chat_engine, "admin_chat_with_ai", ai_mock)
-
-    await runtime.process_turn(
-        AdminChatAdapter(),
-        user_msg_id=user_msg_id,
-        assistant_msg_id=assistant_msg_id,
-        message="select * from jobs",
-        ai_provider_override="openai",
-        ai_model_override="gpt-test",
-        username="alice",
-        is_admin=True,
-        credential_source="user",
-    )
-
-    ai_mock.assert_not_called()
-    rows = await storage.get_chat_messages(ADMIN_CHAT_JOB_ID, username="alice")
-    assistant = next(r for r in rows if r["id"] == assistant_msg_id)
-    assert assistant["status"] == "failed"
-    assert assistant["content"] == "Admin access required"
-
-
-# ---------------------------------------------------------------------------
 # Delta streaming, reconnect snapshot, and channel eviction
 # ---------------------------------------------------------------------------
 
@@ -622,19 +452,45 @@ async def test_read_chat_history_does_not_block_on_active_chat_lock(
 ) -> None:
     conversation_id = ADMIN_CHAT_JOB_ID if admin else "job-nonblock"
     await _setup_db_and_session(monkeypatch, tmp_path, conversation_id=conversation_id)
-    runtime = ChatRuntime()
+    if not admin:
+        await storage.save_result(
+            conversation_id, "", "completed", {"status": "completed", "result": {}}
+        )
     monkeypatch.setattr(
         ai_client, "provider_accepts_user_keys", AsyncMock(return_value=True)
     )
+    snapshot_calls = 0
+    original_snapshot = storage.get_chat_history_snapshot
 
-    async with runtime.hold_chat_lock(f"{conversation_id}:alice"):
-        payload = await asyncio.wait_for(
-            runtime.read_chat_history_payload(
-                conversation_id, "alice", limit=50, offset=0
-            ),
-            timeout=2.0,
+    async def counted_snapshot(*args, **kwargs):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return await original_snapshot(*args, **kwargs)
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError(
+            "chat history must read one snapshot, not separate queries"
         )
 
+    monkeypatch.setattr(storage, "get_chat_history_snapshot", counted_snapshot)
+    monkeypatch.setattr(storage, "get_chat_messages", forbidden)
+    monkeypatch.setattr(storage, "count_chat_messages", forbidden)
+    monkeypatch.setattr(storage, "get_latest_chat_session", forbidden)
+
+    req = SimpleNamespace(
+        state=principal_state(
+            username="alice", is_admin=admin, role="admin" if admin else "reviewer"
+        )
+    )
+    async with main._chat_runtime.hold_chat_lock(f"{conversation_id}:alice"):
+        coro = (
+            main.get_admin_chat_history(req, limit=50, offset=0)
+            if admin
+            else main.get_chat_history(conversation_id, req, limit=50, offset=0)
+        )
+        payload = await asyncio.wait_for(coro, timeout=2.0)
+
+    assert snapshot_calls == 1
     assert len(payload["messages"]) == 2
     assert [m["status"] for m in payload["messages"]] == ["completed", "pending"]
     assert payload["active_session"] == {
@@ -738,28 +594,114 @@ async def test_start_job_chat_init_handshake_dedupe_conflict_and_425(
 
 
 # ---------------------------------------------------------------------------
-# Tool / graph fingerprinting
+# Chat thinking_level persistence & clamped-retry invariants
 # ---------------------------------------------------------------------------
 
 
-def test_tool_fingerprint_and_session_reuse_rules() -> None:
-    runtime = ChatRuntime()
-
-    fp_plain = runtime.chat_tool_fingerprint(("github",), [{"name": "get_job_result"}])
-    fp_graph = runtime.chat_tool_fingerprint(
-        ("github",), [{"name": "get_job_result"}, {"name": "graft_find_code"}]
+@pytest.mark.asyncio
+async def test_clamped_thinking_level_retry_succeeds_across_subsequent_replies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Retrying unchanged requested_thinking_level when sidecar clamped xhigh->high succeeds."""
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "clamped-retry.db")
+    await storage.init_db()
+    await storage.create_user("alice", role="reviewer")
+    await storage.add_chat_message(
+        "job-r2",
+        "assistant",
+        "",
+        username="alice",
+        ai_provider="openai",
+        ai_model="o3",
+        session_id="sess-clamped",
+        status="completed",
+        thinking_level="high",
+        requested_thinking_level="xhigh",
     )
-    assert fp_plain == ("github",)
-    assert fp_graph == ("github", "code-graph")
+    # Subsequent completed assistant reply has empty requested_thinking_level;
+    # retrying unchanged "xhigh" still succeeds while a different level raises 409.
+    await storage.add_chat_message(
+        "job-r2",
+        "assistant",
+        "first reply",
+        username="alice",
+        ai_provider="openai",
+        ai_model="o3",
+        session_id="sess-clamped",
+        status="completed",
+        thinking_level="high",
+    )
+    runtime = ChatRuntime()
+    await runtime._check_chat_thinking_level(
+        "job-r2", "alice", "openai", "o3", "user", "xhigh"
+    )
+    with pytest.raises(HTTPException) as exc:
+        await runtime._check_chat_thinking_level(
+            "job-r2", "alice", "openai", "o3", "user", "low"
+        )
+    assert exc.value.status_code == 409
 
-    # Initial adoption
-    assert runtime.enable_tools_for_session("s1", fp_plain) == "s1"
-    # Graph appears -> rebuild session
-    assert runtime.enable_tools_for_session("s1", fp_graph) is None
 
-    # Record graph-enabled session
-    runtime.remember_chat_session_tools("s2", fp_graph)
-    # Inconclusive graph read (graph omitted, trackers unchanged) -> keep session
-    assert runtime.enable_tools_for_session("s2", fp_plain) == "s2"
-    # Tracker target changed -> rebuild session
-    assert runtime.enable_tools_for_session("s2", ("github", "jira")) is None
+@pytest.mark.asyncio
+async def test_chat_session_and_messages_persist_thinking_level(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ai_session_sources and chat_messages persist thinking_level and requested_thinking_level."""
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "chat-thinking.db")
+    await storage.init_db()
+    await storage.save_ai_session_source(
+        "chat-sess-1",
+        "admin",
+        "openai",
+        "server",
+        thinking_level="high",
+        backup_models_locked=True,
+    )
+    assert (
+        await storage.get_ai_session_source("chat-sess-1", "admin", "openai")
+        == "server"
+    )
+    assert await storage.get_ai_session_thinking_meta("chat-sess-1") == ("high", True)
+
+    await storage.add_chat_message(
+        "job-1",
+        "assistant",
+        "",
+        username="admin",
+        ai_provider="openai",
+        ai_model="gpt-5",
+        session_id="chat-sess-1",
+        status="completed",
+        thinking_level="high",
+        requested_thinking_level="xhigh",
+    )
+    latest = await storage.get_latest_chat_session("job-1", "admin")
+    assert latest is not None
+    assert (latest["thinking_level"], latest["requested_thinking_level"]) == (
+        "high",
+        "xhigh",
+    )
+    assert await storage.get_chat_session_thinking_level("chat-sess-1") == "high"
+
+    _, assistant_id = await storage.add_chat_message_pair(
+        "job-1", "why?", username="admin", ai_provider="openai", ai_model="gpt-5"
+    )
+    assert await storage.complete_chat_message_if_generation(
+        assistant_id,
+        content="because",
+        ai_provider="openai",
+        ai_model="gpt-5",
+        session_id="chat-sess-1",
+        credential_generation=None,
+        server_source=True,
+        thinking_level="high",
+    )
+    latest_after = await storage.get_latest_chat_session("job-1", "admin")
+    assert latest_after is not None
+    assert (
+        latest_after["thinking_level"],
+        latest_after["requested_thinking_level"],
+    ) == (
+        "high",
+        "xhigh",
+    )

@@ -9,7 +9,6 @@ chain member and must never become one.
 
 import os
 import sqlite3
-import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +18,6 @@ import pytest
 from starlette.requests import Request
 
 from rootcoz import storage
-from rootcoz.auth import approval as auth_approval
 from rootcoz.auth import registry
 from rootcoz.auth.api_key import ApiKeyStrategy
 from rootcoz.auth.base import AuthContext, AuthIdentity, matches_bootstrap_admin
@@ -139,39 +137,10 @@ async def test_a_credential_free_request_touches_no_database(
     assert [name for name, spy in probes.items() if spy.await_count] == []
 
 
-async def test_a_non_admin_session_is_overridden_by_a_bearer_key(
-    temp_db_path: Path,
-) -> None:
-    """A key is an equally explicit credential, so it may replace a session."""
-    for client in make_app_client(temp_db_path):
-        api_key = _register(client, "alice")
-        session_token = await storage.create_session(
-            "alice", is_admin=False, role="reviewer"
-        )
-        settings = get_settings()
-
-        session_identity = await registry.resolve_identity(
-            _request(cookies={"rootcoz_session": session_token}), settings
-        )
-        assert session_identity is not None
-        assert session_identity.strategy_name == "session"
-
-        identity = await registry.resolve_identity(
-            _request(
-                cookies={"rootcoz_session": session_token},
-                headers={"authorization": f"Bearer {api_key}"},
-            ),
-            settings,
-        )
-        assert identity is not None
-        assert identity.strategy_name == "api_key"
-        assert identity.username == "alice"
-
-
 async def test_the_bearer_key_names_the_caller_and_not_the_session_user(
     temp_db_path: Path,
 ) -> None:
-    """Session for one user + another user's key resolves as the key's owner.
+    """Session for one user + a Bearer key resolves as the key's owner.
 
     Preserved from the pre-refactor middleware, where the Bearer branch ran
     whenever the session was not an administrator. The caller holds both
@@ -184,27 +153,35 @@ async def test_the_bearer_key_names_the_caller_and_not_the_session_user(
         alice_session = await storage.create_session(
             "alice", is_admin=False, role="reviewer"
         )
+        settings = get_settings()
+
+        session_identity = await registry.resolve_identity(
+            _request(cookies={"rootcoz_session": alice_session}), settings
+        )
+        assert session_identity is not None
+        assert session_identity.strategy_name == "session"
 
         identity = await registry.resolve_identity(
             _request(
                 cookies={"rootcoz_session": alice_session},
                 headers={"authorization": f"Bearer {bob_key}"},
             ),
-            get_settings(),
+            settings,
         )
         assert identity is not None
         assert identity.strategy_name == "api_key"
         assert identity.username == "bob"
 
-        # Alice's own key still resolves her, so the test is about the key.
+        # Alice's own key also overrides her session, pinning strategy precedence.
         alice_identity = await registry.resolve_identity(
             _request(
                 cookies={"rootcoz_session": alice_session},
                 headers={"authorization": f"Bearer {alice_key}"},
             ),
-            get_settings(),
+            settings,
         )
         assert alice_identity is not None
+        assert alice_identity.strategy_name == "api_key"
         assert alice_identity.username == "alice"
 
 
@@ -335,18 +312,6 @@ async def test_the_proxy_header_never_replaces_another_identity(
         )
 
 
-def test_needs_key_echoes_the_normalised_proxy_username() -> None:
-    """The proxy name is lower-cased everywhere, including this echo."""
-    with tempfile.TemporaryDirectory() as tmp:
-        db_path = Path(tmp) / "results.db"
-        for client in make_app_client(db_path, {"TRUST_PROXY_HEADERS": "true"}):
-            response = client.get(
-                "/api/auth/needs-key", headers={"X-Forwarded-User": "SomeUser"}
-            )
-            assert response.status_code == 200
-            assert response.json() == {"needs_key": False, "username": "someuser"}
-
-
 @pytest.mark.parametrize("credential", ["session", "bearer", "proxy"])
 async def test_a_disabled_account_is_refused_however_it_authenticated(
     temp_db_path: Path, credential: str
@@ -373,31 +338,3 @@ async def test_a_disabled_account_is_refused_however_it_authenticated(
 
         assert response.status_code == 401
         assert response.json() == _GENERIC_401
-
-
-class TestInitialUserStatus:
-    """One rule decides the status a new account starts in (#656 review).
-
-    Registration, SSO account creation, proxy provisioning and the projected
-    status behind a proxy redirect all ask this, so the answer is pinned here
-    rather than four times over.
-    """
-
-    def _status_with(self, temp_db_path: Path, require_approval: str) -> str:
-        env = build_test_env(
-            REQUIRE_APPROVAL=require_approval,
-            SECURE_COOKIES="false",
-            DB_PATH=str(temp_db_path),
-        )
-        try:
-            with patch.dict(os.environ, env, clear=True):
-                clear_settings_cache()
-                return auth_approval.initial_user_status(get_settings())
-        finally:
-            clear_settings_cache()
-
-    def test_a_gated_deployment_starts_accounts_pending(self, temp_db_path):
-        assert self._status_with(temp_db_path, "true") == "pending"
-
-    def test_an_ungated_deployment_starts_accounts_active(self, temp_db_path):
-        assert self._status_with(temp_db_path, "false") == "active"

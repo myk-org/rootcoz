@@ -1,0 +1,11 @@
+{
+  "_class": "org.jenkinsci.plugins.workflow.job.WorkflowRun",
+  "artifacts": [],
+  "building": false,
+  "displayName": "#12",
+  "duration": 41615,
+  "fullDisplayName": "demo-app-console-only #12",
+  "number": 12,
+  "result": "FAILURE",
+  "timestamp": 1765897524463
+}

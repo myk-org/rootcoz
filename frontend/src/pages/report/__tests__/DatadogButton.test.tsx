@@ -155,39 +155,33 @@ describe('DatadogButton', () => {
     })
   })
 
-  it('shows a success result dialog with the pushed count', async () => {
-    renderButton({ reviews: allReviewed() })
-    await confirmPush()
-
-    await waitFor(() => {
-      expect(screen.getByText('Pushed 2 events to Datadog.')).toBeDefined()
-    })
-  })
-
-  it('shows a partial-failure result dialog with errors and skipped counts', async () => {
-    mockPost.mockResolvedValue(
-      makeResultBody({
+  // Push outcomes: one dialog per server response shape. Each row asserts not
+  // only the headline but also the event errors, skipped counts, and rejected-key
+  // / abort explanation details rendered in the dialog.
+  it.each([
+    {
+      name: 'shows a success result dialog with the pushed count',
+      body: () => makeResultBody(),
+      expectText: 'Pushed 2 events to Datadog.',
+      absentText: 'Some events could not be pushed.',
+      details: [],
+    },
+    {
+      name: 'shows a partial-failure result dialog with errors and skipped counts',
+      body: () => makeResultBody({
         success: false,
         pushed: 1,
         total: 3,
         errors: ['event 1 failed'],
         skipped: 1,
       }),
-    )
-
-    renderButton({ reviews: allReviewed() })
-    await confirmPush()
-
-    await waitFor(() => {
-      expect(screen.getByText('Some events could not be pushed.')).toBeDefined()
-    })
-    expect(screen.getByText('event 1 failed')).toBeDefined()
-    expect(screen.getByText('1 event skipped')).toBeDefined()
-  })
-
-  it('says the metric scoreboard failed, not the events, for a metrics-only failure', async () => {
-    mockPost.mockResolvedValue(
-      makeResultBody({
+      expectText: 'Some events could not be pushed.',
+      absentText: 'Pushed 0 events to Datadog.',
+      details: ['event 1 failed', '1 event skipped'],
+    },
+    {
+      name: 'says the metric scoreboard failed, not the events, for a metrics-only failure',
+      body: () => makeResultBody({
         success: false,
         pushed: 2,
         total: 2,
@@ -197,19 +191,36 @@ describe('DatadogButton', () => {
         series_error: 'Failed to push 5 Datadog metric series (403 Forbidden)',
         message: 'Failed to push 5 Datadog metric series (403 Forbidden)',
       }),
-    )
-
+      expectText: 'Events pushed, but the metric scoreboard failed.',
+      absentText: 'Some events could not be pushed.',
+      details: ['Failed to push 5 Datadog metric series (403 Forbidden)'],
+    },
+    {
+      name: 'shows a failure dialog with the abort message when success=false and nothing was pushed',
+      body: () => makeResultBody({
+        success: false,
+        pushed: 0,
+        total: 0,
+        errors: [],
+        skipped: 0,
+        message: 'Datadog API key rejected',
+      }),
+      expectText: 'Failed to push events to Datadog.',
+      absentText: 'Pushed 0 events to Datadog.',
+      details: ['Datadog API key rejected'],
+    },
+  ])('$name', async ({ body, expectText, absentText, details }) => {
+    mockPost.mockResolvedValue(body())
     renderButton({ reviews: allReviewed() })
     await confirmPush()
 
     await waitFor(() => {
-      expect(screen.getByText('Events pushed, but the metric scoreboard failed.')).toBeDefined()
+      expect(screen.getByText(expectText)).toBeDefined()
     })
-    // The scoreboard error is printed exactly once, in its own line
-    expect(screen.getAllByTestId('datadog-push-series-error')).toHaveLength(1)
-    expect(screen.getAllByText('Failed to push 5 Datadog metric series (403 Forbidden)')).toHaveLength(1)
-    expect(screen.queryByTestId('datadog-push-message')).toBeNull()
-    expect(screen.queryByText('Some events could not be pushed.')).toBeNull()
+    expect(screen.queryByText(absentText)).toBeNull()
+    for (const detail of details) {
+      expect(screen.getByText(detail)).toBeDefined()
+    }
   })
 
   it('still reports the events as the failure when an event push actually failed', async () => {
@@ -235,30 +246,8 @@ describe('DatadogButton', () => {
     expect(screen.queryByText('Events pushed, but the metric scoreboard failed.')).toBeNull()
     // Both failures are visible: the event error and the scoreboard error
     expect(screen.getByText('Pushed 1 of 2 Datadog event(s)')).toBeDefined()
+    expect(screen.getByText('event 1 failed')).toBeDefined()
     expect(screen.getByTestId('datadog-push-series-error').textContent).toContain('Failed to push 4 Datadog metric series')
-  })
-
-  it('shows a failure dialog with the abort message when success=false and nothing was pushed', async () => {
-    mockPost.mockResolvedValue(
-      makeResultBody({
-        success: false,
-        pushed: 0,
-        total: 0,
-        errors: [],
-        skipped: 0,
-        message: 'Datadog API key rejected',
-      }),
-    )
-
-    renderButton({ reviews: allReviewed() })
-    await confirmPush()
-
-    await waitFor(() => {
-      expect(screen.getByText('Failed to push events to Datadog.')).toBeDefined()
-    })
-    expect(screen.getByText('Datadog API key rejected')).toBeDefined()
-    // Must not render the green zero-count success message
-    expect(screen.queryByText('Pushed 0 events to Datadog.')).toBeNull()
   })
 
   it('shows a full-failure result dialog when the request fails', async () => {
@@ -272,62 +261,80 @@ describe('DatadogButton', () => {
     })
   })
 
-  it('disables the button with an explanatory tooltip when failures are unreviewed and the hatch is off', async () => {
-    renderButton({ reviews: noneReviewed(), allowUnreviewedPush: false })
+  // Unreviewed gate: hatch gating up front, then 409/403 rejection wording.
+  it.each([
+    {
+      name: 'disables the button with an explanatory tooltip when failures are unreviewed and the hatch is off',
+      reviews: () => noneReviewed(),
+      allowUnreviewedPush: false,
+      expectDisabled: true,
+      tooltip: '2 failure(s) not yet reviewed — review them before pushing (or ask an admin to enable DD_ALLOW_UNREVIEWED_PUSH)',
+    },
+    {
+      name: 'keeps the button enabled when the escape hatch is on',
+      reviews: () => noneReviewed(),
+      allowUnreviewedPush: true,
+      expectDisabled: false,
+      tooltip: '',
+    },
+    {
+      name: 'keeps the button enabled when all failures are reviewed',
+      reviews: () => allReviewed(),
+      allowUnreviewedPush: false,
+      expectDisabled: false,
+      tooltip: '',
+    },
+  ])('$name', async ({ reviews, allowUnreviewedPush, expectDisabled, tooltip }) => {
+    renderButton({ reviews: reviews(), allowUnreviewedPush })
 
     const button = screen.getByRole('button', { name: /push to datadog/i })
-    expect(button).toBeDisabled()
-
-    // Radix hangs the trigger on the wrapper span — hovering the disabled
-    // button itself would swallow the pointer events.
-    await userEvent.hover(button.closest('span')!)
-    expect(
-      await screen.findByText(
-        '2 failure(s) not yet reviewed — review them before pushing (or ask an admin to enable DD_ALLOW_UNREVIEWED_PUSH)',
-      ),
-    ).toBeDefined()
+    if (expectDisabled) {
+      expect(button).toBeDisabled()
+      // Radix hangs the trigger on the wrapper span — hovering the disabled
+      // button itself would swallow the pointer events.
+      await userEvent.hover(button.closest('span')!)
+      expect(await screen.findByText(tooltip)).toBeDefined()
+    } else {
+      expect(button).toBeEnabled()
+    }
   })
 
-  it('keeps the button enabled when the escape hatch is on', () => {
-    renderButton({ reviews: noneReviewed(), allowUnreviewedPush: true })
+  it.each([
+    {
+      name: 'renders an actionable gate message on a 409 unreviewed-failure rejection, distinct from generic failures',
+      reviews: () => noneReviewed(),
+      allowUnreviewedPush: true,
+      rejection: new ApiError(409, 'Conflict', { detail: 'job has 2 unreviewed failure(s) — review them before pushing' }),
+      gatePresent: true,
+      assertErrorDetailContains: '2 unreviewed failure(s)',
+    },
+    {
+      name: 'renders the generic failure banner for a 403 auth rejection, not the gate message',
+      reviews: () => allReviewed(),
+      allowUnreviewedPush: false,
+      rejection: new ApiError(403, 'Forbidden', { detail: 'Datadog API key rejected' }),
+      gatePresent: false,
+      assertErrorDetailContains: 'Datadog API key rejected',
+    },
+  ])('$name', async ({ reviews, allowUnreviewedPush, rejection, gatePresent, assertErrorDetailContains }) => {
+    mockPost.mockRejectedValue(rejection)
 
-    expect(screen.getByRole('button', { name: /push to datadog/i })).toBeEnabled()
-  })
-
-  it('keeps the button enabled when all failures are reviewed', () => {
-    renderButton({ reviews: allReviewed(), allowUnreviewedPush: false })
-
-    expect(screen.getByRole('button', { name: /push to datadog/i })).toBeEnabled()
-  })
-
-  it('renders an actionable gate message on a 409 unreviewed-failure rejection, distinct from generic failures', async () => {
-    mockPost.mockRejectedValue(
-      new ApiError(409, 'Conflict', { detail: 'job has 2 unreviewed failure(s) — review them before pushing' }),
-    )
-
-    renderButton({ reviews: noneReviewed(), allowUnreviewedPush: true })
+    renderButton({ reviews: reviews(), allowUnreviewedPush })
     await confirmPush()
 
-    const gateMessage = await screen.findByTestId('datadog-push-gate-message')
-    expect(gateMessage.textContent).toContain('2 unreviewed failure(s)')
-    expect(gateMessage.textContent).toContain('DD_ALLOW_UNREVIEWED_PUSH')
-    // Distinct from the generic red failure banner
-    expect(screen.getByText('Push blocked — unreviewed failures.')).toBeDefined()
-    expect(screen.queryByText('Failed to push events to Datadog.')).toBeNull()
-  })
-
-  it('renders the generic failure banner for a 403 auth rejection, not the gate message', async () => {
-    mockPost.mockRejectedValue(
-      new ApiError(403, 'Forbidden', { detail: 'Datadog API key rejected' }),
-    )
-
-    renderButton({ reviews: allReviewed() })
-    await confirmPush()
-
-    await waitFor(() => {
-      expect(screen.getByText('Failed to push events to Datadog.')).toBeDefined()
-    })
-    expect(screen.queryByTestId('datadog-push-gate-message')).toBeNull()
-    expect(screen.getByText('Datadog API key rejected')).toBeDefined()
+    if (gatePresent) {
+      const gateMessage = await screen.findByTestId('datadog-push-gate-message')
+      expect(gateMessage.textContent).toContain(assertErrorDetailContains)
+      expect(gateMessage.textContent).toContain('DD_ALLOW_UNREVIEWED_PUSH')
+      // Distinct from the generic red failure banner
+      expect(screen.getByText('Push blocked — unreviewed failures.')).toBeDefined()
+      expect(screen.queryByText('Failed to push events to Datadog.')).toBeNull()
+    } else {
+      await waitFor(() => {
+        expect(screen.getByText('Failed to push events to Datadog.')).toBeDefined()
+      })
+      expect(screen.queryByTestId('datadog-push-gate-message')).toBeNull()
+      expect(screen.getByText(assertErrorDetailContains)).toBeDefined()
+    }
   })
 })

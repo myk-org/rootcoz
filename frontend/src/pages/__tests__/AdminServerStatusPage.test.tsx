@@ -189,10 +189,11 @@ describe('AdminServerStatusPage', () => {
     expect(screen.queryByText('0 cores')).toBeNull()
   })
 
-  it('renders the per-directory breakdown rows', async () => {
+  it('renders every block of the healthy payload: directory rows, process, sidecar, activity', async () => {
     apiGet.mockResolvedValue(healthy())
     renderPage()
 
+    // Per-directory breakdown rows
     expect(await screen.findAllByText('Database')).toHaveLength(2) // card title + breakdown row
     expect(screen.getByText('Transcripts')).toBeInTheDocument()
     expect(screen.getByText('Logs')).toBeInTheDocument()
@@ -201,74 +202,58 @@ describe('AdminServerStatusPage', () => {
     expect(screen.getByText('512 B')).toBeInTheDocument()
     expect(screen.getByText('60.0%')).toBeInTheDocument()
     expect(screen.getByText('12.0 GiB of 20.0 GiB')).toBeInTheDocument()
-  })
-
-  it('renders the other blocks from the same payload', async () => {
-    apiGet.mockResolvedValue(healthy())
-    renderPage()
-
-    expect(await screen.findByText('12.3%')).toBeInTheDocument()
+    // Other blocks from the same payload
+    expect(screen.getByText('12.3%')).toBeInTheDocument()
     expect(screen.getByText('27.3%')).toBeInTheDocument()
     expect(screen.getByText('1d 2h')).toBeInTheDocument()
     expect(screen.getByText('abc1234')).toBeInTheDocument()
     expect(screen.getByText('1.5 ms')).toBeInTheDocument()
     expect(screen.getByText('Reachable')).toBeInTheDocument()
     expect(screen.getByText('updated just now')).toBeInTheDocument()
-  })
-
-  it('renders an unknown quota as not visible, never as unlimited', async () => {
-    const status = healthy()
-    status.cpu = {
-      available: true,
-      process_percent: 5,
-      quota_cores: null,
-      quota_state: 'unknown',
-      period_us: null,
-    }
-    status.memory = {
-      available: true,
-      current_bytes: 100,
-      limit_bytes: null,
-      limit_state: 'unknown',
-      percent_of_limit: null,
-    }
-    apiGet.mockResolvedValue(status)
-    renderPage()
-
-    expect((await screen.findAllByText(/not visible in this container/)).length).toBeGreaterThanOrEqual(2)
-    expect(screen.queryByText(/no quota — unlimited/)).toBeNull()
-    expect(screen.queryByText('no limit set')).toBeNull()
-  })
-
-  it('shows an explicit unlimited cgroup as unlimited', async () => {
-    const status = healthy()
-    status.cpu = { available: true, process_percent: 5, quota_cores: null, quota_state: 'unlimited', period_us: null }
-    status.memory = { available: true, current_bytes: 100, limit_bytes: null, limit_state: 'unlimited' }
-    apiGet.mockResolvedValue(status)
-    renderPage()
-
-    await screen.findByText('5.0%')
-    expect(screen.getByText(/no quota — unlimited/)).toBeInTheDocument()
-    expect(screen.getByText(/no limit set/)).toBeInTheDocument()
-  })
-
-  it('renders the activity card with per-analysis elapsed time', async () => {
-    apiGet.mockResolvedValue(healthy())
-    renderPage()
-
-    expect(await screen.findByText('nightly #7')).toBeInTheDocument()
+    // Activity card with per-analysis elapsed time
+    expect(screen.getByText('nightly #7')).toBeInTheDocument()
     expect(screen.getByText('1h 0m')).toBeInTheDocument()
     expect(screen.getByText('Chat turns in flight')).toBeInTheDocument()
-  })
-
-  it('shows the database ratio placeholder and unavailable process fields', async () => {
-    apiGet.mockResolvedValue(healthy())
-    renderPage()
-
-    expect(await screen.findByText('Compression ratio')).toBeInTheDocument()
+    // Ratio placeholder and unavailable process fields
+    expect(screen.getByText('Compression ratio')).toBeInTheDocument()
     expect(screen.getByText('—')).toBeInTheDocument()
     expect(screen.getByText('Restarts')).toBeInTheDocument()
   })
+
+  it.each(['unknown', 'unlimited'] as const)(
+    'renders a %s cgroup quota honestly instead of a fake number',
+    async (state) => {
+      const status = healthy()
+      status.cpu = {
+        available: true,
+        process_percent: 5,
+        quota_cores: null,
+        quota_state: state,
+        period_us: null,
+      }
+      status.memory = {
+        available: true,
+        current_bytes: 100,
+        limit_bytes: null,
+        limit_state: state,
+        percent_of_limit: null,
+      }
+      apiGet.mockResolvedValue(status)
+      renderPage()
+
+      await screen.findByText('5.0%')
+      const container = document.body.textContent ?? ''
+      if (state === 'unknown') {
+        expect((screen.getAllByText(/not visible in this container/).length)).toBeGreaterThanOrEqual(2)
+        expect(screen.queryByText(/no quota — unlimited/)).toBeNull()
+        expect(screen.queryByText('no limit set')).toBeNull()
+      } else {
+        expect(screen.getByText(/no quota — unlimited/)).toBeInTheDocument()
+        expect(screen.getByText(/no limit set/)).toBeInTheDocument()
+      }
+      expect(container).not.toContain('null cores')
+    },
+  )
 
   it('keeps one request in flight at a time', async () => {
     vi.useFakeTimers()
@@ -312,7 +297,7 @@ describe('AdminServerStatusPage', () => {
     expect(apiGet).toHaveBeenCalledWith('/api/admin/server-status')
   })
 
-  it('is admin-only like the other admin routes', async () => {
+  it('is admin-only: non-admins bounce to home without a fetch, admin users reach the page', async () => {
     apiGet.mockResolvedValue(healthy())
     mockAuth.isAdmin = false
     renderGuarded()
@@ -320,10 +305,9 @@ describe('AdminServerStatusPage', () => {
     expect(await screen.findByText('home')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Server Status' })).toBeNull()
     expect(apiGet).not.toHaveBeenCalled()
-  })
 
-  it('renders for an admin user', async () => {
-    apiGet.mockResolvedValue(healthy())
+    mockAuth.isAdmin = true
+    apiGet.mockClear()
     renderGuarded()
 
     expect(await screen.findByRole('heading', { name: 'Server Status' })).toBeInTheDocument()

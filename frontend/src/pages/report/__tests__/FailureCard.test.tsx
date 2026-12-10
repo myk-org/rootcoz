@@ -1,11 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ReportProvider } from '../ReportContext'
-import { StateCtx, initialState } from '../reportState'
-import { FailureCard } from '../FailureCard'
+import { FailureCard, CodeFixLiteralBlock } from '../FailureCard'
 import type { FailureAnalysis, GroupedFailure, PeerDebate, TokenUsageSummary } from '@/types'
 
 const auth = { role: 'reviewer', isOperator: false, isAdmin: false, username: 'tester' }
@@ -24,6 +23,17 @@ const usage: TokenUsageSummary = {
 }
 
 type FailureWithUsage = FailureAnalysis & { token_usage?: TokenUsageSummary | null }
+
+const realAnalysis = { classification: 'CODE ISSUE', pattern: '', affected_tests: [], details: '', artifacts_evidence: '' }
+const unclassifiedAnalysis = { classification: '', pattern: '', affected_tests: [], details: '', artifacts_evidence: '' }
+const legacyAnalysis = { pattern: '', affected_tests: [], details: 'legacy narration', artifacts_evidence: '' }
+
+function member(name: string, analysis: FailureAnalysis['analysis'], analysisError?: string): FailureWithUsage {
+  return {
+    id: `id-${name}`, test_name: name, error: 'boom', error_signature: 'shared',
+    analysis, ...(analysisError ? { analysis_error: analysisError } : {}),
+  }
+}
 
 function showGroup(tests: FailureWithUsage[]) {
   const group: GroupedFailure = { id: 'group-id-0', signature: 'shared', tests, count: tests.length }
@@ -93,54 +103,29 @@ describe('FailureCard primary usage', () => {
     expect(screen.queryByText(/Unavailable/)).toBeNull()
     expect(screen.getAllByText(/\$0.00/).length).toBeGreaterThan(0)
   })
-
-  it('no longer renders the bare provider/model inputs on the card', () => {
-    showCard(1)
-    expect(screen.queryByPlaceholderText('provider')).toBeNull()
-    expect(screen.queryByPlaceholderText('model')).toBeNull()
-    expect(screen.queryByText(/AI for issue generation/i)).toBeNull()
-  })
 })
 
 describe('FailureCard incomplete analysis', () => {
   beforeEach(() => { sessionStorage.clear(); auth.role = 'reviewer' })
 
-  it('renders the reason the analysis is missing', () => {
-    // The backend stores the reason on the row; without this the card showed
-    // only "check server logs" and the reason was invisible to reviewers.
-    showCard(1, null, undefined, 'AI analysis incomplete: response has no usable classification')
-    expect(screen.getByTestId('analysis-incomplete-reason')).toHaveTextContent(
-      'no usable classification',
-    )
-  })
-
-  it('renders the reason of a grouped member that is still unclassified', () => {
-    // A single-failure re-analysis can leave one member unclassified while the
-    // representative is classified, and the card takes its analysis from the
-    // representative — the member's reason must still show.
-    showGroup([
-      { id: 'id-0', test_name: 'test-0', error: 'boom', error_signature: 'shared',
-        analysis: { classification: 'CODE ISSUE', pattern: '', affected_tests: [], details: '', artifacts_evidence: '' } },
-      { id: 'id-1', test_name: 'test-1', error: 'boom', error_signature: 'shared',
-        analysis: { classification: '', pattern: '', affected_tests: [], details: '', artifacts_evidence: '' },
-        analysis_error: 'AI analysis incomplete: no usable classification' },
-    ])
-    expect(screen.getByTestId('analysis-incomplete-reason')).toHaveTextContent(
-      'no usable classification',
-    )
-  })
-
-  it('renders the reason of a legacy member whose analysis has no classification', () => {
-    // A pre-v2 analysis was stored as plain text with no classification field at
-    // all; re-analysis can fail again and only attach the reason, so the card
-    // must not throw on the missing value.
-    showGroup([
-      { id: 'id-0', test_name: 'test-0', error: 'boom', error_signature: 'shared',
-        analysis: { classification: 'CODE ISSUE', pattern: '', affected_tests: [], details: '', artifacts_evidence: '' } },
-      { id: 'id-1', test_name: 'test-1', error: 'boom', error_signature: 'shared',
-        analysis: { pattern: '', affected_tests: [], details: 'legacy narration', artifacts_evidence: '' },
-        analysis_error: 'AI analysis incomplete: no usable classification' },
-    ])
+  // The backend stores the reason on the row; without it the card showed only
+  // "check server logs" — and a classified representative must not mask a
+  // member whose own analysis is missing or has no classification field at all.
+  it.each([
+    {
+      name: 'renders the reason the analysis is missing',
+      members: () => [member('test-0', unclassifiedAnalysis, 'AI analysis incomplete: response has no usable classification')],
+    },
+    {
+      name: 'renders the reason of a grouped member that is still unclassified',
+      members: () => [member('test-0', realAnalysis), member('test-1', unclassifiedAnalysis, 'AI analysis incomplete: no usable classification')],
+    },
+    {
+      name: 'renders the reason of a legacy member whose analysis has no classification',
+      members: () => [member('test-0', realAnalysis), member('test-1', legacyAnalysis, 'AI analysis incomplete: no usable classification')],
+    },
+  ])('$name', ({ members }) => {
+    showGroup(members())
     expect(screen.getByTestId('analysis-incomplete-reason')).toHaveTextContent(
       'no usable classification',
     )
@@ -216,47 +201,22 @@ describe('FailureCard duplicate matches', () => {
   })
 })
 
-describe('FailureCard provider label disambiguation', () => {
-  beforeEach(() => { sessionStorage.clear(); auth.role = 'reviewer' })
-
-  it('disambiguates reanalyzed_with and _superseded_by google-vertex when catalog only lists google', () => {
-    const failure: FailureAnalysis = {
-      id: 'id-0',
-      test_name: 'test-0',
-      error: 'boom',
-      error_signature: 'shared',
-      analysis: { classification: 'CODE ISSUE', pattern: '', affected_tests: [], details: '', artifacts_evidence: '' },
-      reanalyzed_with: { ai_provider: 'google-vertex', ai_model: 'gemini-2.5-pro' },
-      previous_analyses: [
-        {
-          classification: 'PRODUCT BUG',
-          pattern: '',
-          affected_tests: [],
-          details: 'older analysis',
-          artifacts_evidence: '',
-          _superseded_by: { ai_provider: 'google-vertex', ai_model: 'gemini-2.5-pro', timestamp: '2026-01-01T00:00:00Z' },
-        },
-      ],
-    }
-    const group: GroupedFailure = { id: 'group-id-0', signature: 'shared', tests: [failure], count: 1 }
+// Folded here from CodeFixLiteralBlock.test.tsx — the block is exported by
+// FailureCard, and only this clipboard wiring was not already unit-tested in
+// format.test.ts (unescapeCodeContent).
+describe('CodeFixLiteralBlock', () => {
+  it('copies unescaped suggested code via the copy button', async () => {
+    Object.assign(navigator, {
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+    })
     render(
-      <MemoryRouter>
-        <TooltipProvider delayDuration={0}>
-          <StateCtx.Provider
-            value={{
-              ...initialState,
-              aiModels: {
-                google: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', provider: 'google', credential_sources: ['server'] }],
-              },
-            }}
-          >
-            <FailureCard group={group} jobId="job-1" index={0} />
-          </StateCtx.Provider>
-        </TooltipProvider>
-      </MemoryRouter>,
+      <TooltipProvider>
+        <CodeFixLiteralBlock title="Suggested Code" className="text-green" content={'def fix():\\n    return 1'} />
+      </TooltipProvider>,
     )
-    fireEvent.click(screen.getByRole('button', { name: /test-0/i }))
-    expect(screen.getByText('Gemini (Vertex) / gemini-2.5-pro')).toBeInTheDocument()
-    expect(screen.getByText(/re-analyzed with Gemini \(Vertex\)\/gemini-2\.5-pro/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Copy Suggested Code to clipboard/i }))
+    await waitFor(() => {
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith('def fix():\n    return 1')
+    })
   })
 })

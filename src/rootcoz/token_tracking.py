@@ -228,6 +228,7 @@ async def record_ai_usage(
             session_id=getattr(result, "transcript_session_id", None)
             or getattr(result, "session_id", None)
             or "",
+            thinking_level=getattr(result, "thinking_level", "") or "",
         )
         if group and group[0] == job_id:
             logger.info(
@@ -294,6 +295,7 @@ async def build_token_usage_summary(
                 duration_ms=rec["duration_ms"],
                 success=_row_success(rec),
                 cost_partial=bool(rec.get("cost_partial")),
+                thinking_level=rec.get("thinking_level") or "",
             )
             for rec in records
         ]
@@ -333,6 +335,7 @@ def summarize_token_usage(records: list[dict[str, Any]]) -> TokenUsageSummary:
                 duration_ms=rec["duration_ms"],
                 success=_row_success(rec),
                 cost_partial=bool(rec.get("cost_partial")),
+                thinking_level=rec.get("thinking_level") or "",
             )
         )
         total_input += rec["input_tokens"]

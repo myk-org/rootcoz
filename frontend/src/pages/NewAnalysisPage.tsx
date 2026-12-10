@@ -21,10 +21,12 @@ import { Section } from '@/components/shared/Section'
 import { Toggle } from '@/components/shared/Toggle'
 import { FieldLabel } from '@/components/shared/FieldLabel'
 import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
-import { isAnalysisFormAiUnavailable, normalizeProvider, useAiSelection, useProviderCatalog } from '@/lib/providerCatalog'
+import { isAnalysisFormAiUnavailable, isModelReasoningSupported, normalizeProvider, useAiSelection, useProviderCatalog } from '@/lib/providerCatalog'
 import { CredentialAccessNotice } from '@/components/shared/CredentialAccessNotice'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
+import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
+import { toPeerApiPayload } from '@/lib/peerConfigs'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { Send, Upload, Loader2, Link2, X } from 'lucide-react'
@@ -122,6 +124,8 @@ export function NewAnalysisPage() {
   // AI configuration — the pair itself comes from the one selection hook below, so an
   // unserved stored default is no selection here exactly as on the other surfaces (#591).
   const [storedAi, setStoredAi] = useState({ provider: '', model: '' })
+  const [defaultThinkingLevel, setDefaultThinkingLevel] = useState('off')
+  const [aiThinkingLevel, setAiThinkingLevel] = useState('')
   const [aiCallTimeout, setAiCallTimeout] = useState<number | undefined>(undefined)
   const [rawPrompt, setRawPrompt] = useState('')
 
@@ -173,6 +177,7 @@ export function NewAnalysisPage() {
       if (cancelled || resolved) return
       // Read only: the hook judges it against the catalog and never writes it back.
       setStoredAi({ provider: normalizeProvider(defaults.ai_provider ?? ''), model: defaults.ai_model ?? '' })
+      setDefaultThinkingLevel(defaults.ai_thinking_level || 'off')
       setAiCallTimeout(defaults.ai_call_timeout)
       setTestsRepoUrl(defaults.tests_repo_url)
       if (defaults.tests_repo_ref) setTestsRepoRef(defaults.tests_repo_ref)
@@ -193,6 +198,7 @@ export function NewAnalysisPage() {
             id: crypto.randomUUID(),
             ai_provider: normalizeProvider(p.ai_provider),
             ai_model: p.ai_model,
+            ...(p.thinking_level ? { thinking_level: p.thinking_level } : {}),
           }))
         )
       }
@@ -229,9 +235,8 @@ export function NewAnalysisPage() {
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const { providers, providerStatus } = useProviderCatalog()
-  // "Server default" is a legal answer here (empty pair = no override), so a remembered
-  // empty pair falls back to the server default instead of reading as no selection (#591).
-  const { aiProvider, aiModel, setAiPair } = useAiSelection(storedAi.provider, storedAi.model, { respectCleared: false })
+  // Always start from the server-configured default; overrides stay scoped to this form (#770).
+  const { aiProvider, aiModel, setAiPair } = useAiSelection(storedAi.provider, storedAi.model)
 
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
@@ -443,11 +448,16 @@ export function NewAnalysisPage() {
     setSubmitting(true)
     setError('')
     try {
+      const effectiveThinkingLevel =
+        isModelReasoningSupported(providers, aiProvider, aiModel) === false
+          ? (aiThinkingLevel ? 'off' : '')
+          : aiThinkingLevel
       const commonFields: Record<string, unknown> = {
         // Always include user-entered fields. With no selection both keys are omitted on
         // purpose: the server then resolves its own stored default (`_resolve_ai_config_allow_defer`).
         ...(aiProvider && { ai_provider: aiProvider }),
         ...(aiModel && { ai_model: aiModel }),
+        ...(effectiveThinkingLevel && { ai_thinking_level: effectiveThinkingLevel }),
         ...(aiCallTimeout !== undefined && { ai_call_timeout: aiCallTimeout }),
         ...(rawPrompt && { raw_prompt: rawPrompt }),
         ...(jiraUserToggled && { enable_jira: enableJira }),
@@ -456,7 +466,7 @@ export function NewAnalysisPage() {
         ...(testsRepoUrl && { tests_repo_url: testsRepoRef ? `${testsRepoUrl}:${testsRepoRef}` : testsRepoUrl }),
         // Peers: send configs when enabled, send [] to explicitly disable
         ...(enablePeers && peerConfigs.length > 0
-          ? { peer_ai_configs: peerConfigs.map(({ ai_provider, ai_model }) => ({ ai_provider, ai_model })) }
+          ? { peer_ai_configs: toPeerApiPayload(peerConfigs) }
           : !enablePeers ? { peer_ai_configs: [] } : {}
         ),
         // Additional repos: send [] when list is empty to explicitly clear
@@ -925,6 +935,18 @@ export function NewAnalysisPage() {
                 forceServer={false}
               />
             </div>
+            <div className="space-y-1.5">
+              <FieldLabel>Thinking Level</FieldLabel>
+              <ThinkingLevelPicker
+                value={aiThinkingLevel}
+                onChange={setAiThinkingLevel}
+                provider={aiProvider}
+                model={aiModel}
+                allowInherit
+                inheritLabel={`Default (${defaultThinkingLevel})`}
+                label="AI thinking level"
+              />
+            </div>
             {!canUseServerProviders && !canUseFreeProviders && <CredentialAccessNotice className="mt-2" />}
             <div className="space-y-1.5">
               <FieldLabel>Raw Prompt</FieldLabel>
@@ -957,6 +979,7 @@ export function NewAnalysisPage() {
                 maxRounds={maxRounds}
                 setMaxRounds={setMaxRounds}
                 forceServer={false}
+                primaryThinkingLevel={aiThinkingLevel || defaultThinkingLevel}
               />
             )}
           </Section>

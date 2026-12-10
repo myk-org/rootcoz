@@ -1160,8 +1160,9 @@ class RootCozClient:
         tier: str = "",
         version: str = "",
         waiver: dict[str, Any] | None = None,
+        build_url: str = "",
     ) -> None:
-        """Attach optional display/metadata fields to an analyze/submit payload."""
+        """Attach optional display/metadata/build fields to an analyze/submit payload."""
         if name:
             body["name"] = name
         if tags:
@@ -1176,11 +1177,31 @@ class RootCozClient:
             body["version"] = version
         if waiver is not None:
             body["waiver"] = waiver
+        if build_url:
+            body["build_url"] = build_url
+
+    @staticmethod
+    def _validate_positive_build_number(
+        build_number: int | None, *, required_for: str = ""
+    ) -> int | None:
+        """Validate a positive JS/SQLite-safe build number."""
+        from rootcoz.config import MAX_SAFE_BUILD_NUMBER
+
+        if build_number is None:
+            if required_for:
+                raise ValueError(f"build_number must be positive for {required_for}")
+            return None
+        if isinstance(build_number, bool) or build_number <= 0:
+            suffix = f" for {required_for}" if required_for else ""
+            raise ValueError(f"build_number must be positive{suffix}")
+        if build_number > MAX_SAFE_BUILD_NUMBER:
+            raise ValueError(f"build_number must be at most {MAX_SAFE_BUILD_NUMBER}")
+        return build_number
 
     def analyze(
         self,
         job_name: str | None = None,
-        build_number: int = 0,
+        build_number: int | None = None,
         *,
         name: str = "",
         tags: list[str] | None = None,
@@ -1189,6 +1210,7 @@ class RootCozClient:
         tier: str = "",
         version: str = "",
         waiver: dict[str, Any] | None = None,
+        build_url: str = "",
         endpoint: str = "/analyze",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1200,7 +1222,8 @@ class RootCozClient:
         Args:
             job_name: Jenkins job name (required when type=jenkins) or optional
                 explicit job name (when type=raw).
-            build_number: Jenkins build number (when type=jenkins).
+            build_number: Jenkins build number (required when type=jenkins) or
+                optional positive build number (when type=raw).
             name: Display name for this analysis on the dashboard.
             tags: Optional list of tags for categorization.
             labels: Optional job-side labels to merge into
@@ -1211,6 +1234,7 @@ class RootCozClient:
             waiver: Optional WaiverDB gating metadata dict
                 (``subject_type``, ``subject_identifier``, ``product_version``,
                 ``testcases``).
+            build_url: Optional CI build URL (for type=raw).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields (type, prow_job_name, build_id, etc.).
 
@@ -1222,9 +1246,11 @@ class RootCozClient:
         if body["type"] == "jenkins":
             if not job_name:
                 raise ValueError("job_name is required for Jenkins analysis")
-            if build_number <= 0:
-                raise ValueError("build_number must be positive for Jenkins analysis")
-            body["build_number"] = build_number
+            body["build_number"] = self._validate_positive_build_number(
+                build_number, required_for="Jenkins analysis"
+            )
+        elif body["type"] == "raw" and build_number is not None:
+            body["build_number"] = self._validate_positive_build_number(build_number)
         if job_name is not None and body["type"] in ("jenkins", "raw"):
             body["job_name"] = job_name
         self._apply_optional_analysis_fields(
@@ -1236,6 +1262,7 @@ class RootCozClient:
             tier=tier,
             version=version,
             waiver=waiver,
+            build_url=build_url,
         )
         return self._request(
             "POST",
@@ -1247,7 +1274,7 @@ class RootCozClient:
     def submit(
         self,
         job_name: str | None = None,
-        build_number: int = 0,
+        build_number: int | None = None,
         *,
         name: str = "",
         tags: list[str] | None = None,
@@ -1256,6 +1283,7 @@ class RootCozClient:
         tier: str = "",
         version: str = "",
         waiver: dict[str, Any] | None = None,
+        build_url: str = "",
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue CI ingest without AI. POST /submit"""
@@ -1269,6 +1297,7 @@ class RootCozClient:
             tier=tier,
             version=version,
             waiver=waiver,
+            build_url=build_url,
             endpoint="/submit",
             **kwargs,
         )
@@ -1279,6 +1308,8 @@ class RootCozClient:
         *,
         name: str = "",
         job_name: str = "",
+        build_number: int | None = None,
+        build_url: str = "",
         tags: list[str] | None = None,
         labels: list[str] | None = None,
         team: str = "",
@@ -1294,6 +1325,8 @@ class RootCozClient:
             raw_xml: JUnit XML content as a string.
             name: Display name for this analysis on the dashboard.
             job_name: Optional explicit job name (overrides JUnit ``<testsuite name>``).
+            build_number: Optional positive CI build number.
+            build_url: Optional CI build URL (http/https).
             tags: Optional list of tags for categorization.
             labels: Optional job-side labels to merge into
                 ``job_metadata.labels``.
@@ -1314,6 +1347,8 @@ class RootCozClient:
         body["raw_xml"] = raw_xml
         if job_name:
             body["job_name"] = job_name
+        if build_number is not None:
+            body["build_number"] = self._validate_positive_build_number(build_number)
         self._apply_optional_analysis_fields(
             body,
             name=name,
@@ -1323,6 +1358,7 @@ class RootCozClient:
             tier=tier,
             version=version,
             waiver=waiver,
+            build_url=build_url,
         )
         return self._request(
             "POST",
@@ -1337,6 +1373,8 @@ class RootCozClient:
         *,
         name: str = "",
         job_name: str = "",
+        build_number: int | None = None,
+        build_url: str = "",
         tags: list[str] | None = None,
         labels: list[str] | None = None,
         team: str = "",
@@ -1350,6 +1388,8 @@ class RootCozClient:
             raw_xml,
             name=name,
             job_name=job_name,
+            build_number=build_number,
+            build_url=build_url,
             tags=tags,
             labels=labels,
             team=team,
@@ -2529,12 +2569,17 @@ class RootCozClient:
         job_id: str,
         ai_provider: str,
         ai_model: str,
+        *,
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Start preparing a chat; the response is a 202 until the session exists."""
+        body: dict[str, Any] = {"ai_provider": ai_provider, "ai_model": ai_model}
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST",
             f"/api/chat/{job_id}/init",
-            json={"ai_provider": ai_provider, "ai_model": ai_model},
+            json=body,
             accept_statuses=(202,),
         )
 
@@ -2553,6 +2598,7 @@ class RootCozClient:
         message: str,
         ai_provider: str = "",
         ai_model: str = "",
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Send a chat message and queue AI processing. POST /api/chat/{job_id}"""
         body: dict[str, Any] = {"message": message}
@@ -2560,6 +2606,8 @@ class RootCozClient:
             body["ai_provider"] = ai_provider
         if ai_model:
             body["ai_model"] = ai_model
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST", f"/api/chat/{job_id}", json=body, accept_statuses=(202,)
         )
@@ -2585,12 +2633,17 @@ class RootCozClient:
         self,
         ai_provider: str,
         ai_model: str,
+        *,
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Start admin chat with an explicit provider/model."""
+        body: dict[str, Any] = {"ai_provider": ai_provider, "ai_model": ai_model}
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST",
             "/api/admin/chat/init",
-            json={"ai_provider": ai_provider, "ai_model": ai_model},
+            json=body,
         )
 
     def get_admin_chat_history(
@@ -2607,6 +2660,7 @@ class RootCozClient:
         message: str,
         ai_provider: str = "",
         ai_model: str = "",
+        thinking_level: str = "",
     ) -> dict[str, Any]:
         """Send admin chat message. POST /api/admin/chat"""
         body: dict[str, Any] = {"message": message}
@@ -2614,6 +2668,8 @@ class RootCozClient:
             body["ai_provider"] = ai_provider
         if ai_model:
             body["ai_model"] = ai_model
+        if thinking_level:
+            body["thinking_level"] = thinking_level
         return self._request(
             "POST", "/api/admin/chat", json=body, accept_statuses=(202,)
         )
@@ -2668,6 +2724,72 @@ class RootCozClient:
                 detail = response.text
             raise RootCozError(status_code=response.status_code, detail=detail)
         return response.content
+
+    # -- Admin Support Chat (#752) ----------------------------------------
+
+    def get_support_chat_config(self) -> dict[str, Any]:
+        """Get Support Chat configuration. GET /api/admin/support-chat/config"""
+        return self._request("GET", "/api/admin/support-chat/config")
+
+    def init_support_chat(self) -> dict[str, Any]:
+        """Initialize Support Chat session. POST /api/admin/support-chat/init"""
+        return self._request("POST", "/api/admin/support-chat/init")
+
+    def get_support_chat_history(
+        self, limit: int = 200, offset: int = 0
+    ) -> dict[str, Any]:
+        """Get Support Chat history and proposals. GET /api/admin/support-chat"""
+        params: dict[str, Any] = {"limit": limit}
+        if offset:
+            params["offset"] = offset
+        return self._request("GET", "/api/admin/support-chat", params=params)
+
+    def send_support_chat_message(self, message: str) -> dict[str, Any]:
+        """Queue a Support Chat message. POST /api/admin/support-chat"""
+        return self._request(
+            "POST",
+            "/api/admin/support-chat",
+            json={"message": message},
+            accept_statuses=(202,),
+        )
+
+    def abort_support_chat(self) -> dict[str, Any]:
+        """Abort the active Support Chat turn. POST /api/admin/support-chat/abort"""
+        return self._request("POST", "/api/admin/support-chat/abort")
+
+    def clear_support_chat(self) -> dict[str, Any]:
+        """Conditionally clear Support Chat history and proposals."""
+        version = self.get_support_chat_history()["active_session_version"]
+        return self._request(
+            "DELETE",
+            "/api/admin/support-chat",
+            headers={"If-Match": version},
+        )
+
+    def list_support_chat_proposals(self, session_version: str = "") -> dict[str, Any]:
+        """List Support Chat proposals. GET /api/admin/support-chat/proposals"""
+        params: dict[str, Any] = {}
+        if session_version:
+            params["session_version"] = session_version
+        return self._request(
+            "GET",
+            "/api/admin/support-chat/proposals",
+            params=params or None,
+        )
+
+    def apply_support_chat_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Apply a pending Support Chat proposal. POST /api/admin/support-chat/proposals/{id}/apply"""
+        return self._request(
+            "POST",
+            f"/api/admin/support-chat/proposals/{proposal_id}/apply",
+        )
+
+    def cancel_support_chat_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Cancel a pending Support Chat proposal. POST /api/admin/support-chat/proposals/{id}/cancel"""
+        return self._request(
+            "POST",
+            f"/api/admin/support-chat/proposals/{proposal_id}/cancel",
+        )
 
     # -- Reports ----------------------------------------------------------
 

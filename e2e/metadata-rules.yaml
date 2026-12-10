@@ -1,0 +1,25 @@
+# Demo metadata rules for the local E2E stack (`./e2e/run.sh up`).
+#
+# Purely generic sample data: these rules match the demo jobs served by
+# e2e/mock-servers (`demo-app-*`, `demo-team/*`, `*-gating`, `*-e2e-*`).
+#
+# Matching: a pattern containing a named capture group `(?P<...>)` is matched as a
+# full regex (the group feeds `version`); every other pattern is matched as a glob
+# via fnmatch, where `.` is a literal dot.
+#
+# Loaded by RootCoz through METADATA_RULES_FILE (see src/rootcoz/metadata_rules.py).
+metadata_rules:
+  - pattern: 'demo-app-(?P<version>\d+\.\d+)-.*'
+    team: demo
+
+  # Named group on purpose: a named group switches this rule to regex mode, so
+  # `demo-team/anything` matches. Written as a bare glob it would need `/*`.
+  - pattern: 'demo-team/(?P<name>.*)'
+    team: demo
+
+  - pattern: '*-gating'
+    tier: tier-2
+    labels: [gating]
+
+  - pattern: '*-e2e-*'
+    labels: [e2e]

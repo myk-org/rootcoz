@@ -1,0 +1,6 @@
+# Local runtime/test artifacts that must never be committed.
+**/testReport.json
+tls/*.pem
+tls/*.crt
+__pycache__/
+.pytest_cache/

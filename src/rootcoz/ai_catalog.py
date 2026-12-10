@@ -179,26 +179,42 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
     except sqlite3.Error, OSError:
         ai_client.logger.warning("Unable to load key-scoped server provider models")
 
+    friendly_catalog = ai_client.build_friendly_catalog(catalog)
+    live_reasoning: dict[tuple[str, str], bool] = {
+        (prov.lower(), entry["id"]): entry["reasoning"]
+        for prov, entries in friendly_catalog.items()
+        for entry in entries
+        if isinstance(entry.get("reasoning"), bool)
+    }
+
     def _key_scoped_entries(
         provider: str, scoped_rows: dict[str, dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        entries = [
-            {
-                "id": model,
-                "name": row.get("name") or model,
-                "provider": provider,
-                "source": "api",
-                "capabilities": row.get("capabilities") or {},
-            }
-            for model, row in sorted(scoped_rows.items())
-            if model and ai_client._listing_entry_usable(row)
-        ]
+        entries = []
+        for model, row in sorted(scoped_rows.items()):
+            if not (model and ai_client._listing_entry_usable(row)):
+                continue
+            reasoning = (
+                row["reasoning"]
+                if isinstance(row.get("reasoning"), bool)
+                else live_reasoning.get((provider.lower(), model))
+            )
+            entries.append(
+                {
+                    "id": model,
+                    "name": row.get("name") or model,
+                    "provider": provider,
+                    "source": "api",
+                    "capabilities": row.get("capabilities") or {},
+                    **({"reasoning": reasoning} if isinstance(reasoning, bool) else {}),
+                }
+            )
         for entry in entries:
             ai_client._mark_session_support(provider, entry, declared_session_models)
         return entries
 
     seen_catalog_providers: set[str] = set()
-    for provider, entries in ai_client.build_friendly_catalog(catalog).items():
+    for provider, entries in friendly_catalog.items():
         seen_catalog_providers.add(provider.lower())
         if active is not None and not ai_client.is_server_provider_active(provider):
             continue
@@ -292,6 +308,8 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                 if pair in pairs:
                     pairs[pair]["credential_sources"].insert(0, "user")
                     pairs[pair]["verified"] = True
+                    if isinstance(entry.get("reasoning"), bool):
+                        pairs[pair]["reasoning"] = entry["reasoning"]
                     target = pairs[pair]
                 else:
                     pairs[pair] = {
@@ -302,11 +320,19 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
                         "credential_sources": ["user"],
                         "can_use_server_providers": allowed,
                         "verified": listing,
+                        **(
+                            {"reasoning": entry["reasoning"]}
+                            if isinstance(entry.get("reasoning"), bool)
+                            else {}
+                        ),
                     }
                     target = pairs[pair]
                 if listing:
                     ai_client._mark_session_support(
-                        provider, entry, declared_session_models, mark_on=target
+                        provider,
+                        entry,
+                        declared_session_models,
+                        mark_on=target,
                     )
                 usable.add(pair)
             status[provider]["model_count"] = len(usable)
@@ -386,6 +412,7 @@ async def resolve_ai_selection(
     model: str,
     *,
     username: str | None = None,
+    preferred_source: CredentialSource | None = None,
 ) -> ResolvedAiSelection:
     """Validate an exact pair (or unambiguous legacy route) and return its source."""
     provider = ai_client.normalize_provider(provider)
@@ -404,7 +431,12 @@ async def resolve_ai_selection(
             if entry["id"] == model and (
                 entry["verified"] or "server" in entry["credential_sources"]
             ):
-                source = cast(CredentialSource, entry["credential_sources"][0])
+                if preferred_source == "server":
+                    if "server" not in entry["credential_sources"]:
+                        continue
+                    source: CredentialSource = "server"
+                else:
+                    source = cast(CredentialSource, entry["credential_sources"][0])
                 if unavailable and source != "server":
                     continue
                 if source == "server":
@@ -421,37 +453,38 @@ async def resolve_ai_selection(
                     model=model,
                     credential_source=source,
                 )
-        if rejected_key:
-            raise ai_client.RejectedUserKeyError(
-                f"Your stored key for provider '{provider}' was rejected by the"
-                f" provider and the server pool does not serve {provider}/{model}:"
-                " update or remove the key, then retry"
-            )
-        if unavailable:
-            raise ValueError(
-                "Key-scoped model discovery unavailable; retry or select server credentials"
-            )
-        if provider in status and status[provider]["modelListingSupported"]:
-            raise ValueError(
-                f"Unknown Pi-sidecar provider/model pair: {provider}/{model}"
-            )
-        # Manual IDs require an affirmative no-listing response for this key.
-        if (
-            model
-            and provider in status
-            and not status[provider]["modelListingSupported"]
-        ):
-            logger.debug(
-                "Resolved manual-only AI selection user=%s provider=%s model=%s source=user",
-                effective_user,
-                provider,
-                model,
-            )
-            return ResolvedAiSelection(
-                provider=provider,
-                model=model,
-                credential_source="user",
-            )
+        if preferred_source != "server":
+            if rejected_key:
+                raise ai_client.RejectedUserKeyError(
+                    f"Your stored key for provider '{provider}' was rejected by the"
+                    f" provider and the server pool does not serve {provider}/{model}:"
+                    " update or remove the key, then retry"
+                )
+            if unavailable:
+                raise ValueError(
+                    "Key-scoped model discovery unavailable; retry or select server credentials"
+                )
+            if provider in status and status[provider]["modelListingSupported"]:
+                raise ValueError(
+                    f"Unknown Pi-sidecar provider/model pair: {provider}/{model}"
+                )
+            # Manual IDs require an affirmative no-listing response for this key.
+            if (
+                model
+                and provider in status
+                and not status[provider]["modelListingSupported"]
+            ):
+                logger.debug(
+                    "Resolved manual-only AI selection user=%s provider=%s model=%s source=user",
+                    effective_user,
+                    provider,
+                    model,
+                )
+                return ResolvedAiSelection(
+                    provider=provider,
+                    model=model,
+                    credential_source="user",
+                )
         # scoped catalog withdrew this pair's server source — the administrator
         # deactivated the provider or deselected the model — so say why.
         friendly_catalog = ai_client.build_friendly_catalog(

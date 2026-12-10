@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from rootcoz import get_child_logger
-from rootcoz.ai_client import call_ai_once
+from rootcoz.ai_client import DEFAULT_THINKING_LEVEL, call_ai_once
 from rootcoz.attribution import AiProvenance, apply_ai_attribution, build_ai_attribution
 from rootcoz.config import Settings
 from rootcoz.error_messages import jira_api_base_unresolved_message
@@ -272,6 +272,7 @@ async def _generate_issue_content_via_ai(
             ai_model=ai_model,
             ai_call_timeout=ai_call_timeout,
             tools=[],
+            thinking_level=DEFAULT_THINKING_LEVEL,
             accept_turn=lambda text: _parse_ai_issue_response(text) is not None,
         )
     except (

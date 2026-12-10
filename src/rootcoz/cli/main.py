@@ -32,6 +32,7 @@ from rootcoz.cli.config import (
 from rootcoz.cli.output import print_output
 from rootcoz.config import (
     MAX_GREENWAVE_TESTCASES,
+    MAX_SAFE_BUILD_NUMBER,
     MAX_WAIVER_TESTCASE_LEN,
     RESULTS_RETENTION_DAYS_MAX,
     SQLITE_INT_MAX,
@@ -194,6 +195,14 @@ _ProviderOpt = Annotated[
     ),
 ]
 _ModelOpt = Annotated[str, typer.Option("--model", help="AI model to use.")]
+_AiThinkingLevelOpt = Annotated[
+    str,
+    typer.Option(
+        "--ai-thinking-level",
+        envvar="AI_THINKING_LEVEL",
+        help="AI thinking level for reasoning models (off, minimal, low, medium, high, xhigh, max).",
+    ),
+]
 _JiraToggleOpt = Annotated[
     bool | None,
     typer.Option(
@@ -288,8 +297,8 @@ _PeersOpt = Annotated[
     str,
     typer.Option(
         "--peers",
-        help='Peer AI configs as "provider:model,provider:model" '
-        '(e.g. "claude:claude-sonnet-4-6,gemini:gemini-2.5-pro").',
+        help='Peer AI configs as "provider:model[:thinking=level],..." '
+        '(e.g. "claude:claude-sonnet-4-6:thinking=high,gemini:gemini-2.5-pro").',
     ),
 ]
 _PeerMaxRoundsOpt = Annotated[
@@ -1014,6 +1023,13 @@ _EXCLUDE_TAG_OPTION = typer.Option(
 _SUBMITTED_BY_OPTION = typer.Option(
     [], "--submitted-by", help="Filter by submitter (can repeat, substring match)."
 )
+_REVIEW_STATUS_HELP = (
+    "Filter: all, reviewed (at least 1 saved review record), "
+    "not_reviewed (jobs with failures and no reviews yet; excludes 0-failure runs), "
+    "partially_reviewed (some, but not all, failures reviewed), "
+    "has_unreviewed (jobs with unreviewed failures remaining: not_reviewed + partially_reviewed), "
+    "fully_reviewed (all failures reviewed)."
+)
 
 
 @results_app.command("dashboard")
@@ -1025,10 +1041,7 @@ def dashboard(
     review_status: str = typer.Option(
         "all",
         "--review-status",
-        help=(
-            "Filter: all, reviewed (at least 1 saved review record), not_reviewed "
-            "(jobs with failures and no reviews yet; excludes 0-failure runs)."
-        ),
+        help=_REVIEW_STATUS_HELP,
     ),
     analysis_state: str = typer.Option(
         "",
@@ -1784,6 +1797,7 @@ def _apply_common_config_defaults(
         "github_token": cfg.github_token,
         "ai_provider": cfg.ai_provider,
         "ai_model": cfg.ai_model,
+        "ai_thinking_level": cfg.ai_thinking_level,
     }
     if include_jenkins:
         _cfg_str_fields.update(
@@ -1843,6 +1857,19 @@ def _apply_common_config_defaults(
             extras["jenkins_ssl_verify"] = cfg.jenkins_ssl_verify
         if cfg.wait_for_completion is not None:
             extras["wait_for_completion"] = cfg.wait_for_completion
+
+
+def _parse_cli_thinking_level(raw: str) -> str:
+    """Validate an optional CLI thinking-level flag and exit cleanly on error."""
+    if not raw:
+        return ""
+    from rootcoz.ai_client import validate_optional_thinking_level
+
+    try:
+        return validate_optional_thinking_level(raw) or ""
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from None
 
 
 def _apply_common_cli_overrides(
@@ -2011,8 +2038,17 @@ def analyze(
         "--build-number",
         "-b",
         help=(
-            "Build number (Jenkins) or Prow build ID as numeric string "
-            "(required for jenkins and prow sources)."
+            "Build number (Jenkins; optional positive integer for file/raw) "
+            "or Prow build ID as numeric string (required for jenkins and prow sources)."
+        ),
+    ),
+    build_url: str = typer.Option(
+        "",
+        "--build-url",
+        "--ci-build-url",
+        help=(
+            "Optional CI build URL for file/raw uploads (http:// or https://; "
+            "linked in RootCoz UI and Datadog events)."
         ),
     ),
     xml_file: str = typer.Option(
@@ -2045,6 +2081,7 @@ def analyze(
     name: _NameOpt = "",
     provider: _ProviderOpt = "",
     model: _ModelOpt = "",
+    ai_thinking_level: _AiThinkingLevelOpt = "",
     jira: _JiraToggleOpt = None,
     jenkins_url: str = typer.Option(
         "", "--jenkins-url", envvar="JENKINS_URL", help="Jenkins server URL."
@@ -2234,6 +2271,11 @@ def analyze(
         "--ai-call-timeout": ai_call_timeout,
     }
     jenkins_build_number = 0
+    file_or_raw_build_number: int | None = None
+    clean_build_url = ""
+    build_number_explicit = (
+        ctx.get_parameter_source("build_number") == ParameterSource.COMMANDLINE
+    )
     if source == "jenkins":
         try:
             jenkins_build_number = int(build_number)
@@ -2251,6 +2293,41 @@ def analyze(
             jenkins_artifacts_max_size_mb
         )
         _positive_int_fields["--jenkins-timeout"] = jenkins_timeout
+    elif source in ("file", "raw") and (build_number or build_number_explicit):
+        try:
+            file_or_raw_build_number = int(build_number)
+        except ValueError:
+            typer.echo(
+                "Error: --build-number must be a positive integer.",
+                err=True,
+            )
+            raise typer.Exit(1) from None
+        if (
+            file_or_raw_build_number <= 0
+            or file_or_raw_build_number > MAX_SAFE_BUILD_NUMBER
+        ):
+            typer.echo(
+                f"Error: --build-number must be between 1 and {MAX_SAFE_BUILD_NUMBER}.",
+                err=True,
+            )
+            raise typer.Exit(1)
+
+    if build_url:
+        if source not in ("file", "raw"):
+            typer.echo(
+                "Error: --build-url is only supported for --source file and --source raw.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        from rootcoz.url_utils import normalize_build_url
+
+        try:
+            clean_build_url = (
+                normalize_build_url(build_url, field_name="--build-url") or ""
+            )
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from None
     for flag_name, flag_value in _positive_int_fields.items():
         if flag_value is not None and flag_value <= 0:
             typer.echo(f"Error: {flag_name} must be greater than 0.", err=True)
@@ -2267,6 +2344,8 @@ def analyze(
     cfg = _state.get("server_config")
     _apply_common_config_defaults(cfg, extras, include_jenkins=(source == "jenkins"))
 
+    ai_thinking_level = _parse_cli_thinking_level(ai_thinking_level)
+
     # CLI flags override config (highest priority).
     _apply_common_cli_overrides(
         extras,
@@ -2274,6 +2353,7 @@ def analyze(
         model=model,
         jira=jira,
         str_fields={
+            "ai_thinking_level": ai_thinking_level,
             "jenkins_url": jenkins_url,
             "jenkins_user": jenkins_user,
             "jenkins_password": jenkins_password,
@@ -2393,7 +2473,9 @@ def analyze(
             post = client.submit if ingest_only else client.analyze
             data = post(
                 job_name=job_name if (job_name or job_name_explicit) else None,
+                build_number=file_or_raw_build_number,
                 name=name,
+                build_url=clean_build_url,
                 type="raw",
                 **extras,
             )
@@ -2418,7 +2500,14 @@ def analyze(
                 typer.echo(f"Error: cannot read XML file '{xml_file}': {exc}", err=True)
                 raise typer.Exit(1) from None
             post_file = client.submit_file if ingest_only else client.analyze_file
-            data = post_file(raw_xml, name=name, job_name=job_name, **extras)
+            data = post_file(
+                raw_xml,
+                name=name,
+                job_name=job_name,
+                build_number=file_or_raw_build_number,
+                build_url=clean_build_url,
+                **extras,
+            )
     except RootCozError as err:
         _handle_error(err)
 
@@ -6717,11 +6806,24 @@ def _init_terminal(history: dict[str, Any]) -> dict[str, Any] | None:
 
 def _reply_terminal(
     user_msg_id: int | None,
+    *,
+    assistant_msg_id: int | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
-    """The assistant row after ``user_msg_id`` that stopped being pending."""
+    """The assistant row for this turn that stopped being pending."""
 
     def predicate(history: dict[str, Any]) -> dict[str, Any] | None:
-        for message in reversed(history.get("messages", [])):
+        messages = history.get("messages", [])
+        if assistant_msg_id is not None:
+            for message in reversed(messages):
+                if (
+                    message.get("role") == "assistant"
+                    and message.get("id") == assistant_msg_id
+                ):
+                    if message.get("status") in ("completed", "failed"):
+                        return message
+                    return None
+            return None
+        for message in reversed(messages):
             if (
                 message.get("role") == "assistant"
                 and user_msg_id
@@ -6771,12 +6873,22 @@ def chat_init(
     job_id: str = typer.Argument(help="Job ID to initialize chat for."),
     ai_provider: str = typer.Option(..., "--provider", "-p", help="AI provider."),
     ai_model: str = typer.Option(..., "--model", "-m", help="AI model."),
+    thinking_level: str = typer.Option(
+        "",
+        "--thinking-level",
+        help="Thinking level (off, minimal, low, medium, high, xhigh, max).",
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Start chat with an explicit model, and wait for it to be ready."""
+    thinking_level = _parse_cli_thinking_level(thinking_level)
     _run_client_command(
         json_output,
-        lambda c: c.init_chat(job_id, ai_provider, ai_model),
+        lambda c: (
+            c.init_chat(job_id, ai_provider, ai_model, thinking_level=thinking_level)
+            if thinking_level
+            else c.init_chat(job_id, ai_provider, ai_model)
+        ),
         emit_output=False,
         quiet=True,
     )
@@ -6941,12 +7053,22 @@ app.add_typer(admin_chat_app, name="admin-chat")
 def admin_chat_init(
     ai_provider: str = typer.Option(..., "--provider", "-p"),
     ai_model: str = typer.Option(..., "--model", "-m"),
+    thinking_level: str = typer.Option(
+        "",
+        "--thinking-level",
+        help="Thinking level (off, minimal, low, medium, high, xhigh, max).",
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Start an admin chat explicitly."""
+    thinking_level = _parse_cli_thinking_level(thinking_level)
     data = _run_client_command(
         json_output,
-        lambda c: c.init_admin_chat(ai_provider, ai_model),
+        lambda c: (
+            c.init_admin_chat(ai_provider, ai_model, thinking_level=thinking_level)
+            if thinking_level
+            else c.init_admin_chat(ai_provider, ai_model)
+        ),
         emit_output=False,
     )
     if not _state.get("json", False):
@@ -7105,6 +7227,214 @@ def admin_chat_download_artifact(
         typer.echo(f"Downloaded to {out_path} ({len(content)} bytes)")
 
 
+# -- Admin Support Chat (#752) ------------------------------------------------
+
+admin_support_chat_app = typer.Typer(
+    help="Admin Support Chat assistant.", no_args_is_help=True
+)
+admin_app.add_typer(admin_support_chat_app, name="support-chat")
+
+
+@admin_support_chat_app.command("config")
+def admin_support_chat_config(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Show Support Chat server configuration."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_support_chat_config(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        mode = "Read / Write" if data.get("allow_writes") else "Read-only"
+        typer.echo(f"Enabled:      {data.get('enabled', False)}")
+        typer.echo(f"Configured:   {data.get('configured', False)}")
+        typer.echo(f"Provider:     {data.get('provider') or '(unset)'}")
+        typer.echo(f"Model:        {data.get('model') or '(unset)'}")
+        typer.echo(f"Mode:         {mode}")
+
+
+@admin_support_chat_app.command("init")
+def admin_support_chat_init(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Initialize a Support Chat session using Server Settings."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.init_support_chat(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        _echo_chat_start(
+            data,
+            "Support chat",
+            started=bool(data.get("session_id")) and bool(data.get("ready")),
+        )
+
+
+@admin_support_chat_app.command("send")
+def admin_support_chat_send(
+    message: str = typer.Argument(help="Message to send."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Send a message to Support Chat and wait for the reply."""
+    client = _get_client()
+    data = _run_client_command(
+        json_output,
+        lambda c: c.send_support_chat_message(message),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        user_msg_id = data.get("user_message", {}).get("id")
+        assistant_msg_id = data.get("assistant_message_id")
+        typer.echo("Message queued. Waiting for AI response...")
+        reply = _await_chat(
+            lambda: _last_page(
+                lambda offset: client.get_support_chat_history(offset=offset),
+                client.get_support_chat_history(),
+            ),
+            _reply_terminal(user_msg_id, assistant_msg_id=assistant_msg_id),
+            budget=120,
+            timeout_message=(
+                "\nTimed out waiting for response. "
+                "Use 'rootcoz admin support-chat history' to check later."
+            ),
+        )
+        if reply is not None:
+            _echo_chat_reply(reply)
+            _echo_turn_warning(
+                lambda offset: client.get_support_chat_history(offset=offset), reply
+            )
+
+
+@admin_support_chat_app.command("history")
+def admin_support_chat_history(
+    limit: int = typer.Option(200, "--limit", "-l", help="Maximum messages to return."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Show Support Chat history."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_support_chat_history(limit=limit),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        messages = data.get("messages", [])
+        if not messages:
+            typer.echo("No Support Chat history.")
+            return
+        for msg in messages:
+            role = msg.get("role", "unknown").upper()
+            ts = msg.get("created_at", "")
+            content = msg.get("content", "")
+            status = msg.get("status", "")
+            header = f"[{role}]"
+            if status == "failed":
+                header = "[ASSISTANT (failed)]"
+            if ts:
+                header += f" {ts}"
+            typer.echo(header)
+            typer.echo(content)
+            typer.echo("")
+
+
+@admin_support_chat_app.command("abort")
+def admin_support_chat_abort(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Abort the active Support Chat turn."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.abort_support_chat(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        typer.echo(f"Aborted {data.get('aborted', 0)} turn(s).")
+
+
+@admin_support_chat_app.command("clear")
+def admin_support_chat_clear(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Clear Support Chat history and proposals."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.clear_support_chat(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        typer.echo(f"Cleared {data.get('deleted', 0)} messages.")
+
+
+@admin_support_chat_app.command("proposals")
+def admin_support_chat_proposals(
+    session_version: str = typer.Option(
+        "", "--session-version", help="Filter proposals by session version."
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """List Support Chat setting proposals."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.list_support_chat_proposals(session_version=session_version),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        proposals = data.get("proposals", [])
+        if not proposals:
+            typer.echo("No Support Chat proposals.")
+            return
+        for p in proposals:
+            change = (
+                "reset to env/default"
+                if p.get("action") == "reset"
+                else f"{p.get('current_value', '')!r} -> {p.get('proposed_value', '')!r}"
+            )
+            typer.echo(
+                f"{p.get('id')}  [{p.get('status')}]  {p.get('setting_key')}: {change}"
+            )
+
+
+@admin_support_chat_app.command("apply")
+def admin_support_chat_apply(
+    proposal_id: str = typer.Argument(help="Proposal UUID to apply."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Apply a pending Support Chat setting proposal."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.apply_support_chat_proposal(proposal_id),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        proposal = data.get("proposal", {})
+        typer.echo(
+            f"Applied proposal {proposal.get('id', proposal_id)} "
+            f"({proposal.get('action', '')} {proposal.get('setting_key', '')})."
+        )
+        for warning in data.get("warnings") or []:
+            typer.echo(f"Warning: {warning}")
+
+
+@admin_support_chat_app.command("cancel")
+def admin_support_chat_cancel(
+    proposal_id: str = typer.Argument(help="Proposal UUID to cancel."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Cancel a pending Support Chat setting proposal."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.cancel_support_chat_proposal(proposal_id),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        proposal = data.get("proposal", {})
+        typer.echo(
+            f"Cancelled proposal {proposal.get('id', proposal_id)} "
+            f"({proposal.get('setting_key', '')})."
+        )
+
+
 # -- Reports ------------------------------------------------------------------
 
 _REPORT_TEAM_OPTION = typer.Option("", "--team", help="Filter by team.")
@@ -7122,10 +7452,7 @@ _REPORT_EXCLUDE_TAGS_OPTION = typer.Option(
 _REPORT_REVIEW_STATUS_OPTION = typer.Option(
     "",
     "--review-status",
-    help=(
-        "Filter by review status: 'reviewed' (at least 1 saved review record) "
-        "or 'not_reviewed' (jobs with failures and no reviews yet; excludes 0-failure runs)."
-    ),
+    help=_REVIEW_STATUS_HELP,
 )
 _REPORT_SUBMITTED_BY_OPTION = typer.Option(
     [], "--submitted-by", help="Filter by submitter (can repeat, substring match)."

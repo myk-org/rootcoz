@@ -1,0 +1,64 @@
+{
+  "artifact": {
+    "nvr": "demo-bundle-container-v1.2.0-11"
+  },
+  "cluster": {
+    "buildUrl": "https://jenkins.example.invalid/job/deploy-demo-cluster/762/",
+    "cluster": "bm01-ci-lab",
+    "clusterID": "bm01-ci-lab-a1b2c",
+    "clusterOwner": "ci-user",
+    "deployedTime": "2026-02-07 06:38:31",
+    "domain": "ci-lab.example.invalid"
+  },
+  "contact": {
+    "componentTeam": "Platform Network",
+    "email": "ci-owner@example.invalid",
+    "name": "Demo QE Group",
+    "product": "DemoApp",
+    "stream": "Z-Stream",
+    "version": "1.2"
+  },
+  "generated_at": "2026-02-07T15:51:58.244Z",
+  "parameters": {
+    "DATA_BUNDLE_VERSION": "v1.2.0-11",
+    "DATA_TEAM_NAME": "PLATFORM-NETWORK",
+    "DATA_TIER_NAME": "TIER-2",
+    "TEST_CASE_NAME": "tier-2.demo-app-gating",
+    "VERSION": "1.2"
+  },
+  "pipeline": {
+    "build": "11",
+    "destination": "infra-test-run",
+    "id": "demo-app-gating-11",
+    "name": "demo-app-gating",
+    "server": "jenkins-ci-main",
+    "status": "Completed",
+    "url": "https://jenkins.example.invalid/job/demo-app-gating/11/"
+  },
+  "run": {
+    "log": "https://jenkins.example.invalid/job/demo-app-gating/11/console",
+    "url": "https://jenkins.example.invalid/job/demo-app-gating/11/"
+  },
+  "system": [
+    {
+      "architecture": "x86_64",
+      "provider": "kubernetes"
+    }
+  ],
+  "test": {
+    "buildStatus": "Completed",
+    "buildUrl": "https://jenkins.example.invalid/job/demo-app-gating/11/",
+    "category": "gating-tests",
+    "duration": "00h:14m:22s",
+    "junitUrl": "https://jenkins.example.invalid/job/demo-app-gating/11/testReport/",
+    "team": "PLATFORM-NETWORK",
+    "testsFailed": "1",
+    "testsPassed": "5",
+    "testsSkipped": "1",
+    "tier": "TIER-2",
+    "tierNum": "2",
+    "timeOfStart": "2026-02-07 15:51:58",
+    "triggerUser": "Timer Trigger"
+  },
+  "version": "1.2.0"
+}

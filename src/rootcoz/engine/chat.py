@@ -7,7 +7,7 @@ import base64
 import re
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -17,11 +17,14 @@ from pi_sidecar_client import get_sidecar_client
 from rootcoz import ai_catalog, get_child_logger
 from rootcoz.ai_client import (
     CHAT_BUILTIN_TOOLS,
+    DEFAULT_THINKING_LEVEL,
     SessionCreationRefused,
     _sanitize_diagnostic,
     call_ai,
     create_session_safely,
+    effective_thinking_level_for_call,
     format_ai_diagnostic,
+    normalize_thinking_level,
 )
 from rootcoz.error_messages import tracker_credential_message, unavailable_sentence
 from rootcoz.jira import (
@@ -1906,33 +1909,68 @@ async def _create_chat_session(
     log_prefix: str = "Chat",
     custom_tools: list[dict[str, Any]] | None = None,
     restrict_tools: bool = True,
+    builtin_tools: Sequence[str] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str | None = None,
+    force_credential_source: bool = False,
 ) -> str | None:
     """Create a sidecar session with the given system prompt. Returns session_id or None."""
+    requested_thinking = normalize_thinking_level(thinking_level)
     logger.info(
-        "%s: creating session (provider=%s, model=%s)",
+        "%s: creating session (provider=%s, model=%s, thinking_level=%s)",
         log_prefix,
         ai_provider,
         ai_model,
+        requested_thinking,
     )
     try:
         client = get_sidecar_client()
-        selection = await ai_catalog.resolve_ai_selection(ai_provider, ai_model)
+        preferred_source: ai_catalog.CredentialSource | None = (
+            pinned_credential_source  # type: ignore[assignment]
+            if force_credential_source
+            and pinned_credential_source in ("user", "server")
+            else None
+        )
+        selection = await ai_catalog.resolve_ai_selection(
+            ai_provider,
+            ai_model,
+            preferred_source=preferred_source,
+        )
         sidecar_provider, sidecar_model = selection.as_pair()
         ai_catalog.validate_pinned_source(
             selection, pinned_source=pinned_credential_source
+        )
+        from rootcoz.ai_client import (
+            ai_username,
+            free_model_thinking_ceiling,
+            session_key,
+        )
+
+        ceiling = await free_model_thinking_ceiling(
+            ai_username.get(), selection.credential_source
+        )
+        effective_thinking = await effective_thinking_level_for_call(
+            ai_username.get(),
+            sidecar_provider,
+            sidecar_model,
+            selection.credential_source,
+            requested_thinking,
         )
         create_kwargs: dict[str, Any] = {
             "provider": sidecar_provider,
             "model": sidecar_model,
             "system_prompt": system_prompt,
             "cwd": str(repo_path) if repo_path else None,
+            "thinking_level": effective_thinking,
         }
+        if ceiling is not None:
+            create_kwargs["max_thinking_level"] = ceiling
         if custom_tools:
             create_kwargs["custom_tools"] = custom_tools
-        if restrict_tools:
+        if builtin_tools is not None:
+            create_kwargs["tools"] = list(builtin_tools)
+        elif restrict_tools:
             create_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
-        from rootcoz.ai_client import session_key
 
         key = (
             await session_key(sidecar_provider)
@@ -1945,7 +1983,6 @@ async def _create_chat_session(
             create_kwargs["api_key"] = key
         else:
             from rootcoz.ai_client import (
-                ai_username,
                 server_provider_key_with_generation,
             )
 
@@ -1995,6 +2032,7 @@ async def init_chat_session(
     issue_repos: tuple[str, ...] = (),
     tracker_unavailable: dict[str, str] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> str | None:
     """Initialize a chat session via the sidecar. Returns session_id or None."""
     system_prompt = build_system_prompt(
@@ -2016,6 +2054,7 @@ async def init_chat_session(
         custom_tools=custom_tools,
         restrict_tools=True,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )
 
 
@@ -2027,6 +2066,7 @@ async def init_admin_chat_session(
     custom_tools: list[dict[str, Any]] | None = None,
     tracker_unavailable: dict[str, str] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> str | None:
     """Initialize an admin chat session via the sidecar. Returns session_id or None."""
     system_prompt = build_admin_system_prompt(
@@ -2042,6 +2082,7 @@ async def init_admin_chat_session(
         custom_tools=custom_tools,
         restrict_tools=True,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )
 
 
@@ -2062,12 +2103,18 @@ async def _chat_with_ai_impl(
     session_id: str | None = None,
     custom_tools: list[dict[str, Any]] | None = None,
     restrict_tools: bool = True,
+    builtin_tools: Sequence[str] | None = None,
     log_prefix: str = "Chat",
     request_id: str = "",
     call_type: str = "chat",
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
+    force_credential_source: bool = False,
+    replay_history: bool = False,
+    rebuild_session_fn: Callable[[], Awaitable[str | None]] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> tuple[bool, str, str | None]:
     """Shared AI chat implementation used by both job and admin chat.
 
@@ -2085,7 +2132,13 @@ async def _chat_with_ai_impl(
     )
 
     if session_id:
-        prompt = message
+        # When a fresh replacement sidecar session was pre-created (e.g. after
+        # write-mode/model change or server restart), replay saved turns once so
+        # the model retains prior context while still streaming on session_id.
+        if replay_history and history:
+            prompt = build_chat_prompt("", history, message)
+        else:
+            prompt = message
     else:
         system_prompt = build_prompt_fn()
         prompt = build_chat_prompt(system_prompt, history, message)
@@ -2104,16 +2157,24 @@ async def _chat_with_ai_impl(
         "cwd": str(repo_path) if repo_path else None,
         "ai_call_timeout": ai_call_timeout,
         "session_id": session_id,
+        "thinking_level": normalize_thinking_level(thinking_level),
     }
     if pinned_credential_source is not None:
         call_kwargs["pinned_credential_source"] = pinned_credential_source
+    if force_credential_source:
+        call_kwargs["force_credential_source"] = True
     if custom_tools:
         call_kwargs["custom_tools"] = custom_tools
     if on_delta is not None and session_id:
         # Display only: the stored reply is still the whole text this call returns.
         call_kwargs["on_delta"] = on_delta
-    if not session_id and restrict_tools:
-        call_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
+    if should_abort is not None:
+        call_kwargs["should_abort"] = should_abort
+    if not session_id:
+        if builtin_tools is not None:
+            call_kwargs["tools"] = list(builtin_tools)
+        elif restrict_tools:
+            call_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
     started = time.monotonic()
     # Free-form chat has no schema to check, so its rule is "a non-empty
     # answer": pi-config's prompt response carries no stop_reason, and dropping
@@ -2140,23 +2201,46 @@ async def _chat_with_ai_impl(
             ai_provider=ai_provider,
             ai_model=ai_model,
         )
+        if should_abort is not None and should_abort():
+            logger.info("%s: abort signal set before lost-session rebuild", log_prefix)
+            return False, "Aborted by user.", None
         system_prompt = build_prompt_fn()
-        prompt = build_chat_prompt(system_prompt, history, message)
+        rebuilt_session_id: str | None = None
+        if rebuild_session_fn is not None:
+            rebuilt_session_id = await rebuild_session_fn()
+        if should_abort is not None and should_abort():
+            logger.info(
+                "%s: abort signal set during lost-session rebuild; skipping retry",
+                log_prefix,
+            )
+            return False, "Aborted by user.", rebuilt_session_id
+        if rebuilt_session_id:
+            prompt = build_chat_prompt("", history, message) if history else message
+        else:
+            prompt = build_chat_prompt(system_prompt, history, message)
         retry_kwargs: dict[str, Any] = {
             "ai_provider": ai_provider,
             "ai_model": ai_model,
             "cwd": str(repo_path) if repo_path else None,
             "ai_call_timeout": ai_call_timeout,
-            "session_id": None,
-            # The rebuilt session is created inside this call, so there is no feed id
-            # to subscribe to yet: this retry never streams (`on_delta` is not passed).
+            "session_id": rebuilt_session_id,
+            "thinking_level": normalize_thinking_level(thinking_level),
         }
         if pinned_credential_source is not None:
             retry_kwargs["pinned_credential_source"] = pinned_credential_source
+        if force_credential_source:
+            retry_kwargs["force_credential_source"] = True
         if custom_tools:
             retry_kwargs["custom_tools"] = custom_tools
-        if restrict_tools:
-            retry_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
+        if rebuilt_session_id and on_delta is not None:
+            retry_kwargs["on_delta"] = on_delta
+        if should_abort is not None:
+            retry_kwargs["should_abort"] = should_abort
+        if not rebuilt_session_id:
+            if builtin_tools is not None:
+                retry_kwargs["tools"] = list(builtin_tools)
+            elif restrict_tools:
+                retry_kwargs["tools"] = list(CHAT_BUILTIN_TOOLS)
         result = await call_ai(prompt, accept_turn=_chat_turn_usable, **retry_kwargs)
 
     await result.record_usage(
@@ -2224,6 +2308,7 @@ async def chat_with_ai(
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> tuple[bool, str, str | None]:
     """Send a chat message and get an AI response via the sidecar."""
 
@@ -2256,6 +2341,7 @@ async def chat_with_ai(
         on_delta=on_delta,
         on_warning=on_warning,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )
 
 
@@ -2273,6 +2359,7 @@ async def admin_chat_with_ai(
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> tuple[bool, str, str | None]:
     """Send an admin chat message and get an AI response."""
 
@@ -2298,4 +2385,5 @@ async def admin_chat_with_ai(
         on_delta=on_delta,
         on_warning=on_warning,
         pinned_credential_source=pinned_credential_source,
+        thinking_level=thinking_level,
     )

@@ -1,0 +1,32 @@
+[
+  {
+    "id": 3001,
+    "uuid": "00000000-0000-0000-0000-000000003001",
+    "name": "test_create_storage_pool[fast-tier]",
+    "codeRef": "tests/test_storage_sync.py",
+    "launchId": 41,
+    "status": "FAILED",
+    "type": "STEP",
+    "issue": {"issue_type": "ti001", "auto_analyzed": false, "ignore_analyzer": true}
+  },
+  {
+    "id": 3002,
+    "uuid": "00000000-0000-0000-0000-000000003002",
+    "name": "test_attach_network_policy[fast-tier]",
+    "codeRef": "tests/test_storage_sync.py",
+    "launchId": 41,
+    "status": "FAILED",
+    "type": "STEP",
+    "issue": {"issue_type": "ti001", "auto_analyzed": false, "ignore_analyzer": true}
+  },
+  {
+    "id": 3003,
+    "uuid": "00000000-0000-0000-0000-000000003003",
+    "name": "test_execute_sync_plan[fast-tier]",
+    "codeRef": "tests/test_storage_sync.py",
+    "launchId": 41,
+    "status": "FAILED",
+    "type": "STEP",
+    "issue": {"issue_type": "ti001", "auto_analyzed": false, "ignore_analyzer": true}
+  }
+]

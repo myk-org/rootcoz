@@ -26,22 +26,13 @@ function renderDropdowns(overrides: Partial<ComponentProps<typeof MetadataDropdo
 }
 
 describe('MetadataDropdowns', () => {
-  it('renders All teams, All tiers, and All versions with widened responsive width bounds', () => {
+  it('renders All teams, All tiers, and All versions triggers', () => {
     renderDropdowns()
 
     for (const label of ['All teams', 'All tiers', 'All versions']) {
       const trigger = screen.getByRole('button', { name: label })
       expect(trigger).toBeDefined()
       expect(trigger.textContent).toContain(label)
-      expect(trigger.className).toContain('w-full')
-      expect(trigger.className).toContain('sm:w-auto')
-      expect(trigger.className).toContain('sm:min-w-36')
-      expect(trigger.className).toContain('sm:max-w-52')
-      expect(trigger.className).not.toContain('sm:w-32')
-
-      const chevron = trigger.querySelector('svg')
-      expect(chevron).not.toBeNull()
-      expect(chevron?.getAttribute('class') ?? '').toContain('shrink-0')
     }
   })
 

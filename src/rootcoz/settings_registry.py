@@ -17,11 +17,14 @@ import asyncio
 import ipaddress
 import logging
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, get_args
+from weakref import WeakKeyDictionary
 
 import httpx
 from annotated_types import Ge, Gt, Le, Lt
@@ -33,6 +36,8 @@ from pydantic_core import InitErrorDetails
 from rootcoz import ai_client, get_child_logger, storage
 from rootcoz import transcripts as sidecar_transcripts
 from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
+    THINKING_LEVELS,
     normalize_provider,
     parse_ambient_auth_provider_ids,
 )
@@ -487,14 +492,15 @@ def _exporter_section(
     )
 
 
-# Purpose-based category layout (#585): deployment-level first, then the two CI
-# sources adjacent and before what consumes their artifacts, then analysis/output,
-# then the operator-facing categories. Every Settings field lives here ONCE.
+# Purpose-based category layout (#585, #749): deployment-level and dashboard
+# first, then unified CI sources (Jenkins + Prow sections) before what consumes
+# their artifacts, then analysis/output, then the operator-facing categories.
+# Every Settings field lives here ONCE.
 _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "Server",
         (
-            # Exactly two: where the server is reachable, and where it pushes.
+            # Deployment reachability, auto-push exporters, and admin Support Chat.
             SettingSpec(
                 "public_base_url",
                 defaults_hidden=True,
@@ -506,46 +512,162 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 options_source="exporters",
                 multiple=True,
             ),
+            SettingSpec(
+                "enable_support_chat",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+            ),
+            SettingSpec(
+                "support_chat_provider",
+                defaults_hidden=True,
+                options_source="providers",
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
+                "support_chat_model",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
+                "support_chat_thinking_level",
+                label_override="Support chat thinking level",
+                defaults_hidden=True,
+                options=THINKING_LEVELS,
+                pre_validate_model=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
+            SettingSpec(
+                "support_chat_allow_writes",
+                defaults_hidden=True,
+                section="support_chat",
+                section_label="Support Chat",
+                section_collapsible=False,
+                visible_when={"key": "enable_support_chat", "in": ["true"]},
+            ),
         ),
     ),
     (
-        "Jenkins",
+        "Dashboard",
         (
-            SettingSpec("jenkins_url"),
-            SettingSpec("jenkins_user", sensitive=True),
-            SettingSpec("jenkins_password", sensitive=True),
-            SettingSpec("jenkins_ssl_verify"),
-            SettingSpec("jenkins_timeout"),
-            SettingSpec("jenkins_artifacts_max_size_mb"),
+            SettingSpec(
+                "metadata_rules_file",
+                defaults_hidden=True,
+                restart_required=True,
+            ),
+        ),
+    ),
+    (
+        "CI Sources",
+        (
+            # Jenkins section (collapsible, collapsed by default)
+            SettingSpec(
+                "jenkins_url",
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "jenkins_user",
+                sensitive=True,
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "jenkins_password",
+                sensitive=True,
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "jenkins_ssl_verify",
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "jenkins_timeout",
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "jenkins_artifacts_max_size_mb",
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
             # Jenkins-only polling, beside the settings it polls with.
-            SettingSpec("wait_for_completion"),
-            SettingSpec("poll_interval_minutes"),
+            SettingSpec(
+                "wait_for_completion",
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "poll_interval_minutes",
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
+            ),
             SettingSpec(
                 "max_wait_minutes",
+                section="jenkins",
+                section_label="Jenkins",
+                section_collapsible=True,
                 value_traps={
                     "0": (
                         "0 means wait forever — the build is polled until it finishes."
                     )
                 },
             ),
-        ),
-    ),
-    (
-        "Prow",
-        (
+            # Prow section (collapsible, collapsed by default)
             SettingSpec(
                 "prow_url",
                 label_override="Prow Deck URL",
+                section="prow",
+                section_label="Prow",
+                section_collapsible=True,
                 pre_validate_model=True,
             ),
             SettingSpec(
                 "gcs_bucket",
                 label_override="GCS bucket",
+                section="prow",
+                section_label="Prow",
+                section_collapsible=True,
                 pre_validate_model=True,
             ),
-            SettingSpec("prow_artifacts_max_size_mb"),
-            SettingSpec("prow_artifact_max_file_size_mb"),
-            SettingSpec("prow_artifacts_max_objects"),
+            SettingSpec(
+                "prow_artifacts_max_size_mb",
+                section="prow",
+                section_label="Prow",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "prow_artifact_max_file_size_mb",
+                section="prow",
+                section_label="Prow",
+                section_collapsible=True,
+            ),
+            SettingSpec(
+                "prow_artifacts_max_objects",
+                section="prow",
+                section_label="Prow",
+                section_collapsible=True,
+            ),
         ),
     ),
     (
@@ -553,6 +675,12 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         (
             SettingSpec("ai_provider", label_override="AI provider"),
             SettingSpec("ai_model", label_override="AI model"),
+            SettingSpec(
+                "ai_thinking_level",
+                label_override="AI thinking level",
+                options=THINKING_LEVELS,
+                pre_validate_model=True,
+            ),
             SettingSpec("ai_call_timeout", label_override="AI call timeout"),
             SettingSpec(
                 "max_concurrent_ai_calls",
@@ -563,6 +691,12 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "enable_free_models",
                 label_override="Enable free AI models",
+            ),
+            SettingSpec(
+                "free_models_max_thinking_level",
+                label_override="Free models max thinking level",
+                options=THINKING_LEVELS,
+                pre_validate_model=True,
             ),
             SettingSpec(
                 "ambient_auth_providers",
@@ -576,11 +710,6 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "max_concurrent_analyses",
                 label_override="Max concurrent analyses",
-            ),
-            SettingSpec(
-                "metadata_rules_file",
-                defaults_hidden=True,
-                restart_required=True,
             ),
             SettingSpec("tag_facets", label_override="Tag facets"),
             # The only setting BOTH sources read (jenkins_source, prow_source).
@@ -1099,11 +1228,11 @@ SETTINGS_CATEGORIES: dict[str, list[str]] = {
     category: [spec.key for spec in specs] for category, specs in _RAW_CATEGORY_LAYOUT
 }
 FIELD_TO_CATEGORY: dict[str, str] = {spec.key: spec.category for spec in SETTINGS_SPECS}
-# Only SSO provider sub-sections; exporter sub-sections are not providers (#183).
+# Only SSO provider sub-sections; exporter and CI source sub-sections are not providers.
 FIELD_TO_SSO_PROVIDER: dict[str, tuple[str, str]] = {
     spec.key: (spec.section, spec.section_label or spec.section)
     for spec in SETTINGS_SPECS
-    if spec.category == "Auth & Security" and spec.section_collapsible and spec.section
+    if spec.sso_browser_login and spec.section
 }
 
 SENSITIVE_SETTINGS: frozenset[str] = frozenset(
@@ -1115,6 +1244,49 @@ SERVER_ONLY_SETTINGS: frozenset[str] = _NON_MODEL_SERVER_ONLY_SETTINGS | frozens
 DERIVED_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.derived
 )
+SUPPORT_CHAT_GOVERNANCE_SETTINGS: frozenset[str] = frozenset(
+    {
+        "enable_support_chat",
+        "support_chat_allow_writes",
+        "support_chat_provider",
+        "support_chat_model",
+        "support_chat_thinking_level",
+    }
+)
+GREENWAVE_CREDENTIAL_PATH_SETTINGS: frozenset[str] = frozenset(
+    {
+        "greenwave_keytab_path",
+        "greenwave_client_cert",
+        "greenwave_client_key",
+        "greenwave_ca_bundle",
+    }
+)
+GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
+    GREENWAVE_CREDENTIAL_PATH_SETTINGS
+    | frozenset(
+        {
+            "greenwave_auth_mode",
+            "greenwave_keytab_principal",
+            "greenwave_verify_ssl",
+        }
+    )
+)
+SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
+    SENSITIVE_SETTINGS
+    | SERVER_ONLY_SETTINGS
+    | DERIVED_SETTINGS
+    | frozenset(SETTINGS_CATEGORIES.get("Auth & Security", ()))
+    | SUPPORT_CHAT_GOVERNANCE_SETTINGS
+    | GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS
+    | frozenset({"additional_repos"})
+)
+
+
+def is_support_chat_setting_blocked(key: str) -> bool:
+    """Return True when Support Chat must never propose or apply changes to *key*."""
+    return key in SUPPORT_CHAT_BLOCKED_SETTINGS
+
+
 DEFAULTS_HIDDEN_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.defaults_hidden
 )
@@ -1870,6 +2042,9 @@ async def normalize_enumerated_value(
     if key == "ambient_auth_providers":
         ids, error = await normalize_ambient_auth_providers(value, hooks=hooks)
         return ", ".join(ids), error
+    if key == "support_chat_provider":
+        stripped = str(value).strip()
+        return (normalize_provider(stripped) if stripped else ""), None
     if key == "datadog_site":
         site = normalize_datadog_site(str(value))
         if not site:
@@ -1919,6 +2094,73 @@ async def validate_and_normalize_tag_facets(
     return serialize_tag_facets(parsed_facets)
 
 
+_SUPPORT_CHAT_PAIR_KEYS: frozenset[str] = frozenset(
+    {"enable_support_chat", "support_chat_provider", "support_chat_model"}
+)
+
+
+def support_chat_pairing_error(
+    effective: Settings,
+    *,
+    touched_keys: frozenset[str] | set[str] | None = None,
+) -> str | None:
+    """Validate that Support Chat's enable flag and provider/model pair stay coherent.
+
+    Enforced across PUT, DELETE (reset), persist, and import:
+    - Turning Support Chat OFF alone (`enable_support_chat=false` without modifying
+      provider/model) is always permitted so legacy half-configured setups can be disabled.
+    - Otherwise ``support_chat_provider`` and ``support_chat_model`` must be both set
+      or both empty, and ``enable_support_chat`` may be true only when both are set.
+    """
+    if (
+        touched_keys is not None
+        and touched_keys == {"enable_support_chat"}
+        and not effective.enable_support_chat
+    ):
+        return None
+    provider = (effective.support_chat_provider or "").strip()
+    model = (effective.support_chat_model or "").strip()
+    if bool(provider) != bool(model):
+        return (
+            "support_chat_provider and support_chat_model must be configured together "
+            "(both set or both empty)"
+        )
+    if effective.enable_support_chat and not (provider and model):
+        return (
+            "enable_support_chat requires both support_chat_provider and "
+            "support_chat_model to be configured"
+        )
+    return None
+
+
+def _setting_reset_fallback(key: str) -> Any:
+    """Return the effective value ``key`` falls back to when its DB override is removed."""
+    env_val = settings_env_value(key)
+    default_val = Settings.model_fields[key].default
+    return (
+        env_val
+        if env_val is not None and (env_val != "" or not isinstance(default_val, bool))
+        else default_val
+    )
+
+
+def _support_chat_pair_validation_error(settings_updates: dict[str, Any]) -> str | None:
+    """Check Support Chat enable/pair invariants for ``settings_updates`` against current state."""
+    touched = settings_updates.keys() & _SUPPORT_CHAT_PAIR_KEYS
+    if not touched:
+        return None
+    candidate = {
+        key: ("" if value is None else value)
+        for key, value in settings_updates.items()
+        if key in _SUPPORT_CHAT_PAIR_KEYS
+    }
+    try:
+        effective = validate_effective_setting(candidate)
+    except ValidationError:
+        return None
+    return support_chat_pairing_error(effective, touched_keys=touched)
+
+
 def validate_effective_setting(updates: dict[str, Any]) -> Settings:
     """Validate candidate setting values merged on top of currently effective values."""
     return Settings.model_validate(get_settings().model_dump(mode="python") | updates)
@@ -1964,6 +2206,16 @@ def normalize_setting_override(key: str, value: str) -> str:
         return normalize_feedback_repo_url(value)
     if key == "greenwave_default_waiver_comment":
         return sanitize_gating_free_text(value) or ""
+    if (
+        key
+        in (
+            "ai_thinking_level",
+            "free_models_max_thinking_level",
+            "support_chat_thinking_level",
+        )
+        and not value.strip()
+    ):
+        return DEFAULT_THINKING_LEVEL
     return value
 
 
@@ -2047,6 +2299,7 @@ async def validate_settings_updates(
     *,
     allow_missing_facet_tags: bool = False,
     hooks: SettingsRuntimeHooks | None = None,
+    check_support_chat_pair: bool = True,
 ) -> list[str]:
     """Validate admin settings updates; return per-entry error messages.
 
@@ -2095,6 +2348,12 @@ async def validate_settings_updates(
         )
     ):
         errors.append(f"Duplicate additional repo names: {', '.join(dupes)}")
+
+    if settings_updates.get("peer_ai_configs"):
+        try:
+            parse_peer_configs(str(settings_updates["peer_ai_configs"]))
+        except ValueError as exc:
+            errors.append(f"peer_ai_configs: {exc}")
 
     cloud_id = settings_updates.get("atlassian_oauth_cloud_id")
     if cloud_id and (cloud_id_error := atlassian_cloud_id_error(str(cloud_id))):
@@ -2321,19 +2580,25 @@ async def validate_settings_updates(
     # too.  Covers both PUT and settings import, which share this
     # function.  None/empty values reset to the model default, matching
     # the PUT semantics above.
-    if {"auto_push_exporters", "enable_auto_review"}.isdisjoint(settings_updates):
-        return errors
-    proposed = _effective_proposed_settings(settings_updates)
+    if not {"auto_push_exporters", "enable_auto_review"}.isdisjoint(settings_updates):
+        proposed = _effective_proposed_settings(settings_updates)
+        if (
+            proposed is not None
+            and proposed.auto_push_exporters.strip()
+            and proposed.enable_auto_review is False
+        ):
+            errors.append(
+                "auto_push_exporters requires enable_auto_review — auto-push "
+                "only runs for failures auto-review has marked reviewed; "
+                "enable ENABLE_AUTO_REVIEW or clear AUTO_PUSH_EXPORTERS"
+            )
+
     if (
-        proposed is not None
-        and proposed.auto_push_exporters.strip()
-        and proposed.enable_auto_review is False
+        not errors
+        and check_support_chat_pair
+        and (pair_error := _support_chat_pair_validation_error(settings_updates))
     ):
-        errors.append(
-            "auto_push_exporters requires enable_auto_review — auto-push "
-            "only runs for failures auto-review has marked reviewed; "
-            "enable ENABLE_AUTO_REVIEW or clear AUTO_PUSH_EXPORTERS"
-        )
+        errors.append(pair_error)
 
     return errors
 
@@ -2364,11 +2629,12 @@ class PersistSettingResult:
 
 @dataclass(frozen=True)
 class ResetSettingResult:
-    """Outcome of resetting one DB setting override."""
+    """Outcome of resetting one (or paired) DB setting override."""
 
     content: dict[str, Any]
     tag_facet_changes: list[dict[str, Any]]
     audit_details: dict[str, Any]
+    deleted_keys: list[str]
 
 
 @dataclass(frozen=True)
@@ -2485,6 +2751,39 @@ async def _run_with_tag_facets_lock[T](
         return result, facet_changes
 
 
+_SETTINGS_MUTATION_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    WeakKeyDictionary()
+)
+_SETTINGS_MUTATION_DEPTH: ContextVar[int] = ContextVar(
+    "_settings_mutation_depth", default=0
+)
+
+
+@asynccontextmanager
+async def settings_mutation_lock() -> AsyncIterator[None]:
+    """Re-entrant per-loop lock serializing all server-settings mutations & proposal applies."""
+    depth = _SETTINGS_MUTATION_DEPTH.get()
+    if depth > 0:
+        token = _SETTINGS_MUTATION_DEPTH.set(depth + 1)
+        try:
+            yield
+        finally:
+            _SETTINGS_MUTATION_DEPTH.reset(token)
+        return
+
+    loop = asyncio.get_running_loop()
+    lock = _SETTINGS_MUTATION_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SETTINGS_MUTATION_LOCKS[loop] = lock
+    async with lock:
+        token = _SETTINGS_MUTATION_DEPTH.set(1)
+        try:
+            yield
+        finally:
+            _SETTINGS_MUTATION_DEPTH.reset(token)
+
+
 async def update_settings(
     settings_updates: dict[str, Any],
     username: str,
@@ -2509,14 +2808,15 @@ async def update_settings(
         warnings = await save_settings_to_db(settings_updates, username, hooks=hooks)
         return list(settings_updates.keys()), warnings, audit_details
 
-    (
-        (changed_keys, warnings, audit_details),
-        facet_changes,
-    ) = await _run_with_tag_facets_lock(
-        "tag_facets" in settings_updates,
-        _run,
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+    async with settings_mutation_lock():
+        (
+            (changed_keys, warnings, audit_details),
+            facet_changes,
+        ) = await _run_with_tag_facets_lock(
+            "tag_facets" in settings_updates,
+            _run,
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
 
     return UpdateSettingsResult(
         changed_keys=changed_keys,
@@ -2552,58 +2852,52 @@ async def persist_setting(
             status_code=400,
             detail=f"Setting '{key}' has no env value set",
         )
-    # ONE validator for every write path: enumerated canonicalisation, per-field
-    # Pydantic validation, integer bounds and the cross-field combination rules
-    # that PUT and import apply, so an env value cannot be promoted into a
-    # state those paths would refuse (a URL scheme the selected auth mode does
-    # not allow, an unusable waiver endpoint, …). It normalizes in place, so the
-    # value saved is the canonical one it approved.
-    updates = {key: env_value}
-    try:
-        validation_errors = await validate_settings_updates(updates, hooks=hooks)
-    except HTTPException as exc:
-        if key == "tag_facets":
-            # Schema/live-tag problems keep their own 422 contract on this path
-            # (the tag_facets validation), not the promotion 400 below.
-            raise
-        # The shared validator RAISES (rather than returning) for one shape — an
-        # account-ID-shaped cloud id, which PUT answers with a 422. A promotion
-        # has no such legacy contract, so report it in the same 400 shape as
-        # every other invalid env value, which also keeps one reason code
-        # (`invalid_request`) for this class of refusal in the audit trail.
-        raise HTTPException(
-            status_code=400, detail=f"Invalid env value for '{key}': {exc.detail}"
-        ) from exc
-    if validation_errors:
-        detail = "; ".join(validation_errors)
-        if key not in detail and key.upper() not in detail:
-            # A cross-field rule can refuse this save over a setting the admin
-            # did not touch — the effective URL/mode pair, say. Attribute that
-            # to the configuration instead of to the value being promoted, so
-            # a one-key env→DB migration is not blamed for the wrong field.
-            detail += (
-                " (rejected by the current effective configuration, not by this value)"
-            )
-        raise HTTPException(
-            status_code=400, detail=f"Invalid env value for '{key}': {detail}"
-        )
-    env_value = str(updates[key] or "")
 
     async def _run() -> None:
-        value_to_save = env_value
-        if key == "tag_facets":
-            value_to_save = await validate_and_normalize_tag_facets(
-                value_to_save,
-                allow_missing_tags=False,
-                existing_option_sets=persisted_tag_facet_option_sets(),
+        # ONE validator for every write path: enumerated canonicalisation,
+        # per-field Pydantic validation, integer bounds and the cross-field
+        # combination rules that PUT and import apply, so an env value cannot
+        # be promoted into a state those paths would refuse (a URL scheme the
+        # selected auth mode does not allow, an unusable waiver endpoint, …).
+        # Runs under settings_mutation_lock (and TAG_FACETS_WRITE_LOCK for
+        # tag_facets) so validation and persistence are atomic. It normalizes
+        # in place, so the value saved is the canonical one it approved.
+        updates = {key: env_value}
+        try:
+            validation_errors = await validate_settings_updates(updates, hooks=hooks)
+        except HTTPException as exc:
+            if key == "tag_facets":
+                # Schema/live-tag problems keep their own 422 contract on this path
+                # (the tag_facets validation), not the promotion 400 below.
+                raise
+            # The shared validator RAISES (rather than returning) for one shape — an
+            # account-ID-shaped cloud id, which PUT answers with a 422. A promotion
+            # has no such legacy contract, so report it in the same 400 shape as
+            # every other invalid env value, which also keeps one reason code
+            # (`invalid_request`) for this class of refusal in the audit trail.
+            raise HTTPException(
+                status_code=400, detail=f"Invalid env value for '{key}': {exc.detail}"
+            ) from exc
+        if validation_errors:
+            detail = "; ".join(validation_errors)
+            if key not in detail and key.upper() not in detail:
+                # A cross-field rule can refuse this save over a setting the admin
+                # did not touch — the effective URL/mode pair, say. Attribute that
+                # to the configuration instead of to the value being promoted, so
+                # a one-key env→DB migration is not blamed for the wrong field.
+                detail += " (rejected by the current effective configuration, not by this value)"
+            raise HTTPException(
+                status_code=400, detail=f"Invalid env value for '{key}': {detail}"
             )
+        value_to_save = str(updates[key] or "")
         await save_settings_to_db({key: value_to_save}, username, hooks=hooks)
 
-    _, facet_changes = await _run_with_tag_facets_lock(
-        key == "tag_facets",
-        _run,
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+    async with settings_mutation_lock():
+        _, facet_changes = await _run_with_tag_facets_lock(
+            key == "tag_facets",
+            _run,
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
 
     return PersistSettingResult(key=key, tag_facet_changes=facet_changes)
 
@@ -2614,6 +2908,7 @@ async def reset_setting(
     *,
     hooks: SettingsRuntimeHooks | None = None,
     on_tag_facet_changes: TagFacetAuditCallback | None = None,
+    hold_lock: bool = True,
 ) -> ResetSettingResult:
     """Remove a DB setting override so the env/default value governs again."""
     active_hooks = hooks or default_runtime_hooks()
@@ -2624,16 +2919,65 @@ async def reset_setting(
             status_code=400, detail=f"Server-only setting (env var only): {key}"
         )
 
-    async def _run() -> dict[str, Any]:
-        deleted = await storage.delete_server_setting(key, deleted_by=username)
-        if not deleted:
+    async def _run() -> tuple[dict[str, Any], list[str]]:
+        keys_to_delete = [key]
+        if key in _SUPPORT_CHAT_PAIR_KEYS:
+            db_settings = await storage.get_server_settings()
+            if key not in db_settings:
+                raise HTTPException(
+                    status_code=404, detail=f"Setting '{key}' has no DB override"
+                )
+            effective_after_reset = validate_effective_setting(
+                {key: _setting_reset_fallback(key)}
+            )
+            pair_error = support_chat_pairing_error(
+                effective_after_reset, touched_keys={key}
+            )
+            if pair_error:
+                # When Support Chat is disabled and both provider and model are
+                # DB overrides with empty env fallbacks, resetting either clears
+                # both atomically instead of deadlocking at 400.
+                partner = (
+                    "support_chat_model"
+                    if key == "support_chat_provider"
+                    else "support_chat_provider"
+                    if key == "support_chat_model"
+                    else None
+                )
+                if (
+                    partner
+                    and not effective_after_reset.enable_support_chat
+                    and partner in db_settings
+                ):
+                    effective_both = validate_effective_setting(
+                        {
+                            key: _setting_reset_fallback(key),
+                            partner: _setting_reset_fallback(partner),
+                        }
+                    )
+                    if (
+                        support_chat_pairing_error(
+                            effective_both, touched_keys={key, partner}
+                        )
+                        is None
+                    ):
+                        keys_to_delete.append(partner)
+                        pair_error = None
+                if pair_error:
+                    raise HTTPException(status_code=400, detail=pair_error)
+        deleted_keys = await storage.delete_server_settings_batch(
+            keys_to_delete, deleted_by=username
+        )
+        if key not in deleted_keys:
             raise HTTPException(
                 status_code=404, detail=f"Setting '{key}' has no DB override"
             )
-        remove_from_db_settings_cache([key])
+        remove_from_db_settings_cache(deleted_keys)
         if key in LOG_FILE_SETTINGS:
             active_hooks.apply_log_file()
         content: dict[str, Any] = {"reset": key}
+        if len(deleted_keys) > 1:
+            content["reset_keys"] = deleted_keys
         if key == "record_transcripts" or key in SIDECAR_BRIDGE_SETTINGS:
             synced = await apply_transcript_recording_setting(hooks=active_hooks)
             if not synced and key == "record_transcripts":
@@ -2645,23 +2989,34 @@ async def reset_setting(
                     )
                 ]
         active_hooks.broadcast_change()
-        return content
+        return content, deleted_keys
 
-    # A reset removes the override, which for greenwave_auth_mode IS the new
-    # effective value (unset). Captured BEFORE the delete, so the audit row
-    # names the transition instead of recording the already-reset state — the
-    # same old/new detail PUT and import record for a mode change.
-    audit_details = _greenwave_auth_mode_audit_detail({key: None})
-    content, facet_changes = await _run_with_tag_facets_lock(
-        key == "tag_facets",
-        _run,
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+    async def _execute() -> tuple[
+        dict[str, Any], list[str], dict[str, Any], list[dict[str, Any]]
+    ]:
+        # A reset removes the override, which for greenwave_auth_mode IS the new
+        # effective value (unset). Captured BEFORE the delete, so the audit row
+        # names the transition instead of recording the already-reset state — the
+        # same old/new detail PUT and import record for a mode change.
+        audit_details = _greenwave_auth_mode_audit_detail({key: None})
+        (content, deleted_keys), facet_changes = await _run_with_tag_facets_lock(
+            key == "tag_facets",
+            _run,
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
+        return content, deleted_keys, audit_details, facet_changes
+
+    if hold_lock:
+        async with settings_mutation_lock():
+            content, deleted_keys, audit_details, facet_changes = await _execute()
+    else:
+        content, deleted_keys, audit_details, facet_changes = await _execute()
 
     return ResetSettingResult(
         content=content,
         tag_facet_changes=facet_changes,
         audit_details=audit_details,
+        deleted_keys=deleted_keys,
     )
 
 
@@ -2818,52 +3173,60 @@ async def import_settings(
         for k, v in raw_settings.items()
     }
 
-    errors = await validate_settings_updates(
-        updates, allow_missing_facet_tags=True, hooks=hooks
-    )
-    for key, value in updates.items():
-        if key in DERIVED_SETTINGS:
-            errors.append(
-                f"{key} is derived from sidecar_port — set sidecar_port instead"
+    async with settings_mutation_lock():
+        errors = await validate_settings_updates(
+            updates,
+            allow_missing_facet_tags=True,
+            hooks=hooks,
+            check_support_chat_pair=False,
+        )
+        for key, value in updates.items():
+            if key in DERIVED_SETTINGS:
+                errors.append(
+                    f"{key} is derived from sidecar_port — set sidecar_port instead"
+                )
+            if not value and (error := empty_override_error(key)):
+                errors.append(error)
+        if errors:
+            raise HTTPException(
+                status_code=422, detail=f"Invalid settings: {'; '.join(errors)}"
             )
-        if not value and (error := empty_override_error(key)):
-            errors.append(error)
-    if errors:
-        raise HTTPException(
-            status_code=422, detail=f"Invalid settings: {'; '.join(errors)}"
-        )
 
-    applied, unchanged, restart_required = diff_import_updates(
-        updates, await storage.get_server_settings()
-    )
-    content: dict[str, Any] = {
-        "applied": applied,
-        "unchanged": unchanged,
-        "restart_required": restart_required,
-    }
-    if body.get("dry_run"):
-        content["dry_run"] = True
-        return ImportSettingsResult(
-            content=content,
-            dry_run=True,
-            changed_keys=[],
-            redacted_keys=[],
-            unchanged_count=len(unchanged),
-            tag_facet_changes=[],
-            audit_details={},
+        if pair_error := _support_chat_pair_validation_error(updates):
+            raise HTTPException(status_code=400, detail=pair_error)
+        applied, unchanged, restart_required = diff_import_updates(
+            updates, await storage.get_server_settings()
         )
+        content: dict[str, Any] = {
+            "applied": applied,
+            "unchanged": unchanged,
+            "restart_required": restart_required,
+        }
+        if body.get("dry_run"):
+            content["dry_run"] = True
+            return ImportSettingsResult(
+                content=content,
+                dry_run=True,
+                changed_keys=[],
+                redacted_keys=[],
+                unchanged_count=len(unchanged),
+                tag_facet_changes=[],
+                audit_details={},
+            )
 
-    applied_updates = {key: value for key, value in updates.items() if key in applied}
-    # Read the previous Greenwave auth mode BEFORE the save:
-    # save_settings_to_db refreshes the settings cache synchronously, so
-    # afterwards get_settings() already returns the NEW mode and the audit row
-    # would report a mode change that never happened (new -> new).
-    audit_details = _greenwave_auth_mode_audit_detail(applied_updates)
-    warnings, facet_changes = await _run_with_tag_facets_lock(
-        "tag_facets" in applied,
-        lambda: save_settings_to_db(applied_updates, username, hooks=hooks),
-        on_tag_facet_changes=on_tag_facet_changes,
-    )
+        applied_updates = {
+            key: value for key, value in updates.items() if key in applied
+        }
+        # Read the previous Greenwave auth mode BEFORE the save:
+        # save_settings_to_db refreshes the settings cache synchronously, so
+        # afterwards get_settings() already returns the NEW mode and the audit row
+        # would report a mode change that never happened (new -> new).
+        audit_details = _greenwave_auth_mode_audit_detail(applied_updates)
+        warnings, facet_changes = await _run_with_tag_facets_lock(
+            "tag_facets" in applied,
+            lambda: save_settings_to_db(applied_updates, username, hooks=hooks),
+            on_tag_facet_changes=on_tag_facet_changes,
+        )
 
     if warnings:
         content["warnings"] = warnings

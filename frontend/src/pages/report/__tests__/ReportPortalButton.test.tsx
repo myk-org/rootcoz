@@ -131,62 +131,6 @@ describe('ReportPortalButton', () => {
     expect(await screen.findByText('Pushed 2 classifications to Report Portal.')).toBeDefined()
   })
 
-  it('disables the button with an explanatory tooltip when failures are unreviewed and the hatch is off', async () => {
-    renderButton({ reviews: noneReviewed(), allowUnreviewedPush: false })
-
-    const button = screen.getByRole('button', { name: /push to report portal/i })
-    expect(button).toBeDisabled()
-
-    // Radix hangs the trigger on the wrapper span — hovering the disabled
-    // button itself would swallow the pointer events.
-    await userEvent.hover(button.closest('span')!)
-    expect(
-      await screen.findByText(
-        '2 failure(s) not yet reviewed — review them before pushing (or ask an admin to enable RP_ALLOW_UNREVIEWED_PUSH)',
-      ),
-    ).toBeDefined()
-  })
-
-  it('keeps the button enabled when the escape hatch is on', () => {
-    renderButton({ reviews: noneReviewed(), allowUnreviewedPush: true })
-
-    expect(screen.getByRole('button', { name: /push to report portal/i })).toBeEnabled()
-  })
-
-  it('keeps the button enabled when all failures are reviewed', () => {
-    renderButton({ reviews: allReviewed(), allowUnreviewedPush: false })
-
-    expect(screen.getByRole('button', { name: /push to report portal/i })).toBeEnabled()
-  })
-
-  it('renders an actionable gate message on a 409 unreviewed-failure rejection, distinct from generic failures', async () => {
-    mockPost.mockRejectedValue(
-      new ApiError(409, 'Conflict', { detail: 'job has 2 unreviewed failure(s) — review them before pushing' }),
-    )
-
-    renderButton({ reviews: noneReviewed(), allowUnreviewedPush: true })
-    await confirmPush()
-
-    const gateMessage = await screen.findByTestId('reportportal-push-gate-message')
-    expect(gateMessage.textContent).toContain('2 unreviewed failure(s)')
-    expect(gateMessage.textContent).toContain('RP_ALLOW_UNREVIEWED_PUSH')
-    // Distinct from the generic red failure banner
-    expect(screen.getByText('Push blocked — unreviewed failures.')).toBeDefined()
-    expect(screen.queryByText('Failed to push classifications to Report Portal.')).toBeNull()
-  })
-
-  it('renders the generic failure banner for a non-gate rejection, not the gate message', async () => {
-    mockPost.mockRejectedValue(new Error('Network error'))
-
-    renderButton({ reviews: allReviewed(), allowUnreviewedPush: false })
-    await confirmPush()
-
-    await waitFor(() => {
-      expect(screen.getByText('Failed to push classifications to Report Portal.')).toBeDefined()
-    })
-    expect(screen.queryByTestId('reportportal-push-gate-message')).toBeNull()
-  })
-
   it('explains unmatched tests as a missing classification, not an RP matching failure', async () => {
     mockPost.mockResolvedValue(
       makePushBody({
@@ -212,44 +156,7 @@ describe('ReportPortalButton', () => {
     )
   })
 
-  it('shows the pushed/skipped split for a partial push', async () => {
-    mockPost.mockResolvedValue(
-      makePushBody({ pushed: 3, unmatched: ['test-a (classification: UNKNOWN)'] }),
-    )
-
-    renderButton({ reviews: allReviewed(), allowUnreviewedPush: false })
-    await confirmPush()
-
-    const reason = await screen.findByTestId('reportportal-push-unmatched')
-    expect(reason.textContent).toContain('Pushed 3 · skipped 1')
-    expect(reason.textContent).toContain(
-      '1 test(s) have no classification to map to a Report Portal defect type',
-    )
-  })
-
-  it('treats TO INVESTIGATE-defaulted tests as pushed, not skipped', async () => {
-    mockPost.mockResolvedValue(
-      makePushBody({ pushed: 3, defaulted: ['test-a (classification: none)'], unmatched: [] }),
-    )
-
-    renderButton({ reviews: allReviewed(), allowUnreviewedPush: false })
-    await confirmPush()
-
-    expect(await screen.findByText('Pushed 3 classifications to Report Portal.')).toBeDefined()
-    expect(screen.getByTestId('reportportal-push-defaulted').textContent).toContain(
-      '1 test(s) were pushed as TO INVESTIGATE because they have no mappable classification',
-    )
-    expect(screen.getByTestId('reportportal-push-defaulted-items').textContent).toContain(
-      'test-a (classification: none)',
-    )
-    // Information, not a warning: success banner, no skipped run, no failure copy
-    expect(screen.queryByText('Some classifications could not be pushed.')).toBeNull()
-    expect(screen.queryByText('No classifications could be pushed.')).toBeNull()
-    expect(screen.queryByTestId('reportportal-push-unmatched')).toBeNull()
-    expect(screen.queryByText(/skipped/)).toBeNull()
-  })
-
-  it('counts only unmatched tests as skipped when defaulted tests were pushed', async () => {
+  it('counts defaulted TO INVESTIGATE items as pushed, with only unmatched items as skipped', async () => {
     mockPost.mockResolvedValue(
       makePushBody({
         pushed: 3,
@@ -263,7 +170,91 @@ describe('ReportPortalButton', () => {
 
     const reason = await screen.findByTestId('reportportal-push-unmatched')
     expect(reason.textContent).toContain('Pushed 3 · skipped 1')
+    expect(reason.textContent).toContain(
+      '1 test(s) have no classification to map to a Report Portal defect type',
+    )
     expect(screen.getByText('Some classifications could not be pushed.')).toBeDefined()
-    expect(screen.getByTestId('reportportal-push-defaulted')).toBeDefined()
+    // The defaulted entry counts as PUSHED: its own informational notice, not a skip.
+    const defaulted = screen.getByTestId('reportportal-push-defaulted')
+    expect(defaulted.textContent).toContain(
+      '1 test(s) were pushed as TO INVESTIGATE because they have no mappable classification',
+    )
+    expect(screen.getByTestId('reportportal-push-defaulted-items').textContent).toContain(
+      'test-a (classification: none)',
+    )
+  })
+
+  // Unreviewed gate: hatch gating up front, then 409/non-gate rejection wording.
+  it.each([
+    {
+      name: 'disables the button with an explanatory tooltip when failures are unreviewed and the hatch is off',
+      reviews: () => noneReviewed(),
+      allowUnreviewedPush: false,
+      tooltip: '2 failure(s) not yet reviewed — review them before pushing (or ask an admin to enable RP_ALLOW_UNREVIEWED_PUSH)',
+    },
+    {
+      name: 'keeps the button enabled when the escape hatch is on',
+      reviews: () => noneReviewed(),
+      allowUnreviewedPush: true,
+      tooltip: '',
+    },
+    {
+      name: 'keeps the button enabled when all failures are reviewed',
+      reviews: () => allReviewed(),
+      allowUnreviewedPush: false,
+      tooltip: '',
+    },
+  ])('$name', async ({ reviews, allowUnreviewedPush, tooltip }) => {
+    renderButton({ reviews: reviews(), allowUnreviewedPush })
+
+    const button = screen.getByRole('button', { name: /push to report portal/i })
+    if (tooltip) {
+      expect(button).toBeDisabled()
+      // Radix hangs the trigger on the wrapper span — hovering the disabled
+      // button itself would swallow the pointer events.
+      await userEvent.hover(button.closest('span')!)
+      expect(await screen.findByText(tooltip)).toBeDefined()
+    } else {
+      expect(button).toBeEnabled()
+    }
+  })
+
+  it.each([
+    {
+      name: 'renders an actionable gate message on a 409 unreviewed-failure rejection, distinct from generic failures',
+      reviews: () => noneReviewed(),
+      allowUnreviewedPush: true,
+      rejection: new ApiError(409, 'Conflict', { detail: 'job has 2 unreviewed failure(s) — review them before pushing' }),
+      gatePresent: true,
+      assertErrorDetailContains: '2 unreviewed failure(s)',
+    },
+    {
+      name: 'renders the generic failure banner for a non-gate rejection, not the gate message',
+      reviews: () => allReviewed(),
+      allowUnreviewedPush: false,
+      rejection: new Error('Network error'),
+      gatePresent: false,
+      assertErrorDetailContains: 'Network error',
+    },
+  ])('$name', async ({ reviews, allowUnreviewedPush, rejection, gatePresent }) => {
+    mockPost.mockRejectedValue(rejection)
+
+    renderButton({ reviews: reviews(), allowUnreviewedPush })
+    await confirmPush()
+
+    if (gatePresent) {
+      const gateMessage = await screen.findByTestId('reportportal-push-gate-message')
+      expect(gateMessage.textContent).toContain('2 unreviewed failure(s)')
+      expect(gateMessage.textContent).toContain('RP_ALLOW_UNREVIEWED_PUSH')
+      // Distinct from the generic red failure banner
+      expect(screen.getByText('Push blocked — unreviewed failures.')).toBeDefined()
+      expect(screen.queryByText('Failed to push classifications to Report Portal.')).toBeNull()
+    } else {
+      await waitFor(() => {
+        expect(screen.getByText('Failed to push classifications to Report Portal.')).toBeDefined()
+      })
+      expect(screen.queryByTestId('reportportal-push-gate-message')).toBeNull()
+      expect(screen.getByText('Network error')).toBeDefined()
+    }
   })
 })

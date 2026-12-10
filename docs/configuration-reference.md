@@ -59,7 +59,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Fields marked `after login: yes (restart)` are settable in Server Settings but only take effect after a server restart. `DB_PATH` and `DEBUG` remain env-only (`PUT /api/admin/settings` rejects them — they are process bootstrap with no Settings field). `ADMIN_KEY` is env-only too: it has a Settings field for read-only display, but every write path (`PUT`, persist, reset) rejects it — it is a server-only bootstrap secret, never settable at runtime.
 
-3. **Jenkins category.**
+3. **Jenkins settings (CI Sources tab, Jenkins section).**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -79,7 +79,9 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | --- | --- | --- | --- | --- | --- |
    | `AI_PROVIDER` | empty | string | no | no | yes |
    | `AI_MODEL` | empty | string | no | no | yes |
+   | `AI_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
    | `ENABLE_FREE_MODELS` | `false` | boolean | no | no | **no** |
+   | `FREE_MODELS_MAX_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
    | `AMBIENT_AUTH_PROVIDERS` | `google-vertex-claude` | comma-separated provider IDs | no | no | yes |
    | `AI_CALL_TIMEOUT` | `10` | integer > 0 (minutes) | no | no | yes |
    | `MAX_CONCURRENT_AI_CALLS` | `3` | integer > 0 | no | no | yes |
@@ -87,7 +89,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `PEER_ANALYSIS_MAX_ROUNDS` | `3` | integer 1–10 | no | no | yes |
    | `RECORD_TRANSCRIPTS` | `false` | boolean | no | no | yes |
 
-   `AI_PROVIDER` accepts any exact provider ID that pi-sidecar reports, provided the `provider/model` pair appears in its catalogue. `claude` and `gemini` are convenience aliases that resolve through the mapping described above; they are not the only accepted values. The chart's `ai.provider` accepts the same freedom — any provider ID string, including a custom provider registered through the sidecar agent dir (the chart's install-time credential checks only apply to the two built-in aliases). Values are lowercased on load. To see what your sidecar actually exposes, read the provider list from `GET /api/ai-models`. `PEER_AI_CONFIGS` uses `provider:model,provider:model`; model names may contain commas inside square brackets, for example `openai:gpt-5.4[context=272k,reasoning=medium]`.
+   `AI_PROVIDER` accepts any exact provider ID that pi-sidecar reports, provided the `provider/model` pair appears in its catalogue. `claude` and `gemini` are convenience aliases that resolve through the mapping described above; they are not the only accepted values. The chart's `ai.provider` accepts the same freedom — any provider ID string, including a custom provider registered through the sidecar agent dir (the chart's install-time credential checks only apply to the two built-in aliases). Values are lowercased on load. To see what your sidecar actually exposes, read the provider list from `GET /api/ai-models` (each model also carries `reasoning: true|false`). `AI_THINKING_LEVEL` sets the default reasoning effort (`off` by default; non-reasoning models clamp safely to `off` in the sidecar). `FREE_MODELS_MAX_THINKING_LEVEL` caps the thinking level for users accessing admin-declared free pairs without a full `can_use_server_providers` grant (`off` by default to prevent unbounded server reasoning token spend). `PEER_AI_CONFIGS` uses `provider:model[:thinking=<level>]`, comma-separated; model names may contain colons (for example `openrouter:deepseek/deepseek-r1:free:thinking=high`) and commas inside square brackets (for example `openai:gpt-5.4[context=272k,reasoning=medium]:thinking=medium`). Omit `:thinking=<level>` on a peer to inherit the primary `ai_thinking_level`.
 
    > **Note:** An unsupported `AI_PROVIDER` value fails at submit time, immediately, even when the model is not yet resolved. Blank provider strings mean "not configured" and defer the error to a clearer message later.
 
@@ -286,7 +288,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    The audit trail also records the events an operator needs to explain a job or an account after the fact, each as its own id: `analysis.rerun` (target `job`, details `provider`, `model`, `trigger`, and `previous_classification` when the job already had a classified failure), `auth.logout`, `comment.delete` (target `comment`, details `job_id`), and `user.tracker_token_set` / `user.tracker_token_delete` (details name the tracker — `jira` or `github` — never the token). Comment edits are not audited because no comment-edit endpoint exists, and there is no session-revocation endpoint to audit: sessions end by logging out, rotating a key, or deleting the account, and each of those is recorded.
 
-11. **Prow category.**
+11. **Prow settings (CI Sources tab, Prow section).**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -320,6 +322,10 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     | `LOG_MIN_FREE_BYTES` | `0` (derive) | integer ≥ 0 | no | no | yes |
     | `ENABLE_AUTO_REVIEW` | `true` | boolean | no | no | yes |
     | `AUTO_PUSH_EXPORTERS` | empty | string | no | no | yes |
+    | `ENABLE_SUPPORT_CHAT` | `false` | boolean | no | no | yes |
+    | `SUPPORT_CHAT_PROVIDER` | empty | string | no | no | yes |
+    | `SUPPORT_CHAT_MODEL` | empty | string | no | no | yes |
+    | `SUPPORT_CHAT_ALLOW_WRITES` | `false` | boolean | no | no | yes |
 
    `MAX_WORKSPACE_GRAPH_MB` is the **only** size limit on the code-graph indexes and lives on the **Repos & workspace** tab. It caps the total bytes of all graphs in one analysis workspace; a graph that would push the workspace over the budget is dropped and retried after a backoff, so the workspace never ends above the limit. The budget covers the graphs **and** the source snapshots they are built from: `kubev2v/forklift` alone indexes 27,257 files in ~28s and occupies ~608 MB (a 557 MB source snapshot plus a 48 MB graph), which is why the default is 1 GB. The former per-repository (40 MB) and per-snapshot (2,000 files / 20 MB) caps were removed deliberately: they silently excluded the largest and most relevant clones — `kubev2v/forklift` alone is 27,257 tracked files occupying ~608 MB of workspace. Raise this value for very large repositories. Run the analysis from the container and the indexer (`trail`) ships with it; a host install must provide it itself.
 
@@ -346,6 +352,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` and `LOG_MIN_FREE_BYTES` bound the application log file — see [Bounding the application log file](deploy-rootcoz.html#bounding-the-application-log-file). All three default to `0`, which means "derive it from the filesystem holding the data directory", and all three apply at runtime: saving one rebuilds the file handler without a restart. An explicit value is used as given — the `100 MiB x 21` cap applies to the derived default, not to a value you chose.
 
     `AUTO_PUSH_EXPORTERS` takes a comma-separated exporter list such as `reportportal`, and only applies when `ENABLE_AUTO_REVIEW` is also on. It runs once every failure in the job is reviewed — whether the AI auto-reviewed it or a human did, since a human review is the stronger signal — and it pushes one analysis per scope: the job's own failures plus each child job that has failures, so a pipeline whose failures live only in child jobs still publishes them instead of sending an empty list.
+
+   The four Support Chat variables configure the admin-only assistant described in [Managing Users and Server Settings](manage-users-and-server-settings.html). `ENABLE_SUPPORT_CHAT` is opt-in and defaults to `false`, and turning it on does not finish the setup: `SUPPORT_CHAT_PROVIDER` and `SUPPORT_CHAT_MODEL` must be selected explicitly, with no fallback to `AI_PROVIDER` / `AI_MODEL` — a missing pair is refused with `400` naming Server Settings → Server → Support Chat. The three dependent rows are shown only while `ENABLE_SUPPORT_CHAT` is on; hiding them never clears a stored value. `SUPPORT_CHAT_ALLOW_WRITES` (default `false`) keeps the chat in Read-Only mode; `true` lets it propose setting changes that an admin applies through an explicit Apply / Cancel card, never through a direct write. All four apply at runtime without a restart.
    
    `ENABLE_FREE_MODELS` lets every user run the admin-declared free provider+model pairs (Users page → *Free AI models*) on server credentials; the free-providers grant is not needed for admins or users who already have `can_use_server_providers`.
 
@@ -437,21 +445,23 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 
 | Env var | Setting key | Category | Runtime / Restart |
 | --- | --- | --- | --- |
-| `JENKINS_URL` | `jenkins_url` | Jenkins | runtime |
-| `JENKINS_USER` | `jenkins_user` | Jenkins | runtime (sensitive) |
-| `JENKINS_PASSWORD` | `jenkins_password` | Jenkins | runtime (sensitive) |
-| `JENKINS_SSL_VERIFY` | `jenkins_ssl_verify` | Jenkins | runtime |
-| `JENKINS_TIMEOUT` | `jenkins_timeout` | Jenkins | runtime |
-| `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `jenkins_artifacts_max_size_mb` | Jenkins | runtime |
-| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | Jenkins | runtime |
+| `JENKINS_URL` | `jenkins_url` | CI Sources | runtime |
+| `JENKINS_USER` | `jenkins_user` | CI Sources | runtime (sensitive) |
+| `JENKINS_PASSWORD` | `jenkins_password` | CI Sources | runtime (sensitive) |
+| `JENKINS_SSL_VERIFY` | `jenkins_ssl_verify` | CI Sources | runtime |
+| `JENKINS_TIMEOUT` | `jenkins_timeout` | CI Sources | runtime |
+| `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `jenkins_artifacts_max_size_mb` | CI Sources | runtime |
+| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | Analysis | runtime |
 | `AI_PROVIDER` | `ai_provider` | AI | runtime |
 | `AI_MODEL` | `ai_model` | AI | runtime |
+| `AI_THINKING_LEVEL` | `ai_thinking_level` | AI | runtime |
 | `AI_CALL_TIMEOUT` | `ai_call_timeout` | AI | runtime |
 | `MAX_CONCURRENT_AI_CALLS` | `max_concurrent_ai_calls` | AI | runtime |
 | `PEER_AI_CONFIGS` | `peer_ai_configs` | AI | runtime |
 | `PEER_ANALYSIS_MAX_ROUNDS` | `peer_analysis_max_rounds` | AI | runtime |
 | `RECORD_TRANSCRIPTS` | `record_transcripts` | AI | runtime (sidecar live toggle) |
 | `ENABLE_FREE_MODELS` | `enable_free_models` | AI | runtime |
+| `FREE_MODELS_MAX_THINKING_LEVEL` | `free_models_max_thinking_level` | AI | runtime |
 | `AMBIENT_AUTH_PROVIDERS` | `ambient_auth_providers` | AI | runtime |
 | `ACTIVE_SERVER_PROVIDERS` | `active_server_providers` | AI | runtime |
 | `JIRA_EMAIL` | `jira_email` | Jira | runtime (sensitive) |
@@ -541,11 +551,11 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `AUDIT_AUTH_FAILURE_MAX_PER_MINUTE` | `audit_auth_failure_max_per_minute` | Auth & Security | runtime |
 | `LOGIN_LOCKOUT_ENABLED` | `login_lockout_enabled` | Auth & Security | runtime |
 | `LOGIN_LOCKOUT_THRESHOLD` | `login_lockout_threshold` | Auth & Security | runtime |
-| `PROW_URL` | `prow_url` | Prow | runtime |
-| `GCS_BUCKET` | `gcs_bucket` | Prow | runtime |
-| `PROW_ARTIFACTS_MAX_SIZE_MB` | `prow_artifacts_max_size_mb` | Prow | runtime |
-| `PROW_ARTIFACT_MAX_FILE_SIZE_MB` | `prow_artifact_max_file_size_mb` | Prow | runtime |
-| `PROW_ARTIFACTS_MAX_OBJECTS` | `prow_artifacts_max_objects` | Prow | runtime |
+| `PROW_URL` | `prow_url` | CI Sources | runtime |
+| `GCS_BUCKET` | `gcs_bucket` | CI Sources | runtime |
+| `PROW_ARTIFACTS_MAX_SIZE_MB` | `prow_artifacts_max_size_mb` | CI Sources | runtime |
+| `PROW_ARTIFACT_MAX_FILE_SIZE_MB` | `prow_artifact_max_file_size_mb` | CI Sources | runtime |
+| `PROW_ARTIFACTS_MAX_OBJECTS` | `prow_artifacts_max_objects` | CI Sources | runtime |
 | `PUBLIC_BASE_URL` | `public_base_url` | Server | runtime |
 | `ADDITIONAL_REPOS` | `additional_repos` | Server | runtime |
 | `MAX_CONCURRENT_REPO_CLONES` | `max_concurrent_repo_clones` | Server | runtime |
@@ -556,10 +566,10 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `MAX_WORKSPACE_GRAPH_MB` | `max_workspace_graph_mb` | Repos & workspace | runtime |
 | `GRAFT_BUILD_TIMEOUT_SECONDS` | `graft_build_timeout_seconds` | Repos & workspace | runtime |
 | `MAX_CONCURRENT_GRAFT_BUILDS` | `max_concurrent_graft_builds` | Repos & workspace | runtime |
-| `WAIT_FOR_COMPLETION` | `wait_for_completion` | Server | runtime |
-| `POLL_INTERVAL_MINUTES` | `poll_interval_minutes` | Server | runtime |
-| `MAX_WAIT_MINUTES` | `max_wait_minutes` | Server | runtime |
-| `METADATA_RULES_FILE` | `metadata_rules_file` | Server | restart |
+| `WAIT_FOR_COMPLETION` | `wait_for_completion` | CI Sources | runtime |
+| `POLL_INTERVAL_MINUTES` | `poll_interval_minutes` | CI Sources | runtime |
+| `MAX_WAIT_MINUTES` | `max_wait_minutes` | CI Sources | runtime |
+| `METADATA_RULES_FILE` | `metadata_rules_file` | Dashboard | restart |
 | `TAG_FACETS` | `tag_facets` | Analysis | live |
 | `LOG_LEVEL` | `log_level` | Server | restart |
 | `LOG_MAX_BYTES` | `log_max_bytes` | Server | runtime |
@@ -567,6 +577,11 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `LOG_MIN_FREE_BYTES` | `log_min_free_bytes` | Server | runtime |
 | `ENABLE_AUTO_REVIEW` | `enable_auto_review` | Server | runtime |
 | `AUTO_PUSH_EXPORTERS` | `auto_push_exporters` | Server | runtime |
+| `ENABLE_SUPPORT_CHAT` | `enable_support_chat` | Server | runtime |
+| `SUPPORT_CHAT_PROVIDER` | `support_chat_provider` | Server | runtime |
+| `SUPPORT_CHAT_MODEL` | `support_chat_model` | Server | runtime |
+| `SUPPORT_CHAT_THINKING_LEVEL` | `support_chat_thinking_level` | Server | runtime |
+| `SUPPORT_CHAT_ALLOW_WRITES` | `support_chat_allow_writes` | Server | runtime |
 | `VAPID_PUBLIC_KEY` | `vapid_public_key` | Web Push | restart |
 | `VAPID_PRIVATE_KEY` | `vapid_private_key` | Web Push | restart (sensitive) |
 | `VAPID_CLAIM_EMAIL` | `vapid_claim_email` | Web Push | restart |
@@ -630,6 +645,7 @@ These are read straight from the process environment and have no `Settings` fiel
 | `CLOUDSDK_CONFIG` | unset | gcloud config directory for the Vertex credential mount (`/gcloud-credentials` in the chart) |
 | `PI_SIDECAR_AGENT_DIR` | unset | Sidecar agent dir for custom providers and settings (see below) |
 | `ROOTCOZ_BUILD_COMMIT`, `ROOTCOZ_BUILD_REF`, `ROOTCOZ_BUILD_BUILT_AT` | empty | Which build this image is — see [Build identity](#build-identity) |
+| `ROOTCOZ_DOCS_SITE_DIR` | `/usr/share/rootcoz/docs-site` | Override directory for the built static documentation site served **publicly without authentication** at `/guide/`. If unset or not an existing directory, falls back to `/usr/share/rootcoz/docs-site`; when neither exists (such as local dev from source), `/guide/` and `/guide/index.html` redirect (`302`) to `https://myk-org.github.io/rootcoz/` and other doc subpaths return `404` |
 
 #### Build identity
 

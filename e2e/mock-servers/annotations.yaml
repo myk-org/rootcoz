@@ -1,0 +1,449 @@
+# rootcoz-mock-servers — single source of truth for mount routing, aliases, and SANs.
+#
+# Read by:
+#   tls/build-tls.sh          certificate SAN list (every host-routed mount)
+#   run.sh                    alias variable exports for vendor hosts
+#   app.py                    mount table and /__meta/routes metadata
+#   checks/vendor_hosts.py    host and alias invariants
+#   checks/alias_off_render.py fail-closed compose render verification
+#
+# Inert defaults are placeholder names, never vendor hosts: running compose directly
+# without run.sh shadows no real external service.
+
+container: rootcoz-mock-servers
+port: 9911
+smtp_port: 1025
+network: rootcoz-mock-servers-net
+
+aliases:
+  MOCK_SERVERS_ALIAS_ATL_GATEWAY: mock-servers-off-atl-gateway
+  MOCK_SERVERS_ALIAS_ATL_AUTH: mock-servers-off-atl-auth
+  MOCK_SERVERS_ALIAS_GCS: mock-servers-off-gcs
+  MOCK_SERVERS_ALIAS_DD_SERIES: mock-servers-off-dd-series
+  MOCK_SERVERS_ALIAS_DD_EVENTS: mock-servers-off-dd-events
+  MOCK_SERVERS_ALIAS_GITHUB: mock-servers-off-github
+
+# routing:
+#   path_prefix — client URL is configurable, reached under https://rootcoz-mock-servers:9911/<prefix>
+#   host        — client URL is a hard-coded vendor host on port 443, dispatched via Host header
+mounts:
+  - mount: jenkins
+    routing: path_prefix
+    prefix: /jenkins
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [JENKINS_PASSWORD]
+
+  - mount: jira-basic-pat
+    routing: path_prefix
+    prefix: /jira
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [JIRA_EMAIL, JIRA_API_TOKEN, JIRA_PAT, JIRA_PROJECT_KEY]
+
+  - mount: reportportal
+    routing: path_prefix
+    prefix: /reportportal
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [REPORTPORTAL_API_TOKEN]
+
+  - mount: greenwave
+    routing: path_prefix
+    prefix: /greenwave
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [GREENWAVE_API_TOKEN, GREENWAVE_BASIC_PASSWORD, GREENWAVE_OIDC_CLIENT_SECRET]
+
+  - mount: oidc
+    routing: path_prefix
+    prefix: /oidc
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: []
+
+  # Direct OAuth2 contract stub (Layer 1). RootCoz's GitHubProvider intentionally
+  # hardcodes public OAuth endpoints and bare web host aliasing is disallowed.
+  - mount: github-oauth
+    routing: path_prefix
+    prefix: /github-oauth
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [SSO_GITHUB_CLIENT_ID, SSO_GITHUB_CLIENT_SECRET]
+
+  - mount: openshift
+    routing: path_prefix
+    prefix: ""
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [SSO_OPENSHIFT_CLIENT_ID, SSO_OPENSHIFT_CLIENT_SECRET]
+
+  - mount: git
+    routing: path_prefix
+    prefix: /git
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [TESTS_REPO_TOKEN]
+
+  - mount: slack
+    routing: path_prefix
+    prefix: /slack
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [SLACK_WEBHOOK_URL]
+
+  - mount: prow
+    routing: path_prefix
+    prefix: /prow
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: []
+
+  - mount: sidecar-fault
+    routing: path_prefix
+    prefix: /sidecar-fault
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: []
+
+  - mount: jira-gateway
+    routing: host
+    host: api.atlassian.com
+    alias_var: MOCK_SERVERS_ALIAS_ATL_GATEWAY
+    credentials: [JIRA_OAUTH_CLIENT_SECRET, JIRA_OAUTH_ACCESS_TOKEN, JIRA_ATST_TOKEN]
+
+  - mount: jira-token-mint
+    routing: host
+    host: auth.atlassian.com
+    alias_var: MOCK_SERVERS_ALIAS_ATL_AUTH
+    credentials: [JIRA_OAUTH_CLIENT_SECRET, JIRA_OAUTH_ACCESS_TOKEN, JIRA_ATST_TOKEN]
+
+  - mount: gcs
+    routing: host
+    host: storage.googleapis.com
+    alias_var: MOCK_SERVERS_ALIAS_GCS
+    credentials: []
+
+  - mount: datadog-series
+    routing: host
+    host: api.datadoghq.eu
+    alias_var: MOCK_SERVERS_ALIAS_DD_SERIES
+    credentials: [DATADOG_API_KEY, DATADOG_APP_KEY]
+
+  - mount: datadog-events
+    routing: host
+    host: event-management-intake.datadoghq.eu
+    alias_var: MOCK_SERVERS_ALIAS_DD_EVENTS
+    credentials: [DATADOG_API_KEY, DATADOG_APP_KEY]
+
+  # Opt-in only (`./e2e/mock-servers/run.sh up --with-github`). api.github.com is always
+  # included in the TLS certificate SANs so toggling the alias never requires cert rebuild.
+  - mount: github
+    routing: host
+    host: api.github.com
+    alias_var: MOCK_SERVERS_ALIAS_GITHUB
+    active_when: --with-github
+    credentials: [GITHUB_TOKEN]
+
+routes:
+  # -- Jenkins --
+  - mount: jenkins
+    key: /crumbIssuer/api/json
+    served: GET /jenkins/crumbIssuer/api/json
+    fixture: literal crumb
+  - mount: jenkins
+    key: /whoAmI/api/json
+    served: GET /jenkins/whoAmI/api/json
+    fixture: literal identity
+  - mount: jenkins
+    key: /me/api/json
+    served: GET /jenkins/me/api/json
+    fixture: literal identity
+  - mount: jenkins
+    key: /job/{rest}
+    served: GET /jenkins/job/{job}/{build}/{api/json,consoleText,testReport/api/json,artifact/<name>}
+    fixture: jenkins-failed-tests, jenkins-passing-tests, jenkins-console-only, jenkins-gating, jenkins-pipeline, jenkins-child
+
+  # -- GCS (host) and Prow (path prefix) --
+  - mount: gcs
+    key: /gcs/object
+    served: GET /{bucket}/{object}
+    fixture: gcs/rootcoz-e2e-prow/...
+  - mount: gcs
+    key: /gcs/listing
+    served: GET /storage/v1/b/{bucket}/o
+    fixture: gcs/rootcoz-e2e-prow/ (listed from disk with pagination)
+  - mount: prow
+    key: /prow/api/jobs
+    served: GET /prow/api/jobs, GET /prow/{ns}/api/jobs
+    fixture: prow/jobs.json
+
+  # -- Jira (path prefix + Atlassian gateway + OAuth token mint) --
+  - mount: jira-basic-pat
+    key: /jira/search
+    served: GET /jira/rest/api/3/search/jql, GET /jira/rest/api/2/search
+    fixture: jira/issues.json
+  - mount: jira-basic-pat
+    key: /jira/issue
+    served: GET /jira/rest/api/{2,3}/issue/{key}
+    fixture: jira/issues.json
+  - mount: jira-basic-pat
+    key: /jira/create-issue
+    served: POST /jira/rest/api/{2,3}/issue
+    fixture: jira/issues.json (project DEMO -> DEMO-9001+)
+  - mount: jira-basic-pat
+    key: /jira/issue-attachments
+    served: POST /jira/rest/api/{2,3}/issue/{key}/attachments
+    fixture: "multipart upload validator (enforces X-Atlassian-Token: no-check)"
+  - mount: jira-basic-pat
+    key: /jira/myself
+    served: GET /jira/rest/api/{2,3}/myself
+    fixture: synthetic user
+  - mount: jira-basic-pat
+    key: /jira/projects
+    served: GET /jira/rest/api/{2,3}/project/search, GET /jira/rest/api/{2,3}/project
+    fixture: DEMO project
+  - mount: jira-basic-pat
+    key: /jira/securitylevel
+    served: GET /jira/rest/api/{2,3}/project/{project_key}/securitylevel
+    fixture: synthetic Internal & Confidential security levels
+  - mount: jira-basic-pat
+    key: /jira/tenant-info
+    served: GET /jira/_edge/tenant_info
+    fixture: synthetic cloudId
+  - mount: jira-gateway
+    key: /jira/*
+    served: Jira REST v2/v3 routes (including securitylevel) under /ex/jira/{cloud_id} on api.atlassian.com
+    fixture: jira/issues.json
+  - mount: jira-token-mint
+    key: /oauth/token
+    served: POST /oauth/token on auth.atlassian.com
+    fixture: OAuth2 client_credentials mint (returns run namespace as access_token)
+
+  # -- Report Portal --
+  - mount: reportportal
+    key: /rp/project
+    served: GET /reportportal/api/v1/project/{project}
+    fixture: project wrapper around reportportal/settings.json
+  - mount: reportportal
+    key: /rp/settings
+    served: GET /reportportal/api/v1/{project}/settings
+    fixture: reportportal/settings.json
+  - mount: reportportal
+    key: /rp/launch
+    served: GET/POST /reportportal/api/v1/{project}/launch
+    fixture: reportportal/launches.json
+  - mount: reportportal
+    key: /rp/item
+    served: GET/POST /reportportal/api/v1/{project}/item (honors filter.eq.launchId, filter.eq.status, filter.eq.type)
+    fixture: reportportal/items.json
+  - mount: reportportal
+    key: /rp/item-batch
+    served: PUT /reportportal/api/v1/{project}/item
+    fixture: batch defect classification update
+
+  # -- Datadog --
+  - mount: datadog-series
+    key: /dd/series
+    served: POST /api/v2/series
+    fixture: accepts 202 and records payload
+  - mount: datadog-series
+    key: /dd/validate
+    served: GET /api/v1/validate
+    fixture: '{"valid": true}'
+  - mount: datadog-events
+    key: /dd/events
+    served: POST /api/v2/events
+    fixture: accepts 202 and records payload
+
+  # -- GitHub (opt-in host mount) --
+  - mount: github
+    key: /github/user
+    served: GET /user
+    fixture: synthetic user (supports namespace and /github-oauth tokens)
+  - mount: github
+    key: /github/user-emails
+    served: GET /user/emails
+    fixture: verified + unverified synthetic email list
+  - mount: github
+    key: /github/search
+    served: GET /search/issues (with X-RateLimit-* headers; fault key /github/search-ratelimit forces remaining=0)
+    fixture: github/issues.json
+  - mount: github
+    key: /github/search-ratelimit
+    served: GET /search/issues rate-limit exhaustion fault
+    fixture: returns X-RateLimit-Remaining 0 with future X-RateLimit-Reset
+  - mount: github
+    key: /github/issue-create
+    served: POST /repos/{owner}/{repo}/issues
+    fixture: acme-org/demo-repo -> 201
+  - mount: github
+    key: /github/issue
+    served: GET /repos/{owner}/{repo}/issues/{number}
+    fixture: github/issues.json
+  - mount: github
+    key: /github/pull
+    served: GET /repos/{owner}/{repo}/pulls/{number} (JSON or unified diff for Accept application/vnd.github.v3.diff)
+    fixture: synthetic pull request / unified diff
+  - mount: github
+    key: /github/contents
+    served: GET /repos/{owner}/{repo}/contents/{path}
+    fixture: github/contents/.rootcoz/ROOTCOZ_ISSUE_PROMPT.md
+  - mount: github
+    key: /github/releases
+    served: GET /repos/{owner}/{repo}/releases, GET /repos/{owner}/{repo}/releases/latest (acme-org/demo-repo and myk-org/rootcoz)
+    fixture: github/releases.json
+
+  # -- GitHub OAuth SSO --
+  - mount: github-oauth
+    key: /github-oauth/authorize
+    served: GET/POST /github-oauth/login/oauth/authorize
+    fixture: synthetic alice / bob / unverified login + single-use auth code
+  - mount: github-oauth
+    key: /github-oauth/access-token
+    served: POST /github-oauth/login/oauth/access_token
+    fixture: OAuth2 code exchange -> Bearer token accepted by api.github.com /user and /user/emails
+
+  # -- OpenShift OAuth SSO (bare-origin) --
+  - mount: openshift
+    key: /openshift/discovery
+    served: GET /.well-known/oauth-authorization-server
+    fixture: OAuth2 authorization server metadata (bare-origin issuer, code + S256)
+  - mount: openshift
+    key: /openshift/authorize
+    served: GET/POST /oauth/authorize
+    fixture: synthetic alice / bob / unverified login + single-use auth code
+  - mount: openshift
+    key: /openshift/token
+    served: POST /oauth/token
+    fixture: authorization_code exchange (client credentials + optional PKCE S256)
+  - mount: openshift
+    key: /openshift/users
+    served: GET /apis/user.openshift.io/v1/users/~
+    fixture: synthetic OpenShift User object (metadata.name, metadata.uid, fullName, identities)
+  - mount: openshift
+    key: /openshift/identities
+    served: GET /apis/user.openshift.io/v1/identities/{name}
+    fixture: synthetic OpenShift Identity object (extra.email, user)
+
+  # -- Offline Git Smart-HTTP --
+  - mount: git
+    key: /git/http
+    served: GET/POST /git/{demo-repo.git,private-demo-repo.git}/...
+    fixture: build-time bare git repos (/srv/mock-git) via git-http-backend CGI
+
+  # -- Alerting sinks (Slack webhook + SMTP :1025) --
+  - mount: slack
+    key: /slack/webhook
+    served: POST /slack/webhook, POST /slack/webhook/{ns}
+    fixture: validates JSON text, records payload, returns 200 ok
+  - mount: slack
+    key: /__meta/emails
+    served: TCP SMTP :1025 + GET /__meta/emails?ns=<ns> (scoped clear on POST /__meta/reset?ns=<ns>, DELETE /__meta/ns?ns=<ns>)
+    fixture: lightweight asyncio SMTP sink
+
+  # -- Sidecar fault & streaming stub --
+  - mount: sidecar-fault
+    key: /sidecar/health
+    served: GET /sidecar-fault/{ns}/health
+    fixture: '{"status": "ok", "sessions": <count>} or forced fault'
+  - mount: sidecar-fault
+    key: /sidecar/models
+    served: GET /sidecar-fault/{ns}/models
+    fixture: sidecar/models.json
+  - mount: sidecar-fault
+    key: /sidecar/providers
+    served: GET /sidecar-fault/{ns}/providers
+    fixture: sidecar/providers.json
+  - mount: sidecar-fault
+    key: /sidecar/models-refresh
+    served: POST /sidecar-fault/{ns}/models/refresh
+    fixture: sidecar/models.json or forced fault
+  - mount: sidecar-fault
+    key: /sidecar/provider-status
+    served: GET /sidecar-fault/{ns}/models/{provider}/status
+    fixture: provider registration & authStatus configured=true
+  - mount: sidecar-fault
+    key: models-for-api-key
+    served: POST /sidecar-fault/{ns}/models/for-api-key
+    fixture: sidecar/models.json filtered by provider
+  - mount: sidecar-fault
+    key: /sidecar/transcripts-recording
+    served: GET/POST /sidecar-fault/{ns}/transcripts/recording
+    fixture: per-namespace recording toggle (enabled + source)
+  - mount: sidecar-fault
+    key: /sidecar/transcripts-recording-reset
+    served: POST /sidecar-fault/{ns}/transcripts/recording/reset
+    fixture: clears per-namespace recording override and restores RECORD_TRANSCRIPTS env default
+  - mount: sidecar-fault
+    key: sessions
+    served: POST /sidecar-fault/{ns}/sessions, DELETE /sidecar-fault/{ns}/sessions/{id}
+    fixture: forced fault or synthetic session_id (DELETE is idempotent with existed flag)
+  - mount: sidecar-fault
+    key: /sidecar/events
+    served: GET /sidecar-fault/{ns}/sessions/{id}/events
+    fixture: SSE stream emitting session, turn_start, text_delta, turn_end
+  - mount: sidecar-fault
+    key: /sidecar/abort
+    served: POST /sidecar-fault/{ns}/sessions/{id}/abort
+    fixture: aborts an in-flight turn (no-op when idle) and returns 200 aborted=true
+  - mount: sidecar-fault
+    key: prompt
+    served: POST /sidecar-fault/{ns}/sessions/{id}/prompt
+    fixture: '409 while busy, forced fault, ordered sequence, or {"text": "OK", "usage": {}, "stop_reason": "stop"} + SSE broadcast'
+
+  # -- Greenwave / WaiverDB --
+  - mount: greenwave
+    key: /greenwave/about
+    served: GET /greenwave/api/v1.0/about
+    fixture: greenwave/about.json
+  - mount: greenwave
+    key: /greenwave/config
+    served: GET /greenwave/api/v1.0/config
+    fixture: greenwave/config.json
+  - mount: greenwave
+    key: /greenwave/waivers-list
+    served: GET /greenwave/api/v1.0/waivers/
+    fixture: greenwave/waivers.json + namespace-created waivers
+  - mount: greenwave
+    key: /greenwave/waivers-get
+    served: GET /greenwave/api/v1.0/waivers/{id}
+    fixture: greenwave/waivers.json + namespace-created waivers
+  - mount: greenwave
+    key: /greenwave/waivers-create
+    served: POST /greenwave/api/v1.0/waivers/
+    fixture: validates 6 WaiverDB fields and responds 201
+  - mount: greenwave
+    key: /greenwave/oidc-discovery
+    served: GET /greenwave/oidc/.well-known/openid-configuration
+    fixture: OIDC discovery document
+  - mount: greenwave
+    key: /greenwave/oidc-token
+    served: POST /greenwave/oidc/token
+    fixture: client_credentials / refresh_token / RFC 8693 token-exchange
+  - mount: greenwave
+    key: /greenwave/kerberos
+    served: GET/POST /greenwave/kerberos/api/v1.0/waivers/
+    fixture: real MIT Kerberos SPNEGO Negotiate verification (EXAMPLE.TEST)
+
+  # -- RS256 OIDC / SSO IdP --
+  - mount: oidc
+    key: /oidc/discovery
+    served: GET /oidc/.well-known/openid-configuration
+    fixture: dynamic issuer discovery document (RS256 + PKCE S256)
+  - mount: oidc
+    key: /oidc/jwks
+    served: GET /oidc/jwks.json
+    fixture: ephemeral 2048-bit RSA public JWK
+  - mount: oidc
+    key: /oidc/authorize
+    served: GET/POST /oidc/authorize
+    fixture: synthetic alice / bob / unverified login + single-use auth code
+  - mount: oidc
+    key: /oidc/token
+    served: POST /oidc/token
+    fixture: authorization_code (PKCE + RS256 id_token), refresh_token, RFC 8693 token-exchange
+  - mount: oidc
+    key: /oidc/logout
+    served: GET /oidc/logout
+    fixture: end_session_endpoint with http/https post_logout_redirect_uri

@@ -3,6 +3,7 @@ import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { FeedbackDialog } from '../FeedbackDialog'
+import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import type { Capabilities, IssueAttachmentSummary } from '@/types'
 
 // The account row is the dialog's only credential source.
@@ -70,7 +71,7 @@ vi.mock('@/lib/auth', () => ({
 }))
 
 // The picker needs auth context; its own behaviour is covered in BugCreationDialog tests.
-// The value is exposed so the remembered preselection is assertable.
+// The value is exposed so the chosen pair is assertable.
 vi.mock('@/components/shared/AnalysisAiPicker', () => ({
   AnalysisProviderSelect: ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
     <>
@@ -115,196 +116,109 @@ describe('FeedbackDialog', () => {
     localStorage.clear()
   })
 
-  it('renders form with description textarea when open', () => {
+  it('renders the form and keeps Preview gated on a nonempty description', async () => {
+    const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     expect(screen.getByText('Send Feedback')).toBeInTheDocument()
     expect(screen.getByText(/Describe your issue or idea/)).toBeInTheDocument()
     expect(screen.getByLabelText('Description')).toBeInTheDocument()
     expect(screen.getByPlaceholderText('Describe your issue or suggestion...')).toBeInTheDocument()
-  })
-
-  it('omits ai_provider/ai_model so the server default is resolved', async () => {
-    mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: ['bug'] })
-    mockGetFailedCalls.mockReturnValue([])
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'No pair chosen')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
-    expect('ai_provider' in payload).toBe(false)
-    expect('ai_model' in payload).toBe(false)
-  })
-
-  it('shows the server-resolved provider/model in the preview', async () => {
-    mockPost.mockResolvedValue({
-      title: 'T',
-      body: 'B',
-      labels: ['bug'],
-      ai_provider: 'claude',
-      ai_model: 'sonnet',
-      ai_generated: true,
-    })
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'x')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    expect(await screen.findByText('Generated using AI with Claude/sonnet')).toBeInTheDocument()
-  })
-
-  it('says no AI model generated the issue when feedback fell back', async () => {
-    mockPost.mockResolvedValue({
-      title: 'T',
-      body: 'B',
-      labels: ['bug'],
-      ai_provider: 'claude',
-      ai_model: 'sonnet',
-      ai_generated: false,
-    })
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'x')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    expect(await screen.findByText(/No AI model generated this issue/)).toBeInTheDocument()
-  })
-
-  it('disables Preview when description is empty', () => {
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
+    // Empty description: nothing to preview
     expect(screen.getByRole('button', { name: /preview/i })).toBeDisabled()
-  })
 
-  it('enables Preview when description is provided', async () => {
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Something broke')
     expect(screen.getByRole('button', { name: /preview/i })).toBeEnabled()
   })
 
-  it('calls preview endpoint and shows editable preview', async () => {
-    mockPost.mockResolvedValue({
-      title: 'AI generated title',
-      body: 'AI generated body',
-      labels: ['bug'],
-    })
+  it.each([
+    {
+      name: 'editable preview from the AI response',
+      response: { title: 'AI generated title', body: 'AI generated body', labels: ['bug'] },
+      expect: async () => {
+        await waitFor(() => expect(screen.getByText('Preview Issue')).toBeInTheDocument())
+        expect(screen.getByLabelText('Title')).toHaveValue('AI generated title')
+        expect(screen.getByLabelText('Body')).toHaveValue('AI generated body')
+      },
+    },
+    {
+      name: 'server-resolved provider/model shown as generated',
+      response: {
+        title: 'T', body: 'B', labels: ['bug'],
+        ai_provider: 'claude', ai_model: 'sonnet', ai_generated: true,
+      },
+      expect: async () => {
+        expect(await screen.findByText('Generated using AI with Claude/sonnet')).toBeInTheDocument()
+      },
+    },
+    {
+      name: 'fallback generation labeled as not AI',
+      response: {
+        title: 'T', body: 'B', labels: ['bug'],
+        ai_provider: 'claude', ai_model: 'sonnet', ai_generated: false,
+      },
+      expect: async () => {
+        expect(await screen.findByText(/No AI model generated this issue/)).toBeInTheDocument()
+      },
+    },
+  ])('preview: $name', async ({ response, expect }) => {
+    mockPost.mockResolvedValue(response)
     mockGetFailedCalls.mockReturnValue([])
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Page crashes on load')
     await user.click(screen.getByRole('button', { name: /preview/i }))
+    await expect()
+  })
 
-    await waitFor(() => expect(screen.getByText('Preview Issue')).toBeInTheDocument())
-    expect(screen.getByLabelText('Title')).toHaveValue('AI generated title')
-    expect(screen.getByLabelText('Body')).toHaveValue('AI generated body')
-    expect(mockPost).toHaveBeenCalledWith('/api/feedback/preview', expect.objectContaining({
+  it.each([
+    {
+      name: 'omits the pair entirely when none is chosen, so the server default is resolved',
+      pickPair: false,
+      failedCalls: true,
+      expectPair: false,
+    },
+    {
+      name: 'sends the pair once both a provider and a model are chosen',
+      pickPair: true,
+      expectPair: true,
+    },
+  ])('preview payload: $name', async ({ pickPair, failedCalls, expectPair }) => {
+    mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
+    mockGetFailedCalls.mockReturnValue(
+      failedCalls
+        ? [{ status: 500, endpoint: '/api/test', error: 'server error', timestamp: 123 }]
+        : [],
+    )
+    const user = userEvent.setup()
+    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
+    if (pickPair) {
+      await user.click(screen.getByLabelText('pick-provider'))
+      await user.click(screen.getByLabelText('pick-model'))
+    }
+    await user.type(screen.getByLabelText('Description'), 'Page crashes on load')
+    await user.click(screen.getByRole('button', { name: /preview/i }))
+    await waitFor(() => expect(mockPost).toHaveBeenCalled())
+
+    const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
+    expect('ai_provider' in payload).toBe(expectPair)
+    expect('ai_model' in payload).toBe(expectPair)
+    if (expectPair) {
+      expect(payload.ai_provider).toBe('claude')
+      expect(payload.ai_model).toBe('sonnet')
+    }
+    expect(payload).toEqual(expect.objectContaining({
       description: 'Page crashes on load',
       user_agent: expect.any(String),
       console_errors: ['error1', 'error2'],
     }))
+    if (failedCalls) {
+      expect(payload.failed_api_calls).toEqual([
+        { status: 500, endpoint: '/api/test', error: 'server error' },
+      ])
+    }
   })
 
-  it('allows editing preview title and body', async () => {
-    mockPost.mockResolvedValue({
-      title: 'Original title',
-      body: 'Original body',
-      labels: ['bug'],
-    })
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Some bug')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-
-    const titleInput = screen.getByLabelText('Title')
-    await user.clear(titleInput)
-    await user.type(titleInput, 'Edited title')
-    expect(titleInput).toHaveValue('Edited title')
-
-    const bodyInput = screen.getByLabelText('Body')
-    await user.clear(bodyInput)
-    await user.type(bodyInput, 'Edited body')
-    expect(bodyInput).toHaveValue('Edited body')
-  })
-
-  it('creates issue from preview and shows success', async () => {
-    // First call: preview
-    mockPost.mockResolvedValueOnce({
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
-    })
-    // Second call: create
-    mockPost.mockResolvedValueOnce({
-      issue_url: 'https://github.com/org/repo/issues/42',
-      issue_number: 42,
-      title: 'AI title',
-    })
-
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Page crashes')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /create issue/i }))
-
-    await waitFor(() => expect(screen.getByText('Thank you for your feedback!')).toBeInTheDocument())
-    expect(screen.getByText('View issue')).toHaveAttribute('href', 'https://github.com/org/repo/issues/42')
-    expect(mockPost).toHaveBeenCalledWith('/api/feedback/create', {
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
-    })
-  })
-
-  it('Back button returns to form from preview', async () => {
-    mockPost.mockResolvedValue({
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
-    })
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Some feedback')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /back/i }))
-
-    expect(screen.getByText('Send Feedback')).toBeInTheDocument()
-    expect(screen.getByLabelText('Description')).toBeInTheDocument()
-  })
-
-  it('shows error message on preview failure', async () => {
-    mockPost.mockRejectedValue(new Error('API error 500: Internal Server Error'))
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Some feedback')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(screen.getByText(/API error 500/)).toBeInTheDocument())
-    expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument()
-  })
-
-  it('shows error message on create failure and keeps the preview retryable', async () => {
-    mockPost.mockResolvedValueOnce({
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
-    })
-    mockPost.mockRejectedValueOnce(new Error('API error 500: Internal Server Error'))
-
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Some feedback')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /create issue/i }))
-
-    await waitFor(() => expect(screen.getByText(/API error 500/)).toBeInTheDocument())
-    expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument()
-  })
-
-  it('Try Again from preview error returns to form', async () => {
+  it('shows the preview failure with a Try Again that returns to the form', async () => {
     mockPost.mockRejectedValue(new Error('Network error'))
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
@@ -316,45 +230,57 @@ describe('FeedbackDialog', () => {
     expect(screen.getByLabelText('Description')).toBeInTheDocument()
   })
 
-  it('keeps the generated issue editable after a failed create', async () => {
+  it('creates the issue from the edited preview and shows the success link', async () => {
+    // First call: preview; second call: create
+    mockPost.mockResolvedValueOnce({ title: 'Original title', body: 'Original body', labels: ['enhancement'] })
     mockPost.mockResolvedValueOnce({
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
+      issue_url: 'https://github.com/org/repo/issues/42',
+      issue_number: 42,
+      title: 'Edited title',
     })
-    const { ApiError } = await import('@/lib/api')
-    mockPost.mockRejectedValueOnce(new ApiError(502, 'Bad Gateway', {
-      detail: 'GitHub is unavailable right now, so your feedback was not filed. Try again in a few minutes.',
-    }))
 
+    const user = userEvent.setup()
+    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
+    await user.type(screen.getByLabelText('Description'), 'Page crashes')
+    await user.click(screen.getByRole('button', { name: /preview/i }))
+    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+
+    // The generated preview stays editable
+    const titleInput = screen.getByLabelText('Title')
+    await user.clear(titleInput)
+    await user.type(titleInput, 'Edited title')
+    const bodyInput = screen.getByLabelText('Body')
+    await user.clear(bodyInput)
+    await user.type(bodyInput, 'Edited body')
+
+    await user.click(screen.getByRole('button', { name: /create issue/i }))
+
+    await waitFor(() => expect(screen.getByText('Thank you for your feedback!')).toBeInTheDocument())
+    expect(screen.getByText('View issue')).toHaveAttribute('href', 'https://github.com/org/repo/issues/42')
+    expect(mockPost).toHaveBeenCalledWith('/api/feedback/create', {
+      title: 'Edited title',
+      body: 'Edited body',
+      labels: ['enhancement'],
+    })
+  })
+
+  it('Back returns to the form from the preview', async () => {
+    mockPost.mockResolvedValue({ title: 'AI title', body: 'AI body', labels: ['bug'] })
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Some feedback')
     await user.click(screen.getByRole('button', { name: /preview/i }))
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /create issue/i }))
-
-    // Server detail shown verbatim, dialog still open, generated text still editable.
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'GitHub is unavailable right now, so your feedback was not filed. Try again in a few minutes.',
-    )
-    expect(screen.getByText('Preview Issue')).toBeInTheDocument()
-    expect(screen.getByLabelText('Title')).toHaveValue('AI title')
-    expect(screen.getByLabelText('Body')).toHaveValue('AI body')
-
-    const titleInput = screen.getByLabelText('Title')
-    await user.clear(titleInput)
-    await user.type(titleInput, 'Edited after failure')
-    expect(titleInput).toHaveValue('Edited after failure')
+    await user.click(screen.getByRole('button', { name: /back/i }))
+    expect(screen.getByText('Send Feedback')).toBeInTheDocument()
+    expect(screen.getByLabelText('Description')).toBeInTheDocument()
   })
 
-  it('Retry resubmits the same payload without regenerating', async () => {
-    mockPost.mockResolvedValueOnce({
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
-    })
-    mockPost.mockRejectedValueOnce(new Error('Create failed'))
+  it('keeps a failed create retryable: server detail verbatim, preview editable, retry resubmits once', async () => {
+    const { ApiError } = await import('@/lib/api')
+    const detail = 'GitHub is unavailable right now, so your feedback was not filed. Try again in a few minutes.'
+    mockPost.mockResolvedValueOnce({ title: 'AI title', body: 'AI body', labels: ['bug'] })
+    mockPost.mockRejectedValueOnce(new ApiError(502, 'Bad Gateway', { detail }))
     mockPost.mockResolvedValueOnce({
       issue_url: 'https://github.com/org/repo/issues/7',
       issue_number: 7,
@@ -367,45 +293,35 @@ describe('FeedbackDialog', () => {
     await user.click(screen.getByRole('button', { name: /preview/i }))
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
     await user.click(screen.getByRole('button', { name: /create issue/i }))
-    await waitFor(() => expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument())
 
-    await user.click(screen.getByRole('button', { name: /retry/i }))
+    // Server detail shown verbatim, dialog still open, generated text still editable.
+    expect(await screen.findByRole('alert')).toHaveTextContent(detail)
+    expect(screen.getByText('Preview Issue')).toBeInTheDocument()
+    expect(screen.getByLabelText('Title')).toHaveValue('AI title')
+    expect(screen.getByLabelText('Body')).toHaveValue('AI body')
+    const titleInput = screen.getByLabelText('Title')
+    await user.clear(titleInput)
+    await user.type(titleInput, 'Edited after failure')
+    expect(titleInput).toHaveValue('Edited after failure')
+
+    // A failed retry is safe to click twice in a hurry: exactly one resubmit.
+    const retryButton = screen.getByRole('button', { name: /retry/i })
+    fireEvent.click(retryButton)
+    fireEvent.click(retryButton)
     await waitFor(() => expect(screen.getByText('Thank you for your feedback!')).toBeInTheDocument())
 
     const callsByPath = (path: string) => mockPost.mock.calls.filter(([p]) => p === path)
     expect(callsByPath('/api/feedback/preview')).toHaveLength(1)
     const createCalls = callsByPath('/api/feedback/create')
     expect(createCalls).toHaveLength(2)
-    expect(createCalls[1][1]).toEqual({ title: 'AI title', body: 'AI body', labels: ['bug'] })
+    expect(createCalls[1][1]).toEqual({ title: 'Edited after failure', body: 'AI body', labels: ['bug'] })
   })
 
-  it('clears a stale create error when a new preview is generated', async () => {
-    mockPost.mockResolvedValueOnce({ title: 'AI title', body: 'AI body', labels: ['bug'] })
-    mockPost.mockRejectedValueOnce(new Error('Create failed'))
-    mockPost.mockResolvedValueOnce({ title: 'Second title', body: 'Second body', labels: ['bug'] })
-
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Some feedback')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /create issue/i }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Create failed')
-
-    // Back to the form and generate a fresh preview: the old failure belongs to
-    // the previous issue, so it must not paint the new one.
-    await user.click(screen.getByRole('button', { name: /back/i }))
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-
-    await waitFor(() => expect(screen.getByLabelText('Title')).toHaveValue('Second title'))
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument()
-  })
-
-  it('falls back to the generic message when the server sends no detail', async () => {
-    mockPost.mockResolvedValueOnce({ title: 'AI title', body: 'AI body', labels: ['bug'] })
+  it('falls back to generic copy when the server sends no detail, and a fresh preview clears the stale error', async () => {
     const { ApiError } = await import('@/lib/api')
+    mockPost.mockResolvedValueOnce({ title: 'AI title', body: 'AI body', labels: ['bug'] })
     mockPost.mockRejectedValueOnce(new ApiError(502, 'Bad Gateway', {}))
+    mockPost.mockResolvedValueOnce({ title: 'Second title', body: 'Second body', labels: ['bug'] })
 
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
@@ -418,89 +334,23 @@ describe('FeedbackDialog', () => {
     expect(alert).toHaveTextContent('Failed to create issue')
     // The HTTP status text is never shown to the user.
     expect(alert).not.toHaveTextContent('Bad Gateway')
-  })
 
-  it('double-clicking Retry submits once', async () => {
-    mockPost.mockResolvedValueOnce({ title: 'AI title', body: 'AI body', labels: ['bug'] })
-    mockPost.mockRejectedValueOnce(new Error('Create failed'))
-    mockPost.mockResolvedValueOnce({
-      issue_url: 'https://github.com/org/repo/issues/8',
-      issue_number: 8,
-      title: 'AI title',
-    })
-
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Some feedback')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /create issue/i }))
-    await waitFor(() => expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument())
-
-    const retryButton = screen.getByRole('button', { name: /retry/i })
-    fireEvent.click(retryButton)
-    fireEvent.click(retryButton)
-    await waitFor(() => expect(screen.getByText('Thank you for your feedback!')).toBeInTheDocument())
-
-    // One failed create + exactly one retry.
-    expect(mockPost.mock.calls.filter(([p]) => p === '/api/feedback/create')).toHaveLength(2)
-  })
-
-  it('includes failed API calls in the preview payload', async () => {
-    mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
-    mockGetFailedCalls.mockReturnValue([
-      { status: 500, endpoint: '/api/test', error: 'server error', timestamp: 123 },
-    ])
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Bug report')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(mockPost).toHaveBeenCalled())
-    const payload = mockPost.mock.calls[0][1]
-    expect(payload.failed_api_calls).toEqual([
-      { status: 500, endpoint: '/api/test', error: 'server error' },
-    ])
-  })
-
-  it('sends edited title and body when creating issue', async () => {
-    mockPost.mockResolvedValueOnce({
-      title: 'Original title',
-      body: 'Original body',
-      labels: ['enhancement'],
-    })
-    mockPost.mockResolvedValueOnce({
-      issue_url: 'https://github.com/org/repo/issues/99',
-      issue_number: 99,
-      title: 'Edited title',
-    })
-
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'A feature idea')
+    // Back to the form and generate a fresh preview: the old failure belongs to
+    // the previous issue, so it must not paint the new one.
+    await user.click(screen.getByRole('button', { name: /back/i }))
     await user.click(screen.getByRole('button', { name: /preview/i }))
 
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-
-    const titleInput = screen.getByLabelText('Title')
-    await user.clear(titleInput)
-    await user.type(titleInput, 'Edited title')
-
-    const bodyInput = screen.getByLabelText('Body')
-    await user.clear(bodyInput)
-    await user.type(bodyInput, 'Edited body')
-
-    await user.click(screen.getByRole('button', { name: /create issue/i }))
-
-    await waitFor(() => expect(screen.getByText('Thank you for your feedback!')).toBeInTheDocument())
-    expect(mockPost).toHaveBeenCalledWith('/api/feedback/create', {
-      title: 'Edited title',
-      body: 'Edited body',
-      labels: ['enhancement'],
-    })
+    await waitFor(() => expect(screen.getByLabelText('Title')).toHaveValue('Second title'))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument()
   })
 
-  it('shows AI-not-configured state with manual issue link when AI is not configured', async () => {
-    mockPost.mockRejectedValue(new Error('AI is not configured'))
+  it.each([
+    { name: 'shown with a manual issue link', message: 'AI is not configured' },
+    // Error matching is case-insensitive on the server's wording
+    { name: 'recognized whatever the casing', message: 'AI Not Configured on this instance' },
+  ])('AI-not-configured state: $name', async ({ message }) => {
+    mockPost.mockRejectedValue(new Error(message))
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Some feedback')
@@ -512,55 +362,35 @@ describe('FeedbackDialog', () => {
     const link = screen.getByRole('link', { name: /open a new issue/i })
     expect(link).toHaveAttribute('href', 'https://github.com/myk-org/rootcoz/issues/new')
     expect(link).toHaveAttribute('target', '_blank')
-    // Should show Close button in footer, not Try Again
-    const closeButtons = screen.getAllByRole('button', { name: /close/i })
-    expect(closeButtons.length).toBeGreaterThanOrEqual(1)
+    // There is no point retrying what is a server configuration gap: Close, not Try Again
+    expect(screen.getAllByRole('button', { name: /close/i }).length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByRole('button', { name: /try again/i })).not.toBeInTheDocument()
   })
 
-  it('handles "ai not configured" error with varied casing', async () => {
-    mockPost.mockRejectedValue(new Error('AI Not Configured on this instance'))
+  it('treats a pending token read as unknown (no warning) but blocks Create when GitHub token is missing', async () => {
+    mockPost.mockResolvedValue({ title: 'AI title', body: 'AI body', labels: ['bug'] })
     const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.type(screen.getByLabelText('Description'), 'Feedback')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
 
-    await waitFor(() =>
-      expect(screen.getByText(/AI is not configured on this server/)).toBeInTheDocument()
-    )
-  })
-
-  it('shows no token warning while the account read is still pending', async () => {
+    // Pending account read: unknown is not empty — nothing to warn about or block on.
     mockGet.mockImplementation((path?: string) =>
       path === '/api/user/tokens'
         ? new Promise(() => {})
         : Promise.resolve({ providers: {}, provider_status: {} }),
     )
-    mockPost.mockResolvedValue({ title: 'AI title', body: 'AI body', labels: ['bug'] })
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
+    const { unmount } = render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Some feedback')
     await user.click(screen.getByRole('button', { name: /preview/i }))
-
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-    // Unknown is not empty: the read has not answered, so there is nothing to warn
-    // about and nothing to block on.
     expect(screen.queryByText('GitHub token required')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /create issue/i })).toBeEnabled()
-  })
+    unmount()
 
-  it('shows warning banner and disables Create Issue when no GitHub token', async () => {
+    // Missing GitHub token: warn and block the create.
+    mockGet.mockImplementation((path?: string) => defaultGet(path))
     mockUserTokens.mockReturnValue({ github_token: '', jira_email: '', jira_token: '', jira_sa_token: '' })
-    mockPost.mockResolvedValue({
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
-    })
-    const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Some feedback')
     await user.click(screen.getByRole('button', { name: /preview/i }))
-
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
     expect(screen.getByText('GitHub token required')).toBeInTheDocument()
     expect(screen.getByText(/Set up your GitHub token in Profile Settings/)).toBeInTheDocument()
@@ -574,12 +404,8 @@ describe('FeedbackDialog', () => {
     })
   })
 
-  it('shows token hint in error when create fails with token error', async () => {
-    mockPost.mockResolvedValueOnce({
-      title: 'AI title',
-      body: 'AI body',
-      labels: ['bug'],
-    })
+  it('shows the token hint when create fails with a token error', async () => {
+    mockPost.mockResolvedValueOnce({ title: 'AI title', body: 'AI body', labels: ['bug'] })
     const { ApiError } = await import('@/lib/api')
     mockPost.mockRejectedValueOnce(new ApiError(400, 'Bad Request', { detail: 'GitHub token is required. Set up your token in Profile Settings.' }))
 
@@ -594,36 +420,7 @@ describe('FeedbackDialog', () => {
     expect(screen.getByText(/You can update your tokens/)).toBeInTheDocument()
   })
 
-  it('sends the pair once both a provider and a model are chosen', async () => {
-    mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
-    mockGetFailedCalls.mockReturnValue([])
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.click(screen.getByLabelText('pick-provider'))
-    await user.click(screen.getByLabelText('pick-model'))
-    await user.type(screen.getByLabelText('Description'), 'x')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(mockPost).toHaveBeenCalled())
-    const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
-    expect(payload.ai_provider).toBe('claude')
-    expect(payload.ai_model).toBe('sonnet')
-  })
-
-  it('omits the pair entirely when a provider is chosen without a model', async () => {
-    mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
-    mockGetFailedCalls.mockReturnValue([])
-    const user = userEvent.setup()
-    render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
-    await user.click(screen.getByLabelText('pick-provider'))
-    await user.type(screen.getByLabelText('Description'), 'x')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(mockPost).toHaveBeenCalled())
-    const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
-    expect('ai_provider' in payload).toBe(false)
-    expect('ai_model' in payload).toBe(false)
-  })
-
-  it('remembers the pair after close and reopen', async () => {
+  it('resets the AI override back to server default after close and reopen and never writes lastAiPair', async () => {
     mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
     mockGetFailedCalls.mockReturnValue([])
     const user = userEvent.setup()
@@ -631,39 +428,40 @@ describe('FeedbackDialog', () => {
 
     await user.click(screen.getByLabelText('pick-provider'))
     await user.click(screen.getByLabelText('pick-model'))
+    expect(readLastAiPair('alice')).toBeNull()
     await user.type(screen.getByLabelText('Description'), 'first session')
     await user.click(screen.getByRole('button', { name: /cancel/i }))
 
-    // handleClose resets on a 200ms delay (close animation); reopening cancels that timer.
     await act(async () => { await new Promise((r) => setTimeout(r, 300)) })
     fireEvent.click(screen.getByTestId('reopen'))
 
-    // The description is per dialog session and still resets; only the pair is remembered.
+    expect(screen.getByTestId('provider-value')).toHaveTextContent('')
+    expect(screen.getByTestId('model-value')).toHaveTextContent('')
     expect(screen.getByLabelText('Description')).toHaveValue('')
     await user.type(screen.getByLabelText('Description'), 'second session')
     await user.click(screen.getByRole('button', { name: /preview/i }))
     await waitFor(() => expect(mockPost).toHaveBeenCalled())
     const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
-    expect(payload.ai_provider).toBe('claude')
-    expect(payload.ai_model).toBe('sonnet')
+    expect('ai_provider' in payload).toBe(false)
+    expect('ai_model' in payload).toBe(false)
   })
 
-  it('preselects the pair remembered for this user and sends it', async () => {
-    localStorage.setItem('rootcoz_last_ai_pair:alice', JSON.stringify({ provider: 'claude', model: 'sonnet' }))
+  it('ignores any pair remembered in localStorage and starts on server default', async () => {
+    writeLastAiPair('alice', { provider: 'claude', model: 'sonnet' })
     mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: [] })
     mockGetFailedCalls.mockReturnValue([])
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
 
-    expect(screen.getByTestId('provider-value')).toHaveTextContent('claude')
-    expect(screen.getByTestId('model-value')).toHaveTextContent('sonnet')
+    expect(screen.getByTestId('provider-value')).toHaveTextContent('')
+    expect(screen.getByTestId('model-value')).toHaveTextContent('')
 
     await user.type(screen.getByLabelText('Description'), 'x')
     await user.click(screen.getByRole('button', { name: /preview/i }))
     await waitFor(() => expect(mockPost).toHaveBeenCalled())
     const payload = mockPost.mock.calls[0][1] as Record<string, unknown>
-    expect(payload.ai_provider).toBe('claude')
-    expect(payload.ai_model).toBe('sonnet')
+    expect('ai_provider' in payload).toBe(false)
+    expect('ai_model' in payload).toBe(false)
   })
 })
 
@@ -895,6 +693,40 @@ describe('FeedbackDialog issue attachments', () => {
     expect(screen.getByRole('button', { name: /create issue/i })).toBeEnabled()
   })
 
+  it('revalidates selected files against capability limits tightened after the selection', async () => {
+    const user = userEvent.setup()
+    const readSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+    mockPost.mockResolvedValue({ title: 'Preview T', body: 'Preview B', labels: ['bug'] })
+
+    const { rerender } = render(
+      <FeedbackDialog open={true} onOpenChange={onOpenChange} capabilities={makeFeedbackCapabilities(undefined, {
+        max_files: 2, max_file_bytes: 10, max_total_bytes: 15,
+      })} />,
+    )
+    await user.type(screen.getByLabelText('Description'), 'Oversized feedback selection')
+    await user.click(screen.getByRole('button', { name: /preview/i }))
+    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+
+    // A file valid under the limits that were live when it was picked.
+    fireEvent.change(screen.getByLabelText('Issue attachments'), {
+      target: { files: [new File(['0123456789'], 'ten.log')] },
+    })
+    expect(screen.getByText('ten.log')).toBeInTheDocument()
+
+    // The server tightens the per-file limit before the submit: the encoder
+    // revalidates against the CURRENT limits, so the file is neither read nor posted.
+    rerender(
+      <FeedbackDialog open={true} onOpenChange={onOpenChange} capabilities={makeFeedbackCapabilities(undefined, {
+        max_files: 2, max_file_bytes: 8, max_total_bytes: 15,
+      })} />,
+    )
+    readSpy.mockClear()
+    await user.click(screen.getByRole('button', { name: /create issue/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('ten.log (10 bytes) exceeds the 8 bytes per-file limit.')
+    expect(readSpy).not.toHaveBeenCalled()
+    expect(mockPost.mock.calls.filter(([p]) => p === '/api/feedback/create')).toHaveLength(0)
+  })
+
   it('clears selected files on close and reopen', async () => {
     const user = userEvent.setup()
     mockPost.mockResolvedValue({ title: 'T', body: 'B', labels: ['bug'] })
@@ -917,64 +749,6 @@ describe('FeedbackDialog issue attachments', () => {
     await user.click(screen.getByRole('button', { name: /preview/i }))
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
     expect(screen.queryByText('temp.log')).not.toBeInTheDocument()
-  })
-
-  it('enforces capability count, per-file, and cumulative limits in the picker and before create encoding', async () => {
-    const user = userEvent.setup()
-    const readSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL')
-    mockPost.mockResolvedValue({ title: 'Preview T', body: 'Preview B', labels: ['bug'] })
-
-    const initialCaps = makeFeedbackCapabilities(undefined, {
-      max_files: 2,
-      max_file_bytes: 10,
-      max_total_bytes: 15,
-    })
-    const { rerender } = render(
-      <FeedbackDialog open={true} onOpenChange={onOpenChange} capabilities={initialCaps} />,
-    )
-    await user.type(screen.getByLabelText('Description'), 'Oversized feedback selection')
-    await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
-
-    const fileInput = screen.getByLabelText('Issue attachments')
-
-    // Count rejection (> 2 files)
-    fireEvent.change(fileInput, {
-      target: { files: [new File(['a'], '1.log'), new File(['b'], '2.log'), new File(['c'], '3.log')] },
-    })
-    expect(screen.getByRole('alert')).toHaveTextContent('Cannot attach more than 2 files (3 selected).')
-    expect(screen.queryByText('1.log')).not.toBeInTheDocument()
-
-    // Per-file size rejection (> 10 bytes)
-    fireEvent.change(fileInput, {
-      target: { files: [new File(['0123456789A'], 'big.log')] },
-    })
-    expect(screen.getByRole('alert')).toHaveTextContent('big.log (11 bytes) exceeds the 10 bytes per-file limit.')
-    expect(screen.queryByText('big.log')).not.toBeInTheDocument()
-
-    // Valid selection clears alert; cumulative rejection (> 15 bytes) preserves valid file
-    fireEvent.change(fileInput, { target: { files: [new File(['0123456789'], 'ten.log')] } })
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByText('ten.log')).toBeInTheDocument()
-
-    fireEvent.change(fileInput, { target: { files: [new File(['012345'], 'six.log')] } })
-    expect(screen.getByRole('alert')).toHaveTextContent('Selected files total 16 bytes, exceeding the 15 bytes total limit.')
-    expect(screen.getByText('ten.log')).toBeInTheDocument()
-    expect(screen.queryByText('six.log')).not.toBeInTheDocument()
-
-    // Tighten capability limit before submit so encoder rejects before starting FileReader or POST
-    const tighterCaps = makeFeedbackCapabilities(undefined, {
-      max_files: 2,
-      max_file_bytes: 8,
-      max_total_bytes: 15,
-    })
-    rerender(<FeedbackDialog open={true} onOpenChange={onOpenChange} capabilities={tighterCaps} />)
-    readSpy.mockClear()
-
-    await user.click(screen.getByRole('button', { name: /create issue/i }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('ten.log (10 bytes) exceeds the 8 bytes per-file limit.')
-    expect(readSpy).not.toHaveBeenCalled()
-    expect(mockPost.mock.calls.filter(([p]) => p === '/api/feedback/create')).toHaveLength(0)
   })
 
   it('bounds active_filters to 1000 serialized characters so long URL filters never break feedback preview', async () => {

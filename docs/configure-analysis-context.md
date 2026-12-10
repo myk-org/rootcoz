@@ -79,7 +79,7 @@ This clones the tests repository plus both extra repositories into the analysis 
 
    | Field | Server setting | Default |
    | --- | --- | --- |
-   | Peer list | `peer_ai_configs`, stored as `provider:model,provider:model` | empty (no peers) |
+   | Peer list | `peer_ai_configs`, stored as `provider:model[:thinking=level],...` | empty (no peers) |
    | Debate rounds | `peer_analysis_max_rounds`, between 1 and 10 | 3 |
 
    `claude` and `gemini` are convenience aliases, not the only accepted values — as with `AI_PROVIDER`, any exact provider ID that pi-sidecar reports is accepted. Peer models cost real tokens and real wall-clock time, so start with one peer and a small round limit.
@@ -156,10 +156,11 @@ This clones the tests repository plus both extra repositories into the analysis 
    {
      "ai_provider": "claude",
      "ai_model": "claude-sonnet-4",
+     "ai_thinking_level": "medium",
      "ai_call_timeout": 15,
      "max_concurrent_ai_calls": 4,
      "peer_ai_configs": [
-       { "ai_provider": "gemini", "ai_model": "gemini-2.5-pro" }
+       { "ai_provider": "gemini", "ai_model": "gemini-2.5-pro", "thinking_level": "high" }
      ],
      "peer_analysis_max_rounds": 2,
      "additional_repos": [
@@ -172,9 +173,10 @@ This clones the tests repository plus both extra repositories into the analysis 
    | --- | --- | --- |
    | `ai_provider` | string | Provider for this repository's analyses |
    | `ai_model` | string | Model for this repository's analyses |
+   | `ai_thinking_level` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | Thinking effort for reasoning models (default `off`) |
    | `ai_call_timeout` | integer > 0 | Per-call timeout, in minutes |
    | `max_concurrent_ai_calls` | integer > 0 | Parallel AI calls |
-   | `peer_ai_configs` | array of `{ai_provider, ai_model}` | Peer reviewers |
+   | `peer_ai_configs` | array of `{ai_provider, ai_model, thinking_level?}` | Peer reviewers; optional `thinking_level` overrides primary `ai_thinking_level` per peer |
    | `peer_analysis_max_rounds` | integer 1–10 | Debate round limit |
    | `additional_repos` | array of `{name, url, ref}` | Repositories to clone alongside the tests repo |
 

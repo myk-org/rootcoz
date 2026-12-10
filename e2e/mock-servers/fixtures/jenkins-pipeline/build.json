@@ -1,0 +1,19 @@
+{
+  "_class": "org.jenkinsci.plugins.workflow.job.WorkflowRun",
+  "artifacts": [],
+  "building": false,
+  "displayName": "#7",
+  "duration": 64210,
+  "fullDisplayName": "demo-app-pipeline #7",
+  "number": 7,
+  "result": "FAILURE",
+  "subBuilds": [
+    {
+      "buildNumber": 3,
+      "jobName": "demo-app-child",
+      "result": "FAILURE",
+      "url": "job/demo-app-child/3/"
+    }
+  ],
+  "timestamp": 1770012000000
+}

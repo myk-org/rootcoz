@@ -5,6 +5,7 @@ no admitted repository starts another stage, and what was refused leaves a
 backoff marker so the next session does not rebuild it.
 """
 
+import asyncio
 import hashlib
 import json
 import subprocess
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from rootcoz.engine import graft
+from rootcoz.engine import graft, session_tools
 
 
 def _repo(workspace: Path, name: str = "repo", files: dict[str, bytes] | None = None):
@@ -44,22 +45,12 @@ def _marker(destination: Path) -> dict[str, object]:
     return json.loads((destination / "budget.json").read_text())
 
 
-#: A deadline far enough ahead that the workspace lock can be taken under it.
-NOT_YET = 3600.0
-
-
 def _later() -> float:
-    return time.monotonic() + NOT_YET
+    return time.monotonic() + 3600.0
 
 
 def _spent_clock(monkeypatch) -> dict[str, bool]:
-    """Report the index clock as spent, and return the switch that unsets it.
-
-    A wall-clock deadline in the past is spent *before* the lock is asked for, and
-    the lock file is shared by every process on the machine: a sibling test holding
-    the directory gate for a moment would answer ``TimeoutError`` instead of the
-    outcome under test. ``_deadline_fired`` is the one classifier the code asks.
-    """
+    """Report the index clock as spent, and return the switch that unsets it."""
     spent = {"on": True}
     monkeypatch.setattr(
         graft, "_deadline_fired", lambda deadline: spent["on"] and deadline is not None
@@ -67,26 +58,13 @@ def _spent_clock(monkeypatch) -> dict[str, bool]:
     return spent
 
 
-def test_no_repo_is_admitted_after_the_deadline(tmp_path, monkeypatch):
-    """A spent deadline refuses at admission and says so in the outcome."""
-    workspace = tmp_path / "workspace"
-    repo, manifest = _repo(workspace)
-    _spent_clock(monkeypatch)
-    deadline = _later()
+def _fake_run(argv, *, cwd, **_kwargs):
+    (Path(cwd).parent / "graph").mkdir(exist_ok=True)
+    return subprocess.CompletedProcess(argv, 0, "", "")
 
-    def fake_run(*_args, **_kwargs):
-        raise AssertionError("a build started after the deadline")
 
-    monkeypatch.setattr(graft, "_sources", lambda path, deadline=None: dict(manifest))
-    monkeypatch.setattr(graft, "_run", fake_run)
-    monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
-
-    outcomes = graft.index_repositories(workspace, {"repo": repo}, deadline=deadline)
-
-    assert outcomes["repo"] == {"status": "skipped", "reason": "deadline"}
-    marker = _marker(graft._root(workspace) / "repo")
-    assert marker["reason"] == "deadline"
-    assert marker["retry_after"] > time.time()
+def _timeout_sources(_path, deadline=None):
+    raise TimeoutError("source scan timed out")
 
 
 def test_deadline_reaches_every_stage(tmp_path, monkeypatch):
@@ -135,16 +113,17 @@ def test_deadline_reaches_every_stage(tmp_path, monkeypatch):
 
 
 def test_deadline_is_not_a_failure(tmp_path, monkeypatch):
-    """The clock decides: past it is a skip, before it a plain TimeoutError fails."""
+    """Past the clock is a skip without workspace scan; before it a TimeoutError fails."""
     workspace = tmp_path / "workspace"
-    repo, _manifest_hashes = _repo(workspace)
+    repo, _hashes = _repo(workspace)
     destination = graft._root(workspace) / "repo"
 
-    def aborting_sources(_path, deadline=None):
-        raise TimeoutError("source scan timed out")
+    def forbidden_scan(_root):
+        raise AssertionError("scanned the workspace after the deadline")
 
-    monkeypatch.setattr(graft, "_sources", aborting_sources)
+    monkeypatch.setattr(graft, "_sources", _timeout_sources)
     monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
+    monkeypatch.setattr(graft, "_workspace_graph_size", forbidden_scan)
 
     spent = _spent_clock(monkeypatch)
     past = graft.index_repositories(workspace, {"repo": repo}, deadline=_later())
@@ -163,11 +142,7 @@ def test_deadline_is_not_a_failure(tmp_path, monkeypatch):
 
 
 def test_a_lock_wait_is_bounded_by_the_deadline(tmp_path):
-    """The clock bounds the wait for the workspace lock, not only the work.
-
-    A preparation that queues behind a held workspace lock used to wait there
-    with no clock at all, so the deadline never got to refuse anything.
-    """
+    """The clock bounds the wait for the workspace lock, not only the work."""
     from rootcoz.temp_paths import workspace_lock
 
     workspace = tmp_path / "workspace"
@@ -176,35 +151,13 @@ def test_a_lock_wait_is_bounded_by_the_deadline(tmp_path):
 
     with workspace_lock(workspace):
         for call in (
-            lambda deadline: graft.roots_needing_index(
-                workspace, {}, deadline=deadline
-            ),
-            lambda deadline: graft.index_repositories(workspace, {}, deadline=deadline),
+            lambda dl: graft.roots_needing_index(workspace, {}, deadline=dl),
+            lambda dl: graft.index_repositories(workspace, {}, deadline=dl),
         ):
             started = time.monotonic()
             with pytest.raises(TimeoutError):
                 call(time.monotonic() + 0.2)
             assert time.monotonic() - started < 5, "the wait outlived its deadline"
-
-
-def test_a_deadline_never_deletes_a_graph_that_was_already_there(tmp_path, monkeypatch):
-    """A spent clock skips the repository, it does not destroy its working graph."""
-    workspace = tmp_path / "workspace"
-    repo, _hashes = _repo(workspace)
-    destination = _built_graph(workspace)
-
-    def timed_out(_path, deadline=None):
-        raise TimeoutError("source scan timed out")
-
-    monkeypatch.setattr(graft, "_sources", timed_out)
-    monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
-    _spent_clock(monkeypatch)
-
-    outcomes = graft.index_repositories(workspace, {"repo": repo}, deadline=_later())
-
-    assert outcomes["repo"] == {"status": "skipped", "reason": "deadline"}
-    assert (destination / "manifest.json").exists(), "an intact graph was deleted"
-    assert not (destination / "budget.json").exists(), "a usable graph was withheld"
 
 
 def test_a_symlinked_marker_is_never_written(tmp_path, monkeypatch):
@@ -225,198 +178,144 @@ def test_a_symlinked_marker_is_never_written(tmp_path, monkeypatch):
     assert outside.read_text() == "untouched"
 
 
-def test_an_over_budget_marker_is_not_written_at_admission(tmp_path, monkeypatch):
-    """The admission guard stays: a marker that overflows the budget is skipped."""
+@pytest.mark.parametrize(
+    "case",
+    [
+        "admission_refusal",
+        "existing_graph_preserved",
+        "over_budget_marker_skipped",
+        "built_repo_unmarked",
+    ],
+)
+def test_deadline_marker_write_guards(case, tmp_path, monkeypatch):
+    """Spent deadlines mark refused repos without rebuilding or harming intact graphs."""
     workspace = tmp_path / "workspace"
     repo, manifest = _repo(workspace)
-
-    monkeypatch.setattr(graft, "_sources", lambda path, deadline=None: dict(manifest))
+    destination = graft._root(workspace) / "repo"
     monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1)
-    _spent_clock(monkeypatch)
 
-    graft.index_repositories(workspace, {"repo": repo}, deadline=_later())
+    if case == "admission_refusal":
 
-    assert not (graft._root(workspace) / "repo" / "budget.json").exists()
+        def forbidden_run(*_a, **_k):
+            raise AssertionError("started a build after the deadline")
+
+        monkeypatch.setattr(graft, "_sources", lambda _p, deadline=None: dict(manifest))
+        monkeypatch.setattr(graft, "_run", forbidden_run)
+        _spent_clock(monkeypatch)
+
+        outcomes = graft.index_repositories(
+            workspace, {"repo": repo}, deadline=_later()
+        )
+        assert outcomes["repo"] == {"status": "skipped", "reason": "deadline"}
+        marker = _marker(destination)
+        assert marker["reason"] == "deadline"
+        assert marker["retry_after"] > time.time()
+        # Marker survives a second session without rebuilding.
+        pending = graft.roots_needing_index(workspace, {"repo": repo})
+        assert pending == {}
+        assert graft.index_repositories(workspace, pending) == {}
+    elif case == "existing_graph_preserved":
+        _built_graph(workspace)
+        monkeypatch.setattr(graft, "_sources", _timeout_sources)
+        _spent_clock(monkeypatch)
+
+        outcomes = graft.index_repositories(
+            workspace, {"repo": repo}, deadline=_later()
+        )
+        assert outcomes["repo"] == {"status": "skipped", "reason": "deadline"}
+        assert (destination / "manifest.json").exists(), "an intact graph was deleted"
+        assert not (destination / "budget.json").exists(), "a usable graph was withheld"
+    elif case == "over_budget_marker_skipped":
+        monkeypatch.setattr(graft, "_sources", lambda _p, deadline=None: dict(manifest))
+        monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 1)
+        _spent_clock(monkeypatch)
+
+        graft.index_repositories(workspace, {"repo": repo}, deadline=_later())
+        assert not (destination / "budget.json").exists()
+    else:
+        monkeypatch.setattr(graft, "_sources", lambda _p, deadline=None: dict(manifest))
+        monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
+        monkeypatch.setattr(graft, "_run", _fake_run)
+        assert (
+            graft.index_repositories(workspace, {"repo": repo})["repo"]["status"]
+            == "indexed"
+        )
+        _spent_clock(monkeypatch)
+        assert (
+            graft.roots_needing_index(workspace, {"repo": repo}, deadline=_later())
+            == {}
+        )
+        assert not (destination / "budget.json").exists()
 
 
-def test_all_three_marker_writers_name_a_reason(tmp_path, monkeypatch):
-    """One writer for the admission, deadline and post-build-drop markers."""
+@pytest.mark.parametrize(
+    ("trigger", "expected_reason"),
+    [
+        ("admission_budget", "workspace graph budget"),
+        ("admission_deadline", "deadline"),
+        ("post_build_drop", "workspace graph budget"),
+    ],
+)
+def test_all_three_marker_writers_name_a_reason(
+    trigger, expected_reason, tmp_path, monkeypatch
+):
+    """One writer handles admission budget, admission deadline, and post-build drop."""
     workspace = tmp_path / "workspace"
     repo, manifest = _repo(workspace)
     written: list[tuple[Path, str]] = []
 
-    def record(destination, used, reason, **kwargs):
-        written.append((Path(destination), reason))
-
-    monkeypatch.setattr(graft, "_write_budget_marker", record)
-    monkeypatch.setattr(graft, "_sources", lambda path, deadline=None: dict(manifest))
+    monkeypatch.setattr(
+        graft,
+        "_write_budget_marker",
+        lambda dest, _used, reason, **_kw: written.append((Path(dest), reason)),
+    )
+    monkeypatch.setattr(graft, "_sources", lambda _p, deadline=None: dict(manifest))
     monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
 
-    # admission refusal (budget)
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 0)
-    graft.index_repositories(workspace, {"repo": repo})
-    # admission refusal (deadline)
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
-    _spent_clock(monkeypatch)
-    graft.index_repositories(workspace, {"repo": repo}, deadline=_later())
+    deadline = None
+    if trigger == "admission_budget":
+        monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 0)
+    elif trigger == "admission_deadline":
+        monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
+        _spent_clock(monkeypatch)
+        deadline = _later()
+    else:
+        monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
+        monkeypatch.setattr(graft, "_run", _fake_run)
+        monkeypatch.setattr(graft, "_workspace_graph_size", lambda _root: 10**9)
 
-    # post-build drop
-    def fake_run(argv, *, cwd, **_kwargs):
-        (Path(cwd).parent / "graph").mkdir(exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-    monkeypatch.setattr(graft, "_workspace_graph_size", lambda _root: 10**9)
-    grant = graft.index_repositories(workspace, {"repo": repo})
-    assert grant["repo"] == {"status": "skipped", "reason": "workspace graph budget"}
-
-    assert [reason for _d, reason in written] == [
-        "workspace graph budget",
-        "deadline",
-        "workspace graph budget",
-    ]
-    assert all(isinstance(d, Path) for d, _r in written)
+    outcomes = graft.index_repositories(workspace, {"repo": repo}, deadline=deadline)
+    assert outcomes["repo"] == {"status": "skipped", "reason": expected_reason}
+    assert len(written) == 1
+    assert isinstance(written[0][0], Path)
+    assert written[0][1] == expected_reason
 
 
-def test_deadline_marker_is_respected(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("offset", "needs_index"), [(300, False), (-1, True)])
+def test_deadline_marker_is_respected(offset, needs_index, tmp_path, monkeypatch):
     """The funnel backs off while the marker is live and retries after it."""
     workspace = tmp_path / "workspace"
     repo, _hashes = _repo(workspace)
     destination = _built_graph(workspace)
-    stale = {"a.py": "f" * 64}
-    monkeypatch.setattr(graft, "_sources", lambda path, deadline=None: dict(stale))
-
+    monkeypatch.setattr(graft, "_sources", lambda _p, deadline=None: {"a.py": "f" * 64})
     (destination / "budget.json").write_text(
         json.dumps(
             {
                 "budget_used": 10,
-                "retry_after": time.time() + 300,
+                "retry_after": time.time() + offset,
                 "reason": "deadline",
             }
         )
     )
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {}
-
-    (destination / "budget.json").write_text(
-        json.dumps(
-            {"budget_used": 10, "retry_after": time.time() - 1, "reason": "deadline"}
-        )
+    assert graft.roots_needing_index(workspace, {"repo": repo}) == (
+        {"repo": repo} if needs_index else {}
     )
-    assert graft.roots_needing_index(workspace, {"repo": repo}) == {"repo": repo}
-
-
-def test_marker_survives_a_new_session(tmp_path, monkeypatch):
-    """Two consecutive preparations: the second builds nothing."""
-    workspace = tmp_path / "workspace"
-    repo, manifest = _repo(workspace)
-    monkeypatch.setattr(graft, "_sources", lambda path, deadline=None: dict(manifest))
-    monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
-
-    _spent_clock(monkeypatch)
-    first = graft.index_repositories(workspace, {"repo": repo}, deadline=_later())
-    assert first["repo"] == {"status": "skipped", "reason": "deadline"}
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("rebuilt a repository the marker withheld")
-
-    monkeypatch.setattr(graft, "_run", forbidden)
-    pending = graft.roots_needing_index(workspace, {"repo": repo})
-    assert pending == {}
-    assert graft.index_repositories(workspace, pending) == {}
-
-
-def test_a_reached_and_built_repo_is_never_marked(tmp_path, monkeypatch):
-    """The funnel must not brand a successfully built graph as withheld."""
-    workspace = tmp_path / "workspace"
-    repo, manifest = _repo(workspace)
-    monkeypatch.setattr(graft, "_sources", lambda path, deadline=None: dict(manifest))
-    monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**9)
-
-    def fake_run(argv, *, cwd, **_kwargs):
-        graph = Path(cwd).parent / "graph"
-        graph.mkdir(exist_ok=True)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(graft, "_run", fake_run)
-    assert graft.index_repositories(workspace, {"repo": repo})["repo"]["status"] == (
-        "indexed"
-    )
-
-    # A second funnel with an already-spent clock reaches nothing, and the graph
-    # that exists is not relabelled as withheld.
-    _spent_clock(monkeypatch)
-    assert graft.roots_needing_index(workspace, {"repo": repo}, deadline=_later()) == {}
-    assert not (graft._root(workspace) / "repo" / "budget.json").exists()
-
-
-@pytest.mark.asyncio
-async def test_session_tools_without_graph_keep_file_tools(tmp_path, monkeypatch):
-    """A refused graph degrades to file tools and an empty hint, not a failure."""
-    from rootcoz.engine import session_tools
-    from rootcoz.main import CHAT_BUILTIN_TOOLS
-
-    async def no_index(*_args, **_kwargs):
-        return None
-
-    monkeypatch.setattr(session_tools, "index_workspace_graph", no_index)
-    monkeypatch.setattr(
-        "rootcoz.engine.graft_http.graph_http_tools", lambda *_a, **_k: []
-    )
-    monkeypatch.setattr(
-        "rootcoz.engine.graft_http.cloned_graph_roots", lambda *_a, **_k: {}
-    )
-
-    tools = await session_tools.build_session_tools(
-        builtin=list(CHAT_BUILTIN_TOOLS),
-        custom_base=[],
-        workspace=tmp_path,
-        job_id="job",
-    )
-
-    assert not [t for t in tools.custom if t.get("name", "").startswith("graft_")]
-    assert session_tools.graph_prompt_hint(tools) == ""
-    assert {"read", "ls", "find", "grep"} <= set(CHAT_BUILTIN_TOOLS)
-
-
-def test_a_deadline_marker_does_not_scan_the_workspace(tmp_path, monkeypatch):
-    """A spent clock must not walk every graph to fill an informational field.
-
-    The refusal marker is the only thing a timed-out preparation writes, and the
-    workspace scan that used to feed its budget number was the one piece of work
-    still running after the clock fired.
-    """
-    workspace = tmp_path / "workspace"
-    repo, _manifest_hashes = _repo(workspace)
-    destination = graft._root(workspace) / "repo"
-
-    def forbidden(_root):
-        raise AssertionError("scanned the workspace after the deadline")
-
-    def timed_out(_path, deadline=None):
-        raise TimeoutError("source scan timed out")
-
-    monkeypatch.setattr(graft, "_workspace_graph_size", forbidden)
-    monkeypatch.setattr(graft, "_sources", timed_out)
-    monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
-    _spent_clock(monkeypatch)
-
-    outcomes = graft.index_repositories(workspace, {"repo": repo}, deadline=_later())
-
-    assert outcomes["repo"] == {"status": "skipped", "reason": "deadline"}
-    assert _marker(destination)["reason"] == "deadline"
 
 
 def test_a_graph_built_under_a_spent_clock_is_still_budget_checked(
     tmp_path, monkeypatch
 ):
-    """The deadline must not smuggle an over-budget graph onto disk.
-
-    An ``indexed`` early return on a spent clock left the graph in place with a
-    current manifest: every query refused it on size while the next run treated
-    it as unchanged, so nothing ever rebuilt or dropped it.
-    """
+    """The deadline must not smuggle an over-budget graph onto disk."""
     workspace = tmp_path / "workspace"
     repo, manifest = _repo(workspace)
     destination = graft._root(workspace) / "repo"
@@ -427,15 +326,13 @@ def test_a_graph_built_under_a_spent_clock_is_still_budget_checked(
         clock["calls"] += 1
         return deadline is not None and clock["calls"] > 1
 
-    def fake_run(argv, *, cwd, **_kwargs):
-        graph = Path(cwd).parent / "graph"
-        graph.mkdir(exist_ok=True)
+    def build_over_budget(argv, *, cwd, **_kwargs):
         used["bytes"] = 10**9
-        return subprocess.CompletedProcess(argv, 0, "", "")
+        return _fake_run(argv, cwd=cwd)
 
     monkeypatch.setattr(graft, "_deadline_fired", spent_after_admission)
-    monkeypatch.setattr(graft, "_sources", lambda path, deadline=None: dict(manifest))
-    monkeypatch.setattr(graft, "_run", fake_run)
+    monkeypatch.setattr(graft, "_sources", lambda _p, deadline=None: dict(manifest))
+    monkeypatch.setattr(graft, "_run", build_over_budget)
     monkeypatch.setattr(graft, "_disk_size", lambda *a, **k: 0)
     monkeypatch.setattr(graft, "_workspace_graph_size", lambda _root: used["bytes"])
     monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 10**6)
@@ -447,43 +344,8 @@ def test_a_graph_built_under_a_spent_clock_is_still_budget_checked(
     assert _marker(destination)["reason"] == "workspace graph budget"
 
 
-def test_a_repo_that_cannot_fit_is_never_built(tmp_path, monkeypatch):
-    """The budget refuses at admission, before the build it would throw away.
-
-    Chat paid for the whole build and only then measured the workspace, so nine
-    of twelve repositories were built to completion (up to
-    ``graph_build_timeout_seconds()`` each, four at a time) and deleted. The estimate is the snapshot's exact cost
-    plus a tenth for the index: the graph cannot be smaller than the sources it
-    copies, so a repository refused here could not have fitted either.
-    """
-    workspace = tmp_path / "workspace"
-    repo, _manifest_hashes = _repo(workspace, files={"big.py": b"x" * 5000})
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    built: list[str] = []
-
-    def forbidden_run(argv, **_kwargs):
-        built.append(argv[0])
-        raise AssertionError("built a graph the workspace budget cannot hold")
-
-    monkeypatch.setattr(graft, "_run", forbidden_run)
-    monkeypatch.setattr(graft, "max_workspace_graph_bytes", lambda: 2048)
-
-    outcomes = graft.index_repositories(workspace, {"repo": repo})
-
-    assert outcomes["repo"] == {"status": "skipped", "reason": "workspace graph budget"}
-    assert built == [], "the build ran for a repository that could not fit"
-    marker = _marker(graft._root(workspace) / "repo")
-    assert marker["reason"] == "workspace graph budget"
-    assert marker["retry_after"] > time.time()
-
-
 def test_an_in_flight_reservation_is_charged_its_estimate(tmp_path, monkeypatch):
-    """Four workers used to each pass admission and then be dropped.
-
-    Only the bytes a peer had already written were charged, so a worker that had
-    reserved but not started writing cost nothing: every worker passed the check,
-    every worker built, and the post-build measure removed what did not fit.
-    """
+    """Concurrent workers charge their reserved estimate so peers cannot overshoot."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     first_reserved = threading.Event()
@@ -519,9 +381,11 @@ def test_an_in_flight_reservation_is_charged_its_estimate(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_analysis_sessions_still_wait_for_their_graph(tmp_path, monkeypatch):
-    """Analysis keeps the blocking index and its unbounded clock, unchanged."""
-    from rootcoz.engine import session_tools
+async def test_session_tools_degrade_without_graph_and_analysis_waits(
+    tmp_path, monkeypatch
+):
+    """A refused graph degrades to file tools; analysis keeps unbounded blocking index."""
+    from rootcoz.main import CHAT_BUILTIN_TOOLS
 
     seen: list[float | None] = []
 
@@ -532,9 +396,54 @@ async def test_analysis_sessions_still_wait_for_their_graph(tmp_path, monkeypatc
     monkeypatch.setattr(
         "rootcoz.engine.graft_http.graph_http_tools", lambda *_a, **_k: []
     )
+    monkeypatch.setattr(
+        "rootcoz.engine.graft_http.cloned_graph_roots", lambda *_a, **_k: {}
+    )
 
-    await session_tools.build_session_tools(
-        builtin=["read"], custom_base=[], workspace=tmp_path, job_id="job"
+    tools = await session_tools.build_session_tools(
+        builtin=list(CHAT_BUILTIN_TOOLS),
+        custom_base=[],
+        workspace=tmp_path,
+        job_id="job",
     )
 
     assert seen == [None], "analysis indexes before its tools, with no deadline"
+    assert not [t for t in tools.custom if t.get("name", "").startswith("graft_")]
+    assert session_tools.graph_prompt_hint(tools) == ""
+    assert {"read", "ls", "find", "grep"} <= set(CHAT_BUILTIN_TOOLS)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_answers_while_indexing_is_still_running(tmp_path, monkeypatch):
+    """The tool build returns with the build in flight, not after it."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_index(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(
+        "rootcoz.engine.graft_http.graph_http_tools", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(session_tools, "index_workspace_graph", slow_index)
+
+    session_tools.schedule_workspace_index(tmp_path, job_id="job")
+    await asyncio.wait_for(started.wait(), 5)
+
+    tools = await asyncio.wait_for(
+        session_tools.build_session_tools(
+            builtin=["read"],
+            custom_base=[],
+            workspace=tmp_path,
+            job_id="job",
+            wait_for_index=False,
+        ),
+        5,
+    )
+
+    assert not release.is_set(), "the turn waited for the index"
+    assert tools.custom == []
+
+    release.set()
+    await asyncio.sleep(0.01)

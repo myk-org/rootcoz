@@ -8,20 +8,16 @@ public — is the drift this test exists to catch.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pytest
 
 from rootcoz.main import AuthMiddleware, app
+from tests.conftest import make_app_client
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AGENTS = (REPO_ROOT / "AGENTS.md").read_text()
 API_REFERENCE = (REPO_ROOT / "docs" / "api-reference.md").read_text()
-
-#: Routes whose public shape carries a path parameter, so the literal path in
-#: ``app.routes`` is a template that ``_is_public_path`` matches by shape.
-_SHAPE_MATCHED = re.compile(r"^/api/auth/sso/[^/]+/(login|callback)$")
 
 
 def _app_paths() -> set[str]:
@@ -66,20 +62,53 @@ def test_the_sso_surfaces_stay_public() -> None:
         "/api/auth/sso/device/poll",
         "/api/auth/sso/google/login",
         "/api/auth/sso/google/callback",
+        # Keeps /login/device as return destination for signed-out CLI visitors.
+        "/login/device",
     ]
     for path in expected:
         assert _public(path), f"{path} must stay public — it runs before a session"
+    for doc_path in (
+        "/api/auth/sso/providers",
+        "/api/auth/sso/{provider}/login",
+        "/api/auth/sso/ticket",
+        "/api/auth/sso/create",
+        "/api/auth/sso/link",
+        "/api/auth/sso/device/start",
+        "/api/auth/sso/device/poll",
+        "/login/device",
+    ):
+        assert doc_path in AGENTS, f"{doc_path} is public but not named in AGENTS.md"
 
 
-def test_the_device_approval_page_is_public_so_its_destination_survives() -> None:
-    """A signed-out visitor must keep /login/device as where they land back.
+@pytest.fixture
+def _public_client(temp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    yield from make_app_client(
+        temp_db_path,
+        env_overrides={
+            "PUBLIC_BASE_URL": "",
+            "SSO_GOOGLE_CLIENT_ID": "",
+            "SSO_GOOGLE_CLIENT_SECRET": "",
+        },
+    )
 
-    The CLI prints that URL. If the middleware refuses it, it answers 303 to bare
-    /login, the path is gone, and the person is returned to / after signing in
-    instead of the code-entry screen — so the page is anonymous while the APIs it
-    calls (see the test below) are not.
-    """
-    assert _public("/login/device")
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/auth/sso/providers"),
+        ("POST", "/api/auth/sso/ticket"),
+        ("POST", "/api/auth/sso/device/start"),
+        ("GET", "/api/auth/sso/google/login"),
+        ("GET", "/api/auth/sso/google/callback"),
+    ],
+)
+def test_a_public_sso_route_answers_without_a_session(
+    _public_client, method: str, path: str
+) -> None:
+    """Exempted SSO routes reach their handlers anonymously (never rejected with 401)."""
+    resp = _public_client.request(method, path, follow_redirects=False)
+    assert resp.status_code != 401, f"{method} {path} unexpectedly required auth"
 
 
 def test_the_device_approval_surfaces_stay_authenticated() -> None:
@@ -94,30 +123,37 @@ def test_the_device_approval_surfaces_stay_authenticated() -> None:
         assert not _public(path), f"{path} must require a session"
 
 
-def test_agents_md_lists_every_public_sso_surface() -> None:
-    """AGENTS.md is where the exception is justified, so it must be exhaustive."""
+def test_the_guide_docs_routes_stay_public_and_documented() -> None:
+    """Versioned static docs under /guide stay public and named in the docs."""
     for path in (
-        "/api/auth/sso/providers",
-        "/api/auth/sso/{provider}/login",
-        "/api/auth/sso/ticket",
-        "/api/auth/sso/create",
-        "/api/auth/sso/link",
-        "/api/auth/sso/device/start",
-        "/api/auth/sso/device/poll",
+        "/guide",
+        "/guide/",
+        "/guide/quickstart.html",
+        "/guide/assets/style.css",
+        "/guide/assets/search.js",
+        "/guide/search-index.json",
+        "/guide/llms.txt",
+        "/guide/llms-full.txt",
     ):
-        assert path in AGENTS, f"{path} is public but not named in AGENTS.md"
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/api/auth/sso/providers",
-        "/api/auth/sso/ticket",
-        "/api/auth/sso/device/start",
-        "/api/auth/sso/google/login",
-        "/api/auth/sso/google/callback",
-    ],
-)
-def test_a_public_sso_route_answers_without_a_session(path: str) -> None:
-    """The exemption is not theoretical: these are reachable with no credential."""
-    assert _public(path)
+        assert _public(path), f"{path} must stay public — static product docs"
+    for path in (
+        "/guide-private",
+        "/guide/admin",
+        "/guide/api/secret",
+        "/guide/nested/page.html",
+        "/guide/assets/nested/style.css",
+        "/guide/assets/evil.txt",
+        "/guide/.hidden",
+    ):
+        assert not _public(path), f"{path} must stay authenticated — not a doc shape"
+    assert "`/guide`" in API_REFERENCE
+    assert "`/guide/{path}`" in API_REFERENCE
+    for doc in (
+        "/guide",
+        "/guide/<page>.html",
+        "/guide/assets/<asset>",
+        "/guide/search-index.json",
+        "/guide/llms.txt",
+        "/guide/llms-full.txt",
+    ):
+        assert doc in AGENTS, f"{doc} must be named in AGENTS.md"

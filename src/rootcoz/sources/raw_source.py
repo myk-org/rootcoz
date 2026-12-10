@@ -22,6 +22,8 @@ class RawSource(CISource):
         passed_tests: list[BaseTestEntry] | None = None,
         skipped_tests: list[BaseTestEntry] | None = None,
         job_name: str | None = None,
+        build_number: int | None = None,
+        build_url: str | None = None,
     ) -> None:
         """Initialize with test lists.
 
@@ -30,6 +32,8 @@ class RawSource(CISource):
             passed_tests: Pre-parsed passed tests.
             skipped_tests: Pre-parsed skipped tests.
             job_name: Optional explicit job name for this raw analysis.
+            build_number: Optional positive CI build number.
+            build_url: Optional CI build URL (http/https).
 
         Raises:
             ValueError: If all lists are empty/None.
@@ -38,6 +42,8 @@ class RawSource(CISource):
         self._passed_tests = passed_tests or []
         self._skipped_tests = skipped_tests or []
         self._job_name = self._normalize_job_name(job_name)
+        self._build_number = self._normalize_build_number(build_number)
+        self._build_url = self._normalize_build_url(build_url)
         if not (self._failures or self._passed_tests or self._skipped_tests):
             raise ValueError(
                 "At least one test list (failures, passed_tests, or skipped_tests) must not be empty"
@@ -50,11 +56,12 @@ class RawSource(CISource):
             CISourceResult with provided test entries.
             Sets skip_analysis=True when no failures are present.
         """
-        identity = {"job_name": self._job_name} if self._job_name else {}
+        identity = self._build_optional_identity(self._job_name, self._build_number)
         return CISourceResult(
             failures=self._failures,
             passed_tests=self._passed_tests,
             skipped_tests=self._skipped_tests,
+            build_url=self._build_url,
             skip_analysis=not self._failures,
             identity=identity,
         )
@@ -63,7 +70,7 @@ class RawSource(CISource):
     def build_request_params(
         cls, body: Any, merged: Any, base_params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Persist raw test lists (and optional explicit job_name) on the job request params."""
+        """Persist raw test lists and optional build identity on the job request params."""
         _ = merged
         if body.failures:
             base_params["failures"] = [f.model_dump() for f in body.failures]
@@ -71,7 +78,7 @@ class RawSource(CISource):
             base_params["passed_tests"] = [t.model_dump() for t in body.passed_tests]
         if body.skipped_tests:
             base_params["skipped_tests"] = [t.model_dump() for t in body.skipped_tests]
-        return cls._persist_optional_job_name(body, base_params)
+        return cls._persist_optional_build_identity(body, base_params)
 
     @classmethod
     def from_analyze_request(cls, body: Any, merged: Any) -> RawSource:
@@ -82,7 +89,15 @@ class RawSource(CISource):
             passed_tests=body.passed_tests,
             skipped_tests=body.skipped_tests,
             job_name=getattr(body, "job_name", None),
+            build_number=getattr(body, "build_number", None),
+            build_url=getattr(body, "build_url", None),
         )
+
+    @classmethod
+    def pre_enqueue_build_url(cls, body: Any, merged: Any) -> str:
+        """Return optional sanitized CI build URL provided on the request."""
+        _ = merged
+        return cls._extract_build_url(body)
 
     @classmethod
     def default_display_name(cls, body: Any) -> str:
@@ -93,7 +108,7 @@ class RawSource(CISource):
     def restore_reanalyze_fields(
         cls, decrypted_params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Restore test lists (and optional explicit job_name) for raw re-analysis."""
+        """Restore test lists and optional build identity for raw re-analysis."""
         fields: dict[str, Any] = {}
         stored_failures = decrypted_params.get("failures")
         stored_passed = decrypted_params.get("passed_tests")
@@ -108,4 +123,4 @@ class RawSource(CISource):
             raise ValueError(
                 "Original raw analysis has no stored test lists; cannot re-analyze"
             )
-        return cls._restore_optional_job_name(decrypted_params, fields)
+        return cls._restore_optional_build_identity(decrypted_params, fields)

@@ -7,7 +7,7 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "joserfc>=1.8",
   "aiosqlite",
-  "pi-sidecar-client>=5.1.1",
+  "pi-sidecar-client>=7.2.0",
   "cryptography>=46.0.5",
   "defusedxml>=0.7.1",
   "fastapi",
@@ -85,7 +85,15 @@ extra_checks = true
 warn_unused_configs = true
 warn_redundant_casts = true
 
+[[tool.mypy.overrides]]
+module = ["krb5"]
+ignore_missing_imports = true
+follow_imports = "skip"
+
 [dependency-groups]
 dev = [
     "pytest>=9.0.2",
+]
+docs = [
+    "pi-docsite>=4.18.2",
 ]

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="1" failures="2" skipped="0" tests="5" time="29.220" timestamp="2026-02-01T10:00:31.120000+00:00" hostname="ci-worker-01">
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_create_storage_pool[fast-tier]" time="13.023">
+      <failure message="failed on setup with &quot;packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'&quot;">cluster_version = get_cluster_version(admin_client)
+utilities/versioning.py:114: in get_cluster_version
+    return Version(version_str)
+packaging.version.InvalidVersion: Invalid version: '1.2.0-rc.7'</failure>
+    </testcase>
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_attach_network_policy[fast-tier]" time="4.512">
+      <error message="(403) Reason: Forbidden">kubernetes.client.exceptions.ApiException: (403) Reason: Forbidden
+networkpolicies.networking.k8s.io "netpol-sync" is forbidden: User "ci-runner" cannot create resource "networkpolicies" in namespace "demo-e2e"</error>
+    </testcase>
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_execute_sync_plan[fast-tier]" time="8.140">
+      <failure message="TimeoutError: syncctl lock acquisition timed out after 30s">tests/test_storage_sync.py:208: in test_execute_sync_plan
+    run_syncctl(["apply", "--plan", plan_name], timeout=30)
+utilities/syncctl.py:87: in run_syncctl
+    raise TimeoutError("syncctl lock acquisition timed out after 30s")
+TimeoutError: syncctl lock acquisition timed out after 30s</failure>
+    </testcase>
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_validate_cluster_health[fast-tier]" time="1.205" />
+    <testcase classname="tests.test_storage_sync.TestStorageSync" name="test_cleanup_temp_volumes[fast-tier]" time="2.340" />
+  </testsuite>
+</testsuites>

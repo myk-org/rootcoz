@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rootcoz import get_child_logger
+from rootcoz.config import MAX_SAFE_BUILD_NUMBER
 from rootcoz.engine.core import get_failure_signature, get_legacy_signature
 from rootcoz.models import (
     AdditionalRepo,
@@ -27,6 +28,11 @@ from rootcoz.models import (
     FailureAnalysis,
 )
 from rootcoz.temp_paths import cleanup_off_loop, delete_tree
+from rootcoz.url_utils import (
+    MAX_BUILD_URL_LENGTH,
+    sanitize_http_href,
+    strip_url_credentials,
+)
 
 INGEST_COMPLETE_SUMMARY = (
     "CI results have been collected and stored. AI analysis has not run. "
@@ -311,39 +317,105 @@ class CISource(ABC):
         return value.strip() if isinstance(value, str) and value.strip() else None
 
     @staticmethod
+    def _normalize_build_number(value: Any) -> int | None:
+        """Return a positive JS/SQLite-safe integer build number, or ``None``."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value if 0 < value <= MAX_SAFE_BUILD_NUMBER else None
+        if isinstance(value, str):
+            stripped = value.strip()
+            # MAX_SAFE_BUILD_NUMBER is 16 digits (2**53 - 1); ASCII check rejects
+            # Unicode digits that pass str.isdigit() but fail int(), and length
+            # cap avoids Python's int-conversion DoS limit on malformed strings.
+            if stripped.isascii() and stripped.isdigit() and len(stripped) <= 16:
+                try:
+                    parsed = int(stripped)
+                except ValueError:
+                    return None
+                return parsed if 0 < parsed <= MAX_SAFE_BUILD_NUMBER else None
+        return None
+
+    @staticmethod
+    def _normalize_build_url(value: Any) -> str:
+        """Return a sanitized, credential-free http(s) build URL, or ``""``."""
+        if not isinstance(value, str):
+            return ""
+        cleaned = sanitize_http_href(strip_url_credentials(value))
+        return cleaned if cleaned and len(cleaned) <= MAX_BUILD_URL_LENGTH else ""
+
+    @staticmethod
     def _extract_job_name(body: Any) -> str | None:
         """Return a stripped explicit ``job_name`` from ``body``, or ``None``."""
         return CISource._normalize_job_name(getattr(body, "job_name", None))
 
     @staticmethod
-    def _persist_optional_job_name(
+    def _extract_build_number(body: Any) -> int | None:
+        """Return a positive ``build_number`` from ``body``, or ``None``."""
+        return CISource._normalize_build_number(getattr(body, "build_number", None))
+
+    @staticmethod
+    def _extract_build_url(body: Any) -> str:
+        """Return a sanitized ``build_url`` from ``body``, or ``""``."""
+        return CISource._normalize_build_url(getattr(body, "build_url", None))
+
+    @staticmethod
+    def _build_optional_identity(
+        job_name: str | None, build_number: int | None
+    ) -> dict[str, Any]:
+        """Build an identity dict carrying optional ``job_name`` and ``build_number``."""
+        identity: dict[str, Any] = {}
+        if job_name:
+            identity["job_name"] = job_name
+        if build_number is not None:
+            identity["build_number"] = build_number
+        return identity
+
+    @staticmethod
+    def _persist_optional_build_identity(
         body: Any, base_params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Persist an optional explicit ``job_name`` onto ``base_params``."""
+        """Persist optional ``job_name``, ``build_number``, and ``build_url``."""
         job_name = CISource._extract_job_name(body)
         if job_name:
             base_params["job_name"] = job_name
+        build_number = CISource._extract_build_number(body)
+        if build_number is not None:
+            base_params["build_number"] = build_number
+        build_url = CISource._extract_build_url(body)
+        if build_url:
+            base_params["build_url"] = build_url
         return base_params
 
     @staticmethod
-    def _restore_optional_job_name(
+    def _restore_optional_build_identity(
         decrypted_params: dict[str, Any], fields: dict[str, Any]
     ) -> dict[str, Any]:
-        """Restore an optional stored ``job_name`` into re-analyze ``fields``."""
-        job_name = decrypted_params.get("job_name")
-        if isinstance(job_name, str) and job_name.strip():
+        """Restore optional ``job_name``, ``build_number``, and ``build_url``."""
+        job_name = CISource._normalize_job_name(decrypted_params.get("job_name"))
+        if job_name:
             fields["job_name"] = job_name
+        build_number = CISource._normalize_build_number(
+            decrypted_params.get("build_number")
+        )
+        if build_number is not None:
+            fields["build_number"] = build_number
+        build_url = CISource._normalize_build_url(decrypted_params.get("build_url"))
+        if build_url:
+            fields["build_url"] = build_url
         return fields
 
     @classmethod
     def pre_persist_identity_from_request(cls, body: Any) -> dict[str, Any]:
         """Identity fields to stamp on the initial result before ``fetch``.
 
-        Stamps an explicit ``job_name`` when present on the request; otherwise
-        returns an empty dict (display name only until fetch).
+        Stamps an explicit ``job_name`` and positive ``build_number`` when
+        present on the request; otherwise returns an empty dict (display name
+        only until fetch).
         """
-        job_name = cls._extract_job_name(body)
-        return {"job_name": job_name} if job_name else {}
+        return cls._build_optional_identity(
+            cls._extract_job_name(body), cls._extract_build_number(body)
+        )
 
     @classmethod
     def from_analyze_request(cls, body: Any, merged: Any) -> CISource:
@@ -824,6 +896,7 @@ async def run_console_only_analysis(
     peer_analysis_max_rounds: int = 3,
     max_concurrent_ai_calls: int = 3,
     system_prompt: str | None = None,
+    ai_thinking_level: str = "off",
 ) -> tuple[bool, list[FailureAnalysis], str]:
     """Run console-only AI analysis when no structured test failures exist."""
     from rootcoz.engine.core import (
@@ -863,6 +936,7 @@ async def run_console_only_analysis(
             max_concurrent_ai_calls=max_concurrent_ai_calls,
             auth_header=auth_header,
             system_prompt=system_prompt,
+            ai_thinking_level=ai_thinking_level,
         )
         return True, results, ""
     except AnalysisIncompleteError as exc:

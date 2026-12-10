@@ -30,7 +30,7 @@ from contextlib import (
     suppress,
 )
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, get_args
@@ -60,6 +60,9 @@ from rootcoz.job_filters import (
     JobFilters,
     build_labels_filter,
     compile_job_filter_sql,
+    effective_failure_count_sql,
+    failure_history_mismatch_sql,
+    reviewed_failure_count_sql,
 )
 from rootcoz.job_filters import (
     build_analysis_state_predicate as _analysis_state_filter_sql,
@@ -553,6 +556,7 @@ VALID_CREATED_VIA = ("internal", "admin", "proxy", *SSO_PROVIDERS)
 RESERVED_USERNAME_PREFIX = "rootcoz"
 
 AI_SYSTEM_USERNAME = "rootcoz-ai"
+SUPPORT_CHAT_JOB_ID = "__support__"
 
 
 def validate_api_key(key: str) -> None:
@@ -1887,6 +1891,7 @@ _USERNAME_TABLES = (
     "push_subscriptions",
     "mention_reads",
     "chat_messages",
+    "support_chat_proposals",
 )
 
 # Tables that use a differently-named column for the username.
@@ -2996,6 +3001,9 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "ai_token_usage", "cost_partial", "INTEGER NOT NULL DEFAULT 0"
         )
+        await _migrate_add_column(
+            db, "ai_token_usage", "thinking_level", "TEXT NOT NULL DEFAULT ''"
+        )
         await db.execute("""
             CREATE TABLE IF NOT EXISTS ai_session_sources (
                 session_id TEXT PRIMARY KEY,
@@ -3013,6 +3021,15 @@ async def init_db() -> None:
         # no backfill exists and a legacy row resumes exactly as before.
         await _migrate_add_column(
             db, "ai_session_sources", "server_credential_generation", "INTEGER"
+        )
+        await _migrate_add_column(
+            db, "ai_session_sources", "thinking_level", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _migrate_add_column(
+            db,
+            "ai_session_sources",
+            "backup_models_locked",
+            "INTEGER NOT NULL DEFAULT 0",
         )
         await _migrate_add_column(db, "ai_session_sources", "claim_token", "TEXT")
         await _migrate_add_column(
@@ -3165,9 +3182,13 @@ async def init_db() -> None:
                 model TEXT NOT NULL,
                 name TEXT,
                 capabilities TEXT,
+                reasoning INTEGER,
                 PRIMARY KEY (provider, model)
             )
         """)
+        await _migrate_add_column(
+            db, "server_provider_key_models", "reasoning", "INTEGER"
+        )
         # Credential versioning and capture status (#350 r2) for pre-existing
         # installs — fresh databases get both columns in CREATE TABLE above.
         await _migrate_add_column(
@@ -3215,6 +3236,15 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "chat_messages", "session_revoked", "INTEGER NOT NULL DEFAULT 0"
         )
+        await _migrate_add_column(
+            db, "chat_messages", "thinking_level", "TEXT NOT NULL DEFAULT 'off'"
+        )
+        await _migrate_add_column(
+            db,
+            "chat_messages",
+            "requested_thinking_level",
+            "TEXT NOT NULL DEFAULT ''",
+        )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_chat_messages_job_user_status "
             "ON chat_messages (job_id, username, status)"
@@ -3229,6 +3259,56 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_ai_session_sources_user "
             "ON ai_session_sources (username, credential_source, provider, session_id)"
+        )
+
+        # Admin-only Support Chat setting-change proposals (#752)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_chat_proposals (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                session_version TEXT NOT NULL,
+                assistant_message_id INTEGER,
+                setting_key TEXT NOT NULL,
+                action TEXT NOT NULL,
+                current_value TEXT,
+                current_value_hash TEXT NOT NULL DEFAULT '',
+                current_source TEXT NOT NULL,
+                proposed_value TEXT,
+                restart_required INTEGER NOT NULL DEFAULT 0,
+                value_trap TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP NOT NULL,
+                applying_at TIMESTAMP,
+                resolved_at TIMESTAMP
+            )
+        """)
+        existing_proposal_cols = {
+            row[1]
+            for row in await (
+                await db.execute("PRAGMA table_info(support_chat_proposals)")
+            ).fetchall()
+        }
+        if "current_value_hash" not in existing_proposal_cols:
+            await db.execute(
+                "ALTER TABLE support_chat_proposals "
+                "ADD COLUMN current_value_hash TEXT NOT NULL DEFAULT ''"
+            )
+        if "applying_at" not in existing_proposal_cols:
+            await db.execute(
+                "ALTER TABLE support_chat_proposals ADD COLUMN applying_at TIMESTAMP"
+            )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_support_chat_proposals_user_msg_created "
+            "ON support_chat_proposals (username, assistant_message_id, created_at)"
+        )
+        # Startup crash recovery: no in-process Apply can survive a restart,
+        # so any orphaned 'applying' row from a prior process is reverted here.
+        await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'pending', applying_at = NULL, resolved_at = NULL "
+            "WHERE status = 'applying'"
         )
 
         await db.execute("""
@@ -4749,6 +4829,7 @@ async def update_status(
     *,
     refusal_log_level: int = logging.ERROR,
     expect_status: str | Sequence[str] | None = None,
+    sync_failure_history: bool = False,
 ) -> bool:
     """Update the status of an existing analysis result.
 
@@ -4770,6 +4851,9 @@ async def update_status(
             made from, for a transition that only makes sense against that state
             (see :func:`_write_status`). It is refused rather than reverted over a
             newer one, and never re-read here.
+        sync_failure_history: When True and *result* is provided, replace
+            ``failure_history`` rows for *job_id* atomically in the same write
+            transaction as ``results``.
 
     As in :func:`save_result`, the read, the merge, the encode and the write all
     hold the job's write lock, the write only lands on the row it was encoded from,
@@ -4811,6 +4895,11 @@ async def update_status(
                 result_json, omitted = await asyncio.to_thread(
                     _dump_result_json, payload, job_id=job_id
                 )
+        fh_rows: list[tuple[Any, ...]] | None = (
+            _history_rows_for_result(job_id, payload)
+            if sync_failure_history and payload is not None
+            else None
+        )
         async with _connect_db() as db:
             if not await _begin_guarded_write(db, job_id, expect):
                 return "stale"
@@ -4835,6 +4924,13 @@ async def update_status(
             await _sync_result_child_jobs(
                 db, job_id, payload, mark_synced=(status == "completed")
             )
+            if fh_rows is not None:
+                inserted = await _replace_failure_history_rows(db, job_id, fh_rows)
+                logger.info(
+                    "Synced failure_history (%d rows) atomically during update_status for job_id=%s",
+                    inserted,
+                    job_id,
+                )
             await db.commit()
         await _audit_enriched_xml_omission(job_id, omitted)
         written = payload
@@ -6565,6 +6661,32 @@ async def _history_disagrees_with_payload(
     return stored != expected
 
 
+async def _replace_failure_history_rows(
+    db: aiosqlite.Connection,
+    job_id: str,
+    rows: list[tuple[Any, ...]],
+    *,
+    analyzed_at: str = "",
+) -> int:
+    """Replace ``failure_history`` rows for *job_id* inside an active transaction."""
+    await db.execute(
+        "DELETE FROM failure_history WHERE job_id = ?",
+        (job_id,),
+    )
+    if not rows:
+        return 0
+    # Use analyzed_at when provided (backfill), otherwise let the DB default
+    # apply. analyzed_at is last in the column list, so the sliced columns
+    # pair with row[:-1] below.
+    columns = _FAILURE_HISTORY_COLUMNS if analyzed_at else _FAILURE_HISTORY_COLUMNS[:-1]
+    await db.executemany(
+        f"INSERT INTO failure_history ({', '.join(columns)}) "
+        f"VALUES ({', '.join(['?'] * len(columns))})",
+        rows if analyzed_at else [row[:-1] for row in rows],
+    )
+    return len(rows)
+
+
 async def populate_failure_history(
     job_id: str, result_data: dict[str, Any], analyzed_at: str = ""
 ) -> None:
@@ -6585,33 +6707,17 @@ async def populate_failure_history(
     logger.debug(f"populate_failure_history: job_id={job_id}")
     rows = _history_rows_for_result(job_id, result_data, analyzed_at=analyzed_at)
     async with _connect_db() as db:
-        # Delete existing rows for this job_id (supports re-analysis, including
-        # when re-analysis resolves all previously recorded failures).
-        await db.execute(
-            "DELETE FROM failure_history WHERE job_id = ?",
-            (job_id,),
-        )
-        if not rows:
-            await db.commit()
-            logger.debug(
-                f"populate_failure_history: job_id={job_id}, no failures to insert"
-            )
-            return
-
-        # Use analyzed_at when provided (backfill), otherwise let the DB default
-        # apply.  analyzed_at is last in the column list, so the sliced columns
-        # pair with row[:-1] below.
-        columns = (
-            _FAILURE_HISTORY_COLUMNS if analyzed_at else _FAILURE_HISTORY_COLUMNS[:-1]
-        )
-        await db.executemany(
-            f"INSERT INTO failure_history ({', '.join(columns)}) "
-            f"VALUES ({', '.join(['?'] * len(columns))})",
-            rows if analyzed_at else [row[:-1] for row in rows],
+        inserted = await _replace_failure_history_rows(
+            db, job_id, rows, analyzed_at=analyzed_at
         )
         await db.commit()
+    if not inserted:
+        logger.debug(
+            f"populate_failure_history: job_id={job_id}, no failures to insert"
+        )
+    else:
         logger.info(
-            f"Populated failure_history with {len(rows)} rows for job_id={job_id}"
+            f"Populated failure_history with {inserted} rows for job_id={job_id}"
         )
 
 
@@ -8226,6 +8332,9 @@ def _parse_dashboard_row(
         )
     if result_data:
         entry["job_name"] = result_data.get("job_name", "")
+        display_name = result_data.get("display_name") or ""
+        if display_name:
+            entry["display_name"] = display_name
         if "build_number" in result_data:
             entry["build_number"] = result_data["build_number"]
         if result_data.get("build_id"):
@@ -10455,6 +10564,9 @@ async def delete_user(username: str) -> bool:
                 "DELETE FROM chat_messages WHERE username = ?", (username,)
             )
             await db.execute(
+                "DELETE FROM support_chat_proposals WHERE username = ?", (username,)
+            )
+            await db.execute(
                 "DELETE FROM filter_presets WHERE username = ? AND scope = 'user'",
                 (username,),
             )
@@ -10811,18 +10923,22 @@ async def get_server_ai_credential(provider: str) -> str | None:
 
 async def get_server_ai_credential_with_generation(
     provider: str,
+    *,
+    exact_case: bool = False,
 ) -> tuple[str | None, int | None]:
     """Read one server provider key and its generation from the same row.
 
     One read, so a session's key and the generation it is bound to can never come
     from two different credential states (mirrors
-    :func:`get_user_ai_credential_with_generation`).
+    :func:`get_user_ai_credential_with_generation`). Pass ``exact_case=True``
+    when the caller already holds an exact stored provider spelling and must
+    never match a differently cased sibling row.
     """
+    where_clause = "provider = ?" if exact_case else "lower(provider) = lower(?)"
     async with _connect_db() as db:
         row = await (
             await db.execute(
-                "SELECT api_key_enc, generation FROM server_ai_providers"
-                " WHERE lower(provider) = lower(?)",
+                f"SELECT api_key_enc, generation FROM server_ai_providers WHERE {where_clause}",
                 (provider,),
             )
         ).fetchone()
@@ -11012,7 +11128,7 @@ async def list_server_provider_key_models() -> list[dict[str, Any]]:
     """
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT provider, model, name, capabilities"
+            "SELECT provider, model, name, capabilities, reasoning"
             " FROM server_provider_key_models ORDER BY provider, model"
         )
         rows = []
@@ -11026,6 +11142,10 @@ async def list_server_provider_key_models() -> list[dict[str, Any]]:
                 )
             except ValueError, TypeError:
                 entry["capabilities"] = None
+            raw_reasoning = entry.get("reasoning")
+            entry["reasoning"] = (
+                bool(raw_reasoning) if raw_reasoning is not None else None
+            )
             rows.append(entry)
         return rows
 
@@ -11127,7 +11247,7 @@ async def set_server_provider_key_models(
         if deduped:
             await db.executemany(
                 "INSERT INTO server_provider_key_models"
-                " (provider, model, name, capabilities) VALUES (?, ?, ?, ?)",
+                " (provider, model, name, capabilities, reasoning) VALUES (?, ?, ?, ?, ?)",
                 [
                     (
                         provider,
@@ -11135,6 +11255,9 @@ async def set_server_provider_key_models(
                         entry.get("name") or model,
                         json.dumps(entry["capabilities"])
                         if isinstance(entry.get("capabilities"), dict)
+                        else None,
+                        int(entry["reasoning"])
+                        if isinstance(entry.get("reasoning"), bool)
                         else None,
                     )
                     for model, entry in sorted(deduped.items())
@@ -12560,6 +12683,8 @@ async def create_ai_session_with_source(
     source: str,
     delete: Callable[[str], Awaitable[None]] | None = None,
     expected_generation: int | None = None,
+    *,
+    get_thinking_meta: Callable[[str], tuple[str, bool]] | None = None,
 ) -> str:
     """Create outside the write lock, then persist only the selected key's generation."""
     if source == "user" and expected_generation is None:
@@ -12573,6 +12698,9 @@ async def create_ai_session_with_source(
             await db.execute("SELECT id FROM users WHERE username = ?", (username,))
         ).fetchone()
     session_id = await create()
+    thinking_level, backup_models_locked = (
+        get_thinking_meta(session_id) if get_thinking_meta is not None else ("", False)
+    )
     active_collision = False
 
     async def _insert() -> None:
@@ -12624,9 +12752,9 @@ async def create_ai_session_with_source(
             cursor = await db.execute(
                 "INSERT INTO ai_session_sources "
                 "(session_id, username, provider, credential_source, credential_generation, "
-                "server_credential_generation) "
+                "server_credential_generation, thinking_level, backup_models_locked) "
                 "VALUES (?, ?, ?, ?, (SELECT COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) "
-                "FROM users WHERE username = ?), ?) "
+                "FROM users WHERE username = ?), ?, ?, ?) "
                 "ON CONFLICT(session_id) DO NOTHING",
                 (
                     session_id,
@@ -12636,6 +12764,8 @@ async def create_ai_session_with_source(
                     provider,
                     username,
                     expected_generation if source == "server" else None,
+                    thinking_level or "",
+                    1 if backup_models_locked else 0,
                 ),
             )
             if not cursor.rowcount:
@@ -12674,6 +12804,8 @@ async def save_ai_session_source(
     *,
     bootstrap_admin: bool = False,
     expected_generation: int | None = None,
+    thinking_level: str = "",
+    backup_models_locked: bool = False,
 ) -> None:
     """Remember the source of a sidecar session, never its key.
 
@@ -12732,9 +12864,9 @@ async def save_ai_session_source(
             cursor = await db.execute(
                 "INSERT INTO ai_session_sources "
                 "(session_id, username, provider, credential_source, credential_generation, "
-                "server_credential_generation) "
+                "server_credential_generation, thinking_level, backup_models_locked) "
                 "VALUES (?, ?, ?, ?, (SELECT COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) "
-                "FROM users WHERE username = ?), ?) "
+                "FROM users WHERE username = ?), ?, ?, ?) "
                 "ON CONFLICT(session_id) DO NOTHING",
                 (
                     session_id,
@@ -12744,6 +12876,8 @@ async def save_ai_session_source(
                     provider,
                     username,
                     expected_generation if source == "server" else None,
+                    thinking_level or "",
+                    1 if backup_models_locked else 0,
                 ),
             )
             if not cursor.rowcount:
@@ -12753,6 +12887,26 @@ async def save_ai_session_source(
     # A session whose source row is lost to a lock is unusable to every later
     # turn, so a contended ``BEGIN IMMEDIATE`` is retried, not reported.
     await _retry_contended(_insert)
+
+
+async def get_ai_session_thinking_meta(
+    session_id: str,
+) -> tuple[str | None, bool]:
+    """Return persisted ``(thinking_level, backup_models_locked)`` for *session_id*."""
+    if not session_id:
+        return None, False
+    async with _connect_db() as db:
+        row = await (
+            await db.execute(
+                "SELECT thinking_level, backup_models_locked "
+                "FROM ai_session_sources WHERE session_id = ?",
+                (session_id,),
+            )
+        ).fetchone()
+        if not row:
+            return None, False
+        level = str(row["thinking_level"]) if row["thinking_level"] else None
+        return level, bool(row["backup_models_locked"])
 
 
 async def delete_revoked_ai_session(
@@ -13464,6 +13618,7 @@ async def record_token_usage(
     session_id: str = "",
     username: str = "",
     user_id: int | None = None,
+    thinking_level: str = "",
 ) -> str:
     """Record a single AI call's token usage. Returns the record ID.
 
@@ -13507,8 +13662,8 @@ async def record_token_usage(
             "cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, duration_ms, "
             "prompt_chars, response_chars, credential_source, username, user_id, "
             "error_signature, child_job_name, child_build_number, failure_id, "
-            "usage_attempt, success, error_signature_v2, cost_partial, session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "usage_attempt, success, error_signature_v2, cost_partial, session_id, thinking_level) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record_id,
                 job_id,
@@ -13536,6 +13691,7 @@ async def record_token_usage(
                 error_signature_v2 if call_type in ("primary", "reanalysis") else None,
                 int(bool(cost_partial)),
                 session_id,
+                thinking_level,
             ),
         )
         await db.commit()
@@ -14393,26 +14549,45 @@ async def set_server_setting(key: str, value: str, updated_by: str = "") -> None
     await set_server_settings_batch({key: value}, updated_by)
 
 
-async def delete_server_setting(key: str, deleted_by: str = "") -> bool:
-    """Delete a server setting override (reset to env/default). Records history."""
+async def delete_server_settings_batch(
+    keys: Sequence[str], deleted_by: str = ""
+) -> list[str]:
+    """Delete one or more server setting overrides atomically and record history.
+
+    Returns the keys that actually existed and were deleted, in input order.
+    """
+    unique_keys = list(dict.fromkeys(keys))
+    if not unique_keys:
+        return []
+    placeholders = ",".join("?" for _ in unique_keys)
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT value FROM server_settings WHERE key = ?", (key,)
+            f"SELECT key, value FROM server_settings WHERE key IN ({placeholders})",
+            tuple(unique_keys),
         )
-        row = await cursor.fetchone()
-        if not row:
-            return False
-
-        previous_value = row["value"]
+        existing = {row["key"]: row["value"] for row in await cursor.fetchall()}
+        deleted_keys = [k for k in unique_keys if k in existing]
+        if not deleted_keys:
+            return []
+        for k in deleted_keys:
+            await db.execute(
+                """INSERT INTO server_settings_history (key, value, previous_value, action, changed_by)
+                   VALUES (?, '', ?, 'reset', ?)""",
+                (k, existing[k], deleted_by),
+            )
+        del_placeholders = ",".join("?" for _ in deleted_keys)
         await db.execute(
-            """INSERT INTO server_settings_history (key, value, previous_value, action, changed_by)
-               VALUES (?, '', ?, 'reset', ?)""",
-            (key, previous_value, deleted_by),
+            f"DELETE FROM server_settings WHERE key IN ({del_placeholders})",
+            tuple(deleted_keys),
         )
-        await db.execute("DELETE FROM server_settings WHERE key = ?", (key,))
         await db.commit()
-    logger.info("Server setting reset: key=%s, by=%s", key, deleted_by)
-    return True
+    logger.info("Server setting reset: keys=%s, by=%s", deleted_keys, deleted_by)
+    return deleted_keys
+
+
+async def delete_server_setting(key: str, deleted_by: str = "") -> bool:
+    """Delete a server setting override (reset to env/default). Records history."""
+    return bool(await delete_server_settings_batch([key], deleted_by=deleted_by))
 
 
 async def delete_server_settings(keys: Collection[str]) -> list[str]:
@@ -14471,14 +14646,16 @@ async def add_chat_message(
     session_id: str = "",
     status: str = "completed",
     credential_generation: int | None = None,
+    thinking_level: str = "off",
+    requested_thinking_level: str = "",
 ) -> int:
     """Add a chat message and return its id, or zero if credentials rotated."""
 
     async def _insert() -> int:
         async with _connect_db() as db:
             cursor = await db.execute(
-                "INSERT INTO chat_messages (job_id, role, content, username, ai_provider, ai_model, session_id, status) "
-                "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS "
+                "INSERT INTO chat_messages (job_id, role, content, username, ai_provider, ai_model, session_id, status, thinking_level, requested_thinking_level) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS "
                 "(SELECT 1 FROM users WHERE username = ? "
                 "AND COALESCE(json_extract(ai_credential_generations, '$.' || json_quote(?)), 0) = ?)",
                 (
@@ -14490,6 +14667,8 @@ async def add_chat_message(
                     ai_model,
                     session_id,
                     status,
+                    thinking_level or "off",
+                    requested_thinking_level or "",
                     credential_generation,
                     username,
                     ai_provider,
@@ -14627,10 +14806,18 @@ async def _latest_chat_session_on(
     """Latest Start row on an open connection, or None when none is usable."""
     row = await (
         await db.execute(
-            "SELECT ai_provider, ai_model, session_id FROM chat_messages "
-            "WHERE job_id = ? AND username = ? AND role = 'assistant' "
-            "AND (session_id != '' OR session_revoked = 1) "
-            "ORDER BY id DESC LIMIT 1",
+            "SELECT m.ai_provider, m.ai_model, m.session_id, m.thinking_level, "
+            "CASE WHEN m.requested_thinking_level != '' THEN m.requested_thinking_level "
+            "ELSE COALESCE("
+            "(SELECT r.requested_thinking_level FROM chat_messages r "
+            "WHERE r.session_id = m.session_id "
+            "AND r.requested_thinking_level != '' "
+            "ORDER BY r.id DESC LIMIT 1), ''"
+            ") END AS requested_thinking_level "
+            "FROM chat_messages m "
+            "WHERE m.job_id = ? AND m.username = ? AND m.role = 'assistant' "
+            "AND (m.session_id != '' OR m.session_revoked = 1) "
+            "ORDER BY m.id DESC LIMIT 1",
             (job_id, username),
         )
     ).fetchone()
@@ -14680,6 +14867,21 @@ async def get_latest_chat_session(job_id: str, username: str) -> dict[str, Any] 
     """Return the latest Start, or None when its credential was revoked."""
     async with _connect_db() as db:
         return await _latest_chat_session_on(db, job_id, username)
+
+
+async def get_chat_session_thinking_level(session_id: str) -> str | None:
+    """Return the persisted thinking_level for a chat session_id, if known."""
+    if not session_id:
+        return None
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT thinking_level FROM chat_messages "
+            "WHERE session_id = ? AND thinking_level != '' "
+            "ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        )
+        row = await cursor.fetchone()
+        return str(row["thinking_level"]) if row and row["thinking_level"] else None
 
 
 async def count_chat_messages(job_id: str, username: str = "") -> int:
@@ -14739,6 +14941,289 @@ async def delete_chat_messages(job_id: str, username: str = "") -> int:
                 "DELETE FROM chat_messages WHERE job_id = ?",
                 (job_id,),
             )
+        await db.commit()
+        return cursor.rowcount
+
+
+_STALE_APPLYING_SECONDS = 60
+_ACTIVE_APPLYING_PROPOSALS: set[str] = set()
+
+
+def mark_proposal_apply_active(proposal_id: str) -> None:
+    """Record *proposal_id* as actively applying in this process."""
+    _ACTIVE_APPLYING_PROPOSALS.add(proposal_id)
+
+
+def unmark_proposal_apply_active(proposal_id: str) -> None:
+    """Clear the active in-process apply marker for *proposal_id*."""
+    _ACTIVE_APPLYING_PROPOSALS.discard(proposal_id)
+
+
+def _support_proposal_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    """Convert a ``support_chat_proposals`` row to a JSON-ready dict."""
+    data = dict(row)
+    data["restart_required"] = bool(data.get("restart_required", 0))
+    return data
+
+
+async def _reconcile_support_proposals_in_tx(
+    db: aiosqlite.Connection,
+    norm_user: str,
+    proposal_id: str | None = None,
+) -> None:
+    """Recover crashed ``applying`` rows past lease timeout and expire stale pending rows.
+
+    Proposals currently registered in :data:`_ACTIVE_APPLYING_PROPOSALS` are
+    still executing in this process and are never treated as crashed/abandoned.
+    """
+    stale_cutoff = (
+        datetime.now(UTC) - timedelta(seconds=_STALE_APPLYING_SECONDS)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    where = "username = ?"
+    params: list[Any] = [norm_user]
+    if proposal_id is not None:
+        where = "id = ? AND username = ?"
+        params = [proposal_id, norm_user]
+
+    active_ids = sorted(_ACTIVE_APPLYING_PROPOSALS)
+    active_clause = ""
+    stale_params: list[Any] = [*params, stale_cutoff]
+    if active_ids:
+        placeholders = ", ".join("?" for _ in active_ids)
+        active_clause = f" AND id NOT IN ({placeholders})"
+        stale_params.extend(active_ids)
+
+    # Recover orphaned 'applying' rows left behind by a mid-apply process crash.
+    await db.execute(
+        f"UPDATE support_chat_proposals "
+        f"SET status = 'pending', applying_at = NULL, resolved_at = NULL "
+        f"WHERE {where} AND status = 'applying' "
+        f"AND (applying_at IS NULL OR applying_at <= ?){active_clause}",
+        stale_params,
+    )
+    await db.execute(
+        f"UPDATE support_chat_proposals "
+        f"SET status = 'expired', applying_at = NULL, resolved_at = CURRENT_TIMESTAMP "
+        f"WHERE {where} AND status = 'pending' "
+        f"AND expires_at <= CURRENT_TIMESTAMP",
+        params,
+    )
+
+
+async def create_support_chat_proposal(
+    *,
+    username: str,
+    session_version: str,
+    assistant_message_id: int | None,
+    setting_key: str,
+    action: str,
+    current_value: str | None,
+    current_source: str,
+    current_value_hash: str = "",
+    proposed_value: str | None = None,
+    restart_required: bool = False,
+    value_trap: str = "",
+    reason: str = "",
+    ttl_seconds: int = 900,
+    proposal_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist a pending Support Chat setting proposal for an admin user (default 15m TTL)."""
+    norm_user = _normalize_username(username)
+    pid = proposal_id or str(uuid.uuid4())
+    expires_at = (datetime.now(UTC) + timedelta(seconds=ttl_seconds)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    async with _connect_db() as db:
+        await db.execute(
+            """
+            INSERT INTO support_chat_proposals (
+                id, username, session_version, assistant_message_id,
+                setting_key, action, current_value, current_value_hash,
+                current_source, proposed_value, restart_required, value_trap,
+                reason, status, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (
+                pid,
+                norm_user,
+                session_version,
+                assistant_message_id,
+                setting_key,
+                action,
+                current_value,
+                current_value_hash,
+                current_source,
+                proposed_value,
+                1 if restart_required else 0,
+                value_trap,
+                reason,
+                expires_at,
+            ),
+        )
+        await db.commit()
+        cursor = await db.execute(
+            "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+            (pid, norm_user),
+        )
+        row = await cursor.fetchone()
+    assert row is not None
+    logger.info(
+        "Support chat: created proposal id=%s user=%s key=%s action=%s",
+        pid,
+        norm_user,
+        setting_key,
+        action,
+    )
+    return _support_proposal_row_to_dict(row)
+
+
+async def get_support_chat_proposal(
+    proposal_id: str, username: str
+) -> dict[str, Any] | None:
+    """Fetch one Support Chat proposal owned by *username*, reconciling crash/TTL state."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await _reconcile_support_proposals_in_tx(db, norm_user, proposal_id)
+        await db.commit()
+        cursor = await db.execute(
+            "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+            (proposal_id, norm_user),
+        )
+        row = await cursor.fetchone()
+    return _support_proposal_row_to_dict(row) if row is not None else None
+
+
+async def list_support_chat_proposals(
+    username: str, session_version: str | None = None
+) -> list[dict[str, Any]]:
+    """List Support Chat proposals for *username*, reconciling crash/TTL state."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await _reconcile_support_proposals_in_tx(db, norm_user)
+        await db.commit()
+        if session_version is not None:
+            cursor = await db.execute(
+                "SELECT * FROM support_chat_proposals "
+                "WHERE username = ? AND session_version = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (norm_user, session_version),
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT * FROM support_chat_proposals "
+                "WHERE username = ? ORDER BY created_at ASC, id ASC",
+                (norm_user,),
+            )
+        rows = await cursor.fetchall()
+    return [_support_proposal_row_to_dict(r) for r in rows]
+
+
+async def claim_support_chat_proposal_for_apply(
+    proposal_id: str, username: str
+) -> dict[str, Any] | None:
+    """Atomically claim a pending, unexpired proposal for apply ('pending' -> 'applying')."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await _reconcile_support_proposals_in_tx(db, norm_user, proposal_id)
+        cursor = await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'applying', applying_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND username = ? AND status = 'pending' "
+            "AND expires_at > CURRENT_TIMESTAMP",
+            (proposal_id, norm_user),
+        )
+        if cursor.rowcount != 1:
+            await db.commit()
+            return None
+        row = await (
+            await db.execute(
+                "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+                (proposal_id, norm_user),
+            )
+        ).fetchone()
+        await db.commit()
+    return _support_proposal_row_to_dict(row) if row is not None else None
+
+
+async def finalize_support_chat_proposal(
+    proposal_id: str, username: str, status: str
+) -> bool:
+    """Finalize a claimed Support Chat proposal (or revert to 'pending').
+
+    Always requires ``status = 'applying'`` so a delayed finalization can never
+    overwrite a proposal that was already cancelled or resolved.
+    """
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        if status == "pending":
+            cursor = await db.execute(
+                "UPDATE support_chat_proposals "
+                "SET status = 'pending', applying_at = NULL, resolved_at = NULL "
+                "WHERE id = ? AND username = ? AND status = 'applying'",
+                (proposal_id, norm_user),
+            )
+        else:
+            cursor = await db.execute(
+                "UPDATE support_chat_proposals "
+                "SET status = ?, applying_at = NULL, resolved_at = CURRENT_TIMESTAMP "
+                "WHERE id = ? AND username = ? AND status = 'applying'",
+                (status, proposal_id, norm_user),
+            )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+async def cancel_support_chat_proposal(
+    proposal_id: str, username: str
+) -> dict[str, Any] | None:
+    """Atomically cancel a pending Support Chat proposal owned by *username*."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await _reconcile_support_proposals_in_tx(db, norm_user, proposal_id)
+        cursor = await db.execute(
+            "UPDATE support_chat_proposals "
+            "SET status = 'cancelled', applying_at = NULL, resolved_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND username = ? AND status = 'pending'",
+            (proposal_id, norm_user),
+        )
+        if cursor.rowcount != 1:
+            await db.commit()
+            return None
+        row = await (
+            await db.execute(
+                "SELECT * FROM support_chat_proposals WHERE id = ? AND username = ?",
+                (proposal_id, norm_user),
+            )
+        ).fetchone()
+        await db.commit()
+    return _support_proposal_row_to_dict(row) if row is not None else None
+
+
+async def update_support_chat_proposal_session_version(
+    username: str, assistant_message_id: int, session_version: str
+) -> int:
+    """Re-bind proposals created during *assistant_message_id* to *session_version*."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "UPDATE support_chat_proposals SET session_version = ? "
+            "WHERE username = ? AND assistant_message_id = ? AND status = 'pending'",
+            (session_version, norm_user, assistant_message_id),
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def delete_support_chat_proposals_for_user(username: str) -> int:
+    """Delete all Support Chat proposals belonging to *username*."""
+    norm_user = _normalize_username(username)
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "DELETE FROM support_chat_proposals WHERE username = ?",
+            (norm_user,),
+        )
         await db.commit()
         return cursor.rowcount
 
@@ -14879,6 +15364,7 @@ async def complete_chat_message_if_generation(
     session_id: str,
     credential_generation: int | None,
     server_source: bool = False,
+    thinking_level: str | None = None,
 ) -> bool:
     """Complete a pending reply only while its credentials, grant and admin role are current."""
     from rootcoz.config import get_settings
@@ -14890,7 +15376,8 @@ async def complete_chat_message_if_generation(
     async with _connect_db() as db:
         cursor = await db.execute(
             "UPDATE chat_messages SET content = ?, status = 'completed', "
-            "ai_provider = ?, ai_model = ?, session_id = ? "
+            "ai_provider = ?, ai_model = ?, session_id = ?, "
+            "thinking_level = COALESCE(?, thinking_level) "
             "WHERE id = ? AND status = 'pending' "
             "AND NOT EXISTS (SELECT 1 FROM users "
             "WHERE username = chat_messages.username "
@@ -14915,6 +15402,7 @@ async def complete_chat_message_if_generation(
                 ai_provider,
                 ai_model,
                 session_id,
+                thinking_level,
                 msg_id,
                 int(server_source),
                 credential_generation,
@@ -15095,6 +15583,10 @@ async def get_report_totals(
         tag_facets=get_settings().parsed_tag_facets,
     )
     where = " WHERE " + " AND ".join(compiled.conditions) if compiled.conditions else ""
+    failure_count_expr = effective_failure_count_sql("r", include_test_entries=False)
+    reviewed_count_expr = reviewed_failure_count_sql(
+        "r.job_id", "r", include_test_entries=False
+    )
 
     async with _connect_db() as db:
         sql = f"""
@@ -15107,18 +15599,23 @@ async def get_report_totals(
                 r.denorm_version,
                 r.passed_count,
                 typeof(r.result_json) AS result_json_type,
-                COALESCE(fc.failure_count, 0) AS failure_count,
-                COALESCE(rv.reviewed_count, 0) AS reviewed_count
+                {failure_count_expr} AS failure_count,
+                {reviewed_count_expr} AS reviewed_count,
+                (CASE
+                    WHEN typeof(r.result_json) = 'blob'
+                     AND NOT (
+                         r.denorm_version >= {TEST_COUNTS_DENORM_VERSION}
+                         AND r.failure_count = 0
+                     )
+                     AND EXISTS (
+                         SELECT 1 FROM failure_reviews fr_te
+                         WHERE fr_te.job_id = r.job_id
+                           AND fr_te.reviewed = 1
+                           AND fr_te.username != ''
+                     )
+                    THEN 1 ELSE 0 END) AS needs_te_rev_check
             FROM results r
             {compiled.meta_join}
-            LEFT JOIN (
-                SELECT job_id, COUNT(*) AS failure_count
-                FROM failure_history GROUP BY job_id
-            ) fc ON fc.job_id = r.job_id
-            LEFT JOIN (
-                SELECT job_id, COUNT(*) AS reviewed_count
-                FROM failure_reviews WHERE reviewed = 1 GROUP BY job_id
-            ) rv ON rv.job_id = r.job_id
             {where}
             ORDER BY r.created_at DESC, r.job_id DESC
         """
@@ -15129,8 +15626,8 @@ async def get_report_totals(
             rows = list(await cursor.fetchall())
 
             total_jobs = len(rows)
-            total_failures = sum(row["failure_count"] for row in rows)
-            total_reviewed = sum(row["reviewed_count"] for row in rows)
+            total_failures = sum(int(row["failure_count"] or 0) for row in rows)
+            total_reviewed = sum(int(row["reviewed_count"] or 0) for row in rows)
 
             # Slice the page before querying test_entries or reading result_json
             page_rows = rows[offset : offset + limit] if limit > 0 else rows
@@ -15138,21 +15635,30 @@ async def get_report_totals(
             # Batched covering-index query over test_entries for BLOB rows on the page
             blob_ids: list[str] = []
             pending_passed_ids: set[str] = set()
+            pending_failed_ids: set[str] = set()
             for row in page_rows:
                 if row["result_json_type"] == "blob":
                     job_id = row["job_id"]
                     blob_ids.append(job_id)
-                    if (
-                        row["denorm_version"] or 0
-                    ) < TEST_COUNTS_DENORM_VERSION and not (row["passed_count"] or 0):
-                        pending_passed_ids.add(job_id)
+                    if (row["denorm_version"] or 0) < TEST_COUNTS_DENORM_VERSION:
+                        if not (row["passed_count"] or 0):
+                            pending_passed_ids.add(job_id)
+                        if not (row["failure_count"] or 0):
+                            pending_failed_ids.add(job_id)
 
             te_counts: dict[tuple[str, str], int] = {}
             if blob_ids:
+                statuses_needed = ["skipped"]
+                if pending_passed_ids:
+                    statuses_needed.append("passed")
+                if pending_failed_ids:
+                    statuses_needed.append("failed")
                 status_filter = (
-                    "status IN ('passed', 'skipped')"
-                    if pending_passed_ids
-                    else "status = 'skipped'"
+                    "status = 'skipped'"
+                    if len(statuses_needed) == 1
+                    else "status IN ("
+                    + ", ".join(f"'{s}'" for s in statuses_needed)
+                    + ")"
                 )
                 for start in range(0, len(blob_ids), _JOB_ID_QUERY_CHUNK):
                     chunk = blob_ids[start : start + _JOB_ID_QUERY_CHUNK]
@@ -15168,6 +15674,138 @@ async def get_report_totals(
                         te_counts[(te_row["job_id"], te_row["status"])] = int(
                             te_row["cnt"]
                         )
+
+            # Reconcile pending legacy BLOB failure counts on the page
+            failure_by_id: dict[str, int] = {}
+            for row in page_rows:
+                job_id = row["job_id"]
+                fc = int(row["failure_count"] or 0)
+                if job_id in pending_failed_ids:
+                    te_failed = te_counts.get((job_id, "failed"), 0)
+                    if te_failed > 0:
+                        total_failures += te_failed - fc
+                        fc = te_failed
+                failure_by_id[job_id] = fc
+
+            # Also reconcile off-page pending legacy BLOBs (denorm_version < 3 with
+            # failure_count == 0) so total_failures is 100% page-independent across
+            # all filters, including unfiltered and reviewed requests.
+            if limit > 0:
+                page_id_set = {row["job_id"] for row in page_rows}
+                offpage_pending_fail_ids = [
+                    row["job_id"]
+                    for row in rows
+                    if row["job_id"] not in page_id_set
+                    and row["result_json_type"] == "blob"
+                    and (row["denorm_version"] or 0) < TEST_COUNTS_DENORM_VERSION
+                    and not (row["failure_count"] or 0)
+                ]
+                for start in range(
+                    0, len(offpage_pending_fail_ids), _JOB_ID_QUERY_CHUNK
+                ):
+                    chunk = offpage_pending_fail_ids[
+                        start : start + _JOB_ID_QUERY_CHUNK
+                    ]
+                    placeholders = ",".join("?" for _ in chunk)
+                    of_cursor = await db.execute(
+                        f"SELECT job_id, COUNT(*) AS cnt FROM test_entries"
+                        f" WHERE job_id IN ({placeholders}) AND status = 'failed'"
+                        f" GROUP BY job_id",
+                        chunk,
+                    )
+                    for of_row in await of_cursor.fetchall():
+                        total_failures += int(of_row["cnt"])
+
+            # Reconcile reviewed_count against failed test_entries for BLOB rows
+            # with valid reviews (covers submitted runs without failure_history
+            # and guards against stale failure_history after failed rewrites).
+            reviewed_by_id: dict[str, int] = {
+                row["job_id"]: int(row["reviewed_count"] or 0) for row in page_rows
+            }
+            te_rev_check_rows = [row for row in rows if row["needs_te_rev_check"]]
+            if te_rev_check_rows:
+                te_rev_ids = [row["job_id"] for row in te_rev_check_rows]
+                # Step 1: check failure_history consistency via PK lookup on
+                # results so healthy pipelines never scan intermediate
+                # test_entries or probe failure_reviews unnecessarily.
+                fh_mismatch_sql = failure_history_mismatch_sql("sub.job_id", "sub")
+                fh_status_by_id: dict[str, tuple[int, int]] = {}
+                for start in range(0, len(te_rev_ids), _JOB_ID_QUERY_CHUNK):
+                    chunk = te_rev_ids[start : start + _JOB_ID_QUERY_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    fh_cursor = await db.execute(
+                        f"SELECT sub.job_id,"
+                        f" sub.fh_cnt,"
+                        f" (CASE WHEN sub.fh_cnt > 0"
+                        f"   AND (sub.denorm_version < {TEST_COUNTS_DENORM_VERSION}"
+                        f"        OR sub.fh_cnt = sub.failure_count)"
+                        f"   THEN {fh_mismatch_sql} ELSE 0 END) AS fh_mismatch"
+                        f" FROM ("
+                        f"   SELECT r.job_id, r.denorm_version, r.failure_count,"
+                        f"     r.child_jobs_synced,"
+                        f"     (SELECT COUNT(*) FROM failure_history fh"
+                        f"      WHERE fh.job_id = r.job_id) AS fh_cnt"
+                        f"   FROM results r"
+                        f"   WHERE r.job_id IN ({placeholders})"
+                        f" ) sub",
+                        chunk,
+                    )
+                    for fh_row in await fh_cursor.fetchall():
+                        fh_status_by_id[fh_row["job_id"]] = (
+                            int(fh_row["fh_cnt"] or 0),
+                            int(fh_row["fh_mismatch"] or 0),
+                        )
+
+                stale_te_rows = []
+                for row in te_rev_check_rows:
+                    job_id = row["job_id"]
+                    fh_cnt, fh_mismatch = fh_status_by_id.get(job_id, (0, 0))
+                    is_v3 = (row["denorm_version"] or 0) >= TEST_COUNTS_DENORM_VERSION
+                    row_fc = int(row["failure_count"] or 0)
+                    fh_consistent = (
+                        fh_cnt > 0
+                        and (not is_v3 or fh_cnt == row_fc)
+                        and not fh_mismatch
+                    )
+                    if not fh_consistent:
+                        stale_te_rows.append(row)
+
+                # Step 2: compute reviewed_count from failed test_entries only
+                # for jobs whose failure_history is missing or stale.
+                if stale_te_rows:
+                    stale_ids = [row["job_id"] for row in stale_te_rows]
+                    te_rev_by_id: dict[str, int] = {}
+                    for start in range(0, len(stale_ids), _JOB_ID_QUERY_CHUNK):
+                        chunk = stale_ids[start : start + _JOB_ID_QUERY_CHUNK]
+                        placeholders = ",".join("?" for _ in chunk)
+                        tr_cursor = await db.execute(
+                            f"SELECT te.job_id,"
+                            f" SUM(CASE WHEN EXISTS ("
+                            f"   SELECT 1 FROM failure_reviews fr"
+                            f"   WHERE fr.job_id = te.job_id"
+                            f"     AND fr.test_name = te.test_name"
+                            f"     AND fr.child_job_name = te.child_job_name"
+                            f"     AND fr.child_build_number IN (te.child_build_number, 0)"
+                            f"     AND fr.reviewed = 1"
+                            f"     AND fr.username != ''"
+                            f" ) THEN 1 ELSE 0 END) AS rev_cnt"
+                            f" FROM test_entries te"
+                            f" WHERE te.job_id IN ({placeholders}) AND te.status = 'failed'"
+                            f" GROUP BY te.job_id",
+                            chunk,
+                        )
+                        for tr_row in await tr_cursor.fetchall():
+                            te_rev_by_id[tr_row["job_id"]] = int(tr_row["rev_cnt"] or 0)
+
+                    for row in stale_te_rows:
+                        job_id = row["job_id"]
+                        new_rev = te_rev_by_id.get(job_id)
+                        if new_rev is None:
+                            continue
+                        old_rev = int(row["reviewed_count"] or 0)
+                        total_reviewed += new_rev - old_rev
+                        if job_id in reviewed_by_id:
+                            reviewed_by_id[job_id] = new_rev
 
             # Determine the minimal set of page rows needing result_json fetched
             passed_by_id: dict[str, int] = {}
@@ -15189,7 +15827,7 @@ async def get_report_totals(
                     )
                     passed_by_id[job_id] = resolved_passed
                     if (job_id, "skipped") in te_counts or (
-                        row["failure_count"] == 0 and resolved_passed == 0
+                        failure_by_id[job_id] == 0 and resolved_passed == 0
                     ):
                         payload_job_ids.append(job_id)
                         rj_types_by_id[job_id] = rj_type
@@ -15242,10 +15880,10 @@ async def get_report_totals(
             "job_name": row["job_name"] or row["job_id"],
             "build_number": row["build_number"],
             "build_id": row["build_id"] or "",
-            "failure_count": row["failure_count"],
+            "failure_count": failure_by_id[row["job_id"]],
             "passed_count": passed_by_id[row["job_id"]],
             "skipped_count": skipped_by_id[row["job_id"]],
-            "reviewed_count": row["reviewed_count"],
+            "reviewed_count": reviewed_by_id[row["job_id"]],
             "created_at": row["created_at"],
         }
         for row in page_rows
@@ -15270,28 +15908,53 @@ async def _count_reviewed_tests(
     *,
     filters: JobFilters,
 ) -> int:
-    """Count reviewed tests with the given canonical filters."""
+    """Count reviewed tests with the given canonical filters.
+
+    Groups ``failure_reviews`` by ``job_id`` first so job-level predicates
+    (including ``review_status`` progress subqueries) are evaluated once per
+    distinct job rather than once per individual review row.
+    """
+    date_conditions: list[str] = []
+    date_params: list[Any] = []
+    _build_date_filter(
+        "fr.updated_at",
+        filters.date_from,
+        filters.date_to,
+        date_conditions,
+        date_params,
+    )
+    date_where = (" AND " + " AND ".join(date_conditions)) if date_conditions else ""
+
+    job_filters = replace(filters, date_from="", date_to="")
     compiled = compile_job_filter_sql(
-        filters,
+        job_filters,
         job_name_col="r_res.job_name",
-        job_id_col="fr.job_id",
-        date_col="fr.updated_at",
+        job_id_col="per_job.job_id",
+        date_col="r_res.created_at",
         results_alias="r_res",
-        results_join_col="fr.job_id",
+        results_join_col="per_job.job_id",
         results_join_mode="optional_inner",
         ungrouped_label_mode="or",
         tag_facets=get_settings().parsed_tag_facets,
         include_test_name=False,
     )
-    where = (" AND " + " AND ".join(compiled.conditions)) if compiled.conditions else ""
+    job_where = (
+        (" WHERE " + " AND ".join(compiled.conditions)) if compiled.conditions else ""
+    )
     cursor = await db.execute(
         f"""
-        SELECT COUNT(*) AS cnt FROM failure_reviews fr
+        SELECT COALESCE(SUM(per_job.cnt), 0) AS cnt
+        FROM (
+            SELECT fr.job_id, COUNT(*) AS cnt
+            FROM failure_reviews fr
+            WHERE fr.reviewed = 1{date_where}
+            GROUP BY fr.job_id
+        ) per_job
         {compiled.results_join}
         {compiled.meta_join}
-        WHERE fr.reviewed = 1{where}
+        {job_where}
         """,
-        compiled.params,
+        [*date_params, *compiled.params],
     )
     return (await cursor.fetchone())["cnt"]
 
@@ -15522,13 +16185,25 @@ async def _get_analyzed_reviewed_breakdown(
       pattern-only overrides, carried-forward rows, and system users), so
       reverted overrides restore accuracy and peak memory stays bounded.
     """
+    date_conditions: list[str] = []
+    date_params: list[Any] = []
+    _build_date_filter(
+        "fr.updated_at",
+        filters.date_from,
+        filters.date_to,
+        date_conditions,
+        date_params,
+    )
+    date_where = (" AND " + " AND ".join(date_conditions)) if date_conditions else ""
+
+    job_filters = replace(filters, date_from="", date_to="")
     compiled = compile_job_filter_sql(
-        filters,
+        job_filters,
         job_name_col="r_res.job_name",
-        job_id_col="fr.job_id",
-        date_col="fr.updated_at",
+        job_id_col="per_job.job_id",
+        date_col="r_res.created_at",
         results_alias="r_res",
-        results_join_col="fr.job_id",
+        results_join_col="per_job.job_id",
         results_join_mode="inner",
         ungrouped_label_mode="or",
         tag_facets=get_settings().parsed_tag_facets,
@@ -15540,17 +16215,25 @@ async def _get_analyzed_reviewed_breakdown(
     counts_cursor = await db.execute(
         f"""
         SELECT
-            COALESCE(SUM(CASE WHEN fr.username = ? THEN 1 ELSE 0 END), 0) AS auto_reviewed,
-            COALESCE(SUM(CASE WHEN fr.username != ? THEN 1 ELSE 0 END), 0) AS human_reviewed
-        FROM failure_reviews fr
+            COALESCE(SUM(per_job.auto_reviewed), 0) AS auto_reviewed,
+            COALESCE(SUM(per_job.human_reviewed), 0) AS human_reviewed
+        FROM (
+            SELECT
+                fr.job_id,
+                SUM(CASE WHEN fr.username = ? THEN 1 ELSE 0 END) AS auto_reviewed,
+                SUM(CASE WHEN fr.username != ? THEN 1 ELSE 0 END) AS human_reviewed
+            FROM failure_reviews fr
+            WHERE fr.reviewed = 1{date_where}
+            GROUP BY fr.job_id
+        ) per_job
         {compiled.results_join}
         {compiled.meta_join}
-        WHERE fr.reviewed = 1
-          AND COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
+        WHERE COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
         """,
         [
             AI_SYSTEM_USERNAME,
             AI_SYSTEM_USERNAME,
+            *date_params,
             ANALYSIS_STATE_ANALYZED,
             *compiled.params,
         ],
@@ -15587,20 +16270,39 @@ async def _get_analyzed_reviewed_breakdown(
 
     human_cursor = await db.execute(
         f"""
+        WITH per_job AS MATERIALIZED (
+            SELECT fr.job_id
+            FROM failure_reviews fr
+            WHERE fr.reviewed = 1
+              AND fr.username != ?{date_where}
+            GROUP BY fr.job_id
+        ),
+        matching_jobs AS MATERIALIZED (
+            SELECT per_job.job_id
+            FROM per_job
+            {compiled.results_join}
+            {compiled.meta_join}
+            WHERE COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
+        )
         SELECT
             fr.job_id,
             fr.test_name,
             fr.child_job_name,
             fr.child_build_number
-        FROM failure_reviews fr
-        {compiled.results_join}
-        {compiled.meta_join}
+        FROM matching_jobs mj
+        JOIN failure_reviews fr ON fr.job_id = mj.job_id
         WHERE fr.reviewed = 1
-          AND fr.username != ?
-          AND COALESCE(r_res.analysis_state, 'analyzed') = ?{extra_where}
+          AND fr.username != ?{date_where}
         ORDER BY fr.job_id
         """,
-        [AI_SYSTEM_USERNAME, ANALYSIS_STATE_ANALYZED, *compiled.params],
+        [
+            AI_SYSTEM_USERNAME,
+            *date_params,
+            ANALYSIS_STATE_ANALYZED,
+            *compiled.params,
+            AI_SYSTEM_USERNAME,
+            *date_params,
+        ],
     )
     try:
         while True:

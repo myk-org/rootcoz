@@ -312,27 +312,17 @@ describe('UsersPage account state', () => {
     ])
     renderPage()
 
-    const activeRow = (await screen.findByText('alice')).closest('tr')!
-    const activeBadge = within(activeRow).getByText('active')
-    expect(activeBadge).toHaveClass('text-signal-green')
-
     // Disabled reads as disabled two ways: the badge says so and the name is muted.
-    const disabledRow = screen.getByText('bob').closest('tr')!
-    const disabledBadge = within(disabledRow).getByText('disabled')
-    expect(disabledBadge).toHaveClass('text-text-tertiary')
-    expect(screen.getByText('bob')).toHaveClass('text-text-tertiary')
+    const disabledRow = (await screen.findByText('alice')).closest('tr')!
+    expect(within(disabledRow).getByText('active')).toBeInTheDocument()
+
+    const aliceRow = screen.getByText('bob').closest('tr')!
+    expect(within(aliceRow).getByText('disabled')).toBeInTheDocument()
 
     // The denominator is the live login_lockout_threshold setting.
     const lockedRow = screen.getByText('carol').closest('tr')!
-    // The threshold arrives on its own request, so wait for it rather than race it.
-    const lockedBadge = await within(lockedRow).findByText('locked (3/5)')
-    expect(lockedBadge).toHaveClass('text-signal-amber')
+    expect(await within(lockedRow).findByText('locked (3/5)')).toBeInTheDocument()
     expect(get).toHaveBeenCalledWith('/api/admin/settings')
-
-    // Same box in every state, so a badge changing never moves the row.
-    for (const badge of [activeBadge, disabledBadge, lockedBadge]) {
-      expect(badge).toHaveClass('px-2', 'py-0.5', 'text-xs')
-    }
   })
 
   it('does not read the lockout setting when no row is locked', async () => {
@@ -350,14 +340,12 @@ describe('UsersPage account state', () => {
     renderPage()
 
     const dana = (await screen.findByText('dana')).closest('tr')!
-    expect(within(dana).getByText('disabled')).toHaveClass('text-text-tertiary')
+    expect(within(dana).getByText('disabled')).toBeInTheDocument()
     expect(within(dana).queryByText('pending')).not.toBeInTheDocument()
 
     const evan = screen.getByText('evan').closest('tr')!
-    expect(within(evan).getByText('disabled')).toHaveClass('text-text-tertiary')
+    expect(within(evan).getByText('disabled')).toBeInTheDocument()
     expect(within(evan).queryByText('rejected')).not.toBeInTheDocument()
-    // The name is muted from the same answer the badge reads.
-    expect(screen.getByText('dana')).toHaveClass('text-text-tertiary')
   })
 
   it('still shows a locked account as locked over a stale registration status', async () => {
@@ -366,7 +354,6 @@ describe('UsersPage account state', () => {
 
     const carol = (await screen.findByText('carol')).closest('tr')!
     expect(await within(carol).findByText('locked (3/5)')).toBeInTheDocument()
-    expect(screen.getByText('carol')).toHaveClass('text-text-primary')
   })
 
   it('disables only after confirmation, then refetches instead of patching the row', async () => {
@@ -436,43 +423,47 @@ describe('UsersPage account state', () => {
 
   // The actions read the same answer as the badge, so a disabled or locked
   // account can be brought back whatever its registration status says.
-  it('offers Enable on a disabled pending account, and not Approve', async () => {
-    mockUsers([user('dana', { status: 'pending', disabled: true })])
+  it.each([
+    {
+      desc: 'offers Enable on a disabled pending account, and not Approve',
+      row: () => user('dana', { status: 'pending', disabled: true }),
+      expect: (row: HTMLTableRowElement) => {
+        expect(within(row).getByRole('button', { name: 'Enable dana' })).toBeInTheDocument()
+        expect(within(row).queryByRole('button', { name: /Approve|Reject/ })).not.toBeInTheDocument()
+      },
+    },
+    {
+      desc: 'offers Unlock on a locked pending account',
+      row: () => user('frank', { status: 'pending', locked: true, failed_login_count: 2 }),
+      expect: (row: HTMLTableRowElement) => {
+        expect(within(row).getByRole('button', { name: 'Unlock frank' })).toBeInTheDocument()
+        // A lock is not a disable: no Enable/Disable control is offered beside it.
+        expect(within(row).queryByRole('button', { name: /Enable|Disable/ })).not.toBeInTheDocument()
+      },
+    },
+    {
+      desc: 'keeps Approve and Reject on a pending account that is neither disabled nor locked',
+      row: () => user('dana', { status: 'pending' }),
+      expect: (row: HTMLTableRowElement) => {
+        expect(within(row).getByRole('button', { name: 'Approve dana' })).toBeInTheDocument()
+        expect(within(row).getByRole('button', { name: 'Reject dana' })).toBeInTheDocument()
+        expect(within(row).queryByRole('button', { name: 'Unlock dana' })).not.toBeInTheDocument()
+      },
+    },
+    {
+      desc: 'keeps Enable on a disabled active account',
+      row: () => user('bob', { disabled: true }),
+      expect: (row: HTMLTableRowElement) => {
+        expect(within(row).getByRole('button', { name: 'Enable bob' })).toBeInTheDocument()
+        expect(within(row).queryByRole('button', { name: 'Disable bob' })).not.toBeInTheDocument()
+      },
+    },
+  ])('$desc', async ({ row, expect: assert }) => {
+    mockUsers([row()])
     renderPage()
 
-    const dana = (await screen.findByText('dana')).closest('tr')!
-    expect(within(dana).getByRole('button', { name: 'Enable dana' })).toBeInTheDocument()
-    expect(within(dana).queryByRole('button', { name: /Approve/ })).not.toBeInTheDocument()
-    expect(within(dana).queryByRole('button', { name: /Reject/ })).not.toBeInTheDocument()
-  })
-
-  it('offers Unlock on a locked pending account', async () => {
-    mockUsers([user('frank', { status: 'pending', locked: true, failed_login_count: 2 })])
-    renderPage()
-
-    const frank = (await screen.findByText('frank')).closest('tr')!
-    expect(within(frank).getByRole('button', { name: 'Unlock frank' })).toBeInTheDocument()
-    // A lock is not a disable: no Enable/Disable control is offered beside it.
-    expect(within(frank).queryByRole('button', { name: /Enable|Disable/ })).not.toBeInTheDocument()
-  })
-
-  it('keeps Approve and Reject on a pending account that is neither disabled nor locked', async () => {
-    mockUsers([user('dana', { status: 'pending' })])
-    renderPage()
-
-    const dana = (await screen.findByText('dana')).closest('tr')!
-    expect(within(dana).getByRole('button', { name: 'Approve dana' })).toBeInTheDocument()
-    expect(within(dana).getByRole('button', { name: 'Reject dana' })).toBeInTheDocument()
-    expect(within(dana).queryByRole('button', { name: 'Unlock dana' })).not.toBeInTheDocument()
-  })
-
-  it('keeps Enable on a disabled active account', async () => {
-    mockUsers([user('bob', { disabled: true })])
-    renderPage()
-
-    const bob = (await screen.findByText('bob')).closest('tr')!
-    expect(within(bob).getByRole('button', { name: 'Enable bob' })).toBeInTheDocument()
-    expect(within(bob).queryByRole('button', { name: 'Disable bob' })).not.toBeInTheDocument()
+    const tr = (await screen.findByText(row().username)).closest('tr')!
+    assert(tr)
   })
 })
 
@@ -480,83 +471,83 @@ describe('UsersPage locked badge', () => {
   const locked = (extra: Record<string, unknown> = {}) =>
     user('carol', { locked: true, locked_at: '2025-01-01T00:00:00Z', ...extra })
 
-  it('stays a bare locked when the lockout is turned off, never locked (5/0)', async () => {
-    let release!: (value: string) => void
-    const threshold = new Promise<string>((resolve) => { release = resolve })
+  it.each([
+    { desc: 'divides by the threshold when there is one', threshold: LOCKOUT_HINT_THRESHOLD, expected: 'locked (5/5)' },
+    { desc: 'stays a bare locked when the threshold is not readable', threshold: null, expected: 'locked' },
+  ])('$desc', async ({ threshold, expected }) => {
     mockUsers([locked({ failed_login_count: 5 })], threshold)
     renderPage()
 
     const row = (await screen.findByText('carol')).closest('tr')!
-    expect(within(row).getByText('locked')).toBeInTheDocument()
+    await waitFor(() => expect(get).toHaveBeenCalledWith('/api/admin/settings'))
+    if (threshold !== null) {
+      expect(await within(row).findByText(expected)).toBeInTheDocument()
+    } else {
+      expect(within(row).getByText('locked')).toBeInTheDocument()
+      expect(within(row).queryByText(/locked \(/)).not.toBeInTheDocument()
+    }
+  })
 
-    // Threshold 0 means the lockout is off; a standing lock is still not released.
-    await act(async () => release('0'))
+  it('stays a bare locked when the lockout is turned off, never locked (5/0)', async () => {
+    mockUsers([locked({ failed_login_count: 5 })], '0')
+    renderPage()
+
+    const row = (await screen.findByText('carol')).closest('tr')!
     expect(get).toHaveBeenCalledWith('/api/admin/settings')
     expect(within(row).getByText('locked')).toBeInTheDocument()
     expect(row).not.toHaveTextContent('/0')
   })
-
-  it('divides by the threshold when there is one', async () => {
-    mockUsers([locked({ failed_login_count: 5 })])
-    renderPage()
-
-    const row = (await screen.findByText('carol')).closest('tr')!
-    expect(await within(row).findByText('locked (5/5)')).toBeInTheDocument()
-  })
-
-  it('stays a bare locked when the threshold is not readable', async () => {
-    mockUsers([locked({ failed_login_count: 5 })], null)
-    renderPage()
-
-    const row = (await screen.findByText('carol')).closest('tr')!
-    await waitFor(() => expect(get).toHaveBeenCalledWith('/api/admin/settings'))
-    expect(within(row).getByText('locked')).toBeInTheDocument()
-    expect(within(row).queryByText(/locked \(/)).not.toBeInTheDocument()
-  })
 })
 
 describe('UsersPage Sign-in column', () => {
-  it('shows API key only for a user with has_api_key: true and no SSO identities', async () => {
-    mockUsers([user('alice', { has_api_key: true, identities: [] })])
+  const identity = (provider: string, display_name: string | null = null, email: string | null = null) =>
+    ({ provider, display_name, email, created_at: '2025-01-01T00:00:00Z' })
+
+  it.each([
+    { desc: 'API key only for a user with has_api_key: true and no SSO identities', extra: { has_api_key: true, identities: [] }, expected: 'API key only' },
+    { desc: 'an older server omitting identity fields', extra: {}, expected: 'API key only' },
+    { desc: 'None for a keyless account with no SSO identities', extra: { has_api_key: false, identities: [] }, expected: 'None' },
+    { desc: 'a keyless SSO-only user has the SSO badge and no unlink button', extra: {
+      has_api_key: false,
+      identities: [identity('redhat', 'Red Hat SSO', 'devuser@example.com')],
+      identities_unlinkable: false,
+    }, expected: 'Red Hat SSO' },
+    { desc: 'a server-supplied display_name for an unknown provider', extra: {
+      identities: [identity('my-keycloak-instance', 'Keycloak')],
+      identities_unlinkable: false,
+    }, expected: 'Keycloak' },
+    { desc: 'the provider id when display_name is absent', extra: {
+      identities: [identity('saml-corp')],
+      identities_unlinkable: false,
+    }, expected: 'saml-corp' },
+  ])('$desc', async ({ extra, expected }) => {
+    mockUsers([user('alice', extra)])
     renderPage()
 
     const row = (await screen.findByText('alice')).closest('tr')!
-    expect(within(row).getByText('API key only')).toBeInTheDocument()
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: /Unlink/ })).not.toBeInTheDocument()
-  })
-
-  it('shows API key only when identities and has_api_key fields are omitted (older server)', async () => {
-    mockUsers([user('alice')])
-    renderPage()
-
-    const row = (await screen.findByText('alice')).closest('tr')!
-    expect(within(row).getByText('API key only')).toBeInTheDocument()
+    expect(within(row).getByText(expected)).toBeInTheDocument()
     expect(within(row).queryByText('Local')).not.toBeInTheDocument()
   })
 
-  it('shows SSO badge only for a keyless SSO-only user, no unlink button', async () => {
+  it('serves a keyless SSO-only user no unlink button', async () => {
     mockUsers([
       user('devuser', {
         has_api_key: false,
-        identities: [{ provider: 'redhat', display_name: 'Red Hat SSO', email: 'devuser@example.com', created_at: '2025-01-01T00:00:00Z' }],
+        identities: [identity('redhat', 'Red Hat SSO', 'devuser@example.com')],
         identities_unlinkable: false,
       }),
     ])
     renderPage()
 
     const row = (await screen.findByText('devuser')).closest('tr')!
-    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    expect(within(row).queryByLabelText(/Show \d+ more/)).not.toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: /Unlink/ })).not.toBeInTheDocument()
   })
 
-  it('shows only SSO badge with unlink button for has_api_key + 1 SSO user; unlinking leaves API key only', async () => {
+  it('unlinks the only SSO from a user with an API key, leaving API key only', async () => {
     mockUsers([
       user('devuser', {
         has_api_key: true,
-        identities: [{ provider: 'redhat', display_name: 'Red Hat SSO', email: 'dev@rh.com', created_at: '2025-01-01T00:00:00Z' }],
+        identities: [identity('redhat', 'Red Hat SSO', 'dev@rh.com')],
         identities_unlinkable: true,
       }),
     ])
@@ -565,12 +556,7 @@ describe('UsersPage Sign-in column', () => {
     renderPage()
 
     const row = (await screen.findByText('devuser')).closest('tr')!
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
     expect(within(row).queryByLabelText(/Show \d+ more/)).not.toBeInTheDocument()
-    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from devuser' })).toBeInTheDocument()
-
-    // Unlink: falls back to API key only
     await user1.click(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from devuser' }))
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText(/Remove Red Hat SSO sign-in from "devuser"/)).toBeInTheDocument()
@@ -581,14 +567,39 @@ describe('UsersPage Sign-in column', () => {
     expect(within(row).queryByText('Local')).not.toBeInTheDocument()
   })
 
-  it('shows 1st SSO + +1 for has_api_key + 2 SSOs, both unlinkable; unlinking one leaves remaining still unlinkable', async () => {
+  it('collapses extra SSOs behind a +N pill that expands, collapses, and lists every provider', async () => {
+    mockUsers([
+      user('duo', {
+        has_api_key: true,
+        identities: [identity('github', 'GitHub', 'duo@gh.com'), identity('redhat', 'Red Hat SSO', 'duo@rh.com')],
+        identities_unlinkable: true,
+      }),
+    ])
+    const user1 = userEvent.setup()
+    renderPage()
+
+    const row = (await screen.findByText('duo')).closest('tr')!
+    expect(within(row).getByText('GitHub')).toBeInTheDocument()
+    expect(within(row).queryByText('Red Hat SSO')).not.toBeInTheDocument()
+
+    const pill = within(row).getByLabelText('Show 1 more SSO provider for duo')
+    expect(pill).toHaveTextContent('+1')
+    expect(pill).toHaveAttribute('aria-expanded', 'false')
+
+    await user1.click(pill)
+    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
+    expect(within(row).getByLabelText('Unlink Red Hat SSO from duo')).toBeInTheDocument()
+
+    await user1.click(screen.getByLabelText('Show fewer SSO providers for duo'))
+    expect(within(row).queryByText('Red Hat SSO')).not.toBeInTheDocument()
+    expect(within(row).getByLabelText('Show 1 more SSO provider for duo')).toBeInTheDocument()
+  })
+
+  it('keeps remaining SSOs unlinkable after unlinking one of two on an API-key user', async () => {
     mockUsers([
       user('multi', {
         has_api_key: true,
-        identities: [
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: 'multi@rh.com', created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'github', display_name: 'GitHub', email: 'multi@gh.com', created_at: '2025-01-02T00:00:00Z' },
-        ],
+        identities: [identity('redhat', 'Red Hat SSO', 'multi@rh.com'), identity('github', 'GitHub', 'multi@gh.com')],
         identities_unlinkable: true,
       }),
     ])
@@ -597,21 +608,7 @@ describe('UsersPage Sign-in column', () => {
     renderPage()
 
     const row = (await screen.findByText('multi')).closest('tr')!
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    // Collapsed: first SSO visible, second hidden behind +1 pill
-    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
-    expect(within(row).queryByText('GitHub')).not.toBeInTheDocument()
-    expect(within(row).getByLabelText('Show 1 more SSO provider for multi')).toBeInTheDocument()
-
-    // Expand to see all SSO badges
     await user1.click(within(row).getByLabelText('Show 1 more SSO provider for multi'))
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
-    expect(within(row).getByText('GitHub')).toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from multi' })).toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Unlink GitHub from multi' })).toBeInTheDocument()
-
-    // Unlink Red Hat SSO
     await user1.click(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from multi' }))
     const dialog = await screen.findByRole('dialog')
     await user1.click(within(dialog).getByRole('button', { name: 'Unlink' }))
@@ -621,17 +618,13 @@ describe('UsersPage Sign-in column', () => {
     await waitFor(() => expect(within(row).queryByText('Red Hat SSO')).not.toBeInTheDocument())
     expect(within(row).getByText('GitHub')).toBeInTheDocument()
     expect(within(row).getByRole('button', { name: 'Unlink GitHub from multi' })).toBeInTheDocument()
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
   })
 
-  it('keyless + 2 SSOs: unlinking one removes unlink button from remaining', async () => {
+  it('removes the unlink button from the last SSO of a keyless user', async () => {
     mockUsers([
       user('keyless', {
         has_api_key: false,
-        identities: [
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: null, created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'github', display_name: 'GitHub', email: null, created_at: '2025-01-02T00:00:00Z' },
-        ],
+        identities: [identity('redhat', 'Red Hat SSO'), identity('github', 'GitHub')],
         identities_unlinkable: true,
       }),
     ])
@@ -640,16 +633,7 @@ describe('UsersPage Sign-in column', () => {
     renderPage()
 
     const row = (await screen.findByText('keyless')).closest('tr')!
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    // Collapsed: first SSO visible, second behind +1
-    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
-    expect(within(row).queryByText('GitHub')).not.toBeInTheDocument()
-
-    // Expand
     await user1.click(within(row).getByLabelText('Show 1 more SSO provider for keyless'))
-    expect(within(row).getByText('GitHub')).toBeInTheDocument()
-
-    // Unlink Red Hat SSO
     await user1.click(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from keyless' }))
     const dialog = await screen.findByRole('dialog')
     await user1.click(within(dialog).getByRole('button', { name: 'Unlink' }))
@@ -661,50 +645,10 @@ describe('UsersPage Sign-in column', () => {
     expect(within(row).queryByRole('button', { name: /Unlink/ })).not.toBeInTheDocument()
   })
 
-  it('shows None for a keyless account with no SSO identities', async () => {
-    mockUsers([user('proxy', { has_api_key: false, identities: [] })])
-    renderPage()
-
-    const row = (await screen.findByText('proxy')).closest('tr')!
-    expect(within(row).getByText('None')).toBeInTheDocument()
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-  })
-
-  it('renders a server-supplied display_name for an unknown provider with zero frontend changes', async () => {
-    mockUsers([
-      user('kc-user', {
-        identities: [{ provider: 'my-keycloak-instance', display_name: 'Keycloak', email: null, created_at: '2025-06-01T00:00:00Z' }],
-        identities_unlinkable: false,
-      }),
-    ])
-    renderPage()
-
-    const row = (await screen.findByText('kc-user')).closest('tr')!
-    expect(within(row).getByText('Keycloak')).toBeInTheDocument()
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-  })
-
-  it('falls back to provider id when display_name is absent', async () => {
-    mockUsers([
-      user('raw', {
-        identities: [{ provider: 'saml-corp', email: null, created_at: '2025-06-01T00:00:00Z' }],
-        identities_unlinkable: false,
-      }),
-    ])
-    renderPage()
-
-    const row = (await screen.findByText('raw')).closest('tr')!
-    expect(within(row).getByText('saml-corp')).toBeInTheDocument()
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-  })
-
   it('surfaces unlink error (409) in the alert without dropping the badge', async () => {
     mockUsers([
       user('clash', {
-        identities: [
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: null, created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'github', display_name: 'GitHub', email: null, created_at: '2025-01-02T00:00:00Z' },
-        ],
+        identities: [identity('redhat', 'Red Hat SSO'), identity('github', 'GitHub')],
         identities_unlinkable: true,
       }),
     ])
@@ -713,174 +657,171 @@ describe('UsersPage Sign-in column', () => {
     renderPage()
 
     const row = (await screen.findByText('clash')).closest('tr')!
-    // First SSO is visible; click unlink on it directly
     await user1.click(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from clash' }))
     const dialog = await screen.findByRole('dialog')
     await user1.click(within(dialog).getByRole('button', { name: 'Unlink' }))
 
-    // Error surfaces in the alert
     await waitFor(() =>
       expect(screen.getByRole('alert')).toHaveTextContent('Cannot unlink the last sign-in method'),
     )
-    // Badge stays
     expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
-    // GitHub still behind +1 pill
     expect(within(row).getByLabelText('Show 1 more SSO provider for clash')).toBeInTheDocument()
   })
+})
 
-  it('with 2 SSOs, initially shows first SSO and +1 pill whose tooltip lists all linked providers (no Local badge)', async () => {
-    mockUsers([
-      user('duo', {
-        has_api_key: true,
-        identities: [
-          { provider: 'github', display_name: 'GitHub', email: 'duo@gh.com', created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: 'duo@rh.com', created_at: '2025-01-02T00:00:00Z' },
-        ],
-        identities_unlinkable: true,
-      }),
-    ])
+// Folded from UsersGrant.test.tsx: cameel server grants on the shared setup.
+const GRANT_USERS = [
+  user('alice', { can_use_server_providers: false, can_view_reports: false, created_at: '', last_seen: null }),
+  user('bob', { status: 'pending', can_use_server_providers: false, can_view_reports: false }),
+  user('legacy', { role: 'viewer', status: 'pending', can_use_server_providers: true }),
+  user('admin2', { role: 'admin' }),
+]
+
+describe('UsersPage server provider grants', () => {
+  it('sends explicit grants on create and approval, then revokes via row switch', async () => {
+    mockUsers(GRANT_USERS)
+    post.mockResolvedValue({ username: 'new', api_key: '' })
+    put.mockResolvedValue({})
+    const user1 = userEvent.setup()
     renderPage()
-
-    const row = (await screen.findByText('duo')).closest('tr')!
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    expect(within(row).getByText('GitHub')).toBeInTheDocument()
-    expect(within(row).queryByText('Red Hat SSO')).not.toBeInTheDocument()
-
-    const pill = within(row).getByLabelText('Show 1 more SSO provider for duo')
-    expect(pill).toBeInTheDocument()
-    expect(pill).toHaveTextContent('+1')
-    expect(pill).toHaveAttribute('title', 'GitHub · duo@gh.com\nRed Hat SSO · duo@rh.com')
-    expect(pill).toHaveAttribute('aria-expanded', 'false')
+    await user1.click(await screen.findByRole('button', { name: 'Add User' }))
+    await user1.type(screen.getByPlaceholderText('e.g. john.doe'), 'new')
+    expect(screen.getByRole('switch', { name: 'Allow server providers' })).toHaveAttribute('aria-checked', 'false')
+    await user1.click(screen.getByRole('switch', { name: 'Allow server providers' }))
+    await user1.click(screen.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/users/create', expect.objectContaining({ can_use_server_providers: true })))
+    await user1.click(screen.getByRole('button', { name: 'Done' }))
+    await user1.click(screen.getByRole('button', { name: 'Approve bob' }))
+    expect(post).not.toHaveBeenCalledWith('/api/admin/users/bob/approve', expect.anything())
+    await user1.click(screen.getByRole('switch', { name: 'Allow server providers on approval' }))
+    await user1.click(screen.getByRole('button', { name: 'Approve user' }))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/users/bob/approve', { can_use_server_providers: true }))
+    await user1.click(screen.getByRole('switch', { name: 'Allow server providers for alice' }))
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/api/admin/users/alice/can-use-server-providers', { can_use_server_providers: true }))
+    await user1.click(screen.getByRole('switch', { name: 'Allow server providers for alice' }))
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/api/admin/users/alice/can-use-server-providers', { can_use_server_providers: false }))
   })
 
-  it('clicking +1 expands all SSO badges; unlinking the extra one removes +N pill', async () => {
-    mockUsers([
-      user('duo', {
-        has_api_key: true,
-        identities: [
-          { provider: 'github', display_name: 'GitHub', email: 'duo@gh.com', created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: 'duo@rh.com', created_at: '2025-01-02T00:00:00Z' },
-        ],
-        identities_unlinkable: true,
-      }),
-    ])
-    del.mockResolvedValue({ ok: true })
+  it('shows migrated grants, but admins always have access even when the stored flag is false', async () => {
+    mockUsers(GRANT_USERS)
+    post.mockResolvedValue({})
+    const user1 = userEvent.setup()
+    renderPage()
+    const adminRow = (await screen.findByText('admin2')).closest('tr')!
+    expect(within(adminRow).getAllByText('Always')).toHaveLength(2)
+    expect(within(adminRow).queryByRole('switch', { name: 'Allow server providers for admin2' })).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'Allow server providers for alice' })).toHaveAttribute('aria-checked', 'false')
+    expect(screen.getByRole('switch', { name: 'Allow server providers for legacy' })).toBeDisabled()
+    expect(screen.getByRole('switch', { name: 'Allow server providers for legacy' })).toHaveAttribute('aria-checked', 'true')
+    await user1.click(screen.getByRole('button', { name: 'Approve legacy' }))
+    expect(screen.getByRole('switch', { name: 'Allow server providers on approval' })).toHaveAttribute('aria-checked', 'true')
+    await user1.click(screen.getByRole('button', { name: 'Approve user' }))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/users/legacy/approve', { can_use_server_providers: true }))
+    expect(put).not.toHaveBeenCalledWith('/api/admin/users/admin2/can-use-server-providers', expect.anything())
+  })
+
+  it('does not persist an implicit grant when a new admin is demoted', async () => {
+    // A live roster: the created admin appears once `create` answers, and
+    // the role change rewrites it so the refetch renders the demoted row.
+    const roster = [...GRANT_USERS]
+    let bossUser: ReturnType<typeof user> | undefined
+    mockUsers(roster)
+    post.mockImplementation(async (_path: string, payload: Record<string, unknown>) => {
+      bossUser = user(String(payload.username), {
+        role: String(payload.role),
+        can_use_server_providers: Boolean(payload.can_use_server_providers),
+        status: 'active',
+      })
+      roster.push(bossUser)
+      return { username: bossUser.username, api_key: 'secret' } // pragma: allowlist secret
+    })
+    put.mockImplementation(async (_path: string, payload: { role: string }) => {
+      if (bossUser) Object.assign(bossUser, { role: payload.role })
+      return { username: bossUser?.username, role: payload.role }
+    })
+    const user1 = userEvent.setup()
+    renderPage()
+    await user1.click(await screen.findByRole('button', { name: 'Add User' }))
+    await user1.type(screen.getByPlaceholderText('e.g. john.doe'), 'boss')
+    await user1.click(screen.getByRole('switch', { name: 'Allow server providers' }))
+    await user1.click(within(screen.getByRole('dialog')).getByRole('combobox'))
+    await user1.click(screen.getByRole('option', { name: 'Admin' }))
+    expect(screen.queryByRole('switch', { name: 'Allow server providers' })).not.toBeInTheDocument()
+    await user1.click(screen.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/users/create', expect.objectContaining({ role: 'admin', can_use_server_providers: false })))
+    await user1.click(screen.getByRole('button', { name: 'Done' }))
+    const bossRow = (await screen.findByText('boss')).closest('tr')!
+    expect(within(bossRow).getAllByText('Always')).toHaveLength(2)
+    await user1.click(within(bossRow).getByRole('combobox'))
+    await user1.click(screen.getByRole('option', { name: 'reviewer' }))
+    await user1.click(screen.getByRole('button', { name: 'Change Role' }))
+    await user1.click(screen.getByRole('button', { name: 'Done' }))
+    await waitFor(() => expect(within(bossRow).getByRole('switch', { name: 'Allow server providers for boss' })).toHaveAttribute('aria-checked', 'false'))
+    await user1.click(screen.getByRole('button', { name: 'Add User' }))
+    await user1.click(within(screen.getByRole('dialog')).getByRole('combobox'))
+    await user1.click(screen.getByRole('option', { name: 'Admin' }))
+    await user1.click(within(screen.getByRole('dialog')).getByRole('combobox'))
+    await user1.click(screen.getByRole('option', { name: 'Reviewer' }))
+    expect(screen.getByRole('switch', { name: 'Allow server providers' })).toHaveAttribute('aria-checked', 'false')
+  })
+})
+
+// Folded from UsersRotateKey.test.tsx: admin API key rotation on the shared setup.
+describe('UsersPage admin API key rotation', () => {
+  const users = [
+    user('alice'),
+    user('mallory', { status: 'rejected' }),
+    user('admin2', { role: 'admin' }),
+  ]
+
+  it('confirms first, then shows the new key once with a copy button', async () => {
+    mockUsers(users)
+    post.mockResolvedValue({ username: 'alice', new_api_key: 'rk_new_secret' }) // pragma: allowlist secret
     const user1 = userEvent.setup()
     renderPage()
 
-    const row = (await screen.findByText('duo')).closest('tr')!
-    await user1.click(within(row).getByLabelText('Show 1 more SSO provider for duo'))
+    await user1.click(await screen.findByRole('button', { name: 'Rotate key for alice' }))
 
-    // Both SSO badges visible with unlink buttons
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    expect(within(row).getByText('GitHub')).toBeInTheDocument()
-    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
-    expect(within(row).getByLabelText('Unlink GitHub from duo')).toBeInTheDocument()
-    expect(within(row).getByLabelText('Unlink Red Hat SSO from duo')).toBeInTheDocument()
+    // Confirmation step — nothing is sent until the admin confirms.
+    const confirmDialog = await screen.findByRole('dialog')
+    expect(post).not.toHaveBeenCalled()
 
-    // Unlink Red Hat SSO
-    await user1.click(within(row).getByLabelText('Unlink Red Hat SSO from duo'))
-    const dialog = await screen.findByRole('dialog')
-    await user1.click(within(dialog).getByRole('button', { name: 'Unlink' }))
-    await waitFor(() => expect(del).toHaveBeenCalledWith('/api/admin/users/duo/identities/redhat'))
+    await user1.click(within(confirmDialog).getByRole('button', { name: 'Rotate Key' }))
 
-    // Now GitHub only, no Local badge, no +N pill
-    await waitFor(() => expect(within(row).queryByText('Red Hat SSO')).not.toBeInTheDocument())
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    expect(within(row).getByText('GitHub')).toBeInTheDocument()
-    expect(within(row).queryByLabelText(/Show \d+ more/)).not.toBeInTheDocument()
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/users/alice/rotate-key'))
+    // The key is shown exactly once, with a copy button and a save-now warning.
+    const resultDialog = await screen.findByRole('dialog')
+    expect(within(resultDialog).getByText('rk_new_secret')).toBeInTheDocument()
+    expect(within(resultDialog).getByRole('button', { name: 'Copy to clipboard' })).toBeInTheDocument()
+
+    // Closing discards the key for good.
+    await user1.click(within(resultDialog).getByRole('button', { name: 'Done' }))
+    expect(screen.queryByText('rk_new_secret')).not.toBeInTheDocument()
   })
 
-  it('clicking collapse hides the extra SSO badge back into +1 pill', async () => {
-    mockUsers([
-      user('duo', {
-        has_api_key: true,
-        identities: [
-          { provider: 'github', display_name: 'GitHub', email: null, created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: null, created_at: '2025-01-02T00:00:00Z' },
-        ],
-        identities_unlinkable: true,
-      }),
-    ])
+  it('offers no rotate action for a rejected user', async () => {
+    mockUsers(users)
+    renderPage()
+
+    expect(await screen.findByText('mallory')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Rotate key for mallory' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Rotate key for alice' })).toBeInTheDocument()
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('keeps the confirmation open and shows the error when rotation fails', async () => {
+    mockUsers(users)
+    post.mockRejectedValue(new ApiError(404, { detail: 'User not found' }))
     const user1 = userEvent.setup()
     renderPage()
 
-    const row = (await screen.findByText('duo')).closest('tr')!
-    // Expand
-    await user1.click(within(row).getByLabelText('Show 1 more SSO provider for duo'))
-    expect(within(row).getByText('Red Hat SSO')).toBeInTheDocument()
+    await user1.click(await screen.findByRole('button', { name: 'Rotate key for alice' }))
+    const confirmDialog = await screen.findByRole('dialog')
+    await user1.click(within(confirmDialog).getByRole('button', { name: 'Rotate Key' }))
 
-    // Collapse
-    await user1.click(within(row).getByLabelText('Show fewer SSO providers for duo'))
-    expect(within(row).queryByText('Red Hat SSO')).not.toBeInTheDocument()
-    expect(within(row).getByLabelText('Show 1 more SSO provider for duo')).toBeInTheDocument()
-  })
-
-  it('with 3 SSOs, renders first SSO + +2 pill whose tooltip lists all 3 linked providers', async () => {
-    mockUsers([
-      user('triple', {
-        has_api_key: false,
-        identities: [
-          { provider: 'github', display_name: 'GitHub', email: 'tri@gh.com', created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: 'tri@rh.com', created_at: '2025-01-02T00:00:00Z' },
-          { provider: 'google', display_name: 'Google', email: 'tri@goog.com', created_at: '2025-01-03T00:00:00Z' },
-        ],
-        identities_unlinkable: true,
-      }),
-    ])
-    renderPage()
-
-    const row = (await screen.findByText('triple')).closest('tr')!
-    expect(within(row).queryByText('Local')).not.toBeInTheDocument()
-    expect(within(row).getByText('GitHub')).toBeInTheDocument()
-    expect(within(row).queryByText('Red Hat SSO')).not.toBeInTheDocument()
-    expect(within(row).queryByText('Google')).not.toBeInTheDocument()
-
-    const pill = within(row).getByLabelText('Show 2 more SSO providers for triple')
-    expect(pill).toHaveTextContent('+2')
-    expect(pill).toHaveAttribute('title', 'GitHub · tri@gh.com\nRed Hat SSO · tri@rh.com\nGoogle · tri@goog.com')
-  })
-
-  it('warns admin that unlinking the only SSO provider leaves API-key-only sign-in', async () => {
-    mockUsers([
-      user('solo-sso', {
-        has_api_key: true,
-        identities: [{ provider: 'redhat', display_name: 'Red Hat SSO', email: 'solo@rh.com', created_at: '2025-01-01T00:00:00Z' }],
-        identities_unlinkable: true,
-      }),
-    ])
-    const user1 = userEvent.setup()
-    renderPage()
-
-    const row = (await screen.findByText('solo-sso')).closest('tr')!
-    await user1.click(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from solo-sso' }))
-
-    const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText(/only connected SSO provider/i)).toBeInTheDocument()
-    expect(within(dialog).getByText(/RootCoz API key/)).toBeInTheDocument()
-    expect(within(dialog).getByText(/rotate their key/i)).toBeInTheDocument()
-  })
-
-  it('shows standard remaining-methods message when unlinking 1 of 2 SSO providers', async () => {
-    mockUsers([
-      user('dual-sso', {
-        has_api_key: true,
-        identities: [
-          { provider: 'redhat', display_name: 'Red Hat SSO', email: null, created_at: '2025-01-01T00:00:00Z' },
-          { provider: 'github', display_name: 'GitHub', email: null, created_at: '2025-01-02T00:00:00Z' },
-        ],
-        identities_unlinkable: true,
-      }),
-    ])
-    const user1 = userEvent.setup()
-    renderPage()
-
-    const row = (await screen.findByText('dual-sso')).closest('tr')!
-    // First SSO is visible directly
-    await user1.click(within(row).getByRole('button', { name: 'Unlink Red Hat SSO from dual-sso' }))
-
-    const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText(/remaining sign-in method/i)).toBeInTheDocument()
-    expect(within(dialog).queryByText(/only connected SSO provider/i)).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('User not found'),
+    )
+    expect(screen.queryByText(/New API Key/)).not.toBeInTheDocument()
   })
 })

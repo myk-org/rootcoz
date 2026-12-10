@@ -235,6 +235,7 @@ export interface TrackerSearch {
 export interface AnalysisResult {
   job_id: string
   job_name: string
+  display_name?: string
   build_number: number | string
   build_id?: string
   build_url?: string | null
@@ -243,6 +244,7 @@ export interface AnalysisResult {
   summary: string
   ai_provider: string
   ai_model: string
+  ai_thinking_level?: string
   failures: FailureAnalysis[]
   child_job_analyses: ChildJobAnalysis[]
   token_usage?: TokenUsageSummary
@@ -256,6 +258,7 @@ export interface AnalysisResult {
   request_params?: {
     ai_provider: string
     ai_model: string
+    ai_thinking_level?: string
     peer_ai_configs?: AiConfig[]
     peer_analysis_max_rounds?: number
     tests_repo_url?: string
@@ -295,6 +298,7 @@ export interface DashboardJob {
   reviewed_count: number
   comment_count: number
   job_name?: string
+  display_name?: string
   build_number?: number
   build_id?: string
   failure_count?: number
@@ -494,6 +498,7 @@ export interface GroupedFailure {
 export interface AiConfig {
   ai_provider: string
   ai_model: string
+  thinking_level?: string
 }
 
 /** Model entry returned by GET /api/ai-models */
@@ -509,6 +514,8 @@ export interface AiModel {
   /** Admin-declared free pair — usable via server credentials with the
    *  free-providers grant even without the full server grant. */
   free?: boolean
+  /** Whether the model supports configurable thinking/reasoning effort. */
+  reasoning?: boolean
   /** False when the sidecar refuses to open a session for this id (a listed
    *  but undeclared model carries no token limits). Absent for unflagged
    *  providers, where nothing is claimed either way. */
@@ -926,13 +933,15 @@ export interface DefaultServerSettings {
   // AI configuration
   ai_provider: string
   ai_model: string
+  ai_thinking_level?: string
+  free_models_max_thinking_level?: string
   ai_call_timeout: number
   // Source repositories
   tests_repo_url: string
   tests_repo_ref: string
   additional_repos: { name: string; url: string; ref?: string }[]
   // Peer analysis
-  peer_ai_configs: { ai_provider: string; ai_model: string }[]
+  peer_ai_configs: { ai_provider: string; ai_model: string; thinking_level?: string }[]
   peer_analysis_max_rounds: number
   // Jira
   enable_jira: boolean | null
@@ -978,4 +987,58 @@ export interface ServerStatusDisk extends ServerStatusProbeBlock {
   /** Age of the oldest counted file; null when there are none or it is unknown. */
   transcripts_oldest_age_seconds?: number | null
   logs_bytes?: number | null
+}
+
+// -- Chat & Support Chat (#752) -----------------------------------
+
+export interface ChatMessage {
+  id: number
+  job_id: string
+  /** `system` rows are written by the server (an issue preview), never by a model. */
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  username: string
+  ai_provider: string
+  ai_model: string
+  status: string
+  created_at: string
+}
+
+export interface SupportChatConfig {
+  enabled: boolean
+  allow_writes: boolean
+  provider: string
+  model: string
+  thinking_level?: string
+  configured: boolean
+}
+
+export type SupportChatProposalStatus = 'pending' | 'applied' | 'cancelled' | 'expired'
+
+export interface SupportChatProposal {
+  id: string
+  assistant_message_id: number | null
+  setting_key: string
+  setting_label?: string
+  action: 'set' | 'reset'
+  current_value: string | null
+  current_source: string
+  proposed_value: string | null
+  restart_required: boolean
+  value_trap: string
+  reason: string
+  status: SupportChatProposalStatus
+  created_at: string
+  expires_at: string
+  resolved_at: string | null
+}
+
+export interface SupportChatHistoryPayload {
+  messages: ChatMessage[]
+  total?: number
+  proposals: SupportChatProposal[]
+  active_session_version: string
+  active_session?: { ai_provider: string; ai_model: string; credential_source: string; thinking_level?: string } | null
+  processing: boolean
+  config: SupportChatConfig
 }

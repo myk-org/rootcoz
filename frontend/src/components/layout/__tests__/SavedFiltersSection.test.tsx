@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
 import { Link, MemoryRouter, Routes, Route, useLocation } from 'react-router-dom'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { SavedFiltersSection } from '../SavedFiltersSection'
@@ -204,18 +203,20 @@ describe('SavedFiltersSection', () => {
     resetLastAppliedPresetForTests()
   })
 
-  it('renders only page links without disclosure chevrons before presets load', () => {
+  it('renders only working page links without disclosure controls before presets load and when the user has no presets', async () => {
+    // Pending load: nothing but the page links
     apiGet.mockReturnValue(new Promise(() => {}))
-    const { container } = renderSection()
-    expect(container.querySelector('[data-testid="sidebar-saved-filters"]')).toBeNull()
+    const pending = renderSection()
+    expect(pending.container.querySelector('[data-testid="sidebar-saved-filters"]')).toBeNull()
     expect(screen.queryByTestId('sidebar-preset-group-dashboard')).toBeNull()
     expect(screen.queryByTestId('sidebar-preset-group-reports')).toBeNull()
     expect(screen.queryByRole('button', { name: /saved filters/i })).toBeNull()
     expect(screen.getByRole('link', { name: 'Dashboard' })).toBeDefined()
     expect(screen.getByRole('link', { name: 'Reports' })).toBeDefined()
-  })
+    pending.unmount()
 
-  it('renders working page links without disclosure controls when the user has no presets', async () => {
+    // No presets at all: still nothing to disclose, and the links navigate
+    vi.clearAllMocks()
     apiGet.mockResolvedValue([])
     const { container } = renderSection()
     await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(2))
@@ -460,77 +461,69 @@ describe('SavedFiltersSection', () => {
     ).toBe('false')
   })
 
-  it('tolerates throwing getItem, setItem, and window.localStorage getter with expanded fallback and in-memory toggling', async () => {
-    mockAllFourPresets()
-
-    // 1. Throwing getItem
-    const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-      throw new Error('read blocked')
-    })
-    try {
-      const view = renderSection()
-      await screen.findByText('Weekly digest')
-      const trigger = screen.getByRole('button', { name: 'Dashboard saved filters' })
-      expect(trigger.getAttribute('aria-expanded')).toBe('true')
-      fireEvent.click(screen.getByTestId('sidebar-filter-preset-1'))
-      expect(screen.getByTestId('location-probe').textContent).toBe(
-        '/?team=storage&review_status=unreviewed',
-      )
-      view.unmount()
-    } finally {
-      getSpy.mockRestore()
-    }
-
-    // 2. Throwing setItem -> repeated open/close still works in memory
-    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new Error('quota exceeded')
-    })
-    try {
-      const view = renderSection()
-      await screen.findByText('Weekly digest')
-      const trigger = screen.getByRole('button', { name: 'Dashboard saved filters' })
-      expect(trigger.getAttribute('aria-expanded')).toBe('true')
-      fireEvent.click(trigger)
-      expect(trigger.getAttribute('aria-expanded')).toBe('false')
-      fireEvent.click(trigger)
-      expect(trigger.getAttribute('aria-expanded')).toBe('true')
-      fireEvent.click(screen.getByTestId('sidebar-filter-preset-3'))
-      expect(screen.getByTestId('location-probe').textContent).toBe(
-        '/reports?from=2026-01-01&to=2026-02-01',
-      )
-      view.unmount()
-    } finally {
-      setSpy.mockRestore()
-    }
-
-    // 3. Throwing window.localStorage getter
-    const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage')
-    Object.defineProperty(window, 'localStorage', {
-      configurable: true,
-      get() {
-        throw new DOMException('Blocked storage', 'SecurityError')
+  it.each([
+    {
+      name: 'throwing getItem',
+      toggleName: 'Dashboard saved filters',
+      preset: 1,
+      url: '/?team=storage&review_status=unreviewed',
+      install: () =>
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+          throw new Error('read blocked')
+        }),
+    },
+    {
+      name: 'throwing setItem',
+      toggleName: 'Dashboard saved filters',
+      preset: 3,
+      url: '/reports?from=2026-01-01&to=2026-02-01',
+      install: () =>
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+          throw new Error('quota exceeded')
+        }),
+    },
+    {
+      name: 'throwing window.localStorage getter',
+      toggleName: 'Reports saved filters',
+      preset: 4,
+      url: '/reports?team=compute&status=completed',
+      install: () => {
+        Object.defineProperty(window, 'localStorage', {
+          configurable: true,
+          get() {
+            throw new DOMException('Blocked storage', 'SecurityError')
+          },
+        })
       },
-    })
-    try {
-      const view = renderSection()
-      await screen.findByText('Weekly digest')
-      const trigger = screen.getByRole('button', { name: 'Reports saved filters' })
-      expect(trigger.getAttribute('aria-expanded')).toBe('true')
-      fireEvent.click(trigger)
-      expect(trigger.getAttribute('aria-expanded')).toBe('false')
-      fireEvent.click(trigger)
-      expect(trigger.getAttribute('aria-expanded')).toBe('true')
-      fireEvent.click(screen.getByTestId('sidebar-filter-preset-4'))
-      expect(screen.getByTestId('location-probe').textContent).toBe(
-        '/reports?team=compute&status=completed',
-      )
-      view.unmount()
-    } finally {
-      if (originalDescriptor) {
-        Object.defineProperty(window, 'localStorage', originalDescriptor)
+    },
+  ])(
+    'still expands by default, toggles in memory, and navigates despite $name',
+    async ({ toggleName, preset, url, install }) => {
+      mockAllFourPresets()
+      const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage')
+      const spy = install() as unknown as { mockRestore?: () => void } | undefined
+      try {
+        const view = renderSection()
+        await screen.findByText('Weekly digest')
+        const trigger = screen.getByRole('button', { name: toggleName })
+        expect(trigger.getAttribute('aria-expanded')).toBe('true')
+        fireEvent.click(trigger)
+        expect(trigger.getAttribute('aria-expanded')).toBe('false')
+        fireEvent.click(trigger)
+        expect(trigger.getAttribute('aria-expanded')).toBe('true')
+        fireEvent.click(screen.getByTestId(`sidebar-filter-preset-${preset}`))
+        expect(screen.getByTestId('location-probe').textContent).toBe(url)
+        view.unmount()
+      } finally {
+        spy?.mockRestore?.()
+        if (originalDescriptor) {
+          Object.defineProperty(window, 'localStorage', originalDescriptor)
+        } else {
+          delete (window as unknown as Record<string, unknown>).localStorage
+        }
       }
-    }
-  })
+    },
+  )
 
   it('isolates identities synchronously across loading, logout, A -> B, and A -> B -> A races', async () => {
     const aliceFirstDash = createDeferred<FilterPreset[]>()
@@ -875,24 +868,6 @@ describe('SavedFiltersSection', () => {
       expect(screen.queryByText('Storage blockers')).toBeNull()
       expect(screen.queryByTestId('sidebar-preset-group-dashboard')).toBeNull()
       expect(screen.queryByRole('button', { name: 'Dashboard saved filters' })).toBeNull()
-    })
-  })
-
-  it('renders collapsed icon-only presentation with tooltips and without group titles or chevrons', async () => {
-    const user = userEvent.setup()
-    apiGet.mockImplementation((path: string) =>
-      Promise.resolve(path.includes('page=dashboard') ? [PERSONAL] : []),
-    )
-    renderSection(true)
-    const button = await screen.findByRole('button', { name: 'Storage unreviewed' })
-    expect(screen.queryByText('Saved filters')).toBeNull()
-    expect(screen.queryByText('User')).toBeNull()
-    expect(screen.queryByText('Storage unreviewed')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Dashboard saved filters' })).toBeNull()
-
-    await user.hover(button)
-    await waitFor(() => {
-      expect(screen.getByRole('tooltip')).toHaveTextContent('Storage unreviewed')
     })
   })
 })

@@ -40,17 +40,10 @@ def extract_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return base
 
 
-def _make_tar_gz(files: dict[str, str]) -> bytes:
-    """Create a gzip-compressed tar archive in memory.
-
-    Args:
-        files: Mapping of archive member names to their text content.
-
-    Returns:
-        Raw bytes of the tar.gz archive.
-    """
+def _make_tar_gz(files: dict[str, str], *, mode: str = "w:gz") -> bytes:
+    """Create a tar archive in memory (gzip-compressed by default)."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    with tarfile.open(fileobj=buf, mode=mode) as tar:
         for name, content in files.items():
             data = content.encode()
             info = tarfile.TarInfo(name=name)
@@ -59,68 +52,62 @@ def _make_tar_gz(files: dict[str, str]) -> bytes:
     return buf.getvalue()
 
 
-def _make_tar_uncompressed(files: dict[str, str]) -> bytes:
-    """Create an uncompressed tar archive in memory.
+class TestValidateAndExtractArchive:
+    """Tests for validate_and_extract_archive (tar and zip archives)."""
 
-    Args:
-        files: Mapping of archive member names to their text content.
-
-    Returns:
-        Raw bytes of the tar archive.
-    """
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        for name, content in files.items():
-            data = content.encode()
-            info = tarfile.TarInfo(name=name)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
-
-
-class TestValidateAndExtractTar:
-    """Tests for validate_and_extract_archive (tar archives)."""
-
-    def test_valid_tar_gz(self, extract_base: Path) -> None:
-        """Valid tar.gz archive is extracted and files are accessible."""
-        tar_data = _make_tar_gz(
-            {
-                "logs/app.log": "some log content\n",
-                "config.yaml": "key: value\n",
-            }
+    @pytest.mark.parametrize(
+        ("archive_bytes", "expected_files"),
+        [
+            pytest.param(
+                _make_tar_gz(
+                    {
+                        "logs/app.log": "some log content\n",
+                        "config.yaml": "key: value\n",
+                    }
+                ),
+                {"logs/app.log": "some log content\n", "config.yaml": "key: value\n"},
+                id="tar_gz",
+            ),
+            pytest.param(
+                _make_tar_gz({"data/report.txt": "hello world\n"}, mode="w"),
+                {"data/report.txt": "hello world\n"},
+                id="tar_uncompressed",
+            ),
+            pytest.param(
+                None,
+                {"logs/app.log": "some log content\n", "config.yaml": "key: value\n"},
+                id="zip",
+            ),
+        ],
+    )
+    def test_valid_archive_extraction(
+        self,
+        extract_base: Path,
+        archive_bytes: bytes | None,
+        expected_files: dict[str, str],
+    ) -> None:
+        data = (
+            _make_zip_bytes(expected_files) if archive_bytes is None else archive_bytes
         )
+        result = validate_and_extract_archive(data)
+        assert result is not None
+        assert result.exists() and result.is_dir()
+        for rel_path, content in expected_files.items():
+            assert (result / rel_path).read_text() == content
 
-        result = validate_and_extract_archive(tar_data)
-
-        assert result.exists()
-        assert result.is_dir()
-        assert (result / "logs" / "app.log").read_text() == "some log content\n"
-        assert (result / "config.yaml").read_text() == "key: value\n"
-
-    def test_valid_tar_uncompressed(self, extract_base: Path) -> None:
-        """Valid uncompressed tar archive is extracted and files are accessible."""
-        tar_data = _make_tar_uncompressed(
-            {
-                "data/report.txt": "hello world\n",
-            }
-        )
-
-        result = validate_and_extract_archive(tar_data)
-
-        assert result.exists()
-        assert (result / "data" / "report.txt").read_text() == "hello world\n"
-
-    def test_size_exceeds_max(self, extract_base: Path) -> None:
-        """Tar data exceeding max_size_mb returns None."""
-        tar_data = _make_tar_gz({"file.txt": "x"})
-
-        assert validate_and_extract_archive(tar_data, max_size_mb=0) is None
-
-    def test_invalid_tar_data(self, extract_base: Path) -> None:
-        """Random bytes that are not a valid tar return None."""
-        assert (
-            validate_and_extract_archive(b"this is definitely not a tar file") is None
-        )
+    @pytest.mark.parametrize(
+        ("data", "kwargs"),
+        [
+            pytest.param(
+                _make_tar_gz({"file.txt": "x"}), {"max_size_mb": 0}, id="exceeds_max"
+            ),
+            pytest.param(b"this is definitely not an archive", {}, id="invalid_bytes"),
+        ],
+    )
+    def test_invalid_or_oversize_archive_returns_none(
+        self, extract_base: Path, data: bytes, kwargs: dict
+    ) -> None:
+        assert validate_and_extract_archive(data, **kwargs) is None
 
     def test_zip_slip_prevention(self, extract_base: Path, tmp_path: Path) -> None:
         """Tar entries with path traversal are skipped, not extracted."""
@@ -129,44 +116,16 @@ class TestValidateAndExtractTar:
             info = tarfile.TarInfo(name="../../../etc/passwd")
             info.size = 5
             tar.addfile(info, io.BytesIO(b"hello"))
-            # Add a safe file too
             safe_info = tarfile.TarInfo(name="safe.txt")
             safe_info.size = 4
             tar.addfile(safe_info, io.BytesIO(b"safe"))
 
         extract_path = validate_and_extract_archive(buf.getvalue(), max_size_mb=10)
         try:
-            # Safe file should exist
             assert (extract_path / "safe.txt").exists()
-            # Unsafe file should NOT exist anywhere
             assert not (extract_path / "etc" / "passwd").exists()
         finally:
             shutil.rmtree(extract_path, ignore_errors=True)
-
-
-class TestExtractZip:
-    """Tests for validate_and_extract_archive (zip archives)."""
-
-    def test_valid_zip(self, extract_base: Path) -> None:
-        """Valid zip archive is extracted and files are accessible."""
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("logs/app.log", "some log content\n")
-            zf.writestr("config.yaml", "key: value\n")
-        zip_data = buf.getvalue()
-
-        result = validate_and_extract_archive(zip_data)
-
-        assert result.exists()
-        assert result.is_dir()
-        assert (result / "logs" / "app.log").read_text() == "some log content\n"
-        assert (result / "config.yaml").read_text() == "key: value\n"
-
-    def test_invalid_zip_data(self, extract_base: Path) -> None:
-        """Random bytes that are neither a valid tar nor zip return None."""
-        assert (
-            validate_and_extract_archive(b"this is definitely not an archive") is None
-        )
 
     def test_zip_path_traversal(self, extract_base: Path) -> None:
         """Zip entries with path traversal are skipped, not extracted."""
@@ -177,260 +136,227 @@ class TestExtractZip:
 
         extract_path = validate_and_extract_archive(buf.getvalue(), max_size_mb=10)
         try:
-            # Safe file should exist
             assert (extract_path / "safe.txt").exists()
-            # Unsafe file should NOT exist
             assert not (extract_path / "etc" / "passwd").exists()
         finally:
             shutil.rmtree(extract_path, ignore_errors=True)
 
 
-class TestBuildArtifactsContext:
-    """Tests for get_artifacts_path."""
-
-    def test_returns_path_string(self, tmp_path: Path) -> None:
-        """get_artifacts_path returns the directory path as a string."""
-        result = get_artifacts_path(tmp_path)
-        assert result == str(tmp_path)
-
-    def test_does_not_include_file_contents(self, tmp_path: Path) -> None:
-        """Path string does not contain any file content."""
-        log_dir = tmp_path / "logs"
-        log_dir.mkdir()
-        (log_dir / "app.log").write_text("ERROR Connection refused\n")
-
-        result = get_artifacts_path(tmp_path)
-        assert "Connection refused" not in result
-        assert result == str(tmp_path)
+def test_get_artifacts_path_returns_dir_without_file_contents(tmp_path: Path) -> None:
+    """get_artifacts_path returns only the directory path string, never file contents."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "app.log").write_text("ERROR Connection refused\n")
+    result = get_artifacts_path(tmp_path)
+    assert result == str(tmp_path)
+    assert "Connection refused" not in result
 
 
-class TestCleanupExtractDir:
-    """Tests for cleanup_extract_dir."""
+def test_cleanup_extract_dir_removes_existing_and_ignores_missing(
+    tmp_path: Path,
+) -> None:
+    """cleanup_extract_dir removes directory trees and tolerates missing paths."""
+    target = tmp_path / "jenkins-artifacts-abc123"
+    (target / "nested").mkdir(parents=True)
+    (target / "nested" / "file.txt").write_text("data")
 
-    def test_cleanup_removes_directory(self, tmp_path: Path) -> None:
-        """Cleanup removes the target directory tree."""
-        target = tmp_path / "jenkins-artifacts-abc123"
-        target.mkdir()
-        (target / "nested").mkdir()
-        (target / "nested" / "file.txt").write_text("data")
-
-        cleanup_extract_dir(target)
-
-        assert not target.exists()
-
-    def test_cleanup_nonexistent_dir_no_error(self, tmp_path: Path) -> None:
-        """Cleanup of a non-existent path does not raise."""
-        nonexistent = tmp_path / "does-not-exist"
-
-        # Should not raise; errors are logged as warnings and swallowed
-        cleanup_extract_dir(nonexistent)
+    cleanup_extract_dir(target)
+    assert not target.exists()
+    cleanup_extract_dir(tmp_path / "does-not-exist")
 
 
 class TestDownloadArtifact:
     """Tests for download_artifact."""
 
-    @pytest.fixture
-    def session(self) -> MagicMock:
-        """Create a mock requests.Session."""
-        return MagicMock()
-
-    def test_download_artifact_success(self, session: MagicMock) -> None:
-        """Successful download returns concatenated chunk bytes."""
-        response = Mock()
-        response.status_code = 200
-        response.iter_content.return_value = [b"chunk1", b"chunk2", b"chunk3"]
-        response.close = Mock()
-        session.get.return_value = response
-
-        result = download_artifact(
-            session, "https://jenkins.example.com/job/test/1", "artifacts/report.tar.gz"
-        )
-
-        assert result == b"chunk1chunk2chunk3"
-        session.get.assert_called_once_with(
-            "https://jenkins.example.com/job/test/1/artifact/artifacts/report.tar.gz",
-            stream=True,
-            timeout=60,
-        )
-        response.close.assert_called_once()
-
-    def test_download_artifact_http_error(self, session: MagicMock) -> None:
-        """Non-200 response returns None."""
-        response = Mock()
-        response.status_code = 404
-        response.close = Mock()
-        session.get.return_value = response
-
-        result = download_artifact(
-            session, "https://jenkins.example.com/job/test/1", "missing.tar.gz"
-        )
-
-        assert result is None
-        response.close.assert_called_once()
-
-    def test_download_artifact_size_exceeded(self, session: MagicMock) -> None:
-        """Download exceeding max_size_mb returns None."""
-        response = Mock()
-        response.status_code = 200
-        # Each chunk is 1 MB; max_size_mb=1 so second chunk exceeds limit
-        one_mb = b"x" * (1024 * 1024)
-        response.iter_content.return_value = [one_mb, one_mb]
-        response.close = Mock()
-        session.get.return_value = response
+    @pytest.mark.parametrize(
+        (
+            "rel_path",
+            "status_code",
+            "chunks",
+            "side_effect",
+            "extra_kwargs",
+            "expected",
+        ),
+        [
+            pytest.param(
+                "artifacts/report.tar.gz",
+                200,
+                [b"chunk1", b"chunk2", b"chunk3"],
+                None,
+                {},
+                b"chunk1chunk2chunk3",
+                id="success",
+            ),
+            pytest.param("missing.tar.gz", 404, [], None, {}, None, id="http_404"),
+            pytest.param(
+                "huge.tar.gz",
+                200,
+                [b"x" * (1024 * 1024), b"x" * (1024 * 1024)],
+                None,
+                {"max_size_mb": 1},
+                None,
+                id="size_exceeded",
+            ),
+            pytest.param(
+                "artifact.tar.gz",
+                None,
+                [],
+                ConnectionError("connection refused"),
+                {},
+                None,
+                id="network_exception",
+            ),
+        ],
+    )
+    def test_download_artifact_outcomes(
+        self,
+        rel_path: str,
+        status_code: int | None,
+        chunks: list[bytes],
+        side_effect: Exception | None,
+        extra_kwargs: dict,
+        expected: bytes | None,
+    ) -> None:
+        session = MagicMock()
+        response = None
+        if side_effect is not None:
+            session.get.side_effect = side_effect
+        else:
+            response = Mock(status_code=status_code, close=Mock())
+            response.iter_content.return_value = chunks
+            session.get.return_value = response
 
         result = download_artifact(
             session,
             "https://jenkins.example.com/job/test/1",
-            "huge.tar.gz",
-            max_size_mb=1,
+            rel_path,
+            **extra_kwargs,
         )
-
-        assert result is None
-        response.close.assert_called_once()
-
-    def test_download_artifact_exception(self, session: MagicMock) -> None:
-        """Network exception returns None without crashing."""
-        session.get.side_effect = ConnectionError("connection refused")
-
-        result = download_artifact(
-            session, "https://jenkins.example.com/job/test/1", "artifact.tar.gz"
+        assert result == expected
+        session.get.assert_called_once_with(
+            f"https://jenkins.example.com/job/test/1/artifact/{rel_path}",
+            stream=True,
+            timeout=60,
         )
-
-        assert result is None
+        if response is not None:
+            response.close.assert_called_once()
 
 
 class TestStoreArtifact:
     """Tests for store_artifact."""
 
-    def test_store_artifact_raw_file(self, tmp_path: Path) -> None:
-        """Non-archive file is written to disk as-is."""
-        data = b"plain text content"
-
-        store_artifact("reports/output.txt", data, tmp_path)
-
-        dest = tmp_path / "reports" / "output.txt"
-        assert dest.exists()
-        assert dest.read_bytes() == data
-
-    def test_store_artifact_archive(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("rel_path", "data", "expected_file", "expected_bytes", "absent_path"),
+        [
+            pytest.param(
+                "reports/output.txt",
+                b"plain text content",
+                "reports/output.txt",
+                b"plain text content",
+                None,
+                id="raw_file",
+            ),
+            pytest.param(
+                "logs/must-gather.tar.gz",
+                _make_tar_gz({"inner/file.txt": "extracted content\n"}),
+                "logs/must-gather/inner/file.txt",
+                b"extracted content\n",
+                "logs/must-gather.tar.gz",
+                id="valid_archive_extracted",
+            ),
+            pytest.param(
+                "data/archive.zip",
+                b"this is not a valid zip",
+                "data/archive.zip",
+                b"this is not a valid zip",
+                None,
+                id="corrupt_archive_raw_fallback",
+            ),
+        ],
+    )
+    def test_store_artifact_modes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        rel_path: str,
+        data: bytes,
+        expected_file: str,
+        expected_bytes: bytes,
+        absent_path: str | None,
     ) -> None:
-        """Archive file is extracted into a subdirectory."""
-        # Monkeypatch EXTRACT_BASE so validate_and_extract_archive uses tmp_path
         monkeypatch.setattr(jenkins_artifacts, "EXTRACT_BASE", tmp_path)
-
-        tar_data = _make_tar_gz({"inner/file.txt": "extracted content\n"})
-
-        store_artifact("logs/must-gather.tar.gz", tar_data, tmp_path)
-
-        # The archive should be extracted into a directory named after the archive
-        # minus its extension
-        extract_dir = tmp_path / "logs" / "must-gather"
-        assert extract_dir.exists()
-        assert (extract_dir / "inner" / "file.txt").read_text() == "extracted content\n"
-        # The raw .tar.gz file should NOT exist (extraction succeeded)
-        assert not (tmp_path / "logs" / "must-gather.tar.gz").exists()
-
-    def test_store_artifact_failed_archive_fallback(self, tmp_path: Path) -> None:
-        """Invalid archive data falls back to storing as raw file."""
-        bad_data = b"this is not a valid zip"
-
-        store_artifact("data/archive.zip", bad_data, tmp_path)
-
-        # Should be stored as a raw file since extraction fails
-        dest = tmp_path / "data" / "archive.zip"
+        store_artifact(rel_path, data, tmp_path)
+        dest = tmp_path / expected_file
         assert dest.exists()
-        assert dest.read_bytes() == bad_data
+        assert dest.read_bytes() == expected_bytes
+        if absent_path:
+            assert not (tmp_path / absent_path).exists()
 
 
 class TestProcessBuildArtifacts:
     """Tests for process_build_artifacts."""
 
-    @pytest.fixture
-    def extract_base(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-        """Override EXTRACT_BASE to use tmp_path."""
-        base = tmp_path / "extract-base"
-        base.mkdir()
-        monkeypatch.setattr(jenkins_artifacts, "EXTRACT_BASE", base)
-        return base
-
-    @pytest.fixture
-    def session(self) -> MagicMock:
-        """Create a mock requests.Session."""
-        return MagicMock()
-
-    def test_process_build_artifacts_empty_list(
-        self, session: MagicMock, extract_base: Path
-    ) -> None:
-        """Empty artifact list returns empty context and None path."""
-        context, artifacts_dir = process_build_artifacts(
-            session, "https://jenkins.example.com/job/test/1", []
-        )
-
-        assert context == ""
-        assert artifacts_dir is None
-
     def test_process_build_artifacts_downloads_and_stores(
-        self, session: MagicMock, extract_base: Path
+        self, extract_base: Path
     ) -> None:
-        """Artifacts are downloaded, stored, and context is built."""
+        """Artifacts are downloaded, stored, and context points to artifacts dir."""
+        session = MagicMock()
         artifact_list = [
             {"relativePath": "logs/app.log"},
             {"relativePath": "config.yaml"},
         ]
 
         def fake_get(url: str, **kwargs):
-            response = Mock()
-            response.status_code = 200
-            response.close = Mock()
-            if "app.log" in url:
-                response.iter_content.return_value = [
-                    b"2024-01-01 ERROR something failed\n"
-                ]
-            else:
-                response.iter_content.return_value = [b"key: value\n"]
+            response = Mock(status_code=200, close=Mock())
+            response.iter_content.return_value = (
+                [b"2024-01-01 ERROR something failed\n"]
+                if "app.log" in url
+                else [b"key: value\n"]
+            )
             return response
 
         session.get.side_effect = fake_get
-
         context, artifacts_dir = process_build_artifacts(
-            session,
-            "https://jenkins.example.com/job/test/1",
-            artifact_list,
+            session, "https://jenkins.example.com/job/test/1", artifact_list
         )
-
         assert artifacts_dir is not None
-        assert artifacts_dir.exists()
-        # Both artifacts should be stored
-        assert (artifacts_dir / "logs" / "app.log").exists()
-        assert (artifacts_dir / "config.yaml").exists()
-        # Context should be the artifacts directory path
-        assert context == str(artifacts_dir)
+        try:
+            assert artifacts_dir.exists()
+            assert (artifacts_dir / "logs" / "app.log").exists()
+            assert (artifacts_dir / "config.yaml").exists()
+            assert context == str(artifacts_dir)
+        finally:
+            shutil.rmtree(artifacts_dir, ignore_errors=True)
 
-        # Cleanup
-        shutil.rmtree(artifacts_dir, ignore_errors=True)
-
-    def test_process_build_artifacts_all_downloads_fail(
-        self, session: MagicMock, extract_base: Path
+    @pytest.mark.parametrize(
+        ("artifact_list", "expected_context_substr"),
+        [
+            pytest.param([], "", id="empty_list"),
+            pytest.param(
+                [
+                    {"relativePath": "artifact1.tar.gz"},
+                    {"relativePath": "artifact2.zip"},
+                ],
+                "No artifacts could be downloaded",
+                id="all_downloads_fail",
+            ),
+        ],
+    )
+    def test_process_build_artifacts_empty_or_failed(
+        self,
+        extract_base: Path,
+        artifact_list: list[dict],
+        expected_context_substr: str,
     ) -> None:
-        """When all downloads fail, returns failure note and None path."""
-        artifact_list = [
-            {"relativePath": "artifact1.tar.gz"},
-            {"relativePath": "artifact2.zip"},
-        ]
-
-        response = Mock()
-        response.status_code = 404
-        response.close = Mock()
-        session.get.return_value = response
-
+        session = MagicMock()
+        session.get.return_value = Mock(status_code=404, close=Mock())
         context, artifacts_dir = process_build_artifacts(
-            session,
-            "https://jenkins.example.com/job/test/1",
-            artifact_list,
+            session, "https://jenkins.example.com/job/test/1", artifact_list
         )
-
-        assert "No artifacts could be downloaded" in context
+        if expected_context_substr:
+            assert expected_context_substr in context
+        else:
+            assert context == ""
         assert artifacts_dir is None
 
 

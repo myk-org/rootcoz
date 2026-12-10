@@ -78,8 +78,20 @@ VALID_ANALYSIS_STATES: frozenset[str] = frozenset(
     {ANALYSIS_STATE_SUBMITTED, ANALYSIS_STATE_ANALYZED}
 )
 VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
-    {"", "all", "reviewed", "not_reviewed"}
+    {
+        "",
+        "all",
+        "reviewed",
+        "not_reviewed",
+        "partially_reviewed",
+        "has_unreviewed",
+        "fully_reviewed",
+    }
 )
+FAILURE_SCOPED_REVIEW_STATUSES: frozenset[str] = frozenset(
+    {"not_reviewed", "partially_reviewed", "has_unreviewed", "fully_reviewed"}
+)
+_FAILURE_SCOPED_REVIEW_STATUSES = FAILURE_SCOPED_REVIEW_STATUSES
 VALID_TEST_RESULTS: frozenset[str] = frozenset(
     {"", "all", "has_failures", "passed", "no_failures"}
 )
@@ -157,10 +169,8 @@ def normalize_review_status(value: str | None) -> str:
     """Validate and normalize ``review_status`` (``""`` or ``"all"`` -> ``""``)."""
     cleaned = (value or "").strip()
     if cleaned not in VALID_REVIEW_STATUSES:
-        raise ValueError(
-            f"Invalid review_status '{cleaned}'. "
-            "Must be one of: all, not_reviewed, reviewed"
-        )
+        valid = ", ".join(sorted(v for v in VALID_REVIEW_STATUSES if v))
+        raise ValueError(f"Invalid review_status '{cleaned}'. Must be one of: {valid}")
     return "" if cleaned == "all" else cleaned
 
 
@@ -540,17 +550,231 @@ def build_status_predicate(
     return f"({' OR '.join(status_parts)})", params
 
 
+def effective_failure_count_sql(
+    results_alias: str, *, include_test_entries: bool = True
+) -> str:
+    """Return a SQL expression yielding total failure count across all 3 row classes.
+
+    Matches :func:`build_test_result_predicate` and ``storage.count_all_failures``:
+    - Inline TEXT JSON object: NULL-safe sum of top-level ``$.failures`` and
+      recursive ``failures`` arrays under ``$.child_job_analyses``.
+    - Pending legacy BLOB (``denorm_version < TEST_COUNTS_DENORM_VERSION``):
+      ``failure_history`` count (covers console/infra/child failures), falling
+      back to failed ``test_entries`` (when *include_test_entries* is True),
+      then ``failure_count``.
+    - Current-version non-TEXT BLOBs, NULL payloads, and non-object TEXT:
+      ``failure_count``.
+    """
+    a = _validate_sql_identifier(results_alias, allow_qualified=False)
+    v = TEST_COUNTS_DENORM_VERSION
+    rj = f"{a}.result_json"
+    text_obj = (
+        f"typeof({rj}) = 'text' AND json_valid({rj}) AND json_type({rj}) IS 'object'"
+    )
+    text_count = (
+        f"((CASE WHEN json_type({rj}, '$.failures') IS 'array'"
+        f" THEN json_array_length({rj}, '$.failures') ELSE 0 END)"
+        f" + (CASE WHEN json_type({rj}, '$.child_job_analyses') IS 'array'"
+        f" AND json_array_length({rj}, '$.child_job_analyses') > 0"
+        " THEN COALESCE("
+        f"(SELECT SUM(json_array_length(jt.value))"
+        f" FROM json_tree({rj}, '$.child_job_analyses') jt"
+        " WHERE jt.key = 'failures' AND jt.type = 'array'), 0)"
+        " ELSE 0 END))"
+    )
+    pending_blob = f"{a}.denorm_version < {v} AND typeof({rj}) = 'blob'"
+    te_part = (
+        f"NULLIF((SELECT COUNT(*) FROM test_entries te_rs WHERE te_rs.job_id = {a}.job_id AND te_rs.status = 'failed'), 0), "
+        if include_test_entries
+        else ""
+    )
+    pending_count = (
+        "COALESCE("
+        f"NULLIF((SELECT COUNT(*) FROM failure_history fh_rs WHERE fh_rs.job_id = {a}.job_id), 0), "
+        f"{te_part}"
+        f"{a}.failure_count)"
+    )
+    return (
+        f"(CASE WHEN {text_obj} THEN {text_count}"
+        f" WHEN {pending_blob} THEN {pending_count}"
+        f" ELSE {a}.failure_count END)"
+    )
+
+
+def failure_history_mismatch_sql(
+    job_id_col: str, results_alias: str | None = None
+) -> str:
+    """SQL predicate true when ``failure_history`` disagrees with current state.
+
+    Combines two linear-time, index-backed checks:
+    1. When *results_alias* is provided and ``child_jobs_synced = 1``, rejects
+       ``failure_history`` rows referencing a ``child_job_name`` absent from
+       ``result_child_jobs`` (covering scan on ``idx_fh_job_context`` + PK seek
+       on ``result_child_jobs``).
+    2. Drives from ``DISTINCT (child_job_name, child_build_number)`` scopes in
+       ``failure_history`` via ``CROSS JOIN`` into
+       ``idx_test_entries_job_status (job_id, child_job_name, child_build_number,
+       status)`` so intermediate Jenkins pipeline scopes absent from
+       ``failure_history`` are never scanned, while stale rows (missing tests or
+       lower multiplicity in any analyzed scope) are rejected.
+    """
+    jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+    scope_mismatch = (
+        f"EXISTS (SELECT 1 FROM ("
+        f"SELECT DISTINCT fh_s.child_job_name, fh_s.child_build_number"
+        f" FROM failure_history fh_s WHERE fh_s.job_id = {jid}"
+        f") fh_scopes"
+        f" CROSS JOIN test_entries te_chk"
+        f" WHERE te_chk.job_id = {jid}"
+        f" AND te_chk.child_job_name = fh_scopes.child_job_name"
+        f" AND te_chk.child_build_number = fh_scopes.child_build_number"
+        f" AND te_chk.status = 'failed'"
+        f" GROUP BY te_chk.child_job_name, te_chk.child_build_number, te_chk.test_name"
+        f" HAVING COUNT(*) > ("
+        f"SELECT COUNT(*) FROM failure_history fh_chk"
+        f" WHERE fh_chk.job_id = {jid}"
+        f" AND fh_chk.test_name = te_chk.test_name"
+        f" AND fh_chk.child_job_name = te_chk.child_job_name"
+        f" AND fh_chk.child_build_number = te_chk.child_build_number))"
+    )
+    if results_alias is None:
+        return scope_mismatch
+    a = _validate_sql_identifier(results_alias, allow_qualified=False)
+    stale_child_job = (
+        f"({a}.child_jobs_synced = 1 AND EXISTS ("
+        f"SELECT 1 FROM failure_history fh_cj"
+        f" WHERE fh_cj.job_id = {jid}"
+        f" AND fh_cj.child_job_name != ''"
+        f" AND NOT EXISTS ("
+        f"SELECT 1 FROM result_child_jobs rcj"
+        f" WHERE rcj.job_id = {jid}"
+        f" AND rcj.child_job_name = fh_cj.child_job_name)))"
+    )
+    return f"({stale_child_job} OR {scope_mismatch})"
+
+
+def reviewed_failure_count_sql(
+    job_id_col: str,
+    results_alias: str = "r",
+    *,
+    include_test_entries: bool = True,
+) -> str:
+    """Return a SQL expression counting current failures with a valid review.
+
+    Mirrors ``main.resolve_failure_review``:
+    - Matches each current failure occurrence against ``failure_reviews`` on
+      ``(job_id, test_name, child_job_name)`` with exact or wildcard (``0``)
+      ``child_build_number``, ``reviewed = 1``, and non-empty ``username``.
+    - Stale/orphan review rows from before re-analysis are ignored, while
+      repeated occurrences sharing one valid review all count as reviewed.
+    - Short-circuits to ``0`` via PK probe when the job has no valid reviews.
+    - Resolves current failures from inline TEXT ``result_json``, else
+      ``failure_history`` (covering index ``idx_fh_job_context``), else failed
+      ``test_entries`` (when *include_test_entries* is True), falling back to
+      valid ``failure_reviews`` count only for failing compressed BLOBs lacking
+      both tables.
+    """
+    jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+    a = _validate_sql_identifier(results_alias, allow_qualified=False)
+    v = TEST_COUNTS_DENORM_VERSION
+    rj = f"{a}.result_json"
+
+    has_any_review = (
+        f"EXISTS (SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1 AND fr_rs.username != '')"
+    )
+    text_obj = (
+        f"typeof({rj}) = 'text' AND json_valid({rj}) AND json_type({rj}) IS 'object'"
+    )
+    child_bn = f"MAX(0, COALESCE(CAST(json_extract({rj}, jt.path || '.build_number') AS INTEGER), 0))"
+    text_rev_count = (
+        f"((CASE WHEN json_type({rj}, '$.failures') IS 'array' THEN "
+        f"(SELECT COUNT(*) FROM json_each({rj}, '$.failures') je "
+        f"WHERE je.type = 'object' AND EXISTS ("
+        f"SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} "
+        f"AND fr_rs.test_name = COALESCE(json_extract(je.value, '$.test_name'), '') "
+        f"AND fr_rs.child_job_name = '' "
+        f"AND fr_rs.child_build_number = 0 "
+        f"AND fr_rs.reviewed = 1 AND fr_rs.username != '')) ELSE 0 END) "
+        f"+ (CASE WHEN json_type({rj}, '$.child_job_analyses') IS 'array' "
+        f"AND json_array_length({rj}, '$.child_job_analyses') > 0 THEN "
+        f"COALESCE((SELECT COUNT(*) FROM json_tree({rj}, '$.child_job_analyses') jt "
+        f"JOIN json_each(jt.value) je "
+        f"WHERE jt.key = 'failures' AND jt.type = 'array' AND je.type = 'object' "
+        f"AND EXISTS ("
+        f"SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} "
+        f"AND fr_rs.test_name = COALESCE(json_extract(je.value, '$.test_name'), '') "
+        f"AND fr_rs.child_job_name = COALESCE(json_extract({rj}, jt.path || '.job_name'), '') "
+        f"AND fr_rs.child_build_number IN ({child_bn}, 0) "
+        f"AND fr_rs.reviewed = 1 AND fr_rs.username != '')), 0) ELSE 0 END))"
+    )
+    zero_v3_failures = f"{a}.denorm_version >= {v} AND {a}.failure_count = 0"
+    fh_count = (
+        f"(SELECT COUNT(*) FROM failure_history fh_rs WHERE fh_rs.job_id = {jid})"
+    )
+    fh_rev_count = (
+        f"(SELECT COUNT(*) FROM failure_history fh_rs "
+        f"WHERE fh_rs.job_id = {jid} AND EXISTS ("
+        f"SELECT 1 FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = fh_rs.job_id "
+        f"AND fr_rs.test_name = fh_rs.test_name "
+        f"AND fr_rs.child_job_name = fh_rs.child_job_name "
+        f"AND fr_rs.child_build_number IN (fh_rs.child_build_number, 0) "
+        f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
+    )
+    fh_consistent = f"{fh_count} > 0 AND ({a}.denorm_version < {v} OR {fh_count} = {a}.failure_count)"
+    te_fallback_branch = ""
+    if include_test_entries:
+        te_rev_count = (
+            f"(SELECT COUNT(*) FROM test_entries te_rs "
+            f"WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed' AND EXISTS ("
+            f"SELECT 1 FROM failure_reviews fr_rs "
+            f"WHERE fr_rs.job_id = te_rs.job_id "
+            f"AND fr_rs.test_name = te_rs.test_name "
+            f"AND fr_rs.child_job_name = te_rs.child_job_name "
+            f"AND fr_rs.child_build_number IN (te_rs.child_build_number, 0) "
+            f"AND fr_rs.reviewed = 1 AND fr_rs.username != ''))"
+        )
+        # Reject stale failure_history that references removed child jobs or
+        # disagrees with current test_entries inside any analyzed scope (e.g.
+        # after an in-place re-analysis whose failure_history rewrite failed),
+        # without penalizing intermediate Jenkins pipeline scopes that delegate
+        # analysis to descendants.
+        fh_consistent += f" AND NOT {failure_history_mismatch_sql(jid, a)}"
+        te_fallback_branch = (
+            f" WHEN EXISTS (SELECT 1 FROM test_entries te_rs"
+            f" WHERE te_rs.job_id = {jid} AND te_rs.status = 'failed')"
+            f" THEN {te_rev_count}"
+        )
+    fallback_count = (
+        f"(SELECT COUNT(*) FROM failure_reviews fr_rs "
+        f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1 AND fr_rs.username != '')"
+    )
+    return (
+        f"(CASE WHEN NOT {has_any_review} THEN 0"
+        f" WHEN {text_obj} THEN {text_rev_count}"
+        f" WHEN {zero_v3_failures} THEN 0"
+        f" WHEN {fh_consistent} THEN {fh_rev_count}"
+        f"{te_fallback_branch}"
+        f" ELSE {fallback_count} END)"
+    )
+
+
 def build_review_status_predicate(
     review_status: str,
     *,
     job_id_col: str = "r.job_id",
     results_alias: str = "r",
 ) -> str:
-    """Compile review_status into an EXISTS / NOT EXISTS clause (or empty string).
+    """Compile review_status into a SQL predicate (or empty string).
 
-    ``not_reviewed`` requires at least one failure (via
-    :func:`build_test_result_predicate`) and zero reviewed failures so
-    zero-failure runs are excluded from the unreviewed queue.
+    ``reviewed`` matches any job with at least one saved review record (#136).
+    ``not_reviewed``, ``partially_reviewed``, ``has_unreviewed``, and
+    ``fully_reviewed`` require at least one failure (via
+    :func:`build_test_result_predicate`) so zero-failure runs are excluded
+    (#695, #746).
     """
     jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
     alias = _validate_sql_identifier(results_alias, allow_qualified=False)
@@ -566,6 +790,21 @@ def build_review_status_predicate(
             f"({has_failures} AND NOT EXISTS (SELECT 1 FROM failure_reviews fr_rs "
             f"WHERE fr_rs.job_id = {jid} AND fr_rs.reviewed = 1))"
         )
+    if normalized == "partially_reviewed":
+        has_failures = build_test_result_predicate("has_failures", results_alias=alias)
+        rev_cnt = reviewed_failure_count_sql(jid, alias)
+        fail_cnt = effective_failure_count_sql(alias)
+        return f"({has_failures} AND {rev_cnt} BETWEEN 1 AND ({fail_cnt}) - 1)"
+    if normalized == "has_unreviewed":
+        has_failures = build_test_result_predicate("has_failures", results_alias=alias)
+        rev_cnt = reviewed_failure_count_sql(jid, alias)
+        fail_cnt = effective_failure_count_sql(alias)
+        return f"({has_failures} AND {rev_cnt} < {fail_cnt})"
+    if normalized == "fully_reviewed":
+        has_failures = build_test_result_predicate("has_failures", results_alias=alias)
+        rev_cnt = reviewed_failure_count_sql(jid, alias)
+        fail_cnt = effective_failure_count_sql(alias)
+        return f"({has_failures} AND {rev_cnt} >= MAX(1, COALESCE({fail_cnt}, 0)))"
     return ""
 
 
@@ -792,7 +1031,7 @@ def compile_job_filter_sql(
         or filters.submitters
         or filters.analysis_state
         or normalized_test_result
-        or normalized_review_status == "not_reviewed"
+        or normalized_review_status in _FAILURE_SCOPED_REVIEW_STATUSES
         or filters.search
     )
     needs_results_join = has_results_only_filters or (
@@ -832,10 +1071,11 @@ def compile_job_filter_sql(
 
     if filters.search:
         conditions.append(
-            f"({results_alias}.job_id LIKE ? OR {results_alias}.job_name LIKE ?)"
+            f"({results_alias}.job_id LIKE ? OR {results_alias}.job_name LIKE ? "
+            f"OR {results_alias}.display_name LIKE ?)"
         )
         like_param = f"%{filters.search}%"
-        params.extend([like_param, like_param])
+        params.extend([like_param, like_param, like_param])
 
     status_clause, status_params = build_status_predicate(
         effective_statuses, results_alias=results_alias
@@ -884,9 +1124,9 @@ def compile_job_filter_sql(
         conditions.append(analysis_clause)
         params.extend(analysis_params)
 
-    # review_clause for not_reviewed already embeds has_failures verbatim; skip the duplicate.
+    # review_clause for failure-scoped statuses already embeds has_failures verbatim; skip the duplicate.
     if not (
-        normalized_review_status == "not_reviewed"
+        normalized_review_status in _FAILURE_SCOPED_REVIEW_STATUSES
         and normalized_test_result == "has_failures"
     ):
         test_result_clause = build_test_result_predicate(

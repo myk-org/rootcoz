@@ -15,6 +15,7 @@ RESULT_FIELD_PATHS: frozenset[str] = frozenset(
     {
         # Top-level response keys
         "job_id",
+        "build_url",
         "jenkins_url",
         "status",
         "error",
@@ -39,6 +40,7 @@ RESULT_FIELD_PATHS: frozenset[str] = frozenset(
         "result.job_id",
         "result.job_name",
         "result.build_number",
+        "result.build_url",
         "result.jenkins_url",
         "result.status",
         "result.summary",

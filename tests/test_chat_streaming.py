@@ -34,6 +34,20 @@ def frame(event: dict[str, Any]) -> str:
     return f"data: {json.dumps(event)}\n\n"
 
 
+def ev(kind: str, *, turn_id: int | None = 1, **fields: Any) -> str:
+    """Compact SSE event frame builder matching Pi sidecar's event schema."""
+    payload: dict[str, Any] = {"type": kind, **fields}
+    if kind == "session":
+        payload.setdefault("sessionId", "s1")
+    else:
+        if turn_id is not None:
+            payload["turnId"] = turn_id
+        if kind == "turn_end":
+            payload.setdefault("text", "")
+            payload.setdefault("aborted", False)
+    return frame(payload)
+
+
 KEEPALIVE = ": keepalive\n\n"
 
 
@@ -186,146 +200,102 @@ async def wait_until(predicate: Any, attempts: int = 500) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_forwards_deltas_and_returns_turn_end_text() -> None:
+async def test_stream_prompt_forwards_uncoalesced_deltas_and_prefers_turn_end_text() -> (
+    None
+):
+    fragments = ["a", "bb", "c" * 500]
     client = FakeSidecar(
-        text="Hel",  # the prompt's own text must lose to the terminal frame
+        text="Hel",  # prompt text must lose to the terminal frame
         feed=FakeFeed(
             [
-                frame({"type": "session"}),
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "Hel"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "lo"}),
-                frame({"type": "turn_end", "turnId": "t1", "text": "Hello world"}),
+                ev("session", turn_id=None),
+                ev("turn_start"),
+                *[ev("text_delta", delta=text) for text in fragments],
+                ev("turn_end", text="Hello world"),
             ]
         ),
     )
     seen, on_delta = deltas()
-
     result = await ai_client._stream_prompt_safely(
         client, "s1", "hi", None, on_delta, None
     )
-
-    assert seen == ["Hel", "lo"]
+    assert seen == fragments
     assert result.success is True
     assert result.text == "Hello world"
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_forwards_every_fragment_without_coalescing() -> None:
-    fragments = ["a", "bb", "c" * 500]
+@pytest.mark.parametrize(
+    ("status", "error_msg", "with_delta"),
+    [
+        pytest.param(500, "boom", False, id="no-frames-500"),
+        pytest.param(403, "key rejected", True, id="after-delta-403"),
+    ],
+)
+async def test_stream_prompt_rejected_prompt_discards_stream_and_returns_error(
+    status: int, error_msg: str, with_delta: bool
+) -> None:
+    """Failed prompt verdicts win even if display-only deltas already arrived."""
+    verdict = asyncio.Event() if with_delta else None
+    frames = (
+        [ev("turn_start"), ev("text_delta", delta="half")]
+        if with_delta
+        else [KEEPALIVE, KEEPALIVE]
+    )
     client = FakeSidecar(
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                *[
-                    frame({"type": "text_delta", "turnId": "t1", "delta": text})
-                    for text in fragments
-                ],
-                frame({"type": "turn_end", "turnId": "t1", "text": "".join(fragments)}),
-            ]
+        prompt_status=status,
+        prompt_payload={"error": error_msg},
+        prompt_gate=verdict,
+        feed=FakeFeed(frames),
+    )
+    seen, on_delta = deltas()
+    task = asyncio.ensure_future(
+        ai_client._stream_prompt_safely(client, "s1", "hi", 5.0, on_delta, None)
+    )
+    if verdict is not None:
+        await wait_until(lambda: bool(seen))
+        assert seen == ["half"]
+        verdict.set()
+    result = await asyncio.wait_for(task, timeout=2.0)
+
+    assert result.success is False
+    assert error_msg in (result.text or "")
+    assert result.text != "half"
+    assert seen == (["half"] if with_delta else [])
+    assert client.aborted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_seen"),
+    [
+        pytest.param("early_eof", ["Hel"], id="early-eof"),
+        pytest.param("read_error", [], id="read-error"),
+        pytest.param("grace_timeout", [], id="grace-timeout"),
+    ],
+)
+async def test_stream_prompt_feed_interruption_falls_back_to_prompt_result(
+    mode: str, expected_seen: list[str]
+) -> None:
+    feed = (
+        FakeFeed([KEEPALIVE, KEEPALIVE, KEEPALIVE])
+        if mode == "grace_timeout"
+        else FakeFeed(
+            [ev("turn_start"), ev("text_delta", delta="Hel")],
+            error=httpx.ReadError("connection reset") if mode == "read_error" else None,
+            error_after=1,
         )
     )
+    client = FakeSidecar(text="full answer", feed=feed)
     seen, on_delta = deltas()
-
-    await ai_client._stream_prompt_safely(client, "s1", "hi", None, on_delta, None)
-
-    assert seen == fragments
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_observes_a_rejected_prompt_with_no_frames() -> None:
-    client = FakeSidecar(
-        prompt_status=500,
-        prompt_payload={"error": "boom"},
-        feed=FakeFeed([KEEPALIVE, KEEPALIVE]),
-    )
-    seen, on_delta = deltas()
-
-    result = await asyncio.wait_for(
-        ai_client._stream_prompt_safely(client, "s1", "hi", 5.0, on_delta, None),
-        timeout=2.0,
-    )
-
-    assert result.success is False
-    assert "boom" in (result.text or "")
-    assert seen == []
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_discards_fragments_when_the_prompt_verdict_fails() -> None:
-    """A forwarded fragment is display only: the failed verdict is the reply."""
-    verdict = asyncio.Event()
-    client = FakeSidecar(
-        prompt_status=403,
-        prompt_payload={"error": "key rejected"},
-        prompt_gate=verdict,
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "half"}),
-            ]
-        ),
-    )
-    seen, on_delta = deltas()
-
-    task = asyncio.ensure_future(
-        ai_client._stream_prompt_safely(client, "s1", "hi", None, on_delta, None)
-    )
-    await wait_until(lambda: bool(seen))
-    assert seen == ["half"]
-    verdict.set()
-    result = await task
-
-    assert result.success is False
-    assert "key rejected" in (result.text or "")
-    assert result.text != "half"
-    assert client.aborted == []
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_feed_end_early_returns_the_prompt_result() -> None:
-    client = FakeSidecar(
-        text="full answer",
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "Hel"}),
-            ]
-        ),
-    )
-    seen, on_delta = deltas()
-
-    result = await ai_client._stream_prompt_safely(
-        client, "s1", "hi", None, on_delta, None
-    )
-
+    with patch.object(ai_client, "_STREAM_TERMINAL_GRACE_SECONDS", 0.05):
+        result = await asyncio.wait_for(
+            ai_client._stream_prompt_safely(client, "s1", "hi", None, on_delta, None),
+            timeout=2.0,
+        )
     assert result.success is True
     assert result.text == "full answer"
-    assert seen == ["Hel"]
-    assert client.aborted == []
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_feed_read_error_returns_the_prompt_result() -> None:
-    client = FakeSidecar(
-        text="full answer",
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "Hel"}),
-            ],
-            error=httpx.ReadError("connection reset"),
-            error_after=1,
-        ),
-    )
-    _seen, on_delta = deltas()
-
-    result = await ai_client._stream_prompt_safely(
-        client, "s1", "hi", None, on_delta, None
-    )
-
-    assert result.success is True
-    assert result.text == "full answer"
+    assert seen == expected_seen
     assert client.aborted == []
 
 
@@ -336,18 +306,16 @@ async def test_stream_prompt_aborted_turn_is_a_failed_result() -> None:
         output_tokens=3,
         feed=FakeFeed(
             [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "par"}),
-                frame({"type": "turn_end", "turnId": "t1", "aborted": True}),
+                ev("turn_start"),
+                ev("text_delta", delta="par"),
+                ev("turn_end", aborted=True),
             ]
         ),
     )
     _seen, on_delta = deltas()
-
     result = await ai_client._stream_prompt_safely(
         client, "s1", "hi", None, on_delta, None
     )
-
     assert result.success is False
     assert result.text == "Aborted by user."
     assert result.usage is not None
@@ -385,53 +353,37 @@ async def test_stream_prompt_task_cancel_aborts_the_upstream_turn() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_error_frame_keeps_an_accepted_answer() -> None:
-    """A terminal error frame never undoes the prompt's accepted-turn verdict."""
-    client = FakeSidecar(
-        prompt_payload={
-            "text": "the whole answer",
-            "error": "503 Service Unavailable",
-        },
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame(
-                    {"type": "error", "turnId": "t1", "message": "provider exploded"}
-                ),
-            ]
+@pytest.mark.parametrize(
+    ("accepted", "expected_success", "expected_text", "expected_error"),
+    [
+        pytest.param(
+            True, True, "the whole answer", "503 Service Unavailable", id="accepted"
         ),
-    )
-    _seen, on_delta = deltas()
-
-    result = await ai_client._stream_prompt_safely(
-        client, "s1", "hi", None, on_delta, None, lambda text: bool(text.strip())
-    )
-
-    assert result.success is True
-    assert result.text == "the whole answer"
-    assert result.error == "503 Service Unavailable"
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_error_frame_reports_the_sidecar_error() -> None:
+        pytest.param(False, False, "provider exploded", None, id="sidecar-error"),
+    ],
+)
+async def test_stream_prompt_error_frame_respects_accepted_answer_verdict(
+    accepted: bool,
+    expected_success: bool,
+    expected_text: str,
+    expected_error: str | None,
+) -> None:
+    """A terminal error frame reports the error unless the prompt verdict accepted the answer."""
     client = FakeSidecar(
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame(
-                    {"type": "error", "turnId": "t1", "message": "provider exploded"}
-                ),
-            ]
-        )
+        prompt_payload={"text": "the whole answer", "error": "503 Service Unavailable"}
+        if accepted
+        else None,
+        feed=FakeFeed([ev("turn_start"), ev("error", message="provider exploded")]),
     )
     _seen, on_delta = deltas()
-
+    predicate = (lambda text: bool(text.strip())) if accepted else None
     result = await ai_client._stream_prompt_safely(
-        client, "s1", "hi", None, on_delta, None
+        client, "s1", "hi", None, on_delta, None, predicate
     )
-
-    assert result.success is False
-    assert result.text == "provider exploded"
+    assert result.success is expected_success
+    assert result.text == expected_text
+    if expected_error is not None:
+        assert result.error == expected_error
 
 
 @pytest.mark.asyncio
@@ -443,25 +395,19 @@ async def test_stream_prompt_error_frame_reports_the_sidecar_error() -> None:
 async def test_stream_prompt_falls_back_when_the_feed_is_refused(
     refusal: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if isinstance(refusal, Exception):
-        client = FakeSidecar(feed_enter_error=refusal)
-    else:
-        client = FakeSidecar(feed_status=refusal)
+    client = (
+        FakeSidecar(feed_enter_error=refusal)
+        if isinstance(refusal, Exception)
+        else FakeSidecar(feed_status=refusal)
+    )
     monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
     seen, on_delta = deltas()
-
     result = await ai_client._call_user_session(
-        "hi",
-        ai_provider="openai",
-        ai_model="model",
-        session_id="s1",
-        on_delta=on_delta,
+        "hi", ai_provider="openai", ai_model="model", session_id="s1", on_delta=on_delta
     )
-
     assert seen == []
     assert len(client.prompt_calls) == 1
     assert result.success is True
-    # The fallback must not drop the correlation ids the usage row is keyed on.
     assert result.session_id == "s1"
     assert result.transcript_session_id == "s1"
 
@@ -474,19 +420,12 @@ async def test_stream_prompt_does_not_stream_a_turn_it_would_fully_redact(
     redact_key: str | None, streams: bool
 ) -> None:
     client = FakeSidecar(
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "hello"}),
-            ]
-        )
+        feed=FakeFeed([ev("turn_start"), ev("text_delta", delta="hello")])
     )
     seen, on_delta = deltas()
-
     await ai_client._prompt_safely(
         client, "s1", "hi", None, on_delta=on_delta, redact_key=redact_key
     )
-
     assert bool(client.stream_urls) is streams
     assert bool(seen) is streams
 
@@ -494,9 +433,7 @@ async def test_stream_prompt_does_not_stream_a_turn_it_would_fully_redact(
 @pytest.mark.asyncio
 async def test_stream_prompt_without_on_delta_runs_the_blocking_prompt() -> None:
     client = FakeSidecar()
-
     result = await ai_client._prompt_safely(client, "s1", "hi", None)
-
     assert client.stream_urls == []
     assert len(client.prompt_calls) == 1
     assert result.text == "full answer"
@@ -509,15 +446,9 @@ async def test_terminal_frame_before_the_prompt_response_keeps_the_usage() -> No
         input_tokens=41,
         output_tokens=42,
         prompt_gate=verdict,
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "turn_end", "turnId": "t1", "text": "streamed"}),
-            ]
-        ),
+        feed=FakeFeed([ev("turn_start"), ev("turn_end", text="streamed")]),
     )
     _seen, on_delta = deltas()
-
     task = asyncio.ensure_future(
         ai_client._stream_prompt_safely(client, "s1", "hi", None, on_delta, None)
     )
@@ -525,128 +456,75 @@ async def test_terminal_frame_before_the_prompt_response_keeps_the_usage() -> No
     assert not task.done()
     verdict.set()
     result = await task
-
     assert result.text == "streamed"
     assert result.usage is not None
-    assert result.usage.input_tokens == 41
-    assert result.usage.output_tokens == 42
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (41, 42)
     assert client.aborted == []
 
 
 @pytest.mark.asyncio
-async def test_lost_terminal_frame_falls_back_within_the_grace_bound() -> None:
-    client = FakeSidecar(
-        text="full answer",
-        feed=FakeFeed([KEEPALIVE, KEEPALIVE, KEEPALIVE]),
-    )
-    seen, on_delta = deltas()
-
-    with patch.object(ai_client, "_STREAM_TERMINAL_GRACE_SECONDS", 0.05):
-        result = await asyncio.wait_for(
-            ai_client._stream_prompt_safely(client, "s1", "hi", None, on_delta, None),
-            timeout=2.0,
-        )
-
-    assert result.success is True
-    assert result.text == "full answer"
-    assert seen == []
-    assert client.aborted == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stale_aborted", [False, True])
-async def test_a_previous_turns_terminal_frame_is_dropped(stale_aborted: bool) -> None:
-    """(a) a stale terminal, then our turn: only our frames count."""
-    stale: dict[str, Any] = {
-        "type": "turn_end",
-        "turnId": "prev",
-        "text": "previous answer",
-    }
-    if stale_aborted:
-        stale = {"type": "turn_end", "turnId": "prev", "aborted": True}
-    client = FakeSidecar(
-        feed=FakeFeed(
-            [
-                frame(stale),
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "new"}),
-                frame({"type": "turn_end", "turnId": "t1", "text": "new answer"}),
-            ]
-        )
-    )
-    seen, on_delta = deltas()
-
-    result = await ai_client._stream_prompt_safely(
-        client, "s1", "hi", None, on_delta, None
-    )
-
-    assert result.success is True
-    assert result.text == "new answer"
-    assert seen == ["new"]
-
-
-@pytest.mark.asyncio
-async def test_a_stale_terminal_before_a_failed_prompt_is_not_stored() -> None:
-    """(b) a stale terminal arrives first, then our prompt answers non-200."""
-    client = FakeSidecar(
-        prompt_status=403,
-        prompt_payload={"error": "no grant"},
-        feed=FakeFeed(
-            [
-                frame(
-                    {"type": "turn_end", "turnId": "prev", "text": "previous answer"}
-                ),
-            ]
-        ),
-    )
-    seen, on_delta = deltas()
-
-    result = await ai_client._stream_prompt_safely(
-        client, "s1", "hi", None, on_delta, None
-    )
-
-    assert result.success is False
-    assert result.text != "previous answer"
-    assert "no grant" in (result.text or "")
-    assert seen == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("aborted", [False, True])
-async def test_no_terminal_frame_for_our_turn_uses_the_prompt_text(
-    aborted: bool,
+@pytest.mark.parametrize(
+    ("scenario", "stale_aborted"),
+    [
+        pytest.param("our_turn_wins", False, id="stale-then-our-turn"),
+        pytest.param("our_turn_wins", True, id="stale-aborted-then-our-turn"),
+        pytest.param("failed_prompt", False, id="stale-before-failed-prompt"),
+        pytest.param("no_new_terminal", False, id="stale-only-uses-prompt-text"),
+        pytest.param("no_new_terminal", True, id="stale-aborted-only-uses-prompt-text"),
+    ],
+)
+async def test_stale_previous_turn_terminal_frame_is_ignored(
+    scenario: str, stale_aborted: bool
 ) -> None:
-    """(c) only a stale terminal arrives and our turn never emits one."""
-    stale: dict[str, Any] = {"type": "turn_end", "turnId": "prev", "text": "previous"}
-    if aborted:
-        stale = {"type": "turn_end", "turnId": "prev", "aborted": True}
-    client = FakeSidecar(
-        text="prompt text",
-        feed=FakeFeed([frame(stale), frame({"type": "turn_start", "turnId": "t1"})]),
+    """Stale terminal frames from a previous turn never leak into our turn's result."""
+    stale = (
+        ev("turn_end", turn_id=0, aborted=True)
+        if stale_aborted
+        else ev("turn_end", turn_id=0, text="previous answer")
     )
-    _seen, on_delta = deltas()
-
+    if scenario == "our_turn_wins":
+        client = FakeSidecar(
+            feed=FakeFeed(
+                [
+                    stale,
+                    ev("turn_start"),
+                    ev("text_delta", delta="new"),
+                    ev("turn_end", text="new answer"),
+                ]
+            )
+        )
+    elif scenario == "failed_prompt":
+        client = FakeSidecar(
+            prompt_status=403,
+            prompt_payload={"error": "no grant"},
+            feed=FakeFeed([stale]),
+        )
+    else:
+        client = FakeSidecar(
+            text="prompt text", feed=FakeFeed([stale, ev("turn_start")])
+        )
+    seen, on_delta = deltas()
     result = await ai_client._stream_prompt_safely(
         client, "s1", "hi", None, on_delta, None
     )
-
-    assert result.success is True
-    assert result.text == "prompt text"
+    if scenario == "our_turn_wins":
+        assert (result.success, result.text, seen) == (True, "new answer", ["new"])
+    elif scenario == "failed_prompt":
+        assert result.success is False
+        assert result.text != "previous answer"
+        assert "no grant" in (result.text or "")
+        assert seen == []
+    else:
+        assert (result.success, result.text) == (True, "prompt text")
 
 
 @pytest.mark.asyncio
 async def test_prompt_request_failure_keeps_todays_error_surface_and_aborts() -> None:
     client = FakeSidecar(
         prompt_error=httpx.ReadError("prompt socket died"),
-        feed=FakeFeed(
-            [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "Hel"}),
-            ],
-        ),
+        feed=FakeFeed([ev("turn_start"), ev("text_delta", delta="Hel")]),
     )
     _seen, on_delta = deltas()
-
     with patch.object(ai_client, "get_sidecar_client", lambda: client):
         result = await ai_client._call_user_session(
             "hi",
@@ -655,7 +533,6 @@ async def test_prompt_request_failure_keeps_todays_error_surface_and_aborts() ->
             session_id="s1",
             on_delta=on_delta,
         )
-
     assert result.success is False  # a failed AIResult, not a raise
     assert client.aborted == ["s1"]
     assert result.session_id == "s1"
@@ -688,11 +565,9 @@ async def test_call_ai_redacts_every_fragment_of_a_keyed_resumed_session(
         text=f"the key is {secret}",
         feed=FakeFeed(
             [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": f"key {secret}"}),
-                frame(
-                    {"type": "turn_end", "turnId": "t1", "text": f"the key is {secret}"}
-                ),
+                ev("turn_start"),
+                ev("text_delta", delta=f"key {secret}"),
+                ev("turn_end", text=f"the key is {secret}"),
             ]
         ),
     )
@@ -717,39 +592,11 @@ async def test_call_ai_redacts_every_fragment_of_a_keyed_resumed_session(
 
 
 @pytest.mark.asyncio
-async def test_chat_with_ai_forwards_on_delta_to_call_ai(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from rootcoz.engine import chat as chat_mod
-
-    captured: dict[str, Any] = {}
-
-    async def fake_call_ai(prompt: str, **kwargs: Any) -> AIResult:
-        captured.update(kwargs)
-        return AIResult(success=True, text="ok", session_id="s1")
-
-    monkeypatch.setattr(chat_mod, "call_ai", fake_call_ai)
-    _seen, on_delta = deltas()
-
-    await chat_mod.chat_with_ai(
-        job_id="job",
-        job_name="job",
-        build_number=1,
-        message="hi",
-        history=[],
-        ai_provider="openai",
-        ai_model="model",
-        session_id="s1",
-        on_delta=on_delta,
-    )
-
-    assert captured.get("on_delta") is on_delta
-
-
-@pytest.mark.asyncio
 async def test_resumed_server_credential_turn_streams_through_one_prompt_path(
     streaming_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from rootcoz import ai_catalog
+
     await storage.save_ai_session_source("srv", "alice", "openai", "server")
     client = FakeSidecar(
         input_tokens=5,
@@ -757,14 +604,12 @@ async def test_resumed_server_credential_turn_streams_through_one_prompt_path(
         text="whole",
         feed=FakeFeed(
             [
-                frame({"type": "turn_start", "turnId": "t1"}),
-                frame({"type": "text_delta", "turnId": "t1", "delta": "wh"}),
-                frame({"type": "turn_end", "turnId": "t1", "text": "whole"}),
+                ev("turn_start"),
+                ev("text_delta", delta="wh"),
+                ev("turn_end", text="whole"),
             ]
         ),
     )
-    from rootcoz import ai_catalog
-
     monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
     monkeypatch.setattr(ai_catalog, "check_server_provider_grant", AsyncMock())
     monkeypatch.setattr(
@@ -790,8 +635,7 @@ async def test_resumed_server_credential_turn_streams_through_one_prompt_path(
     assert result.text == "whole"
     assert result.usage is not None
     assert result.usage.output_tokens == 6
-    assert result.session_id == "srv"
-    assert result.transcript_session_id == "srv"
+    assert (result.session_id, result.transcript_session_id) == ("srv", "srv")
 
 
 # ---------------------------------------------------------------------------
@@ -841,114 +685,88 @@ def _clean_chat_globals() -> Iterator[None]:
     clear()
 
 
+async def _read_snapshot(job_id: str, username: str = "bob") -> str:
+    """Connect to `chat_stream`, verify handshake, read one frame, and close."""
+    response = await main.chat_stream(job_id, FakeRequest(username=username))  # type: ignore[arg-type]
+    iterator = response.body_iterator
+    try:
+        assert await anext(iterator) == ": connected\n\n"
+        return await anext(iterator)
+    finally:
+        await iterator.aclose()  # type: ignore[attr-defined]
+
+
+async def _drain_sse(subscription: Any, count: int) -> list[str]:
+    stream = main._queue_sse_events(
+        FakeRequest(), subscription, main._render_chat_frame, gap_event="chat-changed"
+    )
+    return [await anext(stream) for _ in range(count)]
+
+
 @pytest.mark.asyncio
-async def test_a_stream_that_joins_mid_turn_is_caught_up_in_one_frame() -> None:
-    # The turn claims the channel before its first fragment, so a browser stream
-    # that subscribes a tick later shows the whole answer, not just its tail.
+async def test_mid_turn_catch_up_replaces_stale_turn_and_clears_on_finish() -> None:
     on_delta = main._chat_delta_publisher("job5", "bob", 9)
     on_delta("Hel")
     on_delta("lo")
-
-    response = await main.chat_stream("job5", FakeRequest(username="bob"))  # type: ignore[arg-type]
-    iterator = response.body_iterator
-    assert await anext(iterator) == ": connected\n\n"
-    assert await anext(iterator) == (
+    assert await _read_snapshot("job5") == (
         'event: chat-delta\ndata: {"id": 9, "snapshot": "Hello"}\n\n'
     )
-    await iterator.aclose()  # type: ignore[attr-defined]
 
-
-@pytest.mark.asyncio
-async def test_the_catch_up_text_belongs_to_the_turn_in_flight() -> None:
-    main._chat_delta_publisher("job6", "bob", 9)("old answer")
-    main._chat_delta_publisher("job6", "bob", 10)("new")
-
-    response = await main.chat_stream("job6", FakeRequest(username="bob"))  # type: ignore[arg-type]
-    iterator = response.body_iterator
-    assert await anext(iterator) == ": connected\n\n"
-    assert await anext(iterator) == (
+    main._chat_delta_publisher("job5", "bob", 10)("new")
+    assert await _read_snapshot("job5") == (
         'event: chat-delta\ndata: {"id": 10, "snapshot": "new"}\n\n'
     )
-    await iterator.aclose()  # type: ignore[attr-defined]
+
+    main.publish_chat_delta("job5:bob", {"type": "refresh"})
+    assert main._chat_partials == {}
+    main._cleanup_chat_state("job5:bob")
+    assert "job5:bob" not in main._chat_deltas
 
 
 @pytest.mark.asyncio
 async def test_a_reconnect_mid_turn_catches_up_from_the_dropped_stream() -> None:
-    # A tab that reloads mid-turn: the last listener leaving must not discard the
-    # text, and fragments published while nobody listened are kept for it too.
+    # A tab reloading mid-turn keeps text published while no listener is attached.
     on_delta = main._chat_delta_publisher("job8", "bob", 12)
     on_delta("first ")
-    response = await main.chat_stream("job8", FakeRequest(username="bob"))  # type: ignore[arg-type]
-    iterator = response.body_iterator
-    assert await anext(iterator) == ": connected\n\n"
-    assert await anext(iterator) == (
+    assert await _read_snapshot("job8") == (
         'event: chat-delta\ndata: {"id": 12, "snapshot": "first "}\n\n'
     )
-    await iterator.aclose()  # type: ignore[attr-defined]
     assert "job8:bob" not in main._chat_deltas
 
     on_delta("second")  # no listener: the text is still kept
-
-    response = await main.chat_stream("job8", FakeRequest(username="bob"))  # type: ignore[arg-type]
-    iterator = response.body_iterator
-    assert await anext(iterator) == ": connected\n\n"
-    assert await anext(iterator) == (
+    assert await _read_snapshot("job8") == (
         'event: chat-delta\ndata: {"id": 12, "snapshot": "first second"}\n\n'
     )
-    await iterator.aclose()  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
-async def test_a_finished_turn_leaves_nothing_to_catch_up_with() -> None:
-    main._chat_delta_publisher("job7", "bob", 11)("done")
-    main.publish_chat_delta("job7:bob", {"type": "refresh"})
-    assert main._chat_partials == {}
-
-    # The turn opened the channel; with no stream reading it, its end drops it.
-    main._cleanup_chat_state("job7:bob")
-    assert "job7:bob" not in main._chat_deltas
-
-
-@pytest.mark.asyncio
-async def test_chat_stream_emits_chat_delta_and_chat_changed_frames() -> None:
-    subscription = _subscription()
-    request = FakeRequest()
-    subscription.queue.put_nowait({"id": 7, "delta": "hi"})
-    subscription.queue.put_nowait({"type": "refresh"})
-    stream = main._queue_sse_events(
-        request, subscription, main._render_chat_frame, gap_event="chat-changed"
-    )
-
-    chunks = [await anext(stream), await anext(stream), await anext(stream)]
-
-    assert chunks[0] == ": connected\n\n"
-    assert chunks[1] == 'event: chat-delta\ndata: {"id": 7, "delta": "hi"}\n\n'
-    assert chunks[2] == "event: chat-changed\ndata: refresh\n\n"
-
-
-@pytest.mark.asyncio
-async def test_chat_stream_reports_a_dropped_burst_as_a_change_notice(
+async def test_chat_stream_emits_frames_and_dropped_burst_notice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(main, "_SSE_KEEPALIVE_SECONDS", 0.01)
+    # Normal delta + refresh frames
+    sub = _subscription()
+    sub.queue.put_nowait({"id": 7, "delta": "hi"})
+    sub.queue.put_nowait({"type": "refresh"})
+    assert await _drain_sse(sub, 3) == [
+        ": connected\n\n",
+        'event: chat-delta\ndata: {"id": 7, "delta": "hi"}\n\n',
+        "event: chat-changed\ndata: refresh\n\n",
+    ]
     # (a) nothing queued, a burst was dropped: the notice is the gap report.
-    subscription = _subscription(dropped=3)
-    stream = main._queue_sse_events(
-        FakeRequest(), subscription, main._render_chat_frame, gap_event="chat-changed"
-    )
-    assert await anext(stream) == ": connected\n\n"
-    assert await anext(stream) == 'event: chat-changed\ndata: {"dropped": 3}\n\n'
-    assert await anext(stream) == ": keepalive\n\n"
-
+    assert await _drain_sse(_subscription(dropped=3), 3) == [
+        ": connected\n\n",
+        'event: chat-changed\ndata: {"dropped": 3}\n\n',
+        ": keepalive\n\n",
+    ]
     # (b) a payload queued behind the drop: the report precedes it.
-    subscription = _subscription(dropped=2)
-    subscription.queue.put_nowait({"type": "refresh"})
-    stream = main._queue_sse_events(
-        FakeRequest(), subscription, main._render_chat_frame, gap_event="chat-changed"
-    )
-    assert await anext(stream) == ": connected\n\n"
-    assert await anext(stream) == 'event: chat-changed\ndata: {"dropped": 2}\n\n'
-    assert await anext(stream) == "event: chat-changed\ndata: refresh\n\n"
+    sub = _subscription(dropped=2)
+    sub.queue.put_nowait({"type": "refresh"})
+    assert await _drain_sse(sub, 3) == [
+        ": connected\n\n",
+        'event: chat-changed\ndata: {"dropped": 2}\n\n',
+        "event: chat-changed\ndata: refresh\n\n",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1025,15 +843,21 @@ async def test_chat_stream_refuses_an_unauthenticated_username() -> None:
 
 
 @pytest.mark.asyncio
-async def test_second_stream_on_one_key_survives_the_first_closing() -> None:
+async def test_chat_stream_tracks_concurrent_subscribers_and_client_count() -> None:
+    before = main._sse_client_count()
     first = await main.chat_stream("job4", FakeRequest(username="bob"))  # type: ignore[arg-type]
-    second = await main.chat_stream("job4", FakeRequest(username="bob"))  # type: ignore[arg-type]
-    a, b = first.body_iterator, second.body_iterator
+    a = first.body_iterator
     assert await anext(a) == ": connected\n\n"
+    assert main._sse_client_count() == before + 1
+
+    second = await main.chat_stream("job4", FakeRequest(username="bob"))  # type: ignore[arg-type]
+    b = second.body_iterator
     assert await anext(b) == ": connected\n\n"
+    assert main._sse_client_count() == before + 2
 
     await a.aclose()  # type: ignore[attr-defined]
     assert "job4:bob" in main._chat_deltas  # the sibling still listens
+    assert main._sse_client_count() == before + 1
     frame_future = asyncio.ensure_future(anext(b))
     await asyncio.sleep(0)
     main.publish_chat_delta("job4:bob", {"id": 5, "delta": "still here"})
@@ -1041,16 +865,6 @@ async def test_second_stream_on_one_key_survives_the_first_closing() -> None:
 
     await b.aclose()  # type: ignore[attr-defined]
     assert "job4:bob" not in main._chat_deltas
-
-
-@pytest.mark.asyncio
-async def test_sse_client_count_counts_a_chat_delta_subscriber_once() -> None:
-    before = main._sse_client_count()
-    response = await main.chat_stream("job5", FakeRequest(username="bob"))  # type: ignore[arg-type]
-    iterator = response.body_iterator
-    assert await anext(iterator) == ": connected\n\n"
-    assert main._sse_client_count() == before + 1
-    await iterator.aclose()  # type: ignore[attr-defined]
     assert main._sse_client_count() == before
 
 
@@ -1110,24 +924,30 @@ async def _row(message_id: int) -> dict[str, Any]:
         return dict(await cursor.fetchone())
 
 
-async def _prepare_job(job_id: str, username: str = "alice") -> None:
-    """A job with a stored result, an allow-listed reviewer and a live session."""
-    await storage.create_user(username, role="reviewer", can_use_server_providers=True)
-    await storage.save_result(
-        job_id,
-        "",
-        "completed",
-        {
-            "status": "completed",
-            "summary": "t",
-            "failures": [],
-            "ai_provider": "claude",
-            "ai_model": "sonnet-4",
-        },
-    )
-    await storage.save_ai_session_source(
-        f"session-{job_id}", username, "claude", "server"
-    )
+async def _prepare_session(
+    job_id: str, username: str = "alice", *, admin: bool = False
+) -> str:
+    """Seed a user, optional job result, and a live server-pinned chat session."""
+    session_id = "admin-session" if admin else f"session-{job_id}"
+    if admin:
+        await storage.create_admin_user(username)
+    else:
+        await storage.create_user(
+            username, role="reviewer", can_use_server_providers=True
+        )
+        await storage.save_result(
+            job_id,
+            "",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "t",
+                "failures": [],
+                "ai_provider": "claude",
+                "ai_model": "sonnet-4",
+            },
+        )
+    await storage.save_ai_session_source(session_id, username, "claude", "server")
     await storage.add_chat_message(
         job_id,
         "assistant",
@@ -1135,15 +955,15 @@ async def _prepare_job(job_id: str, username: str = "alice") -> None:
         username=username,
         ai_provider="claude",
         ai_model="sonnet-4",
-        session_id=f"session-{job_id}",
+        session_id=session_id,
     )
+    return session_id
 
 
 def _patch_chat_processing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Everything `_process_chat_message` reaches besides the AI call itself."""
     monkeypatch.setattr(
-        "rootcoz.engine.chat.ensure_chat_workspace",
-        lambda job_id, username="": __import__("pathlib").Path("/tmp"),
+        "rootcoz.engine.chat.ensure_chat_workspace", lambda *_a, **_k: Path("/tmp")
     )
     monkeypatch.setattr(
         "rootcoz.engine.chat.clone_chat_repos", AsyncMock(return_value=False)
@@ -1161,137 +981,92 @@ def _patch_chat_processing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _run_chat_turn(
-    monkeypatch: pytest.MonkeyPatch, fake_chat: Any, *, job_id: str, username: str
-) -> tuple[int, list[str]]:
-    """Run one `_process_chat_message` and return the assistant row plus its frames."""
+    monkeypatch: pytest.MonkeyPatch,
+    fake_chat: Any,
+    *,
+    job_id: str,
+    username: str,
+    admin: bool = False,
+) -> tuple[int, list[Any]]:
+    """Run one job or admin chat turn and return the assistant id plus its frames."""
     from rootcoz.engine import chat as chat_mod
 
-    monkeypatch.setattr(chat_mod, "chat_with_ai", fake_chat)
+    monkeypatch.setattr(
+        chat_mod, "admin_chat_with_ai" if admin else "chat_with_ai", fake_chat
+    )
     _patch_chat_processing(monkeypatch)
     channel = main._chat_delta_channel(job_id, username)
-    frames: list[str] = []
+    frames: list[Any] = []
+    pair_kwargs: dict[str, Any] = {"username": username}
+    if not admin:
+        pair_kwargs.update(ai_provider="claude", ai_model="sonnet-4")
     user_id, assistant_id = await storage.add_chat_message_pair(
-        job_id, "hello", username=username, ai_provider="claude", ai_model="sonnet-4"
+        job_id, "hello", **pair_kwargs
     )
+    common = {
+        "user_msg_id": user_id,
+        "assistant_msg_id": assistant_id,
+        "message": "hello",
+        "ai_provider_override": "claude",
+        "ai_model_override": "sonnet-4",
+        "username": username,
+    }
     async with channel.subscribe() as subscription:
-        await main._process_chat_message(
-            job_id=job_id,
-            user_msg_id=user_id,
-            assistant_msg_id=assistant_id,
-            message="hello",
-            ai_provider_override="claude",
-            ai_model_override="sonnet-4",
-            username=username,
-        )
+        if admin:
+            await main._process_admin_chat_message(**common)
+        else:
+            await main._process_chat_message(job_id=job_id, **common)
         while not subscription.queue.empty():
             frames.append(subscription.queue.get_nowait())
     return assistant_id, frames
 
 
 @pytest.mark.asyncio
-async def test_streamed_reply_persists_turn_end_text_once(
-    chat_db: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("job_completed", id="job-completed"),
+        pytest.param("job_failed", id="job-failed"),
+        pytest.param("admin_completed", id="admin-completed"),
+    ],
+)
+async def test_streamed_turn_persists_final_content_and_publishes_deltas(
+    mode: str, chat_db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job_id = "stream-once"
-    await _prepare_job(job_id)
-    published: list[dict[str, Any]] = []
-
-    async def fake_chat(**kwargs: Any) -> tuple[bool, str, str | None]:
-        published.append({"on_delta": bool(kwargs.get("on_delta"))})
-        kwargs["on_delta"]("Hel")
-        kwargs["on_delta"]("lo")
-        return True, "Hello world", f"session-{job_id}"
-
-    assistant_id, frames = await _run_chat_turn(
-        monkeypatch, fake_chat, job_id=job_id, username="alice"
-    )
-
-    assert published == [{"on_delta": True}]
-    assert frames == [
-        {"id": assistant_id, "delta": "Hel"},
-        {"id": assistant_id, "delta": "lo"},
-    ]
-    stored = await _row(assistant_id)
-    assert stored["content"] == "Hello world"  # never the fragment concatenation
-    assert stored["status"] == "completed"
-
-
-@pytest.mark.asyncio
-async def test_failed_streamed_turn_stores_the_error_surface(
-    chat_db: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    job_id = "stream-fail"
-    await _prepare_job(job_id)
     notified: list[str] = []
     monkeypatch.setattr(
         main, "notify_chat_changed", lambda job, username="": notified.append(job)
     )
+    admin = mode == "admin_completed"
+    succeeded = mode != "job_failed"
+    job_id = main.ADMIN_CHAT_JOB_ID if admin else f"stream-{mode}"
+    session_id = await _prepare_session(job_id, admin=admin)
+    chunks = ("ad", "min") if admin else (("Hel", "lo") if succeeded else ("par",))
 
     async def fake_chat(**kwargs: Any) -> tuple[bool, str, str | None]:
-        kwargs["on_delta"]("par")
+        assert callable(kwargs.get("on_delta"))
+        for chunk in chunks:
+            kwargs["on_delta"](chunk)
+        if succeeded:
+            return True, ("admin answer" if admin else "Hello world"), session_id
         return False, "sidecar unavailable", None
 
-    assistant_id, _frames = await _run_chat_turn(
-        monkeypatch, fake_chat, job_id=job_id, username="alice"
+    assistant_id, frames = await _run_chat_turn(
+        monkeypatch, fake_chat, job_id=job_id, username="alice", admin=admin
     )
-
-    stored = await _row(assistant_id)
-    assert stored["status"] == "failed"
-    # The error surface is unchanged: the existing formatter's sentence, never a
-    # half-streamed fragment.
-    assert stored["content"] == "Error: AI call failed. Please try again."
-    assert job_id in notified
-
-
-@pytest.mark.asyncio
-async def test_process_admin_chat_message_publishes_deltas(
-    chat_db: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from rootcoz.engine import chat as chat_mod
-
-    job_id = main.ADMIN_CHAT_JOB_ID
-    await storage.create_admin_user("alice")
-    # A turn is pinned to the session's own pair: without one, the processor
-    # answers 409 "Start a new chat session first" and emits nothing.
-    await storage.save_ai_session_source("admin-session", "alice", "claude", "server")
-    await storage.add_chat_message(
-        job_id,
-        "assistant",
-        "",
-        username="alice",
-        ai_provider="claude",
-        ai_model="sonnet-4",
-        session_id="admin-session",
-    )
-    channel = main._chat_delta_channel(job_id, "alice")
-    frames: list[str] = []
-
-    async def fake_chat(**kwargs: Any) -> tuple[bool, str, str | None]:
-        kwargs["on_delta"]("ad")
-        kwargs["on_delta"]("min")
-        return True, "admin answer", "admin-session"
-
-    monkeypatch.setattr(chat_mod, "admin_chat_with_ai", fake_chat)
-    _patch_chat_processing(monkeypatch)
-    user_id, assistant_id = await storage.add_chat_message_pair(
-        job_id, "hello", username="alice"
-    )
-    async with channel.subscribe() as subscription:
-        await main._process_admin_chat_message(
-            user_msg_id=user_id,
-            assistant_msg_id=assistant_id,
-            message="hello",
-            ai_provider_override="claude",
-            ai_model_override="sonnet-4",
-            username="alice",
-        )
-        while not subscription.queue.empty():
-            frames.append(subscription.queue.get_nowait())
-
-    assert frames == [
-        {"id": assistant_id, "delta": "ad"},
-        {"id": assistant_id, "delta": "min"},
-    ]
+    if succeeded:
+        assert frames == [{"id": assistant_id, "delta": c} for c in chunks]
+        if not admin:
+            stored = await _row(assistant_id)
+            assert (
+                stored["content"] == "Hello world"
+            )  # never the fragment concatenation
+            assert stored["status"] == "completed"
+    else:
+        stored = await _row(assistant_id)
+        assert stored["status"] == "failed"
+        assert stored["content"] == "Error: AI call failed. Please try again."
+        assert job_id in notified
 
 
 @pytest.mark.asyncio
@@ -1302,11 +1077,16 @@ async def test_streamed_reply_records_usage_once_with_real_tokens(
     from rootcoz.engine import chat as chat_mod
 
     recorded: list[AIResult] = []
+    forwarded_on_delta: list[Any] = []
+
+    def on_delta(_fragment: str) -> None:
+        return None
 
     async def fake_call_ai(prompt: str, **kwargs: Any) -> AIResult:
-        on_delta = kwargs.get("on_delta")
-        if on_delta is not None:
-            on_delta("Hel")
+        cb = kwargs.get("on_delta")
+        forwarded_on_delta.append(cb)
+        if cb is not None:
+            cb("Hel")
         return AIResult(
             success=True,
             text="Hello world",
@@ -1330,9 +1110,10 @@ async def test_streamed_reply_records_usage_once_with_real_tokens(
         ai_provider="claude",
         ai_model="sonnet-4",
         session_id="s1",
-        on_delta=lambda _fragment: None,
+        on_delta=on_delta,
     )
 
+    assert forwarded_on_delta == [on_delta]
     assert (ok, text, session) == (True, "Hello world", "s1")
     assert len(recorded) == 1
     assert recorded[0].usage is not None

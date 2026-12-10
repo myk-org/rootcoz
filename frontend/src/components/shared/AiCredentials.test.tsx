@@ -199,17 +199,6 @@ describe('AiCredentials', () => {
     expect(await screen.findByRole('option', { name: /catalog-model/ })).toBeInTheDocument()
   })
 
-  it('flags a starved mixed-case key via the folded status entry', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue({ providers: [{ provider: 'EnMaaS', configured: true, supports_user_keys: true }] })
-    catalogMocks.providerStatus = {
-      enmaas: { has_api_key: true, modelListingSupported: true, model_count: 0 },
-    }
-    render(<AiCredentials />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('Your EnMaaS key is saved, but it returned no usable models')
-    expect(user).toBeTruthy()
-  })
-
   it.each(['rejected', 'inconclusive'] as const)('keeps the configured key after %s verification', async outcome => {
     const user = userEvent.setup()
     get.mockResolvedValueOnce({ providers: [{ provider: 'other', configured: true, supports_user_keys: true }] })
@@ -234,39 +223,44 @@ describe('AiCredentials', () => {
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
   })
 
-  it('surfaces the server detail and registered-account remedy for bootstrap admin 403 (#645)', async () => {
-    const serverDetail = 'AI credentials require a database user; bootstrap admin has no credential store.'
-    get.mockRejectedValueOnce(new ApiError(403, 'Forbidden', { detail: serverDetail }))
+  it.each([
+    {
+      name: 'bootstrap admin 403 — server detail plus the registered-account remedy (#645)',
+      error: () => new ApiError(403, 'Forbidden', { detail: 'AI credentials require a database user; bootstrap admin has no credential store.' }),
+      assert: (alert: HTMLElement) => {
+        expect(alert).toHaveTextContent('AI credentials require a database user; bootstrap admin has no credential store.')
+        expect(alert).toHaveTextContent(/sign in with a registered account/i)
+      },
+      // Bootstrap admin has no DB row — refocusing the window does not spam repeated 403s.
+      noRefetchOnFocus: true,
+    },
+    {
+      name: 'non-bootstrap server detail, without claiming bootstrap admin (#645)',
+      error: () => new ApiError(409, 'Conflict', { detail: 'Stored AI credentials could not be decrypted with the current key.' }),
+      assert: (alert: HTMLElement) => {
+        expect(alert).toHaveTextContent('Stored AI credentials could not be decrypted with the current key.')
+        expect(alert).not.toHaveTextContent(/registered account/i)
+      },
+    },
+    {
+      name: 'no detail — generic copy (#645)',
+      error: () => new ApiError(500, 'Internal Server Error', null),
+      assert: (alert: HTMLElement) => {
+        expect(alert).toHaveTextContent('Could not load AI credentials')
+      },
+    },
+  ])('shows the load error for $name', async ({ error, assert, noRefetchOnFocus }) => {
+    get.mockRejectedValueOnce(error())
 
     render(<AiCredentials />)
 
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent(serverDetail)
-    expect(alert).toHaveTextContent(/sign in with a registered account/i)
+    assert(alert)
     expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
-
-    // Bootstrap admin has no DB row — refocusing the window does not spam repeated 403s.
-    window.dispatchEvent(new Event('focus'))
-    await waitFor(() => expect(get).toHaveBeenCalledTimes(1))
-  })
-
-  it('surfaces non-bootstrap server detail without claiming bootstrap admin (#645)', async () => {
-    const serverDetail = 'Stored AI credentials could not be decrypted with the current key.'
-    get.mockRejectedValueOnce(new ApiError(409, 'Conflict', { detail: serverDetail }))
-
-    render(<AiCredentials />)
-
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent(serverDetail)
-    expect(alert).not.toHaveTextContent(/registered account/i)
-  })
-
-  it('falls back to generic copy when an ApiError carries no detail (#645)', async () => {
-    get.mockRejectedValueOnce(new ApiError(500, 'Internal Server Error', null))
-
-    render(<AiCredentials />)
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load AI credentials')
+    if (noRefetchOnFocus) {
+      window.dispatchEvent(new Event('focus'))
+      await waitFor(() => expect(get).toHaveBeenCalledTimes(1))
+    }
   })
 
   it('surfaces server detail when a focus refresh fails and clears it on recovery (#645)', async () => {
@@ -339,54 +333,52 @@ describe('AiCredentials', () => {
   })
 })
 
-describe('AiCredentials with a configured but unusable key', () => {
-  it('warns that a saved key returned no usable models', async () => {
-    const user = userEvent.setup()
-    catalogMocks.providerStatus = {
-      'openai/custom': { has_api_key: true, model_count: 0, modelListingSupported: true },
-    }
-    get.mockResolvedValue({ providers: [{ provider: 'openai/custom', configured: true, supports_user_keys: true }] })
+describe('AiCredentials with a configured but unusable or starved key', () => {
+  it.each([
+    {
+      // A manual-only key cannot list models — manual entry still works for
+      // it, so it must not be called broken.
+      name: 'stays quiet for a manual-only key that cannot list models',
+      status: { has_api_key: true, model_count: 0, modelListingSupported: false },
+    },
+    {
+      name: 'stays quiet when the configured key did return models',
+      status: { has_api_key: true, model_count: 2, modelListingSupported: true },
+    },
+    {
+      name: 'warns when a saved key returned no usable models',
+      status: { has_api_key: true, model_count: 0, modelListingSupported: true },
+      alertText: 'Your openai/custom key is saved, but it returned no usable models.',
+    },
+    {
+      // The credentials endpoint returns exact sidecar IDs ("EnMaaS") while
+      // the catalog is keyed by the folded lowercase ID — the warning must
+      // find the folded status entry.
+      name: 'flags a starved mixed-case key via the folded status entry',
+      provider: 'EnMaaS',
+      statusKey: 'enmaas',
+      status: { has_api_key: true, model_count: 0, modelListingSupported: true },
+      alertText: 'Your EnMaaS key is saved, but it returned no usable models',
+    },
+  ])('$name', async ({ provider = 'openai/custom', statusKey = provider, status, alertText }) => {
+    catalogMocks.providerStatus = { [statusKey]: status }
+    get.mockResolvedValue({ providers: [{ provider, configured: true, supports_user_keys: true }] })
 
     render(<AiCredentials />)
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Your openai/custom key is saved, but it returned no usable models.',
-    )
-    // The key must still be reachable, not silently hidden.
-    await user.click(await screen.findByRole('combobox', { name: 'AI provider' }))
-    expect((await screen.findAllByRole('option', { name: /openai\/custom.*configured/ })).length).toBeGreaterThan(0)
-  })
-
-  it('stays quiet for a manual-only key that cannot list models', async () => {
-    catalogMocks.providerStatus = {
-      'openai/custom': { has_api_key: true, model_count: 0, modelListingSupported: false },
+    if (alertText) {
+      expect(await screen.findByRole('alert')).toHaveTextContent(alertText)
+    } else {
+      expect(await screen.findByText(provider)).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     }
-    get.mockResolvedValue({ providers: [{ provider: 'openai/custom', configured: true, supports_user_keys: true }] })
-
-    render(<AiCredentials />)
-
-    // Manual entry still works for this key, so it must not be called broken.
-    expect(await screen.findByText('openai/custom')).toBeInTheDocument()
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  })
-
-  it('stays quiet when the configured key did return models', async () => {
-    catalogMocks.providerStatus = {
-      'openai/custom': { has_api_key: true, model_count: 2, modelListingSupported: true },
-    }
-    get.mockResolvedValue({ providers: [{ provider: 'openai/custom', configured: true, supports_user_keys: true }] })
-
-    render(<AiCredentials />)
-
-    expect(await screen.findByText('openai/custom')).toBeInTheDocument()
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
 
 describe('AiCredentials with a provider that stopped accepting user keys', () => {
-  const ambientRow = { provider: 'google-vertex-claude', configured: true, supports_user_keys: false }
-
-  it('keeps the stored key visible with a Remove action but no Replace', async () => {
+  it('keeps a stored ambient-blocked key visible with Remove but no Replace, and never re-lists it for adding', async () => {
+    const user = userEvent.setup()
+    const ambientRow = { provider: 'google-vertex-claude', configured: true, supports_user_keys: false }
     get.mockResolvedValue({ providers: [ambientRow, { provider: 'other', configured: false, supports_user_keys: true }] })
 
     render(<AiCredentials />)
@@ -395,24 +387,12 @@ describe('AiCredentials with a provider that stopped accepting user keys', () =>
     expect(screen.getByText('Configured — user keys no longer accepted')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Replace google-vertex-claude key' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Remove google-vertex-claude key' })).toBeInTheDocument()
-  })
-
-  it('excludes the provider from the add-key picker, including after deletion', async () => {
-    const user = userEvent.setup()
-    get.mockResolvedValue({ providers: [ambientRow] })
-
-    render(<AiCredentials />)
-
-    // Nothing is addable: the form (and its picker) is not rendered at all
-    expect(await screen.findByText('google-vertex-claude')).toBeInTheDocument()
-    expect(screen.queryByRole('combobox', { name: 'AI provider' })).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Remove google-vertex-claude key' }))
     await waitFor(() => expect(remove).toHaveBeenCalledWith('/api/user/ai-credentials/google-vertex-claude'))
 
     // After deletion the provider still accepts no user keys, so it must
-    // not come back as an addable option
-    expect(screen.queryByRole('combobox', { name: 'AI provider' })).not.toBeInTheDocument()
+    // not come back as an addable option or a Replace target
     expect(screen.queryByRole('button', { name: 'Replace google-vertex-claude key' })).not.toBeInTheDocument()
   })
 

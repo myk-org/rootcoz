@@ -80,7 +80,7 @@ Roles reported by `auth whoami` are `viewer`, `reviewer`, `operator`, and `admin
 | `rootcoz config filter-presets update ID [--name NAME] [--filters FILTERS_JSON]` | Rename a preset and/or replace its filters. Requires a server. |
 | `rootcoz config filter-presets delete ID` | Delete a preset you own (personal) or any server preset (operator+). Requires a server. |
 
-Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries, and a shared `[defaults]` table merged into every server. Per-server keys include `url`, `username`, `api_key`, `no_verify_ssl`, `ai_provider`, `ai_model`, `jenkins_*`, the Jira *destination* keys (`jira_project_key`, `jira_security_level`, `jira_site_url`, `atlassian_oauth_cloud_id`, `jira_max_results`, `enable_jira`), `github_token`, `peers`, `additional_repos`, `labels`, `prow_url`, `gcs_bucket`, and `greenwave_waiver_comment` (used as the optional CLI default for `rootcoz push --plugin greenwave` when `--waiver-comment` is omitted; passing explicit blank `--waiver-comment ""` suppresses it and renders the server's `GREENWAVE_DEFAULT_WAIVER_COMMENT` template — the job's `waiver` metadata, not the CLI, supplies `subject_type`, `subject_identifier`, `product_version`, and the allowed `testcases`). Jira *credentials* are not CLI config keys: `jira_token`, `jira_email` and `jira_sa_token` are the account's saved tokens (`Settings` → `Tracker Tokens`), or Server Settings for the deployment. See [Configuration Reference](configuration-reference.html) for the full list.
+Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries, and a shared `[defaults]` table merged into every server. Per-server keys include `url`, `username`, `api_key`, `no_verify_ssl`, `ai_provider`, `ai_model`, `ai_thinking_level`, `jenkins_*`, the Jira *destination* keys (`jira_project_key`, `jira_security_level`, `jira_site_url`, `atlassian_oauth_cloud_id`, `jira_max_results`, `enable_jira`), `github_token`, `peers`, `additional_repos`, `labels`, `prow_url`, `gcs_bucket`, and `greenwave_waiver_comment` (used as the optional CLI default for `rootcoz push --plugin greenwave` when `--waiver-comment` is omitted; passing explicit blank `--waiver-comment ""` suppresses it and renders the server's `GREENWAVE_DEFAULT_WAIVER_COMMENT` template — the job's `waiver` metadata, not the CLI, supplies `subject_type`, `subject_identifier`, `product_version`, and the allowed `testcases`). Jira *credentials* are not CLI config keys: `jira_token`, `jira_email` and `jira_sa_token` are the account's saved tokens (`Settings` → `Tracker Tokens`), or Server Settings for the deployment. See [Configuration Reference](configuration-reference.html) for the full list.
 
 5. **Submit analyses.**
 
@@ -89,12 +89,14 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | Option | Purpose |
 | --- | --- |
 | `--source` | `jenkins` (default), `file`, `prow`, or `raw`. |
-| `--job-name`, `-j` | Job name, and the value exported as the `job_name` tag on Datadog events and metrics (`--name` sets only the dashboard display name). Required for `jenkins` and `prow`; optional override for `file` and `raw` (`file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`; `raw` falls back to `--name` or `raw-analysis-<id>` when omitted). |
-| `--build-number`, `-b` | Build number, or Prow build ID as a numeric string. Required for `jenkins` and `prow`. `file` and `raw` have no CI build number, so they export `build_number:0`. |
+| `--job-name`, `-j` | Stable pipeline job name used for history, auto-review, metadata, and the `job_name` tag on Datadog events and metrics (kept separate from the `--name` UI display name). Required for `jenkins` and `prow`; optional override for `file` and `raw` (`file` otherwise derives from JUnit `<testsuite name>`, falling back to `file-analysis-<id>`; `raw` falls back to `--name` or `raw-analysis-<id>` when omitted). |
+| `--build-number`, `-b` | Build number (positive integer for `jenkins`, `file`, or `raw`), or Prow build ID as a numeric string. Required for `jenkins` and `prow`; optional for `file` and `raw` (defaults to `0` when omitted). |
+| `--build-url`, `--ci-build-url` | Optional CI build URL (`http://` or `https://`, up to 2,048 characters; credentials, query strings, and fragments stripped) for `file` and `raw` uploads. Shown as the CI build link in RootCoz and in Datadog events. |
 | `--file`, `-f` | Path to a JUnit XML file. Required for `file`. |
 | `--prow-url`, `--gcs-bucket`, `--gcs-prefix` | Prow Deck URL, artifact bucket, and object prefix. `PROW_URL` and `GCS_BUCKET` also come from the environment. |
-| `--name`, `-n` | Display name on the dashboard. |
+| `--name`, `-n` | Human-readable display name shown in the UI (kept separate from `--job-name`). |
 | `--provider`, `--model` | Exact provider ID and model to use. |
+| `--ai-thinking-level` | Thinking effort for reasoning models (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Also read from `AI_THINKING_LEVEL` or `ai_thinking_level` in `config.toml`. |
 | `--jira` / `--no-jira` | Enable or disable Jira integration for this run. |
 | `--jenkins-url`, `--jenkins-user`, `--jenkins-password` | Jenkins credentials. `JENKINS_URL`, `JENKINS_USER`, `JENKINS_PASSWORD`. |
 | `--jenkins-ssl-verify` / `--no-jenkins-ssl-verify`, `--jenkins-timeout`, `--jenkins-artifacts-max-size-mb` | Jenkins transport tuning. |
@@ -106,13 +108,13 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--ai-call-timeout` | AI timeout in minutes. |
 | `--raw-prompt` | Extra instructions appended to the AI prompt. |
 | `--issue-prompt` | Custom issue-generation prompt, overriding `.rootcoz/ROOTCOZ_ISSUE_PROMPT.md`. |
-| `--peers` | Peer models as `"provider:model,provider:model"`. |
+| `--peers` | Peer models as `"provider:model[:thinking=level],..."` (e.g. `"claude:claude-sonnet-4-6:thinking=high,gemini:gemini-2.5-pro"`). |
 | `--peer-analysis-max-rounds` | Debate rounds, 1-10. Server default is 3. |
 | `--additional-repos` | Extra context repos as `"name:url,name:url"`. |
 | `--wait` / `--no-wait`, `--poll-interval`, `--max-wait` | Wait for a still-running Jenkins build. |
 | `--max-concurrent` | Cap concurrent AI calls. `0` keeps the config or server default. |
 | `--failures`, `--passed-tests`, `--skipped-tests` | JSON arrays of raw test entries. Accepted only with `--source raw`; any other source rejects them with a validation error. `--source raw` requires at least one of the three. |
-| `--tag` | Categorization tag. Repeatable. RootCoz-only — not forwarded to external exporters such as Datadog; use `--team`, `--tier`, and `--version` for job metadata that is exported. |
+| `--tag` | Categorization tag. Repeatable. User-provided tags are also sanitized and forwarded to Datadog events (`KEY=VALUE` becomes `key:value`; reserved taxonomy keys such as `job_name`, `build_number`, `team`, `tier`, `version`, `tfa.*`, and `rootcoz.*` are skipped). Use `--team`, `--tier`, and `--version` for structured metadata dimensions exported on both events and `rootcoz.jobs.by_metadata`. |
 | `--label`, `-l` | Job metadata label merged on analyze. Repeatable, and distinct from `--tag`. RootCoz-only filtering field, not forwarded to external exporters such as Datadog. |
 | `--team` | Owning team for `job_metadata.team` (≤ 64 chars). Precedence: request → `metadata-rules.yaml` → empty; never overwrites an existing non-NULL stored value. |
 | `--tier` | Service tier for `job_metadata.tier` (≤ 32 chars). Same precedence as `--team`. |
@@ -133,7 +135,7 @@ Related lifecycle commands:
 | Command | Flags | Purpose |
 | --- | --- | --- |
 | `list` | `--limit`/`-l` (50), `--analysis-state` | Recent jobs. Without `--analysis-state`, both `submitted` and `analyzed` jobs are returned; pass `--analysis-state analyzed` to restrict it. |
-| `dashboard` | `--label`/`-l` (repeatable), `--exclude-tag` (repeatable), `--submitted-by` (repeatable, substring match), `--search`/`-s`, `--review-status` (`all`, `reviewed`, `not_reviewed`), `--analysis-state`, `--test-result` (`all`, `has_failures`, `passed`, `no_failures`), `--test-name`, `--test-name-mode` (`contains`, `exact`, `starts_with`, `ends_with`), `--limit` (500) | Jobs with failure counts and review progress. `--submitted-by` matches the original submitter as a case-insensitive (ASCII) substring, e.g. `--submitted-by yuva` finds both `yuval` and `yuvalb`. `--test-name` keeps only jobs where a failing test matches the text, which is literal (a `*` is a character); `--test-name-mode` says how it matches and defaults to `contains`. `--test-result` filters by test outcome: `has_failures` matches any run with at least one failure, including non-completed, child-job, and console-only failures; `passed` matches `completed` runs with zero failures and at least one passed test; `no_failures` matches `completed` runs with zero failures (including passed, skipped-only, and zero-test runs, while excluding non-completed runs such as `failed`, `aborted`, `running`, `pending`, `waiting`, and `timeout`); omit or pass `all` for no filter. `--review-status` filters by failure review state: `reviewed` matches runs with at least one saved review record; `not_reviewed` matches runs with at least one failure and zero reviewed failures (excluding zero-failure runs such as all-passed, skipped-only, and zero-test runs); omit or pass `all` for no filter. |
+| `dashboard` | `--label`/`-l` (repeatable), `--exclude-tag` (repeatable), `--submitted-by` (repeatable, substring match), `--search`/`-s`, `--review-status` (`all`, `reviewed`, `not_reviewed`, `partially_reviewed`, `has_unreviewed`, `fully_reviewed`), `--analysis-state`, `--test-result` (`all`, `has_failures`, `passed`, `no_failures`), `--test-name`, `--test-name-mode` (`contains`, `exact`, `starts_with`, `ends_with`), `--limit` (500) | Jobs with failure counts and review progress. `--submitted-by` matches the original submitter as a case-insensitive (ASCII) substring, e.g. `--submitted-by yuva` finds both `yuval` and `yuvalb`. `--test-name` keeps only jobs where a failing test matches the text, which is literal (a `*` is a character); `--test-name-mode` says how it matches and defaults to `contains`. `--test-result` filters by test outcome: `has_failures` matches any run with at least one failure, including non-completed, child-job, and console-only failures; `passed` matches `completed` runs with zero failures and at least one passed test; `no_failures` matches `completed` runs with zero failures (including passed, skipped-only, and zero-test runs, while excluding non-completed runs such as `failed`, `aborted`, `running`, `pending`, `waiting`, and `timeout`); omit or pass `all` for no filter. `--review-status` filters by failure review state: `reviewed` matches runs with at least one saved review record; `not_reviewed` matches failing runs with zero reviewed failures (excluding zero-failure runs such as all-passed, skipped-only, and zero-test runs); `partially_reviewed` matches failing runs with at least one reviewed failure and at least one unreviewed one; `has_unreviewed` matches failing runs with at least one unreviewed failure (`not_reviewed` plus `partially_reviewed`); `fully_reviewed` matches failing runs where every failure is reviewed; omit or pass `all` for no filter. |
 | `submitters` | `--json` | Submitter names shown on the dashboard, one per line (sorted, deduped case-insensitively). |
 | `test-names` | `--query`/`-q` (name fragment), `--limit` (20, max 100), `--json` | The most frequent failing test names matching the query, one `<failure_count>\t<test_name>` per line. With no query you get the top failing names. Use it to find the exact spelling for `--test-name`. |
 | `show JOB_ID` | `--full`/`-f`, `--fields` | Summary by default, full JSON with `--full`, or a sparse projection with `--fields`. |
@@ -233,13 +235,13 @@ Repeatable `--attach PATH` reads regular non-symlink local files up to 3 files, 
 
 | Command | Flags | Purpose |
 | --- | --- | --- |
-| `rootcoz chat init JOB_ID` | `--provider`/`-p`, `--model`/`-m` (both required), `--server-credentials` | Start a job-scoped chat and wait up to ten minutes for its workspace and session to be ready. |
+| `rootcoz chat init JOB_ID` | `--provider`/`-p`, `--model`/`-m` (both required), `--thinking-level`, `--server-credentials` | Start a job-scoped chat and wait up to ten minutes for its workspace and session to be ready. |
 | `rootcoz chat send JOB_ID MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Send a message and wait up to ten minutes for the reply; a message sent while the workspace is being prepared answers `425` naming the phase. A turn the server accepted with a recorded error prints its reply followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, the same notice `rootcoz chat history` shows as a `[SYSTEM]` row. |
 | `rootcoz chat history JOB_ID` | `--limit`/`-l` (200) | Full transcript. |
 | `rootcoz chat abort JOB_ID` | — | Stop the message being processed. |
 | `rootcoz chat clear JOB_ID` | — | Delete job chat history; refused with `425` while the workspace is being prepared. |
 | `rootcoz chat close JOB_ID` | — | Signal you left the chat view. |
-| `rootcoz admin-chat init` | `--provider`/`-p`, `--model`/`-m` (both required), `--server-credentials` | Start a server-wide admin chat. |
+| `rootcoz admin-chat init` | `--provider`/`-p`, `--model`/`-m` (both required), `--thinking-level`, `--server-credentials` | Start a server-wide admin chat. |
 | `rootcoz admin-chat send MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Ask a cross-job question; a warned turn prints the same `Note:` line as `chat send`. |
 | `rootcoz admin-chat history` | `--limit`/`-l` (200) | Admin transcript. |
 | `rootcoz admin-chat clear` | — | Clear admin history and saved artifacts. |
@@ -259,7 +261,7 @@ See [Use Server Chat for Cross-Job Analysis](use-server-chat-for-cross-job-analy
 | `--status` | Job status. |
 | `--tags` | Comma-separated include list. |
 | `--exclude-tags` | Comma-separated exclude list. |
-| `--review-status` | `reviewed` (runs with at least one saved review record) or `not_reviewed` (runs with at least one failure and zero reviewed failures, excluding zero-failure runs). |
+| `--review-status` | `all` (or omitted) for no filter; `reviewed` (runs with at least one saved review record); `not_reviewed` (failing runs with zero reviewed failures, excluding zero-failure runs); `partially_reviewed` (failing runs with at least one reviewed and at least one unreviewed failure); `has_unreviewed` (failing runs with at least one unreviewed failure, i.e. `not_reviewed` plus `partially_reviewed`); `fully_reviewed` (failing runs where every failure is reviewed). |
 | `--submitted-by` | Submitter; can repeat and matches as a case-insensitive (ASCII) substring. |
 | `--analysis-state` | `submitted` or `analyzed`; without it both are reported. |
 | `--test-result` | `has_failures` (any run with at least one failure, including non-completed, child-job, and console-only failures), `passed` (`completed` runs with zero failures and at least one passed test), or `no_failures` (`completed` runs with zero failures, including skipped-only and zero-test runs, while excluding non-completed runs such as `failed`, `aborted`, `running`, `pending`, `waiting`, and `timeout`); `all` or omitted applies no filter. Both `passed` and `no_failures` enforce `status=completed` across `totals`, `overrides`, and `issues`. |
@@ -302,6 +304,15 @@ See [Use Server Chat for Cross-Job Analysis](use-server-chat-for-cross-job-analy
 | `settings test INTEGRATION` | — | Test a connection (`jenkins`, `jira`, `github`, `reportportal`, `datadog`, `greenwave`, `prow`) with the current effective settings; prints `OK`/`FAILED` plus per-detail lines and exits `1` on failure. The `greenwave` test exercises the selected auth mode and reports it. Admin only. |
 | `settings export` | `--include-sensitive`, `--output`/`-o` | Write the DB-stored settings to a JSON document (stdout without `--output`). Secrets are excluded unless `--include-sensitive`; without it, embedded credentials (repo `@token`s, URL userinfo) are stripped from the export. An `--output` file is written with owner-only `0600` permissions. |
 | `settings import` | `--input`/`-i` (required), `--dry-run` | Apply an export document. Validated and atomic (single transaction); prints a per-setting diff with credentials masked. `--dry-run` validates and shows the diff without applying. |
+| `support-chat config` | — | Support Chat availability: enabled state, provider, model, and write mode. Admin only. |
+| `support-chat init` | — | Start the Support Chat session. Admin only. |
+| `support-chat send MESSAGE` | — | Send a message and wait for the reply. Admin only. |
+| `support-chat history` | `--limit`/`-l` (200) | Support Chat transcript. Admin only. |
+| `support-chat abort` | — | Stop the in-flight Support Chat turn. Admin only. |
+| `support-chat clear` | — | Clear the Support Chat history and its pending proposals (mirrors `admin-chat clear`). Admin only. |
+| `support-chat proposals` | — | List your setting proposals with status and expiry. Admin only. |
+| `support-chat apply PROPOSAL_ID` | — | Apply one proposal; a stale snapshot is refused with `409`. Admin only. |
+| `support-chat cancel PROPOSAL_ID` | — | Cancel one proposal. Admin only. |
 | `tag-facets list` | `--json` | List configured tag facets with per-option match counts and any missing tags (`GET /api/filters/facets`). Viewer-accessible equivalent: `rootcoz filters facets`. |
 | `tag-facets set SPEC` | `--json` | Replace `tag_facets` from an inline JSON array or `@path/to/facets.json` (validates schema and live job tags). |
 | `tag-facets reset` | `--json` | Drop the `tag_facets` DB override and fall back to env/default. |

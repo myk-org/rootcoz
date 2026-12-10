@@ -107,6 +107,22 @@ describe('URL round-trip', () => {
     )
     expect([...url.keys()]).toEqual(['team'])
   })
+
+  it.each(['has_unreviewed', 'not_reviewed', 'partially_reviewed', 'fully_reviewed', 'reviewed'])(
+    'round-trips review_status=%s through URL params and API queries',
+    (reviewStatus) => {
+      const start = values({ review_status: reviewStatus })
+      const url = applyJobFiltersToParams(new URLSearchParams(), start, DASHBOARD_KEYS)
+      expect(url.get('review_status')).toBe(reviewStatus)
+      expect(jobFiltersFromParams(url, DASHBOARD_KEYS)).toEqual(start)
+      expect(jobFiltersToFilters(jobFiltersFromFilters({ review_status: reviewStatus }))).toEqual({
+        review_status: reviewStatus,
+      })
+      for (const page of ['dashboard', 'reports'] as const) {
+        expect(jobFiltersToApiQuery(page, start).get('review_status')).toBe(reviewStatus)
+      }
+    },
+  )
 })
 
 describe('preset normalisation', () => {
@@ -259,6 +275,9 @@ describe('hasActiveJobFilters', () => {
     ['exclude_label', { exclude_label: ['flaky'] }],
     ['status', { status: ['failed'] }],
     ['review_status', { review_status: 'reviewed' }],
+    ['review_status (partially_reviewed)', { review_status: 'partially_reviewed' }],
+    ['review_status (has_unreviewed)', { review_status: 'has_unreviewed' }],
+    ['review_status (fully_reviewed)', { review_status: 'fully_reviewed' }],
     ['analysis_state', { analysis_state: 'submitted' }],
     ['test_result', { test_result: 'has_failures' }],
     ['submitted_by', { submitted_by: ['alice'] }],

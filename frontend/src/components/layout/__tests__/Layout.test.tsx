@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { api } from '@/lib/api'
+import { SETTINGS_CHANGED_EVENT } from '@/lib/supportChat'
 import { Layout } from '../Layout'
 
 // Mock useAuth to control role/admin state
@@ -36,6 +39,14 @@ vi.mock('../UserBadge', () => ({
   UserBadge: () => <div data-testid="user-badge">UserBadge</div>,
 }))
 
+vi.mock('@/components/shared/SupportChatDrawer', () => ({
+  SupportChatDrawer: ({ onClose }: { onClose: () => void }) => (
+    <aside data-testid="support-chat-drawer">
+      <button type="button" onClick={onClose}>Close Drawer</button>
+    </aside>
+  ),
+}))
+
 // Mock useSSE — no-op in tests (SSEProvider not mounted)
 vi.mock('@/lib/useSSE', () => ({
   useSSE: vi.fn(),
@@ -49,6 +60,8 @@ beforeEach(() => {
   mockAuth.authenticated = true
   mockAuth.loading = false
   mockUseSSE.mockClear()
+  vi.mocked(api.get).mockReset()
+  vi.mocked(api.get).mockResolvedValue({})
 })
 
 function renderLayout(pathname = '/') {
@@ -171,5 +184,109 @@ describe('Layout', () => {
 
     expect(screen.queryByTestId('new-analysis-page')).toBeNull()
     expect(screen.getByText('Dashboard Content')).toBeDefined()
+  })
+
+  it('does not fetch support-chat config or show Support FAB for non-admins', () => {
+    mockAuth.isAdmin = false
+    renderLayout()
+    expect(api.get).not.toHaveBeenCalledWith('/api/admin/support-chat/config')
+    expect(screen.queryByTestId('support-chat-fab')).toBeNull()
+    expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+  })
+
+  it('shows floating bottom-right Support FAB for admins when enabled, hides FAB while panel is open, persists across navigation, and closes when disabled', async () => {
+    mockAuth.isAdmin = true
+    const user = userEvent.setup()
+    let enabled = true
+    let allowWrites = false
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '/api/admin/support-chat/config') {
+        return {
+          enabled,
+          allow_writes: allowWrites,
+          provider: 'claude',
+          model: 'sonnet',
+          configured: true,
+        }
+      }
+      return {}
+    })
+
+    renderLayout('/')
+
+    // Bottom-right FAB appears, top-bar toggle is gone, floating panel starts closed
+    const fab = await screen.findByTestId('support-chat-fab')
+    expect(fab).toHaveAttribute('aria-label', 'Open Support Chat')
+    expect(fab.style.bottom).toBe('calc(1.25rem + var(--bottom-bar-offset, 0px))')
+    expect(screen.queryByTestId('support-chat-toggle')).toBeNull()
+    expect(screen.queryByTestId('support-chat-fab-writes-dot')).toBeNull()
+    expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
+
+    // Clicking FAB opens floating panel and hides FAB while open
+    await user.click(fab)
+    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+    expect(screen.queryByTestId('support-chat-fab')).toBeNull()
+
+    // Navigating across routes via sidebar keeps floating panel mounted & open
+    await user.click(screen.getByText('History'))
+    expect(await screen.findByText('History Content')).toBeInTheDocument()
+    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+    expect(screen.queryByTestId('support-chat-fab')).toBeNull()
+
+    // Closing panel restores the FAB and returns keyboard focus to it
+    await user.click(screen.getByRole('button', { name: 'Close Drawer' }))
+    expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
+    const restoredFab = await screen.findByTestId('support-chat-fab')
+    expect(restoredFab).toBeInTheDocument()
+    expect(restoredFab).toHaveFocus()
+
+    // Re-open, then disable support chat via SETTINGS_CHANGED_EVENT -> auto-closes panel & hides FAB
+    await user.click(screen.getByTestId('support-chat-fab'))
+    expect(screen.getByTestId('support-chat-drawer')).toBeInTheDocument()
+    enabled = false
+    act(() => {
+      window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT))
+    })
+    await waitFor(() => {
+      expect(screen.queryByTestId('support-chat-drawer')).toBeNull()
+      expect(screen.queryByTestId('support-chat-fab')).toBeNull()
+    })
+
+    // Re-enabling support chat with allow_writes via server 'settings' SSE topic refreshes config live (#17)
+    const settingsCall = mockUseSSE.mock.calls.find(([topic]) => topic === 'settings')
+    expect(settingsCall).toBeDefined()
+    const settingsEvents = settingsCall![1] as Record<string, () => void>
+    enabled = true
+    allowWrites = true
+    act(() => {
+      settingsEvents['settings-changed']?.()
+    })
+    expect(await screen.findByTestId('support-chat-fab')).toBeInTheDocument()
+    expect(screen.getByTestId('support-chat-fab-writes-dot')).toBeInTheDocument()
+
+    // Out-of-order config response from an older request must NOT clobber a newer response (#4 r2)
+    let resolveSlow!: (v: unknown) => void
+    let resolveFast!: (v: unknown) => void
+    let callNum = 0
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === '/api/admin/support-chat/config') {
+        callNum += 1
+        if (callNum === 1) return new Promise(r => { resolveSlow = r })
+        return new Promise(r => { resolveFast = r })
+      }
+      return Promise.resolve({})
+    })
+    act(() => {
+      settingsEvents['settings-changed']?.()
+      window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT))
+    })
+    await act(async () => {
+      resolveFast({ enabled: true, allow_writes: true, provider: 'claude', model: 'sonnet', configured: true })
+    })
+    await act(async () => {
+      // Stale older response says enabled: false — must be ignored!
+      resolveSlow({ enabled: false, allow_writes: false, provider: '', model: '', configured: false })
+    })
+    expect(screen.getByTestId('support-chat-fab')).toBeInTheDocument()
   })
 })

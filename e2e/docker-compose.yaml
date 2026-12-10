@@ -1,0 +1,104 @@
+# Isolated RootCoz E2E stack for one git worktree.
+#
+# Bring it up with `./e2e/run.sh up` — never directly: run.sh allocates free host
+# ports, generates the ephemeral ADMIN_KEY / encryption key, and writes them to
+# ${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/<container>.env (mode 600), which is
+# passed as `--env-file`.
+#
+# Zero host leftovers:
+#   * database lives in the per-project named volume `e2e-data` (removed by `down -v`)
+#   * `../src` is mounted read-only; the built React frontend lives in the container
+#     image (`/app/frontend/dist`) and is served on port 8000 alongside the API
+#   * TLS material comes read-only from the shared `rootcoz-mock-servers-tls` volume
+#     (public cert.pem + ca-bundle.crt only; the private key never leaves the
+#     mock-servers container)
+#   * no file is ever written into the repository tree
+#
+# The container joins the shared external network rootcoz-mock-servers-net, so it
+# talks to the single long-running rootcoz-mock-servers container directly.
+name: ${E2E_PROJECT_NAME:-rootcoz-e2e}
+
+services:
+  rootcoz:
+    container_name: ${E2E_CONTAINER_NAME:-rootcoz-e2e}
+    build: ..
+    # Group 0 keeps the group-writable image paths working with any host UID.
+    user: "${E2E_UID:-1000}:0"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${E2E_API_PORT:-18700}:8000"
+    volumes:
+      - e2e-data:/data
+      - ../src:/app/src:ro
+      - ./metadata-rules.yaml:/config/metadata-rules.yaml:ro
+      - mock-servers-tls:/etc/rootcoz-mock-servers:ro
+    environment:
+      DEV_MODE: "true"
+      PYTHONDONTWRITEBYTECODE: "1"
+      SECURE_COOKIES: "false"
+      LOG_LEVEL: "${E2E_LOG_LEVEL:-INFO}"
+      ADMIN_KEY: "${E2E_ADMIN_KEY:?set by e2e/run.sh}"
+      ROOTCOZ_ENCRYPTION_KEY: "${E2E_ENCRYPTION_KEY:?set by e2e/run.sh}"
+      PUBLIC_BASE_URL: "http://localhost:${E2E_API_PORT:-18700}"
+      METADATA_RULES_FILE: "/config/metadata-rules.yaml"
+      SIDECAR_HOST: "127.0.0.1"
+      SSL_CERT_FILE: "/etc/rootcoz-mock-servers/ca-bundle.crt"
+      REQUESTS_CA_BUNDLE: "/etc/rootcoz-mock-servers/ca-bundle.crt"
+      NODE_EXTRA_CA_CERTS: "/etc/rootcoz-mock-servers/ca-bundle.crt"
+      GIT_SSL_CAINFO: "/etc/rootcoz-mock-servers/ca-bundle.crt"
+      KRB5_CONFIG: "/etc/rootcoz-mock-servers/krb5/krb5.conf"
+      MOCK_SERVERS_RUN_ID: "${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
+      # Pre-wired mock-server defaults; override in Server Settings or via
+      # `./e2e/run.sh up --env-file <file>`.
+      JENKINS_URL: "https://rootcoz-mock-servers:9911/jenkins"
+      JENKINS_USER: "e2e"
+      JENKINS_PASSWORD: "${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
+      JENKINS_SSL_VERIFY: "true"
+      PROW_URL: "https://rootcoz-mock-servers:9911/prow/${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
+      GCS_BUCKET: "rootcoz-e2e-prow--${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
+      ENABLE_REPORTPORTAL: "true"
+      REPORTPORTAL_URL: "https://rootcoz-mock-servers:9911/reportportal"
+      REPORTPORTAL_PROJECT: "DEMO"
+      REPORTPORTAL_API_TOKEN: "${MOCK_SERVERS_RUN_ID:-e2e-no-run}"
+      REPORTPORTAL_VERIFY_SSL: "true"
+      # Optional AI passthrough: empty is fine, non-AI E2E never needs these.
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      AI_PROVIDER: "${AI_PROVIDER:-}"
+      AI_MODEL: "${AI_MODEL:-}"
+    networks:
+      - default
+    healthcheck:
+      # Backend /api/health checks the DB and the in-container sidecar on its
+      # effective (possibly DB-overridden) listener port, never pinning 9100.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  # Shares rootcoz's network namespace so both the host browser (via 127.0.0.1:18085 on
+  # rootcoz-mock-servers) and the rootcoz backend reach http://localhost:18085/oidc.
+  sso-loopback-bridge:
+    image: alpine/socat:1.8.0.1
+    network_mode: "service:rootcoz"
+    depends_on:
+      - rootcoz
+    restart: unless-stopped
+    command:
+      [
+        "TCP-LISTEN:18085,bind=127.0.0.1,fork,reuseaddr",
+        "TCP:rootcoz-mock-servers:18085",
+      ]
+
+volumes:
+  e2e-data:
+  mock-servers-tls:
+    name: rootcoz-mock-servers-tls
+    external: true
+
+networks:
+  default:
+    name: rootcoz-mock-servers-net
+    external: true

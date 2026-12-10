@@ -18,7 +18,13 @@ from pydantic_settings import (
 )
 
 from rootcoz import get_child_logger
-from rootcoz.ai_client import normalize_provider
+from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
+    THINKING_LEVELS,
+    normalize_provider,
+    normalize_thinking_level,
+    validate_optional_thinking_level,
+)
 from rootcoz.metadata_rules import load_metadata_rules
 from rootcoz.tag_facets import TagFacet, parse_tag_facets
 from rootcoz.url_utils import (
@@ -79,6 +85,11 @@ DEFAULT_USER_ROLES = ("viewer", "reviewer", "operator")
 # accepted by ``ge=0`` alone and then fail to bind in the retention keep-set's
 # ``LIMIT ?``, so every pass would fail for ever on a value that looked legal.
 SQLITE_INT_MAX = 2**63 - 1
+
+# Largest build_number that survives JSON -> JavaScript Number parsing without
+# rounding (Number.MAX_SAFE_INTEGER = 2**53 - 1) and also fits SQLITE_INT_MAX,
+# so SQLite history, the browser UI, and Datadog always show the exact same ID.
+MAX_SAFE_BUILD_NUMBER = 2**53 - 1
 
 # Ceiling for the results-retention age limit (100 years), the same order of
 # magnitude the audit settings accept.
@@ -456,17 +467,43 @@ def _split_outside_brackets(raw: str) -> list[str]:
     return parts
 
 
-def parse_peer_configs(raw: str) -> list[dict[str, str]]:
-    """Parse 'provider:model,provider:model' into list of dicts.
+def _split_peer_thinking_suffix(rest: str) -> tuple[str, str | None]:
+    """Split an optional trailing ``:thinking=<level>`` outside square brackets.
 
-    Model names may contain commas inside square brackets
-    (e.g. ``openai:gpt-5.4[context=272k,reasoning=medium]``).
+    Model IDs can contain colons (e.g. ``deepseek/deepseek-r1:free``,
+    ``llama3:8b``) and bracketed parameters (e.g.
+    ``gpt-5.4[context=272k,reasoning=medium]``). Only a trailing
+    ``:thinking=<value>`` after any closing bracket is interpreted as the
+    per-peer thinking level override.
+    """
+    marker = ":thinking="
+    last_close = rest.rfind("]")
+    search_start = last_close + 1 if last_close >= 0 else 0
+    idx = rest.find(marker, search_start)
+    if idx < 0:
+        return rest, None
+    model_part = rest[:idx].strip()
+    raw_level = rest[idx + len(marker) :].strip()
+    if not raw_level:
+        raise ValueError(
+            f"Empty thinking_level in peer config '{rest}'; must be one of {', '.join(THINKING_LEVELS)}"
+        )
+    level = validate_optional_thinking_level(raw_level)
+    return model_part, level
+
+
+def parse_peer_configs(raw: str) -> list[dict[str, str]]:
+    """Parse ``provider:model[:thinking=level]`` comma-separated entries into dicts.
+
+    Model names may contain colons (e.g. ``openrouter:deepseek/deepseek-r1:free``)
+    and commas inside square brackets
+    (e.g. ``openai:gpt-5.4[context=272k,reasoning=medium]:thinking=high``).
 
     Raises ValueError on malformed input. Empty string returns [].
     """
     if not raw or not raw.strip():
         return []
-    result = []
+    result: list[dict[str, str]] = []
     for i, entry in enumerate(_split_outside_brackets(raw)):
         entry = entry.strip()
         if not entry:
@@ -475,13 +512,17 @@ def parse_peer_configs(raw: str) -> list[dict[str, str]]:
             raise ValueError(
                 f"Invalid peer config at position {i + 1}: '{entry}' (expected 'provider:model')"
             )
-        provider, model = entry.split(":", 1)
-        provider, model = normalize_provider(provider.strip()), model.strip()
+        provider, rest = entry.split(":", 1)
+        provider = normalize_provider(provider.strip())
+        model, thinking_level = _split_peer_thinking_suffix(rest.strip())
         if not provider:
             raise ValueError(f"Empty provider at position {i + 1}: '{entry}'")
         if not model:
             raise ValueError(f"Empty model at position {i + 1}: '{entry}'")
-        result.append({"ai_provider": provider, "ai_model": model})
+        parsed: dict[str, str] = {"ai_provider": provider, "ai_model": model}
+        if thinking_level is not None:
+            parsed["thinking_level"] = thinking_level
+        result.append(parsed)
     return result
 
 
@@ -969,6 +1010,15 @@ class Settings(BaseSettings):
             "name its own model."
         ),
     )
+    # Default AI thinking level (server-level default, can be overridden per-request)
+    ai_thinking_level: str = Field(
+        default=DEFAULT_THINKING_LEVEL,
+        description=(
+            "Default thinking effort for reasoning models "
+            "(off, minimal, low, medium, high, xhigh, max). Non-reasoning "
+            "models clamp safely to off."
+        ),
+    )
 
     # pi-sidecar session transcript recording (sidecar >= 4.12.0).
     # Runtime-toggleable through the sidecar's /transcripts/recording
@@ -989,7 +1039,8 @@ class Settings(BaseSettings):
     peer_ai_configs: str = Field(
         default="",
         description=(
-            "Second-opinion models as provider:model, comma-separated. Each "
+            "Second-opinion models as provider:model (optionally "
+            "provider:model:thinking=<level>), comma-separated. Each "
             "peer reviews the failure and its verdict is shown beside the "
             "primary analysis."
         ),
@@ -1316,6 +1367,16 @@ class Settings(BaseSettings):
             )
         return mode or None
 
+    @field_validator(
+        "ai_thinking_level",
+        "free_models_max_thinking_level",
+        "support_chat_thinking_level",
+        mode="before",
+    )
+    @classmethod
+    def _validate_thinking_level_setting(cls, v: object) -> str:
+        return normalize_thinking_level(v)
+
     @field_validator("default_user_role")
     @classmethod
     def _validate_default_role(cls, v: str) -> str:
@@ -1389,6 +1450,45 @@ class Settings(BaseSettings):
         description=(
             "Origin used in links rootcoz posts (comments, issues, "
             "pull-request notes). Must be reachable by whoever reads them."
+        ),
+    )
+
+    # Admin-only Support Chat drawer (#752) — docs/source Q&A, diagnostics,
+    # and opt-in setting proposals with explicit Apply/Cancel confirmation.
+    enable_support_chat: bool = Field(
+        default=False,
+        description=(
+            "Enable the admin-only Support Chat drawer for RootCoz documentation, "
+            "configuration diagnostics, and guided setting proposals."
+        ),
+    )
+    support_chat_provider: str = Field(
+        default="",
+        description=(
+            "AI provider used by Support Chat (uses server credentials only; "
+            "never falls back to AI_PROVIDER)."
+        ),
+    )
+    support_chat_model: str = Field(
+        default="",
+        description=(
+            "AI model used by Support Chat (paired with SUPPORT_CHAT_PROVIDER; "
+            "never falls back to AI_MODEL)."
+        ),
+    )
+    support_chat_thinking_level: str = Field(
+        default=DEFAULT_THINKING_LEVEL,
+        description=(
+            "Thinking effort for Support Chat reasoning models "
+            "(off, minimal, low, medium, high, xhigh, max). Non-reasoning "
+            "models clamp safely to off."
+        ),
+    )
+    support_chat_allow_writes: bool = Field(
+        default=False,
+        description=(
+            "Allow Support Chat to propose server setting changes and resets "
+            "for explicit admin Apply/Cancel confirmation."
         ),
     )
 
@@ -1836,6 +1936,15 @@ class Settings(BaseSettings):
             "provider+model pairs with server credentials. Free pairs are "
             "managed on the Users page (Free AI models) or via "
             "rootcoz admin models free-list."
+        ),
+    )
+    free_models_max_thinking_level: str = Field(
+        default=DEFAULT_THINKING_LEVEL,
+        description=(
+            "Maximum thinking level allowed when users run admin-declared free "
+            "AI models without a full server-provider grant "
+            "(off, minimal, low, medium, high, xhigh, max). Defaults to off to "
+            "prevent unbounded server reasoning token spend."
         ),
     )
 
@@ -2373,6 +2482,8 @@ class Settings(BaseSettings):
             "admin_wait_approve_msg",
             "ai_provider",
             "ai_model",
+            "support_chat_provider",
+            "support_chat_model",
             "prow_url",
             "gcs_bucket",
             "jira_cloud_url",
@@ -2396,6 +2507,12 @@ class Settings(BaseSettings):
         if self.ai_provider:
             object.__setattr__(
                 self, "ai_provider", normalize_provider(self.ai_provider)
+            )
+        if self.support_chat_provider:
+            object.__setattr__(
+                self,
+                "support_chat_provider",
+                normalize_provider(self.support_chat_provider),
             )
         # Strip whitespace from secret fields; blank becomes None
         for field_name in (

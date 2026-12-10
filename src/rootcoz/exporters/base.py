@@ -73,8 +73,8 @@ class ExportContext:
         job_metadata: Declared ``team``/``tier``/``version`` (plus labels) of
             the pushed job; empty when the job has no metadata row. Exporters
             never touch storage, so this is resolved by the push pipeline.
-        tags: Job-level tags from the root analysis result (preserved for child
-            pushes).
+        tags: User-provided job tags (excluding system and submitter tags)
+            forwarded to exporters that support custom event tags.
         waiver: Optional WaiverDB gating metadata dict stored with the job
             (``subject_type``, ``subject_identifier``, ``product_version``,
             ``testcases``).
@@ -120,6 +120,11 @@ class ExportContext:
     #: refuse rather than read "unknown" as "no human review": the two are
     #: indistinguishable in ``reviewed_by`` and only one is safe to act on.
     reviews_unavailable: bool = False
+
+    @property
+    def build_url(self) -> str:
+        """CI-agnostic alias for the sanitized build URL (``jenkins_url``)."""
+        return self.jenkins_url
 
     def __post_init__(self) -> None:
         """Strip embedded URL credentials from every exported URL field."""

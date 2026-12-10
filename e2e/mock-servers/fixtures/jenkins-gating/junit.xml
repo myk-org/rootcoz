@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest gating">
+  <testsuite name="pytest" errors="0" failures="1" skipped="1" tests="7" time="42.180" timestamp="2026-02-07T14:00:00.000000+00:00" hostname="ci-gating-01">
+    <testcase classname="tests.network.test_egress_gating.TestEgressGating" name="test_ipv4_egress_connectivity" time="5.120" />
+    <testcase classname="tests.network.test_egress_gating.TestEgressGating" name="test_ipv6_egress_connectivity" time="6.340" />
+    <testcase classname="tests.network.test_egress_gating.TestEgressGating" name="test_dns_failover_resolution" time="4.880" />
+    <testcase classname="tests.network.test_egress_gating.TestEgressGating" name="test_ingress_tls_termination" time="7.210" />
+    <testcase classname="tests.network.test_egress_gating.TestEgressGating" name="test_service_mesh_routing" time="6.100" />
+    <testcase classname="tests.network.test_egress_gating.TestEgressGating" name="test_egress_policy_convergence" time="12.530">
+      <failure message="AssertionError: egress gateway route did not converge within 10s">tests/network/test_egress_gating.py:164: in test_egress_policy_convergence
+    assert wait_for_route_ready(gateway, timeout=10)
+E   AssertionError: egress gateway route did not converge within 10s</failure>
+    </testcase>
+    <testcase classname="tests.network.test_egress_gating.TestEgressGating" name="test_hardware_offload_optional" time="0.000">
+      <skipped type="pytest.skip" message="optional hardware offload NIC not present on worker" />
+    </testcase>
+  </testsuite>
+</testsuites>
