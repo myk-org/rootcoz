@@ -1298,6 +1298,16 @@ describe('AllReviewedPrompt greenwave section', () => {
       expect(mockPost).toHaveBeenCalledWith(
         '/results/job-1/push/greenwave?testcase=suite.tc',
       )
+      expect(screen.getByText('Submitted waiver to Greenwave.')).toBeInTheDocument()
+    })
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByText('Waiver IDs: 7')).toBeInTheDocument()
+    expect(screen.queryByText('Review the WaiverDB details below before pushing.')).toBeNull()
+
+    const doneBtn = screen.getByRole('button', { name: 'Done' })
+    fireEvent.click(doneBtn)
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
   })
 
@@ -1486,8 +1496,9 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
     })
 
     expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+    expect(screen.getByText('Review the WaiverDB details below before pushing.')).toBeDefined()
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.queryByText(/Greenwave push completed/)).toBeNull()
+    expect(screen.queryByText(/Submitted waivers? to Greenwave/)).toBeNull()
   })
 
   it('ignores a push that lands after the prompt was closed and reopened', async () => {
@@ -1522,23 +1533,25 @@ describe('AllReviewedPrompt greenwave session scoping', () => {
 
     // The live session's form must survive: it was never pushed.
     expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
+    expect(screen.getByText('Review the WaiverDB details below before pushing.')).toBeDefined()
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.queryByText(/Greenwave push completed/)).toBeNull()
+    expect(screen.queryByText(/Submitted waivers? to Greenwave/)).toBeNull()
   })
 })
 
 describe('AllReviewedPrompt keeps the greenwave offer after an event push', () => {
-  it('stays open with the form visible when Report Portal succeeds', async () => {
-    const BOTH = [
-      { name: 'reportportal', display_name: 'Report Portal', enabled: true },
-      { name: 'greenwave', display_name: 'Greenwave', enabled: true },
-    ]
-    const SAMPLE_WAIVER: WaiverConfig = {
-      subject_type: 'product-build',
-      subject_identifier: 'my-package-1.0.0-1',
-      product_version: 'product-1.0',
-      testcases: ['suite.test'],
-    }
+  const BOTH = [
+    { name: 'reportportal', display_name: 'Report Portal', enabled: true },
+    { name: 'greenwave', display_name: 'Greenwave', enabled: true },
+  ]
+  const SAMPLE_WAIVER: WaiverConfig = {
+    subject_type: 'product-build',
+    subject_identifier: 'my-package-1.0.0-1',
+    product_version: 'product-1.0',
+    testcases: ['suite.test'],
+  }
+
+  function renderBothExporters() {
     function Seed() {
       const dispatch = useReportDispatch()
       useEffect(() => {
@@ -1546,7 +1559,7 @@ describe('AllReviewedPrompt keeps the greenwave offer after an event push', () =
       }, []) // eslint-disable-line react-hooks/exhaustive-deps
       return null
     }
-    render(
+    return render(
       <ReportProvider>
         <Seed />
         <Injector
@@ -1562,6 +1575,10 @@ describe('AllReviewedPrompt keeps the greenwave offer after an event push', () =
         />
       </ReportProvider>,
     )
+  }
+
+  it('stays open with the form visible when Report Portal succeeds', async () => {
+    renderBothExporters()
 
     await waitFor(() => expect(screen.getByRole('button', { name: 'Yes' })).toBeDefined())
     mockPost.mockResolvedValueOnce({ success: true, message: 'ok', pushed: 2 })
@@ -1574,6 +1591,42 @@ describe('AllReviewedPrompt keeps the greenwave offer after an event push', () =
       expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeDefined()
       expect(screen.queryByRole('checkbox')).toBeNull()
       expect(screen.getByText('Push the reviewed failures to Greenwave')).toBeDefined()
+    })
+  })
+
+  it('keeps GreenwavePushResultView visible with Close when Greenwave succeeds first, then closes on Report Portal answer', async () => {
+    renderBothExporters()
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /push to greenwave/i })).toBeEnabled(),
+    )
+    mockPost.mockResolvedValueOnce({
+      success: true,
+      message: 'Waiver submitted',
+      waived: 1,
+      details: { waiver_ids: [42] },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /push to greenwave/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText('Submitted waiver to Greenwave.')).toBeInTheDocument()
+    })
+    expect(screen.getByText('Waiver IDs: 42')).toBeInTheDocument()
+    expect(screen.queryByText('Review the WaiverDB details below before pushing.')).toBeNull()
+    // Report Portal is still unanswered, so Done is not shown — Close and Yes/No remain.
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
+    const visibleCloseButtons = screen
+      .getAllByRole('button', { name: 'Close' })
+      .filter((btn) => !btn.querySelector('.sr-only'))
+    expect(visibleCloseButtons).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Yes' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'No' })).toBeEnabled()
+
+    // Answering Report Portal closes the dialog cleanly.
+    mockPost.mockResolvedValueOnce({ success: true, message: 'ok', pushed: 2 })
+    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
   })
 })

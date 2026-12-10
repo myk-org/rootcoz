@@ -31,7 +31,10 @@ export function GreenwavePushResultView({ result, error }: {
     : <AlertTriangle className="h-5 w-5 text-signal-orange" />
 
   return (
-    <div className="space-y-3 pt-2 min-w-0 text-xs text-text-tertiary">
+    <div
+      role={state.outcome === 'success' ? 'status' : undefined}
+      className="space-y-3 pt-2 min-w-0 text-xs text-text-tertiary"
+    >
       <p className="flex items-center gap-2 text-sm font-medium text-text-primary">
         {icon}
         {state.title}

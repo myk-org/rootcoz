@@ -15,9 +15,9 @@ import { hasValidWaiverConfig } from '@/lib/greenwaveDefaults'
 import { exporterEnabled, useReportState } from '@/pages/report/reportState'
 import { pushRejectionDetail } from '@/lib/pushGate'
 import { defaultedNotice, unmatchedFailure } from '@/lib/pushResult'
-import { pushFullySucceeded, pushToExporter } from './useExporterPush'
+import { pushToExporter } from './useExporterPush'
 import { GreenwavePushForm } from './GreenwavePushForm'
-import { GREENWAVE_ROOT_ONLY_SCOPE_NOTE } from './greenwavePushState'
+import { GREENWAVE_ROOT_ONLY_SCOPE_NOTE, greenwavePushState } from './greenwavePushState'
 
 interface AllReviewedPromptProps {
   jobId: string
@@ -88,6 +88,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
   // Whether the Greenwave section has completed a push: the two offers share
   // one dialog, so neither may dismiss the other while it is still unanswered.
   const [greenwaveDone, setGreenwaveDone] = useState(false)
+  const [greenwaveSession, setGreenwaveSession] = useState(0)
   // Push combinations (`exporter + scope query`) that already succeeded in
   // the current dialog session — a retry must only re-push the failed ones,
   // because Datadog events are created per POST.
@@ -105,6 +106,7 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
   /** Restart the Greenwave section: forget any completed push. */
   const resetGreenwaveSession = useCallback(() => {
     greenwaveSessionRef.current++
+    setGreenwaveSession(greenwaveSessionRef.current)
     setGreenwaveDone(false)
   }, [])
 
@@ -314,7 +316,12 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
         ? 'Report Portal'
         : 'Datadog'
 
-  const showingGreenwaveForm = Boolean(greenwaveOffered && result && !greenwaveDone)
+  const eventsAnswered =
+    pushNotice === null &&
+    (!eventExportersOffered ||
+      eventPushStatus === 'pushed' ||
+      eventPushStatus === 'skipped')
+  const showingGreenwaveForm = Boolean(greenwaveOffered && result)
   const closeButton = (
     <Button variant="outline" onClick={() => handleOpenChange(false)}>
       Close
@@ -381,50 +388,38 @@ export function AllReviewedPrompt({ jobId }: AllReviewedPromptProps) {
             </div>
           )}
 
-          {greenwaveOffered && result && (
+          {showingGreenwaveForm && (
             <div className="space-y-3">
               <p className="text-sm text-text-primary">
                 Push the reviewed failures to Greenwave
               </p>
-              {greenwaveDone ? (
-                <p className="text-xs text-text-tertiary" role="status">
-                  Greenwave push completed. Answer the remaining exporter question, or
-                  close this prompt.
-                </p>
-              ) : (
+              {!greenwaveDone && (
                 <>
                   <p className="text-xs text-text-tertiary">
                     Review the WaiverDB details below before pushing.
                   </p>
-                  {(result.child_job_analyses ?? []).length > 0 && (
+                  {(result?.child_job_analyses ?? []).length > 0 && (
                     <p className="text-xs text-text-tertiary">
                       {GREENWAVE_ROOT_ONLY_SCOPE_NOTE}
                     </p>
                   )}
-                  <GreenwavePushForm
-                    jobId={jobId}
-                    footerActions={closeButton}
-                    onPushed={(res) => {
-                      // A failed or partial push must stay visible in the result view.
-                      if (!pushFullySucceeded(res)) return
-                      // Only the live session may complete: a push from a
-                      // closed dialog (or a previous job) must not hide the
-                      // form of the session now on screen.
-                      if (gwSession !== greenwaveSessionRef.current) return
-                      setGreenwaveDone(true)
-                      // Greenwave is answered now; the event question may still
-                      // be unanswered. A TO INVESTIGATE notice is also still
-                      // unread — closing here would swallow it.
-                      const eventsAnswered =
-                        pushNotice === null &&
-                        (!eventExportersOffered ||
-                          eventPushStatus === 'pushed' ||
-                          eventPushStatus === 'skipped')
-                      if (canClose(eventsAnswered, true)) handleOpenChange(false)
-                    }}
-                  />
                 </>
               )}
+              <GreenwavePushForm
+                key={greenwaveSession}
+                jobId={jobId}
+                footerActions={closeButton}
+                onDone={eventsAnswered ? () => handleOpenChange(false) : undefined}
+                onPushed={(res) => {
+                  // A failed, partial, or no-op push must stay visible in the result view.
+                  if (greenwavePushState(res, null)?.outcome !== 'success') return
+                  // Only the live session may complete: a push from a
+                  // closed dialog (or a previous job) must not mark the live
+                  // session done.
+                  if (gwSession !== greenwaveSessionRef.current) return
+                  setGreenwaveDone(true)
+                }}
+              />
             </div>
           )}
           {greenwaveEnabled && hasWaiver && !hasRootFailures && (
