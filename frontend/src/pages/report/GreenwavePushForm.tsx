@@ -298,33 +298,18 @@ export function GreenwavePushForm({
       <div className={scrollable ? 'min-h-0 flex-1 overflow-y-auto space-y-3 pr-1' : 'space-y-3'}>
         {hasWaiver ? (
           <>
-            <dl
-              data-testid="greenwave-waiver-summary"
-              className="grid grid-cols-1 gap-2 rounded-md border border-border-default bg-surface-elevated p-3 text-xs sm:grid-cols-3"
-            >
-              <div className="min-w-0">
-                <dt className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
-                  Subject type
-                </dt>
-                <dd className="mt-0.5 font-mono text-text-primary break-all">
-                  {waiver.subject_type}
-                </dd>
+            <dl data-testid="greenwave-waiver-summary" className="space-y-1 text-xs">
+              <div className="flex flex-wrap items-baseline gap-x-1.5">
+                <dt className="text-text-tertiary">Subject type:</dt>
+                <dd className="font-mono text-text-primary break-all">{waiver.subject_type}</dd>
               </div>
-              <div className="min-w-0">
-                <dt className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
-                  Subject identifier
-                </dt>
-                <dd className="mt-0.5 font-mono text-text-primary break-all">
-                  {waiver.subject_identifier}
-                </dd>
+              <div className="flex flex-wrap items-baseline gap-x-1.5">
+                <dt className="text-text-tertiary">Subject identifier:</dt>
+                <dd className="font-mono text-text-primary break-all">{waiver.subject_identifier}</dd>
               </div>
-              <div className="min-w-0">
-                <dt className="text-[10px] font-display uppercase tracking-widest text-text-tertiary">
-                  Product version
-                </dt>
-                <dd className="mt-0.5 font-mono text-text-primary break-all">
-                  {waiver.product_version}
-                </dd>
+              <div className="flex flex-wrap items-baseline gap-x-1.5">
+                <dt className="text-text-tertiary">Product version:</dt>
+                <dd className="font-mono text-text-primary break-all">{waiver.product_version}</dd>
               </div>
             </dl>
 

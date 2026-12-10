@@ -206,11 +206,11 @@ describe('GreenwavePushForm', () => {
     renderForm()
 
     const summary = screen.getByTestId('greenwave-waiver-summary')
-    expect(within(summary).getByText('Subject type')).toBeInTheDocument()
+    expect(within(summary).getByText('Subject type:')).toBeInTheDocument()
     expect(within(summary).getByText('product-build')).toBeInTheDocument()
-    expect(within(summary).getByText('Subject identifier')).toBeInTheDocument()
+    expect(within(summary).getByText('Subject identifier:')).toBeInTheDocument()
     expect(within(summary).getByText('my-package-1.0.0-1')).toBeInTheDocument()
-    expect(within(summary).getByText('Product version')).toBeInTheDocument()
+    expect(within(summary).getByText('Product version:')).toBeInTheDocument()
     expect(within(summary).getByText('product-1.0')).toBeInTheDocument()
 
     expect(screen.getByText('Checking existing waivers...')).toBeInTheDocument()
