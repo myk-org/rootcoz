@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef } from 'react'
 import { AlertTriangle, ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -29,24 +29,6 @@ function moveItem<T>(items: T[], index: number, delta: -1 | 1): T[] {
   return next
 }
 
-function removeIndex(indices: Set<number>, removed: number): Set<number> {
-  const next = new Set<number>()
-  for (const idx of indices) {
-    if (idx < removed) next.add(idx)
-    else if (idx > removed) next.add(idx - 1)
-  }
-  return next
-}
-
-function swapIndices(indices: Set<number>, a: number, b: number): Set<number> {
-  const next = new Set(indices)
-  if (indices.has(a)) next.add(b)
-  else next.delete(b)
-  if (indices.has(b)) next.add(a)
-  else next.delete(a)
-  return next
-}
-
 /**
  * Structured inline editor for the `tag_facets` Server Setting (#658).
  *
@@ -58,36 +40,12 @@ function swapIndices(indices: Set<number>, a: number, b: number): Set<number> {
 export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacetsEditorProps) {
   const { options: metadataOptions, loadError: metadataLoadError, loaded: metadataLoaded } =
     useMetadataOptions()
-  // Track facets whose IDs were manually edited vs auto-generated in this session
-  // so typing a name on a new facet auto-suggests a slug without ever overwriting
-  // pre-existing saved IDs (even when a saved ID matches a sibling-suffixed slug).
-  const [manualIdIndices, setManualIdIndices] = useState<Set<number>>(() => new Set())
-  const [autoSlugIndices, setAutoSlugIndices] = useState<Set<number>>(() => new Set())
-  const [prevFacetsJson, setPrevFacetsJson] = useState<string>(() => JSON.stringify(facets))
-  const [lastEmittedJson, setLastEmittedJson] = useState<string | null>(null)
-  const [prevDisabled, setPrevDisabled] = useState<boolean>(disabled)
-
-  const currentJson = JSON.stringify(facets)
-  if (currentJson !== prevFacetsJson) {
-    setPrevFacetsJson(currentJson)
-    if (currentJson !== lastEmittedJson) {
-      setManualIdIndices(new Set())
-      setAutoSlugIndices(new Set())
-    }
-    setLastEmittedJson(null)
-  }
-  if (disabled !== prevDisabled) {
-    setPrevDisabled(disabled)
-    if (prevDisabled && !disabled) {
-      setManualIdIndices(new Set())
-      setAutoSlugIndices(new Set())
-    }
-  }
-
-  const emitChange = (next: TagFacet[]) => {
-    setLastEmittedJson(JSON.stringify(next))
-    onChange(next)
-  }
+  // Track draft facet object identities created or manually edited in this session.
+  // Saved/restored facets (mount, Cancel, Reset, Save) arrive as fresh objects from
+  // parseTagFacetsJson, so they are never in autoSlugFacetsRef even if their JSON
+  // matches a previous draft byte-for-byte.
+  const manualIdFacetsRef = useRef<WeakSet<TagFacet>>(new WeakSet())
+  const autoSlugFacetsRef = useRef<WeakSet<TagFacet>>(new WeakSet())
 
   const liveLabels = metadataOptions.allLabels
   const liveLabelSet = useMemo(() => new Set(liveLabels), [liveLabels])
@@ -106,34 +64,36 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
   }, [facets])
 
   const updateFacet = (facetIndex: number, updater: (facet: TagFacet) => TagFacet) => {
-    emitChange(facets.map((f, i) => (i === facetIndex ? updater(f) : f)))
+    onChange(
+      facets.map((f, i) => {
+        if (i !== facetIndex) return f
+        const updated = updater(f)
+        if (updated !== f) {
+          if (manualIdFacetsRef.current.has(f)) manualIdFacetsRef.current.add(updated)
+          if (autoSlugFacetsRef.current.has(f)) autoSlugFacetsRef.current.add(updated)
+        }
+        return updated
+      }),
+    )
   }
 
   const handleAddFacet = () => {
     if (facets.length >= MAX_TAG_FACETS) return
-    setAutoSlugIndices((prev) => new Set(prev).add(facets.length))
-    emitChange([
-      ...facets,
-      {
-        id: '',
-        name: '',
-        options: [{ label: '', tags: [] }],
-      },
-    ])
+    const created: TagFacet = {
+      id: '',
+      name: '',
+      options: [{ label: '', tags: [] }],
+    }
+    autoSlugFacetsRef.current.add(created)
+    onChange([...facets, created])
   }
 
   const handleDeleteFacet = (facetIndex: number) => {
-    emitChange(facets.filter((_, i) => i !== facetIndex))
-    setManualIdIndices((prev) => removeIndex(prev, facetIndex))
-    setAutoSlugIndices((prev) => removeIndex(prev, facetIndex))
+    onChange(facets.filter((_, i) => i !== facetIndex))
   }
 
   const handleMoveFacet = (facetIndex: number, delta: -1 | 1) => {
-    const target = facetIndex + delta
-    if (target < 0 || target >= facets.length) return
-    emitChange(moveItem(facets, facetIndex, delta))
-    setManualIdIndices((prev) => swapIndices(prev, facetIndex, target))
-    setAutoSlugIndices((prev) => swapIndices(prev, facetIndex, target))
+    onChange(moveItem(facets, facetIndex, delta))
   }
 
   const handleNameChange = (facetIndex: number, nextName: string) => {
@@ -141,32 +101,35 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
       .filter((_, i) => i !== facetIndex)
       .map((f) => f.id.trim())
       .filter(Boolean)
-    const currentFacet = facets[facetIndex]
-    const autoSlug =
-      currentFacet !== undefined &&
-      !manualIdIndices.has(facetIndex) &&
-      (!currentFacet.id ||
-        (autoSlugIndices.has(facetIndex) &&
-          currentFacet.id === slugifyFacetId(currentFacet.name, siblingIds)))
-    if (autoSlug && !autoSlugIndices.has(facetIndex)) {
-      setAutoSlugIndices((prev) => new Set(prev).add(facetIndex))
-    }
-    updateFacet(facetIndex, (facet) => ({
-      ...facet,
-      name: nextName,
-      id: autoSlug ? slugifyFacetId(nextName, siblingIds) : facet.id,
-    }))
+    onChange(
+      facets.map((facet, i) => {
+        if (i !== facetIndex) return facet
+        const autoSlug =
+          !manualIdFacetsRef.current.has(facet) &&
+          (!facet.id ||
+            (autoSlugFacetsRef.current.has(facet) &&
+              facet.id === slugifyFacetId(facet.name, siblingIds)))
+        const updated: TagFacet = {
+          ...facet,
+          name: nextName,
+          id: autoSlug ? slugifyFacetId(nextName, siblingIds) : facet.id,
+        }
+        if (manualIdFacetsRef.current.has(facet)) manualIdFacetsRef.current.add(updated)
+        if (autoSlug) autoSlugFacetsRef.current.add(updated)
+        return updated
+      }),
+    )
   }
 
   const handleIdChange = (facetIndex: number, nextId: string) => {
-    setManualIdIndices((prev) => new Set(prev).add(facetIndex))
-    setAutoSlugIndices((prev) => {
-      if (!prev.has(facetIndex)) return prev
-      const next = new Set(prev)
-      next.delete(facetIndex)
-      return next
-    })
-    updateFacet(facetIndex, (facet) => ({ ...facet, id: nextId }))
+    onChange(
+      facets.map((facet, i) => {
+        if (i !== facetIndex) return facet
+        const updated: TagFacet = { ...facet, id: nextId }
+        manualIdFacetsRef.current.add(updated)
+        return updated
+      }),
+    )
   }
 
   const handleAddOption = (facetIndex: number) => {

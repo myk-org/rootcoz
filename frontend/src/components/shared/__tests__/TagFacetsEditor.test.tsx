@@ -111,11 +111,11 @@ describe('TagFacetsEditor (#658)', () => {
     const { rerender } = render(<TagFacetsEditor facets={initial} onChange={onChange} />)
 
     fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Platform!' } })
-    const afterFirstEdit: TagFacet[] = [
+    const afterFirstEdit = onChange.mock.lastCall?.[0] as TagFacet[]
+    expect(afterFirstEdit).toEqual([
       initial[0],
       { id: 'platform-2', name: 'Platform!', options: [{ label: '', tags: [] }] },
-    ]
-    expect(onChange).toHaveBeenLastCalledWith(afterFirstEdit)
+    ])
 
     rerender(<TagFacetsEditor facets={afterFirstEdit} onChange={onChange} />)
     fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
@@ -140,7 +140,7 @@ describe('TagFacetsEditor (#658)', () => {
     ])
   })
 
-  it('clears auto-slug markers when parent cancels or restores saved facets without unmounting', () => {
+  it('preserves restored facet IDs after Cancel or Reset even when restored JSON matches the draft', () => {
     const saved: TagFacet[] = [
       { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
       { id: 'platform-2', name: 'Platform!', options: [{ label: 'Bare metal', tags: ['bare-metal'] }] },
@@ -148,23 +148,26 @@ describe('TagFacetsEditor (#658)', () => {
     const onChange = vi.fn()
     const { rerender } = render(<TagFacetsEditor facets={saved} onChange={onChange} />)
 
-    // Delete last saved facet, then add a draft facet in its slot (marking index 1 as auto-slug)
+    // Delete last saved facet, add a draft in its slot, and name it identically
     fireEvent.click(screen.getByRole('button', { name: 'Delete facet Platform!' }))
-    const afterDelete = onChange.mock.lastCall?.[0] as TagFacet[]
-    rerender(<TagFacetsEditor facets={afterDelete} onChange={onChange} />)
+    rerender(<TagFacetsEditor facets={onChange.mock.lastCall?.[0] as TagFacet[]} onChange={onChange} />)
 
     fireEvent.click(screen.getByRole('button', { name: /Add facet/i }))
-    const afterAdd = onChange.mock.lastCall?.[0] as TagFacet[]
-    rerender(<TagFacetsEditor facets={afterAdd} onChange={onChange} />)
+    rerender(<TagFacetsEditor facets={onChange.mock.lastCall?.[0] as TagFacet[]} onChange={onChange} />)
 
-    // Parent cancels: restores the original saved facets on the same mounted editor
-    rerender(<TagFacetsEditor facets={saved} onChange={onChange} />)
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Platform!' } })
+    const draftMatchingDefault = onChange.mock.lastCall?.[0] as TagFacet[]
+    rerender(<TagFacetsEditor facets={draftMatchingDefault} onChange={onChange} />)
+
+    // Simulate Reset/Cancel restoring freshly parsed facets with identical JSON (new object instances)
+    const restoredIdentical = JSON.parse(JSON.stringify(draftMatchingDefault)) as TagFacet[]
+    rerender(<TagFacetsEditor facets={restoredIdentical} onChange={onChange} />)
 
     // Renaming the restored facet must keep its saved ID `platform-2`
     fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
     expect(onChange).toHaveBeenLastCalledWith([
-      saved[0],
-      { ...saved[1], name: 'Cloud', id: 'platform-2' },
+      restoredIdentical[0],
+      { ...restoredIdentical[1], name: 'Cloud', id: 'platform-2' },
     ])
   })
 })
