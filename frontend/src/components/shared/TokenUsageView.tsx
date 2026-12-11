@@ -400,22 +400,27 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
   )
   const sortKey = VALID_SORT_KEYS.has(rawSortKey) ? rawSortKey : 'cost_usd'
 
-  // Clear expanded job state when groupBy changes
-  useEffect(() => {
-    setExpandedJobs(new Set())
-  }, [groupBy])
-
-  // Clear stale totals, breakdown, job details & expansion when any active filter or scope changes
-  // (including URL-driven Back/Forward navigation), so old KPI cards never render under new controls.
+  // Clear stale expansion & cached per-job details whenever grouping, filters, scope,
+  // or the breakdown summary itself reloads so re-expanding never replays stale data.
   const scopeGenRef = useRef(0)
-  useEffect(() => {
+  const resetJobDetails = useCallback(() => {
     scopeGenRef.current += 1
-    setTotals(null)
-    setBreakdown([])
     setExpandedJobs(new Set())
     setJobDetails({})
     setJobDetailsLoading(new Set())
-  }, [credentialSource, selectedUser, dateFrom, dateTo, debouncedSearch])
+  }, [])
+
+  useEffect(() => {
+    resetJobDetails()
+  }, [groupBy, resetJobDetails])
+
+  // Clear stale totals, breakdown, job details & expansion when any active filter or scope changes
+  // (including URL-driven Back/Forward navigation), so old KPI cards never render under new controls.
+  useEffect(() => {
+    setTotals(null)
+    setBreakdown([])
+    resetJobDetails()
+  }, [credentialSource, selectedUser, dateFrom, dateTo, debouncedSearch, resetJobDetails])
 
   const buildQueryParams = useCallback(
     (targetGroupBy: GroupByValue, limit?: number): string => {
@@ -446,6 +451,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
 
   const fetchBreakdown = useCallback(() => {
     const reqId = ++latestBreakdownReqRef.current
+    resetJobDetails()
     setBreakdownLoading(true)
 
     api
@@ -489,7 +495,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
           setBreakdownLoading(false)
         }
       })
-  }, [baseUrl, buildQueryParams, groupBy, isAdmin, credentialSource, selectedUser])
+  }, [baseUrl, buildQueryParams, groupBy, isAdmin, credentialSource, selectedUser, resetJobDetails])
 
   const fetchPanels = useCallback(() => {
     const reqId = ++latestPanelsReqRef.current
@@ -589,13 +595,10 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
   }, [fetchPanels])
 
   const handleSSEChanged = useCallback(() => {
-    scopeGenRef.current += 1
-    setExpandedJobs(new Set())
-    setJobDetails({})
-    setJobDetailsLoading(new Set())
+    resetJobDetails()
     fetchBreakdown()
     fetchPanels()
-  }, [fetchBreakdown, fetchPanels])
+  }, [resetJobDetails, fetchBreakdown, fetchPanels])
 
   function handleScopeChange(next: CredentialScope) {
     patchSearchParams(setSearchParams, {
