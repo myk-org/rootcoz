@@ -119,29 +119,12 @@ export function countProviderFailures(
   )
 }
 
-/** Check whether a reviewKey string is marked reviewed, honoring the wildcard
- *  build-0 fallback (`child#0::test`) for child-scoped keys so key-based counts
- *  stay consistent with `countUnreviewedFailures` and `resolve_failure_review`. */
-function isReviewKeyReviewed(
-  key: string,
-  reviews: Record<string, ReviewState>,
-): boolean {
-  if (reviews[key]?.reviewed) return true
-  const sep = key.indexOf('::')
-  if (sep <= 0) return false
-  const hash = key.lastIndexOf('#', sep - 1)
-  if (hash <= 0) return false
-  const build = key.slice(hash + 1, sep)
-  if (!/^[1-9]\d*$/.test(build)) return false
-  return !!reviews[`${key.slice(0, hash)}#0${key.slice(sep)}`]?.reviewed
-}
-
 /** How many of the given review keys are marked reviewed. */
 export function reviewedKeyCount(
   keys: string[],
   reviews: Record<string, ReviewState>,
 ): number {
-  return keys.filter((k) => isReviewKeyReviewed(k, reviews)).length
+  return keys.filter((k) => reviews[k]?.reviewed).length
 }
 
 /** How many of the given review keys are NOT yet reviewed. */
@@ -150,6 +133,12 @@ export function unreviewedKeyCount(
   reviews: Record<string, ReviewState>,
 ): number {
   return keys.length - reviewedKeyCount(keys, reviews)
+}
+
+/** True only for a completed review carrying a non-empty reviewer username,
+ *  mirroring `resolve_failure_review` on the server. */
+function isCompleteReview(entry: ReviewState | undefined): boolean {
+  return !!entry?.reviewed && !!entry.username
 }
 
 /** Resolve whether a single failure is reviewed, mirroring the server's
@@ -163,11 +152,11 @@ function isFailureReviewed(
   childBuildNumber: number | undefined,
   reviews: Record<string, ReviewState>,
 ): boolean {
-  if (!childJobName) return !!reviews[testName]?.reviewed
-  if (reviews[reviewKey(testName, childJobName, childBuildNumber)]?.reviewed) return true
+  if (!childJobName) return isCompleteReview(reviews[testName])
+  if (isCompleteReview(reviews[reviewKey(testName, childJobName, childBuildNumber)])) return true
   // Build 0 IS the wildcard key — the lookup above already covered it.
   if (childBuildNumber === 0) return false
-  return !!reviews[reviewKey(testName, childJobName, 0)]?.reviewed
+  return isCompleteReview(reviews[reviewKey(testName, childJobName, 0)])
 }
 
 /** Job-wide unreviewed failure count (parent + nested children), resolving
@@ -201,10 +190,11 @@ export function countUnreviewedFailures(
   reviews: Record<string, ReviewState>,
   scope?: { childJobName?: string; childBuildNumber?: number },
 ): number {
+  // Fail closed for the push gate: if a scoped child cannot be resolved
+  // (missing/mismatched build or removed after refresh), fall back to the full tree.
   const node = scope?.childJobName
     ? findChildNode(children, scope.childJobName, scope.childBuildNumber)
     : undefined
-  if (scope?.childJobName && !node) return 0
   let unreviewed = 0
   walkChildTree(
     node ? node.failures ?? [] : failures,

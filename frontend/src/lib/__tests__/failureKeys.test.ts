@@ -106,22 +106,22 @@ describe('countUnreviewedFailures', () => {
       scope: { childJobName: 'inner', childBuildNumber: 9 },
       expected: 0,
     },
-    // Unknown child scope must return 0 rather than falling back to the entire root tree.
+    // Fail closed for the push gate: an unmatched child scope falls back to the full tree.
     {
-      name: 'returns 0 when scoped child job does not exist instead of counting root',
+      name: 'falls back to full tree (fail closed) when scoped child job does not exist',
       reviews: {},
       failures: [{ test_name: 'test-parent' }],
       children: [makeChild('child', 5)],
       scope: { childJobName: 'nonexistent', childBuildNumber: 5 },
-      expected: 0,
+      expected: 2,
     },
     {
-      name: 'returns 0 when scoped child build does not match any node',
+      name: 'falls back to full tree (fail closed) when scoped child build does not match any node',
       reviews: {},
       failures: [{ test_name: 'test-parent' }],
       children: [makeChild('child', 5)],
       scope: { childJobName: 'child', childBuildNumber: 999 },
-      expected: 0,
+      expected: 2,
     },
   ])('$name', ({ reviews, failures = [] as Array<{ test_name: string }>, children = child5(), scope, expected }) => {
     const reviewState: Record<string, ReviewState> = {}
@@ -129,6 +129,31 @@ describe('countUnreviewedFailures', () => {
       reviewState[key] = { reviewed, username: 'user', updated_at: '2025-01-01T00:00:00Z' }
     }
     expect(countUnreviewedFailures(failures, children, reviewState, scope)).toBe(expected)
+  })
+
+  it.each<
+    { name: string; reviews: Record<string, ReviewState>; expected: number }
+  >([
+    {
+      name: 'rejects unattributed exact review (empty username)',
+      reviews: { 'child#5::test-x': { reviewed: true, username: '', updated_at: '2025-01-01T00:00:00Z' } },
+      expected: 1,
+    },
+    {
+      name: 'rejects unattributed wildcard build-0 review (empty username)',
+      reviews: { 'child#0::test-x': { reviewed: true, username: '', updated_at: '2025-01-01T00:00:00Z' } },
+      expected: 1,
+    },
+    {
+      name: 'falls back to attributed wildcard review when exact review has empty username',
+      reviews: {
+        'child#5::test-x': { reviewed: true, username: '', updated_at: '2025-01-01T00:00:00Z' },
+        'child#0::test-x': { reviewed: true, username: 'alice', updated_at: '2025-01-01T00:00:00Z' },
+      },
+      expected: 0,
+    },
+  ])('$name', ({ reviews, expected }) => {
+    expect(countUnreviewedFailures([], child5(), reviews)).toBe(expected)
   })
 })
 
@@ -142,7 +167,7 @@ describe('tree counting conservation', () => {
     )
 
   const deepTree = (): { failures: FailureAnalysis[]; children: ChildJobAnalysis[] } => ({
-    failures: [makeFailure('shared-test', 'CODE ISSUE'), makeFailure('root-only', 'PRODUCT BUG')],
+    failures: [makeFailure('shared-test', 'CODE ISSUE'), makeFailure('suite#1::case', 'PRODUCT BUG')],
     children: [
       {
         ...makeChild('child-a', 5),
@@ -171,24 +196,19 @@ describe('tree counting conservation', () => {
       expectedUnreviewed: 4,
     },
     {
-      name: 'wildcard child review covers all builds of that child without leaking to parent or grandchild',
+      name: 'parent test name containing #1:: does not match a suite#0::case review',
       ...deepTree(),
-      reviews: { 'child-a#0::shared-test': true } as Record<string, boolean>,
-      expectedUnreviewed: 4,
+      reviews: { 'suite#0::case': true } as Record<string, boolean>,
+      expectedUnreviewed: 6,
     },
     {
-      name: 'exact false falls back to wildcard true consistently across key and tree counters',
-      ...deepTree(),
-      reviews: { 'child-a#5::shared-test': false, 'child-a#0::shared-test': true, 'grandchild#9::shared-test': true } as Record<string, boolean>,
-      expectedUnreviewed: 3,
-    },
-    {
-      name: 'fully reviewed nested tree with pytest-style test names',
+      name: 'fully reviewed nested tree with exact keys',
       ...deepTree(),
       reviews: {
         'shared-test': true,
-        'root-only': true,
-        'child-a#0::shared-test': true,
+        'suite#1::case': true,
+        'child-a#5::shared-test': true,
+        'child-a#7::shared-test': true,
         'child-a#5::tests/a.py::test_x[p#1]': true,
         'grandchild#9::shared-test': true,
       } as Record<string, boolean>,
@@ -203,8 +223,9 @@ describe('tree counting conservation', () => {
     const unreviewedByTree = countUnreviewedFailures(failures, children, reviewMap)
 
     expect(keys).toHaveLength(total)
+    expect(unreviewedByKey).toBe(expectedUnreviewed)
     expect(unreviewedByTree).toBe(expectedUnreviewed)
-    expect(unreviewedByKey).toBe(unreviewedByTree)
+    expect(reviewed + unreviewedByKey).toBe(total)
     expect(reviewed + unreviewedByTree).toBe(total)
   })
 

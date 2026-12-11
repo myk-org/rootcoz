@@ -118,8 +118,8 @@ const INVALID_SCHEME_MSG = 'URL must start with http:// or https://'
 const INVALID_URL_MSG = 'Please enter a valid URL (e.g., https://github.com/org/repo/issues/123)'
 const HTTP_SCHEME_PREFIX_RE = /^https?:\/\//i
 const HTTP_EMPTY_AUTHORITY_RE = /^https?:\/\/(?:[/\\?#]|$)/i
-// Reject whitespace, control chars, and Unicode format chars (mirrors backend has_whitespace_or_control)
-const UNSAFE_URL_CHAR_RE = /[\s\p{Cc}\p{Cf}]/u
+// Reject whitespace, Unicode Other (Cc/Cf/Cs/Co/Cn) and Separator (Z) chars (mirrors Python has_whitespace_or_control)
+const UNSAFE_URL_CHAR_RE = /[\s\p{C}\p{Z}]/u
 
 /** Validate an issue URL before saving a tracked-in link.
  *  Empty input is not an error (callers handle "nothing typed"); returns the
@@ -146,7 +146,11 @@ export function trackedInUrlError(url: string): string | null {
 
 /** Notify AllReviewedPrompt that review state changed. */
 export function notifyReviewChanged(jobId: string) {
-  setTimeout(() => window.dispatchEvent(new CustomEvent('rootcoz:review-changed', { detail: { jobId } })), 100)
+  setTimeout(() => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('rootcoz:review-changed', { detail: { jobId } }))
+    }
+  }, 100)
 }
 
 /** Reviewer name for optimistic review state when the API omits it. */
