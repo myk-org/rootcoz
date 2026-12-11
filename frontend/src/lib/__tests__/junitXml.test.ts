@@ -318,6 +318,30 @@ describe('extractSuiteNameFromXml', () => {
         `<testsuites><foo\u037e/><testsuite name="bad-unicode-name"><testcase>${pad}</testcase></testsuite></testsuites>`,
       expected: null,
     },
+    {
+      label: 'valid ordinary <parsererror> element inside suite',
+      build: (pad) =>
+        `<testsuite name="has-parsererror-child"><parsererror>details</parsererror><testcase>${pad}</testcase></testsuite>`,
+      expected: 'has-parsererror-child',
+    },
+    {
+      label: 'root closing tag reached while child element is still open',
+      build: (pad) =>
+        `<testsuite name="unclosed-child"><testcase>${pad}</testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'root closing tag string inside unfinished CDATA',
+      build: (pad) =>
+        `<testsuite name="unclosed-cdata"><testcase><![CDATA[${pad}</testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'many epilog comments mentioning root closing tag',
+      build: (pad) =>
+        `<testsuite name="many-epilog-comments"><testcase>${pad}</testcase></testsuite>${'<!-- </testsuite> -->'.repeat(20)}`,
+      expected: 'many-epilog-comments',
+    },
   ])('matches small DOMParser and >64KB prefix scanner on: $label', ({ build, expected }) => {
     const smallXml = build('x')
     const largeXml = build('x'.repeat(FAST_XML_PREFIX_BYTES + 128))
@@ -329,7 +353,7 @@ describe('extractSuiteNameFromXml', () => {
     expect(largeResult).toBe(smallResult)
   })
 
-  it('handles split <!-- and <![CDATA[ markers across the 64KB prefix boundary', () => {
+  it('handles split markers and rejects split malformed tokens across the 64KB prefix boundary', () => {
     const prefix = '<testsuite name="split-marker"></testsuite>'
     const wsLen = FAST_XML_PREFIX_BYTES - prefix.length - 2
     const splitTrailingComment = `${prefix}${' '.repeat(wsLen)}<!-- trailing comment -->`
@@ -341,5 +365,21 @@ describe('extractSuiteNameFromXml', () => {
     const splitCdata = `${openPrefix}${'x'.repeat(bodyLen)}<![CDATA[data]]></testcase></testsuite>`
     expect(splitCdata.length).toBeGreaterThan(FAST_XML_PREFIX_BYTES)
     expect(extractSuiteNameFromXml(splitCdata)).toBe('split-cdata')
+
+    const splitMismatchPad = 'x'.repeat(FAST_XML_PREFIX_BYTES - openPrefix.length - 5)
+    const splitMismatchedClose = `${openPrefix}${splitMismatchPad}</wrong></testsuite>`
+    expect(splitMismatchedClose.length).toBeGreaterThan(FAST_XML_PREFIX_BYTES)
+    expect(extractSuiteNameFromXml(splitMismatchedClose)).toBeNull()
+
+    const splitInvalidPiPad = 'x'.repeat(FAST_XML_PREFIX_BYTES - openPrefix.length - 4)
+    const splitInvalidPi = `${openPrefix}${splitInvalidPiPad}<?123?></testcase></testsuite>`
+    expect(splitInvalidPi.length).toBeGreaterThan(FAST_XML_PREFIX_BYTES)
+    expect(extractSuiteNameFromXml(splitInvalidPi)).toBeNull()
+
+    const splitValidClosePrefix = '<testsuite name="split-valid-close">'
+    const splitValidClosePad = 'x'.repeat(FAST_XML_PREFIX_BYTES - splitValidClosePrefix.length - 5)
+    const splitValidClose = `${splitValidClosePrefix}${splitValidClosePad}</testsuite>`
+    expect(splitValidClose.length).toBeGreaterThan(FAST_XML_PREFIX_BYTES)
+    expect(extractSuiteNameFromXml(splitValidClose)).toBe('split-valid-close')
   })
 })
