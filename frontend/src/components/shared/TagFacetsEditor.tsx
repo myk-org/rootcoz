@@ -29,6 +29,24 @@ function moveItem<T>(items: T[], index: number, delta: -1 | 1): T[] {
   return next
 }
 
+function removeIndex(indices: Set<number>, removed: number): Set<number> {
+  const next = new Set<number>()
+  for (const idx of indices) {
+    if (idx < removed) next.add(idx)
+    else if (idx > removed) next.add(idx - 1)
+  }
+  return next
+}
+
+function swapIndices(indices: Set<number>, a: number, b: number): Set<number> {
+  const next = new Set(indices)
+  if (indices.has(a)) next.add(b)
+  else next.delete(b)
+  if (indices.has(b)) next.add(a)
+  else next.delete(a)
+  return next
+}
+
 /**
  * Structured inline editor for the `tag_facets` Server Setting (#658).
  *
@@ -40,9 +58,11 @@ function moveItem<T>(items: T[], index: number, delta: -1 | 1): T[] {
 export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacetsEditorProps) {
   const { options: metadataOptions, loadError: metadataLoadError, loaded: metadataLoaded } =
     useMetadataOptions()
-  // Track which facet indices have had their ID manually edited so typing a
-  // name on a newly added facet can auto-suggest a slug without clobbering edits.
+  // Track facets whose IDs were manually edited vs auto-generated in this session
+  // so typing a name on a new facet auto-suggests a slug without ever overwriting
+  // pre-existing saved IDs (even when a saved ID matches a sibling-suffixed slug).
   const [manualIdIndices, setManualIdIndices] = useState<Set<number>>(() => new Set())
+  const [autoSlugIndices, setAutoSlugIndices] = useState<Set<number>>(() => new Set())
 
   const liveLabels = metadataOptions.allLabels
   const liveLabelSet = useMemo(() => new Set(liveLabels), [liveLabels])
@@ -66,6 +86,7 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
 
   const handleAddFacet = () => {
     if (facets.length >= MAX_TAG_FACETS) return
+    setAutoSlugIndices((prev) => new Set(prev).add(facets.length))
     onChange([
       ...facets,
       {
@@ -78,33 +99,48 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
 
   const handleDeleteFacet = (facetIndex: number) => {
     onChange(facets.filter((_, i) => i !== facetIndex))
-    setManualIdIndices(new Set())
+    setManualIdIndices((prev) => removeIndex(prev, facetIndex))
+    setAutoSlugIndices((prev) => removeIndex(prev, facetIndex))
   }
 
   const handleMoveFacet = (facetIndex: number, delta: -1 | 1) => {
+    const target = facetIndex + delta
+    if (target < 0 || target >= facets.length) return
     onChange(moveItem(facets, facetIndex, delta))
-    setManualIdIndices(new Set())
+    setManualIdIndices((prev) => swapIndices(prev, facetIndex, target))
+    setAutoSlugIndices((prev) => swapIndices(prev, facetIndex, target))
   }
 
   const handleNameChange = (facetIndex: number, nextName: string) => {
-    updateFacet(facetIndex, (facet) => {
-      const siblingIds = facets
-        .filter((_, i) => i !== facetIndex)
-        .map((f) => f.id.trim())
-        .filter(Boolean)
-      const autoSlug =
-        !manualIdIndices.has(facetIndex) &&
-        (!facet.id || facet.id === slugifyFacetId(facet.name, siblingIds))
-      return {
-        ...facet,
-        name: nextName,
-        id: autoSlug ? slugifyFacetId(nextName, siblingIds) : facet.id,
-      }
-    })
+    const siblingIds = facets
+      .filter((_, i) => i !== facetIndex)
+      .map((f) => f.id.trim())
+      .filter(Boolean)
+    const currentFacet = facets[facetIndex]
+    const autoSlug =
+      currentFacet !== undefined &&
+      !manualIdIndices.has(facetIndex) &&
+      (!currentFacet.id ||
+        (autoSlugIndices.has(facetIndex) &&
+          currentFacet.id === slugifyFacetId(currentFacet.name, siblingIds)))
+    if (autoSlug && !autoSlugIndices.has(facetIndex)) {
+      setAutoSlugIndices((prev) => new Set(prev).add(facetIndex))
+    }
+    updateFacet(facetIndex, (facet) => ({
+      ...facet,
+      name: nextName,
+      id: autoSlug ? slugifyFacetId(nextName, siblingIds) : facet.id,
+    }))
   }
 
   const handleIdChange = (facetIndex: number, nextId: string) => {
     setManualIdIndices((prev) => new Set(prev).add(facetIndex))
+    setAutoSlugIndices((prev) => {
+      if (!prev.has(facetIndex)) return prev
+      const next = new Set(prev)
+      next.delete(facetIndex)
+      return next
+    })
     updateFacet(facetIndex, (facet) => ({ ...facet, id: nextId }))
   }
 

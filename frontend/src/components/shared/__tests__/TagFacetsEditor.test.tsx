@@ -102,19 +102,41 @@ describe('TagFacetsEditor (#658)', () => {
     ])
   })
 
-  it('disambiguates auto-suggested facet IDs against existing sibling IDs', () => {
-    const facets: TagFacet[] = [
+  it('disambiguates auto-suggested facet IDs against existing sibling IDs and updates them while editing a new facet', () => {
+    const initial: TagFacet[] = [
       { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
       { id: '', name: '', options: [{ label: '', tags: [] }] },
     ]
     const onChange = vi.fn()
-    render(<TagFacetsEditor facets={facets} onChange={onChange} />)
+    const { rerender } = render(<TagFacetsEditor facets={initial} onChange={onChange} />)
 
-    const nameInputs = screen.getAllByLabelText('Facet name')
-    fireEvent.change(nameInputs[1], { target: { value: 'Platform!' } })
-    expect(onChange).toHaveBeenLastCalledWith([
-      facets[0],
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Platform!' } })
+    const afterFirstEdit: TagFacet[] = [
+      initial[0],
       { id: 'platform-2', name: 'Platform!', options: [{ label: '', tags: [] }] },
+    ]
+    expect(onChange).toHaveBeenLastCalledWith(afterFirstEdit)
+
+    rerender(<TagFacetsEditor facets={afterFirstEdit} onChange={onChange} />)
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
+    expect(onChange).toHaveBeenLastCalledWith([
+      initial[0],
+      { id: 'cloud', name: 'Cloud', options: [{ label: '', tags: [] }] },
+    ])
+  })
+
+  it('preserves pre-existing saved facet IDs on rename even when they match a sibling-disambiguated slug', () => {
+    const saved: TagFacet[] = [
+      { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
+      { id: 'platform-2', name: 'Platform!', options: [{ label: 'Bare metal', tags: ['bare-metal'] }] },
+    ]
+    const onChange = vi.fn()
+    render(<TagFacetsEditor facets={saved} onChange={onChange} />)
+
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
+    expect(onChange).toHaveBeenLastCalledWith([
+      saved[0],
+      { ...saved[1], name: 'Cloud', id: 'platform-2' },
     ])
   })
 })
