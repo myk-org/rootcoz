@@ -5,7 +5,8 @@
       "pages": [
         "quickstart",
         "deploy-rootcoz",
-        "configuration-reference"
+        "configuration-reference",
+        "configure-jenkins"
       ]
     },
     {
