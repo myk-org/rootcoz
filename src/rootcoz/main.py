@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import copy
@@ -39,11 +40,12 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, Literal, NoReturn
+from typing import Annotated, Any, BinaryIO, Literal, NoReturn, Self
 from urllib.parse import quote as _urlquote
 from urllib.parse import urlparse
 
 import aiosqlite
+import anyio
 import httpx
 import uvicorn
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
@@ -67,10 +69,12 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError
 from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import ClientDisconnect
 
 from rootcoz import (
     ai_catalog,
     analysis_slots,
+    db_backup,
     get_child_logger,
     issue_attachments,
     issue_matching,
@@ -1134,17 +1138,18 @@ _AUDIT_RUN_RE = re.compile(r"[A-Za-z0-9_-]{24,}")
 # they are the hashes we compute ourselves. Anywhere else a hex token is
 # scrubbed like any other run.
 _AUDIT_HEX_DIGEST_RE = re.compile(r"\A[0-9a-f]{24,}\Z")
-_AUDIT_DIGEST_DETAIL_KEYS: frozenset[str] = frozenset({"sql_hash"})
+_AUDIT_DIGEST_DETAIL_KEYS: frozenset[str] = frozenset({"sql_hash", "backup_sha256"})
 # A detail that names a destination the create call used (the tracker's link,
-# repository, site or project). Those are identifiers, and a repository named
-# ``OpenShiftVirtualization2024`` is credential-shaped to the bare-run heuristic
-# below — which would leave the row's own destination unreadable. A known
-# credential prefix is still scrubbed. The exemption covers a destination this
-# process RESOLVED or validated, never text a caller typed: a value that is
-# merely stored under one of these names still has to be shaped like one (see
-# :func:`_refused_issue_details`).
+# repository, site or project) or a server-generated artifact filename. Those
+# are identifiers, and a repository named ``OpenShiftVirtualization2024`` or an
+# ISO-8601 timestamped filename like ``rootcoz-results-20261207T093503Z.db.gz``
+# is credential-shaped to the bare-run heuristic below — which would leave the
+# row's own destination unreadable. A known credential prefix is still scrubbed.
+# The exemption covers a destination this process RESOLVED or validated, never
+# text a caller typed: a value that is merely stored under one of these names
+# still has to be shaped like one (see :func:`_refused_issue_details`).
 _AUDIT_DESTINATION_DETAIL_KEYS: frozenset[str] = frozenset(
-    {"url", "repo", "site", "jira_project"}
+    {"url", "repo", "site", "jira_project", "backup_filename"}
 )
 # A lowercase letters-and-digits run of this length with no separator is the
 # shape of a hex/base32 blob, the one id-like form that is also credential-like.
@@ -1339,6 +1344,10 @@ async def record_audit(
     outcome: Literal["success", "failure", "denied"] = "success",
     details: dict[str, Any] | None = None,
     request: Request | None = None,
+    throttle_actions: tuple[str, ...] | None = None,
+    throttle_outcome: str | None = None,
+    throttle_reasons: tuple[str, ...] | None = None,
+    create_db: bool = True,
 ) -> dict[str, Any] | None:
     """Record one audited action: the ``[AUDIT]`` log line plus a DB row.
 
@@ -1367,7 +1376,17 @@ async def record_audit(
     never exceeds N×11 rows. The budget is checked in the same
     transaction as the insert, so parallel attempts cannot all pass a stale
     count. The log line above still fires, a summary line is logged per window,
-    and the drop is counted in health. Every other action is always stored.
+    and the drop is counted in health. ``throttle_actions`` controls which
+    action family is budgeted: ``None`` uses :func:`audit_throttle_actions`, a
+    non-empty tuple overrides with that family, and ``()`` disables throttling.
+    When ``throttle_outcome`` is set, throttle counts are scoped to rows with
+    that outcome. When ``throttle_reasons`` is set, counts are further scoped
+    to rows whose ``details.reason`` is in that tuple. Any action without a
+    default or explicit throttle family is always stored.
+
+    When ``create_db`` is ``False``, the insert opens SQLite in ``mode=rw`` and
+    skips writing (returning ``None`` without counting a write failure) if the
+    database file is missing rather than creating an empty database.
     """
     # Fully formatted on purpose: the wording is what log consumers match on.
     # ``dedup_exempt`` (see logging_context.RootcozDuplicateFilter) keeps a
@@ -1375,8 +1394,12 @@ async def record_audit(
     logger.info(f"[AUDIT] {message}", extra={"dedup_exempt": True})
     resolved_actor = actor or "anonymous"
     throttle: storage.AuditThrottle | None = None
-    family = audit_throttle_actions(action)
-    if family is not None:
+    family = (
+        throttle_actions
+        if throttle_actions is not None
+        else audit_throttle_actions(action)
+    )
+    if family:
         limit = get_settings().audit_auth_failure_max_per_minute
         if limit > 0:
             throttle = storage.AuditThrottle(
@@ -1385,6 +1408,8 @@ async def record_audit(
                 since=storage.audit_timestamp(
                     datetime.now(UTC) - timedelta(seconds=60)
                 ),
+                outcome=throttle_outcome,
+                reasons=throttle_reasons,
             )
     resolved_role = actor_role
     resolved_admin = is_admin
@@ -1406,8 +1431,19 @@ async def record_audit(
             details=_redact_details(details),
             request_ip=_audit_request_ip(request),
             throttle=throttle,
+            create_db=create_db,
         )
-    except sqlite3.Error, OSError:
+    except (sqlite3.Error, OSError) as exc:
+        if (
+            not create_db
+            and isinstance(exc, sqlite3.OperationalError)
+            and await asyncio.to_thread(
+                db_backup.is_source_db_missing,
+                storage.current_db_path(),
+                reraise_io_errors=False,
+            )
+        ):
+            return None
         failures = record_audit_write_failure()
         logger.exception(
             "[AUDIT] Failed to persist audit event '%s' by '%s'"
@@ -1459,6 +1495,7 @@ async def _record_refused_attempt(
     exc: HTTPException,
     details: dict[str, Any] | None = None,
     denied: bool = False,
+    create_db: bool = True,
 ) -> None:
     """Audit one attempt the handler refused, so an early exit still leaves a row.
 
@@ -1485,6 +1522,7 @@ async def _record_refused_attempt(
         outcome=outcome,
         details={"reason": reason, **(details or {})},
         request=request,
+        create_db=create_db,
     )
 
 
@@ -3487,15 +3525,38 @@ async def _reclaim_abandoned_workspaces(
     chats, chats_seen, kept = await _reclaim_chat_workspaces(job_ids)
     extracts, extracts_seen = await _reclaim_artifact_extracts(base, kept)
     attachments, attachments_seen = await _reclaim_issue_attachments(job_ids, owner_ids)
+    backup_roots = (base, storage.current_db_path().parent)
+    backups, backups_seen = await _start_tracked_backup_thread(
+        lambda: db_backup.reclaim_abandoned_backups(
+            backup_roots,
+            older_than=_PROCESS_STARTED_AT,
+        )
+    )
+    if backup_survivors := backups_seen - backups:
+        logger.warning(
+            "Startup reclaim: %d abandoned database backup staging dir(s) survived "
+            "their delete and stay until the next restart",
+            backup_survivors,
+        )
     await asyncio.to_thread(_purge_legacy_http_tools_dumps, base)
-    reclaimed = trees + chats + extracts + attachments
+    reclaimed = trees + chats + extracts + attachments + backups
     survivors = (
         (trees_seen - trees)
         + (chats_seen - chats)
         + (extracts_seen - extracts)
         + (attachments_seen - attachments)
+        + (backups_seen - backups)
     )
     if reclaimed or survivors:
+        details: dict[str, int] = {
+            "workspace_trees": trees,
+            "chat_workspaces": chats,
+            "artifact_extracts": extracts,
+            "issue_attachments": attachments,
+            "survived": survivors,
+        }
+        if backups:
+            details["db_backups"] = backups
         await record_audit(
             action="startup.workspace_reclaim",
             actor="system",
@@ -3504,13 +3565,7 @@ async def _reclaim_abandoned_workspaces(
                 "process temp roots and data directory"
             ),
             outcome="failure" if survivors else "success",
-            details={
-                "workspace_trees": trees,
-                "chat_workspaces": chats,
-                "artifact_extracts": extracts,
-                "issue_attachments": attachments,
-                "survived": survivors,
-            },
+            details=details,
         )
     return reclaimed
 
@@ -3659,6 +3714,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # _job_tasks, and the mark needs the ids that were in flight.
         in_flight = list(_job_tasks)
         pending = list(_background_tasks)
+        _cancel_active_backup_threads()
         for task in pending:
             task.cancel()
         # Marking and draining share ONE budget, because they are one shutdown:
@@ -3688,6 +3744,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 # would cut a delete that had time to finish and leave its tree
                 # behind for the next boot's reclaim.
                 await wait_for_reaper()
+                await _wait_for_backup_threads(cancel_pending=True)
         unfinished = [task for task in pending if not task.done()]
         # The escape is the ceiling, and it fires for every way work can outlive
         # this lifespan: a tracked task that is not ``done()`` (a cancelled task
@@ -3697,11 +3754,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # it past the grace period. When everything finished inside the budget
         # this is skipped and the fast path below runs.
         reaper_busy = not reaper_idle()
-        if unfinished or reaper_busy:
+        backup_busy = not _backup_threads_idle()
+        if unfinished or reaper_busy or backup_busy:
             logger.warning(
                 f"Shutdown budget ({SHUTDOWN_DRAIN_SECONDS}s) expired or work is "
                 f"still running: abandoning {len(unfinished)} in-flight task(s)"
                 + (" and a running reaper delete" if reaper_busy else "")
+                + (" and running backup worker(s)" if backup_busy else "")
             )
             # Returning would hand the pod back to the grace deadline: uvicorn's
             # asyncio.run() cancels every task still on the loop and gathers it
@@ -4029,6 +4088,31 @@ async def _resolve_user_id_safe(username: str) -> int | None:
     return int(raw_id) if isinstance(raw_id, int) else None
 
 
+_DB_BACKUP_DENIED_THROTTLE_REASONS: tuple[str, ...] = (
+    "admin_required",
+    "cross_origin",
+    "tool_session_forbidden",
+)
+
+
+def _is_tool_session_blocked_path(app_path_key: str) -> bool:
+    """Return True if *app_path_key* must be denied to internal AI/tool sessions."""
+    return app_path_key in {
+        "/api/auth/rotate-key",
+        "/api/admin/users",
+        "/api/admin/server-providers",
+        "/api/user/tokens",
+        "/api/user/ai-credentials",
+    } or app_path_key.startswith(
+        (
+            "/api/auth/sso/",
+            "/api/admin/users/",
+            "/api/admin/server-providers/",
+            "/api/user/ai-credentials/",
+        )
+    )
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """Require an authenticated identity on every request.
 
@@ -4108,80 +4192,165 @@ class AuthMiddleware(BaseHTTPMiddleware):
             await _record_proxy_provision_outcome(proxy_ctx.side_effects, request)
             return redirect if redirect is not None else await call_next(request)
 
-        outcome = await auth_principal.authenticate_request(request, settings)
-        principal = outcome.principal
-        username = principal.username
-        has_valid_session = principal.authenticated
-        is_admin = principal.is_admin
-
-        # Attribute log lines only for authenticated identities (never display cookie).
-        user_token = (
-            user_var.set(username)
-            if (has_valid_session or outcome.disabled_block_reason) and username
-            else None
+        app_path = _request_app_path(request.scope)
+        app_path_key = app_path if app_path == "/" else app_path.rstrip("/")
+        is_db_backup_request = (
+            request.method == "GET" and app_path_key == "/api/admin/db-backup"
         )
-        try:
-            await _record_proxy_provision_outcome(outcome.side_effects, request)
 
-            if outcome.disabled_block_reason == "disabled":
-                logger.debug("Refused disabled account '%s' on %s", username, path)
-                await _record_account_blocked(
-                    username=username,
-                    reason=outcome.disabled_block_reason,
-                    role=principal.role,
-                    request=request,
-                )
-                await _audit_refused_issue_call(request, username, "account_disabled")
-                return _unauthenticated_response(request, path)
-
-            auth_principal.attach_principal(request, principal)
-
-            if has_valid_session and username:
-                _spawn_background(_safe_track_user(username))
-
-            if path.startswith("/api/admin/") and not is_admin:
-                return JSONResponse(
-                    status_code=403, content={"detail": "Admin access required"}
-                )
-
-            if not has_valid_session and not self._is_public_path(path):
-                await _audit_refused_issue_call(request, "", "unauthenticated")
-                return _unauthenticated_response(request, path)
-
-            if (
-                has_valid_session
-                and username
-                and not self._is_public_path(path)
-                and auth_approval.approval_gate_applies(
-                    is_admin=is_admin, settings=settings
-                )
-            ):
-                user_status = await storage.get_user_status(username)
-                blocked = auth_approval.blocked_user_status_response(
-                    user_status, settings
-                )
-                if blocked is not None:
-                    await _audit_refused_issue_call(
-                        request, username, f"account_{user_status}"
-                    )
-                    return blocked
-
-            resolved_uid = await _resolve_user_id_safe(username)
-            username_token = ai_username.set(username)
-            user_id_token = ai_user_id.set(resolved_uid)
+        with (
+            storage.disallow_db_creation()
+            if is_db_backup_request
+            else contextlib.nullcontext()
+        ):
             try:
-                response = await call_next(request)
-            finally:
-                ai_user_id.reset(user_id_token)
-                ai_username.reset(username_token)
+                outcome = await auth_principal.authenticate_request(request, settings)
+            except sqlite3.OperationalError:
+                if is_db_backup_request and await asyncio.to_thread(
+                    db_backup.is_source_db_missing,
+                    storage.current_db_path(),
+                    reraise_io_errors=False,
+                ):
+                    logger.warning(
+                        "Database backup authentication failed: source database %s not found",
+                        storage.current_db_path().name,
+                    )
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Admin access required"},
+                    )
+                raise
 
-            auth_principal.apply_auth_response_cookies(
-                request, response, outcome.side_effects, settings
+            principal = outcome.principal
+            username = principal.username
+            has_valid_session = principal.authenticated
+            is_admin = principal.is_admin
+            is_ai_session = principal.is_ai_session
+            is_tool_session = principal.is_tool_session
+
+            # Attribute log lines only for authenticated identities (never display cookie).
+            user_token = (
+                user_var.set(username)
+                if (has_valid_session or outcome.disabled_block_reason) and username
+                else None
             )
-            return response
-        finally:
-            if user_token is not None:
-                user_var.reset(user_token)
+            try:
+                await _record_proxy_provision_outcome(outcome.side_effects, request)
+
+                if outcome.disabled_block_reason == "disabled":
+                    logger.debug("Refused disabled account '%s' on %s", username, path)
+                    await _record_account_blocked(
+                        username=username,
+                        reason=outcome.disabled_block_reason,
+                        role=principal.role,
+                        request=request,
+                    )
+                    await _audit_refused_issue_call(
+                        request, username, "account_disabled"
+                    )
+                    return _unauthenticated_response(request, path)
+
+                auth_principal.attach_principal(request, principal)
+
+                if has_valid_session and username:
+                    _spawn_background(_safe_track_user(username))
+
+                if app_path.startswith("/api/admin/") and not is_admin:
+                    if is_db_backup_request and has_valid_session and username:
+                        await record_audit(
+                            action="admin.db_backup",
+                            actor=username,
+                            message=(
+                                f"User '{username}' denied database backup "
+                                "(admin access required)"
+                            ),
+                            target_type="database",
+                            target_id=storage.current_db_path().name,
+                            outcome="denied",
+                            details={"reason": "admin_required"},
+                            request=request,
+                            throttle_actions=("admin.db_backup",),
+                            throttle_outcome="denied",
+                            throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
+                            create_db=False,
+                        )
+                    return JSONResponse(
+                        status_code=403, content={"detail": "Admin access required"}
+                    )
+
+                if (
+                    has_valid_session
+                    and (is_tool_session or is_ai_session)
+                    and _is_tool_session_blocked_path(app_path_key)
+                ):
+                    await record_audit(
+                        action="auth.tool_session_denied",
+                        actor=username,
+                        message=(
+                            f"Internal AI tool session for '{username}' denied "
+                            f"{request.method} {app_path_key}"
+                        ),
+                        target_type="endpoint",
+                        target_id=app_path_key,
+                        outcome="denied",
+                        details={
+                            "reason": "tool_session_forbidden",
+                            "method": request.method,
+                        },
+                        request=request,
+                        throttle_actions=("auth.tool_session_denied",),
+                        throttle_outcome="denied",
+                        throttle_reasons=("tool_session_forbidden",),
+                        create_db=False,
+                    )
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": (
+                                "Internal AI tool sessions cannot manage users, "
+                                "server providers, or credentials."
+                            )
+                        },
+                    )
+
+                if not has_valid_session and not self._is_public_path(path):
+                    await _audit_refused_issue_call(request, "", "unauthenticated")
+                    return _unauthenticated_response(request, path)
+
+                if (
+                    has_valid_session
+                    and username
+                    and not self._is_public_path(path)
+                    and auth_approval.approval_gate_applies(
+                        is_admin=is_admin, settings=settings
+                    )
+                ):
+                    user_status = await storage.get_user_status(username)
+                    blocked = auth_approval.blocked_user_status_response(
+                        user_status, settings
+                    )
+                    if blocked is not None:
+                        await _audit_refused_issue_call(
+                            request, username, f"account_{user_status}"
+                        )
+                        return blocked
+
+                resolved_uid = await _resolve_user_id_safe(username)
+                username_token = ai_username.set(username)
+                user_id_token = ai_user_id.set(resolved_uid)
+                try:
+                    response = await call_next(request)
+                finally:
+                    ai_user_id.reset(user_id_token)
+                    ai_username.reset(username_token)
+
+                auth_principal.apply_auth_response_cookies(
+                    request, response, outcome.side_effects, settings
+                )
+                return response
+            finally:
+                if user_token is not None:
+                    user_var.reset(user_token)
 
 
 _REPORT_CREATE_ISSUE_PATH_RE = re.compile(
@@ -4469,8 +4638,322 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
         return response
 
 
+_DB_BACKUP_STREAM_AUDIT_SCOPE_KEY = "_rootcoz_db_backup_stream_audit"
+_DB_BACKUP_STREAM_AUDIT_OWNED_KEY = "_rootcoz_db_backup_stream_audit_owned"
+
+
+def _asgi_supports_send_disconnect(scope: Mapping[str, Any]) -> bool:
+    """Return True when the ASGI scope advertises spec_version >= 2.4."""
+    asgi_info = scope.get("asgi")
+    if not isinstance(asgi_info, Mapping):
+        return False
+    spec_version = asgi_info.get("spec_version")
+    if not isinstance(spec_version, str):
+        return False
+    parts = spec_version.strip().split(".")
+    if len(parts) < 2:
+        return False
+    try:
+        parsed = tuple(int(p) for p in parts)
+    except ValueError:
+        return False
+    if any(p < 0 for p in parsed):
+        return False
+    return parsed >= (2, 4)
+
+
+class _TrackedASGITransport:
+    """Track ASGI response status, delivered bytes, final frame, and pre-EOF disconnect."""
+
+    __slots__ = (
+        "_asgi_send_raises_on_disconnect",
+        "_cond",
+        "_disconnect_seen",
+        "_messages",
+        "_reader_task",
+        "_receive",
+        "_send",
+        "_send_in_flight",
+        "_terminal_exc",
+        "bytes_sent",
+        "disconnected_before_eof",
+        "expected_content_length",
+        "sent_final_frame",
+        "status_code",
+        "trailer_disconnect_after_delivery",
+    )
+
+    def __init__(
+        self,
+        receive: Any,
+        send: Any,
+        *,
+        asgi_send_raises_on_disconnect: bool = False,
+    ) -> None:
+        self._receive = receive
+        self._send = send
+        self._asgi_send_raises_on_disconnect = asgi_send_raises_on_disconnect
+        self._messages: deque[dict[str, Any]] = deque()
+        self._cond = asyncio.Condition()
+        self._reader_task: asyncio.Task[None] | None = None
+        self._disconnect_seen = False
+        self._send_in_flight = False
+        self._terminal_exc: Exception | None = None
+        self.status_code: int | None = None
+        self.expected_content_length: int | None = None
+        self.bytes_sent = 0
+        self.sent_final_frame = False
+        self.disconnected_before_eof = False
+        self.trailer_disconnect_after_delivery = False
+
+    @property
+    def delivery_complete(self) -> bool:
+        if self.disconnected_before_eof:
+            return False
+        if self.sent_final_frame:
+            return True
+        return (
+            self.expected_content_length is not None
+            and self.bytes_sent >= self.expected_content_length
+        )
+
+    def _ensure_reader(self) -> None:
+        if (
+            self._reader_task is None
+            and not self._disconnect_seen
+            and self._terminal_exc is None
+        ):
+            self._reader_task = asyncio.create_task(self._read_loop())
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
+        await self.aclose()
+
+    async def _read_loop(self) -> None:
+        try:
+            while True:
+                message = await self._receive()
+                if message.get("type") == "http.disconnect":
+                    async with self._cond:
+                        self._disconnect_seen = True
+                        # Under ASGI >= 2.4 a client disconnect after the final payload
+                        # bytes can arrive while send() is still returning (before
+                        # bytes_sent updates delivery_complete), so defer marking
+                        # disconnected_before_eof until send() settles.
+                        if not self.delivery_complete and not (
+                            self._asgi_send_raises_on_disconnect
+                            and self._send_in_flight
+                        ):
+                            self.disconnected_before_eof = True
+                        self._cond.notify_all()
+                    return
+                async with self._cond:
+                    if self.status_code is None and len(self._messages) < 2:
+                        self._messages.append(message)
+                        self._cond.notify_all()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Database backup transport receive failed: %s", exc)
+            async with self._cond:
+                self._terminal_exc = exc
+                if not self.delivery_complete and not (
+                    self._asgi_send_raises_on_disconnect and self._send_in_flight
+                ):
+                    self.disconnected_before_eof = True
+                self._cond.notify_all()
+            return
+
+    async def aclose(self) -> None:
+        task = self._reader_task
+        if task is None:
+            return
+        self._reader_task = None
+        if not task.done():
+            task.cancel()
+        with anyio.CancelScope(shield=True):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning(
+                    "Database backup transport reader close failed", exc_info=True
+                )
+
+    async def receive(self) -> dict[str, Any]:
+        self._ensure_reader()
+        async with self._cond:
+            while (
+                not self._messages
+                and not self._disconnect_seen
+                and self._terminal_exc is None
+            ):
+                await self._cond.wait()
+            if self._messages:
+                return self._messages.popleft()
+            if self._terminal_exc is not None:
+                raise self._terminal_exc
+            return {"type": "http.disconnect"}
+
+    async def send(self, message: dict[str, Any]) -> None:
+        msg_type = message.get("type")
+        if msg_type == "http.response.start":
+            self.status_code = message.get("status")
+            for raw_name, raw_value in message.get("headers") or ():
+                if raw_name.lower() == b"content-length":
+                    try:
+                        parsed_length = int(raw_value.decode("ascii").strip())
+                    except UnicodeDecodeError, ValueError:
+                        break
+                    if parsed_length > 0:
+                        self.expected_content_length = parsed_length
+                    break
+            if self.status_code == 200:
+                self._ensure_reader()
+            await self._send(message)
+            return
+        if msg_type == "http.response.body":
+            more_body = bool(message.get("more_body", False))
+            body = message.get("body", b"")
+            if (
+                not more_body
+                and self._reader_task is not None
+                and not self._disconnect_seen
+                and not self.delivery_complete
+            ):
+                # Observe any pre-EOF disconnect queued right before the final
+                # frame before Uvicorn marks the response complete.
+                await asyncio.sleep(0)
+            if self._asgi_send_raises_on_disconnect:
+                if (
+                    self._disconnect_seen or self._terminal_exc is not None
+                ) and not self.delivery_complete:
+                    self.disconnected_before_eof = True
+                self._send_in_flight = True
+                try:
+                    await self._send(message)
+                except OSError, ClientDisconnect:
+                    if not more_body and not body and self.delivery_complete:
+                        self.trailer_disconnect_after_delivery = True
+                    else:
+                        self.disconnected_before_eof = True
+                    raise
+                except BaseException:
+                    if not self.delivery_complete:
+                        self.disconnected_before_eof = True
+                    raise
+                finally:
+                    self._send_in_flight = False
+            else:
+                await self._send(message)
+                if (
+                    more_body
+                    and self._reader_task is not None
+                    and not self._disconnect_seen
+                    and not self.delivery_complete
+                ):
+                    # Yield so an ASGI 2.3 silent-drop disconnect during a blocked
+                    # write is observed before accounting for this frame.
+                    await asyncio.sleep(0)
+                if self._disconnect_seen and not self.delivery_complete:
+                    self.disconnected_before_eof = True
+            if not self.disconnected_before_eof:
+                if body:
+                    self.bytes_sent += len(body)
+                if not more_body:
+                    self.sent_final_frame = True
+            if (
+                self._asgi_send_raises_on_disconnect
+                and (self._disconnect_seen or self._terminal_exc is not None)
+                and not self.delivery_complete
+            ):
+                self.disconnected_before_eof = True
+            return
+        await self._send(message)
+
+
+async def _run_db_backup_stream_audit(
+    scope: dict[str, Any],
+    tracker: _TrackedASGITransport,
+    stream_succeeded: bool,
+) -> None:
+    """Invoke the db-backup stream audit callback under cancellation shielding."""
+    audit_cb: Callable[[bool, bool, int], Awaitable[None]] | None = scope.pop(
+        _DB_BACKUP_STREAM_AUDIT_SCOPE_KEY, None
+    )
+    if audit_cb is None:
+        return
+    with anyio.CancelScope(shield=True):
+        try:
+            await audit_cb(
+                (stream_succeeded or tracker.trailer_disconnect_after_delivery)
+                and not tracker.disconnected_before_eof
+                and tracker.status_code == 200,
+                tracker.delivery_complete,
+                tracker.bytes_sent,
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.warning(
+                "Database backup stream audit callback failed", exc_info=True
+            )
+
+
+def _request_app_path(scope: dict[str, Any]) -> str:
+    """Return the ASGI request path with any configured ``root_path`` stripped.
+
+    Mirrors ``starlette._utils.get_route_path`` (preserving any trailing slash
+    on ``root_path``) so middleware path checks agree with Starlette routing,
+    except an exact ``path == root_path`` match is normalized to ``"/"``
+    (unlike ``starlette._utils.get_route_path``, which returns ``""``).
+    """
+    path = str(scope.get("path") or "")
+    root_path = str(scope.get("root_path") or "")
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return "/"
+    if path[len(root_path)] == "/":
+        return path[len(root_path) :]
+    return path
+
+
+class _GZipMiddleware(GZipMiddleware):
+    """Skip gzip and track outer-ASGI delivery on pre-compressed backup streams."""
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") == "http"
+            and scope.get("method") == "GET"
+            and _request_app_path(scope) == "/api/admin/db-backup"
+        ):
+            tracker = _TrackedASGITransport(
+                receive,
+                send,
+                asgi_send_raises_on_disconnect=_asgi_supports_send_disconnect(scope),
+            )
+            stream_succeeded = False
+            scope[_DB_BACKUP_STREAM_AUDIT_OWNED_KEY] = True
+            try:
+                async with tracker:
+                    await self.app(scope, tracker.receive, tracker.send)
+                    stream_succeeded = True
+            finally:
+                scope.pop(_DB_BACKUP_STREAM_AUDIT_OWNED_KEY, None)
+                await _run_db_backup_stream_audit(scope, tracker, stream_succeeded)
+            return
+        await super().__call__(scope, receive, send)
+
+
 app.add_middleware(CacheControlMiddleware)
-app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(_GZipMiddleware, minimum_size=500)
 
 
 def _mask_pydantic_error(error: dict[str, Any]) -> dict[str, Any]:
@@ -5661,6 +6144,7 @@ async def _create_ai_auth_header(
             is_admin=is_admin,
             ttl_hours=_AI_SESSION_TTL_HOURS,
             is_ai_session=is_ai_session,
+            is_tool_session=True,
         )
         if is_admin and not await _ai_admin_role_current(username):
             await storage.delete_session(session_token)
@@ -17230,6 +17714,652 @@ async def admin_server_status(request: Request) -> dict[str, Any]:
             chat_turns=_chat_turns_in_flight(),
         )
     )
+
+
+# (exc_type, status_code, audit_reason, audit_note, http_detail, log_as_error)
+_DB_BACKUP_ERROR_MAP: tuple[tuple[type[Exception], int, str, str, str, bool], ...] = (
+    (
+        db_backup.BackupStorageError,
+        507,
+        "insufficient_disk_space",
+        "insufficient disk space",
+        "Insufficient free disk space to create database backup.",
+        False,
+    ),
+    (
+        db_backup.BackupStagingError,
+        500,
+        "staging_failed",
+        "staging failed",
+        "Database backup staging failed.",
+        True,
+    ),
+    (
+        db_backup.BackupIntegrityError,
+        500,
+        "integrity_check_failed",
+        "integrity check failed",
+        "Database backup integrity check failed.",
+        True,
+    ),
+)
+
+
+_active_backup_threads: set[
+    tuple[threading.Event, asyncio.AbstractEventLoop, asyncio.Event]
+] = set()
+_active_backup_cancels: set[threading.Event] = set()
+_active_backup_threads_lock = threading.Lock()
+
+
+def _start_tracked_backup_thread[T](
+    fn: Callable[[], T], *, cancel_event: threading.Event | None = None
+) -> asyncio.Future[T]:
+    """Run ``fn`` in the default executor while tracking the live worker thread."""
+    loop = asyncio.get_running_loop()
+    done_event = threading.Event()
+    async_done = asyncio.Event()
+    entry = (done_event, loop, async_done)
+    started = False
+    aborted = False
+
+    def _untrack() -> None:
+        with _active_backup_threads_lock:
+            _active_backup_threads.discard(entry)
+            if cancel_event is not None:
+                _active_backup_cancels.discard(cancel_event)
+        done_event.set()
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(async_done.set)
+
+    def _run() -> T:
+        nonlocal started
+        with _active_backup_threads_lock:
+            if aborted:
+                raise concurrent.futures.CancelledError()
+            started = True
+        try:
+            return fn()
+        finally:
+            _untrack()
+
+    with _active_backup_threads_lock:
+        _active_backup_threads.add(entry)
+        if cancel_event is not None:
+            _active_backup_cancels.add(cancel_event)
+    try:
+        fut = loop.run_in_executor(None, _run)
+    except BaseException:
+        _untrack()
+        raise
+
+    def _on_done(done_fut: asyncio.Future[T]) -> None:
+        nonlocal aborted
+        if not done_fut.cancelled():
+            return
+        with _active_backup_threads_lock:
+            if started:
+                return
+            aborted = True
+        _untrack()
+
+    fut.add_done_callback(_on_done)
+    return fut
+
+
+def _cancel_active_backup_threads() -> None:
+    """Signal all in-flight backup workers to abort during shutdown."""
+    with _active_backup_threads_lock:
+        cancels = list(_active_backup_cancels)
+    for ev in cancels:
+        ev.set()
+
+
+def _backup_threads_idle() -> bool:
+    """Return True when no tracked backup or cleanup executor thread is running."""
+    with _active_backup_threads_lock:
+        return not _active_backup_threads
+
+
+async def _wait_for_backup_threads(*, cancel_pending: bool = False) -> None:
+    """Wait until every tracked backup/cleanup worker thread has exited. When *cancel_pending* is True, signals all in-flight backup cancel events on each polling round while waiting."""
+    current_loop = asyncio.get_running_loop()
+    while True:
+        with _active_backup_threads_lock:
+            pending = list(_active_backup_threads)
+        if not pending:
+            return
+        if cancel_pending:
+            _cancel_active_backup_threads()
+        for done_event, entry_loop, async_done in pending:
+            if entry_loop is current_loop:
+                await async_done.wait()
+            else:
+                while not done_event.is_set():
+                    await asyncio.sleep(0.01)
+
+
+async def _run_shielded_off_loop_cleanup(fn: Callable[[], None], label: str) -> None:
+    """Run sync cleanup off the event loop and await completion under shielding."""
+    task = _start_tracked_backup_thread(fn)
+
+    def _done(done_task: asyncio.Future[Any]) -> None:
+        if not done_task.cancelled():
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning("%s failed", label, exc_info=exc)
+
+    task.add_done_callback(_done)
+    with anyio.CancelScope(shield=True):
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.warning("%s wait failed", label, exc_info=True)
+
+
+class _CleanupStreamingResponse(StreamingResponse):
+    """StreamingResponse that deterministically runs sync cleanup off the event loop."""
+
+    def __init__(
+        self,
+        *args: Any,
+        on_cleanup: Callable[[], None],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_cleanup = on_cleanup
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        track_locally = (
+            not scope.get(_DB_BACKUP_STREAM_AUDIT_OWNED_KEY)
+            and scope.get(_DB_BACKUP_STREAM_AUDIT_SCOPE_KEY) is not None
+        )
+        tracker = (
+            _TrackedASGITransport(
+                receive,
+                send,
+                asgi_send_raises_on_disconnect=_asgi_supports_send_disconnect(scope),
+            )
+            if track_locally
+            else None
+        )
+        stream_succeeded = False
+        try:
+            async with contextlib.AsyncExitStack() as stack:
+                if tracker is not None:
+                    await stack.enter_async_context(tracker)
+                await super().__call__(
+                    scope,
+                    tracker.receive if tracker is not None else receive,
+                    tracker.send if tracker is not None else send,
+                )
+                stream_succeeded = True
+        finally:
+            await _run_shielded_off_loop_cleanup(
+                self._on_cleanup, "Streaming response cleanup"
+            )
+            if track_locally and tracker is not None:
+                await _run_db_backup_stream_audit(scope, tracker, stream_succeeded)
+
+
+@app.get(
+    "/api/admin/db-backup",
+    operation_id="downloadDatabaseBackup",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "Gzip-compressed SQLite database backup.",
+            "content": {
+                "application/gzip": {"schema": {"type": "string", "format": "binary"}}
+            },
+        }
+    },
+)
+async def download_database_backup(request: Request) -> Response:
+    """Create and stream a verified, gzip-compressed online SQLite backup (admin only)."""
+    db_path = storage.current_db_path()
+    target_id = db_path.name
+    principal = auth_principal.get_principal(request)
+    actor = principal.username
+
+    try:
+        _require_admin(request)
+    except HTTPException as exc:
+        await _record_refused_attempt(
+            action="admin.db_backup",
+            request=request,
+            message=f"User '{actor}' attempted database backup",
+            target_type="database",
+            target_id=target_id,
+            exc=exc,
+            create_db=False,
+        )
+        raise
+
+    async def _audit(
+        *,
+        message: str,
+        outcome: Literal["success", "failure", "denied"],
+        details: dict[str, Any],
+        throttle_actions: tuple[str, ...] | None = None,
+        throttle_outcome: str | None = None,
+        throttle_reasons: tuple[str, ...] | None = None,
+    ) -> None:
+        await record_audit(
+            action="admin.db_backup",
+            actor=actor,
+            message=message,
+            target_type="database",
+            target_id=target_id,
+            outcome=outcome,
+            details=details,
+            request=request,
+            throttle_actions=throttle_actions,
+            throttle_outcome=throttle_outcome,
+            throttle_reasons=throttle_reasons,
+            create_db=False,
+        )
+
+    async def _audit_best_effort(
+        *,
+        message: str,
+        outcome: Literal["success", "failure", "denied"],
+        details: dict[str, Any],
+    ) -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                if await _start_tracked_backup_thread(
+                    lambda: db_backup.is_source_db_missing(
+                        db_path, reraise_io_errors=False
+                    )
+                ):
+                    logger.info("[AUDIT] %s", message, extra={"dedup_exempt": True})
+                    return
+                await _audit(
+                    message=message,
+                    outcome=outcome,
+                    details=details,
+                )
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning(
+                    "Database backup audit logging failed (%s)",
+                    details.get("reason", outcome),
+                    exc_info=True,
+                )
+
+    if principal.is_tool_session or principal.is_ai_session:
+        await _audit(
+            outcome="denied",
+            message=f"Admin '{actor}' denied database backup (internal AI tool session)",
+            details={"reason": "tool_session_forbidden"},
+            throttle_actions=("admin.db_backup",),
+            throttle_outcome="denied",
+            throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Internal AI tool sessions cannot export the database.",
+        )
+
+    if auth_principal.request_is_forgeable(request, principal):
+        await _audit(
+            outcome="denied",
+            message=f"Admin '{actor}' denied database backup (cross-origin request)",
+            details={"reason": "cross_origin"},
+            throttle_actions=("admin.db_backup",),
+            throttle_outcome="denied",
+            throttle_reasons=_DB_BACKUP_DENIED_THROTTLE_REASONS,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Database backup with cookie or proxy authentication requires a "
+                "same-origin request; use Bearer authentication for CLI or scripts."
+            ),
+        )
+
+    if not db_backup.try_acquire_backup_slot():
+        await _audit(
+            message=f"Admin '{actor}' was denied database backup (already in progress)",
+            outcome="denied",
+            details={"reason": "backup_in_progress"},
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="A database backup is already in progress. Try again shortly.",
+        )
+
+    cancel_event = threading.Event()
+    handoff_lock = threading.Lock()
+    cancelled_before_handoff = False
+    worker_artifact: db_backup.DatabaseBackupArtifact | None = None
+
+    def _run_backup() -> db_backup.DatabaseBackupArtifact:
+        nonlocal worker_artifact
+        try:
+            created = db_backup.create_compressed_db_backup(
+                db_path, cancel_event=cancel_event
+            )
+        except BaseException:
+            db_backup.release_backup_slot()
+            raise
+        with handoff_lock:
+            if cancelled_before_handoff or cancel_event.is_set():
+                abandoned = created
+            else:
+                worker_artifact = created
+                abandoned = None
+        if abandoned is not None:
+            try:
+                abandoned.cleanup()
+            finally:
+                db_backup.release_backup_slot()
+            raise db_backup.BackupCancelledError("Database backup cancelled")
+        return created
+
+    def _finish_bg_task(task: asyncio.Future[Any]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    artifact: db_backup.DatabaseBackupArtifact | None = None
+    release_slot_in_finally = True
+    abort_audited = False
+
+    async def _abort_before_streaming(*, reason: str, message: str) -> None:
+        nonlocal artifact, cancelled_before_handoff, release_slot_in_finally
+        nonlocal worker_artifact, abort_audited
+        cancel_event.set()
+        with handoff_lock:
+            cancelled_before_handoff = True
+            handed_off = worker_artifact
+            worker_artifact = None
+        if handed_off is not None:
+            artifact = handed_off
+            release_slot_in_finally = True
+        if not abort_audited:
+            abort_audited = True
+            await _audit_best_effort(
+                outcome="failure",
+                message=message,
+                details={"reason": reason},
+            )
+
+    try:
+        # Transfer slot ownership to the worker thread until it hands back an artifact;
+        # asyncio.wait() avoids cancelling the task so the worker always runs its cleanup.
+        backup_task = _start_tracked_backup_thread(
+            _run_backup, cancel_event=cancel_event
+        )
+        backup_task.add_done_callback(_finish_bg_task)
+        release_slot_in_finally = False
+
+        watch_scope = anyio.CancelScope()
+        stop_watching = False
+        observed_disconnect = False
+
+        async def _watch_disconnect() -> None:
+            nonlocal observed_disconnect
+            # Await receive() directly; is_disconnected() polls in a pre-cancelled
+            # CancelScope and misses http.disconnect through BaseHTTPMiddleware.
+            if stop_watching:
+                return
+            with watch_scope:
+                while not stop_watching:
+                    message = await request.receive()
+                    if message.get("type") == "http.disconnect":
+                        observed_disconnect = True
+                        return
+
+        disconnect_task: asyncio.Task[None] = asyncio.create_task(_watch_disconnect())
+        disconnect_exc_handled = False
+        try:
+            wait_tasks: set[asyncio.Future[Any]] = {backup_task, disconnect_task}
+            done, _ = await asyncio.wait(
+                wait_tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnect_task in done:
+                if disconnect_task.cancelled():
+                    logger.warning(
+                        "Database backup disconnect watcher was cancelled unexpectedly"
+                    )
+                else:
+                    disconnect_exc = disconnect_task.exception()
+                    if disconnect_exc is not None or observed_disconnect:
+                        if disconnect_exc is not None:
+                            disconnect_exc_handled = True
+                            logger.warning(
+                                "Database backup disconnect watcher failed",
+                                exc_info=disconnect_exc,
+                            )
+                            abort_detail = "disconnect watcher failed before streaming"
+                        else:
+                            abort_detail = "client disconnected before streaming"
+                        if backup_task in done and not backup_task.cancelled():
+                            backup_task.exception()
+                        await _abort_before_streaming(
+                            reason="client_disconnected",
+                            message=(
+                                f"Admin '{actor}' database backup aborted "
+                                f"({abort_detail})"
+                            ),
+                        )
+                        return Response(status_code=499)
+                    else:
+                        logger.warning(
+                            "Database backup disconnect watcher exited without disconnect event"
+                        )
+
+            if backup_task not in done:
+                await asyncio.wait({backup_task})
+
+            artifact = backup_task.result()
+            release_slot_in_finally = True
+        except asyncio.CancelledError:
+            await _abort_before_streaming(
+                reason="client_cancelled",
+                message=f"Admin '{actor}' database backup cancelled before streaming",
+            )
+            raise
+        except Exception as exc:
+            if isinstance(exc, db_backup.BackupSourceMissingError):
+                # Do not call record_audit(): opening SQLite at db_path would
+                # create an empty database file when the source DB is missing.
+                logger.error(
+                    "Database backup failed: source database %s not found",
+                    target_id,
+                )
+                logger.info(
+                    f"[AUDIT] Admin '{actor}' failed database backup "
+                    f"(database file missing: {target_id})",
+                    extra={"dedup_exempt": True},
+                )
+                raise HTTPException(
+                    status_code=404,
+                    detail="Database file not found.",
+                ) from None
+            for (
+                exc_type,
+                status_code,
+                reason,
+                audit_note,
+                http_detail,
+                is_error,
+            ) in _DB_BACKUP_ERROR_MAP:
+                if isinstance(exc, exc_type):
+                    log_fn = logger.error if is_error else logger.warning
+                    log_fn(
+                        "Database backup failed (%s) for %s: %s",
+                        reason,
+                        target_id,
+                        exc,
+                    )
+                    await _audit(
+                        message=f"Admin '{actor}' failed database backup ({audit_note})",
+                        outcome="failure",
+                        details={"reason": reason},
+                    )
+                    raise HTTPException(
+                        status_code=status_code,
+                        detail=http_detail,
+                    ) from None
+            logger.exception("Database backup failed for %s", target_id)
+            await _audit(
+                message=f"Admin '{actor}' failed database backup",
+                outcome="failure",
+                details={"reason": "backup_failed"},
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Database backup failed.",
+            ) from None
+        finally:
+            stop_watching = True
+            watch_scope.cancel()
+            with anyio.CancelScope(shield=True):
+                try:
+                    await disconnect_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    if not disconnect_exc_handled:
+                        logger.warning(
+                            "Database backup disconnect watcher failed",
+                            exc_info=True,
+                        )
+
+        # Guarded so cleanup_once() is idempotent and never releases a
+        # subsequent request's slot; stream_and_cleanup closes only the file
+        # handle so the trailing more_body=False frame is not blocked behind
+        # staging directory removal.
+        cleanup_lock = threading.Lock()
+        cleaned_up = False
+        io_lock = threading.Lock()
+        fh: BinaryIO | None = None
+        closed = False
+        staged = artifact
+
+        def cleanup_once() -> None:
+            nonlocal cleaned_up
+            with cleanup_lock:
+                if cleaned_up:
+                    return
+                cleaned_up = True
+                try:
+                    staged.cleanup()
+                finally:
+                    db_backup.release_backup_slot()
+
+        def _close_file_handle() -> None:
+            nonlocal closed, fh
+            with io_lock:
+                closed = True
+                handle = fh
+                fh = None
+                if handle is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        handle.close()
+
+        def _close_and_cleanup() -> None:
+            _close_file_handle()
+            cleanup_once()
+
+        # Sync generator: Starlette iterates sync generators in its threadpool,
+        # while io_lock synchronizes reads against disconnect-triggered close.
+        def stream_and_cleanup() -> Iterator[bytes]:
+            nonlocal fh
+            try:
+                with io_lock:
+                    if closed:
+                        return
+                    fh = staged.open_archive_stream()
+                while True:
+                    with io_lock:
+                        if closed or fh is None:
+                            return
+                        chunk = fh.read(65536)
+                    if not chunk:
+                        return
+                    yield chunk
+            finally:
+                _close_file_handle()
+
+        async def _audit_stream_outcome(
+            stream_succeeded: bool, sent_final_frame: bool, bytes_sent: int
+        ) -> None:
+            if (
+                stream_succeeded
+                and sent_final_frame
+                and bytes_sent == staged.compressed_bytes
+            ):
+                await _audit(
+                    message=(
+                        f"Admin '{actor}' created database backup {staged.filename} "
+                        f"({staged.compressed_bytes} bytes compressed, "
+                        f"{staged.uncompressed_bytes} bytes uncompressed)"
+                    ),
+                    outcome="success",
+                    details={
+                        "backup_filename": staged.filename,
+                        "uncompressed_bytes": staged.uncompressed_bytes,
+                        "compressed_bytes": staged.compressed_bytes,
+                        "bytes_sent": bytes_sent,
+                        "backup_sha256": staged.sha256,
+                        "duration_seconds": round(staged.duration_seconds, 2),
+                    },
+                )
+            else:
+                await _audit(
+                    message=(
+                        f"Admin '{actor}' database backup stream interrupted "
+                        f"for {staged.filename} "
+                        f"({bytes_sent}/{staged.compressed_bytes} bytes sent)"
+                    ),
+                    outcome="failure",
+                    details={
+                        "reason": "stream_interrupted",
+                        "backup_filename": staged.filename,
+                        "compressed_bytes": staged.compressed_bytes,
+                        "bytes_sent": bytes_sent,
+                        "backup_sha256": staged.sha256,
+                    },
+                )
+
+        response = _CleanupStreamingResponse(
+            stream_and_cleanup(),
+            media_type="application/gzip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{staged.filename}"',
+                "Content-Length": str(staged.compressed_bytes),
+                "Cache-Control": "no-store",
+                "X-Backup-SHA256": staged.sha256,
+                "X-Backup-Uncompressed-Bytes": str(staged.uncompressed_bytes),
+            },
+            on_cleanup=_close_and_cleanup,
+        )
+        request.scope[_DB_BACKUP_STREAM_AUDIT_SCOPE_KEY] = _audit_stream_outcome
+        release_slot_in_finally = False
+        return response
+    finally:
+        if release_slot_in_finally:
+            if artifact is not None:
+                leftover = artifact
+
+                def _cleanup_and_release() -> None:
+                    try:
+                        leftover.cleanup()
+                    finally:
+                        db_backup.release_backup_slot()
+
+                await _run_shielded_off_loop_cleanup(
+                    _cleanup_and_release, "Database backup leftover cleanup"
+                )
+            else:
+                db_backup.release_backup_slot()
 
 
 @app.get("/metrics", operation_id="prometheusMetrics")

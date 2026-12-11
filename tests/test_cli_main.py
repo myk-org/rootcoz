@@ -2,7 +2,10 @@
 
 import json
 import os
+import re
 import shlex
+import subprocess
+import sys
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any, ClassVar, Self
@@ -5841,3 +5844,71 @@ class TestReportsCommands:
             ],
         }
         assert "Total issues created: 2" in _invoke("reports issues").output
+
+
+class TestAdminDbBackupCommand:
+    """Tests for `rootcoz admin db-backup`."""
+
+    def test_db_backup_explicit_output_path(self, mock_client, tmp_path):
+        target = tmp_path / "backup.db.gz"
+        mock_client.admin_download_db_backup.return_value = 4096
+
+        res = runner.invoke(app, ["admin", "db-backup", "-o", str(target)])
+        assert res.exit_code == 0, res.output
+        mock_client.admin_download_db_backup.assert_called_once_with(str(target))
+        assert f"Saved database backup to {target} (4096 bytes)" in res.output
+
+    def test_db_backup_default_filename(self, mock_client):
+        mock_client.admin_download_db_backup.return_value = 1024
+
+        res = runner.invoke(app, ["admin", "db-backup"])
+        assert res.exit_code == 0, res.output
+        mock_client.admin_download_db_backup.assert_called_once()
+        chosen_path = mock_client.admin_download_db_backup.call_args[0][0]
+        assert re.match(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.gz$", chosen_path)
+        assert f"Saved database backup to {chosen_path} (1024 bytes)" in res.output
+
+    def test_db_backup_stdout_prints_no_status_noise(self, mock_client):
+        mock_client.admin_download_db_backup.return_value = 2048
+
+        res = runner.invoke(app, ["admin", "db-backup", "-o", "-"])
+        assert res.exit_code == 0, res.output
+        mock_client.admin_download_db_backup.assert_called_once_with("-")
+        assert res.output == ""
+
+    def test_db_backup_error_exits_nonzero(self, mock_client, tmp_path):
+        mock_client.admin_download_db_backup.side_effect = RootCozError(
+            status_code=409,
+            detail="A database backup is already in progress. Try again shortly.",
+        )
+
+        res = runner.invoke(
+            app, ["admin", "db-backup", "-o", str(tmp_path / "out.db.gz")]
+        )
+        assert res.exit_code == 1
+        assert "already in progress" in res.output
+
+    def test_cli_and_db_backup_import_cleanly_without_fcntl(self):
+        script = (
+            "import os, re, sys\n"
+            "sys.modules['fcntl'] = None\n"
+            "for attr in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC'):\n"
+            "    if hasattr(os, attr):\n"
+            "        delattr(os, attr)\n"
+            "import rootcoz.cli.main as cli_main\n"
+            "import rootcoz.db_backup as db_backup\n"
+            "from typer.testing import CliRunner\n"
+            "name = cli_main.default_backup_filename()\n"
+            "assert re.match(r'^rootcoz-results-\\d{8}T\\d{6}Z\\.db\\.gz$', name), name\n"
+            "res = CliRunner().invoke(cli_main.app, ['--help'])\n"
+            "assert res.exit_code == 0, res.output\n"
+            "assert db_backup.default_backup_filename().startswith('rootcoz-results-')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout

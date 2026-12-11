@@ -43,7 +43,7 @@ from rootcoz.storage import (
     VALID_CREDENTIAL_SOURCES,
     VALID_ROLES,
 )
-from rootcoz.utils import single_line_diagnostic
+from rootcoz.utils import default_backup_filename, single_line_diagnostic
 
 # -- App and sub-command groups -----------------------------------------------
 
@@ -749,6 +749,29 @@ def component_versions_cmd(json_output: bool = _JSON_OPTION) -> None:
     typer.echo("Components:")
     for name, version in components.items():
         typer.echo(f"  {name}: {version if version else 'not installed'}")
+
+
+@admin_app.command("db-backup")
+def admin_db_backup_cmd(
+    output: str = typer.Option(
+        "",
+        "--output",
+        "-o",
+        help="Destination file path (default: ./rootcoz-results-<UTC>.db.gz), or - for stdout.",
+    ),
+) -> None:
+    """Download a gzip-compressed SQLite database backup (.db.gz). Admin only."""
+    output_path = output or default_backup_filename()
+    try:
+        client = _get_client()
+        written = client.admin_download_db_backup(output_path)
+    except RootCozError as exc:
+        _handle_error(exc)
+        raise typer.Exit(1)
+    if output_path != "-":
+        typer.echo(
+            f"Saved database backup to {sanitize_terminal_text(output_path)} ({written} bytes)"
+        )
 
 
 @admin_app.command("server-status")

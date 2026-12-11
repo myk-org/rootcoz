@@ -1440,14 +1440,22 @@ class TestAiSessionScoping:
                 )
                 await db.commit()
 
-            # Running init_db twice must migrate cleanly and stay idempotent.
+            # First init_db() adds is_ai_session/is_tool_session and revokes all
+            # pre-upgrade sessions; subsequent runs must stay idempotent for
+            # post-migration sessions.
             await storage.init_db()
+            assert await storage.get_session("legacy-token-value") is None
+
+            post_token = await storage.create_session(
+                "legacy_user", is_admin=False, role="reviewer"
+            )
             await storage.init_db()
 
-            session = await storage.get_session("legacy-token-value")
+            session = await storage.get_session(post_token)
             assert session is not None
             assert session["username"] == "legacy_user"
             assert session["is_ai_session"] is False
+            assert session["is_tool_session"] is False
 
     @pytest.mark.asyncio
     async def test_create_ai_auth_header_only_marks_ai_session_when_requested(

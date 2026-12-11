@@ -24,7 +24,6 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from rootcoz import get_child_logger, storage
-from rootcoz.auth import api_key as auth_api_key
 from rootcoz.auth import approval as auth_approval
 from rootcoz.auth import identity as auth_identity
 from rootcoz.auth import password as auth_password
@@ -41,7 +40,7 @@ from rootcoz.auth.base import (
 from rootcoz.auth.principal import REVIEWER_ROLES, Principal
 from rootcoz.auth.sso import state as auth_sso_state
 from rootcoz.config import Settings, get_settings
-from rootcoz.url_utils import is_safe_navigation_url, is_same_origin
+from rootcoz.url_utils import is_safe_navigation_url
 
 logger = get_child_logger(__name__)
 
@@ -165,14 +164,7 @@ def sso_redirect_uri(settings: Settings, provider: str) -> str:
     return f"{base}/api/auth/sso/{provider}/callback"
 
 
-def request_is_same_origin(request: Request, settings: Settings | None = None) -> bool:
-    """Whether a POST proves it came from this deployment's own origin."""
-    fetch_site = request.headers.get("sec-fetch-site", "")
-    if fetch_site:
-        return fetch_site == "same-origin"
-    source = request.headers.get("origin") or request.headers.get("referer") or ""
-    active_settings = settings if settings is not None else get_settings()
-    return is_same_origin(source, (active_settings.public_base_url or "").strip())
+request_is_same_origin = auth_principal.request_is_same_origin
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +285,21 @@ async def _audit_device_approve_refusal(
 # ---------------------------------------------------------------------------
 
 
+async def _get_human_session(request: Request) -> dict[str, Any] | None:
+    """Return the caller's interactive browser session, ignoring internal AI/tool sessions."""
+    session_token = read_cookie(request, SESSION_COOKIE)
+    if not session_token:
+        return None
+    session = await storage.get_session(session_token)
+    if (
+        session is None
+        or session.get("is_tool_session")
+        or session.get("is_ai_session")
+    ):
+        return None
+    return session
+
+
 async def sso_start_flow(
     request: Request, provider: str, mode: str, *, hooks: SSOFlowHooks
 ) -> RedirectResponse:
@@ -306,8 +313,7 @@ async def sso_start_flow(
         await _audit_sso_refusal(hooks, request, provider, "unknown_mode")
         return sso_error_redirect("unknown_mode")
 
-    session_token = read_cookie(request, SESSION_COOKIE)
-    session = await storage.get_session(session_token) if session_token else None
+    session = await _get_human_session(request)
     caller = session["username"] if session else ""
 
     if mode == auth_sso_state.MODE_LINK:
@@ -399,8 +405,7 @@ async def sso_finish_link_flow(
     hooks: SSOFlowHooks,
 ) -> RedirectResponse:
     """Attach a just-authenticated provider identity to the signed-in account."""
-    session_token = read_cookie(request, SESSION_COOKIE)
-    session = await storage.get_session(session_token) if session_token else None
+    session = await _get_human_session(request)
     username = session["username"] if session else ""
     destination = auth_sso_state.safe_next(attempt.next_path)
 
@@ -593,12 +598,14 @@ async def sso_callback_flow(
     async def refuse(reason: str, username: str = "") -> RedirectResponse:
         logger.debug("SSO callback refused for %s: %s", provider, reason)
         await _audit_sso_refusal(hooks, request, provider, reason, subject=username)
-        if attempt is not None and attempt.mode == auth_sso_state.MODE_LINK:
-            token = read_cookie(request, SESSION_COOKIE)
-            if token and await storage.get_session(token) is not None:
-                return link_error_redirect(
-                    auth_sso_state.safe_next(attempt.next_path), reason
-                )
+        if (
+            attempt is not None
+            and attempt.mode == auth_sso_state.MODE_LINK
+            and await _get_human_session(request) is not None
+        ):
+            return link_error_redirect(
+                auth_sso_state.safe_next(attempt.next_path), reason
+            )
         return sso_error_redirect(reason)
 
     if not state:
@@ -1278,13 +1285,7 @@ async def sso_device_poll_flow(
         raise
 
 
-def device_code_request_is_forgeable(
-    request: Request, principal: Principal, settings: Settings | None = None
-) -> bool:
-    """Whether an approval request uses an ambient credential with no same-origin proof."""
-    if principal.auth_strategy == auth_api_key.ApiKeyStrategy.name:
-        return False
-    return not request_is_same_origin(request, settings)
+device_code_request_is_forgeable = auth_principal.request_is_forgeable
 
 
 async def _device_code_or_404(

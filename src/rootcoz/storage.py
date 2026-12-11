@@ -26,6 +26,7 @@ from compression import zstd
 from contextlib import (
     AbstractAsyncContextManager,
     asynccontextmanager,
+    contextmanager,
     nullcontext,
     suppress,
 )
@@ -129,6 +130,19 @@ def pin_db_path(path: Path | None = None) -> None:
 def current_db_path() -> Path:
     """The database this context writes to: the pinned path, else ``DB_PATH``."""
     return _PINNED_DB_PATH.get() or DB_PATH
+
+
+_NO_CREATE_DB: ContextVar[bool] = ContextVar("_NO_CREATE_DB", default=False)
+
+
+@contextmanager
+def disallow_db_creation() -> Iterator[None]:
+    """Prevent ``_connect_db`` in this context from creating a missing SQLite file."""
+    token = _NO_CREATE_DB.set(True)
+    try:
+        yield
+    finally:
+        _NO_CREATE_DB.reset(token)
 
 
 # --- Failure signatures: anchor + v2 ----------------------------------------
@@ -248,6 +262,8 @@ async def _configure_connection(db: aiosqlite.Connection) -> None:
 @asynccontextmanager
 async def _connect_db(
     db_path: Path | None = None,
+    *,
+    create: bool = True,
 ) -> AsyncIterator[aiosqlite.Connection]:
     """Open a database connection with WAL mode and busy_timeout.
 
@@ -256,9 +272,19 @@ async def _connect_db(
             default. A caller opening several connections resolves
             ``current_db_path()`` once and passes it, so one pass cannot be
             split across two files.
+        create: When ``True`` (default) and not inside
+            :func:`disallow_db_creation`, SQLite creates a missing database
+            file. When ``False``, connects with SQLite ``?mode=rw`` URI mode
+            so a missing file raises ``sqlite3.OperationalError`` instead of
+            creating an empty database.
     """
     path = Path(db_path) if db_path is not None else current_db_path()
-    async with aiosqlite.connect(path) as db:
+    effective_create = create and not _NO_CREATE_DB.get()
+    if effective_create:
+        conn_cm = aiosqlite.connect(path)
+    else:
+        conn_cm = aiosqlite.connect(_db_uri(path), uri=True)
+    async with conn_cm as db:
         await _configure_connection(db)
         yield db
 
@@ -2743,6 +2769,7 @@ async def init_db() -> None:
                 username TEXT NOT NULL,
                 is_admin INTEGER NOT NULL DEFAULT 0,
                 is_ai_session INTEGER NOT NULL DEFAULT 0,
+                is_tool_session INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 expires_at TIMESTAMP NOT NULL
             )
@@ -2757,6 +2784,16 @@ async def init_db() -> None:
         await _migrate_add_column(
             db, "sessions", "is_ai_session", "INTEGER NOT NULL DEFAULT 0"
         )
+
+        # Migration: add is_tool_session column to sessions table
+        migrated_is_tool_session = await _migrate_add_column(
+            db, "sessions", "is_tool_session", "INTEGER NOT NULL DEFAULT 0"
+        )
+        if migrated_is_tool_session:
+            # Pre-upgrade admin and non-admin chat tool sessions are indistinguishable
+            # from human sessions (both had is_ai_session = 0); revoke all pre-upgrade
+            # sessions once on upgrade so no legacy chat/tool token survives.
+            await db.execute("DELETE FROM sessions")
 
         # Migration: backfill session roles from users table so existing
         # operator/admin sessions are not downgraded to reviewer.
@@ -3250,6 +3287,26 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_ai_session_sources_user "
             "ON ai_session_sources (username, credential_source, provider, session_id)"
         )
+        if migrated_is_tool_session:
+            # Pre-upgrade pi-sidecar sessions cache a Bearer tool header minted before
+            # is_tool_session existed. Tombstone every tracked/untracked session and
+            # mark chat_messages.session_revoked = 1 (job, admin, and support chat) to
+            # prevent resuming the old sidecar session and drive sidecar cleanup, while
+            # preserving session_id so admin transcript attribution
+            # (get_chat_context_for_sessions) continues working.
+            await db.execute(
+                "INSERT OR IGNORE INTO ai_session_sources "
+                "(session_id, username, provider, credential_source) "
+                "SELECT DISTINCT session_id, username, ai_provider, 'revoked' "
+                "FROM chat_messages WHERE session_id != ''"
+            )
+            await db.execute(
+                "UPDATE ai_session_sources SET credential_source = 'revoked' "
+                "WHERE credential_source NOT IN ('revoked', 'deleting', 'deleted')"
+            )
+            await db.execute(
+                "UPDATE chat_messages SET session_revoked = 1 WHERE session_id != ''"
+            )
 
         # Admin-only Support Chat setting-change proposals (#752)
         await db.execute("""
@@ -11475,6 +11532,7 @@ async def _insert_session_in_tx(
     auth_provider: str | None,
     ttl_hours: int,
     is_ai_session: bool = False,
+    is_tool_session: bool = False,
 ) -> str:
     """Write one sessions row inside the caller's transaction.
 
@@ -11490,6 +11548,9 @@ async def _insert_session_in_tx(
         ttl_hours: Lifetime in hours.
         is_ai_session: Whether the session is minted for server-initiated AI
             work, which is what lets a caller claim ``source='ai'`` (#618).
+        is_tool_session: Whether the session is minted for an internal AI or
+            chat tool call (blocked from database export, user/SSO/credential,
+            and server-provider management endpoints).
 
     Returns:
         The raw session token; only its hash is stored.
@@ -11499,8 +11560,8 @@ async def _insert_session_in_tx(
     await db.execute(
         "INSERT INTO sessions"
         " (token, username, is_admin, expires_at, role, is_ai_session,"
-        " auth_provider)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        " is_tool_session, auth_provider)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
             _hash_session_token(token),
             username,
@@ -11508,6 +11569,7 @@ async def _insert_session_in_tx(
             expires_at.strftime(SQL_TIMESTAMP_FORMAT),
             role,
             1 if is_ai_session else 0,
+            1 if is_tool_session else 0,
             auth_provider,
         ),
     )
@@ -11521,6 +11583,7 @@ async def create_session(
     role: str = "reviewer",
     is_ai_session: bool = False,
     auth_provider: str | None = None,
+    is_tool_session: bool = False,
 ) -> str:
     """Create an opaque session token. Returns raw token.
 
@@ -11534,6 +11597,9 @@ async def create_session(
         auth_provider: Authentication provider that issued the session
             (``google`` / ``github`` / ...). ``None`` means a username and API
             key login; a provider name lets logout end the IdP session too.
+        is_tool_session: Whether the session is minted for an internal AI or
+            chat tool call (blocked from database export, user/SSO/credential,
+            and server-provider management endpoints).
     """
     if ttl_hours is None:
         ttl_hours = current_session_ttl_hours()
@@ -11548,6 +11614,7 @@ async def create_session(
                 auth_provider=auth_provider,
                 ttl_hours=ttl_hours,
                 is_ai_session=is_ai_session,
+                is_tool_session=is_tool_session,
             )
             await db.commit()
             return token
@@ -11563,8 +11630,8 @@ async def get_session(token: str) -> dict[str, Any] | None:
     token_hash = _hash_session_token(token)
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT username, is_admin, role, is_ai_session, created_at, expires_at,"
-            " auth_provider"
+            "SELECT username, is_admin, role, is_ai_session, is_tool_session,"
+            " created_at, expires_at, auth_provider"
             " FROM sessions"
             " WHERE token = ? AND expires_at > datetime('now')",
             (token_hash,),
@@ -11574,6 +11641,7 @@ async def get_session(token: str) -> dict[str, Any] | None:
             return None
         session = dict(row)
         session["is_ai_session"] = bool(row["is_ai_session"])
+        session["is_tool_session"] = bool(row["is_tool_session"])
         return session
 
 
@@ -14614,6 +14682,13 @@ async def add_chat_message_pair(
         return user_msg_id, assistant_msg_id
 
 
+_CHAT_MESSAGE_COLUMNS = (
+    "id, job_id, role, content, username, ai_provider, ai_model, "
+    "CASE WHEN session_revoked = 1 THEN '' ELSE session_id END AS session_id, "
+    "status, created_at"
+)
+
+
 async def _chat_messages_on(
     db: aiosqlite.Connection,
     job_id: str,
@@ -14626,7 +14701,7 @@ async def _chat_messages_on(
     params: tuple[Any, ...]
     if username:
         base = (
-            "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+            f"SELECT {_CHAT_MESSAGE_COLUMNS} "
             f"FROM chat_messages WHERE job_id = ? AND username = ? ORDER BY id ASC {limit_clause}"
         )
         params = (
@@ -14636,7 +14711,7 @@ async def _chat_messages_on(
         )
     else:
         base = (
-            "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+            f"SELECT {_CHAT_MESSAGE_COLUMNS} "
             f"FROM chat_messages WHERE job_id = ? ORDER BY id ASC {limit_clause}"
         )
         params = (job_id, limit, offset) if limit is not None else (job_id,)
@@ -14708,7 +14783,8 @@ async def _latest_chat_session_on(
             "WHERE r.session_id = m.session_id "
             "AND r.requested_thinking_level != '' "
             "ORDER BY r.id DESC LIMIT 1), ''"
-            ") END AS requested_thinking_level "
+            ") END AS requested_thinking_level, "
+            "m.session_revoked "
             "FROM chat_messages m "
             "WHERE m.job_id = ? AND m.username = ? AND m.role = 'assistant' "
             "AND (m.session_id != '' OR m.session_revoked = 1) "
@@ -14716,7 +14792,15 @@ async def _latest_chat_session_on(
             (job_id, username),
         )
     ).fetchone()
-    return dict(row) if row and row["session_id"] else None
+    if not row or not row["session_id"] or row["session_revoked"]:
+        return None
+    return {
+        "ai_provider": row["ai_provider"],
+        "ai_model": row["ai_model"],
+        "session_id": row["session_id"],
+        "thinking_level": row["thinking_level"],
+        "requested_thinking_level": row["requested_thinking_level"],
+    }
 
 
 async def _count_chat_messages_on(
@@ -15156,13 +15240,13 @@ async def get_pending_chat_messages(
     async with _connect_db() as db:
         if username:
             cursor = await db.execute(
-                "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+                f"SELECT {_CHAT_MESSAGE_COLUMNS} "
                 "FROM chat_messages WHERE job_id = ? AND username = ? AND status = 'pending' ORDER BY id ASC",
                 (job_id, username),
             )
         else:
             cursor = await db.execute(
-                "SELECT id, job_id, role, content, username, ai_provider, ai_model, session_id, status, created_at "
+                f"SELECT {_CHAT_MESSAGE_COLUMNS} "
                 "FROM chat_messages WHERE job_id = ? AND status = 'pending' ORDER BY id ASC",
                 (job_id,),
             )
@@ -17526,6 +17610,8 @@ def _audit_export_event_row(row: aiosqlite.Row) -> dict[str, Any]:
 # enough that a junk-username flood only rarely spends it, small enough to
 # still bound a distributed flood.
 AUDIT_GLOBAL_THROTTLE_MULTIPLIER = 10
+# Mirrors auth/base.py:RESERVED_ADMIN_USERNAME without importing auth/ from storage.
+_BOOTSTRAP_ADMIN_USERNAME = "admin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -17537,12 +17623,16 @@ class AuditThrottle:
     against existing accounts: cycling usernames cannot give an attacker a
     fresh budget per name, and no flood can erase the evidence for a real
     account — while the total stays provably bounded at ``limit * 11`` rows per
-    window however many accounts exist.
+    window however many accounts exist. When ``outcome`` is set, only rows with
+    that outcome count toward the budget and rescue checks; when ``reasons`` is
+    set, only rows whose ``details.reason`` is in that tuple count.
     """
 
     limit: int
     actions: tuple[str, ...]
     since: str
+    outcome: str | None = None
+    reasons: tuple[str, ...] | None = None
 
 
 async def _audit_throttle_decision(
@@ -17561,32 +17651,41 @@ async def _audit_throttle_decision(
     count_sql = (
         f"SELECT COUNT(*) FROM audit_events WHERE created_at >= ? AND {action_filter}"
     )
+    base_params: tuple[Any, ...] = (throttle.since, *throttle.actions)
+    if throttle.outcome is not None:
+        count_sql += " AND outcome = ?"
+        base_params = (*base_params, throttle.outcome)
+    if throttle.reasons:
+        count_sql += (
+            " AND json_extract(details, '$.reason') IN "
+            f"({', '.join('?' * len(throttle.reasons))})"
+        )
+        base_params = (*base_params, *throttle.reasons)
     for actor_filter, scope, budget in (
         (" AND actor = ?", (actor,), throttle.limit),
         ("", (), throttle.limit * AUDIT_GLOBAL_THROTTLE_MULTIPLIER),
     ):
-        cursor = await db.execute(
-            count_sql + actor_filter, (throttle.since, *throttle.actions, *scope)
-        )
+        cursor = await db.execute(count_sql + actor_filter, (*base_params, *scope))
         if (await cursor.fetchone())[0] >= budget:
             break
     else:
         return "store"
     username = _normalize_username(actor)
-    cursor = await db.execute(
-        "SELECT 1 FROM users WHERE lower(username) = ?", (username,)
-    )
-    if await cursor.fetchone() is None:
-        return "drop"
+    if username != _BOOTSTRAP_ADMIN_USERNAME:
+        cursor = await db.execute(
+            "SELECT 1 FROM users WHERE lower(username) = ?", (username,)
+        )
+        if await cursor.fetchone() is None:
+            return "drop"
     cursor = await db.execute(
         count_sql + " AND lower(actor) = ?",
-        (throttle.since, *throttle.actions, username),
+        (*base_params, username),
     )
     if (await cursor.fetchone())[0] > 0:
         return "drop"
     cursor = await db.execute(
         count_sql + " AND throttle_rescue = 1",
-        (throttle.since, *throttle.actions),
+        base_params,
     )
     return "rescue" if (await cursor.fetchone())[0] < throttle.limit else "drop"
 
@@ -17603,6 +17702,7 @@ async def insert_audit_event(
     details: dict[str, Any] | None = None,
     request_ip: str | None = None,
     throttle: AuditThrottle | None = None,
+    create_db: bool = True,
 ) -> dict[str, Any] | None:
     """Insert one audit event and return the stored row.
 
@@ -17622,11 +17722,15 @@ async def insert_audit_event(
     window, capped at ``limit`` rescued rows per window server-wide (see
     :func:`_audit_throttle_decision`); rescued rows carry
     ``throttle_rescue = 1``.
+
+    When ``create_db`` is ``False``, the connection opens in SQLite ``mode=rw``
+    so a missing database file raises ``sqlite3.OperationalError`` instead of
+    creating an empty database.
     """
     actor_value = actor or "anonymous"
 
     async def _attempt() -> dict[str, Any] | None:
-        async with _connect_db() as db:
+        async with _connect_db(create=create_db) as db:
             # Take the write lock before reading the tail: two concurrent inserts
             # can then never link to the same predecessor.
             await db.execute("BEGIN IMMEDIATE")

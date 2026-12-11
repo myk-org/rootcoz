@@ -10,6 +10,7 @@ import asyncio
 import errno
 import logging
 import os
+import stat
 import threading
 import time
 from collections.abc import Iterator
@@ -29,9 +30,16 @@ from rootcoz.temp_paths import (
     cleanup_path_off_loop,
     delete_marker,
     delete_tree,
+    is_private_owned_dir,
+    is_rename_safe_parent,
     reusable_path_lock,
 )
 from rootcoz.temp_paths import logger as reaper_logger
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    resource = None  # type: ignore[assignment]
 
 
 async def _tick_until(coro_done: asyncio.Future[object], interval: float = 0.01) -> int:
@@ -950,3 +958,227 @@ def test_legacy_http_tools_dump_cleanup_unlinks_regular_files_only(tmp_path) -> 
     assert secret_target.read_text(encoding="utf-8") == "keep"
     assert dir_dump.is_dir()
     assert real_dump.exists()
+
+
+def test_clear_dir_fd_skips_top_level_only_and_handles_emfile(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """``clear_dir_fd`` skips ``skip_names`` at top level only, keeps ``dir_fd`` open, and survives ``EMFILE``."""
+    from rootcoz.temp_paths import clear_dir_fd
+
+    root = tmp_path / "staging"
+    nested = root / "sub" / "deep"
+    nested.mkdir(parents=True)
+    (root / ".lock").write_bytes(b"keep-top")
+    (nested / ".lock").write_bytes(b"remove-nested")
+    (nested / "payload.bin").write_bytes(b"x" * 10)
+    emfile_dir = root / "fd-exhausted"
+    emfile_dir.mkdir()
+    (emfile_dir / "file.txt").write_bytes(b"y")
+
+    real_open = os.open
+
+    def fail_emfile(name, flags, *args, **kwargs):
+        if os.fspath(name) == emfile_dir.name:
+            raise OSError(errno.EMFILE, "Too many open files", str(name))
+        return real_open(name, flags, *args, **kwargs)
+
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(os, "open", fail_emfile)
+        result = clear_dir_fd(dir_fd, root, skip_names=(".lock",))
+        monkeypatch.undo()
+
+        # Caller-owned dir_fd must remain open.
+        assert os.fstat(dir_fd).st_ino == root.stat().st_ino
+    finally:
+        os.close(dir_fd)
+
+    assert (root / ".lock").read_bytes() == b"keep-top"
+    assert not (root / "sub").exists()
+    assert emfile_dir.is_dir()
+    assert result.nbytes == len(b"remove-nested") + 10
+    assert result.entries == 4  # nested/.lock, payload.bin, deep, sub
+    assert result.failed == 1
+    assert any(
+        r.levelno == logging.WARNING and r.name == reaper_logger.name
+        for r in caplog.records
+    )
+
+
+def test_clear_dir_fd_enforces_max_walk_fd_depth(tmp_path, caplog) -> None:
+    """``clear_dir_fd`` caps open directory FD nesting at ``max_depth``."""
+    from rootcoz import temp_paths
+
+    root = tmp_path / "deep-root"
+    deep_file = root / "a" / "b" / "c" / "file.txt"
+    deep_file.parent.mkdir(parents=True)
+    deep_file.write_text("payload", encoding="utf-8")
+
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        result = temp_paths.clear_dir_fd(dir_fd, root, max_depth=2)
+    finally:
+        os.close(dir_fd)
+
+    assert result.failed > 0
+    assert any(
+        r.levelno == logging.WARNING and r.name == reaper_logger.name
+        for r in caplog.records
+    )
+    assert deep_file.exists()
+
+
+def test_delete_tree_removes_tree_deeper_than_128_levels(tmp_path: Path) -> None:
+    """``delete_tree`` removes trees deeper than 128 levels without a ``soft // 2`` cap."""
+    from rootcoz import temp_paths
+
+    depth = 135
+    root = tmp_path / "very-deep-root"
+    cur = root
+    for i in range(depth):
+        cur = cur / f"d{i}"
+    cur.mkdir(parents=True)
+    (cur / "leaf.txt").write_text("deep-payload", encoding="utf-8")
+
+    orig_rlimit: tuple[int, int] | None = None
+    if resource is not None:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            open_fds = len(os.listdir("/proc/self/fd"))
+        except OSError:
+            open_fds = 32
+        if (
+            soft >= 256
+            and (hard == resource.RLIM_INFINITY or hard >= 256)
+            and open_fds + depth + 10 <= 256
+        ):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+            orig_rlimit = (soft, hard)
+    try:
+        result = temp_paths.delete_tree(root)
+    finally:
+        if orig_rlimit is not None and resource is not None:
+            resource.setrlimit(resource.RLIMIT_NOFILE, orig_rlimit)
+
+    assert result.failed == 0
+    assert not root.exists()
+    assert result.entries >= depth + 1
+
+
+def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``clear_dir_fd`` walks past 128 levels by default and enforces explicit ``max_depth``."""
+    from rootcoz import temp_paths
+
+    depth = 135
+    unlimited_root = tmp_path / "clear-unlimited"
+    cur = unlimited_root
+    for i in range(depth):
+        cur = cur / f"d{i}"
+    cur.mkdir(parents=True)
+    (cur / "leaf.txt").write_text("deep-payload", encoding="utf-8")
+
+    dir_fd = os.open(unlimited_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        res_unlimited = temp_paths.clear_dir_fd(dir_fd, unlimited_root)
+    finally:
+        os.close(dir_fd)
+
+    assert res_unlimited.failed == 0
+    assert list(unlimited_root.iterdir()) == []
+    assert res_unlimited.entries >= depth + 1
+
+    capped_root = tmp_path / "clear-capped"
+    cur = capped_root
+    for i in range(depth):
+        cur = cur / f"d{i}"
+    cur.mkdir(parents=True)
+    deep_leaf = cur / "leaf.txt"
+    deep_leaf.write_text("deep-payload", encoding="utf-8")
+
+    caplog.clear()
+    dir_fd = os.open(capped_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        res_capped = temp_paths.clear_dir_fd(dir_fd, capped_root, max_depth=128)
+    finally:
+        os.close(dir_fd)
+
+    assert res_capped.failed > 0
+    assert any(
+        r.levelno == logging.WARNING and r.name == reaper_logger.name
+        for r in caplog.records
+    )
+    assert deep_leaf.exists()
+
+
+def _fake_stat(mode: int, uid: int) -> os.stat_result:
+    return os.stat_result((mode, 0, 0, 0, uid, 0, 0, 0, 0, 0))
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid", "euid", "expected"),
+    [
+        pytest.param(stat.S_IFDIR | 0o700, 1000, 1000, True, id="private-owned-dir"),
+        pytest.param(stat.S_IFDIR | 0o750, 1000, 1000, False, id="group-bits-set"),
+        pytest.param(stat.S_IFDIR | 0o705, 1000, 1000, False, id="other-bits-set"),
+        pytest.param(stat.S_IFDIR | 0o700, 1001, 1000, False, id="wrong-uid"),
+        pytest.param(stat.S_IFREG | 0o700, 1000, 1000, False, id="regular-file"),
+    ],
+)
+def test_is_private_owned_dir(mode: int, uid: int, euid: int, expected: bool) -> None:
+    assert is_private_owned_dir(_fake_stat(mode, uid), euid) is expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid", "euid", "expected"),
+    [
+        pytest.param(stat.S_IFDIR | 0o700, 1000, 1000, True, id="owner-only-private"),
+        pytest.param(stat.S_IFDIR | 0o755, 1000, 1000, True, id="owner-only-writable"),
+        pytest.param(
+            stat.S_IFDIR | 0o770, 1000, 1000, False, id="group-writable-no-sticky"
+        ),
+        pytest.param(
+            stat.S_IFDIR | 0o777, 1000, 1000, False, id="world-writable-no-sticky"
+        ),
+        pytest.param(
+            stat.S_IFDIR | stat.S_ISVTX | 0o777,
+            0,
+            1000,
+            True,
+            id="sticky-owned-by-root",
+        ),
+        pytest.param(
+            stat.S_IFDIR | stat.S_ISVTX | 0o777,
+            1000,
+            1000,
+            True,
+            id="sticky-owned-by-euid",
+        ),
+        pytest.param(
+            stat.S_IFDIR | stat.S_ISVTX | 0o777,
+            2000,
+            1000,
+            False,
+            id="sticky-owned-by-foreign-non-root",
+        ),
+        pytest.param(
+            stat.S_IFDIR | 0o755,
+            0,
+            1000,
+            False,
+            id="non-sticky-owned-by-root",
+        ),
+        pytest.param(stat.S_IFREG | 0o700, 1000, 1000, False, id="regular-file"),
+        pytest.param(
+            stat.S_IFREG | stat.S_ISVTX | 0o777,
+            0,
+            1000,
+            False,
+            id="sticky-regular-file",
+        ),
+    ],
+)
+def test_is_rename_safe_parent(mode: int, uid: int, euid: int, expected: bool) -> None:
+    assert is_rename_safe_parent(_fake_stat(mode, uid), euid) is expected

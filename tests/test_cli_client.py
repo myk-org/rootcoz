@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import logging
 import os
+import stat
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import quote
@@ -12,6 +15,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from rootcoz.cli import client as client_mod
 from rootcoz.cli.client import RootCozClient, RootCozError
 from tests.conftest import CLI_TEST_BASE_URL as BASE_URL
 from tests.conftest import make_test_client as _make_client
@@ -1976,10 +1980,7 @@ class TestDownloadsAndStreaming:
         dest = tmp_path / "evidence.bin"
         client = _make_client(ok_handler)
         assert client.download_issue_attachment("att/id", str(dest)) == len(binary)
-        assert (
-            dest.read_bytes() == binary
-            and not (tmp_path / "evidence.bin.part").exists()
-        )
+        assert dest.read_bytes() == binary and list(tmp_path.glob("*.part")) == []
 
         assert client.download_issue_attachment("att/id", "-") == len(binary)
         captured = capsysbinary.readouterr()
@@ -1998,19 +1999,16 @@ class TestDownloadsAndStreaming:
         with pytest.raises(RootCozError):
             _make_client(drop_handler).download_issue_attachment("att-1", str(existing))
         assert (
-            existing.read_bytes() == b"original"
-            and not (tmp_path / "keep.bin.part").exists()
+            existing.read_bytes() == b"original" and list(tmp_path.glob("*.part")) == []
         )
 
         audit_target = tmp_path / "audit-drop.csv"
         with pytest.raises(RootCozError):
             _make_client(drop_handler).admin_export_audit(output=str(audit_target))
-        assert (
-            not audit_target.exists()
-            and not (tmp_path / "audit-drop.csv.part").exists()
-        )
+        assert not audit_target.exists() and list(tmp_path.glob("*.part")) == []
 
-        # Symlink destination and planted .part symlink are both refused safely.
+        # Symlink destination is refused safely; unique O_EXCL .part staging
+        # ignores any pre-planted predictable .part symlink without touching its target.
         sentinel = tmp_path / "sentinel.txt"
         sentinel.write_bytes(b"keep-safe")
         link_dest = tmp_path / "link-dest.bin"
@@ -2018,13 +2016,15 @@ class TestDownloadsAndStreaming:
         with pytest.raises(RootCozError, match="Cannot write"):
             client.download_issue_attachment("att/id", str(link_dest))
         assert sentinel.read_bytes() == b"keep-safe"
+        assert list(tmp_path.glob("*.part")) == []
 
         real_dest = tmp_path / "real-dest.bin"
         planted_part = tmp_path / "real-dest.bin.part"
         planted_part.symlink_to(sentinel)
-        with pytest.raises(RootCozError, match="Cannot write"):
-            client.download_issue_attachment("att/id", str(real_dest))
+        assert client.download_issue_attachment("att/id", str(real_dest)) == len(binary)
+        assert real_dest.read_bytes() == binary
         assert planted_part.is_symlink() and sentinel.read_bytes() == b"keep-safe"
+        assert list(tmp_path.glob("*.part")) == [planted_part]
 
 
 # ---------------------------------------------------------------------------
@@ -2347,3 +2347,582 @@ class TestIssueAttachmentsClient:
             assert "duplicate" in detail_lower
         else:
             assert "filed" not in detail_lower and "duplicate" not in detail_lower
+
+
+class TestRootCozClientDbBackup:
+    """Tests for RootCozClient.admin_download_db_backup and SHA-256 stream verification."""
+
+    @pytest.mark.parametrize("uppercase_hex", [False, True])
+    def test_download_db_backup_atomic_and_verifies_sha256(
+        self, tmp_path, uppercase_hex: bool
+    ):
+        payload = b"\x1f\x8b\x08\x00" + b"compressed-db-bytes" * 64
+        digest = hashlib.sha256(payload).hexdigest()
+        header_digest = digest.upper() if uppercase_hex else digest
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-Backup-SHA256": header_digest,
+                },
+            )
+
+        target = tmp_path / "backup.db.gz"
+        written = _make_client(handler).admin_download_db_backup(str(target))
+        assert written == len(payload)
+        assert target.read_bytes() == payload
+        assert list(tmp_path.glob("*.part")) == []
+
+    def test_download_db_backup_sha256_mismatch_removes_part_and_preserves_target(
+        self, tmp_path
+    ):
+        payload = b"corrupted-in-transit"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"X-Backup-SHA256": "0" * 64},
+            )
+
+        # New destination must not be created and .part must be removed.
+        fresh_target = tmp_path / "fresh.db.gz"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(fresh_target))
+        assert exc_info.value.status_code == 0
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        assert not fresh_target.exists()
+        assert list(tmp_path.glob("*.part")) == []
+
+        # Existing destination must not be overwritten on mismatch.
+        existing_target = tmp_path / "existing.db.gz"
+        existing_target.write_bytes(b"original-good-backup")
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(existing_target))
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        assert existing_target.read_bytes() == b"original-good-backup"
+        assert list(tmp_path.glob("*.part")) == []
+
+    @pytest.mark.parametrize(
+        "header_value",
+        [None, "", "   ", "not-a-sha256", "a" * 63, "g" * 64],
+    )
+    def test_download_db_backup_missing_or_invalid_sha256_header_fails_closed(
+        self, tmp_path, capsysbinary, header_value: str | None
+    ):
+        payload = b"unverified-backup-bytes"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            headers = {"Content-Type": "application/gzip"}
+            if header_value is not None:
+                headers["X-Backup-SHA256"] = header_value
+            return httpx.Response(200, content=payload, headers=headers)
+
+        # Fresh file target must not be created and no .part file may be staged.
+        fresh_target = tmp_path / "fresh.db.gz"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(fresh_target))
+        assert exc_info.value.status_code == 0
+        assert "x-backup-sha256" in exc_info.value.detail.lower()
+        assert not fresh_target.exists()
+        assert list(tmp_path.glob("*.part")) == []
+
+        # Existing destination must not be overwritten.
+        existing_target = tmp_path / "existing.db.gz"
+        existing_target.write_bytes(b"original-good-backup")
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(existing_target))
+        assert exc_info.value.status_code == 0
+        assert "x-backup-sha256" in exc_info.value.detail.lower()
+        assert existing_target.read_bytes() == b"original-good-backup"
+        assert list(tmp_path.glob("*.part")) == []
+
+        # Stdout target must fail before emitting any bytes.
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup("-")
+        assert exc_info.value.status_code == 0
+        assert "x-backup-sha256" in exc_info.value.detail.lower()
+        captured = capsysbinary.readouterr()
+        assert captured.out == b""
+
+    def test_download_db_backup_stdout_verifies_sha256(self, capsys):
+        payload = b"streamed-gzip-payload\n"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"X-Backup-SHA256": digest},
+            )
+
+        written = _make_client(ok_handler).admin_download_db_backup("-")
+        assert written == len(payload)
+        assert capsys.readouterr().out.encode() == payload
+
+        def bad_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"X-Backup-SHA256": "f" * 64},
+            )
+
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(bad_handler).admin_download_db_backup("-")
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        capsys.readouterr()
+
+    @pytest.mark.parametrize(
+        ("status_code", "detail"),
+        [
+            (409, "A database backup is already in progress. Try again shortly."),
+            (403, "Admin privileges required"),
+        ],
+    )
+    def test_download_db_backup_http_errors_raise_with_detail(
+        self, tmp_path, status_code: int, detail: str
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status_code, json={"detail": detail})
+
+        target = tmp_path / "denied.db.gz"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(target))
+        assert exc_info.value.status_code == status_code
+        assert detail in exc_info.value.detail
+        assert not target.exists()
+        assert list(tmp_path.glob("*.part")) == []
+
+    def test_download_db_backup_long_250_byte_basename_succeeds(self, tmp_path):
+        payload = b"\x1f\x8b\x08\x00" + b"long-filename-backup" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        long_name = "a" * 244 + ".db.gz"
+        assert len(long_name.encode()) == 250
+        target = tmp_path / long_name
+        written = _make_client(handler).admin_download_db_backup(str(target))
+        assert written == len(payload)
+        assert target.read_bytes() == payload
+        assert list(tmp_path.glob("*.part")) == []
+
+    def test_download_db_backup_rejects_directory_destination_before_request(
+        self, tmp_path, monkeypatch
+    ):
+        client = _make_client(lambda _request: httpx.Response(200))
+
+        def _fail_stream(*_args, **_kwargs):
+            raise AssertionError("server must not be called")
+
+        monkeypatch.setattr(client._client, "stream", _fail_stream)
+
+        with pytest.raises(RootCozError) as exc_info:
+            client.admin_download_db_backup(str(tmp_path))
+        assert exc_info.value.status_code == 0
+        assert "directory" in exc_info.value.detail.lower()
+
+    def test_download_db_backup_publishes_pinned_stage_payload_across_staging_dir_swap(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        real_payload = b"\x1f\x8b\x08\x00" + b"verified-backup-payload" * 32
+        digest = hashlib.sha256(real_payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=real_payload,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        moved_stage = tmp_path / "moved-stage"
+        attacker_stage = None
+        real_verify = client_mod._verify_stream_sha256
+
+        def _verify_then_swap_stage(hasher, expected_hex: str) -> None:
+            nonlocal attacker_stage
+            real_verify(hasher, expected_hex)
+            stage_dirs = list(tmp_path.glob(".rootcoz-dl-*"))
+            assert len(stage_dirs) == 1
+            orig_stage = stage_dirs[0]
+            orig_stage.rename(moved_stage)
+            orig_stage.mkdir()
+            (orig_stage / "payload.part").write_bytes(b"ATTACKER-UNVERIFIED-DATA")
+            attacker_stage = orig_stage
+
+        monkeypatch.setattr(
+            client_mod, "_verify_stream_sha256", _verify_then_swap_stage
+        )
+
+        dest = tmp_path / "backup.db.gz"
+        client = _make_client(handler)
+        written = client.admin_download_db_backup(str(dest))
+
+        assert written == len(real_payload)
+        assert dest.read_bytes() == real_payload
+        assert attacker_stage is not None
+        assert attacker_stage.is_dir()
+        assert (attacker_stage / "payload.part").read_bytes() == (
+            b"ATTACKER-UNVERIFIED-DATA"
+        )
+        assert moved_stage.is_dir()
+        assert not (moved_stage / "payload.part").exists()
+
+    def test_download_db_backup_symlinked_parent_dir_and_no_leaked_stage_dirs(
+        self, tmp_path
+    ):
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        link_dir = tmp_path / "link"
+        link_dir.symlink_to(real_dir)
+
+        payload = b"\x1f\x8b\x08\x00" + b"symlink-parent-backup" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        written = _make_client(ok_handler).admin_download_db_backup(
+            str(link_dir / "ok.db.gz")
+        )
+        assert written == len(payload)
+        assert (real_dir / "ok.db.gz").read_bytes() == payload
+        assert list(real_dir.glob(".rootcoz-dl-*")) == []
+
+        def bad_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-Backup-SHA256": "0" * 64,
+                },
+            )
+
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(bad_handler).admin_download_db_backup(
+                str(link_dir / "bad.db.gz")
+            )
+        assert exc_info.value.status_code == 0
+        assert "checksum mismatch" in exc_info.value.detail.lower()
+        assert not (real_dir / "bad.db.gz").exists()
+        assert list(real_dir.glob(".rootcoz-dl-*")) == []
+
+    def test_download_db_backup_rejects_stage_dir_owner_mismatch(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        payload = b"\x1f\x8b\x08\x00" + b"owner-mismatch-backup" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        fake_uid = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: fake_uid)
+
+        dest = tmp_path / "backup.db.gz"
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(handler).admin_download_db_backup(str(dest))
+
+        assert exc_info.value.status_code == 0
+        assert isinstance(exc_info.value.__cause__, PermissionError)
+        assert exc_info.value.__cause__.errno == errno.EACCES
+        assert not dest.exists()
+        assert list(tmp_path.rglob("payload.part")) == []
+
+    def test_download_db_backup_succeeds_in_dropoff_dir_without_read_permission(
+        self, tmp_path
+    ):
+        if not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")) or os.geteuid() == 0:
+            pytest.skip("Requires O_PATH or O_SEARCH and non-root effective UID")
+
+        payload = b"\x1f\x8b\x08\x00" + b"dropoff-backup-payload" * 16
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/admin/db-backup"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-Backup-SHA256": digest,
+                },
+            )
+
+        dropoff = tmp_path / "dropoff"
+        dropoff.mkdir(mode=0o700)
+        os.chmod(dropoff, 0o300)
+        try:
+            with pytest.raises(PermissionError):
+                os.listdir(dropoff)
+
+            client = _make_client(handler)
+            written = client.admin_download_db_backup(str(dropoff / "backup.db.gz"))
+            os.chmod(dropoff, 0o700)
+
+            assert written == len(payload)
+            assert (dropoff / "backup.db.gz").read_bytes() == payload
+            assert list(dropoff.glob(".rootcoz-dl-*")) == []
+        finally:
+            os.chmod(dropoff, 0o700)
+
+    @staticmethod
+    def _is_stage_dir_name(path: object) -> bool:
+        return (
+            isinstance(path, str)
+            and path.startswith(".rootcoz-dl-")
+            and not path.startswith(".rootcoz-dl-staging-")
+        )
+
+    @classmethod
+    def _patch_stage_open_emfile(
+        cls,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        on_stage_open: Any | None = None,
+    ) -> None:
+        real_open = os.open
+
+        def _fail_stage_open(path, flags, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and cls._is_stage_dir_name(path):
+                if on_stage_open is not None:
+                    on_stage_open()
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _fail_stage_open)
+
+    @staticmethod
+    def _spy_rmdir(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        rmdir_calls: list[str] = []
+        real_rmdir = os.rmdir
+
+        def _record_rmdir(path, *args, **kwargs):
+            rmdir_calls.append(os.fspath(path))
+            return real_rmdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "rmdir", _record_rmdir)
+        return rmdir_calls
+
+    @staticmethod
+    def _make_failing_stream_response(on_chunk: Any) -> httpx.Response:
+        class _FailingStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"partial-backup"
+                on_chunk()
+                raise OSError(errno.EIO, "stream interrupted")
+
+        return httpx.Response(200, stream=_FailingStream())
+
+    @pytest.mark.parametrize("parent_mode", [0o700, 0o770])
+    def test_write_stream_atomic_dir_fd_emfile_cleans_stage_dir_in_rename_safe_parent(
+        self, tmp_path, monkeypatch, parent_mode: int
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, parent_mode)
+        self._patch_stage_open_emfile(monkeypatch)
+        rmdir_calls = self._spy_rmdir(monkeypatch)
+
+        response = httpx.Response(200, content=b"backup-payload")
+        with pytest.raises(OSError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(parent / "backup.db.gz"),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == errno.EMFILE
+        assert len(rmdir_calls) == 1
+        staging_root = (
+            parent
+            if parent_mode == 0o700
+            else parent / f".rootcoz-dl-staging-{os.geteuid()}"
+        )
+        assert staging_root.is_dir()
+        assert list(staging_root.glob(".rootcoz-dl-*")) == []
+        if parent_mode == 0o770:
+            assert stat.S_IMODE(staging_root.stat().st_mode) == 0o700
+
+    def test_write_stream_atomic_dir_fd_rejects_non_private_staging_container(
+        self, tmp_path
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o770)
+
+        container = shared / f".rootcoz-dl-staging-{os.geteuid()}"
+        container.mkdir()
+        os.chmod(container, 0o755)
+        sentinel = container / "keep.txt"
+        sentinel.write_bytes(b"preserve-this-sentinel")
+
+        dest = shared / "backup.db.gz"
+        response = httpx.Response(200, content=b"backup-payload")
+        with pytest.raises(PermissionError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(dest),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == errno.EACCES
+        assert not dest.exists()
+        assert stat.S_IMODE(container.stat().st_mode) == 0o755
+        assert sentinel.read_bytes() == b"preserve-this-sentinel"
+        assert list(container.iterdir()) == [sentinel]
+
+    def test_write_stream_atomic_dir_fd_cleanup_skips_rmdir_on_swapped_stage_dir(
+        self, tmp_path, monkeypatch
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, 0o700)
+        moved_stage = tmp_path / "moved-stage"
+
+        opened_stage: dict[str, Any] = {"name": None, "fd": None, "id": None}
+        real_open = os.open
+
+        def _capture_stage_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if kwargs.get("dir_fd") is not None and self._is_stage_dir_name(path):
+                st = os.fstat(fd)
+                opened_stage.update(name=path, fd=fd, id=(st.st_dev, st.st_ino))
+            return fd
+
+        real_lstat = os.lstat
+        lstat_checks: list[tuple[bool, bool]] = []
+
+        def _spy_lstat(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if (
+                opened_stage["name"] is not None
+                and path == opened_stage["name"]
+                and kwargs.get("dir_fd") is not None
+            ):
+                fd_st = os.fstat(opened_stage["fd"])
+                lstat_checks.append(
+                    (
+                        (fd_st.st_dev, fd_st.st_ino) == opened_stage["id"],
+                        (st.st_dev, st.st_ino) != opened_stage["id"],
+                    )
+                )
+            return st
+
+        def _swap_stage_dir() -> None:
+            orig_stage = parent / opened_stage["name"]
+            orig_stage.rename(moved_stage)
+            orig_stage.mkdir(mode=0o700)
+
+        monkeypatch.setattr(os, "open", _capture_stage_open)
+        monkeypatch.setattr(os, "lstat", _spy_lstat)
+        rmdir_calls = self._spy_rmdir(monkeypatch)
+
+        response = self._make_failing_stream_response(_swap_stage_dir)
+        with pytest.raises(OSError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(parent / "backup.db.gz"),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == errno.EIO
+        assert lstat_checks == [(True, True)]
+        assert rmdir_calls == []
+        assert (parent / opened_stage["name"]).is_dir()
+        assert not (moved_stage / "payload.part").exists()
+
+    @pytest.mark.parametrize(
+        ("with_stage_id", "expected_errno"),
+        [(False, errno.EMFILE), (True, errno.EIO)],
+    )
+    def test_write_stream_atomic_dir_fd_skips_rmdir_for_non_rename_safe_staging_parent(
+        self, tmp_path, monkeypatch, with_stage_id: bool, expected_errno: int
+    ):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, 0o700)
+        rmdir_calls = self._spy_rmdir(monkeypatch)
+
+        def _make_parent_shared() -> None:
+            os.chmod(parent, 0o770)
+
+        if with_stage_id:
+            response = self._make_failing_stream_response(_make_parent_shared)
+        else:
+            self._patch_stage_open_emfile(
+                monkeypatch, on_stage_open=_make_parent_shared
+            )
+            response = httpx.Response(200, content=b"backup-payload")
+
+        with pytest.raises(OSError) as exc_info:
+            client_mod._write_stream_atomic_dir_fd(
+                response,
+                str(parent / "backup.db.gz"),
+                hasher=None,
+                expected_sha256="",
+            )
+
+        assert exc_info.value.errno == expected_errno
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o770
+        assert rmdir_calls == []
+        leftover = list(parent.glob(".rootcoz-dl-*"))
+        assert len(leftover) == 1
+        assert leftover[0].is_dir()
+        assert list(leftover[0].iterdir()) == []

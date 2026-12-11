@@ -201,6 +201,7 @@ def identity_from_session(
         is_admin=is_admin,
         role="admin" if is_admin else str(session.get("role", "reviewer")),
         is_ai_session=bool(session.get("is_ai_session", False)),
+        is_tool_session=bool(session.get("is_tool_session", False)),
         session_token=token,
         auth_provider=session.get("auth_provider") or None,
     )
@@ -270,6 +271,9 @@ class AuthIdentity:
         is_ai_session: Whether the session behind this identity was minted for
             server-initiated AI work. Only such a caller may claim
             ``source='ai'`` (#618).
+        is_tool_session: Whether the session behind this identity was minted
+            for an internal AI or chat tool call (blocked from database export,
+            user/SSO/credential, and server-provider management endpoints).
         session_token: The raw session token the caller presented, or ``""``
             for a key or proxy identity. Long-lived admin streams revalidate
             it (#605).
@@ -287,6 +291,7 @@ class AuthIdentity:
     role: str
     user: dict[str, Any] | None = None
     is_ai_session: bool = False
+    is_tool_session: bool = False
     session_token: str = ""
     auth_provider: str | None = None
 

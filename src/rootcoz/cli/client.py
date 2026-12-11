@@ -3,16 +3,25 @@
 import base64
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import stat
 import sys
+import tempfile
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+from rootcoz.temp_paths import (
+    DIR_OPEN_FLAGS,
+    is_private_owned_dir,
+    is_rename_safe_parent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +35,9 @@ _MAX_ATTACHMENT_FILE_BYTES = 5 * 1024 * 1024
 _MAX_ATTACHMENT_TOTAL_BYTES = 10 * 1024 * 1024
 # Outlives server issue creation plus the 65s native attachment upload deadline.
 _ISSUE_ATTACHMENT_REQUEST_TIMEOUT = 150.0
+# Large online SQLite backups can take several minutes to stage and stream.
+_DB_BACKUP_READ_TIMEOUT = 600.0
+_DB_BACKUP_IO_TIMEOUT = 30.0
 
 _TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SYMLINK_ERRNOS = frozenset(
@@ -149,14 +161,200 @@ def _encode_attachments(paths: list[str] | None) -> list[dict[str, str]]:
     return result
 
 
-def _copy_stream(response: httpx.Response, sink: Any) -> int:
+# CPython registers os.rename (not os.replace) in os.supports_dir_fd even though both wrap renameat(2).
+_DIR_FD_STAGE_OPS = (os.mkdir, os.rename, os.open, os.lstat, os.unlink, os.rmdir)
+
+
+def _supports_dir_fd_staging() -> bool:
+    """Return True when the platform supports dir_fd-anchored atomic staging."""
+    return (
+        hasattr(os, "fchmod")
+        and hasattr(os, "geteuid")
+        and all(op in os.supports_dir_fd for op in _DIR_FD_STAGE_OPS)
+    )
+
+
+def _copy_stream(
+    response: httpx.Response, sink: Any, *, hasher: Any | None = None
+) -> int:
     """Write a streamed response body to *sink*; return bytes written."""
     written = 0
     for chunk in response.iter_bytes():
         sink.write(chunk)
+        if hasher is not None:
+            hasher.update(chunk)
         written += len(chunk)
     sink.flush()
     return written
+
+
+def _copy_stream_to_fd(
+    response: httpx.Response, fd: int, *, hasher: Any | None = None
+) -> int:
+    """Take ownership of *fd*, stream *response* into it, and close it."""
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        return _copy_stream(response, handle, hasher=hasher)
+
+
+def _validate_dest_in_parent(parent_fd: int, dest_name: str, path: str) -> None:
+    """Reject symlinks and directories at *dest_name* relative to *parent_fd*."""
+    try:
+        st = os.lstat(dest_name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "destination is a symlink", path)
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(errno.EISDIR, "Destination path is a directory", path)
+
+
+def _verify_stream_sha256(hasher: Any | None, expected_hex: str) -> None:
+    """Raise RootCozError if *hasher* digest does not match *expected_hex*."""
+    if hasher is None or not expected_hex:
+        return
+    actual_hex = hasher.hexdigest().lower()
+    if actual_hex != expected_hex:
+        raise RootCozError(
+            status_code=0,
+            detail=(
+                f"Backup checksum mismatch: expected {expected_hex}, got {actual_hex}"
+            ),
+        )
+
+
+def _write_stream_atomic_dir_fd(
+    response: httpx.Response,
+    path: str,
+    *,
+    hasher: Any,
+    expected_sha256: str,
+) -> int:
+    """Stream *response* into a dir_fd-pinned staging dir and atomically publish to *path*."""
+    parent_dir = os.path.dirname(path) or "."
+    dest_name = os.path.basename(path)
+    if not dest_name or dest_name in (".", ".."):
+        raise IsADirectoryError(errno.EISDIR, "Destination path is a directory", path)
+    parent_fd: int | None = None
+    container_fd: int | None = None
+    staging_parent_fd: int | None = None
+    stage_fd: int | None = None
+    stage_name: str | None = None
+    stage_id: tuple[int, int] | None = None
+    euid: int | None = None
+    payload_created = False
+    published = False
+    try:
+        # Use O_PATH (Linux) / O_SEARCH (when available) so search-only drop-off
+        # directories work without read permission, while omitting O_NOFOLLOW so
+        # symlinked parent dirs (e.g. /tmp -> /private/tmp) work.
+        parent_fd = os.open(
+            parent_dir,
+            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+        _validate_dest_in_parent(parent_fd, dest_name, path)
+        euid = os.geteuid()
+        parent_st = os.fstat(parent_fd)
+        if is_rename_safe_parent(parent_st, euid):
+            staging_parent_fd = parent_fd
+        else:
+            # Non-rename-safe parents let peers rename top-level dirs; stage in a
+            # private per-UID container kept across concurrent downloads.
+            container_name = f".rootcoz-dl-staging-{euid}"
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(container_name, 0o700, dir_fd=parent_fd)
+            container_fd = os.open(container_name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            container_st = os.fstat(container_fd)
+            if not is_private_owned_dir(container_st, euid):
+                raise PermissionError(
+                    errno.EACCES,
+                    "Staging container owner or permissions mismatch",
+                    container_name,
+                )
+            staging_parent_fd = container_fd
+        for _ in range(32):
+            candidate = f".rootcoz-dl-{secrets.token_hex(8)}"
+            try:
+                os.mkdir(candidate, 0o700, dir_fd=staging_parent_fd)
+            except FileExistsError:
+                continue
+            stage_name = candidate
+            break
+        else:
+            raise FileExistsError(
+                errno.EEXIST,
+                "No usable temporary staging directory name found",
+                parent_dir,
+            )
+        stage_fd = os.open(stage_name, DIR_OPEN_FLAGS, dir_fd=staging_parent_fd)
+        stage_st = os.fstat(stage_fd)
+        if not is_private_owned_dir(stage_st, euid):
+            raise PermissionError(
+                errno.EACCES,
+                "Staging directory owner or permissions mismatch",
+                stage_name,
+            )
+        stage_id = (stage_st.st_dev, stage_st.st_ino)
+        if (stage_st.st_mode & 0o700) != 0o700:
+            os.fchmod(stage_fd, 0o700)
+        fd = os.open(
+            "payload.part",
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=stage_fd,
+        )
+        payload_created = True
+        written = _copy_stream_to_fd(response, fd, hasher=hasher)
+        _verify_stream_sha256(hasher, expected_sha256)
+        _validate_dest_in_parent(parent_fd, dest_name, path)
+        os.replace(
+            "payload.part",
+            dest_name,
+            src_dir_fd=stage_fd,
+            dst_dir_fd=parent_fd,
+        )
+        published = True
+        return written
+    finally:
+        if stage_fd is not None and payload_created and not published:
+            with contextlib.suppress(OSError):
+                os.unlink("payload.part", dir_fd=stage_fd)
+        # Keep stage_fd open during lstat+rmdir so the staged inode cannot be recycled.
+        if (
+            staging_parent_fd is not None
+            and stage_name is not None
+            and euid is not None
+        ):
+            with contextlib.suppress(OSError):
+                if is_rename_safe_parent(os.fstat(staging_parent_fd), euid):
+                    cur_st = os.lstat(stage_name, dir_fd=staging_parent_fd)
+                    if stage_id is not None:
+                        if (
+                            stat.S_ISDIR(cur_st.st_mode)
+                            and (cur_st.st_dev, cur_st.st_ino) == stage_id
+                        ):
+                            os.rmdir(stage_name, dir_fd=staging_parent_fd)
+                    elif is_private_owned_dir(cur_st, euid):
+                        os.rmdir(stage_name, dir_fd=staging_parent_fd)
+        if stage_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(stage_fd)
+        if container_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(container_fd)
+        if parent_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
 
 
 class RootCozClient:
@@ -764,20 +962,63 @@ class RootCozClient:
             f"/api/admin/transcripts/{quote(session_id, safe='')}", path
         )
 
+    def admin_download_db_backup(self, path: str) -> int:
+        """Stream a verified, gzip-compressed SQLite backup to *path* (``-`` = stdout). Admin only."""
+        io_timeout = max(self.timeout, _DB_BACKUP_IO_TIMEOUT)
+        backup_timeout = httpx.Timeout(
+            connect=io_timeout,
+            read=max(self.timeout, _DB_BACKUP_READ_TIMEOUT),
+            write=io_timeout,
+            pool=io_timeout,
+        )
+        return self._stream_to_file(
+            "/api/admin/db-backup",
+            path,
+            verify_sha256_header="X-Backup-SHA256",
+            timeout=backup_timeout,
+        )
+
     def _stream_to_file(
-        self, url: str, path: str, params: dict[str, Any] | None = None
+        self,
+        url: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        verify_sha256_header: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
     ) -> int:
         """Stream one GET response to *path* (``-`` = stdout); bytes written.
 
         Consumes the server's streamed chunks instead of buffering the whole
-        download in memory. A file target is written to ``<path>.part`` and only
-        renamed into place once the stream completed, so an interrupted export
-        never leaves a truncated file that looks like a valid one.
+        download in memory. A file target is written to a unique staging file
+        alongside *path* and only renamed into place once the stream completed
+        (and verified, when *verify_sha256_header* is provided), so an
+        interrupted or corrupted transfer never leaves a partial file at *path*.
         """
+
+        def _validate_dest_path() -> None:
+            if os.path.islink(path):
+                raise OSError(errno.ELOOP, "destination is a symlink", path)
+            if os.path.isdir(path):
+                raise IsADirectoryError(
+                    errno.EISDIR, "Destination path is a directory", path
+                )
+
+        if path != "-":
+            try:
+                _validate_dest_path()
+            except OSError as exc:
+                raise RootCozError(
+                    status_code=0,
+                    detail=f"Cannot write {sanitize_terminal_text(path)}: {exc}",
+                ) from exc
         if params:
             params = {k: v for k, v in params.items() if v is not None and v != ""}
+        stream_kwargs: dict[str, Any] = {"params": params}
+        if timeout is not None:
+            stream_kwargs["timeout"] = timeout
         try:
-            with self._client.stream("GET", url, params=params) as response:
+            with self._client.stream("GET", url, **stream_kwargs) as response:
                 if response.status_code != 200:
                     response.read()
                     detail = ""
@@ -786,42 +1027,63 @@ class RootCozClient:
                     except ValueError, KeyError:
                         detail = response.text
                     raise RootCozError(status_code=response.status_code, detail=detail)
+                expected_sha256 = ""
+                if verify_sha256_header is not None:
+                    expected_sha256 = (
+                        response.headers.get(verify_sha256_header, "").strip().lower()
+                    )
+                    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+                        raise RootCozError(
+                            status_code=0,
+                            detail=f"Missing or invalid {verify_sha256_header} header",
+                        )
+                hasher = hashlib.sha256() if expected_sha256 else None
                 written = 0
                 if path == "-":
                     try:
-                        written = _copy_stream(response, sys.stdout.buffer)
+                        written = _copy_stream(
+                            response, sys.stdout.buffer, hasher=hasher
+                        )
                     except OSError as exc:
                         raise RootCozError(
                             status_code=0, detail=f"Cannot write {path}: {exc}"
                         ) from exc
+                    _verify_stream_sha256(hasher, expected_sha256)
                 else:
-                    partial = f"{path}.part"
-                    created_partial = False
                     try:
-                        if os.path.islink(path):
-                            raise OSError(errno.ELOOP, "destination is a symlink", path)
-                        fd = os.open(
-                            partial,
-                            os.O_WRONLY
-                            | os.O_CREAT
-                            | os.O_TRUNC
-                            | getattr(os, "O_NOFOLLOW", 0),
-                            0o600,
-                        )
-                        created_partial = True
-                        with os.fdopen(fd, "wb") as handle:
-                            written = _copy_stream(response, handle)
-                        os.replace(partial, path)
-                    except BaseException as exc:
-                        if created_partial:
-                            with contextlib.suppress(OSError):
-                                os.unlink(partial)
-                        if isinstance(exc, OSError):
-                            raise RootCozError(
-                                status_code=0,
-                                detail=f"Cannot write {sanitize_terminal_text(path)}: {exc}",
-                            ) from exc
-                        raise
+                        if _supports_dir_fd_staging():
+                            written = _write_stream_atomic_dir_fd(
+                                response,
+                                path,
+                                hasher=hasher,
+                                expected_sha256=expected_sha256,
+                            )
+                        else:
+                            partial: str | None = None
+                            try:
+                                _validate_dest_path()
+                                parent_dir = os.path.dirname(path) or "."
+                                fd, partial = tempfile.mkstemp(
+                                    prefix=".rootcoz-dl-",
+                                    suffix=".part",
+                                    dir=parent_dir,
+                                )
+                                written = _copy_stream_to_fd(
+                                    response, fd, hasher=hasher
+                                )
+                                _verify_stream_sha256(hasher, expected_sha256)
+                                _validate_dest_path()
+                                os.replace(partial, path)
+                                partial = None
+                            finally:
+                                if partial is not None:
+                                    with contextlib.suppress(OSError):
+                                        os.unlink(partial)
+                    except OSError as exc:
+                        raise RootCozError(
+                            status_code=0,
+                            detail=f"Cannot write {sanitize_terminal_text(path)}: {exc}",
+                        ) from exc
             return written
         except httpx.TimeoutException as exc:
             raise RootCozError(
