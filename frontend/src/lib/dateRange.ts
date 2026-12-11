@@ -1,15 +1,44 @@
+export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
 /**
- * Returns a Date set to the start of the given date string in UTC (00:00:00.000Z).
+ * Parse a strict `YYYY-MM-DD` calendar date into `[year, month, day]`,
+ * verifying real calendar round-trip (rejecting `2025-02-30`, `2025-02-29`,
+ * `2025-04-31`, `2025-99-99`, etc.). Returns `null` when invalid.
  */
-export function utcStartOfDateInput(value: string): Date {
-  return new Date(`${value}T00:00:00.000Z`)
+export function parseIsoDateParts(value: string): [number, number, number] | null {
+  if (!ISO_DATE_RE.test(value)) return null
+  const [year, month, day] = value.split('-').map(Number)
+  const dt = new Date(Date.UTC(year, month - 1, day))
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null
+  }
+  return [year, month, day]
 }
 
 /**
- * Returns a Date set to the end of the given date string in UTC (23:59:59.999Z).
+ * Returns a Date set to the start of the given YYYY-MM-DD calendar date in UTC (00:00:00.000Z),
+ * or an Invalid Date when `value` is not a valid calendar date.
+ */
+export function utcStartOfDateInput(value: string): Date {
+  const parts = parseIsoDateParts(value)
+  if (!parts) return new Date(Number.NaN)
+  const [year, month, day] = parts
+  return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0))
+}
+
+/**
+ * Returns a Date set to the end of the given YYYY-MM-DD calendar date in UTC (23:59:59.999Z),
+ * or an Invalid Date when `value` is not a valid calendar date.
  */
 export function utcEndOfDateInput(value: string): Date {
-  return new Date(`${value}T23:59:59.999Z`)
+  const parts = parseIsoDateParts(value)
+  if (!parts) return new Date(Number.NaN)
+  const [year, month, day] = parts
+  return new Date(Date.UTC(year, month - 1, day, 23, 59, 59, 999))
 }
 
 function parseUtcDate(value: string): Date | null {

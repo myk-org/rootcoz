@@ -49,13 +49,33 @@ export function serializeTagFacets(facets: TagFacet[]): string {
   )
 }
 
+function hashFacetFallback(input: string): string {
+  // FNV-1a 32-bit over Unicode code points for deterministic ASCII fallback slugs.
+  let hash = 0x811c9dc5
+  for (const ch of input) {
+    let cp = ch.codePointAt(0) ?? 0
+    do {
+      hash ^= cp & 0xff
+      hash = Math.imul(hash, 0x01000193)
+      cp >>>= 8
+    } while (cp > 0)
+  }
+  return `facet-${(hash >>> 0).toString(16).padStart(8, '0')}`
+}
+
 /** Suggest a valid facet slug from a human-readable facet name. */
 export function slugifyFacetId(name: string): string {
-  return name
+  const trimmed = name.trim()
+  if (!trimmed) return ''
+  const slug = trimmed
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 32)
+    .replace(/-+$/, '')
+  return slug || hashFacetFallback(trimmed)
 }
 
 /** Whether a facet option should be hidden (all its tags disappeared and it is not selected). */

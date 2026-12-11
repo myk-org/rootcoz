@@ -1,3 +1,4 @@
+import { ISO_DATE_RE, parseIsoDateParts, utcEndOfDateInput, utcStartOfDateInput } from '@/lib/dateRange'
 import { parseApiTimestamp } from '@/lib/utils'
 
 export interface AuditEvent {
@@ -53,18 +54,30 @@ export const EMPTY_FILTERS: AuditFilters = {
   event: '',
 }
 
+function parseStrictTimestampMillis(trimmed: string): number {
+  if (
+    trimmed.length > 10 &&
+    (trimmed[10] === 'T' || trimmed[10] === 't' || trimmed[10] === ' ') &&
+    ISO_DATE_RE.test(trimmed.slice(0, 10)) &&
+    parseIsoDateParts(trimmed.slice(0, 10)) === null
+  ) {
+    return Number.NaN
+  }
+  return parseApiTimestamp(trimmed).getTime()
+}
+
 /**
- * A filter bound in epoch millis, or null when unbounded. Stored timestamps and
- * the bounds are both UTC; a date-only bound covers that whole UTC day.
+ * A filter bound in epoch millis, `null` when unbounded (blank), or `NaN` when
+ * non-empty but malformed (including impossible calendar dates like `2025-02-30`).
+ * Stored timestamps and bounds are both UTC; a date-only bound covers that whole UTC day.
  */
 function boundMillis(value: string, endOfDay: boolean): number | null {
   const trimmed = value.trim()
   if (!trimmed) return null
-  const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-    ? `${trimmed}T${endOfDay ? '23:59:59.999' : '00:00:00'}`
-    : trimmed
-  const millis = parseApiTimestamp(iso).getTime()
-  return Number.isNaN(millis) ? null : millis
+  if (ISO_DATE_RE.test(trimmed)) {
+    return (endOfDay ? utcEndOfDateInput(trimmed) : utcStartOfDateInput(trimmed)).getTime()
+  }
+  return parseStrictTimestampMillis(trimmed)
 }
 
 /**
@@ -100,12 +113,17 @@ export function matchesFilters(event: AuditEvent, filters: AuditFilters): boolea
 
   // Compare instants, not strings: live events carry a `T`-separated UTC stamp
   // while a date-only bound used to be space-separated, and `T` sorts after ` `
-  // — that dropped every event on the bound's own day.
-  const createdAt = parseApiTimestamp(event.created_at).getTime()
-  if (!Number.isNaN(createdAt)) {
-    const since = boundMillis(filters.since, false)
+  // — that dropped every event on the bound's own day. Malformed non-empty
+  // bounds fail closed (match nothing) instead of silently disabling the filter.
+  const since = boundMillis(filters.since, false)
+  const until = boundMillis(filters.until, true)
+  if (since !== null || until !== null) {
+    if ((since !== null && Number.isNaN(since)) || (until !== null && Number.isNaN(until))) {
+      return false
+    }
+    const createdAt = parseStrictTimestampMillis(event.created_at.trim())
+    if (Number.isNaN(createdAt)) return false
     if (since !== null && createdAt < since) return false
-    const until = boundMillis(filters.until, true)
     if (until !== null && createdAt > until) return false
   }
 
@@ -159,7 +177,7 @@ export function activeTimePreset(
   if (filters.until.trim()) return null
   const since = filters.since.trim()
   if (!since) return 'all'
-  const millis = parseApiTimestamp(since).getTime()
+  const millis = parseStrictTimestampMillis(since)
   if (Number.isNaN(millis)) return null
   for (const preset of TIME_PRESETS) {
     if (preset.hours && Math.abs(now - millis - preset.hours * 3_600_000) <= PRESET_DRIFT_MS) {
